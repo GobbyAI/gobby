@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use postgres::error::SqlState;
 
@@ -261,6 +261,7 @@ impl Drop for Fixture {
             };
             for sql in [
                 "DELETE FROM code_overlay_pins WHERE overlay_project_id = $1 OR source_project_id = $1",
+                "DELETE FROM code_overlay_pin_gaps WHERE overlay_project_id = $1",
                 "DELETE FROM code_indexed_file_states WHERE project_id = $1",
                 "DELETE FROM code_indexed_files WHERE project_id = $1",
                 "DELETE FROM code_indexed_project_states WHERE project_id = $1",
@@ -947,8 +948,9 @@ fn replace_pins_issues_a_constant_statement_count() {
     let statements = HUB_STATEMENTS.with(|count| count.get());
 
     assert_eq!(
-        statements, 4,
-        "one DELETE and one batched INSERT for each of the two tables, whatever the pin count"
+        statements, 5,
+        "the overlay lock, then one DELETE and one batched INSERT for each of the two tables, \
+         whatever the pin count"
     );
     assert_eq!(fx.pin_rows(&overlay).len(), PINS);
     assert_eq!(
@@ -1051,15 +1053,242 @@ fn pinned_and_projected_child(fx: &mut Fixture, repo: &Repo) -> (String, String)
     .expect("first pin");
     assert_eq!(first.pinned, vec!["src/clean.rs".to_string()]);
     assert_eq!(first.gaps, vec!["src/never.rs".to_string()]);
+    mark_pins_projected(fx, &child);
+    (ancestor, child)
+}
+
+fn mark_pins_projected(fx: &mut Fixture, overlay: &str) {
     fx.conn
         .execute(
             "UPDATE code_overlay_pins
              SET graph_projected = true, vector_projected = true
              WHERE overlay_project_id = $1",
-            &[&db::id_param(&child).expect("child id")],
+            &[&db::id_param(overlay).expect("overlay id")],
         )
         .expect("mark pins projected");
-    (ancestor, child)
+}
+
+/// An overlay pinned through `replace_pins` to one source file at `hash-same` with `blob`,
+/// then marked projected in both stages. Returns the source, the overlay and the pin.
+fn projected_direct_pin(
+    fx: &mut Fixture,
+    blob: Option<&str>,
+) -> (String, String, EffectiveSelector) {
+    let source = fx.project("pin-direct-source");
+    let overlay = fx.project("pin-direct-overlay");
+    api::upsert_file(
+        &mut fx.conn,
+        &indexed_file(&source, "src/same.rs", "hash-same"),
+    )
+    .expect("index source file");
+    let pin = EffectiveSelector {
+        file_path: "src/same.rs".to_string(),
+        source_project_id: source.clone(),
+        content_hash: "hash-same".to_string(),
+        git_blob_id: blob.map(str::to_string),
+    };
+    let machine_id = fx.machine_id.clone();
+    replace_pins(
+        &mut fx.conn,
+        &machine_id,
+        &overlay,
+        std::slice::from_ref(&pin),
+        &[],
+    )
+    .expect("first pin");
+    mark_pins_projected(fx, &overlay);
+    (source, overlay, pin)
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+fn same_hash_repin_with_a_changed_blob_replaces_the_row_and_resets_projection() {
+    let mut fx = Fixture::new();
+    let (_source, overlay, mut pin) = projected_direct_pin(&mut fx, Some("blob-before"));
+    let before = pin_row_versions(&mut fx, &overlay);
+    pin.git_blob_id = Some("blob-after".to_string());
+    let machine_id = fx.machine_id.clone();
+
+    let unpinned = replace_pins(&mut fx.conn, &machine_id, &overlay, &[pin], &[])
+        .expect("re-pin with a changed blob");
+
+    let after = pin_row_versions(&mut fx, &overlay);
+    assert!(
+        unpinned.is_empty(),
+        "the path stays pinned at the same content hash: {unpinned:?}"
+    );
+    assert_ne!(
+        after[0].1, before[0].1,
+        "a changed blob rewrites the pin row"
+    );
+    assert_eq!(
+        (after[0].2, after[0].3),
+        (false, false),
+        "the replacement row starts unprojected"
+    );
+    assert_eq!(
+        fx.pin_rows(&overlay)[0].3.as_deref(),
+        Some("blob-after"),
+        "the stored pin names the new blob"
+    );
+}
+
+fn backend_pid(conn: &mut postgres::Client) -> i32 {
+    conn.query_one("SELECT pg_backend_pid()", &[])
+        .expect("backend pid")
+        .get(0)
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+fn concurrent_disjoint_repins_leave_one_complete_snapshot() {
+    let mut fx = Fixture::new();
+    let source = fx.project("pin-race-source");
+    let overlay = fx.project("pin-race-overlay");
+    for (path, hash) in [
+        ("src/a.rs", "hash-a"),
+        ("src/b.rs", "hash-b"),
+        ("src/c.rs", "hash-c"),
+    ] {
+        api::upsert_file(&mut fx.conn, &indexed_file(&source, path, hash))
+            .expect("index source file");
+    }
+    let selector = |path: &str, hash: &str| EffectiveSelector {
+        file_path: path.to_string(),
+        source_project_id: source.clone(),
+        content_hash: hash.to_string(),
+        git_blob_id: Some(format!("blob-{hash}")),
+    };
+    let machine_id = fx.machine_id.clone();
+    replace_pins(
+        &mut fx.conn,
+        &machine_id,
+        &overlay,
+        &[selector("src/a.rs", "hash-a")],
+        &[],
+    )
+    .expect("seed the shared pin");
+    let with_b = (
+        vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+        vec!["src/gap_b.rs".to_string()],
+    );
+    let with_c = (
+        vec!["src/a.rs".to_string(), "src/c.rs".to_string()],
+        vec!["src/gap_c.rs".to_string()],
+    );
+    let proposals = [
+        (
+            vec![
+                selector("src/a.rs", "hash-a"),
+                selector("src/b.rs", "hash-b"),
+            ],
+            with_b.1.clone(),
+        ),
+        (
+            vec![
+                selector("src/a.rs", "hash-a"),
+                selector("src/c.rs", "hash-c"),
+            ],
+            with_c.1.clone(),
+        ),
+    ];
+
+    // Lock the source rows of B and C so each replacement, once it has run its deletes, blocks
+    // on the foreign key check of its pin insert. Both are then in flight at once.
+    let database_url = crate::test_env::postgres_test_database_url("gcode pin race");
+    let mut holder = db::connect_readwrite(&database_url).expect("connect holder");
+    let mut hold = holder.transaction().expect("begin hold");
+    hold.execute(
+        "SELECT 1 FROM code_indexed_files
+         WHERE project_id = $1 AND file_path = ANY($2) FOR UPDATE",
+        &[
+            &db::id_param(&source).expect("source id"),
+            &vec!["src/b.rs", "src/c.rs"],
+        ],
+    )
+    .expect("hold source rows");
+    let mut pids = Vec::new();
+    let mut writers = Vec::new();
+    for (pins, gaps) in proposals {
+        let mut conn = db::connect_readwrite(&database_url).expect("connect writer");
+        pids.push(backend_pid(&mut conn));
+        let (machine_id, overlay) = (machine_id.clone(), overlay.clone());
+        writers.push(std::thread::spawn(move || {
+            replace_pins(&mut conn, &machine_id, &overlay, &pins, &gaps).map(|_| ())
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting: i64 = fx
+            .conn
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE pid = ANY($1) AND wait_event_type = 'Lock'",
+                &[&pids],
+            )
+            .expect("read lock waits")
+            .get(0);
+        if waiting == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both replacements reach a lock wait"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    hold.rollback().expect("release source rows");
+    for writer in writers {
+        writer
+            .join()
+            .expect("writer thread")
+            .expect("concurrent replace pins");
+    }
+
+    let pins = fx
+        .pin_rows(&overlay)
+        .into_iter()
+        .map(|row| row.0)
+        .collect::<Vec<_>>();
+    let snapshot = (
+        pins,
+        persisted_gaps(&mut fx.conn, &machine_id, &overlay).expect("read gaps"),
+    );
+    assert!(
+        snapshot == with_b || snapshot == with_c,
+        "one complete proposal wins, never a mix of both: {snapshot:?}"
+    );
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+fn unchanged_repin_without_a_blob_keeps_the_row_and_its_projection() {
+    let mut fx = Fixture::new();
+    let (_source, overlay, pin) = projected_direct_pin(&mut fx, None);
+    let before = pin_row_versions(&mut fx, &overlay);
+    let machine_id = fx.machine_id.clone();
+
+    let unpinned = replace_pins(&mut fx.conn, &machine_id, &overlay, &[pin], &[])
+        .expect("re-pin without a blob");
+
+    assert!(unpinned.is_empty(), "nothing was unpinned: {unpinned:?}");
+    assert_eq!(
+        pin_row_versions(&mut fx, &overlay),
+        before,
+        "a null blob equals a null blob, so the row and its projection state stay in place"
+    );
 }
 
 #[test]
