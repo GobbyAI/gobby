@@ -14,6 +14,7 @@ use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 
 mod background_waits;
+mod host;
 #[cfg(test)]
 mod tests;
 
