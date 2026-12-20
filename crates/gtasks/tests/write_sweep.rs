@@ -6,9 +6,12 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
-use gobby_tasks::write::sweep::sweep_stale_claims;
+use gobby_tasks::write::sweep::{
+    HeldClaim, HeldClaimWarnings, RunSessionGuard, SweepOutcome, sweep_stale_claims,
+};
 use serde_json::{Value, json};
-use tokio_postgres::Client;
+use tokio_postgres::{Client, NoTls};
+use uuid::Uuid;
 
 use support::{PROJECT, with_database_url};
 
@@ -283,10 +286,10 @@ fn sweep_releases_stale_claims_without_touching_protected_or_historical_state() 
         }
         let history = side_effects(&client).await?;
         let before_all = all_tasks(&client).await?;
-        let released = sweep_stale_claims(&pool, now).await;
+        let released = sweep_stale_claims(&pool, now, RunSessionGuard::Off).await;
         assert!(released.is_ok(), "sweep must succeed: {released:?}");
         let count = u64::try_from(expected.iter().filter(|(case, _, _)| case.released).count())?;
-        assert_eq!(released?, count);
+        assert_eq!(released?.released, count);
         let mut expected_all = before_all;
         for (case, id, mut before) in expected {
             let after = task_row(&client, &id).await?;
@@ -312,9 +315,396 @@ fn sweep_releases_stale_claims_without_touching_protected_or_historical_state() 
         }
         assert_eq!(all_tasks(&client).await?, expected_all);
         assert_eq!(side_effects(&client).await?, history);
-        assert_eq!(sweep_stale_claims(&pool, now).await?, 0);
+        assert_eq!(
+            sweep_stale_claims(&pool, now, RunSessionGuard::Off)
+                .await?
+                .released,
+            0
+        );
         assert_eq!(all_tasks(&client).await?, expected_all);
         assert_eq!(side_effects(&client).await?, history);
+        Ok(())
+    })
+}
+
+// RED 5172 (#26002): the sweep leaves the claims of an agent run's sessions to run recovery.
+
+const GUARD_APPLICATION: &str = "gobby-gdaemon-task-sweep-run-guard-test";
+/// Two hours before `NOW`: past the hour after which a held claim is warned about.
+const LONG_AGO: &str = "2026-12-07T10:00:00.000000+00:00";
+/// Ten minutes before `NOW`: inside that hour.
+const RECENTLY: &str = "2026-12-07T11:50:00.000000+00:00";
+
+/// The fence, the machine and a parent session for runs; returns the sweep's pool.
+async fn guard_setup(client: &Client, url: &str) -> Result<(Pool, Uuid)> {
+    client.execute(
+        "INSERT INTO deployment_runtime(deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'fixture')",
+        &[&FENCE],
+    ).await?;
+    client.execute(
+        "WITH owner AS (INSERT INTO users (id, email, name, password_hash)
+         VALUES (gen_random_uuid(), 'task-sweep@example.invalid', 'task sweep', 'unused') RETURNING id)
+         INSERT INTO machines (id, owner_user_id) SELECT $1::text::uuid, id FROM owner",
+        &[&MACHINE],
+    ).await?;
+    let parent = guard_session(client, "guard-parent", 90, "active", RECENTLY, None).await?;
+    let pool = Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: GUARD_APPLICATION.into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(WriteFence::new(FENCE, 1));
+    Ok((pool, parent))
+}
+
+/// A terminal session last updated at `updated_at`, optionally naming its run.
+async fn guard_session(
+    client: &Client,
+    name: &str,
+    seq: i32,
+    status: &str,
+    updated_at: &str,
+    agent_run_id: Option<Uuid>,
+) -> Result<Uuid> {
+    Ok(client
+        .query_one(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status,
+                session_type, agent_run_id, updated_at)
+             VALUES (gen_random_uuid(), $1, $2::text::uuid, 'claude', $3::text::uuid, $4, $5,
+                'terminal', $6, $7::text::timestamptz)
+             RETURNING id",
+            &[&name, &MACHINE, &PROJECT, &seq, &status, &agent_run_id, &updated_at],
+        )
+        .await?
+        .get(0))
+}
+
+/// An agent run of `parent` in `status`, with `child` as its child session.
+async fn guard_run(
+    client: &Client,
+    parent: Uuid,
+    child: Option<Uuid>,
+    status: &str,
+) -> Result<Uuid> {
+    Ok(client
+        .query_one(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider, status, prompt)
+             VALUES (gen_random_uuid(), $1::text::uuid, $2, $3, 'claude', $4, 'fixture')
+             RETURNING id",
+            &[&MACHINE, &parent, &child, &status],
+        )
+        .await?
+        .get(0))
+}
+
+/// An open task claimed by `owner`.
+async fn guard_task(client: &Client, name: &str, seq: i32, owner: Uuid) -> Result<Uuid> {
+    Ok(client
+        .query_one(
+            "INSERT INTO tasks (id, project_id, title, seq_num, path_cache, claimed_by_session_id,
+                created_at, updated_at)
+             VALUES (gen_random_uuid(), $1::text::uuid, $2, $3::integer, $3::integer::text, $4,
+                TIMESTAMPTZ '2026-01-01 00:00:00+00', TIMESTAMPTZ '2026-01-01 00:00:00+00')
+             RETURNING id",
+            &[&PROJECT, &name, &seq, &owner],
+        )
+        .await?
+        .get(0))
+}
+
+async fn claimant(client: &Client, task: Uuid) -> Result<Option<Uuid>> {
+    Ok(client
+        .query_one(
+            "SELECT claimed_by_session_id FROM tasks WHERE id = $1",
+            &[&task],
+        )
+        .await?
+        .get(0))
+}
+
+/// An expired session that is the child of a run in `status`, and the task it claims.
+async fn run_child_claim(
+    client: &Client,
+    parent: Uuid,
+    seq: i32,
+    status: &str,
+    updated_at: &str,
+) -> Result<(Uuid, Uuid, Uuid)> {
+    let session = guard_session(
+        client,
+        &format!("run-child-{seq}"),
+        seq,
+        "expired",
+        updated_at,
+        None,
+    )
+    .await?;
+    let run = guard_run(client, parent, Some(session), status).await?;
+    let task = guard_task(client, &format!("run-child-task-{seq}"), seq, session).await?;
+    Ok((session, run, task))
+}
+
+/// An expired session that belongs to no run, and the task it claims.
+async fn runless_claim(client: &Client, seq: i32) -> Result<(Uuid, Uuid)> {
+    let session = guard_session(
+        client,
+        &format!("runless-{seq}"),
+        seq,
+        "expired",
+        LONG_AGO,
+        None,
+    )
+    .await?;
+    let task = guard_task(client, &format!("runless-task-{seq}"), seq, session).await?;
+    Ok((session, task))
+}
+
+/// A second connection that holds `task`'s row lock until it commits.
+async fn lock_task(url: &str, task: Uuid) -> Result<Client> {
+    let (locker, connection) = tokio_postgres::connect(url, NoTls).await?;
+    tokio::spawn(connection);
+    locker.batch_execute("BEGIN").await?;
+    locker
+        .execute("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE", &[&task])
+        .await?;
+    Ok(locker)
+}
+
+/// Returns once the sweep's connection waits on a row lock.
+async fn sweep_waits_on_a_lock(client: &Client) -> Result<()> {
+    for _ in 0..500 {
+        let waiting: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND application_name = $1
+                   AND wait_event_type = 'Lock')",
+                &[&GUARD_APPLICATION],
+            )
+            .await?
+            .get(0);
+        if waiting {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    anyhow::bail!("the sweep never waited on the task row")
+}
+
+/// Sweeps with the guard on while `locker` holds the task row; once the sweep waits, runs
+/// `change` on `client` and lets the sweep go on.
+async fn sweep_across(
+    pool: &Pool,
+    client: &Client,
+    locker: Client,
+    change: impl AsyncFnOnce(&Client) -> Result<()>,
+) -> Result<SweepOutcome> {
+    let now: DateTime<Utc> = NOW.parse()?;
+    let (outcome, changed) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(sweep_stale_claims(pool, now, RunSessionGuard::On), async {
+            sweep_waits_on_a_lock(client).await?;
+            change(client).await?;
+            locker.batch_execute("COMMIT").await?;
+            Ok::<_, anyhow::Error>(())
+        })
+    })
+    .await?;
+    changed?;
+    Ok(outcome?)
+}
+
+#[test]
+fn r26_guard_on_keeps_a_run_sessions_claim_and_releases_the_rest() -> Result<()> {
+    with_database_url(async |client, url| {
+        let (pool, parent) = guard_setup(&client, &url).await?;
+        let (session, _run, kept) =
+            run_child_claim(&client, parent, 100, "error", LONG_AGO).await?;
+        let (_, released) = runless_claim(&client, 101).await?;
+        let outcome = sweep_stale_claims(&pool, NOW.parse()?, RunSessionGuard::On).await?;
+        assert_eq!(
+            claimant(&client, kept).await?,
+            Some(session),
+            "the run's claim stays"
+        );
+        assert_eq!(
+            claimant(&client, released).await?,
+            None,
+            "the runless claim goes"
+        );
+        assert_eq!(outcome.released, 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn r27_guard_off_releases_a_run_sessions_claim_as_today() -> Result<()> {
+    with_database_url(async |client, url| {
+        let (pool, parent) = guard_setup(&client, &url).await?;
+        let (_, _run, run_task) = run_child_claim(&client, parent, 100, "error", LONG_AGO).await?;
+        let (_, runless_task) = runless_claim(&client, 101).await?;
+        let outcome = sweep_stale_claims(&pool, NOW.parse()?, RunSessionGuard::Off).await?;
+        assert_eq!(claimant(&client, run_task).await?, None);
+        assert_eq!(claimant(&client, runless_task).await?, None);
+        assert_eq!(outcome.released, 2);
+        assert_eq!(
+            outcome.held,
+            Vec::new(),
+            "the guard holds nothing while it is off"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn r28_a_run_bound_while_the_release_waits_keeps_the_claim() -> Result<()> {
+    with_database_url(async |client, url| {
+        let (pool, parent) = guard_setup(&client, &url).await?;
+        let (session, task) = runless_claim(&client, 100).await?;
+        let locker = lock_task(&url, task).await?;
+        let outcome = sweep_across(&pool, &client, locker, async |client| {
+            guard_run(client, parent, Some(session), "running").await?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(
+            claimant(&client, task).await?,
+            Some(session),
+            "a binding committed while the release waited for the task row keeps the claim"
+        );
+        assert_eq!(outcome.released, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn r34_guard_on_keeps_the_claim_of_an_expired_session_whose_run_still_runs() -> Result<()> {
+    with_database_url(async |client, url| {
+        let (pool, parent) = guard_setup(&client, &url).await?;
+        let (session, _run, task) =
+            run_child_claim(&client, parent, 100, "running", LONG_AGO).await?;
+        let outcome = sweep_stale_claims(&pool, NOW.parse()?, RunSessionGuard::On).await?;
+        assert_eq!(claimant(&client, task).await?, Some(session));
+        assert_eq!(outcome.released, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn r35s_an_operator_hold_set_while_the_release_waits_keeps_the_claim() -> Result<()> {
+    with_database_url(async |client, url| {
+        let (pool, _parent) = guard_setup(&client, &url).await?;
+        let (session, task) = runless_claim(&client, 100).await?;
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1, '{}'::jsonb)",
+                &[&session],
+            )
+            .await?;
+        let locker = lock_task(&url, task).await?;
+        let hold = operator_hold(
+            json!("operator-actor"),
+            "operator keeps this claim",
+            "2026-12-07T11:00:00.000000+00:00",
+        );
+        let outcome = sweep_across(&pool, &client, locker, async |client| {
+            client
+                .execute(
+                    "UPDATE session_variables SET variables = $2 WHERE session_id = $1",
+                    &[&session, &hold],
+                )
+                .await?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(
+            claimant(&client, task).await?,
+            Some(session),
+            "a hold committed while the release waited for the task row keeps the claim"
+        );
+        assert_eq!(outcome.released, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn r37_a_parked_runs_claim_past_the_hour_is_held_and_warned_once() -> Result<()> {
+    with_database_url(async |client, url| {
+        let (pool, parent) = guard_setup(&client, &url).await?;
+        let (session, run, task) =
+            run_child_claim(&client, parent, 100, "cancelled", LONG_AGO).await?;
+        client
+            .execute(
+                "UPDATE agent_runs SET terminal_reason = 'daemon_stop' WHERE id = $1",
+                &[&run],
+            )
+            .await?;
+        let expected = vec![HeldClaim {
+            task_id: task,
+            session_id: session,
+            run_id: run,
+            run_status: "cancelled".to_owned(),
+        }];
+        let mut warnings = HeldClaimWarnings::default();
+        let first = sweep_stale_claims(&pool, NOW.parse()?, RunSessionGuard::On).await?;
+        assert_eq!(claimant(&client, task).await?, Some(session));
+        assert_eq!(first.held, expected);
+        assert_eq!(warnings.warn(&first.held), expected, "the first pass warns");
+        let second = sweep_stale_claims(&pool, NOW.parse()?, RunSessionGuard::On).await?;
+        assert_eq!(second.held, expected, "the claim is still held");
+        assert_eq!(warnings.warn(&second.held), Vec::new(), "no second warning");
+        Ok(())
+    })
+}
+
+#[test]
+fn r39g_guard_on_keeps_a_session_linked_to_its_run_only_by_agent_run_id() -> Result<()> {
+    with_database_url(async |client, url| {
+        let (pool, parent) = guard_setup(&client, &url).await?;
+        let run = guard_run(&client, parent, None, "error").await?;
+        let session = guard_session(
+            &client,
+            "linked-by-run-id",
+            100,
+            "expired",
+            LONG_AGO,
+            Some(run),
+        )
+        .await?;
+        let task = guard_task(&client, "linked-by-run-id-task", 100, session).await?;
+        let outcome = sweep_stale_claims(&pool, NOW.parse()?, RunSessionGuard::On).await?;
+        assert_eq!(claimant(&client, task).await?, Some(session));
+        assert_eq!(outcome.released, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn r25w_an_ended_runs_unproven_claim_warns_once_after_the_hour() -> Result<()> {
+    with_database_url(async |client, url| {
+        let (pool, parent) = guard_setup(&client, &url).await?;
+        let (old_session, old_run, old_task) =
+            run_child_claim(&client, parent, 100, "error", LONG_AGO).await?;
+        let (new_session, _new_run, new_task) =
+            run_child_claim(&client, parent, 101, "error", RECENTLY).await?;
+        let expected = vec![HeldClaim {
+            task_id: old_task,
+            session_id: old_session,
+            run_id: old_run,
+            run_status: "error".to_owned(),
+        }];
+        let mut warnings = HeldClaimWarnings::default();
+        let first = sweep_stale_claims(&pool, NOW.parse()?, RunSessionGuard::On).await?;
+        assert_eq!(claimant(&client, old_task).await?, Some(old_session));
+        assert_eq!(claimant(&client, new_task).await?, Some(new_session));
+        assert_eq!(
+            first.held, expected,
+            "only the claim held past the hour is reported"
+        );
+        assert_eq!(warnings.warn(&first.held), expected);
+        let second = sweep_stale_claims(&pool, NOW.parse()?, RunSessionGuard::On).await?;
+        assert_eq!(warnings.warn(&second.held), Vec::new(), "no second warning");
         Ok(())
     })
 }

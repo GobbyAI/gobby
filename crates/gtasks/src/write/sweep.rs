@@ -2,6 +2,8 @@
 //! unescalated claim whose owner session is no longer live and may not resume. The periodic
 //! step that runs it stays on Python until its cut binds the native one.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Duration, SecondsFormat, Timelike, Utc};
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
@@ -90,10 +92,55 @@ fn stamp(moment: DateTime<Utc>) -> String {
     moment.to_rfc3339_opts(SecondsFormat::Micros, false)
 }
 
-/// Release every stale claim as of `now` and return how many were released. Each release is
+/// Whether the sweep leaves the claims of an agent run's sessions to run recovery, which
+/// releases them only once the agent is proven gone. Off is Python's sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunSessionGuard {
+    Off,
+    On,
+}
+
+/// A claim the guard kept although its session stopped being live more than an hour ago.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldClaim {
+    pub task_id: Uuid,
+    pub session_id: Uuid,
+    /// The latest run the session belongs to.
+    pub run_id: Uuid,
+    pub run_status: String,
+}
+
+/// What one sweep did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepOutcome {
+    pub released: u64,
+    pub held: Vec<HeldClaim>,
+}
+
+/// The claims already warned about in this daemon's lifetime.
+#[derive(Debug, Default)]
+pub struct HeldClaimWarnings {
+    warned: HashSet<(Uuid, Uuid)>,
+}
+
+impl HeldClaimWarnings {
+    /// Log one warning for each held claim not warned about before, naming its run, task and
+    /// reason, and return those claims.
+    pub fn warn(&mut self, held: &[HeldClaim]) -> Vec<HeldClaim> {
+        let _ = (&self.warned, held);
+        Vec::new()
+    }
+}
+
+/// Release every stale claim as of `now` and report how many were released. Each release is
 /// its own guarded transaction that clears only the task's claim: no session projection,
 /// session link or lifecycle event changes, as in Python.
-pub async fn sweep_stale_claims(pool: &Pool, now: DateTime<Utc>) -> Result<u64, WriteError> {
+pub async fn sweep_stale_claims(
+    pool: &Pool,
+    now: DateTime<Utc>,
+    guard: RunSessionGuard,
+) -> Result<SweepOutcome, WriteError> {
+    let _ = guard;
     // Python's clock has microsecond precision; isoformat drops a zero fraction.
     let now = now
         .with_nanosecond(now.timestamp_subsec_micros() * 1_000)
@@ -155,5 +202,8 @@ pub async fn sweep_stale_claims(pool: &Pool, now: DateTime<Utc>) -> Result<u64, 
              actor=sweep_stale_claims reason={reason}"
         );
     }
-    Ok(released)
+    Ok(SweepOutcome {
+        released,
+        held: Vec::new(),
+    })
 }
