@@ -6,20 +6,26 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use gobby_core::admission::{Admission, AgentClaims, Caller, LauncherScope, verify_run_fact};
+use gobby_core::admission::{
+    Admission, AgentClaims, Caller, InProcessDispatchError, LauncherScope, verify_run_fact,
+};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ConfigEpoch, Extensions};
-use gobby_core::mcp::ToolContext;
+use gobby_core::mcp::{
+    ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer,
+};
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::family::HOOKS_FAMILY;
 use gobby_memory::MemoryWritePolicy;
+use gobby_workflows::engine::driver::SessionBinding;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
-use super::{Hub, execution, failing_pool, hub_pool, owned_authority, step};
+use super::{CountingSessions, Hub, execution, failing_pool, hub_pool, owned_authority, step};
 use crate::front_door::hook_runtime::gateway_slot::gateway;
 use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions,
@@ -27,12 +33,15 @@ use crate::front_door::hook_runtime::hook_extensions::{
 use crate::front_door::hook_runtime::observer_host::ObserverHost;
 use crate::front_door::internal_call::VerifiedCredential;
 use crate::mcp::authority::{AuthorizedScope, EffectAuthority};
-use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PreDispatch};
+use crate::mcp::dispatch::{CallContext, CanonicalCall, InstalledScope, PolicyError, PreDispatch};
 use crate::mcp::in_process::{
-    BoundDispatch, bind_daemon_owned_step, bind_native_dispatch, memory_write_policy,
+    BoundDispatch, bind_daemon_owned_step, bind_native_dispatch, call_for_hook_session,
+    memory_write_policy,
 };
+use crate::mcp::intercept::NativeTools;
 use crate::mcp::preflight::{Preflight, WorkerHandle};
 use crate::mcp::registry_hook::NativeToolsSlot;
+use crate::mcp::routing::{Backend, BackendTable, ToolKey};
 
 const MEMORY: &str = "gobby-memory";
 const DEFINITION_NAME: &str = "fixture-memory-scope-definition";
@@ -509,6 +518,130 @@ async fn an_evaluation_past_the_policy_deadline_is_unavailable() {
     assert!(
         answered >= deadline,
         "the bind waited for the evaluation until the policy deadline"
+    );
+}
+
+/// A synthetic family served as `gobby-memory`, whose write handler counts its calls.
+struct CountedMemory(Arc<AtomicUsize>);
+
+impl ToolFamily for CountedMemory {
+    fn server(&self) -> ToolServer {
+        let calls = Arc::clone(&self.0);
+        let write = ToolDefinition::from_input_schema(
+            "create_memory",
+            "Counts its calls",
+            json!({"type": "object", "properties": {
+                "content": {"type": "string"},
+                "intent": {"type": "string"},
+                "session_id": {"type": "string"},
+                "project_id": {"type": "string"},
+            }}),
+            move |_: ToolContext, _: Value| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok::<Value, ToolError>(json!({"fixture": "memory result"}))
+                }
+            },
+        );
+        ToolServer::new(MEMORY, "Synthetic memory tools", vec![write])
+    }
+}
+
+/// Row 10e, the inline edge: a hook rule's inline memory write through
+/// `call_for_hook_session` whose installed-scope evaluation outlives the call's deadline is
+/// unavailable, and its handler never runs. The lock is on `agent_runs`, which the scope owner
+/// read joins and the hook session's own authority read does not, so only the evaluation waits.
+#[tokio::test]
+async fn an_inline_evaluation_past_the_call_deadline_makes_no_call() {
+    let Some(scoped) = Scoped::open().await else {
+        return;
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = ToolRegistry::new(vec![Box::new(CountedMemory(Arc::clone(&calls)))])
+        .expect("fixture registry");
+    let table = BackendTable::new(
+        [(ToolKey::new(MEMORY, "create_memory"), Backend::Native)],
+        None,
+    )
+    .expect("fixture table");
+    let tools = Arc::new(NativeTools::new(
+        registry,
+        table,
+        Arc::new(CountingSessions::default()),
+    ));
+    let slot = NativeToolsSlot::default();
+    slot.fill(&tools);
+    let session = SessionBinding {
+        session_id: scoped.bound,
+        machine_id: scoped.machine,
+        project_id: scoped.hub.project,
+        source: "claude".to_owned(),
+        external_id: "memory-scope-bound".to_owned(),
+        agent_matches: true,
+    };
+    let installed = InstalledScope::fixture(Arc::clone(&scoped.pool));
+    let arguments = || {
+        memory_call(
+            "create_memory",
+            json!({"content": "fixture", "intent": "restrict"}),
+        )
+        .arguments
+    };
+
+    // Control: unlocked, the same call is classified and reaches the handler once.
+    let control = call_for_hook_session(
+        &scoped.pool,
+        &slot,
+        &session,
+        (MEMORY, "create_memory"),
+        arguments(),
+        (&installed, tokio::time::Instant::now() + BUDGET),
+    )
+    .await;
+    assert!(
+        control.is_ok(),
+        "control: the unlocked write runs: {control:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "control: one handler call");
+
+    let locker = hub_client(scoped.hub.url()).await;
+    locker
+        .batch_execute("BEGIN; LOCK TABLE agent_runs IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock the agent run table");
+    let deadline = tokio::time::Instant::now() + SHORT;
+    let late = tokio::time::timeout(
+        BUDGET,
+        call_for_hook_session(
+            &scoped.pool,
+            &slot,
+            &session,
+            (MEMORY, "create_memory"),
+            arguments(),
+            (&installed, deadline),
+        ),
+    )
+    .await
+    .expect("the call answers by its deadline");
+    let answered = tokio::time::Instant::now();
+    locker
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("release the lock");
+    assert_eq!(
+        late,
+        Err(InProcessDispatchError::SeamUnavailable),
+        "an evaluation held past the call's deadline is unavailable"
+    );
+    assert!(
+        answered >= deadline,
+        "the call waited for the evaluation until its deadline"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the late write stamped no lease and reached no handler"
     );
 }
 
