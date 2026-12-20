@@ -72,6 +72,47 @@ impl std::error::Error for WorktreeFailure {}
 
 pub(crate) type Effect<T> = Result<T, WorktreeFailure>;
 
+/// Why a retry cannot recreate a branch whose checkout is still on disk.
+pub(crate) const PRESERVED: &str = "Branch checkout is still present; registration was preserved";
+
+/// The admitted delivery's facts that may let an exact retry recover a create: its spool key,
+/// whether the spool's detached replay sent it, and the folder holding create witnesses.
+#[derive(Clone, Copy, Debug)]
+pub struct Recovery<'a> {
+    pub spool_key: &'a str,
+    pub detached_replay: bool,
+    pub witnesses: &'a Path,
+}
+
+/// A step of a create that its witness records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Row,
+    Setup,
+    Pin,
+}
+
+/// A first run's change to its own witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WitnessUpdate {
+    Done(Stage),
+    /// The checkout was rolled back.
+    Discard,
+}
+
+/// What a detached replay's recovery of a witnessed checkout did.
+#[derive(Debug)]
+pub enum Recovered {
+    /// No witness authorizes it: the create answers as it would without one.
+    Unwitnessed,
+    /// A witness authorized it, then a check refused; nothing further was changed.
+    Refused,
+    /// The checkout is registered and every pending step ran.
+    Completed,
+    /// The pin failed; the row, the checkout and the witness stay for the next replay.
+    PinFailed(WorktreeFailure),
+}
+
 pub trait WorktreePorts: Sync {
     fn scope(&self) -> HookScope;
     fn registry_enabled(&self) -> bool;
@@ -159,11 +200,56 @@ pub trait WorktreePorts: Sync {
         &self,
         request: &RemoveCheckout<'_>,
     ) -> impl Future<Output = Effect<()>> + Send;
+    /// Create the checkout, publishing a recovery witness for a keyed delivery.
+    fn create_witnessed_checkout(
+        &self,
+        request: &CreateCheckout<'_>,
+        _recovery: Option<&Recovery<'_>>,
+    ) -> impl Future<Output = Effect<()>> + Send {
+        self.create_checkout(request)
+    }
+    /// Record a first run's step on its witness; failures are only logged.
+    fn record_witness(
+        &self,
+        _request: &CreateCheckout<'_>,
+        _recovery: &Recovery<'_>,
+        _update: WitnessUpdate,
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+    /// Register a witnessed rowless checkout for its detached replay, then run its pending
+    /// setup and pin.
+    fn adopt_partial(
+        &self,
+        _request: &CreateCheckout<'_>,
+        _recovery: &Recovery<'_>,
+    ) -> impl Future<Output = Recovered> + Send {
+        async { Recovered::Unwitnessed }
+    }
+    /// Run the pending setup and pin of a registered, witnessed checkout whose reply was lost.
+    fn continue_registered(
+        &self,
+        _request: &CreateCheckout<'_>,
+        _record: &Record,
+        _recovery: &Recovery<'_>,
+    ) -> impl Future<Output = Recovered> + Send {
+        async { Recovered::Unwitnessed }
+    }
 }
 
 pub async fn worktree_create(
     event: &mut HookEvent,
     ports: &impl WorktreePorts,
+) -> Result<HookResponse, HandlerError> {
+    worktree_create_recovering(event, ports, None).await
+}
+
+/// [`worktree_create`] for an admitted delivery whose `recovery` facts may let an exact retry
+/// adopt or complete the checkout its first run left.
+pub async fn worktree_create_recovering(
+    event: &mut HookEvent,
+    ports: &impl WorktreePorts,
+    recovery: Option<&Recovery<'_>>,
 ) -> Result<HookResponse, HandlerError> {
     if matches!(ports.scope(), HookScope::Node) {
         return Ok(HookResponse::default());
@@ -203,10 +289,23 @@ pub async fn worktree_create(
             .map_err(|WorktreeFailure(message)| HandlerError::Handler { message })?,
         None => None,
     };
+    // Recovery binds a registered row, so it needs the registry.
+    let recovery = recovery.filter(|_| project_id.is_some());
     if let Some(record) = &existing {
         if ports.checkout_exists(record).await {
             return Ok(match ports.read_checkout_head(&project, record).await {
                 Ok(Some(head)) if head == base.commit => {
+                    if let Some(recovery) = recovery {
+                        let path = ports.create_path(&project, name);
+                        let request = reuse(&project, name, &path, &base);
+                        if let Recovered::PinFailed(error) =
+                            ports.continue_registered(&request, record, recovery).await
+                        {
+                            return Ok(block(format!(
+                                "Cannot pin code index for '{name}': {error}"
+                            )));
+                        }
+                    }
                     tracing::info!(target: "gobby.hooks", "WORKTREE_CREATE reused existing checkout");
                     checkout_response(&record.path)
                 }
@@ -225,6 +324,29 @@ pub async fn worktree_create(
     let mode = match ports.read_branch_tip(&project, name).await {
         Ok(None) => BranchMode::Create,
         Ok(Some(tip)) if tip == base.commit => {
+            if existing.is_none()
+                && let Some(recovery) = recovery
+            {
+                let path = ports.create_path(&project, name);
+                let request = reuse(&project, name, &path, &base);
+                match ports.adopt_partial(&request, recovery).await {
+                    Recovered::Unwitnessed => {}
+                    Recovered::Refused => {
+                        return Ok(block(format!(
+                            "Cannot recreate branch '{name}': {PRESERVED}"
+                        )));
+                    }
+                    Recovered::Completed => {
+                        tracing::info!(target: "gobby.hooks", "WORKTREE_CREATE registered its partial checkout");
+                        return Ok(checkout_response(&path));
+                    }
+                    Recovered::PinFailed(error) => {
+                        return Ok(block(format!(
+                            "Cannot pin code index for '{name}': {error}"
+                        )));
+                    }
+                }
+            }
             if let Err(error) = ports
                 .remove_missing_registration(&project, name, &base.commit)
                 .await
@@ -249,14 +371,22 @@ pub async fn worktree_create(
         base: &base,
         mode,
     };
-    if let Err(error) = ports.create_checkout(&request).await {
+    if let Err(error) = ports.create_witnessed_checkout(&request, recovery).await {
         tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE failed");
         return Ok(block(format!("Cannot create branch '{name}': {error}")));
     }
+    let witness = async |update| {
+        if let Some(recovery) = recovery {
+            ports.record_witness(&request, recovery, update).await;
+        }
+    };
 
     let record = if let Some(id) = project_id {
         match register_checkout(ports, &request, existing.as_ref(), id).await {
-            Ok(id) => Some(id),
+            Ok(id) => {
+                witness(WitnessUpdate::Done(Stage::Row)).await;
+                Some(id)
+            }
             Err(error) => {
                 tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE record creation failed");
                 None
@@ -269,13 +399,19 @@ pub async fn worktree_create(
         Ok(()) => ports.install_provider_hooks(&path).await,
         Err(error) => Err(error),
     };
-    if let Err(error) = setup {
-        tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE post-setup failed");
+    match setup {
+        Ok(()) => witness(WitnessUpdate::Done(Stage::Setup)).await,
+        Err(error) => {
+            tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE post-setup failed");
+        }
     }
 
     if let Err(error) = ports.pin_index(&path).await {
-        if let Err(rollback_error) = ports.rollback_checkout(&request).await {
-            tracing::warn!(target: "gobby.hooks", %rollback_error, "WORKTREE_CREATE Git rollback after index pin failure was incomplete");
+        match ports.rollback_checkout(&request).await {
+            Ok(()) => witness(WitnessUpdate::Discard).await,
+            Err(rollback_error) => {
+                tracing::warn!(target: "gobby.hooks", %rollback_error, "WORKTREE_CREATE Git rollback after index pin failure was incomplete");
+            }
         }
         if let Some(id) = record
             && let Err(cleanup_error) = ports.delete_record(id).await
@@ -287,6 +423,7 @@ pub async fn worktree_create(
         )));
     }
 
+    witness(WitnessUpdate::Done(Stage::Pin)).await;
     tracing::info!(target: "gobby.hooks", "WORKTREE_CREATE created checkout");
     Ok(checkout_response(&path))
 }
@@ -377,6 +514,22 @@ fn checkout_response(path: &Path) -> HookResponse {
     HookResponse {
         worktree_path: Some(path.to_string_lossy().into_owned()),
         ..HookResponse::default()
+    }
+}
+
+/// The request that re-reads the existing branch's checkout at `path`.
+fn reuse<'a>(
+    project: &'a CreateProject,
+    name: &'a str,
+    path: &'a Path,
+    base: &'a PinnedBase,
+) -> CreateCheckout<'a> {
+    CreateCheckout {
+        project,
+        name,
+        path,
+        base,
+        mode: BranchMode::Reuse,
     }
 }
 
