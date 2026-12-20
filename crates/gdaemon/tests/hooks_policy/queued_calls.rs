@@ -37,7 +37,9 @@ use super::{
     admitted, block_rows, config_channel, seams_with_config, seed_rule, session_codex_observations,
     tool,
 };
-use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, Logs, OWNER, PROJECT, SESSION, uuid};
+use crate::hook_execution::{
+    Delivery, EXTERNAL, HUB, Hub, Logs, OWNER, PROJECT, SESSION, lane_handles, uuid,
+};
 
 /// Records its call and answers.
 const QUEUED: &str = "fixture-queued-tool";
@@ -213,6 +215,10 @@ impl Door {
         .hook;
         let mut extensions = ContextExtensions::new();
         extensions.insert(pass);
+        // The door binds its lanes from serve's handles, which share the fixture's tools.
+        let mut handles = lane_handles(&hub.pool, &hub.transcripts, &hub.home, uuid(HUB)?);
+        handles.tools = Arc::new(slot.clone());
+        extensions.insert(handles);
         extensions.insert(slot);
         extensions.insert(receipt_store(Arc::clone(&hub.pool)));
         extensions.insert(session_codex_observations(None));
@@ -264,6 +270,18 @@ impl Door {
     fn deliver(&self, delivery: &Delivery) -> Result<Answer> {
         self.answer(delivery)?
             .map_err(|error| anyhow!("door refused: {error:?}"))
+    }
+
+    /// [`Door::deliver`] for a delivery whose hook must answer before its deadline: a hook that
+    /// runs out of time fails this assertion, and any other refusal stays a refusal.
+    fn deliver_in_time(&self, delivery: &Delivery) -> Result<Answer> {
+        match self.answer(delivery)? {
+            Ok(answer) => Ok(answer),
+            Err(error @ AdapterExecutionError::EvaluationTimedOut { .. }) => {
+                panic!("the hook ran out of time instead of answering: {error:?}")
+            }
+            Err(error) => Err(anyhow!("door refused: {error:?}")),
+        }
     }
 
     fn calls(&self) -> Result<Vec<Seen>> {
@@ -527,7 +545,7 @@ fn a_required_call_that_uses_up_the_hook_blocks_instead_of_timing_it_out() -> Re
     let door = Door::reserving(&hub, 3.0)?;
     let deadline = within(6);
 
-    let answer = door.deliver(&before_tool(&hub).deadline(deadline))?;
+    let answer = door.deliver_in_time(&before_tool(&hub).deadline(deadline))?;
 
     assert!(Instant::now() < deadline, "the answer came too late");
     assert_failed(&answer, HANGS);
@@ -550,7 +568,7 @@ fn an_inline_required_call_that_uses_up_the_hook_blocks_too() -> Result<()> {
     let door = Door::reserving(&hub, 3.0)?;
     let deadline = within(6);
 
-    let answer = door.deliver(&before_tool(&hub).deadline(deadline))?;
+    let answer = door.deliver_in_time(&before_tool(&hub).deadline(deadline))?;
 
     assert!(Instant::now() < deadline, "the answer came too late");
     assert_failed(&answer, HANGS);
@@ -564,7 +582,7 @@ fn a_required_call_inside_the_reserve_blocks_without_starting() -> Result<()> {
     queue(&hub, "before_tool", json!([required(QUEUED)]))?;
     let door = Door::reserving(&hub, 25.0)?;
 
-    let answer = door.deliver(&before_tool(&hub).deadline(within(20)))?;
+    let answer = door.deliver_in_time(&before_tool(&hub).deadline(within(20)))?;
 
     assert_failed(&answer, QUEUED);
     assert_eq!(door.ran()?, Vec::<&str>::new());
@@ -582,7 +600,7 @@ fn an_earlier_call_spends_the_span_of_the_later_ones() -> Result<()> {
     )?;
     let door = Door::reserving(&hub, 3.0)?;
 
-    let answer = door.deliver(&before_tool(&hub).deadline(within(6)))?;
+    let answer = door.deliver_in_time(&before_tool(&hub).deadline(within(6)))?;
 
     assert_failed(&answer, QUEUED);
     assert_eq!(door.ran()?, [HANGS]);
@@ -590,7 +608,8 @@ fn an_earlier_call_spends_the_span_of_the_later_ones() -> Result<()> {
 }
 
 /// With nothing reserved, the first call runs to the hook's deadline. Whatever the door then
-/// answers, it starts nothing more.
+/// answers, an answer or a timeout refusal, it starts nothing more: the row checks only which
+/// calls started.
 #[test]
 fn no_call_starts_after_the_hooks_deadline() -> Result<()> {
     let hub = claude_hub()?;
@@ -608,7 +627,7 @@ fn no_call_starts_after_the_hooks_deadline() -> Result<()> {
     let _late = door.answer(&before_tool(&hub).deadline(within(3)))?;
 
     door.runtime
-        .block_on(tokio::time::sleep(Duration::from_millis(300)));
+        .block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
     assert_eq!(door.ran()?, [HANGS]);
     Ok(())
 }
@@ -631,7 +650,7 @@ fn a_failed_required_call_stops_the_queue() -> Result<()> {
     assert_failed(&door.deliver(&before_tool(&hub))?, REPORTS);
 
     door.runtime
-        .block_on(tokio::time::sleep(Duration::from_millis(300)));
+        .block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
     assert_eq!(door.ran()?, [REPORTS]);
     Ok(())
 }
@@ -821,7 +840,7 @@ fn a_background_call_outlives_its_hook_but_not_the_door() -> Result<()> {
         assert_eq!(started(), hook, "the background calls that started");
     }
     door.runtime
-        .block_on(tokio::time::sleep(Duration::from_millis(300)));
+        .block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
     assert_eq!(door.stopped(), 0, "a background call has no time limit");
 
     door.port = None;
