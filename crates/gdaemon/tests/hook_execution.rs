@@ -92,6 +92,9 @@ mod help_context;
 #[path = "hook_execution/approval_hold.rs"]
 mod approval_hold;
 
+#[path = "hook_execution/live_seat.rs"]
+mod live_seat;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {
