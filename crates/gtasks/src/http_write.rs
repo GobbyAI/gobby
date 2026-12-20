@@ -8,6 +8,7 @@
 //! frame. An update or delete closes the parent it vacated through the family's bound closure
 //! evaluator.
 
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use axum::body::{Body, Bytes};
@@ -16,6 +17,8 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, Response, StatusCode};
 use gobby_core::admission::{self, Admission, Caller, py_strip};
 use gobby_core::family::FramePublisher;
+use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::session_ref::py_isdigit;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
@@ -25,6 +28,8 @@ use super::{
     Failure, Handles, Reads, admitted_task, answer, body, confined, connect, id, internal, project,
     reply, zulu_times,
 };
+use crate::close::VacatedClose;
+use crate::close::envelope::archive_closed_plans;
 use crate::detail::scoped_reference;
 use crate::model::isoformat;
 use crate::query::hydrate;
@@ -33,7 +38,7 @@ use crate::write::comments::{
     CommentDeletion, NewComment, create_comment as insert_comment, delete_comment as remove_comment,
 };
 use crate::write::create::{NewTask, create_task};
-use crate::write::crud::{DeleteMode, WriteWithCloseError, delete_task_with_close};
+use crate::write::crud::{DeleteMode, WriteWithCloseError, delete_task_closing};
 use crate::write::dependencies::{DependencyType, add_dependency, remove_dependency};
 use crate::write::labels::LabelActor;
 use crate::write::update::{TaskPatch, UpdateCheck, update_checked_with_close, validated};
@@ -158,7 +163,7 @@ pub(super) async fn delete(
             cascade,
             unlink: false,
         };
-        let deleted = delete_task_with_close(store, id(&task), mode, evaluator)
+        let (deleted, vacated) = delete_task_closing(store, id(&task), mode, evaluator)
             .await
             .map_err(|error| match error {
                 WriteWithCloseError::Write(
@@ -169,6 +174,7 @@ pub(super) async fn delete(
                 ) => Failure::value_error(StatusCode::NOT_FOUND, error.to_string()),
                 other => route_internal(other),
             })?;
+        archive_vacated(&handles, store, vacated).await;
         if !deleted.found {
             return Err(Failure::value_error(
                 StatusCode::NOT_FOUND,
@@ -182,6 +188,23 @@ pub(super) async fn delete(
         Ok(json!({"deleted": true, "id": id(&task)}))
     };
     answer(write.await)
+}
+
+/// Archive the plans of the ancestors a delete or move closed, as Python does after its commit
+/// (`_close.py:223`), with the machine id the close route reads.
+async fn archive_vacated(handles: &Handles, store: &Arc<Pool>, vacated: Option<VacatedClose>) {
+    let Some(vacated) = vacated else {
+        return;
+    };
+    match handles.home.as_deref().map(read_machine_id_from_home) {
+        Some(Ok(machine)) => {
+            archive_closed_plans(Arc::clone(store), vacated.closed, vacated.stamp, machine).await;
+        }
+        _ => tracing::warn!(
+            target: "gobby.tasks",
+            "no machine id; the plans of closed ancestors were not archived"
+        ),
+    }
 }
 
 /// `TaskUpdateRequest`'s declared fields (`tasks.py:86-115`); any other is an extra.
@@ -275,7 +298,7 @@ pub(super) async fn update(
         };
         let store = pool.as_ref().ok_or(Failure::Unavailable)?;
         drop(client);
-        update_checked_with_close(store, id(&task), &patch, &check, evaluator)
+        let (_, vacated) = update_checked_with_close(store, id(&task), &patch, &check, evaluator)
             .await
             .map_err(|error| match error {
                 WriteWithCloseError::Write(WriteError::Invalid(message)) => {
@@ -290,6 +313,7 @@ pub(super) async fn update(
                 }
                 other => route_internal(other),
             })?;
+        archive_vacated(&handles, store, vacated).await;
         let updated = Uuid::parse_str(id(&task)).map_err(route_internal)?;
         let client = connect(pool).await?;
         let reader: &Client = &client;
