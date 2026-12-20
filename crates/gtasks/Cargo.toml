@@ -95,6 +95,10 @@ name = "write_ops"
 path = "tests/write_ops.rs"
 
 [[test]]
+name = "backup_replay"
+path = "tests/backup_replay.rs"
+
+[[test]]
 name = "write_annotation_tools"
 path = "tests/write_annotation_tools.rs"
 
