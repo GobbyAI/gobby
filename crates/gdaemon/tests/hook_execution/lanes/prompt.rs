@@ -18,6 +18,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -55,6 +56,7 @@ fn handles(hub: &Hub) -> Result<LaneHandles> {
         status: Arc::new(StatusWorker(Arc::new(|_, _| {}))),
         wake: Arc::new(LiveWakeDispatcher::default()),
         recovery: Arc::new(RecoveryJobs::new()),
+        stop: StopControl::new().0,
         drain: None,
         coordinator: Arc::new(SessionCoordinator::default()),
         hold_open_interactions: None,
@@ -354,7 +356,7 @@ fn help_decision(hub: &Hub, session_id: Option<Uuid>) -> Result<(HookDecision, b
     let status: StatusSink = Arc::new(|_| {});
     let rows = HookRows::new(&hub.pool, &status, None, uuid(HUB)?);
     let inner = Recorder::new(deny);
-    let driver = lanes.rule_driver(&*inner, &rows);
+    let driver = lanes.rule_driver(&*inner, &rows, None);
     let mut event = prompt(SessionSource::Claude, "/gobby help");
     let mut admission = Released(Arc::new(AtomicUsize::new(0)));
     let outcome = runtime()?

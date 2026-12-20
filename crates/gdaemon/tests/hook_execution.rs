@@ -1709,6 +1709,39 @@ fn a_foreign_machine_session_row_is_not_the_pass_session() -> Result<()> {
     Ok(())
 }
 
+/// The foreign-owner check reads the admitted machine's row first (gsessions hook_rows.rs
+/// find_by_external_id_any_project, ORDER BY machine_id = admitted DESC): with the hub's own
+/// row for this external id in another project, a newer foreign row in the payload's project
+/// does not turn register's refusal into an unbound pass. The refusal stands, no pass runs,
+/// and neither row changes.
+#[test]
+fn the_hub_machines_row_outranks_a_newer_foreign_row_and_the_refusal_stands() -> Result<()> {
+    const HUB_ROW: &str = "33333333-4444-4555-8666-777777777777";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(HUB_ROW, EXTERNAL, HUB, "claude", NODE_PROJECT)?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", PROJECT)?;
+    let before = (session_text(&hub, HUB_ROW)?, session_text(&hub, SESSION)?);
+    let pass = Recorder::new(allow);
+    let delivery = Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Local,
+        hub_tool_call(&hub.project_dir),
+    )
+    .header(SESSION);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    assert!(outcome.is_err(), "register's refusal stands: {outcome:?}");
+    assert!(
+        pass.seen().is_none(),
+        "no pass runs on a refused registration"
+    );
+    assert_eq!(
+        (session_text(&hub, HUB_ROW)?, session_text(&hub, SESSION)?),
+        before
+    );
+    assert_eq!(session_counts(&hub, PROJECT)?, (1, 2));
+    Ok(())
+}
+
 #[test]
 fn a_session_row_for_another_external_id_is_not_the_pass_session() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;

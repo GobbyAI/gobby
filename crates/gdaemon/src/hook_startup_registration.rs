@@ -34,7 +34,12 @@ impl<'a> HookStartupRegistration<'a> {
     /// register refuses for. A read that fails counts as no: the refusal then stands.
     async fn foreign_owner(&self, key: StartupKey<'_>, machine_id: Uuid) -> bool {
         self.rows
-            .find_by_external_id_any_project(key.external_id, key.source.as_str(), Some("terminal"))
+            .find_by_external_id_any_project(
+                key.external_id,
+                key.source.as_str(),
+                Some("terminal"),
+                machine_id,
+            )
             .await
             .ok()
             .flatten()
