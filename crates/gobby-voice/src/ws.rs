@@ -7,7 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{
-    WsClaim, WsClaimPort, WsConnection, WsDisconnectReason, WsFrame, WsHandlerError,
+    WsClaim, WsClaimPort, WsConnection, WsDisconnectReason, WsFamilyPorts, WsFrame, WsHandlerError,
     WsLifecyclePort, WsSchedule,
 };
 use gobby_core::route_family::BoxFut;
@@ -117,6 +117,10 @@ pub trait VoiceWsHost: Send + Sync {
     ) -> BoxFut<'a, ()>;
 }
 
+/// The daemon's Voice WebSocket host, as a `FamilyContext` extension. The newtype gives the
+/// unsized `dyn VoiceWsHost` a sized extension key.
+pub struct VoiceWsHostPort(pub Arc<dyn VoiceWsHost>);
+
 /// The dormant claim and lifecycle port. Construction never registers it with the front door.
 pub struct VoiceWs {
     host: Arc<dyn VoiceWsHost>,
@@ -125,6 +129,11 @@ pub struct VoiceWs {
 }
 
 impl VoiceWs {
+    /// The claim and lifecycle ports the front door registers for a Native Voice family.
+    pub fn ports(self: Arc<Self>) -> WsFamilyPorts {
+        WsFamilyPorts::default()
+    }
+
     /// Construct Voice's WebSocket handler with a trusted host and optional STT service.
     pub fn new(
         host: Arc<dyn VoiceWsHost>,

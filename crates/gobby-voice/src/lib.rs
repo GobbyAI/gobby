@@ -14,6 +14,7 @@ use gobby_core::admission::grant::{GrantRequirement, RequiredCapability};
 use gobby_core::admission::{Admission, BrowserScope, ObjectScope};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
+use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::route_family::RouteFamily;
 
 pub mod api;
@@ -120,5 +121,9 @@ where
 
     fn grant_requirements(&self) -> &'static [GrantRequirement] {
         GRANT_ROWS
+    }
+
+    fn websocket(&self, _state: &S) -> WsFamilyPorts {
+        WsFamilyPorts::default()
     }
 }
