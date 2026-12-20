@@ -1062,4 +1062,137 @@ mod cutover {
         assert_eq!(effects, python_write().compared(Outcome::Skipped, None));
         assert_eq!(harness.rows().await, rows + 1, "the native leg never wrote");
     }
+
+    /// A managed browser reaches the five graph and rebuild-status reads as Python serves
+    /// them: naming no project it is admitted, and the door relays the read (no native family
+    /// claims a graph path). A selector naming another project in any spelling, a write, an
+    /// agent token and a missing credential are refused at the door with no effect.
+    #[tokio::test]
+    async fn graph_door_answers_a_managed_browser_as_python() {
+        let database = tokio::task::spawn_blocking(seeded_database)
+            .await
+            .expect("the database fixture");
+        let mut harness = Harness::new(&database).await;
+        let door = harness.select(RouteBackend::Native).await;
+        let rows = harness.rows().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock")
+            .as_secs() as i64;
+        let token = mint_agent_token(
+            &AGENT_KEY,
+            &AgentTokenClaims {
+                session_id: AGENT_SESSION,
+                project_id: PROJECT,
+                machine_id: "memory-cutover-machine",
+                iat: now - 60,
+                exp: now + 3600,
+                agent_run_id: Some("memory-cutover-run"),
+                managed_execution_id: None,
+                kind: Some("agent_run"),
+            },
+        );
+        let agent = [("authorization", format!("Bearer {token}"))];
+        let cookie = format!(
+            "gobby_session={}",
+            harness.registry.mint("fixture-user", &agent_claims())
+        );
+        let browser = [("cookie", cookie.clone())];
+        const GRAPH: &str = "/api/memories/graph";
+        const NEIGHBORS: &str = "/api/memories/graph/entities/shared/neighbors";
+        const STATUS: &str = "/api/memories/graph/rebuild/status";
+
+        // Row 8: naming no project, each read is admitted and relayed.
+        for path in [
+            GRAPH,
+            "/api/memories/graph/counts",
+            "/api/memories/graph/entities",
+            NEIGHBORS,
+            STATUS,
+        ] {
+            let (status, reply, effects) = harness
+                .send_as(&door, Method::GET, path, &browser, None)
+                .await;
+            assert_eq!(
+                (status, reply),
+                (StatusCode::OK, json!({"from": PYTHON})),
+                "{path}"
+            );
+            assert_eq!(effects, Effects::python(&format!("GET {path}")), "{path}");
+        }
+
+        // Row 9: another project named in any spelling, or an empty selector, is refused.
+        let mismatch = (
+            StatusCode::FORBIDDEN,
+            json!({"error": "Browser project mismatch"}),
+        );
+        let selected = |path: &str, query: &str| format!("{path}?{query}");
+        let mut refused = vec![
+            (
+                selected(GRAPH, &format!("project_id={FOREIGN_PROJECT}")),
+                browser.to_vec(),
+            ),
+            (
+                selected(GRAPH, &format!("projectId={FOREIGN_PROJECT}")),
+                browser.to_vec(),
+            ),
+            (selected(GRAPH, "project_id="), browser.to_vec()),
+            (
+                selected(NEIGHBORS, &format!("project_id={FOREIGN_PROJECT}")),
+                browser.to_vec(),
+            ),
+            (selected(NEIGHBORS, "project_id="), browser.to_vec()),
+        ];
+        for header in ["x-gobby-project-id", "x-gobby-caller-project-id"] {
+            refused.push((
+                GRAPH.to_owned(),
+                vec![
+                    ("cookie", cookie.clone()),
+                    (header, FOREIGN_PROJECT.to_owned()),
+                ],
+            ));
+        }
+        for (path, headers) in &refused {
+            let (status, reply, effects) = harness
+                .send_as(&door, Method::GET, path, headers, None)
+                .await;
+            assert_eq!((status, reply), mismatch, "{path} {headers:?}");
+            assert_eq!(effects, Effects::default(), "{path} {headers:?}");
+        }
+
+        // Row 10: a managed browser may not rebuild or clear the graph.
+        for path in ["/api/memories/graph/rebuild", "/api/memories/graph/clear"] {
+            let (status, reply, effects) = harness
+                .send_as(&door, Method::POST, path, &browser, None)
+                .await;
+            assert_eq!(
+                (status, &reply["code"]),
+                (StatusCode::FORBIDDEN, &json!("browser_authority_refused")),
+                "{path}"
+            );
+            assert_eq!(effects, Effects::default(), "{path}");
+        }
+
+        // Row 11: an agent token and a missing credential are refused.
+        for path in [GRAPH, STATUS] {
+            let (status, reply, effects) = harness
+                .send_as(&door, Method::GET, path, &agent, None)
+                .await;
+            assert_eq!(
+                (status, &reply["code"]),
+                (StatusCode::UNAUTHORIZED, &json!("route_not_permitted")),
+                "agent {path}"
+            );
+            assert_eq!(effects, Effects::default(), "agent {path}");
+            let (status, reply, effects) =
+                harness.send_as(&door, Method::GET, path, &[], None).await;
+            assert_eq!(
+                (status, &reply["code"]),
+                (StatusCode::UNAUTHORIZED, &json!("missing_auth")),
+                "no credential {path}"
+            );
+            assert_eq!(effects, Effects::default(), "no credential {path}");
+        }
+        assert_eq!(harness.rows().await, rows, "no graph request wrote");
+    }
 }
