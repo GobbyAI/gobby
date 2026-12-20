@@ -22,6 +22,7 @@ use gobby_core::process_identity::process_birth_identity;
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::hook_execution::lanes::LaneOverrides;
+use gobby_daemon::front_door::hook_execution::session_codex_observations;
 use gobby_daemon::hook_deferred_activation::StartupClaimCommit;
 use gobby_ingress::adapter_execution::AdapterExecution;
 use gobby_ingress::seams::HandlerError;
@@ -202,8 +203,10 @@ fn answer_with(
     lanes: Option<Arc<dyn LaneOverrides>>,
 ) -> Result<String> {
     let pass = Recorder::new(allow);
+    // Serve binds the Codex observations over the user's home; a Codex hook is refused without.
     let parts = Parts {
         lanes,
+        codex: Some(session_codex_observations(Some(hub.home.as_path()))),
         ..Parts::with(&pass)
     };
     let outcome = run(&binding(hub, parts), delivery)?
@@ -976,7 +979,10 @@ fn a_grok_start_records_only_a_transcript_under_its_folder() -> Result<()> {
                 .join("updates.jsonl"),
         )?;
         let reported = json!({"transcript_path": transcript});
-        activated(&hub, &start(&hub, cli, "startup", reported).source("grok"))?;
+        let mut delivery = start(&hub, cli, "startup", reported).source("grok");
+        // Grok's own hook name: its aliases know `SessionStart`, not Claude's `session-start`.
+        delivery.hook_type = "SessionStart";
+        activated(&hub, &delivery)?;
         let stored = session(&hub, CANONICAL)?;
         let expected = if inside {
             json!(transcript)
@@ -1232,7 +1238,10 @@ fn clear(hub: &Hub, cli: Cli, thread: &str, rollout: &Path, reported: Cli) -> De
         "transcript_path": rollout,
         "terminal_context": reported.context(),
     });
-    start(hub, cli, "clear", payload).source("codex")
+    let mut delivery = start(hub, cli, "clear", payload).source("codex");
+    // Codex's own hook name: its table knows only `SessionStart`, not Claude's `session-start`.
+    delivery.hook_type = "SessionStart";
+    delivery
 }
 
 /// R12 (SM1-SM5): a proven seat's clear retires the session it hosted and starts fresh.
