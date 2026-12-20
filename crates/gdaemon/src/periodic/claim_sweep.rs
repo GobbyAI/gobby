@@ -10,7 +10,7 @@ use gobby_core::config::exact_key_default;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
-use gobby_tasks::write::sweep::sweep_stale_claims;
+use gobby_tasks::write::sweep::{RunSessionGuard, sweep_stale_claims};
 use serde_json::Value;
 
 use super::natives::NativeContext;
@@ -120,8 +120,9 @@ async fn sweep(
         Some(fence) => pool.with_fence(fence),
         None => pool,
     };
-    sweep_stale_claims(&pool, now)
+    sweep_stale_claims(&pool, now, RunSessionGuard::Off)
         .await
+        .map(|outcome| outcome.released)
         .map_err(|error| error.to_string())
 }
 
