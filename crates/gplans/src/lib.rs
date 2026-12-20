@@ -9,6 +9,8 @@ pub mod document;
 #[cfg(unix)]
 pub mod plan_answer;
 #[cfg(unix)]
+pub mod plan_file;
+#[cfg(unix)]
 pub mod plan_validation;
 pub mod registry;
 pub mod semantic_lint;

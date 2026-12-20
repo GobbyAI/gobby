@@ -28,6 +28,10 @@ pub enum PlanFileOutcome<'a> {
     NotFound,
     /// The plan file exists, but reading it failed.
     Unreadable,
+    /// The plan path leads outside the project checkout, whether or not a file is there.
+    OutsideCheckout,
+    /// The plan path passes through a symlink under the checkout root.
+    SymlinkedPath,
     Structural(&'a [PlanStructureError<'a>]),
     ExemptionsUnavailable(&'a CompletedSectionsError),
     Validated(&'a PlanStructure<'a>, &'a PlanValidation),
@@ -75,6 +79,7 @@ fn raw_answer(plan_path: &Path, outcome: &PlanFileOutcome<'_>) -> Value {
             vec!["Plan file is not contract-conforming: the plan file cannot be read".to_owned()],
             Vec::new(),
         ),
+        PlanFileOutcome::OutsideCheckout | PlanFileOutcome::SymlinkedPath => Value::Null,
         PlanFileOutcome::Structural(errors) => {
             let texts = structural_errors(plan_path, errors);
             // Python's parser reports a missing plan ID as a warning, which then fails the plan.
