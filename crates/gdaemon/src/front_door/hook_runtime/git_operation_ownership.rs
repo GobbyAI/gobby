@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
@@ -373,6 +373,9 @@ struct BeginRollback<'a> {
     host: &'a dyn GitOperationHost,
     scope: GitOperationScope,
     published: Map<String, Value>,
+    /// The request's write-fence capture: the rollback writes to the hub under the epoch the
+    /// reservation was published under, however late `Drop` starts it.
+    fence: Option<FenceCapture>,
 }
 
 impl BeginRollback<'_> {
@@ -389,8 +392,12 @@ impl BeginRollback<'_> {
                 }))
             }),
         );
+        let fence = self.fence.clone();
         Some(tokio::spawn(async move {
-            let result = cleanup.await;
+            let result = match fence {
+                Some(fence) => fence.scope(cleanup).await,
+                None => cleanup.await,
+            };
             if result.is_err() {
                 tracing::warn!("Could not roll back an incomplete Git operation reservation");
             }
@@ -448,6 +455,7 @@ impl<'a> GitOperationOwnership<'a> {
             host: self.host,
             scope,
             published: Map::new(),
+            fence: FenceCapture::current(),
         };
         self.host
             .mutate_entries(

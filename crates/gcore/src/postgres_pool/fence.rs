@@ -12,6 +12,7 @@
 //! epoch it was admitted under, and refuses.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use super::Pool;
@@ -57,6 +58,9 @@ tokio::task_local! {
 pub struct FenceCapture {
     slot: Arc<FenceSlot>,
     binding: Binding,
+    /// Set once a transaction this capture bound is refused for stale or revoked authority;
+    /// shared by clones and never reset.
+    refused: Arc<AtomicBool>,
 }
 
 impl FenceCapture {
@@ -78,7 +82,17 @@ impl FenceCapture {
     /// Whether a transaction bound by this capture, or by a clone of it, was refused because its
     /// authority was revoked or its epoch had risen.
     pub fn refused(&self) -> bool {
-        false
+        self.refused.load(Ordering::Acquire)
+    }
+
+    /// The same capture with a flag of its own, for one unit of work inside a wider capture.
+    #[must_use]
+    pub fn with_own_flag(&self) -> Self {
+        Self {
+            slot: Arc::clone(&self.slot),
+            binding: self.binding.clone(),
+            refused: Arc::default(),
+        }
     }
 
     /// Whether the capture in force on this task, if any, saw such a refusal.
@@ -125,7 +139,18 @@ impl Pool {
         FenceCapture {
             slot: Arc::clone(&self.fence),
             binding: self.fence.current(),
+            refused: Arc::default(),
         }
+    }
+
+    /// Records a refusal for stale or revoked authority on the capture of this pool in force,
+    /// if any. A refusal under the pool's own binding records nothing.
+    pub(super) fn note_refused(&self) {
+        let _ = CAPTURED.try_with(|capture| {
+            if Arc::ptr_eq(&capture.slot, &self.fence) {
+                capture.refused.store(true, Ordering::Release);
+            }
+        });
     }
 
     /// Captures this pool only when its armed binding agrees with the lease being admitted.

@@ -174,9 +174,23 @@ of these bodies. ghook retains the spool envelope for retry:
 {"status":"retry","retry_kind":"preflight_timeout"}
 {"status":"retry","retry_kind":"ingress_backpressure"}
 {"status":"retry","retry_kind":"adapter_timeout"}
+{"status":"retry","retry_kind":"authority_ended"}
 ```
 
-Authority: [`execute_hook`](../../src/gobby/servers/routes/mcp/hooks.py).
+`authority_ended` is native only. The native door answers it when the write
+fence refused one of the hook's guarded transactions because its lease
+lifetime's authority ended: the fence was revoked, or the epoch rose. It
+outranks the hook's own result, a hold's answer and the request timeout, and
+it carries no verdict header and no session credential. ghook denies a live
+tool decision on it, as on every retry other than `adapter_timeout`. A request
+that timed out leaves its claim to its worker, which releases it when that
+worker ends refused. An inbox replay refused the same way releases its claim
+and keeps its file for a pass under the next lifetime. The binding that
+activates the inbox drain must run each replay inside a capture of the serve
+pool; with none in force the refusal is not seen.
+
+Authority: [`execute_hook`](../../src/gobby/servers/routes/mcp/hooks.py) and the
+native door ([`execute.rs`](../../crates/gingress/src/execute.rs)).
 
 ## Receipt acknowledgement file
 

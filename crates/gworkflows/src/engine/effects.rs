@@ -6,6 +6,7 @@ mod command;
 mod external;
 mod inline;
 
+use gobby_core::postgres_pool::FenceCapture;
 use serde_json::{Map, Value as Json};
 
 use crate::definitions::{Delivery, EffectType, RuleEffect, ToolScope};
@@ -161,6 +162,11 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
                 Ok(true)
             }
             EffectType::Observe => self.observe(rule, effect).await,
+            // A hook whose write fence refused it starts nothing more: the fence cannot stop a
+            // call or a process, and a replay runs the hook again.
+            EffectType::McpCall | EffectType::RunCommand if FenceCapture::current_refused() => {
+                Ok(false)
+            }
             EffectType::McpCall => {
                 let arguments = self.mcp_arguments(effect).await?;
                 if let Some(arguments) = self.inline_mcp_call(rule, effect, arguments).await {
