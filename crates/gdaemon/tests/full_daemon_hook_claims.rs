@@ -2,18 +2,32 @@
 //! claim and release are written by gobby-tasks instead of the Python HTTP routes, and the hook
 //! route must answer and project session variables as it does over Python's own writes. The two
 //! stop rows replay recorded cases; the claim row compares a natively claimed seat with a
-//! Python-claimed one. Each test prints the skip line and returns when `DATABASE_URL` is unset.
+//! Python-claimed one. Each of those tests prints the skip line and returns when `DATABASE_URL`
+//! is unset.
+//!
+//! The rows over the assembled candidates (#27008, order 5253) claim with a `claim_task` call into
+//! the dormant native Tasks assembly (#27002), bound to a start context over the daemon's
+//! database, as the verified session the gateway would hand it. The HTTP transport and its
+//! admission belong to the gateway and are not exercised here. These rows fail without the hub.
 
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
+    PublishRefused, config_channel,
+};
 use gobby_core::grant::{AGENT_RUN_HEADER, SESSION_HEADER, TARGET_PROJECT_HEADER};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
+use gobby_daemon::task_candidates::{bind_task_candidates, task_write_fragments};
+use gobby_tasks::mcp::{compose, read_fragments};
 use gobby_tasks::write::claims::{Claim, ClaimMode, ClaimPath, claim_task, release_task_claim};
 use gobby_test_support::corpus_v2::apply_masks;
 use gobby_test_support::credentials::{
@@ -22,6 +36,7 @@ use gobby_test_support::credentials::{
 use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_skip};
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::full_daemon::python_seed;
 
@@ -152,11 +167,20 @@ struct Seat {
     run: String,
 }
 
+/// The assembled candidates' publisher: these rows read stored state, not frames.
+struct Accepting;
+
+impl FramePublisher for Accepting {
+    fn publish_frames(&self, _filter: &Value, _frames: Vec<String>) -> Result<(), PublishRefused> {
+        Ok(())
+    }
+}
+
 /// A running daemon, and a pool on its database armed with the daemon's own write fence.
 struct Harness {
     daemon: FullDaemon,
     database_url: String,
-    pool: Pool,
+    pool: Arc<Pool>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -194,7 +218,7 @@ impl Harness {
                 .expect("the daemon's one deployment row");
             drop(client);
             let (token, epoch): (String, i64) = (row.get(0), row.get(1));
-            pool.with_fence(WriteFence::new(&token, epoch))
+            Arc::new(pool.with_fence(WriteFence::new(&token, epoch)))
         });
         Some(Self {
             daemon,
@@ -299,6 +323,82 @@ impl Harness {
             &seat.session,
         );
         assert_eq!(notices, json!(["task_assignment"]));
+    }
+
+    /// The dormant native Tasks assembly over the daemon's database, its seams bound to a start
+    /// context as the daemon binds them: session activity over that database, an accepting
+    /// publisher and the unpublished configuration.
+    fn assembled(&self) -> ToolRegistry {
+        let mut services = Extensions::new();
+        let machine = Uuid::parse_str(MACHINE_ID).expect("the machine id");
+        let mut fragments = task_write_fragments(Arc::clone(&self.pool), machine, &mut services);
+        fragments.extend(read_fragments(Arc::clone(&self.pool)));
+        let registry = ToolRegistry::new(compose(fragments)).expect("the assembly composes");
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let context = FamilyContext::new(ContextParts {
+            publisher: Arc::new(Accepting),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(Arc::clone(&self.pool)),
+            config,
+            home: PathBuf::new(),
+            degraded: DegradedServices::default(),
+            config_publisher,
+            startup: None,
+            extensions: services,
+        });
+        let _runtime = self.runtime.enter();
+        bind_task_candidates(&context);
+        registry
+    }
+
+    /// Claims with `claim_task` through the assembled candidates as the seat's verified session,
+    /// and checks the answer and the stored claim and link before any hook runs.
+    fn claim_through_assembly(&self, seat: &Seat, task_id: &str) {
+        let registry = self.assembled();
+        let caller = ToolContext {
+            session_id: Some(seat.session.clone()),
+            project_id: Some(seat.project.clone()),
+            machine_id: Some(MACHINE_ID.to_owned()),
+            caller: Some(ToolCaller::Session {
+                session_id: seat.session.clone(),
+                project_id: seat.project.clone(),
+                user_id: None,
+            }),
+            ..Default::default()
+        };
+        let answer = self
+            .runtime
+            .block_on(registry.call(
+                "gobby-tasks",
+                "claim_task",
+                caller,
+                json!({"task_id": task_id}),
+            ))
+            .expect("claim_task answers");
+        assert_eq!(answer["task_id"], task_id, "{answer}");
+        for refused in ["error", "error_code", "already_claimed"] {
+            assert!(answer.get(refused).is_none(), "{answer}");
+        }
+        assert_eq!(self.holder(task_id), json!(seat.session), "{answer}");
+        let links = self.read(
+            &format!(
+                "SELECT COALESCE(json_agg(action ORDER BY action), '[]')::text
+                 FROM session_tasks WHERE session_id = $1::text::uuid AND task_id = '{task_id}'"
+            ),
+            &seat.session,
+        );
+        assert_eq!(links, json!(["claimed"]), "{answer}");
+    }
+
+    /// The task's holder, or null.
+    fn holder(&self, task_id: &str) -> Value {
+        self.read(
+            "SELECT COALESCE(to_json(claimed_by_session_id), 'null')::text
+             FROM tasks WHERE id = $1::text::uuid",
+            task_id,
+        )
     }
 
     /// Sends the seat's hook envelope with its agent-run token. The receipt id is random, so a
@@ -506,5 +606,57 @@ fn the_claim_envelope_matches_over_a_python_and_a_native_claim() {
         "{python}"
     );
     assert_eq!(native, python);
+    harness.teardown();
+}
+
+/// The harness for the rows over the assembled candidates, which fail without the hub.
+fn hub_harness() -> Harness {
+    Harness::start().expect("the rows over the assembled candidates need the isolated hub")
+}
+
+#[test]
+fn stop_is_blocked_after_a_claim_through_the_assembled_candidates() {
+    let harness = hub_harness();
+    let (seat, task_id) = recorded_stop(&harness, "hooks_stop_claimed_blocked");
+    harness.claim_through_assembly(&seat, &task_id);
+    harness.assert_recorded_stop(&seat);
+    harness.teardown();
+}
+
+/// The recorded case releases through the operator's release-claim route, which writes the
+/// release as gobby-tasks storage does; the claim is the assembled tool's.
+#[test]
+fn stop_is_allowed_after_a_claim_through_the_assembled_candidates_and_release() {
+    let harness = hub_harness();
+    let (seat, task_id) = recorded_stop(&harness, "hooks_stop_released_allowed");
+    harness.claim_through_assembly(&seat, &task_id);
+    harness
+        .runtime
+        .block_on(release_task_claim(&harness.pool, &task_id))
+        .expect("the release commits");
+    assert_eq!(harness.holder(&task_id), Value::Null);
+    harness.assert_recorded_stop(&seat);
+    harness.teardown();
+}
+
+#[test]
+fn the_claim_envelope_matches_over_a_python_and_an_assembled_claim() {
+    let harness = hub_harness();
+    let python = observed_claim(
+        &harness,
+        "hooks_claim_by_python",
+        "c1a10000-0000-4000-8000-000000000003",
+        Harness::claim_through_python,
+    );
+    let assembled = observed_claim(
+        &harness,
+        "hooks_claim_by_assembly",
+        "c1a10000-0000-4000-8000-000000000004",
+        Harness::claim_through_assembly,
+    );
+    assert_eq!(python["before"]["task_claimed"], true, "{python}");
+    assert_eq!(python["response"]["status"], 200, "{python}");
+    assert_eq!(python["owner"], "@session@", "{python}");
+    assert_eq!(assembled, python);
     harness.teardown();
 }
