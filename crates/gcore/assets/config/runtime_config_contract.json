@@ -3459,6 +3459,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 2.0,
+      "description": "Seconds the native hook door keeps free at the end of adapter_timeout, so a required rule call that runs out of time still blocks instead of timing the hook out. Python's own dispatcher does not read it. The default was chosen, not measured.",
+      "key": "hooks.blocking_call_reserve",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 16777216,
       "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice.",
       "key": "hooks.claude_saved_result_bytes",

@@ -141,24 +141,45 @@ const BLOCKING_EFFECT_BUDGET: Duration = Duration::from_secs(20);
 ///
 /// Command effects draw on it too (run_command_effects.py:126): whoever binds their host fills
 /// `RunCommandScope::blocking_deadline` from [`Self::instant`].
+///
+/// The reserve (`hooks.blocking_call_reserve`) is the time kept free at the end of the hook's
+/// deadline for its answer, so an effect that uses up its time still ends in an answer, never a
+/// timed-out hook. Python declares the key and never reads it: this native difference is chosen,
+/// not measured.
 #[derive(Debug)]
-pub struct BlockingBudget(Mutex<Instant>);
+pub struct BlockingBudget {
+    end: Mutex<Instant>,
+    reserve: Mutex<Duration>,
+}
 
 impl BlockingBudget {
-    /// The budget of a hook whose handling starts at `now`.
+    /// The budget of a hook whose handling starts at `now`, with nothing reserved.
     pub fn starting(now: Instant) -> Self {
-        Self(Mutex::new(now + BLOCKING_EFFECT_BUDGET))
+        Self {
+            end: Mutex::new(now + BLOCKING_EFFECT_BUDGET),
+            reserve: Mutex::new(Duration::ZERO),
+        }
     }
 
     /// Exclude time the hook spent on no effect.
     pub fn extend(&self, waited: Duration) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) += waited;
+        *self.end.lock().unwrap_or_else(PoisonError::into_inner) += waited;
+    }
+
+    /// Keep `reserve` free at the end of the hook's deadline, as the active config sets it.
+    pub fn reserve(&self, reserve: Duration) {
+        *self.reserve.lock().unwrap_or_else(PoisonError::into_inner) = reserve;
     }
 
     /// The instant every blocking effect of the hook stops at: the end of the shared time, and
-    /// never later than the hook's own deadline.
+    /// never later than the hook's own deadline less the reserve. A reserve that leaves nothing
+    /// gives an instant already passed, so no effect starts.
     pub fn instant(&self, hook_deadline: Instant) -> Instant {
-        (*self.0.lock().unwrap_or_else(PoisonError::into_inner)).min(hook_deadline)
+        let reserve = *self.reserve.lock().unwrap_or_else(PoisonError::into_inner);
+        let usable = hook_deadline
+            .checked_sub(reserve)
+            .unwrap_or_else(Instant::now);
+        (*self.end.lock().unwrap_or_else(PoisonError::into_inner)).min(usable)
     }
 }
 

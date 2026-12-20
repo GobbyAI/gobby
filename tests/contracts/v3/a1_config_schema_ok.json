@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:713cc51adee8cbdc5e8453d9c668be3711b7da43"
+    "head:b442c314049e4ccc46fa3b7c9c0c420b45b62c2e"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -3092,6 +3092,16 @@
           "default": [],
           "description": "Per-provider additionalContext character limits keyed by session source (claude, grok, codex, droid, agy). Unset providers use additional_context_limit.",
           "pattern": "hooks.additional_context_limits.{provider}"
+        },
+        "hooks.blocking_call_reserve": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 2.0,
+          "description": "Seconds the native hook door keeps free at the end of adapter_timeout, so a required rule call that runs out of time still blocks instead of timing the hook out. Python's own dispatcher does not read it. The default was chosen, not measured."
         },
         "hooks.claude_saved_result_bytes": {
           "type": "integer",

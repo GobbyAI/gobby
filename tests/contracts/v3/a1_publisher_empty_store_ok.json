@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:713cc51adee8cbdc5e8453d9c668be3711b7da43"
+    "head:b442c314049e4ccc46fa3b7c9c0c420b45b62c2e"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -643,6 +643,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
           "provider_timeout": 120
         },
@@ -1813,6 +1814,7 @@
         "hooks": {
           "adapter_timeout": 26.0,
           "additional_context_limit": 9950,
+          "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
           "provider_timeout": 120
         },

@@ -68,6 +68,7 @@ mod observation;
 mod preparation;
 mod project_reads;
 mod prompt;
+mod queued_calls;
 mod rule_driver;
 mod session_end;
 mod session_start;

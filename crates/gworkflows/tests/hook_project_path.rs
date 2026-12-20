@@ -19,7 +19,7 @@ use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::engine::driver::{
     DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver,
 };
-use gobby_workflows::engine::native_driver::CheckoutRoots;
+use gobby_workflows::engine::native_driver::{CheckoutRoots, RESOLVED_PROJECT_PATH};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use gobby_workflows::seams::{
@@ -40,6 +40,8 @@ const CHECKOUT_FREE: Uuid = Uuid::from_u128(2);
 struct SeenPath {
     metadata: Option<Value>,
     data: Option<Value>,
+    /// The private resolved-path key, wherever the prepared event carries it.
+    private: Option<Value>,
 }
 
 struct RecordPath {
@@ -56,6 +58,9 @@ impl DriverLifecycle for RecordPath {
         self.seen.lock().expect("fixture seen").push(SeenPath {
             metadata: context.event.metadata.get("project_path").cloned(),
             data: context.event.data.get("project_path").cloned(),
+            private: (context.event.metadata.get(RESOLVED_PROJECT_PATH))
+                .or(context.event.data.get(RESOLVED_PROJECT_PATH))
+                .cloned(),
         });
         self.note.run(context, pass)
     }
@@ -206,6 +211,8 @@ struct Delivery {
     node: Option<NodeTree>,
     cwd: Option<String>,
     metadata_path: Option<Value>,
+    /// A private resolved-path key already in the event, as no pass left it.
+    preset: Option<Value>,
 }
 
 impl Delivery {
@@ -217,6 +224,7 @@ impl Delivery {
             node: None,
             cwd: cwd.map(text),
             metadata_path: None,
+            preset: None,
         }
     }
 
@@ -234,6 +242,8 @@ struct Seen {
     path: Option<SeenPath>,
     result: Result<DriverOutcome, DriverError>,
     asked: Vec<(EpochScope, Uuid, Option<String>)>,
+    /// The private key the event holds once the pass is over.
+    published: Option<Value>,
 }
 
 async fn deliver(mut delivery: Delivery) -> Seen {
@@ -268,6 +278,9 @@ where
     if let Some(path) = delivery.metadata_path {
         hook.metadata.insert("project_path".into(), path);
     }
+    if let Some(preset) = delivery.preset {
+        hook.metadata.insert(RESOLVED_PROJECT_PATH.into(), preset);
+    }
     let mut admission = Admission(0);
     let result = driver
         .evaluate(DriverInput {
@@ -282,6 +295,7 @@ where
         path,
         result,
         asked,
+        published: hook.metadata.get(RESOLVED_PROJECT_PATH).cloned(),
     }
 }
 
@@ -310,6 +324,7 @@ fn resolved(path: &str) -> Option<SeenPath> {
     Some(SeenPath {
         metadata: Some(json!(path)),
         data: Some(json!(path)),
+        private: None,
     })
 }
 
@@ -317,7 +332,33 @@ fn unresolved() -> Option<SeenPath> {
     Some(SeenPath {
         metadata: None,
         data: None,
+        private: None,
     })
+}
+
+/// K1 at the driver: a private key already in the event never reaches the pass, and once the
+/// pass is over the event holds only the path that pass resolved, or none.
+#[tokio::test]
+async fn a_preset_resolved_path_is_dropped_before_the_pass() {
+    const FORGED: &str = "/fixture/forged-resolved-path";
+    let temp = tempfile::tempdir().expect("fixture temp");
+    let repo = git_init(&temp.path().join("repo"));
+    let mut delivery = Delivery::local(Some(&repo));
+    delivery.rows.primary.insert("local".into(), text(&repo));
+    delivery.preset = Some(json!(FORGED));
+    let seen = deliver(delivery).await;
+    assert!(seen.result.is_ok());
+    assert_eq!(seen.path, resolved(&text(&repo)));
+    assert_eq!(seen.published, Some(json!(text(&repo))));
+
+    let plain = temp.path().join("plain");
+    std::fs::create_dir_all(&plain).expect("fixture dir");
+    let mut delivery = Delivery::local(Some(&plain));
+    delivery.preset = Some(json!(FORGED));
+    let seen = deliver(delivery).await;
+    assert!(seen.result.is_ok());
+    assert_eq!(seen.path, unresolved());
+    assert_eq!(seen.published, None);
 }
 
 /// Row 1: a hub cwd inside the primary checkout answers the primary row's own spelling.
@@ -546,6 +587,7 @@ async fn non_string_metadata_path_is_ignored() {
         Some(SeenPath {
             metadata: Some(json!(5)),
             data: None,
+            private: None,
         })
     );
 }
