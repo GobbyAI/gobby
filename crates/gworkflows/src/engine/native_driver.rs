@@ -60,6 +60,10 @@ pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
 use prepared_event::{checkout_git, checkout_output, checkout_revision, prepare_event};
 pub use rule_helpers::{InlineMcpDelivery, RuleHelpers};
 
+/// The private event metadata key a successful pass leaves the project path it resolved under,
+/// for the hook door's queued rule calls, which read and remove it.
+pub const RESOLVED_PROJECT_PATH: &str = "_resolved_project_path";
+
 /// What a lifecycle sees of one admitted event.
 pub struct LifecycleContext<'a> {
     pub event: &'a HookEvent,
@@ -441,7 +445,11 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         } = input;
         // Dropped with this future: on completion, error, the caller's deadline or cancel.
         let _release = Release(admission);
-        let event: &HookEvent = event;
+        // Only this pass publishes the resolved path: one already in the event is dropped
+        // before any rule, receipt or log sees it.
+        let live = event;
+        live.metadata.remove(RESOLVED_PROJECT_PATH);
+        let event: &HookEvent = live;
         let started = Instant::now();
         // Same-session FIFO: tokio's mutex queues waiters in order; the guard drops on cancel.
         let slot = session_id.map(|id| self.slot(id));
@@ -481,6 +489,9 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let can_rewrite_input = event.source == SessionSource::Claude;
         let is_spawned_agent = python_truthy(snapshot.get("is_spawned_agent"));
         let config = (self.rule_config)();
+        if let Some(budget) = budget {
+            budget.reserve(config.blocking_call_reserve);
+        }
         let local_checkout = LocalCheckout::default();
         let mut node_checkout = DeliveryNode(match checkout_origin {
             EpochScope::Local => None,
@@ -511,6 +522,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         )
         .await?;
         let inline_path = resolved_path.helper.clone();
+        let published = resolved_path.helper.clone();
         let commands = self.command_host.as_ref().and_then(|host| {
             Some(host.scope(
                 event,
@@ -692,6 +704,10 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             Outcome::Block => entry.block += 1,
         }
         drop(counts);
+        if let Some(path) = published {
+            live.metadata
+                .insert(RESOLVED_PROJECT_PATH.to_owned(), Value::String(path));
+        }
         Ok(outcome)
     }
 }

@@ -12,6 +12,7 @@ use gobby_workflows::engine::driver::{
     BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
     SessionBinding,
 };
+use gobby_workflows::engine::native_driver::RESOLVED_PROJECT_PATH;
 use gobby_workflows::engine::pass::Outcome;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse};
@@ -20,6 +21,7 @@ use uuid::Uuid;
 
 use super::super::{Held, failed_pass};
 use super::Lanes;
+use super::queued_calls::QueuedPass;
 
 /// One delivery's rule driver, over the rule pass bound to it. It owns the time the delivery's
 /// blocking effects share.
@@ -169,6 +171,8 @@ impl RuleDriver for DoorRuleDriver<'_> {
                 session_queries,
             } = input;
             Ok(if self.bypassed(event, session_id).await {
+                // No pass ran, so no path was resolved: one the event carries is forged.
+                event.metadata.remove(RESOLVED_PROJECT_PATH);
                 decided(HookResponse::default())
             } else {
                 let session_binding = match session_binding {
@@ -178,6 +182,7 @@ impl RuleDriver for DoorRuleDriver<'_> {
                     }),
                     None => None,
                 };
+                let caller = session_binding.clone();
                 let evaluated = self
                     .inner
                     .evaluate_within(
@@ -200,6 +205,22 @@ impl RuleDriver for DoorRuleDriver<'_> {
                         Some(&self.budget),
                     )
                     .await;
+                // A pass that failed dispatches nothing; one that ran dispatches its own queue.
+                let queue = QueuedPass {
+                    pool: &self.lanes.handles.pool,
+                    tools: &self.lanes.handles.tools,
+                    recovery: &self.lanes.handles.recovery,
+                    budget: &self.budget,
+                    session_id,
+                    binding: caller,
+                    project,
+                    checkout_origin,
+                    deadline,
+                };
+                let evaluated = match evaluated {
+                    Ok(outcome) => queue.run(event, outcome).await,
+                    Err(error) => Err(error),
+                };
                 match evaluated {
                     Ok(outcome) => outcome,
                     // `failed_pass` fails only to have a timeout retried.

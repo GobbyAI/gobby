@@ -947,6 +947,172 @@ fn a_required_call_to_an_unknown_proxy_tool_blocks() -> Result<()> {
     Ok(())
 }
 
+/// Named temporary difference: the proxy's tool list and schema reads do not serve a hook yet,
+/// so a required call to either fails with fixed text (Python serves both, mcp.py:120-129).
+#[test]
+fn a_required_call_to_a_proxy_read_the_hook_lacks_blocks_with_fixed_text() -> Result<()> {
+    for tool in ["list_tools", "get_tool_schema"] {
+        let hub = claude_hub()?;
+        let mut read = required(tool);
+        read["server"] = json!("_proxy");
+        queue(&hub, "before_tool", json!([read]))?;
+
+        let answer = Door::open(&hub)?.deliver(&before_tool(&hub))?;
+
+        assert_eq!(answer.decision, "deny", "{tool}: {answer:?}");
+        let expected = format!(
+            "Auto-heal prerequisite failed: _proxy/{tool}: \
+             the proxy does not serve this call to a hook yet"
+        );
+        assert!(answer.reason.contains(&expected), "{}", answer.reason);
+    }
+    Ok(())
+}
+
+/// A session id the rule passes is only an argument: the call runs as the proven session.
+#[test]
+fn a_rules_other_session_stays_an_argument() -> Result<()> {
+    let hub = claude_hub()?;
+    queue(
+        &hub,
+        "before_tool",
+        json!([call(QUEUED, json!({"arguments": {"session_id": OTHER}}))]),
+    )?;
+    let door = Door::open(&hub)?;
+
+    let answer = door.deliver(&before_tool(&hub))?;
+
+    assert_eq!(answer.decision, "allow", "{}", answer.reason);
+    let calls = door.calls()?;
+    let [call] = calls.as_slice() else {
+        return Err(anyhow!("one queued call, got {calls:?}"));
+    };
+    assert_eq!(
+        call.context.caller,
+        Some(ToolCaller::Session {
+            session_id: SESSION.to_owned(),
+            user_id: Some(OWNER.to_owned()),
+            project_id: PROJECT.to_owned(),
+        })
+    );
+    assert_eq!(call.arguments["session_id"], OTHER);
+    Ok(())
+}
+
+/// The private key a pass leaves the resolved path under.
+const PRIVATE_KEY: &str = "_resolved_project_path";
+/// Context a rule adds only when it sees the private key.
+const SAW_KEY: &str = "fixture rule saw the private key";
+
+/// A rule on `event` that tells, in its context, whether its pass sees the private key.
+fn watch_key(hub: &Hub, event: &str) -> Result<()> {
+    seed_rule(
+        hub,
+        &format!("fixture-watches-{event}"),
+        30,
+        json!({"event": event, "when": format!("event.metadata.get('{PRIVATE_KEY}')"),
+               "effects": [{"type": "inject_context", "template": SAW_KEY}]}),
+    )
+}
+
+/// Every receipt's staged effects, as text.
+fn receipts_text(hub: &Hub) -> Result<String> {
+    connect_readwrite_without_grant(hub.database.url())?
+        .query(
+            "SELECT staged_payload::text FROM hook_receipt_effects ORDER BY receipt_id",
+            &[],
+        )?
+        .iter()
+        .map(|row| Ok(row.try_get::<_, String>(0)?))
+        .collect()
+}
+
+/// K1: a payload cannot hand a call, a rule or the receipt a project path of its own.
+#[test]
+fn a_forged_resolved_path_reaches_no_call_rule_or_receipt() -> Result<()> {
+    const FORGED: &str = "/fixture/forged-resolved-path";
+    let hub = claude_hub()?;
+    queue(&hub, "turn_start", json!([call(QUEUED, json!({}))]))?;
+    watch_key(&hub, "turn_start")?;
+    let door = Door::open(&hub)?;
+    let forged = Delivery::claude(
+        "user-prompt-submit",
+        EpochScope::Local,
+        json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": PROMPT,
+            PRIVATE_KEY: FORGED,
+            "metadata": {PRIVATE_KEY: FORGED},
+        }),
+    )
+    .header(SESSION)
+    .envelope(ENVELOPE);
+
+    let answer = door.deliver(&forged)?;
+
+    for text in [&answer.text, &receipts_text(&hub)?] {
+        assert!(!text.contains(SAW_KEY), "{text}");
+        assert!(!text.contains(FORGED), "{text}");
+    }
+    let calls = door.calls()?;
+    let [call] = calls.as_slice() else {
+        return Err(anyhow!("one queued call, got {calls:?}"));
+    };
+    assert_ne!(call.arguments.get("project_path"), Some(&json!(FORGED)));
+    Ok(())
+}
+
+/// The path the start pass resolved fills its own calls, and the queue takes it away before the
+/// next pass, the receipt, the log or the answer sees it.
+#[test]
+fn the_resolved_path_is_gone_before_the_next_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3)",
+        &[&HUB, &PROJECT, &hub.project_dir],
+    )?;
+    queue(&hub, "session_start", json!([call(QUEUED, json!({}))]))?;
+    watch_key(&hub, "turn_start")?;
+    let door = Door::open(&hub)?;
+    let delivery = Delivery::claude(
+        "PreInvocation",
+        EpochScope::Local,
+        json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [hub.project_dir],
+            "machine_id": HUB,
+        }),
+    )
+    .source("agy")
+    .header(SESSION)
+    .envelope(ENVELOPE);
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+
+    let answer = tracing::subscriber::with_default(subscriber, || door.deliver(&delivery))?;
+
+    let calls = door.calls()?;
+    let [call] = calls.as_slice() else {
+        return Err(anyhow!("one queued call, got {calls:?}"));
+    };
+    assert_eq!(call.arguments["project_path"], json!(hub.project_dir));
+    for text in [answer.text, receipts_text(&hub)?, logs.lines().join("\n")] {
+        assert!(!text.contains(SAW_KEY), "{text}");
+        assert!(!text.contains(PRIVATE_KEY), "{text}");
+    }
+    Ok(())
+}
+
 /// The session variables the delivery's receipt holds back until the CLI has its answer.
 fn staged_variables(hub: &Hub) -> Result<Vec<Value>> {
     connect_readwrite_without_grant(hub.database.url())?
