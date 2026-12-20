@@ -45,6 +45,8 @@ mod stop_refusal;
 #[path = "driver_hub/stop_wait.rs"]
 mod stop_wait;
 mod support;
+#[path = "driver_hub/tool_error_replay.rs"]
+mod tool_error_replay;
 #[path = "driver_hub/unclaimed_work.rs"]
 mod unclaimed_work;
 

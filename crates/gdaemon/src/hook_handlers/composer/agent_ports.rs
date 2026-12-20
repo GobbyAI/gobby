@@ -180,7 +180,7 @@ impl AgentSessionEffects for NativeAgent<'_> {
                         .map_err(|_| unavailable())?;
                 }
                 EnsureNativeSubagent => {
-                    count_inherited_tty_subagent(self.pool, session.id)
+                    count_inherited_tty_subagent(self.pool, session.id, None)
                         .await
                         .map_err(|_| unavailable())?;
                 }

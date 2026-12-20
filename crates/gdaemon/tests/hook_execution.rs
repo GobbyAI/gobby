@@ -114,6 +114,7 @@ mod lanes {
     mod stop;
     mod tool;
     mod tool_attribution;
+    mod tool_replay;
     mod turns;
     pub(super) mod webhooks;
     mod worker_handoff;
