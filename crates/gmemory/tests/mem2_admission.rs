@@ -461,16 +461,122 @@ mod managed_browser_reads_as_python {
         );
     }
 
+    const HIDDEN_MEMORY: &str = "00000000-0000-4000-8000-000000000005";
+    const NEWER_OWN_MEMORY: &str = "00000000-0000-4000-8000-000000000006";
+    /// `own` gains a newer active memory and a soft-deleted one; `stale`, its neighbor in the
+    /// same project, is mentioned only by the soft-deleted memory.
+    const BACKING_SEED: &str = "MATCH (own:_Entity {entity_key: 'own'})
+        CREATE
+        (stale:_Entity {entity_key: 'stale', name: 'Stale entity', project_id: '00000000-0000-4000-8000-0000000000a1', is_global: false, updated_at: 5}),
+        (hidden:Memory {memory_id: '00000000-0000-4000-8000-000000000005', project_id: '00000000-0000-4000-8000-0000000000a1', is_global: false}),
+        (newer:Memory {memory_id: '00000000-0000-4000-8000-000000000006', project_id: '00000000-0000-4000-8000-0000000000a1', is_global: false}),
+        (stale)-[:MENTIONED_IN]->(hidden),
+        (own)-[:MENTIONED_IN]->(hidden),
+        (own)-[:MENTIONED_IN]->(newer),
+        (own)-[:RELATED_TO {updated_at: 5}]->(stale)";
+
+    /// The module fixture plus `BACKING_SEED` and its memory rows. The soft-deleted memory
+    /// is the most recently updated, so only the active-row check keeps it off the cards.
+    async fn backing_fixture() -> Fixture {
+        let mut fixture = fixture().await;
+        fixture
+            ._graph
+            .client
+            .query(BACKING_SEED, None)
+            .expect("seed the stale neighbor and own's extra backing");
+        fixture
+            .context
+            .serve_pool()
+            .expect("fixture pool")
+            .get()
+            .await
+            .expect("fixture connection")
+            .batch_execute(&format!(
+                "INSERT INTO memories (id, project_id, content, is_global, updated_at, deleted_at) VALUES
+                     ('{HIDDEN_MEMORY}', '{PROJECT}', 'Hidden memory', false, '2026-03-01 00:00:00Z', '2026-03-02 00:00:00Z'),
+                     ('{NEWER_OWN_MEMORY}', '{PROJECT}', 'Newer own\n  memory', false, '2026-02-01 00:00:00Z', NULL);"
+            ))
+            .await
+            .expect("back own and stale");
+        fixture
+    }
+
+    /// The card fields of the entity with `key` among `rows`.
+    fn card(rows: &Value, key: &str) -> (Value, Value) {
+        let row = rows
+            .as_array()
+            .expect("graph rows")
+            .iter()
+            .find(|row| row["entity_key"] == key)
+            .unwrap_or_else(|| panic!("no {key} entity in {rows}"));
+        (row["memory_count"].clone(), row["memory_preview"].clone())
+    }
+
+    /// With a selector, neighbors keep the center's own and global targets and drop the
+    /// foreign target and the one backed only by a soft-deleted memory, as Python's
+    /// post-query active-backing filter does below the 50-row window.
+    #[tokio::test]
+    async fn neighbors_with_selector_keep_own_and_global_targets() {
+        let fixture = backing_fixture().await;
+        let path = format!("/api/memories/graph/entities/own/neighbors?project_id={PROJECT}");
+        let neighbors = as_operator(&fixture.router, &path).await;
+        assert_eq!(
+            keys(&neighbors["entities"], "entity_key"),
+            ["own", "shared"]
+        );
+        let edges: Vec<_> = neighbors["relationships"]
+            .as_array()
+            .expect("neighbor relationships")
+            .iter()
+            .map(|row| (row["source_key"].clone(), row["target_key"].clone()))
+            .collect();
+        assert_eq!(edges, [(json!("own"), json!("shared"))]);
+        assert_eq!(
+            card(&neighbors["entities"], "own"),
+            (json!(2), json!("Newer own memory"))
+        );
+        assert_eq!(
+            card(&neighbors["entities"], "shared"),
+            (json!(1), json!("Global memory"))
+        );
+    }
+
+    /// An entity card counts only distinct active backing memories and previews the most
+    /// recently updated active one.
+    #[tokio::test]
+    async fn entity_cards_count_active_backing_and_preview_latest() {
+        let fixture = backing_fixture().await;
+        let path = format!("{ENTITIES}?project_id={PROJECT}");
+        let entities = as_operator(&fixture.router, &path).await;
+        assert_eq!(keys(&entities["entities"], "entity_key"), ["own"]);
+        assert_eq!(
+            card(&entities["entities"], "own"),
+            (json!(2), json!("Newer own memory"))
+        );
+    }
+
     #[tokio::test]
     async fn graph_with_own_selector_reads_as_operator() {
         let fixture = fixture().await;
-        as_operator(&fixture.router, &format!("{GRAPH}?project_id={PROJECT}")).await;
+        let graph = as_operator(&fixture.router, &format!("{GRAPH}?project_id={PROJECT}")).await;
+        let ids = keys(&graph["memories"], "id");
+        assert!(ids.contains(&OWN_MEMORY.to_owned()), "{graph}");
+        assert!(!ids.contains(&FOREIGN_MEMORY.to_owned()), "{graph}");
     }
 
     #[tokio::test]
     async fn counts_with_own_selector_read_as_operator() {
         let fixture = fixture().await;
-        as_operator(&fixture.router, &format!("{COUNTS}?project_id={PROJECT}")).await;
+        let counts = as_operator(&fixture.router, &format!("{COUNTS}?project_id={PROJECT}")).await;
+        assert_eq!(
+            (
+                &counts["total_nodes"],
+                &counts["memory_nodes"],
+                &counts["entity_nodes"]
+            ),
+            (&json!(2), &json!(1), &json!(1)),
+            "only the project's entity and memory are counted: {counts}"
+        );
     }
 
     #[tokio::test]
@@ -484,11 +590,16 @@ mod managed_browser_reads_as_python {
     #[tokio::test]
     async fn neighbors_with_own_selector_read_as_operator() {
         let fixture = fixture().await;
-        as_operator(
+        let neighbors = as_operator(
             &fixture.router,
             &format!("{NEIGHBORS}?project_id={PROJECT}"),
         )
         .await;
+        assert_eq!(
+            neighbors,
+            json!({"entities": [], "relationships": []}),
+            "a project selector does not reach the global center"
+        );
     }
 
     /// The memory browser scope serves a managed browser the five reads with its selectors,
@@ -677,13 +788,23 @@ mod managed_browser_reads_as_python {
             }),
         );
         let router = graph_router(&context).await;
-        assert_read_gate(ENTITIES, gate_reads(&router, ENTITIES).await, false).await;
+        let answers = gate_reads(&router, ENTITIES).await;
+        assert_eq!(
+            [answers[1].0, answers[2].0],
+            [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED],
+            "the agent and the unauthenticated caller are refused"
+        );
+        assert_read_gate(ENTITIES, answers, false).await;
     }
 
     #[tokio::test]
     async fn counts_admit_an_agent_and_refuse_other_classes() {
         let fixture = fixture().await;
         let answers = gate_reads(&fixture.router, COUNTS).await;
+        assert_eq!(
+            answers[1].1["total_nodes"], 8,
+            "the agent reads the unfiltered counts"
+        );
         assert_read_gate(COUNTS, answers, true).await;
     }
 

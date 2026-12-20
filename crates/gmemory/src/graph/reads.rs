@@ -488,3 +488,7 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|_| ReadError::Failed(GraphQueryError::Unavailable))?
 }
+
+#[cfg(test)]
+#[path = "reads/tests.rs"]
+mod tests;

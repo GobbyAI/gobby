@@ -953,6 +953,20 @@ mod cutover {
             )
         );
         assert_eq!(effects, Effects::default());
+        // A repeated selector naming its own project and then another is still a mismatch.
+        let repeated_selector =
+            format!("{RECORDS}?project_id={PROJECT}&project_id={FOREIGN_PROJECT}");
+        let (status, reply, effects) = harness
+            .send_as(&door, Method::GET, &repeated_selector, &cookie, None)
+            .await;
+        assert_eq!(
+            (status, reply),
+            (
+                StatusCode::FORBIDDEN,
+                json!({"error": "Browser project mismatch"})
+            )
+        );
+        assert_eq!(effects, Effects::default());
         assert_eq!(harness.rows().await, rows, "no refused request wrote");
 
         // A managed browser naming no project reads every project's records, natively.
