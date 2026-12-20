@@ -1,8 +1,7 @@
 //! `/api/comms/webhooks/{channel_name}` answers as Python's routes do
 //! (`src/gobby/servers/routes/communications.py`, `receive_webhook` and `verify_webhook`),
 //! refuses an unauthenticated webhook before its adapter sees it, and bounds what a stranger
-//! can make it do. The adapters and the sink are fakes; the signatures are real. The route
-//! reads no database.
+//! can make it do. The route reads no database. The Slack round trip also uses the real adapter.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -24,6 +23,7 @@ use gobby_comms::adapter::{
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::{InboundSink, SinkError};
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
+use gobby_comms::slack::SlackAdapter;
 use gobby_comms::teams_webhook::TeamsKeySource;
 use gobby_comms::webhook_ingress::{
     BASE_URL_KEY, MALFORMED_PAYLOAD, MANAGER_UNAVAILABLE, MAX_BODY_KEY, MAX_VERIFICATIONS_KEY,
@@ -163,6 +163,7 @@ fn message(content_type: &str, content: &str) -> InboundMessage {
 #[derive(Default)]
 struct FakeSink {
     batches: Mutex<Vec<(String, usize)>>,
+    received: Mutex<Vec<InboundMessage>>,
     /// How many messages the sink answers; the batch itself when unset.
     answers: Mutex<Option<usize>>,
     fails: AtomicBool,
@@ -181,6 +182,10 @@ impl InboundSink for FakeSink {
                 .lock()
                 .expect("the batches")
                 .push((channel_name.to_owned(), messages.len()));
+            self.received
+                .lock()
+                .expect("received messages")
+                .extend_from_slice(&messages);
             let gate = self.gate.lock().expect("the gate").clone();
             if let Some(gate) = gate {
                 gate.notified().await;
@@ -352,6 +357,15 @@ impl Harness {
     }
 
     fn build(settings: &[(&str, Value)], keys: Keys, clock: Clock) -> Self {
+        Self::build_with_slack(settings, keys, clock, None)
+    }
+
+    fn build_with_slack(
+        settings: &[(&str, Value)],
+        keys: Keys,
+        clock: Clock,
+        slack: Option<SlackAdapter>,
+    ) -> Self {
         let adapter = Arc::new(FakeAdapter::default());
         let channel = |kind: &str, secret: Option<&str>, config: Value| {
             let config = ChannelConfig {
@@ -379,6 +393,9 @@ impl Harness {
             channel("gobby_chat", Some("any"), json!({})),
             channel("unheard_of", Some("any"), json!({})),
         ]);
+        if let Some(slack) = slack {
+            channels.get_mut("slack").expect("Slack channel").adapter = Arc::new(slack);
+        }
         for (name, secret) in [
             ("unresolved", "$secret:missing"),
             ("isn't", "$secret:missing"),
@@ -442,6 +459,61 @@ impl Harness {
     async fn post(&self, channel: &str, headers: &Headers, body: impl Into<Body>) -> Result<Reply> {
         send(&self.router, post(channel, headers, body)?).await
     }
+}
+
+#[tokio::test]
+async fn real_slack_adapter_flows_through_verified_ingress() -> Result<()> {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/slack_inbound.json"))?;
+    let challenge = fixture["challenge"]["payload"].to_string();
+    let event = fixture["metadata_collision"]["payload"].to_string();
+    let h = Harness::build_with_slack(&[], Keys::default(), slack_time, Some(SlackAdapter::new()));
+
+    for body in [&challenge, &event] {
+        assert_unverified(&h.post("slack", &vec![], body.clone()).await?, "slack");
+    }
+    assert!(h.batches().is_empty());
+
+    let reply = h
+        .post("slack", &slack_headers(&challenge), challenge)
+        .await?;
+    assert_eq!(reply.status, StatusCode::OK, "verified Slack challenge");
+    assert_eq!(reply.content_type, "text/plain; charset=utf-8");
+    assert_eq!(reply.text, "fixture-challenge");
+    assert!(h.batches().is_empty());
+
+    let reply = h.post("slack", &slack_headers(&event), event).await?;
+    assert_stored(&reply, 1);
+    let reply = h.post("slack", &slack_headers("{"), "{").await?;
+    assert_detail(&reply, StatusCode::BAD_REQUEST, MALFORMED_PAYLOAD);
+    assert_eq!(h.batches(), vec![("slack".to_owned(), 1)]);
+
+    let rows = h.sink.received.lock().expect("received messages");
+    let [row] = rows.as_slice() else {
+        anyhow::bail!("expected one delivered Slack event")
+    };
+    assert_eq!(row.platform_destination, "C12345");
+    assert_eq!(row.platform_thread_id.as_deref(), Some("thread.789"));
+    assert_eq!(
+        row.sender.as_ref().context("Slack actor")?.platform_user_id,
+        "U12345"
+    );
+    assert_eq!(row.metadata["team_id"], "T_INSTALL");
+    assert_eq!(row.metadata["api_app_id"], "A_INSTALL");
+    assert!(row.attachments.is_empty());
+    for key in [
+        "files",
+        "attachments",
+        "callback_session_id",
+        "callback_decision_id",
+        "session_route",
+        "platform_destination",
+    ] {
+        assert!(!row.metadata.contains_key(key), "unexpected key {key}");
+    }
+    let metadata = serde_json::to_string(&row.metadata)?;
+    assert!(!metadata.contains("fixture-private"));
+    assert!(!metadata.contains("fixture-nested-forged-session"));
+    Ok(())
 }
 
 fn epoch(revision: i64, settings: &[(&str, Value)]) -> ConfigEpoch {
