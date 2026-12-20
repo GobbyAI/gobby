@@ -345,6 +345,84 @@ fn an_owned_before_agent_through_the_real_door_runs_the_live_agent_turn() -> Res
     Ok(())
 }
 
+/// A spawned session on its first turn, whose installed agent definition carries a preamble.
+fn spawned_first_turn(hub: &Hub) -> Result<()> {
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "UPDATE sessions SET turn_count = 0 WHERE id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[
+            &SESSION,
+            &json!({"is_spawned_agent": true, "_agent_type": "fixture-agent"}).to_string(),
+        ],
+    )?;
+    let body = json!({
+        "name": "fixture-agent",
+        "prompts": {"agent": "Synthetic role preamble"},
+        "workflows": {"rule_selectors": {}}
+    });
+    admin.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), $1::text::uuid, 'fixture-agent', $2::text::jsonb, true)",
+        &[&PROJECT, &body.to_string()],
+    )?;
+    Ok(())
+}
+
+/// A BeforeAgent pass that stages the first-turn marker the native handler also stages, beside
+/// a key only it stages.
+fn staging_not_injected() -> Result<DriverOutcome, DriverError> {
+    Ok(DriverOutcome {
+        staged_effects: StagedEffects {
+            session_variables: Some(json!({"_agent_context_injected": false, "rule_only": 1})),
+            ..StagedEffects::default()
+        },
+        ..decided(HookResponse::default())
+    })
+}
+
+/// The door's rule pass and the native BeforeAgent stage the same key. The dispatcher merges the
+/// rule pass's effects first and the handler's last (_agent.py:373-377), so the handler's value
+/// wins and the rule pass's other key stays in the handback.
+#[test]
+fn a_door_handlers_staged_effects_win_over_the_rule_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    spawned_first_turn(&hub)?;
+    let session = chat_session("claude")?;
+    let answered = evaluate(
+        &door_port(&hub, staging_not_injected)?,
+        &session,
+        LifecycleEvent::BeforeAgent,
+        Map::from_iter([("prompt".to_owned(), json!("hello"))]),
+        soon(),
+    )?;
+    let staged = answered
+        .prompt_delivery
+        .as_ref()
+        .and_then(PromptDelivery::pending)
+        .map(|pending| pending.staged.clone())
+        .ok_or_else(|| {
+            anyhow!("the allowed BeforeAgent's staged effects come back as a delivery")
+        })?;
+    let variables = staged.get("session_variables");
+    assert_eq!(
+        variables.and_then(|variables| variables.get("_agent_context_injected")),
+        Some(&json!(true)),
+        "the handler's value wins: {staged:?}"
+    );
+    assert_eq!(
+        variables.and_then(|variables| variables.get("rule_only")),
+        Some(&json!(1)),
+        "the rule pass's own key stays: {staged:?}"
+    );
+    Ok(())
+}
+
 /// A4b: an event web chat does not own for the provider dispatches nothing and answers no
 /// decision (LifecycleEvent::is_owned_by_web_chat; AGY's own hook ingress owns them). Cases:
 /// AGY SessionStart and AGY BeforeTool.

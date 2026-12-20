@@ -554,7 +554,7 @@ async fn route_unsettled(
     let admitted_identity =
         (start && !event.session_id.is_empty()).then(|| (event.source, event.session_id.clone()));
     let handled = if handler_first {
-        let response = match invoke_handler(ports.handlers, event).await {
+        let mut response = match invoke_handler(ports.handlers, event).await {
             Ok(response) => response,
             Err(error) => return Ok((handler_failure(error, start)?, None)),
         };
@@ -562,6 +562,11 @@ async fn route_unsettled(
             && (matches!(response.decision, HookDecision::Block | HookDecision::Deny)
                 || session_id(event).is_none())
         {
+            // A refused or unbound start ships nothing its handler staged; only Grok's pending
+            // owner keeps the key (see the merge below).
+            if event.source != SessionSource::Grok {
+                take_handler_staged_effects(&mut response)?;
+            }
             let response = complete_response(ports, event, response, None, true, true).await?;
             return Ok((response, None));
         }
@@ -593,6 +598,7 @@ async fn route_unsettled(
     let RuleEvaluation {
         response: rule,
         session_id,
+        admitted_session,
         mut staged_effects,
         has_eager_changes,
     } = evaluate_rules(
@@ -628,12 +634,12 @@ async fn route_unsettled(
     // The startup pass staged first; the delivery's own effects win. A replay hands its
     // startup effects on instead, since it has no receipt of its own. `startup` keeps them
     // until the receipt is prepared.
-    let staged_effects = if replay {
+    let mut staged_effects = if replay {
         staged_effects
     } else {
         startup.merge(&staged_effects)
     };
-    let has_staged_effects = staged_effects != StagedEffects::default();
+    let mut has_staged_effects = staged_effects != StagedEffects::default();
     let carried = !replay && matches!(effect, RoutedEffect::Carried);
     if receipt.is_none() && (has_eager_changes || (has_staged_effects && !carried)) {
         return Err(DispatchError::Rule(DriverError::SeamUnavailable));
@@ -661,6 +667,28 @@ async fn route_unsettled(
             },
         }
     };
+    // _agent.py:373-377: an allowed handler's own staged effects ship with the delivery's,
+    // after them so the handler's keys win, under the same receipt and carry rules. Grok's
+    // pending owner stashes and flushes its own in `complete_response`, so a Grok delivery keeps
+    // the key; every other delivery consumes it, so it is never exported.
+    if event.source != SessionSource::Grok {
+        let handler = take_handler_staged_effects(&mut response)?;
+        if !preserve_original
+            && response.decision == HookDecision::Allow
+            && handler != StagedEffects::default()
+            && let Some(session) = admitted_session
+        {
+            owned_by(&handler, session)?;
+            if receipt.is_none() && !carried {
+                return Err(DispatchError::Rule(DriverError::SeamUnavailable));
+            }
+            staged_effects = staged_effects.merge(&handler);
+            has_staged_effects = true;
+            if carried {
+                *startup = staged_effects.clone();
+            }
+        }
+    }
 
     if let RoutedEffect::PostCompact(verified) = effect
         && !preserve_original
@@ -720,6 +748,47 @@ fn take_startup_staged_effects(event: &mut HookEvent) -> Result<StagedEffects, D
         .map_err(|_| DispatchError::Rule(DriverError::InputUnavailable))
 }
 
+/// The response metadata key a native handler stages its own effects under
+/// (receipt_effects.py:15 `STAGED_EFFECTS_FIELD`).
+const HANDLER_STAGED_EFFECTS: &str = "_gobby_staged_effects";
+
+/// Take a handler's staged effects off its response. A value that does not read as staged
+/// effects refuses the delivery rather than losing them.
+fn take_handler_staged_effects(
+    response: &mut HookResponse,
+) -> Result<StagedEffects, DispatchError> {
+    response
+        .metadata
+        .remove(HANDLER_STAGED_EFFECTS)
+        .map(serde_json::from_value)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|_| DispatchError::Rule(DriverError::InputUnavailable))
+}
+
+/// Refuse handler effects that name a session other than the one the delivery bound, so a
+/// merge never re-owns the delivery's set. A nested startup context's owner counts too, as at
+/// settlement (receipt_settlement.rs `acknowledge_locked`).
+fn owned_by(effects: &StagedEffects, session: Uuid) -> Result<(), DispatchError> {
+    let bound = json!(session.to_string());
+    let startup = effects
+        .startup_context
+        .as_ref()
+        .and_then(|context| context.get("session_id"));
+    let foreign = [
+        effects.session_id.as_ref(),
+        effects.pending_message_session_id.as_ref(),
+        startup,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|owner| *owner != bound);
+    if foreign {
+        return Err(DispatchError::Rule(DriverError::InputUnavailable));
+    }
+    Ok(())
+}
+
 fn receipt_request<'a>(
     event: &HookEvent,
     response: &HookResponse,
@@ -761,6 +830,9 @@ fn session_id(event: &HookEvent) -> Option<&str> {
 struct RuleEvaluation {
     response: HookResponse,
     session_id: Option<Uuid>,
+    /// The session the rule driver kept. A driver that runs the pass for no session (the door's
+    /// admission) clears the event's binding; only a kept session owns handler effects.
+    admitted_session: Option<Uuid>,
     staged_effects: StagedEffects,
     has_eager_changes: bool,
 }
@@ -805,9 +877,11 @@ async fn evaluate_rules(
         }
         Err(error) => return Err(DispatchError::Rule(error)),
     };
+    let kept = self::session_id(event).and_then(|id| id.parse::<Uuid>().ok());
     Ok(RuleEvaluation {
         response: outcome.response,
         session_id,
+        admitted_session: session_id.filter(|session| kept == Some(*session)),
         staged_effects: outcome.staged_effects,
         // The bound native driver already persists eager changes.
         has_eager_changes: !outcome.eager_changes.is_empty(),

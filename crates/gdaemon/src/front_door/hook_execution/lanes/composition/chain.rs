@@ -344,10 +344,13 @@ impl RuleDriver for HeldEffects<'_> {
             if live {
                 let mut pass = self.live.lock().unwrap_or_else(PoisonError::into_inner);
                 pass.session = session;
-                let staged = std::mem::take(&mut outcome.staged_effects);
-                // Effects of a pass that ran for no session belong to nobody.
+                // Effects of a pass that ran for no session belong to nobody. A bound pass's stay
+                // in the outcome, so the dispatcher merges them once, before the handler's; the
+                // copy only tells a failing handler that the pass staged.
                 if session.is_some() {
-                    pass.staged = staged;
+                    pass.staged = outcome.staged_effects.clone();
+                } else {
+                    outcome.staged_effects = StagedEffects::default();
                 }
                 // The native driver has already written these.
                 outcome.eager_changes.clear();
@@ -626,8 +629,9 @@ impl Lanes {
         let session = receipt_session(pass.session, deferral.started(), &carried)?;
         Ok(Dispatched {
             response,
-            // The startup pass staged first; the delivery's own effects win.
-            staged: carried.merge(&pass.staged),
+            // The dispatcher hands out the startup pass's effects, then the rule pass's, then the
+            // handler's, each winning over the last.
+            staged: carried,
             session,
             exported: pass.exported,
         })

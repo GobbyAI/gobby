@@ -93,6 +93,9 @@ struct Script {
     startup_staged: Option<Value>,
     /// The delivery's own rule pass stages these.
     rule_staged: StagedEffects,
+    /// The rule driver runs the pass for no session, clearing the event's binding as the door's
+    /// admission does for a session it does not admit.
+    rule_unbinds: bool,
     /// What the activation leaves as the startup pass's staged effects on a non-prompt event.
     held_startup_staged: Option<Value>,
     /// The post-activation step answers this.
@@ -131,6 +134,7 @@ impl Script {
             activate_deferred: false,
             startup_staged: None,
             rule_staged: StagedEffects::default(),
+            rule_unbinds: false,
             held_startup_staged: None,
             post_activation_response: None,
             activation_error: None,
@@ -484,6 +488,9 @@ impl RuleDriver for Script {
                     .tool_classes
                     .is_operator_tool(Some("synthetic_other_tool"))
             );
+            if self.rule_unbinds {
+                input.event.metadata.remove("_platform_session_id");
+            }
             if let Some(rule) = &self.recorded_rule {
                 return Ok(rule.evaluate(input).await);
             }
@@ -1273,6 +1280,7 @@ impl ProjectReads for Script {
 }
 
 mod corpus;
+mod handler_effects;
 mod replay;
 mod scope;
 
