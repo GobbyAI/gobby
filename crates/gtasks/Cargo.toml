@@ -21,7 +21,9 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 gobby-core = { path = "../gcore", features = ["daemon-git", "postgres-pool", "route-family", "search"] }
+gobby-plans = { path = "../gplans" }
 gobby-templates = { path = "../gtpl" }
+postgres = "0.19"
 regex = "1"
 schemars = "1.2"
 serde = "1"
@@ -125,3 +127,7 @@ path = "tests/landing_freeze.rs"
 [[test]]
 name = "landing_freeze_tool"
 path = "tests/landing_freeze_tool.rs"
+
+[[test]]
+name = "plan_file_route"
+path = "tests/plan_file_route.rs"
