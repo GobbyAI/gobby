@@ -1134,7 +1134,13 @@ mod driver_port {
         budget.extend(Duration::from_secs(600));
         let deadline = soon();
         deliver_through(&driver, project, deadline, Some(&budget)).await;
-        assert_eq!(asked.lock().unwrap().pop(), Some(deadline));
+        let capped = budget.instant(deadline);
+        assert!(capped < deadline);
+        // The driver reads the default rule config: the deadline side wins, less its reserve.
+        let reserve =
+            gobby_workflows::engine::eval_context::RuleConfig::default().blocking_call_reserve;
+        assert_eq!(capped, deadline - reserve);
+        assert_eq!(asked.lock().unwrap().pop(), Some(capped));
     }
 
     /// hooks.py:306-313: the wait for the session's turn spends none of the budget.
