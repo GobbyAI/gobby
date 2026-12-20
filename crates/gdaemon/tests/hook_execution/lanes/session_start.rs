@@ -7,9 +7,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
+use gobby_core::admission::{PeerClaimant, ProcessStart, VerifiedSocketPeer};
+use gobby_core::capability_signing_key::ensure_capability_signing_key;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::process_identity::table::process_facts;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{HookBroadcast, LaneOverrides, WebhookPorts};
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
@@ -25,8 +28,8 @@ use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookRespons
 use serde_json::{Value, json};
 
 use crate::hook_execution::{
-    Delivery, ENVELOPE, EXTERNAL, HUB, Hub, OWNER, PROJECT, Parts, Prepared, Receipts, SESSION,
-    binding, claude_render_for, decided, hub_tool_call, no_receipt, prepared, run,
+    Delivery, ENVELOPE, EXTERNAL, HUB, Hub, LIVE, OWNER, PROJECT, Parts, Prepared, Receipts,
+    SESSION, binding, claude_render_for, decided, hub_tool_call, no_receipt, prepared, run,
 };
 
 const DEFERRED: &str = "_help_deferred_activation";
@@ -689,5 +692,264 @@ fn a_foreign_machine_session_is_not_started() -> Result<()> {
         "no receipt carries a startup effect"
     );
     assert_eq!(door.deferred()?, json!(true), "the start stays deferred");
+    Ok(())
+}
+
+// HOOK-3 seam (iii), #27011: the verdict session and the receipt session of a live tool
+// decision whose deferred start ends the delivery. Python settles the receipt on the session
+// (hook_manager.py:484-486) and returns the start's answer before it marks the delivery
+// evaluated (:488-506, :759-760), so a non-denial answer retries as `no_verdict` and settles no
+// claim (hooks.py:594-603); a denial is final (:618-619). A tool decision reaches the deferred
+// start only through a session registered on that delivery (session_lookup.py:771,
+// preparation.rs registration): help deferral fires for prompts only.
+
+/// A Claude thread no stored session names, so the tool call registers one.
+const FRESH: &str = "d4e5f607-1829-4a3b-8c4d-5e6f708192a3";
+/// The hook process a claimed delivery's socket peer reports.
+const HOOK_PID: u32 = 918_273_645;
+
+/// A door over a hub that stores no session for `FRESH`.
+fn fresh_door() -> Result<Door> {
+    Ok(Door {
+        hub: Hub::new(Some(HUB))?,
+        hooks: Hooks::default(),
+    })
+}
+
+/// A live tool decision for `FRESH`, sent with no session header, answered within `deadline`.
+fn fresh_tool(hub: &Hub, deadline: Instant) -> Delivery {
+    let mut input = hub_tool_call(&hub.project_dir);
+    input["session_id"] = json!(FRESH);
+    input["source_event_id"] = json!(format!("live-{LIVE}"));
+    Delivery::claude("pre-tool-use", EpochScope::Local, input)
+        .live(LIVE)
+        .deadline(deadline)
+}
+
+/// This test's own process as the CLI that started `FRESH`: its startup pin, the context its
+/// hook reports, the hub's API key and the socket peer the kernel proved, and a signing key, so a
+/// settled claim mints its credential (session_claim.rs:74-84, cli_claim.rs:240-242).
+fn claimed(hub: &Hub, delivery: Delivery) -> Result<Delivery> {
+    let pid = std::process::id();
+    let born = process_facts(pid)
+        .ok_or_else(|| anyhow!("process {pid} is unreadable"))?
+        .birth
+        .created_at;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO session_startup_marks (machine_id, source, external_id, cli_pid, cli_create_time)
+         VALUES ($1::text::uuid, 'claude', $2, $3, $4)",
+        &[&HUB, &FRESH, &i32::try_from(pid)?, &born],
+    )?;
+    ensure_capability_signing_key(&hub.home)?;
+    let start = ProcessStart::from_unix_micros((born * 1_000_000.0).round() as i64);
+    let mut delivery = delivery.hub_key().peer(Some(VerifiedSocketPeer::new(
+        HOOK_PID,
+        start,
+        Some(PeerClaimant::Cli {
+            parent_pid: pid,
+            cli_pid: pid,
+            start,
+        }),
+    )));
+    delivery.input["terminal_context"] = json!({"parent_pid": pid, "parent_create_time": born});
+    Ok(delivery)
+}
+
+/// The session the delivery registered for `FRESH`.
+fn registered(hub: &Hub) -> Result<String> {
+    let row = connect_readwrite_without_grant(hub.database.url())?.query_one(
+        "SELECT id::text FROM sessions WHERE external_id = $1",
+        &[&FRESH],
+    )?;
+    Ok(row.get(0))
+}
+
+/// Each receipt's session and the delivery it names.
+fn receipt_names(receipts: &Receipts) -> Vec<(String, String)> {
+    receipts
+        .seen()
+        .into_iter()
+        .map(|receipt| (receipt.session_id, receipt.envelope_id))
+        .collect()
+}
+
+/// The answer a start that ran out of budget gives the tool call: an allow, as a handler error.
+fn handler_error() -> serde_json::Map<String, Value> {
+    claude_render_for(
+        "pre-tool-use",
+        HookResponse {
+            reason: Some("Handler error: DeadlineExceeded".to_owned()),
+            ..HookResponse::default()
+        },
+    )
+}
+
+/// The tool call's answer without its receipt.
+fn bare(outcome: &Outcome) -> Option<serde_json::Map<String, Value>> {
+    outcome.as_ref().ok().map(|answer| {
+        let mut response = answer.response.clone();
+        response.remove("_gobby_delivery_receipt");
+        response
+    })
+}
+
+/// Row 1 (RED: fails on the last assertion only). A start that ends a live tool decision gives
+/// it no verdict, and its one receipt still settles on the started session under the live id.
+#[test]
+fn deferred_start_gives_no_verdict_and_keeps_the_receipt_session() -> Result<()> {
+    let door = fresh_door()?;
+    let passes = Passes::new(marking, OnStart::Expires);
+    let receipts = Receipts::new(prepared);
+    let delivery = fresh_tool(&door.hub, Instant::now() + EXTENSION);
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+
+    assert_eq!(
+        passes.events(),
+        [HookEventType::SessionStart],
+        "a real start ran and ended the delivery; no tool pass ran"
+    );
+    assert_eq!(bare(&outcome), Some(handler_error()), "{outcome:?}");
+    let session = registered(&door.hub)?;
+    assert_eq!(
+        receipt_names(&receipts),
+        [(session, format!("live-{LIVE}"))],
+        "one receipt, on the started session, under the live id"
+    );
+    assert_eq!(
+        outcome.as_ref().ok().map(|answer| answer.evaluated),
+        Some(false),
+        "a start's answer is no verdict (hook_manager.py:488-506, :759-760)"
+    );
+    Ok(())
+}
+
+/// Row 2 (control, PASS in RED). A start that does not end the delivery leaves the tool call's
+/// own pass to run, and that pass is the verdict.
+#[test]
+fn a_live_pass_after_a_start_that_did_not_end_the_delivery_is_a_verdict() -> Result<()> {
+    let door = fresh_door()?;
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let delivery = fresh_tool(&door.hub, Instant::now() + HOOK);
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+
+    assert_eq!(
+        passes.events(),
+        [HookEventType::SessionStart, HookEventType::BeforeTool]
+    );
+    assert!(answered(&outcome), "{outcome:?}");
+    let session = registered(&door.hub)?;
+    assert_eq!(
+        receipt_names(&receipts),
+        [(session, format!("live-{LIVE}"))]
+    );
+    assert_eq!(
+        outcome.as_ref().ok().map(|answer| answer.evaluated),
+        Some(true)
+    );
+    Ok(())
+}
+
+/// Row 3 (RED on the adapter's `evaluated` only). A start that denies a live tool decision ends
+/// it without a verdict; the denial is final on the wire all the same, which
+/// hooks_ingress.rs `live_decision_answers_only_an_evaluated_verdict` guards, so it settles its
+/// claim (hooks.py:618-619; session_claim.rs `settles` through `encodes_denial`).
+#[test]
+fn a_denying_deferred_start_is_final_without_a_verdict() -> Result<()> {
+    let door = fresh_door()?;
+    let passes = Passes::new(blocking_start, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let delivery = claimed(&door.hub, fresh_tool(&door.hub, Instant::now() + HOOK))?;
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+
+    assert_eq!(passes.events(), [HookEventType::SessionStart]);
+    assert_eq!(
+        bare(&outcome),
+        Some(claude_render_for(
+            "pre-tool-use",
+            HookResponse {
+                decision: HookDecision::Block,
+                reason: Some(START_BLOCK.to_owned()),
+                ..HookResponse::default()
+            }
+        )),
+        "{outcome:?}"
+    );
+    let session = registered(&door.hub)?;
+    assert_eq!(
+        receipt_names(&receipts),
+        [(session, format!("live-{LIVE}"))]
+    );
+    assert_eq!(
+        staged_variables(&receipts.seen()),
+        [json!({"startup_marker": 1})],
+        "the receipt carries what the start staged"
+    );
+    assert!(
+        outcome
+            .as_ref()
+            .is_ok_and(|answer| answer.credential.is_some()),
+        "the final denial settles its claim"
+    );
+    assert_eq!(
+        outcome.as_ref().ok().map(|answer| answer.evaluated),
+        Some(false)
+    );
+    Ok(())
+}
+
+/// Row 4 control (PASS in RED). The claim setup mints: a claimed tool call whose own pass ran
+/// settles and carries its credential.
+#[test]
+fn a_claimed_tool_verdict_mints_its_credential() -> Result<()> {
+    let door = fresh_door()?;
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let delivery = claimed(&door.hub, fresh_tool(&door.hub, Instant::now() + HOOK))?;
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+
+    assert_eq!(
+        passes.events(),
+        [HookEventType::SessionStart, HookEventType::BeforeTool]
+    );
+    assert!(answered(&outcome), "{outcome:?}");
+    assert_eq!(
+        outcome.as_ref().ok().map(|answer| answer.evaluated),
+        Some(true)
+    );
+    assert!(
+        outcome
+            .as_ref()
+            .is_ok_and(|answer| answer.credential.is_some()),
+        "a settled claim mints"
+    );
+    Ok(())
+}
+
+/// Row 4 (RED: fails on the last assertion only). A start that ends a claimed live tool decision
+/// with an allow leaves it to retry, so its claim settles nothing (hooks.py:594-603).
+#[test]
+fn a_start_ended_tool_decision_settles_no_claim() -> Result<()> {
+    let door = fresh_door()?;
+    let passes = Passes::new(marking, OnStart::Expires);
+    let receipts = Receipts::new(prepared);
+    let delivery = claimed(&door.hub, fresh_tool(&door.hub, Instant::now() + EXTENSION))?;
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
+
+    assert_eq!(passes.events(), [HookEventType::SessionStart]);
+    assert_eq!(bare(&outcome), Some(handler_error()), "{outcome:?}");
+    let session = registered(&door.hub)?;
+    assert_eq!(
+        receipt_names(&receipts),
+        [(session, format!("live-{LIVE}"))]
+    );
+    assert_eq!(
+        outcome
+            .as_ref()
+            .ok()
+            .map(|answer| answer.credential.is_some()),
+        Some(false),
+        "no verdict, so no claim settles"
+    );
     Ok(())
 }
