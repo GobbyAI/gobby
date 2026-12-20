@@ -44,8 +44,28 @@ pub struct OwnerRow {
     pub cut: fn(&FamilyContext) -> bool,
 }
 
+/// The startup expiry of `pending_interactions`: the worker's lifespan expiry and the R3
+/// pre-spawn slot. One owner claims both or neither.
+const PENDING_INTERACTION: &[OwnerKey] = &[
+    OwnerKey::Lifespan(LifespanEntry::PendingInteractionExpire),
+    OwnerKey::Recovery(RecoverySlot::PendingInteractionExpire),
+];
+
 /// Production claims are contributed by the cuts that transfer ownership.
-pub const OWNER_TABLE: &[OwnerRow] = &[];
+pub const OWNER_TABLE: &[OwnerRow] = &[
+    // The web-chat start (#27031). Dormant: CP-WAVE3-CUT activates it, after #26936(b) registers
+    // the native step; an active cut without that registration fails the slot (D-27031-2).
+    OwnerRow {
+        keys: PENDING_INTERACTION,
+        family: "chat",
+        cut: pending_interaction_cut,
+    },
+];
+
+/// CP-WAVE3-CUT has not flipped at this head.
+fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {
+    false
+}
 
 /// Failure to resolve the ownership declarations.
 #[derive(Debug)]
@@ -265,10 +285,6 @@ fn validate_key(key: OwnerKey) -> Result<(), OwnerTableError> {
 }
 
 fn validate_cohorts(keys: &[OwnerKey]) -> Result<(), OwnerTableError> {
-    const PENDING_INTERACTION: &[OwnerKey] = &[
-        OwnerKey::Lifespan(LifespanEntry::PendingInteractionExpire),
-        OwnerKey::Recovery(RecoverySlot::PendingInteractionExpire),
-    ];
     const CRON_SCHEDULER: &[OwnerKey] = &[
         OwnerKey::PeriodicStep("check-due-jobs"),
         OwnerKey::PeriodicStep("run-history-cleanup"),

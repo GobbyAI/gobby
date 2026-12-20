@@ -129,7 +129,9 @@ pub struct Bound {
 /// inserts that same store into `extensions` for the web decision host.
 ///
 /// Without a conversation lookup it answers `None`, touches no row and inserts nothing. A failed
-/// expiry is logged and the store is still bound, as Python's startup does.
+/// expiry is logged and answers [`StartupExpiryFailed`] before anything is inserted or bound, so
+/// no store serves a hold an earlier process left behind. Python's startup still binds after a
+/// failed expiry; this is named difference N-27031-1 (#26936 item 13).
 ///
 /// The expiry covers every pending row in the hub, so exactly one owner may run it: the
 /// `pending_interaction_expire` startup work belongs to this call or to a pre-spawn slot, never
@@ -146,10 +148,10 @@ pub async fn bind(
         return Ok(None);
     };
     let store = PendingInteractionStore::new(pool, turns);
-    let expired = store.expire_all_pending().await.unwrap_or_else(|_| {
+    let expired = store.expire_all_pending().await.map_err(|_| {
         tracing::warn!("pending interactions could not be expired at startup");
-        Vec::new()
-    });
+        StartupExpiryFailed
+    })?;
     extensions.insert_shared(Arc::clone(&store));
     let frames = PendingToolFrames::new(connections, Some(lookup));
     Ok(Some(Bound {
