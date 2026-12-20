@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use gobby_core::admission::{AgentClaims, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
@@ -917,9 +917,9 @@ fn a_saved_result_notice_is_not_read_back_from_disk() -> Result<()> {
 mod saved_results {
     use std::os::unix::fs::symlink;
 
-    use futures_util::future::join_all;
     use gobby_daemon::front_door::hook_execution::claude_projects_root;
     use gobby_ingress::adapters::capabilities::provider_capabilities;
+    use tokio::sync::{Semaphore, TryAcquireError};
 
     use super::*;
 
@@ -1152,7 +1152,7 @@ mod saved_results {
         let saved = save(&home, &own_session(), TEXT)?;
         let permits = Arc::clone(hub.transcripts.permits());
         let free = u32::try_from(permits.available_permits())?;
-        let _held = permits.try_acquire_many_owned(free)?;
+        let _held = Arc::clone(&permits).try_acquire_many_owned(free)?;
         let mut deliveries: Vec<Delivery> = provider_capabilities("claude")
             .context("Claude's capabilities")?
             .hook_aliases
@@ -1164,38 +1164,115 @@ mod saved_results {
                 ..post_tool(EpochScope::Local, &hub.project_dir, &saved)
             })
             .collect();
-        // One session admits one hook at a time (gingress execute.rs:641-660), and a waiting
-        // Stop keeps that seat until its timeout, so the Stop deliveries go last: whatever
-        // followed them would wait on the seat, not on a file.
+        // The Stop deliveries go last, so the expected list keeps its order.
         deliveries.sort_by_key(|delivery| delivery.hook_type.eq_ignore_ascii_case("stop"));
-        let binding = binding(&hub, parts(&Recorder::new(allow), &home));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let waited = runtime.block_on(async {
-            join_all(deliveries.iter().map(|delivery| {
-                tokio::time::timeout(Duration::from_secs(5), binding.execute(delivery.admitted()))
-            }))
-            .await
-        });
-        let waiting: Vec<&str> = deliveries
-            .iter()
-            .zip(&waited)
-            .filter(|(_, outcome)| outcome.is_err())
-            .map(|(delivery, _)| delivery.hook_type)
-            .collect();
-        assert_eq!(
-            waiting,
-            [
-                "PostToolUse",
-                "post-tool-use",
-                "PostToolUseFailure",
-                "post-tool-use-failure",
-                "Stop",
-                "stop"
-            ]
-        );
+        let mut waiting = Vec::new();
+        let mut read = Vec::new();
+        for delivery in &deliveries {
+            let pass = Recorder::new(allow);
+            let binding = binding(&hub, parts(&pass, &home));
+            if runtime
+                .block_on(waits_for_a_permit(&binding, delivery, &permits, &hub.pool))
+                .with_context(|| delivery.hook_type)?
+            {
+                waiting.push(delivery.hook_type);
+            }
+            if pass.seen().and_then(|seen| seen.tool_response) == Some(json!(TEXT)) {
+                read.push(delivery.hook_type);
+            }
+        }
+        let post_tool = [
+            "PostToolUse",
+            "post-tool-use",
+            "PostToolUseFailure",
+            "post-tool-use-failure",
+        ];
+        assert_eq!(waiting, [&post_tool[..], &["Stop", "stop"]].concat());
+        assert_eq!(read, post_tool);
         Ok(())
+    }
+
+    /// The admission budget `Delivery::claude` gives, counted from each delivery's own start.
+    const BUDGET: Duration = Duration::from_secs(30);
+
+    /// Runs `delivery` alone on `binding` while no transcript permit is free, requires it to
+    /// succeed, and says whether it was queued for a permit. It is admitted with a fresh budget
+    /// and bounded only by it. After each poll the test adds one permit and, before polling
+    /// again, tries to take it: tokio hands a released permit to a queued acquire at once
+    /// (batch_semaphore.rs add_permits_locked), so finding none is the event that this
+    /// execution was queued. A permit still free is taken back and polling goes on. An
+    /// execution that finishes first took none, since none was free. Every branch that finishes
+    /// leaves no permit free: the one handed over comes back when the execution ends and is
+    /// taken back. A queued execution that outlives its budget fails with what was observed
+    /// at that moment; a permit it still holds stays with it, and that error ends the test.
+    async fn waits_for_a_permit(
+        binding: &HookExecution,
+        delivery: &Delivery,
+        permits: &Semaphore,
+        pool: &Pool,
+    ) -> Result<bool> {
+        ensure!(
+            permits.available_permits() == 0,
+            "a transcript permit is free"
+        );
+        let mut admitted = delivery.admitted();
+        admitted.deadline = Instant::now() + BUDGET;
+        let deadline = tokio::time::Instant::from_std(admitted.deadline);
+        let mut execution =
+            std::pin::pin!(tokio::time::timeout_at(deadline, binding.execute(admitted)));
+        let queued = loop {
+            tokio::select! {
+                biased;
+                outcome = &mut execution => break outcome.map(|outcome| (false, outcome)),
+                () = tokio::task::yield_now() => {}
+            }
+            permits.add_permits(1);
+            match permits.try_acquire() {
+                Err(TryAcquireError::NoPermits) => {
+                    let event = Instant::now();
+                    let outcome = execution.await;
+                    if outcome.is_err() {
+                        let observed = after_the_permit(permits, pool, event);
+                        if let Ok(free) = permits.try_acquire() {
+                            free.forget();
+                        }
+                        bail!("the delivery outlived its budget after its permit: {observed}");
+                    }
+                    break outcome.map(|outcome| (true, outcome));
+                }
+                Ok(free) => free.forget(),
+                Err(closed) => return Err(closed.into()),
+            }
+        };
+        if queued.as_ref().is_ok_and(|(queued, _)| *queued) {
+            permits.try_acquire()?.forget();
+        }
+        let (queued, outcome) = queued.context("the delivery outlived its budget")?;
+        ensure!(outcome.is_ok(), "the delivery failed: {:?}", outcome.err());
+        ensure!(
+            permits.available_permits() == 0,
+            "a transcript permit was left free"
+        );
+        Ok(queued)
+    }
+
+    /// What one reading shows when a queued execution's budget runs out, taken while it is
+    /// still alive: whether the permit handed over is still out, and the hub pool's counters.
+    /// It names no step; only this execution runs, so the counters are its own.
+    fn after_the_permit(permits: &Semaphore, pool: &Pool, event: Instant) -> String {
+        let status = pool.status();
+        format!(
+            "{:?} after the permit was handed over; permit still out: {}; pool size {} \
+             available {} waiting {}",
+            event.elapsed(),
+            permits.available_permits() == 0,
+            status.size,
+            status.available,
+            status.waiting,
+        )
     }
 
     /// A saved result is read only for the session a token minted on the hub proves. With no
@@ -1215,7 +1292,7 @@ mod saved_results {
         let saved = save(&home, &own_session(), TEXT)?;
         let permits = Arc::clone(hub.transcripts.permits());
         let free = u32::try_from(permits.available_permits())?;
-        let _held = permits.try_acquire_many_owned(free)?;
+        let _held = Arc::clone(&permits).try_acquire_many_owned(free)?;
         let cases: Vec<_> = [
             ("no verified token", None),
             ("a token minted on a node", Some(claims(SESSION, NODE))),
@@ -1238,18 +1315,15 @@ mod saved_results {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let outcomes = runtime.block_on(async {
-            join_all(cases.iter().map(|(_, binding, _, delivery)| {
-                tokio::time::timeout(Duration::from_secs(5), binding.execute(delivery.admitted()))
-            }))
-            .await
-        });
-        let reached: Vec<&str> = cases
-            .iter()
-            .zip(&outcomes)
-            .filter(|(_, outcome)| outcome.is_err())
-            .map(|((case, ..), _)| *case)
-            .collect();
+        let mut reached = Vec::new();
+        for (case, binding, _, delivery) in &cases {
+            if runtime
+                .block_on(waits_for_a_permit(binding, delivery, &permits, &hub.pool))
+                .with_context(|| *case)?
+            {
+                reached.push(*case);
+            }
+        }
         assert_eq!(reached, [""; 0]);
         for (case, _, pass, _) in &cases {
             let seen = pass.seen().context("the rule pass ran")?;
