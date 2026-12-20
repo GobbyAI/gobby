@@ -17,6 +17,7 @@ pub use local_checkout::ApplyReads;
 pub use local_checkout::LocalCheckout;
 #[cfg(test)]
 pub(crate) use local_checkout::TestProofs;
+pub use local_checkout::changes::{local_changed_paths, local_conflicted_paths};
 pub use source::{CheckoutSourceError, MAX_SOURCE_BYTES, read_checkout_source};
 
 #[cfg(test)]

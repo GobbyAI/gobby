@@ -23,6 +23,10 @@ use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, Node
 use serde_json::{Map, json};
 use uuid::Uuid;
 
+#[cfg(unix)]
+#[path = "hook_fact_reads_checkout_tests.rs"]
+mod checkout_changes;
+
 const PROJECT: Uuid = Uuid::from_u128(101);
 const OTHER_PROJECT: Uuid = Uuid::from_u128(102);
 const MACHINE: Uuid = Uuid::from_u128(201);

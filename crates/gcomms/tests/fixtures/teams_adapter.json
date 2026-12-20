@@ -1,0 +1,107 @@
+{
+  "card": {
+    "body": [],
+    "type": "AdaptiveCard",
+    "version": "1.4"
+  },
+  "default_refresh_after": 3300,
+  "explicit_refresh_after": 600,
+  "ignored_activity": [],
+  "input": {
+    "conversation": {
+      "id": "19:fixture@thread.tacv2",
+      "tenantId": "tenant-fixture"
+    },
+    "from": {
+      "id": "user-fixture",
+      "name": "Fixture Sender"
+    },
+    "id": "activity-42",
+    "recipient": {
+      "id": "bot-fixture"
+    },
+    "replyToId": "root-17",
+    "serviceUrl": "https://smba.trafficmanager.net/amer/",
+    "text": "Hello from Teams",
+    "type": "message"
+  },
+  "normalized": {
+    "content": "Hello from Teams",
+    "content_type": "text",
+    "identity_id": "user-fixture",
+    "metadata": {
+      "conversation_reference": {
+        "bot_id": "bot-fixture",
+        "conversation_id": "19:fixture@thread.tacv2",
+        "service_url": "https://smba.trafficmanager.net/amer/",
+        "tenant_id": "tenant-fixture"
+      },
+      "external_username": "Fixture Sender",
+      "platform_channel_id": "19:fixture@thread.tacv2",
+      "service_url": "https://smba.trafficmanager.net/amer/"
+    },
+    "platform_message_id": "activity-42",
+    "platform_thread_id": "root-17"
+  },
+  "requests": [
+    {
+      "form": {
+        "client_id": "11111111-2222-3333-4444-555555555555",
+        "client_secret": "fixture-app-password",
+        "grant_type": "client_credentials",
+        "scope": "https://api.botframework.com/.default"
+      },
+      "url": "https://login.microsoftonline.com/botframework.com/oauth2/v2.0/token"
+    },
+    {
+      "activity": {
+        "replyToId": "root-17",
+        "text": "Thread reply",
+        "type": "message"
+      },
+      "authorization": "Bearer fixture-token",
+      "url": "https://smba.trafficmanager.net/amer/v3/conversations/19:fixture@thread.tacv2/activities"
+    },
+    {
+      "activity": {
+        "attachments": [
+          {
+            "content": {
+              "body": [],
+              "type": "AdaptiveCard",
+              "version": "1.4"
+            },
+            "contentType": "application/vnd.microsoft.card.adaptive"
+          }
+        ],
+        "text": "",
+        "type": "message"
+      },
+      "authorization": "Bearer fixture-token",
+      "url": "https://smba.trafficmanager.net/amer/v3/conversations/19:fixture@thread.tacv2/activities"
+    },
+    {
+      "form": {
+        "client_id": "11111111-2222-3333-4444-555555555555",
+        "client_secret": "fixture-app-password",
+        "grant_type": "client_credentials",
+        "scope": "https://api.botframework.com/.default"
+      },
+      "url": "https://login.microsoftonline.com/botframework.com/oauth2/v2.0/token"
+    },
+    {
+      "activity": {
+        "text": "Proactive hello",
+        "type": "message"
+      },
+      "authorization": "Bearer fixture-token-two",
+      "url": "https://smba.trafficmanager.net/amer/v3/conversations/19:fixture@thread.tacv2/activities"
+    }
+  ],
+  "send_ids": [
+    "sent-fixture",
+    "sent-fixture",
+    "sent-fixture"
+  ],
+  "unknown_refused": true
+}

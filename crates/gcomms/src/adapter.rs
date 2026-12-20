@@ -14,6 +14,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
 use crate::model::ChannelConfig;
+use crate::webhook_ingress::VerifiedTeamsDelivery;
 
 /// Why an adapter call did not complete. The text never carries a secret or message content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -162,6 +163,15 @@ pub trait ChannelAdapter: Send + Sync {
     /// delivering it, or the adapter verifies the push before reading its payload.
     fn inbound<'a>(&'a self, delivery: InboundDelivery<'a>)
     -> AdapterCall<'a, Vec<InboundMessage>>;
+
+    /// Reads a Teams Activity admitted by webhook ingress for its selected channel.
+    /// Existing decoders keep receiving the original bytes and headers as a push.
+    fn inbound_verified_teams<'a>(
+        &'a self,
+        delivery: VerifiedTeamsDelivery<'a>,
+    ) -> AdapterCall<'a, Vec<InboundMessage>> {
+        self.inbound(delivery.into_pushed())
+    }
 
     /// Confirms to the platform the polled messages the daemon stored, so it does not deliver
     /// them again (Python's `acknowledge_messages`).
