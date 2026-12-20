@@ -321,9 +321,19 @@ async fn filter_active(
     Ok(())
 }
 
+/// Whitespace as Python's `str.isspace` sees it: Unicode White_Space plus the information
+/// separators U+001C..U+001F.
+fn is_python_space(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
+}
+
 fn preview(content: &str) -> Option<String> {
     const LIMIT: usize = 200;
-    let collapsed = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = content
+        .split(is_python_space)
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     if collapsed.is_empty() {
         return None;
     }

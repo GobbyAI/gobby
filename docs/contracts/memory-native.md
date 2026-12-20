@@ -98,6 +98,19 @@ failed`, `Entity neighbor lookup failed`). The initial graph read keeps its own 
 missing memories. The memory store decides visibility, so Rust refuses instead (COORD
 ruling on GREEN 5207).
 
+Named difference, Rust corrects a Python oversight: with a selector, neighbors drop
+foreign-project targets before the 50-row window (`LIMIT 50`), so they never take a place in
+it. Python scopes only the center there and drops foreign targets after the window, so a
+center with more than 50 edges can lose in-scope neighbors in Python. Targets that the
+active-backing check removes later can still take places in Rust's window. Neither query
+orders its rows, so which rows the window holds is unspecified in both, and neither promises
+50 visible neighbors. At 50 edges or fewer, filtering before the window does not change the
+result (`src/gobby/memory/services/knowledge_graph/falkor_client.py`, `graph/reads.rs`).
+
+Entity and neighbor cards carry `memory_count` and `memory_preview` from active memories, as
+Python does. A preview collapses whitespace as Python's `str.split()` does, which also
+splits on the information separators U+001C..U+001F.
+
 | Caller | Graph, entities, neighbors | Counts, rebuild status |
 | --- | --- | --- |
 | API key, operator, ordinary or managed browser cookie | served | served |
