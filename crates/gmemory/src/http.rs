@@ -1,12 +1,13 @@
 pub(crate) mod admission;
 mod graph_reads;
+mod query;
 mod writes;
 
 use std::sync::{Arc, OnceLock};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::{Method, StatusCode, Uri},
     middleware,
     routing::get,
@@ -14,6 +15,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use self::query::Fields;
 use crate::{
     search::Search,
     store::{ListFilter, MemoryLookup, MemoryStore, MemoryType, Visibility},
@@ -63,16 +65,10 @@ pub(crate) fn record_row(method: &Method, path: &str) -> Option<Row> {
     }
 }
 
-/// Whether the request is a record row. A read whose query does not parse is left to
-/// Python, which answers it.
+/// Whether the request is a record row. The family answers every record row; a read whose
+/// query fails Python's validation gets Python's 422 (`query.rs`).
 pub(crate) fn record_request(method: &Method, uri: &Uri) -> bool {
-    match record_row(method, uri.path()) {
-        Some(Row::List) => Query::<ListQuery>::try_from_uri(uri).is_ok(),
-        Some(Row::Search) => Query::<SearchQuery>::try_from_uri(uri).is_ok(),
-        Some(Row::Stats | Row::One) => Query::<ProjectQuery>::try_from_uri(uri).is_ok(),
-        Some(Row::Write) => true,
-        None => false,
-    }
+    record_row(method, uri.path()).is_some()
 }
 
 /// The first segments of the other memory routes under the prefix.
@@ -98,25 +94,48 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Rou
         .with_state(state)
 }
 
+/// The graph reads' project selector (`graph_reads.rs`).
 #[derive(Deserialize)]
 struct ProjectQuery {
     project_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// The `project_id` of stats and one, which never fails validation.
+fn project_query(uri: &Uri) -> Option<String> {
+    Fields::of(uri).string("project_id")
+}
+
 struct ListQuery {
     project_id: Option<String>,
     memory_type: Option<MemoryType>,
     limit: Option<i64>,
     offset: Option<i64>,
+    visibility: Visibility,
     tags_all: Option<String>,
     tags_any: Option<String>,
     tags_none: Option<String>,
-    #[serde(default)]
-    visibility: Visibility,
 }
 
-async fn list(State(state): State<StoreState>, Query(query): Query<ListQuery>) -> Reply {
+impl ListQuery {
+    /// Python's `list_memories` signature order; the tag filters (#26683) never fail.
+    fn parse(uri: &Uri) -> Result<Self, (StatusCode, Json<Value>)> {
+        let mut fields = Fields::of(uri);
+        let query = Self {
+            project_id: fields.string("project_id"),
+            memory_type: fields.memory_type(),
+            limit: fields.int("limit"),
+            offset: fields.int("offset"),
+            visibility: fields.visibility(),
+            tags_all: fields.string("tags_all"),
+            tags_any: fields.string("tags_any"),
+            tags_none: fields.string("tags_none"),
+        };
+        fields.finish().map(|()| query)
+    }
+}
+
+async fn list(State(state): State<StoreState>, uri: Uri) -> Reply {
+    let query = ListQuery::parse(&uri)?;
     let store = state.get().ok_or_else(unavailable)?;
     store
         .list_with_tags(
@@ -146,14 +165,11 @@ fn parse_tags(value: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-async fn one(
-    State(state): State<StoreState>,
-    Path(id): Path<String>,
-    Query(query): Query<ProjectQuery>,
-) -> Reply {
+async fn one(State(state): State<StoreState>, Path(id): Path<String>, uri: Uri) -> Reply {
+    let project_id = project_query(&uri);
     let store = state.get().ok_or_else(unavailable)?;
     match store
-        .get_live_reference(&id, query.project_id.as_deref())
+        .get_live_reference(&id, project_id.as_deref())
         .await
         .map_err(|_| internal_error())?
     {
@@ -165,16 +181,16 @@ async fn one(
     }
 }
 
-async fn stats(State(state): State<StoreState>, Query(query): Query<ProjectQuery>) -> Reply {
+async fn stats(State(state): State<StoreState>, uri: Uri) -> Reply {
+    let project_id = project_query(&uri);
     let store = state.get().ok_or_else(unavailable)?;
     store
-        .stats(query.project_id.as_deref())
+        .stats(project_id.as_deref())
         .await
         .map(Json)
         .map_err(|_| internal_error())
 }
 
-#[derive(Deserialize)]
 struct SearchQuery {
     q: String,
     project_id: Option<String>,
@@ -182,7 +198,22 @@ struct SearchQuery {
     limit: Option<i64>,
 }
 
-async fn search(State(state): State<StoreState>, Query(query): Query<SearchQuery>) -> Reply {
+impl SearchQuery {
+    /// Python's `search_memories` signature order.
+    fn parse(uri: &Uri) -> Result<Self, (StatusCode, Json<Value>)> {
+        let mut fields = Fields::of(uri);
+        let query = Self {
+            q: fields.required("q"),
+            project_id: fields.string("project_id"),
+            memory_type: fields.memory_type(),
+            limit: fields.int("limit"),
+        };
+        fields.finish().map(|()| query)
+    }
+}
+
+async fn search(State(state): State<StoreState>, uri: Uri) -> Reply {
+    let query = SearchQuery::parse(&uri)?;
     let store = state.get().ok_or_else(unavailable)?;
     let results = crate::search::search(
         store,

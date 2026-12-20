@@ -232,15 +232,18 @@ async fn stats_without_project_count_all_active_memories() {
         .await
         .unwrap();
 
-    let actual = family
-        .read_tool_fixture("memory_stats", None, json!({}))
-        .await;
-    assert_eq!(
-        actual,
-        Some(json!({"success":true,"stats":{
-            "total_count":2,"by_type":{"fact":1,"pattern":1},"recent_count":1,"project_id":null
-        }}))
-    );
+    // An empty context id is no project in Python's `get_current_project_id`.
+    let mut actual = Vec::new();
+    for project in [None, Some("")] {
+        let reply = family
+            .read_tool_fixture("memory_stats", project, json!({}))
+            .await;
+        actual.push((project, reply));
+    }
+    let all = Some(json!({"success":true,"stats":{
+        "total_count":2,"by_type":{"fact":1,"pattern":1},"recent_count":1,"project_id":null
+    }}));
+    assert_eq!(actual, [(None, all.clone()), (Some(""), all)]);
 }
 
 #[tokio::test]
