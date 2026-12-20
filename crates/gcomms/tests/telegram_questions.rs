@@ -7,12 +7,19 @@
 //! The pending interaction store and the communications manager are fakes: Python's rows in
 //! `pending_interactions` and its lifecycle waits are read here from the fake store's state.
 
+#[path = "common/inbound_sink.rs"]
+pub mod drain_support;
+
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gobby_comms::adapter::AdapterError;
+use gobby_comms::inbound::{
+    AppliedQuestion, OperatorQuestionClaim, OperatorQuestionFeedback, QuestionRoute,
+};
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
+use gobby_comms::polling::InboundSink;
 use gobby_comms::store::StoreError;
 use gobby_comms::telegram_questions::{
     InteractionResult, NewInteraction, PendingInteractions, QUESTION_ACTION,
@@ -23,6 +30,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+
+use drain_support::{Effect as DrainEffect, Fixture as DrainFixture, QuestionEffect};
 
 const SESSION_ID: Uuid = Uuid::from_u128(0x22222222_2222_4222_8222_222222222221);
 const OTHER_SESSION_ID: Uuid = Uuid::from_u128(0x33333333_3333_4333_8333_333333333331);
@@ -209,6 +218,7 @@ struct PendingState {
     interactions: Vec<Interaction>,
     created: Vec<Created>,
     resolves: Vec<(Uuid, String, Value)>,
+    resolve_failures: usize,
     /// Python's turn-lifecycle waits: entered on create, cleared on resolve or expiry.
     lifecycle_waits: usize,
 }
@@ -355,11 +365,16 @@ impl PendingInteractions for FakePending {
         response: Value,
     ) -> BoxFut<'a, Result<bool, QuestionError>> {
         Box::pin(async move {
-            lock(&self.state).resolves.push((
-                interaction_id,
-                decision.to_owned(),
-                response.clone(),
-            ));
+            {
+                let mut state = lock(&self.state);
+                state
+                    .resolves
+                    .push((interaction_id, decision.to_owned(), response.clone()));
+                if state.resolve_failures > 0 {
+                    state.resolve_failures -= 1;
+                    return Err(QuestionError::Pending("fixture write failure".into()));
+                }
+            }
             let result = InteractionResult {
                 decision: decision.to_owned(),
                 response: Some(response),
@@ -389,8 +404,7 @@ struct Edit {
 
 struct CommsState {
     channels: Vec<ChannelConfig>,
-    attached_destination: Option<String>,
-    attached_session: Option<Uuid>,
+    binding: Option<(Uuid, String)>,
     stored_reply_source: Option<CommsMessage>,
     send_failure: Option<String>,
     sent: Vec<CommsMessage>,
@@ -412,8 +426,7 @@ impl FakeComms {
         Self {
             state: Mutex::new(CommsState {
                 channels: vec![telegram_channel()],
-                attached_destination: Some("dm:42".to_owned()),
-                attached_session: Some(SESSION_ID),
+                binding: Some((SESSION_ID, "dm:42".to_owned())),
                 stored_reply_source: None,
                 send_failure: None,
                 sent: Vec::new(),
@@ -445,6 +458,48 @@ impl FakeComms {
     fn last_edit(&self) -> Edit {
         self.state().edits.last().cloned().expect("a keyboard edit")
     }
+
+    fn send_selected(
+        &self,
+        channel_name: &str,
+        expected_channel_id: Option<Uuid>,
+        content: &str,
+        session_id: Option<Uuid>,
+        metadata: Map<String, Value>,
+    ) -> Result<CommsMessage, AdapterError> {
+        let mut state = self.state();
+        if let Some(failure) = &state.send_failure {
+            return Err(AdapterError::Transient(failure.clone()));
+        }
+        let channel = state
+            .channels
+            .iter()
+            .find(|channel| channel.name == channel_name);
+        if let Some(expected) = expected_channel_id
+            && !channel.is_some_and(|channel| channel.enabled && channel.id == expected)
+        {
+            return Err(AdapterError::Unsupported);
+        }
+        let index = u128::try_from(state.sent.len()).expect("count");
+        let message = CommsMessage {
+            id: Uuid::from_u128(0x66666666_6666_4666_8666_000000000000 + index),
+            channel_id: channel.map_or(Uuid::nil(), |channel| channel.id),
+            direction: Direction::Outbound,
+            content: content.to_owned(),
+            created_at: created_at(),
+            identity_id: None,
+            content_type: "text".to_owned(),
+            platform_message_id: Some(format!("platform-{index}")),
+            platform_thread_id: None,
+            session_id,
+            status: "sent".to_owned(),
+            error: None,
+            metadata_json: Value::Object(metadata),
+        };
+        state.sent.push(message.clone());
+        self.sends.send_replace(state.sent.len());
+        Ok(message)
+    }
 }
 
 impl QuestionComms for FakeComms {
@@ -474,7 +529,11 @@ impl QuestionComms for FakeComms {
         Box::pin(async move {
             let mut state = self.state();
             state.destination_lookups.push((channel_id, session_id));
-            Ok(state.attached_destination.clone())
+            Ok(state
+                .binding
+                .as_ref()
+                .filter(|(holder, _)| *holder == session_id)
+                .map(|(_, destination)| destination.clone()))
         })
     }
 
@@ -488,7 +547,11 @@ impl QuestionComms for FakeComms {
             state
                 .session_lookups
                 .push((channel_id, destination.to_owned()));
-            Ok(state.attached_session)
+            Ok(state
+                .binding
+                .as_ref()
+                .filter(|(_, bound_destination)| bound_destination == destination)
+                .map(|(holder, _)| *holder))
         })
     }
 
@@ -516,37 +579,27 @@ impl QuestionComms for FakeComms {
         session_id: Option<Uuid>,
         metadata: Map<String, Value>,
     ) -> BoxFut<'a, Result<CommsMessage, AdapterError>> {
+        Box::pin(
+            async move { self.send_selected(channel_name, None, content, session_id, metadata) },
+        )
+    }
+
+    fn send_question_feedback<'a>(
+        &'a self,
+        channel_name: &'a str,
+        expected_channel_id: Uuid,
+        content: &'a str,
+        metadata: Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), AdapterError>> {
         Box::pin(async move {
-            let count = {
-                let mut state = self.state();
-                if let Some(failure) = &state.send_failure {
-                    return Err(AdapterError::Transient(failure.clone()));
-                }
-                let index = u128::try_from(state.sent.len()).expect("count");
-                let channel_id = state
-                    .channels
-                    .iter()
-                    .find(|c| c.name == channel_name)
-                    .map_or(Uuid::nil(), |c| c.id);
-                state.sent.push(CommsMessage {
-                    id: Uuid::from_u128(0x66666666_6666_4666_8666_000000000000 + index),
-                    channel_id,
-                    direction: Direction::Outbound,
-                    content: content.to_owned(),
-                    created_at: created_at(),
-                    identity_id: None,
-                    content_type: "text".to_owned(),
-                    platform_message_id: Some(format!("platform-{index}")),
-                    platform_thread_id: None,
-                    session_id,
-                    status: "sent".to_owned(),
-                    error: None,
-                    metadata_json: Value::Object(metadata),
-                });
-                state.sent.len()
-            };
-            self.sends.send_replace(count);
-            Ok(self.last_sent())
+            self.send_selected(
+                channel_name,
+                Some(expected_channel_id),
+                content,
+                None,
+                metadata,
+            )?;
+            Ok(())
         })
     }
 
@@ -791,7 +844,7 @@ async fn test_attached_question_sends_options_and_callback_answers() {
 #[tokio::test(start_paused = true)]
 async fn test_topic_feedback_preserves_thread_without_impersonating_target() {
     let harness = Harness::new();
-    harness.comms.state().attached_destination = Some("topic:42:117".to_owned());
+    harness.comms.state().binding = Some((SESSION_ID, "topic:42:117".to_owned()));
     let task = harness.start(tool_input()).await;
     let metadata = harness.prompt().metadata_json;
     assert_eq!(metadata["thread_id"], json!("117"));
@@ -836,7 +889,7 @@ async fn test_terminal_answer_wins_and_second_tap_is_resolved() {
 #[tokio::test(start_paused = true)]
 async fn test_unattached_question_sends_nothing() {
     let harness = Harness::new();
-    harness.comms.state().attached_destination = None;
+    harness.comms.state().binding = None;
     let result = harness.ask("", &tool_input()).await;
     assert!(
         matches!(result, Ok(None)),
@@ -904,6 +957,513 @@ async fn test_other_typed_answer_is_consumed() {
         "the controller's Debug carries an answer"
     );
     assert!(!debug.contains(&interaction_id().to_string()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_question_classification_has_no_feedback_and_tracks_terminal_outcomes() {
+    let harness = Harness::new();
+    let input = tool_input();
+    let task = harness.start(input.clone()).await;
+    let channel = telegram_channel();
+    let ordinary = typed("ordinary", json!({"chat_id": "42"}));
+    assert_eq!(
+        harness
+            .controller
+            .classify(&channel, &ordinary)
+            .await
+            .unwrap(),
+        QuestionRoute::NoMatch
+    );
+
+    let prompt = harness.prompt();
+    harness.comms.state().stored_reply_source = Some(prompt.clone());
+    let reply = typed(
+        "answer",
+        json!({"chat_id": "42", "reply_to_message_id": "prompt"}),
+    );
+    let initial_sends = harness.comms.sent().len();
+    assert_eq!(
+        harness.controller.classify(&channel, &reply).await.unwrap(),
+        QuestionRoute::Terminal(OperatorQuestionFeedback::ChooseOther)
+    );
+    let mut wrong_holder = reply.clone();
+    wrong_holder.session_id = Some(OTHER_SESSION_ID);
+    assert_eq!(
+        harness
+            .controller
+            .classify(&channel, &wrong_holder)
+            .await
+            .unwrap(),
+        QuestionRoute::Terminal(OperatorQuestionFeedback::AlreadyResolved)
+    );
+    assert_eq!(harness.comms.sent().len(), initial_sends);
+
+    assert!(harness.handle(&callback(json!("other"), 0)).await);
+    let sends_after_other = harness.comms.sent().len();
+    let empty = typed(" \n ", json!({"chat_id": "42"}));
+    assert_eq!(
+        harness.controller.classify(&channel, &empty).await.unwrap(),
+        QuestionRoute::Terminal(OperatorQuestionFeedback::None)
+    );
+    let QuestionRoute::Answer(OperatorQuestionClaim::Answer {
+        delivery_message_id,
+        session_id,
+        question_key,
+        ..
+    }) = harness.controller.classify(&channel, &reply).await.unwrap()
+    else {
+        panic!("a bound Other answer is a claim");
+    };
+    assert_eq!(delivery_message_id, prompt.id);
+    assert_eq!(session_id, SESSION_ID);
+    assert_eq!(question_key, "Which framework?");
+    assert_eq!(harness.comms.sent().len(), sends_after_other);
+    assert!(harness.pending.resolves().is_empty());
+
+    harness.comms.state().binding = Some((OTHER_SESSION_ID, "dm:42".into()));
+    assert_eq!(
+        harness.controller.classify(&channel, &reply).await.unwrap(),
+        QuestionRoute::Terminal(OperatorQuestionFeedback::AlreadyResolved)
+    );
+    harness.terminal_answer("native-tool-id", &input).await;
+    assert_eq!(finished(task).await, None);
+    assert_eq!(
+        harness.controller.classify(&channel, &reply).await.unwrap(),
+        QuestionRoute::Terminal(OperatorQuestionFeedback::AlreadyResolved)
+    );
+}
+
+fn bound_question_claim(harness: &Harness, message: &CommsMessage) -> OperatorQuestionClaim {
+    OperatorQuestionClaim::Answer {
+        message_id: message.id,
+        channel_id: CHANNEL_ID,
+        chat_id: "42".into(),
+        thread_id: None,
+        session_id: SESSION_ID,
+        interaction_id: interaction_id(),
+        delivery_message_id: harness.prompt().id,
+        question_index: 0,
+        question_key: "Which framework?".into(),
+    }
+}
+
+#[tokio::test]
+async fn operator_question_feedback_stays_off_a_same_name_replacement() {
+    let harness = Harness::new();
+    let original = telegram_channel();
+    let feedback = OperatorQuestionFeedback::AlreadyResolved;
+    harness
+        .controller
+        .operator_feedback(&original, "42", None, feedback)
+        .await;
+    assert_eq!(harness.comms.last_sent().channel_id, original.id);
+
+    let replacement = ChannelConfig {
+        id: Uuid::new_v4(),
+        ..original.clone()
+    };
+    harness.comms.state().channels = vec![replacement.clone()];
+    harness
+        .controller
+        .operator_feedback(&original, "42", None, feedback)
+        .await;
+    let messages = harness.comms.sent();
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.channel_id != replacement.id)
+    );
+    assert_eq!(messages.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn question_claim_rechecks_original_binding_before_retrying_a_failed_resolution() {
+    let harness = Harness::new();
+    let task = harness.start(two_question_input()).await;
+    assert!(harness.handle(&callback(json!("other"), 0)).await);
+    assert!(harness.handle(&callback(json!(0), 1)).await);
+    let channel = telegram_channel();
+    let message = typed("Svelte", json!({"chat_id": "42"}));
+    let claim = bound_question_claim(&harness, &message);
+    lock(&harness.pending.state).resolve_failures = 1;
+    assert!(matches!(
+        harness
+            .controller
+            .apply_claim(&channel, &message, &claim)
+            .await,
+        Err(QuestionError::Pending(_))
+    ));
+    assert_eq!(harness.pending.resolves().len(), 1);
+    assert!(harness.pending.response(interaction_id()).is_none());
+
+    for (key, invalid) in [
+        ("session_id", json!(OTHER_SESSION_ID)),
+        ("delivery_message_id", json!(Uuid::new_v4())),
+        ("chat_id", json!("43")),
+        ("thread_id", json!("9")),
+        ("question_key", json!("different question")),
+        ("question_index", json!(1)),
+    ] {
+        let mut tampered = serde_json::to_value(&claim).unwrap();
+        tampered[key] = invalid;
+        let tampered = serde_json::from_value(tampered).unwrap();
+        assert_eq!(
+            harness
+                .controller
+                .apply_claim(&channel, &message, &tampered)
+                .await
+                .unwrap(),
+            AppliedQuestion::Stale
+        );
+    }
+    assert_eq!(harness.pending.resolves().len(), 1);
+    harness.comms.state().binding = Some((OTHER_SESSION_ID, "dm:42".into()));
+    assert_eq!(
+        harness
+            .controller
+            .apply_claim(&channel, &message, &claim)
+            .await
+            .unwrap(),
+        AppliedQuestion::Applied
+    );
+    let output = answered(task).await;
+    assert_eq!(answers(&output)["Which framework?"], "Svelte");
+    assert_eq!(answers(&output).as_object().unwrap().len(), 2);
+    let attempts = harness.pending.resolves();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0], attempts[1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn question_claim_cannot_apply_after_other_moves_to_a_different_question() {
+    let harness = Harness::new();
+    let input = two_question_input();
+    let task = harness.start(input.clone()).await;
+    assert!(harness.handle(&callback(json!("other"), 0)).await);
+    let channel = telegram_channel();
+    let message = typed("first answer", json!({"chat_id": "42"}));
+    let QuestionRoute::Answer(claim) = harness
+        .controller
+        .classify(&channel, &message)
+        .await
+        .unwrap()
+    else {
+        panic!("Other selected for the first question");
+    };
+    assert!(harness.handle(&callback(json!("other"), 1)).await);
+    assert_eq!(
+        harness
+            .controller
+            .apply_claim(&channel, &message, &claim)
+            .await
+            .unwrap(),
+        AppliedQuestion::Stale
+    );
+    assert!(harness.pending.resolves().is_empty());
+    assert!(
+        harness
+            .handle(&typed("second answer", json!({"chat_id": "42"})))
+            .await
+    );
+    assert!(
+        harness.pending.resolves().is_empty(),
+        "stale claim did not fill the first answer"
+    );
+    harness.terminal_answer("native-tool-id", &input).await;
+    assert_eq!(finished(task).await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn operator_drain_classifies_terminal_replies_with_the_registered_controller() {
+    for case in [
+        "missing prompt",
+        "different session",
+        "resolved",
+        "no longer attached",
+        "stale explicit reply",
+        "no Other",
+        "empty Other",
+    ] {
+        let (harness, drain, channel) = question_drain_fixture();
+        let input = tool_input();
+        let gated = GatedPending::new(harness.pending.clone(), true, false);
+        let task = start_with(&harness, gated.clone(), input.clone(), 1).await;
+        let mut source = harness.prompt();
+        let mut reply = explicit_question_reply(channel.id);
+        let target = if case == "different session" {
+            OTHER_SESSION_ID
+        } else {
+            SESSION_ID
+        };
+        let code = match case {
+            "missing prompt" => {
+                source.metadata_json["pending_question_id"] = json!(Uuid::new_v4());
+                OperatorQuestionFeedback::AlreadyResolved
+            }
+            "resolved" => {
+                harness.terminal_answer("native-tool-id", &input).await;
+                OperatorQuestionFeedback::AlreadyResolved
+            }
+            "stale explicit reply" => {
+                source.id = Uuid::new_v4();
+                OperatorQuestionFeedback::AlreadyResolved
+            }
+            "no longer attached" => {
+                harness.comms.state().binding = None;
+                OperatorQuestionFeedback::AlreadyResolved
+            }
+            "no Other" => OperatorQuestionFeedback::ChooseOther,
+            "empty Other" => {
+                select_other(&harness.controller, &channel, 0).await;
+                reply.content = " \n ".into();
+                reply
+                    .metadata_json
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("reply_to_message_id");
+                OperatorQuestionFeedback::None
+            }
+            _ => OperatorQuestionFeedback::AlreadyResolved,
+        };
+        harness.comms.state().stored_reply_source = Some(source);
+        {
+            let mut state = drain.state.lock().unwrap();
+            state.operator_target = Some(target);
+            state.rows.push(reply.clone());
+        }
+
+        drain
+            .sink
+            .drain_operator_messages(&channel.name)
+            .await
+            .unwrap();
+
+        {
+            let state = drain.state.lock().unwrap();
+            let row = &state.rows[0];
+            assert!(
+                row.metadata_json.get("operator_pending").is_none(),
+                "{case}"
+            );
+            assert_eq!(row.session_id, Some(target), "{case}");
+            assert_eq!(
+                row.metadata_json["operator_question"]["kind"], "terminal",
+                "{case}"
+            );
+            assert_eq!(
+                row.metadata_json["operator_question"]["feedback"],
+                serde_json::to_value(code).unwrap(),
+                "{case}"
+            );
+            let mut expected = vec![
+                QuestionEffect::Classify(reply.id),
+                QuestionEffect::Claim(reply.id),
+                QuestionEffect::Complete(reply.id, target),
+            ];
+            if code != OperatorQuestionFeedback::None {
+                expected.push(QuestionEffect::Feedback("42".into(), None, code));
+            }
+            assert_eq!(state.question_effects, expected, "{case}");
+            assert!(
+                !state
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, DrainEffect::OperatorAction { .. })),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            harness.pending.resolves().len(),
+            usize::from(case == "resolved"),
+            "{case}"
+        );
+        harness.terminal_answer("native-tool-id", &input).await;
+        gated.release.notify_one();
+        assert_eq!(finished(task).await, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn operator_drain_completes_a_stale_claim_when_other_changes_during_claim_write() {
+    let (harness, drain, channel) = question_drain_fixture();
+    let input = two_question_input();
+    let task = harness.start(input.clone()).await;
+    select_other(&harness.controller, &channel, 0).await;
+    let mut reply = explicit_question_reply(channel.id);
+    reply
+        .metadata_json
+        .as_object_mut()
+        .unwrap()
+        .remove("reply_to_message_id");
+    {
+        let controller = harness.controller.clone();
+        let channel = channel.clone();
+        let mut state = drain.state.lock().unwrap();
+        state.rows.push(reply.clone());
+        state.claim_hook = Some(Box::new(move || {
+            Box::pin(async move {
+                select_other(&controller, &channel, 1).await;
+            })
+        }));
+    }
+
+    drain
+        .sink
+        .drain_operator_messages(&channel.name)
+        .await
+        .unwrap();
+
+    {
+        let state = drain.state.lock().unwrap();
+        let row = &state.rows[0];
+        assert!(row.metadata_json.get("operator_pending").is_none());
+        assert_eq!(row.metadata_json["operator_question"]["question_index"], 0);
+        assert_eq!(row.session_id, Some(SESSION_ID));
+        assert_eq!(
+            state.question_effects,
+            [
+                QuestionEffect::Classify(reply.id),
+                QuestionEffect::Claim(reply.id),
+                QuestionEffect::Apply(reply.id),
+                QuestionEffect::Complete(reply.id, SESSION_ID),
+                QuestionEffect::Feedback(
+                    "42".into(),
+                    None,
+                    OperatorQuestionFeedback::AlreadyResolved
+                ),
+            ]
+        );
+        assert!(
+            !state
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, DrainEffect::OperatorAction { .. }))
+        );
+    }
+    assert!(harness.pending.resolves().is_empty());
+    let mut next = typed("second answer", json!({"chat_id": "42"}));
+    next.channel_id = channel.id;
+    assert!(
+        harness
+            .controller
+            .handle(&channel.name, &next)
+            .await
+            .unwrap()
+    );
+    assert!(
+        harness.pending.resolves().is_empty(),
+        "stale answer did not fill the first question"
+    );
+    harness.terminal_answer("native-tool-id", &input).await;
+    assert_eq!(finished(task).await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn supplied_operator_claim_for_a_real_prompt_is_classified_as_fresh_input() {
+    let (harness, drain, channel) = question_drain_fixture();
+    let input = tool_input();
+    let task = harness.start(input.clone()).await;
+    let prompt = harness.prompt();
+    harness.comms.state().stored_reply_source = Some(prompt.clone());
+    let mut inbound = drain_support::telegram("supplied-real-claim", "operator", "private");
+    inbound.platform_destination = "42".into();
+    inbound.content = "unsolicited answer".into();
+    inbound
+        .metadata
+        .insert("reply_to_message_id".into(), json!("prompt"));
+    inbound.metadata.insert(
+        "operator_question".into(),
+        json!({
+            "kind": "answer", "message_id": Uuid::new_v4(), "channel_id": channel.id,
+            "chat_id": "42", "thread_id": null, "session_id": SESSION_ID,
+            "interaction_id": interaction_id(), "delivery_message_id": prompt.id,
+            "question_index": 0, "question_key": "Which framework?",
+        }),
+    );
+
+    let handled = drain
+        .sink
+        .handle_inbound(&channel.name, vec![inbound])
+        .await
+        .unwrap();
+
+    assert_eq!(handled.len(), 1);
+    assert!(!handled[0].metadata.contains_key("operator_question"));
+    {
+        let state = drain.state.lock().unwrap();
+        let [row] = state.rows.as_slice() else {
+            panic!("one inbound row")
+        };
+        assert_eq!(row.metadata_json["operator_question"]["kind"], "terminal");
+        assert_eq!(
+            row.metadata_json["operator_question"]["feedback"],
+            "choose_other"
+        );
+        assert!(row.metadata_json.get("operator_pending").is_none());
+        assert_eq!(
+            state.question_effects,
+            [
+                QuestionEffect::Classify(row.id),
+                QuestionEffect::Claim(row.id),
+                QuestionEffect::Complete(row.id, SESSION_ID),
+                QuestionEffect::Feedback("42".into(), None, OperatorQuestionFeedback::ChooseOther),
+            ]
+        );
+        assert!(
+            !state
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, DrainEffect::OperatorAction { .. }))
+        );
+    }
+    assert!(harness.pending.resolves().is_empty());
+    harness.terminal_answer("native-tool-id", &input).await;
+    assert_eq!(finished(task).await, None);
+}
+
+fn question_drain_fixture() -> (Harness, DrainFixture, ChannelConfig) {
+    let harness = Harness::new();
+    let drain = DrainFixture::new(
+        "telegram",
+        json!({"allow_from": ["operator"], "operator_project_id": "test-project"}),
+        false,
+    );
+    let channel = {
+        let mut state = drain.state.lock().unwrap();
+        state.operator_target = Some(SESSION_ID);
+        for holder in [SESSION_ID, OTHER_SESSION_ID] {
+            state
+                .sessions
+                .insert(holder, drain_support::session(holder, "active"));
+        }
+        state.question_controller = Some(harness.controller.clone());
+        state.channel.clone()
+    };
+    harness.comms.state().channels = vec![channel.clone()];
+    (harness, drain, channel)
+}
+
+fn explicit_question_reply(channel_id: Uuid) -> CommsMessage {
+    let mut row = typed(
+        "a pending reply",
+        json!({
+            "chat_id": "42", "platform_destination": "42", "reply_to_message_id": "prompt",
+            "operator_pending": true,
+        }),
+    );
+    row.channel_id = channel_id;
+    row.session_id = None;
+    row
+}
+
+async fn select_other(
+    controller: &TelegramQuestionController,
+    channel: &ChannelConfig,
+    index: u64,
+) {
+    let mut button = callback(json!("other"), index);
+    button.channel_id = channel.id;
+    assert!(controller.handle(&channel.name, &button).await.unwrap());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1286,6 +1846,17 @@ impl QuestionComms for DetachableComms {
     ) -> BoxFut<'a, Result<CommsMessage, AdapterError>> {
         self.inner
             .send_message(channel_name, content, session_id, metadata)
+    }
+
+    fn send_question_feedback<'a>(
+        &'a self,
+        channel_name: &'a str,
+        expected_channel_id: Uuid,
+        content: &'a str,
+        metadata: Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), AdapterError>> {
+        self.inner
+            .send_question_feedback(channel_name, expected_channel_id, content, metadata)
     }
 
     fn edit_keyboard_message<'a>(

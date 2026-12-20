@@ -3,7 +3,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::sandbox_list_record;
+use super::{ending_violation_count, sandbox_list_record};
+use crate::termination::SandboxViolations;
 
 /// Writes an active run's live log and returns its path.
 fn live_log(home: &TempDir, run: &str, contents: &[u8]) -> String {
@@ -84,5 +85,49 @@ fn a_log_the_held_open_refuses_falls_back_to_the_frozen_count() {
             "{path}"
         );
         assert_eq!(budget, 1_000, "{path}");
+    }
+}
+
+/// Writes a reaped run's retained log and returns its path.
+fn retained_log(home: &TempDir, name: &str, contents: &[u8]) -> String {
+    let path = home.path().join("logs/sandbox-violations").join(name);
+    std::fs::create_dir_all(path.parent().expect("log directory")).expect("create log directory");
+    std::fs::write(&path, contents).expect("write log");
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn an_ending_run_counts_its_live_log_before_its_retained_one() {
+    let home = tempfile::tempdir().expect("home");
+    let live = live_log(&home, "run", b"a\n\nb\nc\n");
+    let retained = retained_log(&home, "run.jsonl", b"a\n");
+    let counted = |count| {
+        Some(SandboxViolations {
+            count,
+            truncated: false,
+        })
+    };
+    let both = json!({"violation_path": live, "retained_violation_path": retained});
+    assert_eq!(ending_violation_count(home.path(), Some(&both)), counted(3));
+    let kept = json!({"retained_violation_path": retained, "violation_count": 9});
+    assert_eq!(ending_violation_count(home.path(), Some(&kept)), counted(1));
+}
+
+#[test]
+fn an_ending_run_without_a_trusted_log_has_no_count() {
+    let home = tempfile::tempdir().expect("home");
+    let outside = home.path().join("violations.jsonl");
+    std::fs::write(&outside, b"a\n").expect("write log");
+    let outside = outside.to_string_lossy();
+    let untrusted = json!({
+        "violation_path": outside, "retained_violation_path": outside, "violation_count": 5
+    });
+    for raw in [
+        None,
+        Some(&json!("text")),
+        Some(&json!({})),
+        Some(&untrusted),
+    ] {
+        assert_eq!(ending_violation_count(home.path(), raw), None, "{raw:?}");
     }
 }

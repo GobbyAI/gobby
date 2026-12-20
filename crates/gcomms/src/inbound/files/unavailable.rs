@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use super::{AttachmentError, AttachmentRecord, StoredInboundAttachment};
 use crate::adapter::{ChannelAdapter, InboundAttachment};
+use crate::inbound::voice::VoiceSnapshot;
 use crate::model::CommsMessage;
 
 pub struct AttachmentRoot;
@@ -29,6 +30,7 @@ impl AttachmentRoot {
         _: &dyn ChannelAdapter,
         _: &[InboundAttachment],
         _: u64,
+        _: bool,
     ) -> Result<CapturedAttachments, AttachmentError> {
         Err(AttachmentError::Refused)
     }
@@ -36,6 +38,7 @@ impl AttachmentRoot {
 
 pub(in crate::inbound) struct CapturedAttachments {
     pub files: Vec<StoredInboundAttachment>,
+    pub voice: Option<VoiceSnapshot>,
 }
 
 impl CapturedAttachments {

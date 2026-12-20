@@ -920,13 +920,16 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         }
         assert_eq!(format!("{response:?}"), format!("{expected:?}"));
 
+        // Bound: the session is not stored in the admitted scope, so the turn read refuses; the
+        // door admits the ended run, so the lane admits none.
         let end = lanes.end_services();
         assert!(matches!(
             end.attested_turns(binding).await,
-            Err(HandlerError::SeamUnavailable { .. })
+            Err(HandlerError::SeamUnavailable { message })
+                if message == "the session-end lane could not read the turn generation"
         ));
-        assert!(end.admit_run(binding).await.is_err());
-        assert!(end.workflow_cleanup_available().is_err());
+        assert!(matches!(end.admit_run(binding).await, Ok(None)));
+        assert!(matches!(end.workflow_cleanup_available(), Ok(true)));
 
         let compaction = lanes.compaction();
         let now = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;

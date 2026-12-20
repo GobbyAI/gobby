@@ -1,5 +1,5 @@
 #[path = "../../tests/common/fake_http.rs"]
-mod fake_http;
+pub(super) mod fake_http;
 
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};

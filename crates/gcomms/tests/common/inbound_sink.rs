@@ -11,11 +11,15 @@ use gobby_comms::adapter::{
 };
 use gobby_comms::attachment_send::ATTACHMENT_CAP_KEY;
 use gobby_comms::inbound::files::StoredInboundAttachment;
-use gobby_comms::inbound::{HubInboundSink, InboundCall, InboundComms, InboundIdentity};
+use gobby_comms::inbound::{
+    AppliedQuestion, HubInboundSink, InboundCall, InboundComms, InboundIdentity,
+    OperatorQuestionClaim, OperatorQuestionFeedback, QuestionRoute, Transcriber,
+};
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
 use gobby_comms::store::StoreError;
-use gobby_comms::telegram_actions::ActionSession;
+use gobby_comms::telegram_actions::{ActionSession, OperatorConversation};
+use gobby_comms::telegram_questions::TelegramQuestionController;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::TransactionError;
 use gobby_core::route_family::BoxFut;
@@ -25,10 +29,17 @@ use uuid::Uuid;
 pub const CHANNEL: &str = "fixture";
 pub const DESTINATION: &str = "-42";
 pub const CAP: u64 = 16;
+pub const VOICE_TIMEOUT_SECONDS: u64 = 7;
+pub const OPERATOR_ERROR_MARKER: &str = "fixture-operator-source-marker";
+
+#[derive(Debug, thiserror::Error)]
+#[error("fixture operator target storage failure: {0}")]
+struct OperatorTargetError(#[source] std::io::Error);
 
 #[derive(Clone)]
 pub enum Fetch {
     Bytes(Vec<u8>),
+    Audio(Vec<u8>, &'static str),
     MoveStaging(PathBuf),
     WriteThenFail,
     PolicyRefused,
@@ -39,6 +50,7 @@ pub enum Fetch {
 #[derive(Default)]
 pub struct Adapter {
     pub next_poll: Mutex<Option<Vec<InboundMessage>>>,
+    pub poll_started: tokio::sync::Notify,
     pub acknowledgments: Mutex<Vec<Vec<InboundMessage>>>,
     pub fetches: Mutex<Vec<(PathBuf, u64)>>,
     pub results: Mutex<VecDeque<Fetch>>,
@@ -58,7 +70,10 @@ impl ChannelAdapter for Adapter {
         Box::pin(async { Ok(()) })
     }
     fn inbound<'a>(&'a self, _: InboundDelivery<'a>) -> AdapterCall<'a, Vec<InboundMessage>> {
-        Box::pin(async { Ok(self.next_poll.lock().unwrap().take().unwrap_or_default()) })
+        Box::pin(async {
+            self.poll_started.notify_one();
+            Ok(self.next_poll.lock().unwrap().take().unwrap_or_default())
+        })
     }
     fn acknowledge<'a>(&'a self, messages: &'a [InboundMessage]) -> AdapterCall<'a, ()> {
         Box::pin(async {
@@ -94,11 +109,19 @@ impl ChannelAdapter for Adapter {
                 .unwrap()
                 .pop_front()
                 .expect("scripted attachment fetch");
-            match outcome {
-                Fetch::Bytes(bytes) => std::fs::write(into, bytes).unwrap(),
+            let content_type = match outcome {
+                Fetch::Bytes(bytes) => {
+                    std::fs::write(into, bytes).unwrap();
+                    "text/plain"
+                }
+                Fetch::Audio(bytes, mime) => {
+                    std::fs::write(into, bytes).unwrap();
+                    mime
+                }
                 Fetch::MoveStaging(detached) => {
                     std::fs::write(into, b"fixture bytes").unwrap();
                     std::fs::rename(into.parent().unwrap(), detached).unwrap();
+                    "text/plain"
                 }
                 Fetch::WriteThenFail => {
                     std::fs::write(into, b"partial").unwrap();
@@ -107,16 +130,22 @@ impl ChannelAdapter for Adapter {
                 Fetch::PolicyRefused => {
                     return Err(AdapterError::Platform("fixture cap refusal".into()));
                 }
-                Fetch::Symlink(target) => std::os::unix::fs::symlink(target, into).unwrap(),
-                Fetch::Directory => std::fs::create_dir(into).unwrap(),
-            }
+                Fetch::Symlink(target) => {
+                    std::os::unix::fs::symlink(target, into).unwrap();
+                    "text/plain"
+                }
+                Fetch::Directory => {
+                    std::fs::create_dir(into).unwrap();
+                    "text/plain"
+                }
+            };
             // Deliberately inaccurate length: the sink must bound its own handle read.
             Ok(FetchedAttachment {
                 filename: attachment
                     .filename
                     .clone()
                     .unwrap_or_else(|| "fixture-file".into()),
-                content_type: "text/plain".into(),
+                content_type: content_type.into(),
                 size_bytes: 1,
                 platform_path: "fixture-provider-path".into(),
             })
@@ -146,8 +175,22 @@ pub enum Effect {
     Accept(String),
     Insert(String),
     Action(String),
+    OperatorAction { label: String, session: Uuid },
+    OperatorLookup,
+    Reconcile(String),
     Event(String),
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionEffect {
+    Classify(Uuid),
+    Claim(Uuid),
+    Apply(Uuid),
+    Complete(Uuid, Uuid),
+    Feedback(String, Option<String>, OperatorQuestionFeedback),
+}
+
+type ClaimHook = Box<dyn FnOnce() -> BoxFut<'static, ()> + Send>;
 
 pub enum Insert {
     Fail(String),
@@ -171,6 +214,19 @@ pub struct State {
     pub callback_allowed: bool,
     pub accept_callback: bool,
     pub consume: Option<String>,
+    pub operator_target: Option<Uuid>,
+    pub operator_conversation: Option<OperatorConversation>,
+    pub operator_conversation_error: bool,
+    pub operator_target_error: bool,
+    pub pending_action_failure: Option<String>,
+    pub operator_action_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    pub question_effects: Vec<QuestionEffect>,
+    pub question_routes: HashMap<Uuid, QuestionRoute>,
+    pub question_applications: VecDeque<Result<AppliedQuestion, &'static str>>,
+    pub question_completion_failures: usize,
+    pub concurrent_claim: Option<OperatorQuestionClaim>,
+    pub question_controller: Option<Arc<TelegramQuestionController>>,
+    pub claim_hook: Option<ClaimHook>,
 }
 
 #[derive(Clone)]
@@ -403,14 +459,247 @@ impl InboundComms for Backend {
         message: &'a CommsMessage,
     ) -> InboundCall<'a, bool> {
         Box::pin(async move {
+            let operator_pending = message.metadata_json["operator_pending"] == true;
+            if operator_pending {
+                let gate = self.0.lock().unwrap().operator_action_gate.take();
+                if let Some((entered, release)) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
             let mut state = self.0.lock().unwrap();
             state.effects.push(Effect::Action(label(message)));
+            if operator_pending {
+                let session = message.session_id.expect("drain supplies a routed session");
+                let label = label(message);
+                state.effects.push(Effect::OperatorAction {
+                    label: label.clone(),
+                    session,
+                });
+                if state.pending_action_failure.as_ref() != Some(&label) {
+                    let row = state
+                        .rows
+                        .iter_mut()
+                        .find(|row| row.id == message.id)
+                        .unwrap();
+                    row.metadata_json
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("operator_pending");
+                    row.session_id = Some(session);
+                }
+                return Ok(true);
+            }
             Ok(
                 state.consume.as_ref() == message.platform_message_id.as_ref()
                     && state.consume.is_some(),
             )
         })
     }
+    fn operator_conversation<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<OperatorConversation>, StoreError>> {
+        Box::pin(async move {
+            let mut state = self.0.lock().unwrap();
+            state.effects.push(Effect::OperatorLookup);
+            if state.operator_conversation_error {
+                return Err(StoreError::Direction);
+            }
+            Ok(state.operator_conversation.clone())
+        })
+    }
+
+    fn reconcile_operator_target<'a>(
+        &'a self,
+        _: &'a ChannelConfig,
+        conversation_id: &'a str,
+    ) -> InboundCall<'a, Option<Uuid>> {
+        Box::pin(async move {
+            let mut state = self.0.lock().unwrap();
+            state
+                .effects
+                .push(Effect::Reconcile(conversation_id.into()));
+            if state.operator_target_error {
+                return Err(
+                    OperatorTargetError(std::io::Error::other(OPERATOR_ERROR_MARKER)).into(),
+                );
+            }
+            Ok(state.operator_target)
+        })
+    }
+
+    fn recover_operator_messages(&self, channel_id: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {
+        Box::pin(async move {
+            let state = self.0.lock().unwrap();
+            let mut rows: Vec<_> = state
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.channel_id == channel_id
+                        && row.direction == Direction::Inbound
+                        && row.metadata_json["operator_pending"] == true
+                })
+                .cloned()
+                .collect();
+            rows.sort_by_key(|row| (row.created_at, row.id));
+            Ok(rows)
+        })
+    }
+
+    fn get_message(&self, message_id: Uuid) -> InboundCall<'_, Option<CommsMessage>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .find(|row| row.id == message_id)
+                .cloned())
+        })
+    }
+
+    fn handle_operator_action<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        message: &'a CommsMessage,
+    ) -> InboundCall<'a, bool> {
+        self.handle_session_action(channel, message)
+    }
+
+    fn classify_operator_question<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        message: &'a CommsMessage,
+    ) -> InboundCall<'a, QuestionRoute> {
+        Box::pin(async move {
+            let controller = {
+                let mut state = self.0.lock().unwrap();
+                state
+                    .question_effects
+                    .push(QuestionEffect::Classify(message.id));
+                if let Some(route) = state.question_routes.get(&message.id) {
+                    return Ok(route.clone());
+                }
+                state.question_controller.clone()
+            };
+            match controller {
+                Some(controller) => controller
+                    .classify(channel, message)
+                    .await
+                    .map_err(Into::into),
+                None => Ok(QuestionRoute::NoMatch),
+            }
+        })
+    }
+
+    fn claim_operator_question<'a>(
+        &'a self,
+        claim: &'a OperatorQuestionClaim,
+    ) -> InboundCall<'a, bool> {
+        Box::pin(async move {
+            let hook = self.0.lock().unwrap().claim_hook.take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+            let message_id = match claim {
+                OperatorQuestionClaim::Answer { message_id, .. }
+                | OperatorQuestionClaim::Terminal { message_id, .. } => *message_id,
+            };
+            let mut state = self.0.lock().unwrap();
+            state
+                .question_effects
+                .push(QuestionEffect::Claim(message_id));
+            let competing = state.concurrent_claim.take();
+            let row = state
+                .rows
+                .iter_mut()
+                .find(|row| row.id == message_id)
+                .unwrap();
+            assert!(row.metadata_json.get("operator_question").is_none());
+            row.metadata_json["operator_question"] =
+                serde_json::to_value(competing.as_ref().unwrap_or(claim)).unwrap();
+            Ok(competing.is_none())
+        })
+    }
+
+    fn apply_operator_question<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        message: &'a CommsMessage,
+        claim: &'a OperatorQuestionClaim,
+    ) -> InboundCall<'a, AppliedQuestion> {
+        Box::pin(async move {
+            let controller = {
+                let mut state = self.0.lock().unwrap();
+                let stored = state.rows.iter().find(|row| row.id == message.id).unwrap();
+                assert_eq!(
+                    stored.metadata_json["operator_question"],
+                    serde_json::to_value(claim).unwrap()
+                );
+                state
+                    .question_effects
+                    .push(QuestionEffect::Apply(message.id));
+                if let Some(result) = state.question_applications.pop_front() {
+                    return result.map_err(Into::into);
+                }
+                state
+                    .question_controller
+                    .clone()
+                    .expect("registered prompt controller")
+            };
+            controller
+                .apply_claim(channel, message, claim)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn complete_operator_message(&self, message_id: Uuid, session_id: Uuid) -> InboundCall<'_, ()> {
+        Box::pin(async move {
+            let mut state = self.0.lock().unwrap();
+            state
+                .question_effects
+                .push(QuestionEffect::Complete(message_id, session_id));
+            if state.question_completion_failures > 0 {
+                state.question_completion_failures -= 1;
+                return Err("fixture completion write failure".into());
+            }
+            let row = state
+                .rows
+                .iter_mut()
+                .find(|row| row.id == message_id)
+                .unwrap();
+            row.metadata_json
+                .as_object_mut()
+                .unwrap()
+                .remove("operator_pending");
+            row.session_id = Some(session_id);
+            Ok(())
+        })
+    }
+
+    fn operator_question_feedback<'a>(
+        &'a self,
+        _: &'a ChannelConfig,
+        chat_id: &'a str,
+        thread_id: Option<&'a str>,
+        feedback: OperatorQuestionFeedback,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .question_effects
+                .push(QuestionEffect::Feedback(
+                    chat_id.to_owned(),
+                    thread_id.map(str::to_owned),
+                    feedback,
+                ));
+        })
+    }
+
     fn emit_message_received<'a>(&'a self, message: &'a CommsMessage) -> InboundCall<'a, ()> {
         Box::pin(async move {
             self.0
@@ -448,6 +737,15 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(kind: &str, policy: Value, auto_create_sessions: bool) -> Self {
+        Self::config(kind, policy, auto_create_sessions, None)
+    }
+
+    pub fn config(
+        kind: &str,
+        policy: Value,
+        auto_create_sessions: bool,
+        transcriber: Option<Arc<dyn Transcriber>>,
+    ) -> Self {
         let files_home = tempfile::tempdir().unwrap();
         DirBuilder::new()
             .mode(0o700)
@@ -482,28 +780,51 @@ impl Fixture {
             callback_allowed: false,
             accept_callback: false,
             consume: None,
+            operator_target: None,
+            operator_conversation: Some(OperatorConversation {
+                conversation_id: "dm:42".into(),
+                session_id: None,
+                identity_id: None,
+            }),
+            operator_conversation_error: false,
+            operator_target_error: false,
+            pending_action_failure: None,
+            operator_action_gate: None,
+            question_effects: Vec::new(),
+            question_routes: HashMap::new(),
+            question_applications: VecDeque::new(),
+            question_completion_failures: 0,
+            concurrent_claim: None,
+            question_controller: None,
+            claim_hook: None,
         }));
         let (_, config) = config_channel(ConfigEpoch {
             revision: 1,
             active_values: Arc::new(Map::from_iter([
                 (ATTACHMENT_CAP_KEY.to_owned(), json!(CAP)),
                 (
+                    "voice.transcription_timeout_seconds".to_owned(),
+                    json!(VOICE_TIMEOUT_SECONDS),
+                ),
+                (
                     "communications.auto_create_sessions".to_owned(),
                     json!(auto_create_sessions),
                 ),
             ])),
         });
-        let sink = Arc::new(
-            HubInboundSink::new(
-                Arc::new(Backend(state.clone())),
-                active,
-                config,
-                files_home.path(),
-            )
-            .unwrap(),
-        );
+        let sink = HubInboundSink::new(
+            Arc::new(Backend(state.clone())),
+            active,
+            config,
+            files_home.path(),
+        )
+        .unwrap();
+        let sink = match transcriber {
+            Some(transcriber) => sink.with_transcriber(transcriber),
+            None => sink,
+        };
         Self {
-            sink,
+            sink: Arc::new(sink),
             state,
             adapter,
             files_home,

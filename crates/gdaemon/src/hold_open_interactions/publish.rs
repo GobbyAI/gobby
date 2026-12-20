@@ -14,6 +14,14 @@ pub trait ConversationLookup: Send + Sync {
     fn conversation(&self, connection: WsConnectionId) -> Option<String>;
 }
 
+/// The web chat runtime's per-connection binding, whatever its project (B1: an empty
+/// conversation is `Some("")`, never `None`).
+impl ConversationLookup for gobby_chat::ws_heartbeat::ChatRuntime {
+    fn conversation(&self, connection: WsConnectionId) -> Option<String> {
+        self.connection_conversation_id(connection)
+    }
+}
+
 /// The WebSocket broker's selector: queues `frame` for every connected client `selects` keeps.
 pub trait ConnectionFrames: Send + Sync {
     fn publish_where(

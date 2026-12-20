@@ -776,3 +776,33 @@ fn terminal_backend_and_malformed_skill_have_public_refusals() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn definition_refuses_the_pending_step_transition_notice_as_a_caller_variable() -> Result<()> {
+    with_db(async |pool| {
+        seed_definition(&pool, AGENT, true, &body()).await?;
+        let before = rows_snapshot(&pool).await?;
+        let binding = FixtureDefinitionWorkspaceBinding::new([]);
+        let caller = object(json!({"_pending_step_transition_notice": "fixture-notice"}));
+        let result = apply(
+            &pool,
+            &binding,
+            ApplyDefinitionInput {
+                variables: Some(&caller),
+                task: ActivationTask::Resolved { reference: "#1" },
+                ..input(AGENT)
+            },
+        )
+        .await?;
+        assert_eq!(
+            result.answer,
+            refusal(
+                "variable_collision",
+                "Caller variables collide with reserved or definition-owned keys: _pending_step_transition_notice",
+            )
+        );
+        assert_eq!(rows_snapshot(&pool).await?, before);
+        assert!(binding.take_calls().is_empty());
+        Ok(())
+    })
+}
