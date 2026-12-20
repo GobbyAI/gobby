@@ -622,18 +622,21 @@ mod managed_browser_reads_as_python {
         }
     }
 
-    /// The answers of every class Python refuses a read, a request the door sent without an
-    /// admission included, collected before any assertion.
-    async fn refused_reads(router: &Router, path: &str) -> [(StatusCode, Value); 3] {
+    /// The operator's answer and those of an agent, an unauthenticated caller and a request
+    /// the door sent without an admission, collected before any assertion.
+    async fn gate_reads(router: &Router, path: &str) -> [(StatusCode, Value); 4] {
         [
+            get(router, path, Admission::Admitted(Caller::BreakGlass)).await,
             get(router, path, agent_caller()).await,
             get(router, path, Admission::Unauthenticated).await,
             send(router, Method::GET, path, None).await,
         ]
     }
 
-    /// admit_read's answer to each of `refused_reads`.
-    async fn assert_read_refused(path: &str, answers: [(StatusCode, Value); 3]) {
+    /// Python's answer to each of `gate_reads`. Python's agent capability matrix lets an
+    /// agent read graph counts and rebuild status (auth_service.py:158-159), as the operator
+    /// does; it refuses every other graph read. Every route refuses the other two.
+    async fn assert_read_gate(path: &str, answers: [(StatusCode, Value); 4], agent_reads: bool) {
         let forbidden = answer(Refusal::new(StatusCode::FORBIDDEN, None).into_response()).await;
         let unavailable = answer(
             Refusal::new(StatusCode::SERVICE_UNAVAILABLE, Some(ADMISSION_UNAVAILABLE))
@@ -644,8 +647,13 @@ mod managed_browser_reads_as_python {
             StatusCode::UNAUTHORIZED,
             json!({"detail": "Authentication required"}),
         );
-        let [agent, anonymous, absent] = answers;
-        assert_eq!(agent, forbidden, "an agent is refused {path}");
+        let [operator, agent, anonymous, absent] = answers;
+        if agent_reads {
+            assert_eq!(operator.0, StatusCode::OK, "{path}: {}", operator.1);
+            assert_eq!(agent, operator, "an agent reads {path} as the operator");
+        } else {
+            assert_eq!(agent, forbidden, "an agent is refused {path}");
+        }
         assert_eq!(
             anonymous, unauthenticated,
             "an unauthenticated caller is refused {path}"
@@ -669,11 +677,18 @@ mod managed_browser_reads_as_python {
             }),
         );
         let router = graph_router(&context).await;
-        assert_read_refused(ENTITIES, refused_reads(&router, ENTITIES).await).await;
+        assert_read_gate(ENTITIES, gate_reads(&router, ENTITIES).await, false).await;
     }
 
     #[tokio::test]
-    async fn status_refuses_other_classes_before_the_job_snapshot() {
+    async fn counts_admit_an_agent_and_refuse_other_classes() {
+        let fixture = fixture().await;
+        let answers = gate_reads(&fixture.router, COUNTS).await;
+        assert_read_gate(COUNTS, answers, true).await;
+    }
+
+    #[tokio::test]
+    async fn status_admits_an_agent_and_refuses_other_classes() {
         let fixture = fixture().await;
         seed_rebuild_prompts(&fixture.context).await;
         let router = maintenance_fixture(&fixture.context);
@@ -689,13 +704,18 @@ mod managed_browser_reads_as_python {
             .await
             .expect("hold the rebuild query");
         let id = start_job(&router, Some(PROJECT)).await;
-        let answers = refused_reads(&router, REBUILD_STATUS).await;
+        let answers = gate_reads(&router, REBUILD_STATUS).await;
         connection
             .batch_execute("ROLLBACK")
             .await
             .expect("release rebuild query");
         retained_job(&router, &id).await;
-        assert_read_refused(REBUILD_STATUS, answers).await;
+        assert_eq!(
+            answers[0].1["job_id"],
+            id.as_str(),
+            "the running job is read"
+        );
+        assert_read_gate(REBUILD_STATUS, answers, true).await;
     }
 }
 
