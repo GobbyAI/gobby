@@ -408,6 +408,41 @@ async fn another_claimed_leafs_checkout_is_left_out() -> Result<()> {
     Ok(())
 }
 
+/// Python keys `registered_checkout_owners` by realpath: a worktrees row at a symlink to the
+/// root alone leaves the root out, and a clones row at its real path then gives it no single
+/// owner, so it is inspected again (oracle receipt `oracle-26998-receipt.json`, #26998).
+#[tokio::test]
+async fn one_root_under_two_spellings_has_no_single_owner() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let root = &fixture.worktree;
+    std::fs::write(root.join("a.rs"), b"changed\n")?;
+    let found = dirty(&[(root, "a.rs")])?;
+    fixture
+        .remember(HOLDER, &ledger(json!({text(root)?: ["a.rs"]})))
+        .await?;
+    let link = fixture.base.join("worktree-link");
+    symlink(root, &link)?;
+
+    fixture
+        .register("worktrees", &link, Some(OTHER), "active", MACHINE)
+        .await?;
+    assert_eq!(
+        fixture.holder().await,
+        CheckoutState::Clean,
+        "the symlink spelling alone"
+    );
+
+    fixture
+        .sql(&format!(
+            "INSERT INTO clones (id, project_id, machine_id, clone_path, task_id)
+             VALUES (gen_random_uuid(), '{PROJECT}', '{MACHINE}', '{}', '{OTHER}')",
+            text(root)?
+        ))
+        .await?;
+    assert_eq!(fixture.holder().await, found, "both spellings");
+    Ok(())
+}
+
 /// A root Git cannot read is ignored only when it is no Git checkout and nothing registers it.
 #[tokio::test]
 async fn an_unreadable_root_is_ignored_only_when_nothing_registers_it() -> Result<()> {

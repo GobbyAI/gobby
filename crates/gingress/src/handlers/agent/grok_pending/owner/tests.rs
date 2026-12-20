@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::*;
+use crate::adapters::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
 use crate::adapters::grok::GrokAdapter;
 use crate::handlers::agent::grok_pending::state::BRIEFING_VARIABLE;
 use crate::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
@@ -351,26 +352,97 @@ fn grok_plan_filter_rechecks_final_effect_after_directive_page_ack() -> anyhow::
             plan_mode.then_some(&Value::Bool(true))
         );
     }
-    let component: PendingComponent = serde_json::from_value(json!({
-        "id": "prompt",
-        "text": format!("{DIRECTIVE}\n\nFinal payload."),
-        "parts": [["skill:fixture-plan-guide", DIRECTIVE], ["notes", "Final payload."]],
-        "plan_directive": DIRECTIVE,
-        "staged_effects": {"session_variables": {"plan_skill_directive_delivered": true}}
-    }))?;
-    let pages = super::super::paging::stage_component(
-        &component,
-        ADDITIONAL_CONTEXT_LIMIT,
-        split_context_piece,
-    )?;
-    let [directive_page, final_page] = pages.as_slice() else {
-        panic!("expected the directive and its final effect on separate pages");
-    };
-    assert_eq!(directive_page.text, DIRECTIVE);
-    assert_eq!(final_page.text, "Final payload.");
-    assert!(directive_page.staged_effects.is_empty());
-    assert_eq!(final_page.staged_effects, component.staged_effects);
-    assert_eq!(directive_page.plan_directive.as_deref(), Some(DIRECTIVE));
-    assert_eq!(final_page.plan_directive.as_deref(), Some(DIRECTIVE));
     Ok(())
+}
+
+/// Stash a synthetic rule's response and return the stored plan directive.
+fn stashed_directive(delivered: Option<bool>, parts: &[(&str, &str)]) -> Option<String> {
+    let mut response = HookResponse::default();
+    response.add_context(
+        parts
+            .iter()
+            .map(|(label, text)| ((*label).to_owned(), (*text).to_owned())),
+        false,
+    );
+    let mut updates = serde_json::Map::new();
+    updates.insert("fixture_rule_effect".into(), json!(true));
+    if let Some(delivered) = delivered {
+        updates.insert(PLAN_DELIVERED.into(), json!(delivered));
+    }
+    response.metadata.insert(
+        STAGED_EFFECTS.into(),
+        json!({ "session_variables": updates }),
+    );
+    let mut state = PendingState::default();
+    let session = Uuid::parse_str(SESSION).expect("fixture session id");
+    assert!(stash_response(
+        &mut state,
+        &event(HookEventType::BeforeAgent, "fixture-envelope"),
+        &mut response,
+        session,
+    ));
+    let [component] = state.briefing.pending() else {
+        panic!("one staged briefing component");
+    };
+    component.plan_directive.clone()
+}
+
+/// grok_pending_context.py:412-413 with _is_plan_contributor (:210-211): a delivered plan
+/// directive is recorded from the `skill:` part the rule's load effect contributed.
+#[test]
+fn grok_stash_records_the_delivered_skill_part_as_plan_directive() {
+    assert_eq!(
+        stashed_directive(
+            Some(true),
+            &[
+                ("rule:fixture-router", "Fixture routing note"),
+                ("skill:fixture-skill", "Load the fixture skill"),
+            ],
+        ),
+        Some("Load the fixture skill".to_owned())
+    );
+}
+
+/// Named divergence: Python marks only the part equal to the plan reference's directive
+/// (:206-207, :412), which it names. Rust may not name a bundled reference (rule 16), and a
+/// `skill:` part carries no rule provenance (gworkflows engine/effects.rs:79-85), so the first
+/// `skill:` part is recorded even when another skill's part precedes the plan part.
+#[test]
+fn grok_stash_records_the_first_skill_part_ahead_of_the_plan_part() {
+    assert_eq!(
+        stashed_directive(
+            Some(true),
+            &[
+                ("skill:fixture-other-skill", "Load the other fixture skill"),
+                ("skill:fixture-skill", "Load the fixture skill"),
+            ],
+        ),
+        Some("Load the other fixture skill".to_owned())
+    );
+}
+
+/// Python records no directive when no part contributes it (:412, the `any` is false).
+#[test]
+fn grok_stash_without_a_skill_part_records_no_plan_directive() {
+    assert_eq!(
+        stashed_directive(
+            Some(true),
+            &[("rule:fixture-router", "Fixture routing note")]
+        ),
+        None
+    );
+}
+
+/// Python's directive is empty unless the staged updates mark it delivered (:376-377).
+#[test]
+fn grok_stash_without_the_delivered_flag_records_no_plan_directive() {
+    for delivered in [None, Some(false)] {
+        assert_eq!(
+            stashed_directive(
+                delivered,
+                &[("skill:fixture-skill", "Load the fixture skill")]
+            ),
+            None
+        );
+    }
 }

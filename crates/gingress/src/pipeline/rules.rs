@@ -68,7 +68,10 @@ pub(super) async fn capture_first_turn_discovery(
             .parse()
             .map_err(|_| DispatchError::SeamUnavailable)?,
     };
-    let discovery = discovery.ok_or(DispatchError::SeamUnavailable)?;
+    // hooks/dispatchers/mcp.py:290-292: without a proxy the call is skipped and adds nothing.
+    let Some(discovery) = discovery else {
+        return Ok(Vec::new());
+    };
     let Some(result) = tokio::time::timeout_at(
         deadline.into(),
         discovery.list_servers(project, name_filter),
@@ -231,5 +234,33 @@ impl gobby_workflows::engine::driver::RuleDriver for UnboundRuleDriver {
 
     fn outcome_snapshot(&self) -> gobby_workflows::engine::driver::OutcomeSnapshot {
         Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// hooks/dispatchers/mcp.py:290-292: with no proxy the first-turn inventory call is skipped,
+    /// so the pass gains no context and the delivery is not refused.
+    #[tokio::test]
+    async fn first_turn_discovery_without_a_discovery_port_adds_nothing() {
+        let mut response = HookResponse::default();
+        response.metadata.insert(
+            "mcp_calls".into(),
+            json!([{
+                "server": "_proxy", "tool": "list_mcp_servers", "inject_result": true,
+                "arguments": {"name_filter": "fixture-*"},
+            }]),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            capture_first_turn_discovery(&response, PassProject::GlobalOnly, None, deadline).await,
+            Ok(Vec::new())
+        );
     }
 }

@@ -36,7 +36,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
@@ -49,6 +49,7 @@ use gobby_core::family::ConfigEpoch;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use crate::adapter::{AdapterError, InboundDelivery, SecretLookup};
 use crate::attachment_send::http::{
@@ -58,6 +59,7 @@ use crate::attachment_send::positive_setting;
 use crate::model::ChannelConfig;
 use crate::polling::InboundSink;
 use crate::runtime::{ActiveChannel, ActiveChannels, python_repr};
+use crate::teams::teams_app_id;
 use crate::teams_webhook::{TeamsKeySource, TeamsWebhookVerifier};
 use crate::telegram_adapter::resolve_reference;
 use crate::webhook::{
@@ -87,6 +89,28 @@ pub const VERIFICATIONS_BUSY: &str = "Too many webhook verifications in progress
 /// The 400 text for a verified payload that cannot be read, the text Python's JSON platforms
 /// raise.
 pub const MALFORMED_PAYLOAD: &str = "Invalid JSON payload";
+
+/// The original Teams request after verification for the selected channel and app.
+/// Only this module can issue the delivery. The JWT binds the Activity's service URL.
+pub struct VerifiedTeamsDelivery<'a> {
+    payload: &'a [u8],
+    headers: &'a [(String, String)],
+    channel_id: Uuid,
+    app_id: &'a str,
+}
+
+impl<'a> VerifiedTeamsDelivery<'a> {
+    pub(crate) fn into_pushed(self) -> InboundDelivery<'a> {
+        InboundDelivery::Pushed {
+            payload: self.payload,
+            headers: self.headers,
+        }
+    }
+
+    pub(crate) fn payload_for(&self, channel_id: Uuid, app_id: &str) -> Option<&'a [u8]> {
+        (self.channel_id == channel_id && self.app_id == app_id).then_some(self.payload)
+    }
+}
 
 /// What the webhook route works with.
 pub struct WebhookIngress {
@@ -121,13 +145,11 @@ impl WebhookIngress {
         }
     }
 
-    /// Whether the platform signed this request, by the channel's type. It blocks, for Teams
-    /// on a key fetch, so it runs on the blocking pool.
+    /// Whether a non-Teams platform signed this request, by the channel's type.
     fn verifies(
         &self,
         channel: &ChannelConfig,
         base_url: Option<&str>,
-        runtime: &Handle,
         payload: &[u8],
         headers: &[(String, String)],
         secret: &str,
@@ -143,9 +165,6 @@ impl WebhookIngress {
             "sms" => signed_url(channel, base_url).is_some_and(|url| {
                 let token = self.secret_or(secret, channel, "auth_token");
                 verify_twilio(payload, headers, &token, Some(&url))
-            }),
-            "teams" => self.teams_verifier(channel).is_some_and(|verifier| {
-                runtime.block_on(verifier.verify(payload, headers, (self.clock)()))
             }),
             _ => false,
         }
@@ -167,16 +186,17 @@ impl WebhookIngress {
         resolve_reference(value, self.secrets.as_ref()).filter(|value| !value.is_empty())
     }
 
-    fn teams_verifier(&self, channel: &ChannelConfig) -> Option<Arc<TeamsWebhookVerifier>> {
-        let app_id = self.setting(channel, "app_id")?;
+    fn teams_verifier(&self, app_id: &str) -> Arc<TeamsWebhookVerifier> {
         let mut verifiers = self.teams.lock().unwrap_or_else(PoisonError::into_inner);
-        let verifier = verifiers.entry(app_id).or_insert_with_key(|app_id| {
-            Arc::new(TeamsWebhookVerifier::new(
-                app_id,
-                Arc::clone(&self.teams_keys),
-            ))
-        });
-        Some(Arc::clone(verifier))
+        let verifier = verifiers
+            .entry(app_id.to_owned())
+            .or_insert_with_key(|app_id| {
+                Arc::new(TeamsWebhookVerifier::new(
+                    app_id,
+                    Arc::clone(&self.teams_keys),
+                ))
+            });
+        Arc::clone(verifier)
     }
 }
 
@@ -314,20 +334,24 @@ async fn receive_webhook(
     let Some(place) = CheckPlace::take(&ingress.checks, settings.max_checks) else {
         return detail(StatusCode::SERVICE_UNAVAILABLE, VERIFICATIONS_BUSY);
     };
+    let teams_app = (channel.config.channel_type == "teams").then(|| Arc::new(OnceLock::new()));
     let check = {
+        let teams_app = teams_app.clone();
         let (ingress, channel) = (Arc::clone(ingress), channel.config.clone());
         let (base_url, runtime) = (settings.base_url, Handle::current());
         move |payload: &[u8], headers: &[(String, String)], secret: &str| {
             // Held until the check ends, also when its request gave up on it.
             let _place = place;
-            ingress.verifies(
-                &channel,
-                base_url.as_deref(),
-                &runtime,
-                payload,
-                headers,
-                secret,
-            )
+            if let Some(verified_app) = teams_app {
+                let Some(app_id) = teams_app_id(&channel, ingress.secrets.as_ref()) else {
+                    return false;
+                };
+                let verifier = ingress.teams_verifier(&app_id);
+                runtime.block_on(verifier.verify(payload, headers, (ingress.clock)()))
+                    && verified_app.set(app_id).is_ok()
+            } else {
+                ingress.verifies(&channel, base_url.as_deref(), payload, headers, secret)
+            }
         }
     };
     if let Err(refusal) = verify_webhook(
@@ -351,6 +375,7 @@ async fn receive_webhook(
         name.clone(),
         payload,
         headers,
+        teams_app.and_then(|verified_app| verified_app.get().cloned()),
     ));
     delivery
         .await
@@ -365,12 +390,31 @@ async fn deliver(
     name: String,
     payload: Vec<u8>,
     headers: Vec<(String, String)>,
+    teams_app: Option<String>,
 ) -> Response<Body> {
-    let delivery = InboundDelivery::Pushed {
-        payload: &payload,
-        headers: &headers,
+    let received = match teams_app.as_deref() {
+        Some(app_id) => {
+            channel
+                .adapter
+                .inbound_verified_teams(VerifiedTeamsDelivery {
+                    payload: &payload,
+                    headers: &headers,
+                    channel_id: channel.config.id,
+                    app_id,
+                })
+                .await
+        }
+        None => {
+            channel
+                .adapter
+                .inbound(InboundDelivery::Pushed {
+                    payload: &payload,
+                    headers: &headers,
+                })
+                .await
+        }
     };
-    let messages = match channel.adapter.inbound(delivery).await {
+    let messages = match received {
         Ok(messages) => messages,
         Err(AdapterError::Malformed) => return malformed(&name),
         Err(_) => return failed(&name, "communications.webhook_parse"),

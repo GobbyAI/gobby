@@ -1,11 +1,11 @@
-//! Stable storage identities for losslessly staged context pieces.
+//! Stable storage identities and caps for queued context, and the flush that ships it.
 
 use std::collections::HashSet;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::adapters::degradation::{ContextError, ContextPiece};
+use crate::adapters::degradation::ContextError;
 
 use super::{PendingComponent, PendingQueue, state::PendingState};
 
@@ -45,74 +45,19 @@ fn stored_parts(component: &PendingComponent) -> Vec<(&str, &str)> {
     }
 }
 
-/// Split an original component once. Persist rendered text and label together,
-/// leaving receipt metadata exclusively on its final piece.
-pub fn stage_component(
-    component: &PendingComponent,
-    limit: usize,
-    mut split: impl FnMut(&str, &str, usize) -> Result<Vec<ContextPiece>, ContextError>,
-) -> Result<Vec<PendingComponent>, ContextError> {
-    if page_origin(&component.id).is_some() {
-        return Ok(vec![component.clone()]);
-    }
-    let mut pieces = Vec::new();
-    for (part, body) in stored_parts(component) {
-        let pages = split(part, body, limit)?;
-        if pages.is_empty() {
-            return Err(ContextError::Unpageable("pending context".to_owned()));
-        }
-        let is_plan_contributor = component
-            .plan_directive
-            .as_deref()
-            .is_some_and(|directive| PendingComponent::is_plan_contributor(part, body, directive));
-        if is_plan_contributor && pages.len() != 1 {
-            return Err(ContextError::Unpageable("plan directive".to_owned()));
-        }
-        pieces.extend(pages.into_iter().map(|piece| (piece, is_plan_contributor)));
-    }
-    let total = pieces.len();
-    Ok(pieces
-        .into_iter()
-        .enumerate()
-        .map(|(index, (piece, is_plan_contributor))| {
-            let number = index + 1;
-            let id = if total == 1 {
-                component.id.clone()
-            } else {
-                format!(
-                    "page:{}:{}:{number}:{total}",
-                    component.id.len(),
-                    component.id
-                )
-            };
-            let text = piece.text().into_owned();
-            let label = piece.label().into_owned();
-            PendingComponent {
-                id,
-                parts: vec![(label, text.clone())],
-                text,
-                message_ids: if number == total {
-                    component.message_ids.clone()
-                } else {
-                    Vec::new()
-                },
-                staged_effects: if number == total {
-                    component.staged_effects.clone()
-                } else {
-                    Default::default()
-                },
-                // The final page keeps the marker so its flag can be rechecked
-                // even after the directive page has been acknowledged.
-                plan_directive: if is_plan_contributor || number == total {
-                    component.plan_directive.clone()
-                } else {
-                    None
-                },
-            }
-        })
-        .collect())
+/// `_component_parts` (grok_pending_context.py:193-198): each component with text contributes
+/// its stored labelled parts, or its id and text.
+pub fn component_parts(components: &[PendingComponent]) -> Vec<(String, String)> {
+    components
+        .iter()
+        .filter(|component| !component.text.is_empty())
+        .flat_map(stored_parts)
+        .map(|(label, body)| (label.to_owned(), body.to_owned()))
+        .collect()
 }
 
+/// `_budget_view` (grok_pending_context.py:169-171): the stored component without `parts`,
+/// which repeat its text.
 #[derive(Serialize)]
 struct BudgetView<'a> {
     id: &'a str,
@@ -124,138 +69,88 @@ struct BudgetView<'a> {
     plan_directive: Option<&'a str>,
 }
 
-fn budget_size(component: &PendingComponent) -> Result<usize, ContextError> {
-    serde_json::to_vec(&BudgetView {
+fn budget_view(component: &PendingComponent) -> BudgetView<'_> {
+    BudgetView {
         id: &component.id,
         text: &component.text,
         message_ids: &component.message_ids,
         staged_effects: &component.staged_effects,
         plan_directive: component.plan_directive.as_deref(),
-    })
-    .map(|bytes| bytes.len())
-    .map_err(|_| ContextError::Effect("invalid pending context budget".to_owned()))
-}
-
-fn flattened(component: &PendingComponent) -> (String, ContextPiece) {
-    let label = match component.parts.as_slice() {
-        [(label, text)] if text == &component.text => label,
-        _ => &component.id,
-    };
-    (
-        component.id.clone(),
-        ContextPiece {
-            part: label.clone(),
-            body: component.text.clone(),
-            number: 0,
-            total: 0,
-        },
-    )
-}
-
-/// Queue-authorized ordered prefix and count of pieces withheld from the renderer.
-pub struct SelectedPrefix {
-    pub pieces: Vec<(String, ContextPiece)>,
-    pub queued_after: usize,
-}
-
-/// Apply storage thresholds to already staged pieces without consuming them.
-/// The renderer applies the provider text limit and may ship a shorter prefix.
-pub fn select_prefix(
-    briefing: &PendingQueue,
-    turn: &PendingQueue,
-) -> Result<SelectedPrefix, ContextError> {
-    let briefing = briefing.pending();
-    let turn = turn.pending();
-    let mut pieces: Vec<_> = briefing
-        .iter()
-        .take(BRIEFING_MAX_COMPONENTS)
-        .map(flattened)
-        .collect();
-    if briefing.len() <= BRIEFING_MAX_COMPONENTS {
-        let mut bytes = 2_usize; // JSON array brackets
-        for (index, component) in turn.iter().take(TURN_MAX_COMPONENTS).enumerate() {
-            let size = budget_size(component)?;
-            let candidate = bytes
-                .saturating_add(size)
-                .saturating_add(usize::from(index > 0));
-            if size > TURN_MAX_COMPONENT_BYTES || candidate > TURN_MAX_TOTAL_BYTES {
-                break;
-            }
-            bytes = candidate;
-            pieces.push(flattened(component));
-        }
     }
-    let queued_after = briefing.len() + turn.len() - pieces.len();
-    Ok(SelectedPrefix {
-        pieces,
-        queued_after,
-    })
 }
 
-/// Rendered context and the exact represented components for a later receipt.
+/// `_serialized_size` (grok_pending_context.py:165-166). A view that cannot be encoded counts
+/// as over every budget.
+fn serialized_size(value: &impl Serialize) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// Queue a stashed component under Python's caps (grok_pending_context.py:414-445). A full
+/// briefing refuses the new component. A turn component over its byte budget is refused, and
+/// the oldest turn components go until the count and the total size fit. Returns whether the
+/// queue changed.
+pub(super) fn enqueue_within_caps(
+    queue: &mut PendingQueue,
+    component: PendingComponent,
+    briefing: bool,
+) -> bool {
+    let before = queue.components.len();
+    if briefing {
+        if before >= BRIEFING_MAX_COMPONENTS {
+            tracing::error!(id = %component.id, "Dropping Grok briefing component after defensive cap");
+            return false;
+        }
+        queue.enqueue(component);
+        return queue.components.len() != before;
+    }
+    if serialized_size(&budget_view(&component)) > TURN_MAX_COMPONENT_BYTES {
+        tracing::debug!(id = %component.id, "Dropping oversized Grok turn-context component");
+        return false;
+    }
+    queue.enqueue(component);
+    if queue.components.len() == before {
+        return false;
+    }
+    while queue.components.len() > TURN_MAX_COMPONENTS
+        || serialized_size(&queue.components.iter().map(budget_view).collect::<Vec<_>>())
+            > TURN_MAX_TOTAL_BYTES
+    {
+        let dropped = queue.components.remove(0);
+        tracing::debug!(id = %dropped.id, "Dropping oldest Grok turn-context component");
+    }
+    true
+}
+
+/// The queued components one flush represents, for a later receipt.
 pub struct PreparedFlush {
-    pub text: String,
     pub represented: Vec<PendingComponent>,
 }
 
-fn stage_queue(
-    queue: &PendingQueue,
-    limit: usize,
-    split: &mut impl FnMut(&str, &str, usize) -> Result<Vec<ContextPiece>, ContextError>,
-) -> Result<PendingQueue, ContextError> {
-    let mut components = Vec::new();
-    for component in queue.pending() {
-        components.extend(stage_component(component, limit, &mut *split)?);
-    }
-    Ok(PendingQueue { components })
-}
-
-/// Stage and select without acknowledging. Keep promised turn overflow durable,
-/// including the preceding unacknowledged turn prefix, in original queue order.
-pub fn prepare_flush(
-    state: &mut PendingState,
-    limit: usize,
-    mut split: impl FnMut(&str, &str, usize) -> Result<Vec<ContextPiece>, ContextError>,
-    render: impl FnOnce(
-        &[(String, ContextPiece)],
-        usize,
-        usize,
-    ) -> Result<(String, Vec<String>), ContextError>,
-) -> Result<Option<PreparedFlush>, ContextError> {
-    if state.delivery.is_some()
-        || (state.briefing.pending().is_empty() && state.turn_context.pending().is_empty())
-    {
+/// The flush of `_flush_plan` (grok_pending_context.py:579-678): every queued briefing and
+/// turn component ships whole, with no budget at flush. The adapter's renderer pages the
+/// parts and carries what does not fit.
+pub fn prepare_flush(state: &PendingState) -> Result<Option<PreparedFlush>, ContextError> {
+    if state.delivery.is_some() {
         return Ok(None);
     }
-    let mut briefing = stage_queue(&state.briefing, limit, &mut split)?;
-    let mut turn = stage_queue(&state.turn_context, limit, &mut split)?;
-    let components = briefing.pending().iter().chain(turn.pending());
+    let represented: Vec<_> = state
+        .briefing
+        .pending()
+        .iter()
+        .chain(state.turn_context.pending())
+        .cloned()
+        .collect();
+    if represented.is_empty() {
+        return Ok(None);
+    }
     let mut ids = HashSet::new();
-    if !components
-        .clone()
+    if !represented
+        .iter()
         .all(|component| ids.insert(component.id.as_str()))
     {
         return Err(ContextError::Effect(
             "duplicate pending context identity".to_owned(),
         ));
     }
-    let selected = select_prefix(&briefing, &turn)?;
-    let (text, shipped_ids) = render(&selected.pieces, selected.queued_after, limit)?;
-    if shipped_ids.len() > selected.pieces.len()
-        || !shipped_ids
-            .iter()
-            .zip(&selected.pieces)
-            .all(|(shipped, (eligible, _))| shipped == eligible)
-    {
-        return Err(ContextError::Effect(
-            "invalid represented context prefix".to_owned(),
-        ));
-    }
-    let represented = components.take(shipped_ids.len()).cloned().collect();
-    if shipped_ids.len() < briefing.pending().len() + turn.pending().len() {
-        briefing.components.append(&mut turn.components);
-    }
-    state.briefing = briefing;
-    state.turn_context = turn;
-    Ok(Some(PreparedFlush { text, represented }))
+    Ok(Some(PreparedFlush { represented }))
 }

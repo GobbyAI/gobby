@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use gobby_core::git_child::GitExit;
+use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -16,8 +16,8 @@ use uuid::Uuid;
 use super::PassError;
 use super::compiled::{CompiledRuleSource, CompiledRules, rule_functions};
 use super::driver::{
-    AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
-    RuleDriver, SessionBinding, StopAnalysisHost,
+    AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
+    PassProject, RuleDriver, SessionBinding, StopAnalysisHost,
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
 use super::lifecycle::tool_identity;
@@ -39,7 +39,8 @@ use crate::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use crate::matching::selectors::Selection;
 use crate::normalize::normalize_tool_fields;
 use crate::seams::{
-    CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
+    CheckoutReadError, CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply,
+    NodeRequest,
 };
 use crate::templates::Templates;
 
@@ -424,6 +425,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         input: DriverInput<'_>,
         stop_analysis: Option<StopAnalysisHost<'_>>,
         path_host: Option<&PathHost>,
+        budget: Option<&BlockingBudget>,
     ) -> Result<DriverOutcome, DriverError> {
         let DriverInput {
             event,
@@ -444,10 +446,15 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let started = Instant::now();
         // Same-session FIFO: tokio's mutex queues waiters in order; the guard drops on cancel.
         let slot = session_id.map(|id| self.slot(id));
+        let waiting = Instant::now();
         let _held = match &slot {
             Some(slot) => Some(slot.lock().await),
             None => None,
         };
+        if let Some(budget) = budget {
+            // hooks.py:306-313: the wait for the session's turn spends none of the budget.
+            budget.extend(waiting.elapsed());
+        }
         // hooks.py:385-412: a timeout re-raises on every event; otherwise stop refuses, and any
         // other event continues on empty variables with no merge (:838).
         let (snapshot, loaded) = match session_id {
@@ -498,6 +505,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let resolved_path =
             project_path::resolve(&self.store, &mut checkout, checkout_origin, project, root)
                 .await?;
+        let inline_path = resolved_path.clone();
         let prepared = prepare_event(
             &mut checkout,
             event,
@@ -578,9 +586,16 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             inline_mcp: self.open_inline_mcp.as_ref().and_then(|open| {
                 open(InlineMcpDelivery {
                     session_id,
+                    binding: session_binding.clone(),
                     project,
                     checkout_origin,
-                    deadline,
+                    deadline: budget.map_or(deadline, |budget| budget.instant(deadline)),
+                    prompt: event
+                        .data
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    project_path: inline_path,
                 })
             }),
         };
@@ -681,7 +696,15 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
         &'a self,
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        self.evaluate_with_optional_stop_analysis(input, None)
+        self.evaluate_within(input, None)
+    }
+
+    fn evaluate_within<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+        budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate_delivery(input, None, None, budget)
     }
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot {
@@ -896,16 +919,23 @@ fn checkout_git<const N: usize>(
     args: [&str; N],
     deadline: Instant,
 ) -> Option<Vec<u8>> {
+    checkout_output(deadline, |timeout| {
+        checkout.run_git(cwd, &args.map(OsString::from), None, timeout)
+    })
+}
+
+/// The output of one successful Git read, within `deadline` and five seconds.
+fn checkout_output(
+    deadline: Instant,
+    read: impl FnOnce(Duration) -> Result<Result<GitOutput, GitChildError>, CheckoutReadError>,
+) -> Option<Vec<u8>> {
     let timeout = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(5));
     if timeout.as_millis() == 0 {
         return None;
     }
-    let output = checkout
-        .run_git(cwd, &args.map(OsString::from), None, timeout)
-        .ok()?
-        .ok()?;
+    let output = read(timeout).ok()?.ok()?;
     (output.status == GitExit::Code(0)).then_some(output.stdout)
 }
 

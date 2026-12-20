@@ -5,12 +5,16 @@
 //! Adapter work goes only through [`AdapterExecutionPort`]; an absent port runs
 //! [`UnboundAdapterExecution`], whose typed unavailable answer is never an allow.
 //!
-//! The Python steps this door does not run yet (the session-start claim, the AGY startup
-//! preflight, hold-open and web-chat approval, and delivery receipts) stay on the commit 26
-//! readiness list.
+//! An answer that waits on a person is held here, after its adapter has ended and outside that
+//! deadline. The AGY startup preflight, which Python also runs, stays on the commit 26 readiness
+//! list.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::{Future, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
@@ -20,6 +24,7 @@ use gobby_core::admission::{self as front_door, Caller};
 use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::session_credential::{SESSION_CREDENTIAL_FIELD, SessionCredential};
 use gobby_workflows::engine::driver::AdmissionRelease;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -28,11 +33,15 @@ use tokio::time::Instant;
 
 use crate::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome,
-    AdmittedDelivery, UnboundAdapterExecution,
+    AdmittedDelivery, PendingHold, UnboundAdapterExecution,
 };
 use crate::adapters::capabilities::is_tool_decision;
 use crate::envelope::{Envelope, EnvelopeError};
 use crate::hook_responses as answer;
+
+mod replay;
+
+pub use replay::{REPLAYED_HOLD_REASON, Replay, ReplayOutcome};
 
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
 const SESSION_HEADER: &str = "x-gobby-session-id";
@@ -48,8 +57,9 @@ const ABANDON_TIMEOUTS: u32 = 2;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
 const LOG: &str = "gobby.hooks";
+const ALREADY_PROCESSING: &str = "duplicate envelope already processing";
 
-/// The door's per-router state: one admission table for the sessions it serves.
+/// The door's state: one admission table for the sessions it serves, live and replayed.
 #[derive(Default)]
 pub struct Door {
     admission: Arc<Admission>,
@@ -91,9 +101,12 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     }
     let hub = read_machine_id_from_home(context.home());
     let caller = context.caller(&parts);
-    let verified_agent = match front_door::of(&parts) {
-        front_door::Admission::Admitted(Caller::Agent(claims)) => Some(claims.clone()),
-        _ => None,
+    let (verified_agent, key_machine) = match front_door::of(&parts) {
+        front_door::Admission::Admitted(Caller::Agent(claims)) => (Some(claims.clone()), None),
+        front_door::Admission::Admitted(Caller::ApiKey { machine_id, .. }) => {
+            (None, Some(machine_id.clone()))
+        }
+        _ => (None, None),
     };
     // An agent token carries no key identity, so the scope alone would take its envelope's
     // word for the hub. Only a token minted on the hub delivers here.
@@ -125,7 +138,8 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
                 pending.hook_type.clone_from(&hook_type);
                 pending
             }
-            Ok(Taken::Answer(response)) => return response,
+            Ok(Taken::Answered(response)) => return answer::json(StatusCode::OK, &response),
+            Ok(Taken::Duplicate { status, reason }) => return answer::duplicate(&status, reason),
             Err(error) => {
                 tracing::warn!(target: LOG, "hook envelope claim failed: {error}");
                 return answered(answer::exception(&hook_type, critical, &error.to_string()));
@@ -135,12 +149,16 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     // The claim renews from here, through queued admission, until its worker ends.
     let renewal = pending.lease.as_ref().map(Lease::renewal);
 
-    // Any value counts, as in Python (session_claim.py:40), even one that is not text. An
-    // agent run claims no session, so nothing needs its process.
+    // Any value counts, as in Python (session_claim.py:40), even one that is not text.
     let agent_run = headers
         .get(AGENT_RUN_HEADER)
         .is_some_and(|run| !run.is_empty());
-    let peer = if agent_run {
+    // A verified run claims no session, so nothing needs its process. A header alone proves no
+    // run, so its process is still read.
+    let verified_run = verified_agent
+        .as_ref()
+        .is_some_and(|agent| agent.agent_run_id.is_some());
+    let peer = if verified_run {
         None
     } else {
         front_door::verified_socket_peer(&parts).await
@@ -157,17 +175,15 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         Some(session) => match door.admission.acquire(session, timeout, deadline).await {
             Some(slot) => Some(slot),
             None => {
-                release(pending.disarm()).await;
+                pending.release().await;
                 return answer::retry("adapter_timeout");
             }
         },
     };
-    if let Some(lease) = &pending.lease
-        && !lease.owned().await
-    {
+    if !pending.owned().await {
         // Another owner holds the envelope now: answer as its duplicate and run nothing.
         pending.disarm();
-        return answer::duplicate("processing", "duplicate envelope already processing");
+        return already_processing();
     }
 
     let port: Arc<dyn AdapterExecution> = match context.extension::<AdapterExecutionPort>() {
@@ -180,7 +196,9 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         live_decision_id: live.map(str::to_owned),
         platform_session_id: session,
         verified_agent,
+        key_machine,
         agent_run,
+        replayed: false,
         peer,
         scope,
         hub: hub
@@ -190,32 +208,50 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         deadline: deadline.into_std(),
         admission: Box::new(AdmissionHandle::of(slot.as_ref())),
     };
-    let worker = pending.worker.insert(tokio::spawn(async move {
-        let _renewal = renewal;
-        let _slot = slot;
-        port.execute(delivery).await
-    }));
-    let Ok(joined) = tokio::time::timeout_at(deadline, worker).await else {
-        // Dropping the armed guard hands the worker to its one late finalizer.
-        drop(pending);
+    let execution = async move { port.execute(delivery).await };
+    let Some((_renewal, result)) = run(&mut pending, renewal, slot, execution, deadline).await
+    else {
         tracing::warn!(target: LOG, "retrying hook after adapter timeout");
         return answer::retry("adapter_timeout");
     };
-    let claim = pending.disarm();
-    let result = joined.unwrap_or_else(|error| {
-        Err(AdapterExecutionError::Failed {
-            message: error.to_string(),
-        })
-    });
-    settle(result, claim, &hook_type, critical, live.is_some()).await
+    settle(result, pending, critical, live.is_some()).await
+}
+
+/// What a worker ends with. The claim's renewal comes back with the result, so it outlives the
+/// worker until the answer is final.
+type Ran = (
+    Option<Renewal>,
+    Result<AdapterOutcome, AdapterExecutionError>,
+);
+
+/// Runs `execution` on a worker that holds the session's `slot`, until `deadline`. `None` leaves
+/// the worker in the armed guard, whose drop hands it to its one late finalizer.
+async fn run(
+    pending: &mut Pending,
+    renewal: Option<Renewal>,
+    slot: Option<Slot>,
+    execution: impl Future<Output = Result<AdapterOutcome, AdapterExecutionError>> + Send + 'static,
+    deadline: Instant,
+) -> Option<Ran> {
+    let worker = pending.worker.insert(tokio::spawn(async move {
+        let _slot = slot;
+        (renewal, execution.await)
+    }));
+    let joined = tokio::time::timeout_at(deadline, worker).await.ok()?;
+    pending.worker = None;
+    Some(joined.unwrap_or_else(|error| {
+        let message = error.to_string();
+        (None, Err(AdapterExecutionError::Failed { message }))
+    }))
 }
 
 /// The request's claim and worker until the request settles them. Dropped while armed (a
 /// timeout, or a request cancelled by its client), it leaves one finalizer: the worker's
-/// late settlement when a worker runs, else the claim's release.
+/// late settlement when a worker runs, else the claim's release. An answer that waits on a
+/// person has no worker any more, so a client that leaves then releases its claim.
 struct Pending {
     lease: Option<Lease>,
-    worker: Option<JoinHandle<Result<AdapterOutcome, AdapterExecutionError>>>,
+    worker: Option<JoinHandle<Ran>>,
     hook_type: String,
 }
 
@@ -224,6 +260,37 @@ impl Pending {
     fn disarm(&mut self) -> Option<Lease> {
         self.worker = None;
         self.lease.take()
+    }
+
+    /// Whether the claim, if there is one, is still this request's.
+    async fn owned(&self) -> bool {
+        match &self.lease {
+            Some(lease) => lease.owned().await,
+            None => true,
+        }
+    }
+
+    async fn release(&mut self) {
+        if let Some(lease) = self.disarm() {
+            lease.release().await;
+        }
+    }
+
+    /// Records `response` as the envelope's terminal answer; whether the claim took it.
+    async fn finalize(&mut self, response: &Value) -> bool {
+        let hook_type = std::mem::take(&mut self.hook_type);
+        let Some(lease) = self.disarm() else {
+            return true;
+        };
+        let response = Some(response.clone());
+        let stored = lease
+            .ledger
+            .finalize(&lease.id, &lease.token, response, Some(&hook_type))
+            .await;
+        stored.unwrap_or_else(|error| {
+            tracing::warn!(target: LOG, "failed to finalize hook envelope {}: {error}", lease.id);
+            false
+        })
     }
 }
 
@@ -252,19 +319,36 @@ impl Drop for Pending {
 /// can never reach an allowing arm.
 async fn settle(
     result: Result<AdapterOutcome, AdapterExecutionError>,
-    claim: Option<Lease>,
-    hook_type: &str,
+    mut pending: Pending,
     critical: bool,
     live: bool,
 ) -> Response<Body> {
     match result {
-        Ok(outcome) => {
+        Ok(mut outcome) => {
             let denies = answer::encodes_denial(&outcome.response);
             if live && !outcome.evaluated && !denies {
-                release(claim).await;
+                pending.release().await;
                 return answer::retry("no_verdict");
             }
-            let mut response = processed(claim, outcome.response, hook_type).await;
+            // A denial is final: nobody is asked about it.
+            if let Some(hold) = outcome.hold.take().filter(|_| !denies) {
+                match held(&hold, &outcome.response).await {
+                    Ok(Some(chosen)) => outcome.response = chosen,
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(target: LOG, "retrying hook after its hold failed: {error}");
+                        pending.release().await;
+                        // Not an adapter timeout: the hook client lets a tool run on that one.
+                        return answer::retry("hold_failed");
+                    }
+                }
+                if !pending.owned().await {
+                    pending.disarm();
+                    return already_processing();
+                }
+            }
+            let mut response =
+                processed(&mut pending, outcome.response, outcome.credential.as_ref()).await;
             if live {
                 response.headers_mut().insert(
                     answer::VERDICT_HEADER,
@@ -275,24 +359,24 @@ async fn settle(
         }
         Err(AdapterExecutionError::Unavailable { message }) => {
             tracing::warn!(target: LOG, "hook adapter execution unavailable: {message}");
-            release(claim).await;
+            pending.release().await;
             answer::manager_unavailable()
         }
         Err(AdapterExecutionError::AgentRunIdentityPending { .. }) => {
-            release(claim).await;
+            pending.release().await;
             answer::backpressure("agent_run_identity_pending")
         }
         Err(AdapterExecutionError::DaemonNotReady { .. }) => {
-            release(claim).await;
+            pending.release().await;
             answer::backpressure("daemon_not_ready")
         }
         Err(AdapterExecutionError::EvaluationTimedOut { message }) => {
             tracing::warn!(target: LOG, "retrying hook after rule evaluation timeout: {message}");
-            release(claim).await;
+            pending.release().await;
             answer::retry("adapter_timeout")
         }
         Err(AdapterExecutionError::Forbidden { code }) => {
-            release(claim).await;
+            pending.release().await;
             answer::json(StatusCode::FORBIDDEN, &json!({"code": code}))
         }
         Err(
@@ -300,38 +384,52 @@ async fn settle(
             | AdapterExecutionError::Failed { message },
         ) => {
             tracing::warn!(target: LOG, "hook execution failed: {message}");
-            processed(
-                claim,
-                answer::exception(hook_type, critical, &message),
-                hook_type,
-            )
-            .await
+            let failure = answer::exception(&pending.hook_type, critical, &message);
+            processed(&mut pending, failure, None).await
         }
     }
 }
 
-/// Records `response` as the envelope's terminal answer and returns it.
+/// The answer a person gave through `hold`; `None` keeps `response`. A panic is caught in place,
+/// so a client that leaves still drops the wait itself.
+async fn held(
+    hold: &PendingHold,
+    response: &Map<String, Value>,
+) -> Result<Option<Map<String, Value>>, AdapterExecutionError> {
+    let mut waiting = pin!(async { hold.0.hold(response).await });
+    poll_fn(|context| {
+        catch_unwind(AssertUnwindSafe(|| waiting.as_mut().poll(context))).unwrap_or_else(|_| {
+            Poll::Ready(Err(AdapterExecutionError::Failed {
+                message: "the hold panicked".to_owned(),
+            }))
+        })
+    })
+    .await
+}
+
+/// Records `response` as the envelope's terminal answer and returns it. The caller alone gets
+/// `credential`: it is added after the record, so no replay and no file holds the token
+/// (session_claim.py `attach_session_credential`).
 async fn processed(
-    claim: Option<Lease>,
+    pending: &mut Pending,
     response: Map<String, Value>,
-    hook_type: &str,
+    credential: Option<&SessionCredential>,
 ) -> Response<Body> {
-    let body = Value::Object(response);
-    if let Some(lease) = claim
-        && let Err(error) = lease
-            .ledger
-            .finalize(&lease.id, &lease.token, Some(body.clone()), Some(hook_type))
-            .await
-    {
-        tracing::warn!(target: LOG, "failed to finalize hook envelope {}: {error}", lease.id);
+    let mut body = Value::Object(response);
+    pending.finalize(&body).await;
+    if let Some(minted) = credential {
+        body[SESSION_CREDENTIAL_FIELD] = json!({
+            "token": minted.token,
+            "session_id": minted.session_id,
+            "project_id": minted.project_id,
+        });
     }
     answer::json(StatusCode::OK, &body)
 }
 
-async fn release(claim: Option<Lease>) {
-    if let Some(lease) = claim {
-        lease.release().await;
-    }
+/// The answer to a request whose envelope another owner is running.
+fn already_processing() -> Response<Body> {
+    answer::duplicate("processing", ALREADY_PROCESSING)
 }
 
 /// A 200 answer the ledger does not record.
@@ -389,14 +487,23 @@ fn adapter_timeout(context: &FamilyContext) -> Duration {
 
 enum Claimed {
     Owned(String),
-    Answer(Response<Body>),
+    Answered(Value),
+    Duplicate {
+        status: String,
+        reason: &'static str,
+    },
 }
 
-/// What the claim task hands the request: a claim inside the guard that settles it, or the
-/// answer for a claim not taken.
+/// What the claim task hands its caller: a claim inside the guard that settles it, or why the
+/// claim was not taken.
 enum Taken {
     Owned(Pending),
-    Answer(Response<Body>),
+    /// The envelope's stored terminal answer.
+    Answered(Value),
+    Duplicate {
+        status: String,
+        reason: &'static str,
+    },
 }
 
 /// Runs [`claim_or_replay`] on a task of its own. Ledger writes finish on a blocking thread
@@ -418,7 +525,8 @@ async fn claim_detached(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io
                     worker: None,
                     hook_type: String::new(),
                 }),
-                Claimed::Answer(response) => Taken::Answer(response),
+                Claimed::Answered(response) => Taken::Answered(response),
+                Claimed::Duplicate { status, reason } => Taken::Duplicate { status, reason },
             });
         // An unsent value comes back here and drops; an unread one drops with the channel.
         drop(sender.send(taken));
@@ -437,7 +545,7 @@ async fn claim_or_replay(ledger: &Ledger, id: &str, scope: EpochScope) -> std::i
         .terminal_response_for_machine(id, scope.machine(), None)
         .await?
     {
-        return Ok(Claimed::Answer(answer::json(StatusCode::OK, &response)));
+        return Ok(Claimed::Answered(response));
     }
     let marker = ledger.marker(id).await?;
     if (marker.is_none() || ledger.clear_stale(id, None).await?)
@@ -447,10 +555,13 @@ async fn claim_or_replay(ledger: &Ledger, id: &str, scope: EpochScope) -> std::i
     }
     let (status, reason) = match marker.as_ref().and_then(|value| value["status"].as_str()) {
         None => ("malformed_marker", "duplicate envelope marker malformed"),
-        Some("processing") => ("processing", "duplicate envelope already processing"),
+        Some("processing") => ("processing", ALREADY_PROCESSING),
         Some(status) => (status, "duplicate envelope previously processed"),
     };
-    Ok(Claimed::Answer(answer::duplicate(status, reason)))
+    Ok(Claimed::Duplicate {
+        status: status.to_owned(),
+        reason,
+    })
 }
 
 /// The processing claim this request took on its envelope.
@@ -498,14 +609,13 @@ impl Lease {
     }
 
     /// The one finalizer of a worker that outlived its request: an answer is recorded for
-    /// replay, and a failure releases the claim so a redelivery runs again.
-    async fn finalize_late(
-        self,
-        worker: JoinHandle<Result<AdapterOutcome, AdapterExecutionError>>,
-        hook_type: String,
-    ) {
+    /// replay, and a failure releases the claim so a redelivery runs again. So does an answer
+    /// that still waits on a person, because no one is left to hold it for.
+    async fn finalize_late(self, worker: JoinHandle<Ran>, hook_type: String) {
         match worker.await {
-            Ok(Ok(outcome)) => {
+            Ok((_renewal, Ok(outcome)))
+                if outcome.hold.is_none() || answer::encodes_denial(&outcome.response) =>
+            {
                 let response = Some(Value::Object(outcome.response));
                 if let Err(error) = self
                     .ledger
@@ -515,7 +625,7 @@ impl Lease {
                     tracing::warn!(target: LOG, "late hook envelope {} not finalized: {error}", self.id);
                 }
             }
-            Ok(Err(_)) | Err(_) => self.release().await,
+            Ok(_) | Err(_) => self.release().await,
         }
     }
 }

@@ -1,7 +1,8 @@
 //! Caller-facing driver declarations; no driver implementation or route activation.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,9 @@ pub struct SessionBinding {
     pub project_id: Uuid,
     pub source: String,
     pub external_id: String,
+    /// Whether the delivery's verified agent, if any, is this row's own: same session, project
+    /// and machine, and the same run when it names one. Only the door's rule driver sets it true.
+    pub agent_matches: bool,
 }
 
 pub struct DriverInput<'a> {
@@ -130,6 +134,34 @@ pub struct OutcomeCounts {
 /// Aggregate counts keyed by the event's stable wire value.
 pub type OutcomeSnapshot = BTreeMap<String, OutcomeCounts>;
 
+/// The time one hook's blocking effects share (effect_deadline.py:6).
+const BLOCKING_EFFECT_BUDGET: Duration = Duration::from_secs(20);
+
+/// The end of one hook's shared blocking effect time (effect_deadline.py:9-22).
+///
+/// Command effects draw on it too (run_command_effects.py:126): whoever binds their host fills
+/// `RunCommandScope::blocking_deadline` from [`Self::instant`].
+#[derive(Debug)]
+pub struct BlockingBudget(Mutex<Instant>);
+
+impl BlockingBudget {
+    /// The budget of a hook whose handling starts at `now`.
+    pub fn starting(now: Instant) -> Self {
+        Self(Mutex::new(now + BLOCKING_EFFECT_BUDGET))
+    }
+
+    /// Exclude time the hook spent on no effect.
+    pub fn extend(&self, waited: Duration) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) += waited;
+    }
+
+    /// The instant every blocking effect of the hook stops at: the end of the shared time, and
+    /// never later than the hook's own deadline.
+    pub fn instant(&self, hook_deadline: Instant) -> Instant {
+        (*self.0.lock().unwrap_or_else(PoisonError::into_inner)).min(hook_deadline)
+    }
+}
+
 pub trait RuleDriver: Send + Sync {
     /// Run one pass. Implementations must discard staged updates and release their FIFO
     /// ownership on cancellation, including when the returned future is dropped.
@@ -137,6 +169,18 @@ pub trait RuleDriver: Send + Sync {
         &'a self,
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
+
+    /// Run one pass whose blocking effects share `budget` with the hook's other effects.
+    ///
+    /// A driver that wraps another must implement this and forward `budget`. The default drops
+    /// it, and each effect of the wrapped pass then runs to the hook's deadline.
+    fn evaluate_within<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+        _budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate(input)
+    }
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot;
 }

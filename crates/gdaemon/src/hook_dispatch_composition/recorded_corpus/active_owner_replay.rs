@@ -1148,6 +1148,7 @@ async fn deliver(
             .map_or(composition.handlers, |delivery| delivery),
         ..*composition
     };
+    let transcript_folders = TranscriptFolders::new(checkout, None);
     let response = replay_composition
         .dispatch_with_owners(
             manager,
@@ -1165,6 +1166,7 @@ async fn deliver(
                 activity_pulse: &owners.pulse,
                 native_bindings: owners.bindings.as_ref(),
                 activation: &UnboundActivation,
+                transcript_folders: &transcript_folders,
                 test_discovery: owners
                     .composer
                     .map(|_| &composer_replay::NoProxyDiscovery as &dyn HookDiscovery),

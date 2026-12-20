@@ -104,7 +104,7 @@ pub const BARRIER_POLL: Duration = Duration::from_millis(50);
 
 const SESSION_HEADER: &str = "X-Gobby-Session-Id";
 /// The provider's own session keys in a hook body, in Python `PROVIDER_SESSION_KEYS` order.
-const PROVIDER_SESSION_KEYS: [&str; 4] = [
+pub(crate) const PROVIDER_SESSION_KEYS: [&str; 4] = [
     "session_id",
     "sessionId",
     "conversationId",
@@ -838,7 +838,7 @@ fn session_key(envelope: &Map<String, Value>) -> Option<&str> {
     named_session(envelope).or_else(|| provider_session_id(envelope.get("input_data")))
 }
 
-fn provider_session_id(input_data: Option<&Value>) -> Option<&str> {
+pub(crate) fn provider_session_id(input_data: Option<&Value>) -> Option<&str> {
     let data = input_data?.as_object()?;
     PROVIDER_SESSION_KEYS
         .iter()

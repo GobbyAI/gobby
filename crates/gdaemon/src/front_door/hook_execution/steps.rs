@@ -50,6 +50,8 @@ pub(in crate::front_door) fn row_binding(row: &SessionRow) -> SessionBinding {
         project_id: row.project_id,
         source: row.source.clone(),
         external_id: row.external_id.clone(),
+        // The delivery's agent is not known here.
+        agent_matches: false,
     }
 }
 
@@ -274,6 +276,14 @@ impl Translator {
             }
         })
         .await
+    }
+
+    /// Renders a person's `answer` in the provider's grammar. It carries no context.
+    pub(super) fn render_answer(
+        &self,
+        answer: HookResponse,
+    ) -> Result<Map<String, Value>, AdapterExecutionError> {
+        self.with_adapter(move |native, _| native.to_native(answer, None, &mut |_| Ok(())))
     }
 
     /// The variable of a Grok or Droid hook's carried queue and its rows: the queue is absent
