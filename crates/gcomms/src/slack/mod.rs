@@ -1,5 +1,6 @@
-//! Slack outbound adapter.
+//! Slack Events API and Web API adapter.
 
+mod inbound;
 mod upload;
 
 use std::num::NonZeroUsize;
@@ -28,9 +29,10 @@ const MESSAGE_LIMIT: NonZeroUsize = NonZeroUsize::new(3000).unwrap();
 struct Connection {
     generation: u64,
     client: Option<Arc<PlatformHttp>>,
+    bot_user_id: Option<String>,
 }
 
-/// An outbound Slack connection. Its webhook capability is wired separately from outbound.
+/// Slack transport with a webhook decoder and an authenticated outbound connection.
 pub struct SlackAdapter {
     api_root: String,
     upload_origin: UploadOrigin,
@@ -80,6 +82,7 @@ impl SlackAdapter {
         let mut connection = self.connection();
         connection.generation = connection.generation.wrapping_add(1);
         connection.client = None;
+        connection.bot_user_id = None;
         connection.generation
     }
 
@@ -119,7 +122,8 @@ impl SlackAdapter {
         .await
         .map_err(|_| AdapterError::Transient("Slack auth.test timed out".into()))?
         .map_err(auth_error)?;
-        match answer.json(PLATFORM)?.get("ok").and_then(Value::as_bool) {
+        let answer = answer.json(PLATFORM)?;
+        match answer.get("ok").and_then(Value::as_bool) {
             Some(true) => {}
             Some(false) => return Err(AdapterError::Config("Slack auth.test refused".into())),
             None => {
@@ -135,6 +139,11 @@ impl SlackAdapter {
             ));
         }
         connection.client = Some(Arc::new(client));
+        connection.bot_user_id = answer
+            .get("user_id")
+            .and_then(Value::as_str)
+            .filter(|user| !user.is_empty())
+            .map(str::to_owned);
         Ok(())
     }
 
@@ -205,13 +214,21 @@ impl ChannelAdapter for SlackAdapter {
 
     fn inbound<'a>(
         &'a self,
-        _delivery: InboundDelivery<'a>,
+        delivery: InboundDelivery<'a>,
     ) -> AdapterCall<'a, Vec<InboundMessage>> {
-        Box::pin(async { Err(AdapterError::Unsupported) })
+        Box::pin(async move {
+            match delivery {
+                InboundDelivery::Pushed { payload, .. } => {
+                    let bot_user_id = self.connection().bot_user_id.clone();
+                    inbound::decode(payload, bot_user_id.as_deref())
+                }
+                InboundDelivery::Poll => Ok(Vec::new()),
+            }
+        })
     }
 
     fn acknowledge<'a>(&'a self, _stored: &'a [InboundMessage]) -> AdapterCall<'a, ()> {
-        Box::pin(async { Err(AdapterError::Unsupported) })
+        Box::pin(async { Ok(()) })
     }
 
     fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
