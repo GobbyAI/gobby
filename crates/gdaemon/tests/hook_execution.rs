@@ -1875,9 +1875,11 @@ fn a_session_row_from_another_source_is_not_the_pass_session() -> Result<()> {
     Ok(())
 }
 
-/// Until HOOK-1's session lookup binds, a seat whose header carries the CLI id has no
-/// bound session, and this is what carries its block: the door passes a deny through
-/// without a verdict (execute.rs:229).
+/// A local pre-tool-use with no header and no row registers its session on the miss, and the
+/// door adopts it, so the session's deferred start runs before the live pass. This pass denies
+/// every event, the start included: the start's deny ends the delivery and still renders. Python
+/// returns that deny (hook_manager.py:501-507) before its sole `delivery.evaluated = True`
+/// (:759-760), so the tool decision gets no verdict.
 #[test]
 fn a_deny_without_a_bound_session_still_renders() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
@@ -1896,9 +1898,8 @@ fn a_deny_without_a_bound_session_still_renders() -> Result<()> {
                 reason: Some(DENY_REASON.to_owned()),
                 ..HookResponse::default()
             }),
-            // The miss registers its session (session_lookup.py:669-680, :752), so the deny is
-            // evaluated (hook_manager.py:759-760).
-            evaluated: true,
+            // As lanes/session_start.rs a_denying_deferred_start_is_final_without_a_verdict.
+            evaluated: false,
             credential: None,
             hold: None,
         })
