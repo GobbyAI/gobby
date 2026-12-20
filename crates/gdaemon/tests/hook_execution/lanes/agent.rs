@@ -8,6 +8,7 @@ use gobby_core::admission::{PeerClaimant, ProcessStart, VerifiedSocketPeer};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::process_identity::table::process_facts;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::hook_cli_claim_store::HookCliClaimStore;
 use gobby_daemon::hook_preparation_reads::read_preparation_selection;
@@ -31,9 +32,6 @@ use super::super::{
 
 const OTHER: &str = "22222222-3333-4444-8555-666666666666";
 const TERMINAL: &str = "55555555-6666-4777-8888-999999999999";
-const PARENT_PID: u32 = 4242;
-/// The parent CLI's start, in microseconds since the epoch.
-const PARENT_BORN: i64 = 1_767_225_600_500_000;
 /// A hook process no test process holds.
 const HOOK_PID: u32 = 918_273_645;
 const CHILD_EXTERNAL: &str = "grok-child-1";
@@ -227,18 +225,74 @@ fn subagent_starts_and_stops_move_the_parents_count() -> Result<()> {
     Ok(())
 }
 
-/// The terminal context a hook reports for the CLI process `pid`, started at `born`.
-fn process(pid: u32, born: i64) -> Value {
+/// A CLI process: its pid and its start in seconds since the epoch, as the process table
+/// reports it.
+#[derive(Clone, Copy)]
+struct Cli {
+    pid: u32,
+    born: f64,
+}
+
+impl Cli {
+    /// The live process `pid`, read once. The door re-reads a local CLI's start from the live
+    /// process (`enrich_admitted_context`), so every CLI a hook names must be live and every
+    /// stored start must be the one the process table reports.
+    fn live(pid: u32) -> Result<Self> {
+        let facts = process_facts(pid).ok_or_else(|| anyhow!("process {pid} is unreadable"))?;
+        Ok(Self {
+            pid,
+            born: facts.birth.created_at,
+        })
+    }
+
+    /// This test's own process.
+    fn this_process() -> Result<Self> {
+        Self::live(std::process::id())
+    }
+
+    /// The start as the socket peer reports it, in whole microseconds.
+    fn start(self) -> ProcessStart {
+        ProcessStart::from_unix_micros((self.born * 1_000_000.0).round() as i64)
+    }
+}
+
+/// A second live CLI: a child process this test spawns and kills when dropped.
+struct OtherCli {
+    process: std::process::Child,
+    cli: Cli,
+}
+
+impl OtherCli {
+    fn spawn() -> Result<Self> {
+        let process = std::process::Command::new("sleep").arg("60").spawn()?;
+        let mut other = Self {
+            cli: Cli { pid: 0, born: 0.0 },
+            process,
+        };
+        other.cli = Cli::live(other.process.id())?;
+        Ok(other)
+    }
+}
+
+impl Drop for OtherCli {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// The terminal context a hook reports for `cli`.
+fn process(cli: Cli) -> Value {
     json!({
         "gobby_terminal_id": TERMINAL,
-        "parent_pid": pid,
-        "parent_create_time": ProcessStart::from_unix_micros(born).legacy_seconds(),
+        "parent_pid": cli.pid,
+        "parent_create_time": cli.born,
     })
 }
 
-/// Pins the child's thread to the CLI `pid` started at `born`, as the child's own start does.
-/// Without a pin the door refuses the child's prompt as unpinned (session_claimant.py:388-399).
-fn pin_child(hub: &Hub, pid: u32, born: i64) -> Result<()> {
+/// Pins the child's thread to `cli`, as the child's own start does. Without a pin the door
+/// refuses the child's prompt as unpinned (session_claimant.py:388-399).
+fn pin_child(hub: &Hub, cli: Cli) -> Result<()> {
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.execute(
         "INSERT INTO session_startup_marks (machine_id, source, external_id, cli_pid, cli_create_time)
@@ -246,15 +300,15 @@ fn pin_child(hub: &Hub, pid: u32, born: i64) -> Result<()> {
         &[
             &HUB,
             &CHILD_EXTERNAL,
-            &i32::try_from(pid)?,
-            &ProcessStart::from_unix_micros(born).legacy_seconds(),
+            &i32::try_from(cli.pid)?,
+            &cli.born,
         ],
     )?;
     Ok(())
 }
 
-/// A Grok parent in a live native terminal, with one background wait.
-fn grok_parent() -> Result<Hub> {
+/// A Grok parent run by `parent` in a live native terminal, with one background wait.
+fn grok_parent(parent: Cli) -> Result<Hub> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, "grok-parent-1", HUB, "grok", PROJECT)?;
     hub.variables(SESSION, &json!({}))?;
@@ -262,7 +316,7 @@ fn grok_parent() -> Result<Hub> {
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     admin.execute(
         "UPDATE sessions SET terminal_context = $2::text::jsonb WHERE id = $1::text::uuid",
-        &[&SESSION, &process(PARENT_PID, PARENT_BORN).to_string()],
+        &[&SESSION, &process(parent).to_string()],
     )?;
     admin.execute(
         "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id,
@@ -274,13 +328,13 @@ fn grok_parent() -> Result<Hub> {
     Ok(hub)
 }
 
-/// A prompt from a Grok child whose hook process runs under the CLI `pid` started at `born`.
-/// The door keeps the reported `parent_pid` only for the CLI the claim proves.
-fn child_prompt(hub: &Hub, pid: u32, born: i64) -> Delivery {
-    let start = ProcessStart::from_unix_micros(born);
-    let cli = PeerClaimant::Cli {
-        parent_pid: pid,
-        cli_pid: pid,
+/// A prompt from a Grok child whose hook process runs under `cli`. The door keeps the
+/// reported `parent_pid` only for the CLI the claim proves.
+fn child_prompt(hub: &Hub, cli: Cli) -> Delivery {
+    let start = cli.start();
+    let claimant = PeerClaimant::Cli {
+        parent_pid: cli.pid,
+        cli_pid: cli.pid,
         start,
     };
     Delivery::claude(
@@ -294,24 +348,30 @@ fn child_prompt(hub: &Hub, pid: u32, born: i64) -> Delivery {
             "prompt": "hello",
             "reasoning_effort": "high",
             "model": "grok-child-model",
-            "terminal_context": process(pid, born),
+            "terminal_context": process(cli),
         }),
     )
     .source("grok")
-    .peer(Some(VerifiedSocketPeer::new(HOOK_PID, start, Some(cli))))
+    .peer(Some(VerifiedSocketPeer::new(
+        HOOK_PID,
+        start,
+        Some(claimant),
+    )))
 }
 
 /// Reads, before the child's prompt, the two links the door follows for it: step (a) the claim
-/// proves the parent's CLI, and step (c) the native-child lookup finds the parent's row.
-fn child_links(hub: &Hub) -> Result<()> {
+/// proves the child's CLI `child`, and step (c) the native-child lookup over the context the
+/// child reports finds the parent's row exactly when `finds_parent`. A control passes (a) and
+/// misses (c), so only the process match decides it.
+fn child_links(hub: &Hub, child: Cli, finds_parent: bool) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
         let store = HookCliClaimStore::new(&hub.pool);
         let pin = StartupPin {
-            cli_pid: PARENT_PID,
-            cli_create_time: ProcessStart::from_unix_micros(PARENT_BORN).legacy_seconds(),
+            cli_pid: child.pid,
+            cli_create_time: child.start().legacy_seconds(),
         };
         let key = StartupKey {
             machine_id: HUB,
@@ -335,10 +395,7 @@ fn child_links(hub: &Hub) -> Result<()> {
         let machine = Uuid::parse_str(HUB)?;
         let rows = HookRows::new(&hub.pool, &sink, None, machine);
         let mut data = Map::new();
-        data.insert(
-            "terminal_context".to_owned(),
-            process(PARENT_PID, PARENT_BORN),
-        );
+        data.insert("terminal_context".to_owned(), process(child));
         let event = HookEvent {
             event_type: HookEventType::BeforeAgent,
             session_id: CHILD_EXTERNAL.into(),
@@ -358,9 +415,18 @@ fn child_links(hub: &Hub) -> Result<()> {
         let selected =
             read_preparation_selection(&rows, machine, project, &event, Selection::NativeGrokChild)
                 .await;
+        let found = match &selected {
+            Ok(SelectedSession::Candidate(found)) if found.row.id == SESSION => true,
+            Ok(SelectedSession::Miss) => false,
+            _ => {
+                return Err(anyhow!(
+                    "step c: the native-child lookup failed: {selected:?}"
+                ));
+            }
+        };
         ensure!(
-            matches!(&selected, Ok(SelectedSession::Candidate(found)) if found.row.id == SESSION),
-            "step c: the native-child lookup does not find the parent: {selected:?}"
+            found == finds_parent,
+            "step c: the native-child lookup found the parent: {found}, expected {finds_parent}"
         );
         Ok(())
     })
@@ -382,15 +448,21 @@ fn child_rows(hub: &Hub) -> Result<i64> {
 /// (`_model_observation.py:53`). Steps (a) to (c) name the first broken link before the count.
 #[test]
 fn a_native_child_prompt_counts_once_and_leaves_the_rest_of_its_parent() -> Result<()> {
-    let hub = grok_parent()?;
-    pin_child(&hub, PARENT_PID, PARENT_BORN)?;
-    child_links(&hub)?;
+    let parent = Cli::this_process()?;
+    let hub = grok_parent(parent)?;
+    pin_child(&hub, parent)?;
+    child_links(&hub, parent, true)?;
     for _ in 0..2 {
-        answered(&hub, &child_prompt(&hub, PARENT_PID, PARENT_BORN))?;
+        answered(&hub, &child_prompt(&hub, parent))?;
         assert_eq!(
             child_rows(&hub)?,
             0,
             "step b: the child was registered as its own session"
+        );
+        assert_eq!(
+            row(&hub, SESSION)?["reasoning_effort"],
+            Value::Null,
+            "step b2: the child's prompt bound the parent without the native-child marker"
         );
         assert_eq!(
             subagents(&hub, SESSION)?,
@@ -407,25 +479,36 @@ fn a_native_child_prompt_counts_once_and_leaves_the_rest_of_its_parent() -> Resu
     Ok(())
 }
 
-/// The control for T2: another process in the terminal proves no parent. The door admits the
-/// prompt (`answered` fails on a refusal), so only the process match decides.
+/// The control for T2: another live process in the terminal proves no parent. Its claim, pin and
+/// context are all true, so enrichment keeps them, step (a) admits it and the door admits the
+/// prompt (`answered` fails on a refusal); only the pid differs from the parent row's.
 #[test]
 fn a_prompt_from_another_process_counts_no_subagent() -> Result<()> {
-    let hub = grok_parent()?;
-    pin_child(&hub, PARENT_PID + 1, PARENT_BORN)?;
-    answered(&hub, &child_prompt(&hub, PARENT_PID + 1, PARENT_BORN))?;
+    let parent = Cli::this_process()?;
+    let other = OtherCli::spawn()?;
+    let hub = grok_parent(parent)?;
+    pin_child(&hub, other.cli)?;
+    child_links(&hub, other.cli, false)?;
+    answered(&hub, &child_prompt(&hub, other.cli))?;
     assert_eq!(subagents(&hub, SESSION)?, (Value::Null, Value::Null));
     Ok(())
 }
 
-/// A reused pid proves no parent: the child reports its parent's pid with another start time
-/// (security condition C1). The door admits the prompt, so only the process match decides.
+/// A reused pid proves no parent (security condition C1): the parent row names this pid with a
+/// start 10 s earlier than the live process the child truly reports. The child's claim, pin and
+/// context are all true, so enrichment keeps them and step (a) admits it; only the start differs
+/// from the parent row's.
 #[test]
 fn a_reused_parent_pid_with_another_start_time_counts_no_subagent() -> Result<()> {
-    let hub = grok_parent()?;
-    let reborn = PARENT_BORN + 10_000_000;
-    pin_child(&hub, PARENT_PID, reborn)?;
-    answered(&hub, &child_prompt(&hub, PARENT_PID, reborn))?;
+    let child = Cli::this_process()?;
+    let earlier = Cli {
+        born: child.born - 10.0,
+        ..child
+    };
+    let hub = grok_parent(earlier)?;
+    pin_child(&hub, child)?;
+    child_links(&hub, child, false)?;
+    answered(&hub, &child_prompt(&hub, child))?;
     assert_eq!(subagents(&hub, SESSION)?, (Value::Null, Value::Null));
     Ok(())
 }
