@@ -22,10 +22,11 @@ use super::super::hook_execution::{
     RulePass, claude_projects_root, grok_sessions_root, receipt_store, session_codex_observations,
 };
 use super::allow_audit::AllowAuditCounts;
+use super::command_effects::command_host;
 use super::observer_host::ObserverHost;
 use super::policy::{
     PolicySeams, UnboundActivation, UnboundPendingContexts, UnboundRunTermination,
-    adapter_execution, rule_pass,
+    adapter_execution, rule_pass_with_commands,
 };
 use super::proxy_hooks::native_proxy_hooks;
 use crate::hook_flip_lifecycle::HookFlipLifecycle;
@@ -104,6 +105,19 @@ impl AdapterExecution for AdapterExecutionSlot {
 
 /// Inserts the hook door's extensions into `extensions` and returns their owner.
 pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Extensions) -> HookDoor {
+    let watchdog = std::env::current_exe().ok();
+    if watchdog.is_none() {
+        tracing::warn!(target: "gobby.hooks", "could not locate the hook command watchdog executable");
+    }
+    hook_extensions_with_watchdog(inputs, extensions, watchdog).await
+}
+
+/// Compose the hook door with an explicit executable for child watchdog dispatch.
+pub async fn hook_extensions_with_watchdog(
+    inputs: HookExtensionInputs,
+    extensions: &mut Extensions,
+    watchdog: Option<PathBuf>,
+) -> HookDoor {
     let HookExtensionInputs {
         pool,
         hub,
@@ -121,7 +135,15 @@ pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Exten
     extensions.insert(session_codex_observations(user_home));
     extensions.insert(claude_projects_root(user_home));
     extensions.insert(crate::cwd_marker_checkouts::extension(Arc::clone(&pool), &home).await);
-    let passes = rule_pass(
+    let commands = watchdog.map(|watchdog| {
+        command_host(
+            Arc::clone(&pool),
+            home,
+            environment.iter().cloned().collect(),
+            watchdog,
+        )
+    });
+    let passes = rule_pass_with_commands(
         pool,
         hub,
         PolicySeams {
@@ -140,6 +162,7 @@ pub async fn hook_extensions(inputs: HookExtensionInputs, extensions: &mut Exten
             pending_tool_contexts: Arc::new(UnboundPendingContexts),
             activation: Arc::new(UnboundActivation),
         },
+        commands,
     );
     extensions.insert(RulePass {
         driver: Arc::clone(&passes.hook.driver),
