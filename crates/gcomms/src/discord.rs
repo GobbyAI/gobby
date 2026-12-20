@@ -19,9 +19,11 @@ use crate::adapter::{
     InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, PlatformIdentity,
     SecretLookup,
 };
+use crate::discord_gateway;
 use crate::message_chunks::chunk_message;
 use crate::model::ChannelConfig;
 use crate::platform_http::{MAX_RETRY_WAIT, PlatformHttp};
+use crate::polling::InboundSink;
 
 const PLATFORM: &str = "Discord";
 const ORIGIN: &str = "https://discord.com/api/v10/";
@@ -30,6 +32,7 @@ const TEXT_LIMIT: NonZeroUsize = NonZeroUsize::new(2_000).expect("positive Disco
 
 struct Connection {
     http: PlatformHttp,
+    bot_token: String,
     waits: Mutex<HashMap<String, Instant>>,
 }
 
@@ -37,6 +40,7 @@ struct Connection {
 #[derive(Default)]
 pub struct DiscordAdapter {
     loopback: Option<SocketAddr>,
+    loopback_gateway: Option<SocketAddr>,
     connection: Mutex<Option<Arc<Connection>>>,
 }
 
@@ -61,6 +65,48 @@ impl DiscordAdapter {
         Ok(Self {
             loopback: Some(address),
             ..Self::default()
+        })
+    }
+
+    /// Configures a literal loopback REST endpoint and a literal loopback gateway socket.
+    pub fn with_loopback_gateway(
+        rest: SocketAddr,
+        gateway: SocketAddr,
+    ) -> Result<Self, AdapterError> {
+        if !gateway.ip().is_loopback() {
+            return Err(AdapterError::Config(
+                "Discord test gateway must be loopback".into(),
+            ));
+        }
+        Ok(Self {
+            loopback_gateway: Some(gateway),
+            ..Self::with_loopback(rest)?
+        })
+    }
+
+    /// Runs a caller-owned gateway session until cancellation or terminal failure.
+    ///
+    /// The owner runs one future per channel and joins it before disconnecting.
+    pub fn run_gateway<'a>(
+        &'a self,
+        channel: &'a str,
+        sink: &'a dyn InboundSink,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async move {
+            if self.loopback.is_some() && self.loopback_gateway.is_none() {
+                return Err(AdapterError::Config(
+                    "Discord test gateway socket is required".into(),
+                ));
+            }
+            let connection = self.connected()?;
+            discord_gateway::run(
+                &connection.http,
+                &connection.bot_token,
+                self.loopback_gateway,
+                channel,
+                sink,
+            )
+            .await
         })
     }
 
@@ -89,6 +135,7 @@ impl DiscordAdapter {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Connection {
             http,
+            bot_token: token,
             waits: Mutex::default(),
         }));
         Ok(())
@@ -379,14 +426,16 @@ fn parse_push(payload: &[u8]) -> Result<Option<InboundMessage>, AdapterError> {
             metadata: Map::new(),
         }));
     }
-    root.remove("token");
     if root.get("t").and_then(Value::as_str) == Some("MESSAGE_REACTION_ADD") {
         return parse_reaction(root.remove("d"));
     }
     parse_text(root)
 }
 
-fn parse_text(mut root: Map<String, Value>) -> Result<Option<InboundMessage>, AdapterError> {
+pub(super) fn parse_text(
+    mut root: Map<String, Value>,
+) -> Result<Option<InboundMessage>, AdapterError> {
+    root.remove("token");
     let data = if root.contains_key("content") {
         Some(&root)
     } else {
@@ -426,7 +475,7 @@ fn parse_text(mut root: Map<String, Value>) -> Result<Option<InboundMessage>, Ad
     Ok(Some(message))
 }
 
-fn parse_reaction(data: Option<Value>) -> Result<Option<InboundMessage>, AdapterError> {
+pub(super) fn parse_reaction(data: Option<Value>) -> Result<Option<InboundMessage>, AdapterError> {
     let mut data = match data {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Object(data)) => data,
