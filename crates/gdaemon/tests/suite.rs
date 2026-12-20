@@ -119,6 +119,8 @@ mod cli_contract;
 mod comms_activation_lifecycle;
 mod comms_activation_logging;
 #[cfg(unix)]
+mod comms_activation_telegram;
+#[cfg(unix)]
 mod comms_send_ops;
 
 #[path = "compare.rs"]
