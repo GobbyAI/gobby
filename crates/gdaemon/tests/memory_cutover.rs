@@ -1083,7 +1083,7 @@ mod cutover {
 
     /// A managed browser naming no project is admitted to the five graph and rebuild-status
     /// reads, as Python admits it; the door relays each, since no native family claims a
-    /// graph path.
+    /// graph path, and the browser scope is consulted only on a claimed request.
     #[tokio::test]
     async fn graph_door_admits_a_managed_browser_read() {
         let (_database, mut harness, door, cookie) = graph_door().await;
@@ -1107,9 +1107,9 @@ mod cutover {
         }
     }
 
-    /// What Python refuses on the graph routes the door refuses with no effect: a managed
-    /// browser naming another project in any spelling or an empty selector, its writes, an
-    /// agent token and a missing credential.
+    /// The door refuses a managed browser's foreign or empty selector in any spelling and its
+    /// graph writes with no effect, and leaves an agent token or a missing credential on a
+    /// graph read to Python.
     #[tokio::test]
     async fn graph_door_refuses_what_python_refuses() {
         let (_database, mut harness, door, cookie) = graph_door().await;
@@ -1186,25 +1186,26 @@ mod cutover {
             assert_eq!(effects, Effects::default(), "{path}");
         }
 
-        // Row 11: an agent token and a missing credential are refused.
+        // Row 11: an agent token and a missing credential on an unclaimed graph read reach
+        // Python unchanged, whose middleware answers them (routes.rs `unclaimed`); the door
+        // answers neither natively.
+        let none: [(&str, String); 0] = [];
         for path in [GRAPH, STATUS] {
-            let (status, reply, effects) = harness
-                .send_as(&door, Method::GET, path, &agent, None)
-                .await;
-            assert_eq!(
-                (status, &reply["code"]),
-                (StatusCode::UNAUTHORIZED, &json!("route_not_permitted")),
-                "agent {path}"
-            );
-            assert_eq!(effects, Effects::default(), "agent {path}");
-            let (status, reply, effects) =
-                harness.send_as(&door, Method::GET, path, &[], None).await;
-            assert_eq!(
-                (status, &reply["code"]),
-                (StatusCode::UNAUTHORIZED, &json!("missing_auth")),
-                "no credential {path}"
-            );
-            assert_eq!(effects, Effects::default(), "no credential {path}");
+            for (caller, headers) in [("agent", &agent[..]), ("no credential", &none[..])] {
+                let (status, reply, effects) = harness
+                    .send_as(&door, Method::GET, path, headers, None)
+                    .await;
+                assert_eq!(
+                    (status, reply),
+                    (StatusCode::OK, json!({"from": PYTHON})),
+                    "{caller} {path}"
+                );
+                assert_eq!(
+                    effects,
+                    Effects::python(&format!("GET {path}")),
+                    "{caller} {path}"
+                );
+            }
         }
         assert_eq!(harness.rows().await, rows, "no graph request wrote");
     }

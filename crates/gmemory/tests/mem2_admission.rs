@@ -10,7 +10,9 @@ use axum::{
     routing::{get as route_get, post, put},
 };
 use gobby_core::{
-    admission::{ADMISSION_UNAVAILABLE, Admission, AgentClaims, Caller, Confinement, Refusal},
+    admission::{
+        ADMISSION_UNAVAILABLE, Admission, AgentClaims, Caller, Confinement, ObjectScope, Refusal,
+    },
     config::{EmbeddingConfig, FalkorConfig},
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
@@ -487,6 +489,25 @@ mod managed_browser_reads_as_python {
             &format!("{NEIGHBORS}?project_id={PROJECT}"),
         )
         .await;
+    }
+
+    /// The memory browser scope serves a managed browser the five reads with its selectors,
+    /// as Python does, and names no graph write. The door consults it on a claimed request
+    /// only, so this is where the scope is pinned while the graph routes stay relayed.
+    #[test]
+    fn browser_scope_serves_the_graph_reads() {
+        let family: &dyn RouteFamily<()> = &gobby_memory::MEMORY;
+        let scope = family.browser_scope().expect("the memory browser scope");
+        for path in [GRAPH, COUNTS, ENTITIES, NEIGHBORS, REBUILD_STATUS] {
+            assert_eq!(
+                scope.object_scope(&Method::GET, path),
+                Some(ObjectScope::ProjectSelector),
+                "GET {path}"
+            );
+        }
+        for path in [REBUILD, "/api/memories/graph/clear"] {
+            assert_eq!(scope.object_scope(&Method::POST, path), None, "POST {path}");
+        }
     }
 
     /// Holds a started rebuild running until the holder rolls back.
