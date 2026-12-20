@@ -31,6 +31,8 @@ mod foreign_lineage;
 mod foreign_uuids;
 #[path = "mcp/labels.rs"]
 mod labels;
+#[path = "mcp/named_session.rs"]
+mod named_session;
 #[path = "mcp/update.rs"]
 mod update;
 #[path = "mcp/update_targets.rs"]
