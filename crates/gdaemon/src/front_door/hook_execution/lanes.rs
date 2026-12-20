@@ -82,7 +82,7 @@ pub use composition::DeliveryOwners;
 pub(super) use composition::DoorPass;
 pub use inline_mcp::BoundCallError;
 pub(in crate::front_door) use inline_mcp::InlineMcpPort;
-pub use observation::ObservationLane;
+pub use observation::{DoorLifecycle, ObservationLane};
 #[cfg(test)]
 pub(crate) use preparation::tests::handles as fixture_handles;
 pub(super) use project_reads::resolve_project;

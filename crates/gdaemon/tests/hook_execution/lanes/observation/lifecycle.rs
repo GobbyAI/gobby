@@ -1,0 +1,916 @@
+//! A4: the door's web-chat lifecycle port (`DoorLifecycle`). Each lifecycle moment that web chat
+//! owns runs as one hook through the door's bound pass, under the chat runtime's trusted session
+//! identity (py servers/websocket/chat/_lifecycle.py `_fire_lifecycle`). A BeforeAgent prompt
+//! delivery is settled once its payload ships (`acknowledge_prompt`, _lifecycle.py:440-476).
+//!
+//! Decision rows drive a recording `AdapterExecution` that stands for the bound door, or the real
+//! door where the row is about the pass's own answer. Acknowledgement rows seed the hub's
+//! `session_variables` and `inter_session_messages` rows and read them back.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use gobby_chat::lifecycle::{
+    LifecycleDecision, LifecycleError, LifecycleEvent, LifecyclePass, LifecyclePort,
+    LifecycleSession, PromptAcknowledgement, PromptDelivery,
+};
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_execution::lanes::DoorLifecycle;
+use gobby_ingress::adapter_execution::{
+    AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
+    UnboundAdapterExecution,
+};
+use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
+use gobby_workflows::engine::receipt_effects::StagedEffects;
+use gobby_workflows::event::HookResponse;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::hook_execution::{
+    EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder, SESSION, allow, binding, decided, deny,
+    uuid,
+};
+
+/// A second session on the hub, the sender of the seeded messages.
+const OTHER: &str = "a1a1a1a1-b2b2-4c3c-8d4d-e5e5e5e5e5e5";
+/// A session another machine owns.
+const FOREIGN: &str = "f0f0f0f0-e1e1-4d2d-8c3c-b4b4b4b4b4b4";
+/// A pending message to `SESSION`.
+const OWN_MESSAGE: &str = "0c0c0c0c-1d1d-4e2e-8f3f-404040404040";
+/// A pending message to `OTHER`.
+const OTHER_MESSAGE: &str = "0d0d0d0d-1e1e-4f2f-8a3a-505050505050";
+/// A pending message to `FOREIGN`, on its own machine.
+const NODE_MESSAGE: &str = "0e0e0e0e-1f1f-4a3a-8b4b-606060606060";
+/// A project and session id the payload names, which admission must not take.
+const PAYLOAD_SESSION: &str = "99999999-8888-4777-8666-555555555555";
+const PAYLOAD_PROJECT: &str = "98989898-8787-4676-8565-545454545454";
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
+/// The chat runtime's trusted identity for `SESSION`, served by `provider`.
+fn chat_session(provider: &str) -> Result<LifecycleSession> {
+    Ok(LifecycleSession {
+        session_id: uuid(SESSION)?,
+        project_id: Some(uuid(PROJECT)?),
+        project_path: None,
+        provider: provider.to_owned(),
+        chat_mode: None,
+    })
+}
+
+/// What admission was handed for one delivery.
+#[derive(Clone, Debug)]
+struct Admitted {
+    platform_session: Option<String>,
+    source: String,
+    scope: EpochScope,
+    hub: Option<Uuid>,
+    input: Value,
+}
+
+type Answer = fn() -> Result<AdapterOutcome, AdapterExecutionError>;
+
+/// Stands for the door's bound execution: records each delivery, optionally waits `hold`, then
+/// sets `marker` and answers `answer`.
+struct Executions {
+    seen: Mutex<Vec<Admitted>>,
+    answer: Answer,
+    hold: Option<Duration>,
+    marker: Arc<AtomicBool>,
+}
+
+impl Executions {
+    fn answering(answer: Answer) -> Arc<Self> {
+        Arc::new(Self {
+            seen: Mutex::new(Vec::new()),
+            answer,
+            hold: None,
+            marker: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn holding(hold: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            seen: Mutex::new(Vec::new()),
+            answer: empty,
+            hold: Some(hold),
+            marker: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn seen(&self) -> Vec<Admitted> {
+        self.seen
+            .lock()
+            .map(|seen| seen.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl AdapterExecution for Executions {
+    fn execute(
+        &self,
+        delivery: AdmittedDelivery,
+    ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>> {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.push(Admitted {
+                platform_session: delivery.platform_session_id.clone(),
+                source: delivery.envelope.source.clone(),
+                scope: delivery.scope,
+                hub: delivery.hub,
+                input: delivery.envelope.input_data.clone(),
+            });
+        }
+        let hold = self.hold;
+        let marker = Arc::clone(&self.marker);
+        let answer = self.answer;
+        Box::pin(async move {
+            if let Some(hold) = hold {
+                tokio::time::sleep(hold).await;
+                marker.store(true, Ordering::SeqCst);
+            }
+            answer()
+        })
+    }
+}
+
+fn outcome(response: Map<String, Value>) -> AdapterOutcome {
+    AdapterOutcome {
+        response,
+        evaluated: true,
+        credential: None,
+        hold: None,
+    }
+}
+
+fn empty() -> Result<AdapterOutcome, AdapterExecutionError> {
+    Ok(outcome(Map::new()))
+}
+
+/// A port over `execution` on the hub's pool.
+fn port(hub: &Hub, execution: Arc<dyn AdapterExecution>) -> Result<DoorLifecycle> {
+    Ok(DoorLifecycle::new(
+        execution,
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+    ))
+}
+
+fn evaluate(
+    port: &DoorLifecycle,
+    session: &LifecycleSession,
+    event: LifecycleEvent,
+    data: Map<String, Value>,
+    deadline: Instant,
+) -> Result<LifecyclePass> {
+    Ok(runtime()?.block_on(port.evaluate(session, event, data, deadline)))
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(30)
+}
+
+/// A deadline that has already passed when the event is entered.
+fn past() -> Instant {
+    Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now)
+}
+
+fn tool_data() -> Map<String, Value> {
+    Map::from_iter([
+        ("tool_name".to_owned(), json!("Read")),
+        ("tool_input".to_owned(), json!({"file_path": "README.md"})),
+    ])
+}
+
+/// Whether `decision` stops the turn: a typed block, or the pass's own deny or block.
+fn blocks(decision: &LifecycleDecision) -> bool {
+    match decision {
+        LifecycleDecision::Blocked { .. } => true,
+        LifecycleDecision::Response(response) => matches!(
+            response.get("decision").and_then(Value::as_str),
+            Some("deny" | "block")
+        ),
+        LifecycleDecision::NoDecision => false,
+    }
+}
+
+/// A4a: an owned web-chat event runs the door's own pass and returns its decision
+/// (py _lifecycle.py:119-214 builds the event, then mirrors HookManager.handle; the result dict
+/// carries the pass's decision, :386-391). Cases: the pass blocks a tool, the pass answers, and a
+/// pass with no answer is no decision.
+#[test]
+fn an_owned_web_chat_event_returns_the_door_pass_decision() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let session = chat_session("claude")?;
+
+    // Blocked: the door's rule pass denies the tool.
+    let pass = Recorder::new(deny);
+    let door: Arc<dyn AdapterExecution> = Arc::new(binding(&hub, Parts::with(&pass)));
+    let blocked = evaluate(
+        &port(&hub, door)?,
+        &session,
+        LifecycleEvent::BeforeTool,
+        tool_data(),
+        soon(),
+    )?;
+    assert_eq!(
+        pass.seen().and_then(|seen| seen.session_id),
+        Some(uuid(SESSION)?),
+        "the door's pass ran for the runtime's session"
+    );
+    assert!(blocks(&blocked.decision), "{:?}", blocked.decision);
+
+    // Response: the door's rule pass allows; its answer comes back as the decision.
+    let pass = Recorder::new(allow);
+    let door: Arc<dyn AdapterExecution> = Arc::new(binding(&hub, Parts::with(&pass)));
+    let answered = evaluate(
+        &port(&hub, door)?,
+        &session,
+        LifecycleEvent::BeforeAgent,
+        Map::from_iter([("prompt".to_owned(), json!("hello"))]),
+        soon(),
+    )?;
+    assert!(pass.seen().is_some(), "the door's pass ran");
+    match &answered.decision {
+        LifecycleDecision::Response(response) => assert_eq!(
+            response.get("decision").and_then(Value::as_str),
+            Some("allow"),
+            "{response:?}"
+        ),
+        other => return Err(anyhow!("an allowing pass answers a response: {other:?}")),
+    }
+
+    // NoDecision: the bound execution answers nothing.
+    let executions = Executions::answering(empty);
+    let quiet = evaluate(
+        &port(&hub, executions.clone())?,
+        &session,
+        LifecycleEvent::Stop,
+        Map::new(),
+        soon(),
+    )?;
+    assert_eq!(
+        executions.seen().len(),
+        1,
+        "the owned Stop is dispatched once"
+    );
+    assert_eq!(quiet.decision, LifecycleDecision::NoDecision);
+    Ok(())
+}
+
+/// A4b: an event web chat does not own for the provider dispatches nothing and answers no
+/// decision (LifecycleEvent::is_owned_by_web_chat; AGY's own hook ingress owns them). Cases:
+/// AGY SessionStart and AGY BeforeTool.
+#[test]
+fn a_non_owned_event_dispatches_nothing() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let session = chat_session("agy")?;
+    for event in [LifecycleEvent::SessionStart, LifecycleEvent::BeforeTool] {
+        let executions = Executions::answering(empty);
+        let pass = evaluate(
+            &port(&hub, executions.clone())?,
+            &session,
+            event,
+            tool_data(),
+            soon(),
+        )?;
+        assert!(executions.seen().is_empty(), "{event:?} dispatches nothing");
+        assert_eq!(pass.decision, LifecycleDecision::NoDecision, "{event:?}");
+        assert!(pass.prompt_delivery.is_none(), "{event:?}");
+    }
+    Ok(())
+}
+
+/// A4c: a BeforeTool while the door is unbound is blocked, so the tool never runs (fail closed:
+/// py _lifecycle.py:483-490 blocks a failed tool lifecycle; gchat WorkerLifecycle blocks a
+/// failed BeforeTool evaluation).
+#[test]
+fn before_tool_while_the_door_is_unbound_is_blocked_and_runs_no_tool() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let pass = evaluate(
+        &port(&hub, Arc::new(UnboundAdapterExecution))?,
+        &chat_session("claude")?,
+        LifecycleEvent::BeforeTool,
+        tool_data(),
+        soon(),
+    )?;
+    assert!(
+        matches!(pass.decision, LifecycleDecision::Blocked { .. }),
+        "{:?}",
+        pass.decision
+    );
+    assert!(pass.prompt_delivery.is_none());
+    Ok(())
+}
+
+/// A4d: a BeforeTool entered past its deadline is blocked without dispatching, so the tool never
+/// runs (the caller's absolute deadline bounds the pass; WorkerLifecycle blocks a failed
+/// BeforeTool).
+#[test]
+fn before_tool_entered_past_its_deadline_is_blocked_and_runs_no_tool() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let executions = Executions::answering(empty);
+    let pass = evaluate(
+        &port(&hub, executions.clone())?,
+        &chat_session("claude")?,
+        LifecycleEvent::BeforeTool,
+        tool_data(),
+        past(),
+    )?;
+    assert!(
+        matches!(pass.decision, LifecycleDecision::Blocked { .. }),
+        "{:?}",
+        pass.decision
+    );
+    assert!(
+        executions.seen().is_empty(),
+        "no pass starts past the deadline"
+    );
+    Ok(())
+}
+
+/// A4d2: a BeforeTool whose deadline expires while the pass runs is blocked at the deadline, and
+/// the pass stops: a marker the pass would set after the deadline never runs (v5 amendment).
+#[test]
+fn before_tool_whose_deadline_expires_in_flight_is_blocked_and_the_pass_stops() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let hold = Duration::from_millis(600);
+    let executions = Executions::holding(hold);
+    let runtime = runtime()?;
+    let port = port(&hub, executions.clone())?;
+    let session = chat_session("claude")?;
+    let started = Instant::now();
+    let pass = runtime.block_on(port.evaluate(
+        &session,
+        LifecycleEvent::BeforeTool,
+        tool_data(),
+        started + Duration::from_millis(150),
+    ));
+    let answered = started.elapsed();
+    // Outlive the pass's own wait, so a pass still running would have set the marker.
+    runtime.block_on(async { tokio::time::sleep(hold + Duration::from_millis(300)).await });
+
+    assert_eq!(executions.seen().len(), 1, "the pass started in time");
+    assert!(
+        matches!(pass.decision, LifecycleDecision::Blocked { .. }),
+        "{:?}",
+        pass.decision
+    );
+    assert!(
+        answered < hold,
+        "answered at the deadline, not after the pass: {answered:?}"
+    );
+    assert!(
+        !executions.marker.load(Ordering::SeqCst),
+        "the cancelled pass scheduled nothing after the deadline"
+    );
+    Ok(())
+}
+
+/// A4e: every other owned event answers no decision when the door is unbound or the deadline
+/// has passed (py _lifecycle.py:491-494 returns None outside the tool block).
+#[test]
+fn other_events_unbound_or_expired_answer_no_decision() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let session = chat_session("claude")?;
+    for event in [
+        LifecycleEvent::SessionStart,
+        LifecycleEvent::BeforeAgent,
+        LifecycleEvent::AfterTool,
+        LifecycleEvent::Stop,
+        LifecycleEvent::SessionEnd,
+    ] {
+        let unbound = evaluate(
+            &port(&hub, Arc::new(UnboundAdapterExecution))?,
+            &session,
+            event,
+            Map::new(),
+            soon(),
+        )?;
+        assert_eq!(
+            unbound.decision,
+            LifecycleDecision::NoDecision,
+            "unbound {event:?}"
+        );
+        assert!(unbound.prompt_delivery.is_none(), "unbound {event:?}");
+
+        let executions = Executions::answering(empty);
+        let expired = evaluate(
+            &port(&hub, executions.clone())?,
+            &session,
+            event,
+            Map::new(),
+            past(),
+        )?;
+        assert_eq!(
+            expired.decision,
+            LifecycleDecision::NoDecision,
+            "expired {event:?}"
+        );
+        assert!(
+            executions.seen().is_empty(),
+            "expired {event:?} dispatches nothing"
+        );
+    }
+    Ok(())
+}
+
+/// A4f: the door admits the runtime's trusted identity, never what the payload names. The data
+/// names another session, project and provider; admission still carries the runtime session as
+/// the platform session, its provider as the source, and the hub's local scope (py
+/// _lifecycle.py:166-200: session, source and project come from the chat session, `data` only
+/// rides along).
+#[test]
+fn the_door_admits_the_trusted_lifecycle_identity_over_payload_fields() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let executions = Executions::answering(empty);
+    let mut data = tool_data();
+    data.insert("session_id".to_owned(), json!(PAYLOAD_SESSION));
+    data.insert("project_id".to_owned(), json!(PAYLOAD_PROJECT));
+    data.insert("source".to_owned(), json!("codex"));
+    data.insert("provider".to_owned(), json!("codex"));
+    evaluate(
+        &port(&hub, executions.clone())?,
+        &chat_session("claude")?,
+        LifecycleEvent::BeforeTool,
+        data,
+        soon(),
+    )?;
+
+    let seen = executions.seen();
+    let [admitted] = seen.as_slice() else {
+        return Err(anyhow!("one delivery is admitted, got {seen:?}"));
+    };
+    assert_eq!(admitted.platform_session.as_deref(), Some(SESSION));
+    assert_eq!(admitted.source, "claude");
+    assert_eq!(admitted.scope, EpochScope::Local);
+    assert_eq!(admitted.hub, Some(uuid(HUB)?));
+    for (key, trusted) in [("session_id", SESSION), ("project_id", PROJECT)] {
+        if let Some(named) = admitted.input.get(key) {
+            assert_eq!(
+                named,
+                &json!(trusted),
+                "the envelope's {key} is the trusted one"
+            );
+        }
+    }
+
+    // The consumed boundary: the door's own rule pass runs for the trusted session and project,
+    // whatever the payload names (security 23417, lead 897d7899 (c)).
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let door: Arc<dyn AdapterExecution> = Arc::new(binding(&hub, Parts::with(&pass)));
+    let mut trusted = chat_session("claude")?;
+    trusted.project_path = Some(hub.project_dir.clone());
+    let mut data = tool_data();
+    data.insert("session_id".to_owned(), json!(PAYLOAD_SESSION));
+    data.insert("project_id".to_owned(), json!(PAYLOAD_PROJECT));
+    evaluate(
+        &port(&hub, door)?,
+        &trusted,
+        LifecycleEvent::BeforeTool,
+        data,
+        soon(),
+    )?;
+    let seen = pass
+        .seen()
+        .ok_or_else(|| anyhow!("the door's rule pass ran"))?;
+    assert_eq!(seen.session_id, Some(uuid(SESSION)?), "the trusted session");
+    assert_eq!(
+        seen.project,
+        PassProject::Project(uuid(PROJECT)?),
+        "the pass is scoped to the trusted project"
+    );
+    assert_eq!(
+        seen.event_project.as_deref(),
+        Some(PROJECT),
+        "the rules read the trusted project"
+    );
+    Ok(())
+}
+
+/// The hub rows the acknowledgement rows read: `SESSION` and `OTHER` on the hub, `FOREIGN` on
+/// another machine, and one undelivered message to each of them.
+fn acknowledgement_hub() -> Result<Hub> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(OTHER, "claude-external-other", HUB, "claude", PROJECT)?;
+    hub.session(FOREIGN, "claude-external-foreign", NODE, "claude", PROJECT)?;
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+        "INSERT INTO session_variables (session_id, variables) VALUES
+             ('{SESSION}', '{{}}'::jsonb), ('{OTHER}', '{{}}'::jsonb),
+             ('{FOREIGN}', '{{}}'::jsonb);
+         INSERT INTO inter_session_messages (id, from_session, to_session, content, priority,
+             sent_at, message_type, delivered_at) VALUES
+             ('{OWN_MESSAGE}', '{OTHER}', '{SESSION}', 'synthetic own', 'normal', now(),
+              'message', NULL),
+             ('{OTHER_MESSAGE}', '{SESSION}', '{OTHER}', 'synthetic other', 'normal', now(),
+              'message', NULL),
+             ('{NODE_MESSAGE}', '{OTHER}', '{FOREIGN}', 'synthetic node', 'normal', now(),
+              'message', NULL);"
+    ))?;
+    Ok(hub)
+}
+
+/// A BeforeAgent pass that stages `flag` as a session variable and owes `messages` to `session`.
+fn staging_for(session: &str, flag: &str, messages: &[&str]) -> Result<DriverOutcome, DriverError> {
+    Ok(DriverOutcome {
+        staged_effects: StagedEffects {
+            session_variables: Some(json!({"synthetic_flag": flag})),
+            pending_message_ids: Some(json!(messages)),
+            pending_message_session_id: Some(json!(session)),
+            ..StagedEffects::default()
+        },
+        ..decided(HookResponse::default())
+    })
+}
+
+fn staging_own() -> Result<DriverOutcome, DriverError> {
+    staging_for(SESSION, "own", &[OWN_MESSAGE])
+}
+
+/// `OTHER`'s staging owes no message, so a refusal of its receipt under another session can
+/// only come from the receipt's owner.
+fn staging_other_variables_only() -> Result<DriverOutcome, DriverError> {
+    staging_for(OTHER, "other", &[])
+}
+
+/// A port over the real door, whose rule pass answers `reply`.
+fn door_port(
+    hub: &Hub,
+    reply: fn() -> Result<DriverOutcome, DriverError>,
+) -> Result<DoorLifecycle> {
+    let door: Arc<dyn AdapterExecution> =
+        Arc::new(binding(hub, Parts::with(&Recorder::new(reply))));
+    port(hub, door)
+}
+
+/// The prompt delivery `port` issues on `session`'s BeforeAgent, if it issues one.
+fn issued(port: &DoorLifecycle, session: &str) -> Result<Option<PromptDelivery>> {
+    let mut identity = chat_session("claude")?;
+    identity.session_id = uuid(session)?;
+    let pass = evaluate(
+        port,
+        &identity,
+        LifecycleEvent::BeforeAgent,
+        Map::new(),
+        soon(),
+    )?;
+    Ok(pass.prompt_delivery)
+}
+
+/// Settles `acknowledgement` at the port's settlement boundary.
+fn settle(
+    port: &DoorLifecycle,
+    acknowledgement: &PromptAcknowledgement,
+) -> Result<Result<(), LifecycleError>> {
+    Ok(runtime()?.block_on(port.settle(acknowledgement, soon())))
+}
+
+/// Every row an acknowledgement could change: the three sessions' variables and the three
+/// messages' delivery times.
+fn settlement_rows(hub: &Hub) -> Result<(Vec<Value>, Vec<Option<String>>)> {
+    Ok((
+        vec![
+            variables(hub, SESSION)?,
+            variables(hub, OTHER)?,
+            variables(hub, FOREIGN)?,
+        ],
+        vec![
+            delivered_at(hub, OWN_MESSAGE)?,
+            delivered_at(hub, OTHER_MESSAGE)?,
+            delivered_at(hub, NODE_MESSAGE)?,
+        ],
+    ))
+}
+
+/// The staged one-shot payload: one session variable.
+fn staged(flag: &str) -> Map<String, Value> {
+    Map::from_iter([(
+        "session_variables".to_owned(),
+        json!({"synthetic_flag": flag}),
+    )])
+}
+
+/// `session`'s stored variables.
+fn variables(hub: &Hub, session: &str) -> Result<Value> {
+    let row = connect_readwrite_without_grant(hub.database.url())?.query_one(
+        "SELECT variables FROM session_variables WHERE session_id = $1::text::uuid",
+        &[&session],
+    )?;
+    Ok(row.get(0))
+}
+
+/// When `message` was delivered, as text; `None` while it is pending.
+fn delivered_at(hub: &Hub, message: &str) -> Result<Option<String>> {
+    let row = connect_readwrite_without_grant(hub.database.url())?.query_one(
+        "SELECT delivered_at::text FROM inter_session_messages WHERE id = $1::text::uuid",
+        &[&message],
+    )?;
+    Ok(row.get(0))
+}
+
+fn acknowledge(
+    port: &DoorLifecycle,
+    delivery: &mut PromptDelivery,
+) -> Result<Result<(), LifecycleError>> {
+    Ok(runtime()?.block_on(port.acknowledge_prompt(delivery, soon())))
+}
+
+/// A4g: acknowledging an owned prompt delivery commits its staged payload and then marks its
+/// pending messages delivered, and the delivery is no longer pending (py _lifecycle.py:440-476,
+/// commit_staged_effects then _mark_pending_messages_delivered, inter_session_messages.py:436).
+#[test]
+fn acknowledge_prompt_settles_the_owned_delivery_and_its_messages() -> Result<()> {
+    let hub = acknowledgement_hub()?;
+    let port = door_port(&hub, staging_own)?;
+    let mut delivery = issued(&port, SESSION)?
+        .ok_or_else(|| anyhow!("the door issues the BeforeAgent prompt delivery"))?;
+
+    assert_eq!(acknowledge(&port, &mut delivery)?, Ok(()));
+    assert!(delivery.pending().is_none(), "the delivery is settled");
+    assert_eq!(
+        variables(&hub, SESSION)?.get("synthetic_flag"),
+        Some(&json!("own"))
+    );
+    assert!(
+        delivered_at(&hub, OWN_MESSAGE)?.is_some(),
+        "the message is delivered"
+    );
+    assert!(
+        delivered_at(&hub, OTHER_MESSAGE)?.is_none(),
+        "no other message moves"
+    );
+    Ok(())
+}
+
+/// A4h, duplicate-message idempotence: once an issued delivery has settled, a fresh delivery the
+/// door never issued, carrying the same payload and messages, is refused and has no effect,
+/// because settlement is bound to issued delivery identity (lead 58e678ed (5); py
+/// mark_delivered_batch only moves undelivered rows, inter_session_messages.py:343-364).
+#[test]
+fn a_fresh_delivery_of_an_already_settled_payload_changes_nothing() -> Result<()> {
+    let hub = acknowledgement_hub()?;
+    let port = door_port(&hub, staging_own)?;
+    let mut first = issued(&port, SESSION)?
+        .ok_or_else(|| anyhow!("the door issues the BeforeAgent prompt delivery"))?;
+    assert_eq!(acknowledge(&port, &mut first)?, Ok(()));
+    // A changed-state sentinel: a second commit of the payload would show here.
+    reset_settlement(&hub)?;
+    let before = settlement_rows(&hub)?;
+
+    let mut fresh =
+        PromptDelivery::new(uuid(SESSION)?, staged("own"), vec![OWN_MESSAGE.to_owned()]);
+    assert!(
+        acknowledge(&port, &mut fresh)?.is_err(),
+        "an unissued id is refused"
+    );
+    assert_eq!(
+        settlement_rows(&hub)?,
+        before,
+        "an unissued id settles nothing"
+    );
+    Ok(())
+}
+
+/// A4h2, a lost reply on one receipt identity: the first settle of the issued receipt commits,
+/// its reply is lost so the caller still owes the delivery, and the same (session, delivery)
+/// receipt is presented again at the settlement boundary and through `acknowledge_prompt`. It
+/// settles once: both answer Ok and a changed-state sentinel shows no second commit (gchat
+/// lifecycle.rs:100-108; lead 897d7899 (a), 8cfbbc2e (f)).
+#[test]
+fn a_receipt_re_presented_after_a_lost_reply_settles_once() -> Result<()> {
+    let hub = acknowledgement_hub()?;
+    let port = door_port(&hub, staging_own)?;
+    let mut delivery = issued(&port, SESSION)?
+        .ok_or_else(|| anyhow!("the door issues the BeforeAgent prompt delivery"))?;
+    let receipt = delivery
+        .pending()
+        .ok_or_else(|| anyhow!("an issued delivery is pending"))?;
+
+    assert_eq!(settle(&port, receipt)?, Ok(()), "the first settle commits");
+    assert!(delivered_at(&hub, OWN_MESSAGE)?.is_some());
+    // The reply is lost after the commit: the delivery is never marked, and the sentinel rows
+    // are put back so that a second commit would show.
+    reset_settlement(&hub)?;
+    let before = settlement_rows(&hub)?;
+
+    let receipt = delivery
+        .pending()
+        .ok_or_else(|| anyhow!("the unanswered delivery is still owed"))?;
+    assert_eq!(settle(&port, receipt)?, Ok(()), "the re-presented receipt");
+    assert_eq!(settlement_rows(&hub)?, before, "no second commit");
+    assert_eq!(acknowledge(&port, &mut delivery)?, Ok(()), "the retry");
+    assert!(
+        delivery.pending().is_none(),
+        "the retry clears the delivery"
+    );
+    assert_eq!(settlement_rows(&hub)?, before, "still no second commit");
+    Ok(())
+}
+
+/// Puts the settlement sentinels back: every message undelivered and every variable empty.
+fn reset_settlement(hub: &Hub) -> Result<()> {
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(
+        "UPDATE inter_session_messages SET delivered_at = NULL;
+         UPDATE session_variables SET variables = '{}'::jsonb;",
+    )?;
+    Ok(())
+}
+
+/// A4i: a refused acknowledgement keeps the delivery pending, so the payload stays owed to the
+/// retry (py base.py:349-361: a raising callback stays owed). The delivery names a session the
+/// hub does not hold.
+#[test]
+fn a_refused_acknowledgement_keeps_the_delivery_pending() -> Result<()> {
+    let hub = acknowledgement_hub()?;
+    let port = port(&hub, Arc::new(UnboundAdapterExecution))?;
+    let mut delivery = PromptDelivery::new(
+        uuid(PAYLOAD_SESSION)?,
+        staged("set"),
+        vec![OWN_MESSAGE.to_owned()],
+    );
+
+    assert!(acknowledge(&port, &mut delivery)?.is_err());
+    assert!(delivery.pending().is_some(), "the delivery stays owed");
+    assert!(delivered_at(&hub, OWN_MESSAGE)?.is_none());
+    Ok(())
+}
+
+/// A4j: an acknowledgement that names another session's delivery or messages is refused and no
+/// row changes; settlement is scoped to the server-owned session, its delivery and its pending
+/// messages (py mark_delivered filters `to_session`, inter_session_messages.py:356-360). Cases,
+/// each presented at the settlement boundary:
+/// - receipt ownership: a delivery the door genuinely issued for `OTHER`, staging variables and
+///   owing no message, presented unchanged except that its session is `SESSION`. The same
+///   receipt then settles under `OTHER`, so only the owner explains the refusal;
+/// - an unissued receipt for the node's `FOREIGN` session with `FOREIGN`'s own message. This
+///   proves refusal of an unissued remote receipt only, not the machine predicate on its own;
+/// - `SESSION`'s own issued delivery carrying `OTHER`'s message.
+///
+/// Every session's variables and every message are checked unchanged after each refusal.
+#[test]
+fn an_acknowledgement_naming_another_sessions_delivery_or_messages_is_refused_and_rows_are_unchanged()
+-> Result<()> {
+    let hub = acknowledgement_hub()?;
+    let other_port = door_port(&hub, staging_other_variables_only)?;
+    let other = issued(&other_port, OTHER)?
+        .ok_or_else(|| anyhow!("the door issues OTHER's BeforeAgent prompt delivery"))?;
+    let own_port = door_port(&hub, staging_own)?;
+    let own = issued(&own_port, SESSION)?
+        .ok_or_else(|| anyhow!("the door issues SESSION's BeforeAgent prompt delivery"))?;
+    let other_receipt = other
+        .pending()
+        .ok_or_else(|| anyhow!("OTHER's delivery is pending"))?;
+    let own_receipt = own
+        .pending()
+        .ok_or_else(|| anyhow!("SESSION's delivery is pending"))?;
+
+    let cases = [
+        (
+            "OTHER's issued delivery presented under SESSION",
+            &other_port,
+            PromptAcknowledgement {
+                session_id: uuid(SESSION)?,
+                delivery_id: other_receipt.delivery_id,
+                staged: other_receipt.staged.clone(),
+                pending_message_ids: other_receipt.pending_message_ids.clone(),
+            },
+        ),
+        (
+            "an unissued node-session receipt with its own message",
+            &own_port,
+            PromptAcknowledgement {
+                session_id: uuid(FOREIGN)?,
+                delivery_id: Uuid::new_v4(),
+                staged: staged("node"),
+                pending_message_ids: vec![NODE_MESSAGE.to_owned()],
+            },
+        ),
+        (
+            "SESSION's issued delivery with OTHER's message",
+            &own_port,
+            PromptAcknowledgement {
+                session_id: uuid(SESSION)?,
+                delivery_id: own_receipt.delivery_id,
+                staged: own_receipt.staged.clone(),
+                pending_message_ids: vec![OTHER_MESSAGE.to_owned()],
+            },
+        ),
+    ];
+    for (case, port, receipt) in cases {
+        let before = settlement_rows(&hub)?;
+        assert!(settle(port, &receipt)?.is_err(), "{case}: refused");
+        assert_eq!(settlement_rows(&hub)?, before, "{case}: no row changes");
+    }
+
+    // The control: OTHER's receipt, refused under SESSION above, settles under its owner.
+    assert_eq!(
+        settle(&other_port, other_receipt)?,
+        Ok(()),
+        "OTHER's receipt settles under OTHER"
+    );
+    assert_eq!(
+        variables(&hub, OTHER)?.get("synthetic_flag"),
+        Some(&json!("other"))
+    );
+    assert!(
+        delivered_at(&hub, OWN_MESSAGE)?.is_none(),
+        "SESSION's message stays pending"
+    );
+    Ok(())
+}
+
+/// 5255a(1), the issuing-node witness (security 23417 28adbc44; lead 3cd450aa): a receipt the
+/// door genuinely issued for `SESSION`, presented by `SESSION` itself, is refused once the
+/// session's machine binding no longer names the issuing hub, and no row changes. Only the
+/// node predicate can explain the refusal: the receipt, its session and its messages are all
+/// its own.
+#[test]
+fn an_issued_receipt_whose_session_left_the_issuing_node_is_refused() -> Result<()> {
+    let hub = acknowledgement_hub()?;
+    let port = door_port(&hub, staging_own)?;
+    let delivery = issued(&port, SESSION)?
+        .ok_or_else(|| anyhow!("the door issues the BeforeAgent prompt delivery"))?;
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+        "UPDATE sessions SET machine_id = '{NODE}' WHERE id = '{SESSION}';"
+    ))?;
+    let before = settlement_rows(&hub)?;
+
+    let receipt = delivery
+        .pending()
+        .ok_or_else(|| anyhow!("an issued delivery is pending"))?;
+    assert!(
+        settle(&port, receipt)?.is_err(),
+        "a receipt for a session off the issuing node is refused"
+    );
+    assert_eq!(settlement_rows(&hub)?, before, "no row changes");
+    Ok(())
+}
+
+/// 5255a(2), a caller that stops waiting mid-commit (static 23418 036bd244; lead d06087d7): the
+/// acknowledgement's commit is held behind `SESSION`'s variable row while the caller's deadline
+/// passes, so the caller sees an error and the delivery stays owed. The commit it started still
+/// completes once the row is free. A retry of the same issued receipt then answers Ok, clears the
+/// delivery, and a changed-state sentinel shows no reapplication.
+#[test]
+fn an_acknowledgement_whose_caller_times_out_mid_commit_settles_once() -> Result<()> {
+    let hub = acknowledgement_hub()?;
+    let port = door_port(&hub, staging_own)?;
+    let mut delivery = issued(&port, SESSION)?
+        .ok_or_else(|| anyhow!("the door issues the BeforeAgent prompt delivery"))?;
+    // One runtime outlives the expired wait, so work the port started can still finish.
+    let shared = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+
+    let mut holder = connect_readwrite_without_grant(hub.database.url())?;
+    let mut hold = holder.transaction()?;
+    hold.execute(
+        "SELECT 1 FROM session_variables WHERE session_id = $1::text::uuid FOR UPDATE",
+        &[&SESSION],
+    )?;
+    let waited = shared.block_on(
+        port.acknowledge_prompt(&mut delivery, Instant::now() + Duration::from_millis(300)),
+    );
+    assert!(waited.is_err(), "the caller's wait expires mid-commit");
+    assert!(delivery.pending().is_some(), "the delivery stays owed");
+    hold.rollback()?;
+
+    let completed = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        variables(&hub, SESSION)
+            .ok()
+            .and_then(|stored| stored.get("synthetic_flag").cloned())
+            == Some(json!("own"))
+    });
+    assert!(
+        completed,
+        "the commit the caller stopped waiting for completes"
+    );
+    reset_settlement(&hub)?;
+    let before = settlement_rows(&hub)?;
+
+    assert_eq!(
+        shared.block_on(port.acknowledge_prompt(&mut delivery, soon())),
+        Ok(()),
+        "the retry of the same receipt"
+    );
+    assert!(
+        delivery.pending().is_none(),
+        "the retry clears the delivery"
+    );
+    assert_eq!(settlement_rows(&hub)?, before, "no reapplication");
+    Ok(())
+}
