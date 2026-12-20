@@ -2,12 +2,10 @@
 //! caller's deadline, with session variables loaded and merged through a store.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -20,6 +18,7 @@ use super::driver::{
     PassProject, RuleDriver, SessionBinding, StopAnalysisHost,
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
+use super::external_commands::RunCommandScope;
 use super::lifecycle::tool_identity;
 use super::mcp_injection_cache::InlineMcp;
 pub use super::pass::PassMode;
@@ -37,19 +36,19 @@ use crate::condition::rule_queries::AgentDefinitions;
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use crate::matching::selectors::Selection;
-use crate::normalize::normalize_tool_fields;
 use crate::seams::{
-    CheckoutReadError, CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply,
-    NodeRequest,
+    CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
 use crate::templates::Templates;
 
 mod base_merge;
 mod base_merge_authority;
+mod command_scope;
 mod evaluation;
 mod hub_store;
 mod ownership;
 mod path_host;
+mod prepared_event;
 mod project;
 mod project_path;
 mod release_bounds;
@@ -58,10 +57,8 @@ mod rule_helpers;
 mod stop;
 
 pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
+use prepared_event::{checkout_git, checkout_output, checkout_revision, prepare_event};
 pub use rule_helpers::{InlineMcpDelivery, RuleHelpers};
-
-/// The event metadata key rule conditions read the session id from.
-const PLATFORM_SESSION_ID: &str = "_platform_session_id";
 
 /// What a lifecycle sees of one admitted event.
 pub struct LifecycleContext<'a> {
@@ -363,6 +360,7 @@ pub struct NativeRuleDriver<S, T> {
     lifecycle: Arc<dyn DriverLifecycle>,
     open_node_checkout: Option<OpenNodeCheckout>,
     open_inline_mcp: Option<OpenInlineMcp>,
+    command_host: Option<command_scope::CommandHost>,
     rule_config: ReadRuleConfig,
     roots: Mutex<root_cache::RootCache>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
@@ -387,6 +385,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             lifecycle,
             open_node_checkout: None,
             open_inline_mcp: None,
+            command_host: None,
             rule_config: Box::new(RuleConfig::default),
             roots: Mutex::default(),
             sessions: Mutex::default(),
@@ -502,16 +501,30 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             &local_checkout,
             &mut node_checkout,
         );
-        let resolved_path =
-            project_path::resolve(&self.store, &mut checkout, checkout_origin, project, root)
-                .await?;
-        let inline_path = resolved_path.clone();
+        let resolved_path = project_path::resolve(
+            &self.store,
+            &mut checkout,
+            checkout_origin,
+            project,
+            root,
+            event.cwd.as_deref(),
+        )
+        .await?;
+        let inline_path = resolved_path.helper.clone();
+        let commands = self.command_host.as_ref().and_then(|host| {
+            Some(host.scope(
+                event,
+                session_id,
+                budget?.instant(deadline),
+                resolved_path.command_checkout?,
+            ))
+        });
         let prepared = prepare_event(
             &mut checkout,
             event,
             session_id,
             can_rewrite_input,
-            resolved_path,
+            resolved_path.helper,
         )?;
         let admitted_checkout = ownership.as_ref().map(|given| given.project_path.clone());
         let paths = path_host.map(|host| path_host::DeliveryPaths::new(host, admitted_checkout));
@@ -598,6 +611,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                     project_path: inline_path,
                 })
             }),
+            commands,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -744,6 +758,7 @@ struct Runner<'d, S, T> {
     variables_loaded: bool,
     /// The delivery's own port, which its passes and its late delivery share.
     inline_mcp: Option<Box<dyn InlineMcp>>,
+    commands: Option<RunCommandScope>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
@@ -855,88 +870,6 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
             Ok(lane.await?.gates)
         })
     }
-}
-
-/// The copy of the event that observers, enforcement and the pass read (workflows/hooks.py:316-325,
-/// core.py:259-278). The verified session id replaces any id that came with the event, and a
-/// resolved project path replaces the metadata's (hook_project_path.py:62-63).
-fn prepare_event(
-    checkout: &mut CheckoutReads<'_, DeliveryNode>,
-    event: &HookEvent,
-    session_id: Option<Uuid>,
-    can_rewrite_input: bool,
-    project_path: Option<String>,
-) -> Result<HookEvent, DriverError> {
-    let mut prepared = event.clone();
-    if let Some(path) = project_path {
-        prepared
-            .metadata
-            .insert("project_path".into(), Value::String(path));
-    }
-    prepared
-        .data
-        .entry("cwd")
-        .or_insert_with(|| event.cwd.clone().map_or(Value::Null, Value::String));
-    if let Some(Value::String(path)) = prepared.metadata.get("project_path")
-        && !path.is_empty()
-    {
-        prepared
-            .data
-            .entry("project_path")
-            .or_insert_with(|| Value::String(path.clone()));
-    }
-    normalize_tool_fields(checkout, &mut prepared.data, can_rewrite_input)
-        .map_err(|_| DriverError::InputUnavailable)?;
-    match session_id {
-        Some(id) => prepared
-            .metadata
-            .insert(PLATFORM_SESSION_ID.into(), Value::String(id.to_string())),
-        None => prepared.metadata.remove(PLATFORM_SESSION_ID),
-    };
-    Ok(prepared)
-}
-
-fn checkout_revision(
-    checkout: &mut CheckoutReads<'_, DeliveryNode>,
-    cwd: &Path,
-    revision: &str,
-    deadline: Instant,
-) -> Option<String> {
-    let output = checkout_git(
-        checkout,
-        cwd,
-        ["rev-parse", "--verify", "-q", revision],
-        deadline,
-    )?;
-    let oid = std::str::from_utf8(&output).ok()?.trim();
-    (matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| oid.to_owned())
-}
-
-fn checkout_git<const N: usize>(
-    checkout: &mut CheckoutReads<'_, DeliveryNode>,
-    cwd: &Path,
-    args: [&str; N],
-    deadline: Instant,
-) -> Option<Vec<u8>> {
-    checkout_output(deadline, |timeout| {
-        checkout.run_git(cwd, &args.map(OsString::from), None, timeout)
-    })
-}
-
-/// The output of one successful Git read, within `deadline` and five seconds.
-fn checkout_output(
-    deadline: Instant,
-    read: impl FnOnce(Duration) -> Result<Result<GitOutput, GitChildError>, CheckoutReadError>,
-) -> Option<Vec<u8>> {
-    let timeout = deadline
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_secs(5));
-    if timeout.as_millis() == 0 {
-        return None;
-    }
-    let output = read(timeout).ok()?.ok()?;
-    (output.status == GitExit::Code(0)).then_some(output.stdout)
 }
 
 fn block_audit_rows<'a>(gates: &'a [BlockGate], reason: Option<&'a str>) -> Vec<BlockAuditRow<'a>> {

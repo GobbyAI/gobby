@@ -17,6 +17,7 @@ use gobby_sessions::mutate::StatusSink;
 use gobby_workflows::engine::compiled::HubRuleSource;
 use gobby_workflows::engine::driver::{DriverError, RuleDriver};
 use gobby_workflows::engine::eval_context::RuleConfig;
+use gobby_workflows::engine::external_commands::RunCommandHost;
 use gobby_workflows::engine::hub_enforcement::{
     HubToolEnforcement, RunTermination, ToolRegistrations,
 };
@@ -207,6 +208,15 @@ pub struct RulePasses {
 /// them and the rule config from the observer host's config epoch. Build them once: the
 /// driver orders each session's passes.
 pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
+    rule_pass_with_commands(pool, hub, seams, None)
+}
+
+pub(super) fn rule_pass_with_commands(
+    pool: Arc<Pool>,
+    hub: Uuid,
+    seams: PolicySeams,
+    commands: Option<Arc<dyn RunCommandHost>>,
+) -> RulePasses {
     let PolicySeams {
         hub_paths,
         proxies,
@@ -268,6 +278,10 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
             )))
         }
     });
+    let driver = match commands {
+        Some(commands) => driver.with_run_commands(commands),
+        None => driver,
+    };
     let pending = Arc::new(IngressPendingContexts::default());
     let driver: Arc<dyn RuleDriver> = Arc::new(AuditedDriver {
         driver: LendingDriver {

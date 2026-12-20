@@ -3,7 +3,7 @@
 //! outcome fails open: it is audited and the pass goes on.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -50,7 +50,7 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
             return Ok(false);
         }
         // The process runs only in the caller-verified checkout.
-        let Some(checkout) = input.project_path else {
+        let Some(checkout) = scope.checkout.as_deref().or(input.project_path) else {
             return Ok(false);
         };
         // The pass sees the data as the provider runs it; the command sees it normalized again
@@ -271,14 +271,18 @@ impl Job {
         )
         .await
         {
-            Ok(Ok(materialized)) if contained(&materialized.scripts_dir, script) => {
-                return Some(Prepared {
-                    env: materialized.environment,
-                    script: Some(ScriptTarget {
-                        scripts_dir: materialized.scripts_dir,
-                        script: script.clone(),
-                    }),
-                });
+            Ok(Ok(materialized)) => {
+                let target = ScriptTarget {
+                    scripts_dir: materialized.scripts_dir,
+                    script: script.clone(),
+                };
+                if target.checked_path().is_some() {
+                    return Some(Prepared {
+                        env: materialized.environment,
+                        script: Some(target),
+                    });
+                }
+                RunCommandStatus::SkillResolutionError
             }
             Ok(_) => RunCommandStatus::SkillResolutionError,
             Err(_) => RunCommandStatus::SkillResolutionTimeout,
@@ -436,20 +440,6 @@ impl Job {
             self.host.deliver(platform_session_id, context).await;
         }
     }
-}
-
-/// `resolve_materialized_skill_script`: `script` names a file inside the scripts root after
-/// every link resolves.
-fn contained(scripts_dir: &Path, script: &str) -> bool {
-    let Ok(root) = scripts_dir.canonicalize() else {
-        return false;
-    };
-    if !root.is_dir() {
-        return false;
-    }
-    root.join(script)
-        .canonicalize()
-        .is_ok_and(|target| target.starts_with(&root) && target.is_file())
 }
 
 /// `_parse_command_output`: `None` for invalid output, else the context it carries.
