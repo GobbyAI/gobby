@@ -1001,6 +1001,7 @@ async fn rotation_sweep_error_reports_ok_and_later_steps_run() {
         home: home.path(),
         fence: None,
         family: None,
+        native_families: None,
         clock: None,
     })
     .expect("the rotation step builds");
@@ -1622,4 +1623,5 @@ async fn lease_loss_starts_nothing_sends_nothing_and_joins_within_five_seconds()
 
 mod drain_by;
 mod native_selection;
+mod skip_rest;
 mod status;

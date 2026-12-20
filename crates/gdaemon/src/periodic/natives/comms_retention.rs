@@ -227,6 +227,7 @@ mod tests {
             home: Path::new("/nonexistent"),
             fence: None,
             family: None,
+            native_families: None,
             clock: None,
         };
         for entry in entries {

@@ -61,6 +61,7 @@ fn hook_maintenance_overlays_each_worker_slot_once_at_the_hooks_cut() {
         home: Path::new("/unused"),
         fence: None,
         family: None,
+        native_families: None,
         clock: None,
     };
     for (group, step) in [
@@ -174,6 +175,7 @@ async fn tick(database_url: &str, step: &str) -> NativeOutcome {
         home: family.home(),
         fence: Some(&fence),
         family: Some(&family),
+        native_families: None,
         clock: Some(fixed_clock),
     };
     let native = (entry(step).construct)(&context)
