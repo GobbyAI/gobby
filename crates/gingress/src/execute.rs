@@ -23,6 +23,10 @@
 //! 5. A replay of a worktree creation whose first run created the checkout but whose row write
 //!    was refused blocks on the checkout still present (#27016).
 //! 6. Worker-op writes (terminal write and terminate, composer wait) run outside the fence.
+//! 7. Webhooks and other effects than rule tool calls and commands still start after a refusal;
+//!    on a replay they may run twice (limit 1).
+//! 8. A task the hook spawns without `FenceCapture::carry` runs outside the capture: its writes
+//!    use the pool binding and its refusals do not set the flag.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
