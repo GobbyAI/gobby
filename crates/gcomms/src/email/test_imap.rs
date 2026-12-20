@@ -60,11 +60,20 @@ impl AsyncRead for TrackingReader<'_> {
 struct Mailbox {
     uidvalidity: u32,
     messages: BTreeMap<u32, Vec<u8>>,
+    quoted_bodies: BTreeSet<u32>,
     seen: BTreeSet<u32>,
     commands: Vec<String>,
-    fail_store: bool,
+    store_reply: StoreReply,
     accepts: usize,
     handshakes: usize,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum StoreReply {
+    #[default]
+    Accept,
+    Refuse,
+    Disconnect,
 }
 
 pub(super) struct Peer {
@@ -106,6 +115,7 @@ impl Peer {
             (None, None)
         };
         let state = Arc::new(Mutex::new(Mailbox {
+            quoted_bodies: BTreeSet::new(),
             uidvalidity: 41,
             messages: messages
                 .iter()
@@ -153,8 +163,16 @@ impl Peer {
             .collect()
     }
 
-    pub(super) fn fail_store(&self, fail: bool) {
-        self.state.lock().expect("mailbox").fail_store = fail;
+    pub(super) fn store_reply(&self, reply: StoreReply) {
+        self.state.lock().expect("mailbox").store_reply = reply;
+    }
+
+    pub(super) fn quote_body(&self, uid: u32) {
+        self.state
+            .lock()
+            .expect("mailbox")
+            .quoted_bodies
+            .insert(uid);
     }
 
     pub(super) fn change_uidvalidity(&self, uidvalidity: u32) {
@@ -195,11 +213,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         let Some((tag, command)) = line.trim_end().split_once(' ') else {
             return Ok(());
         };
-        state
-            .lock()
-            .expect("mailbox")
-            .commands
-            .push(command.to_owned());
+        {
+            let mut mailbox = state.lock().expect("mailbox");
+            mailbox.commands.push(command.to_owned());
+            if command.starts_with("UID STORE ") && mailbox.store_reply == StoreReply::Disconnect {
+                return Ok(());
+            }
+        }
         let logout = command == "LOGOUT";
         if command.starts_with("AUTHENTICATE XOAUTH2") {
             writer.write_all(b"+ \r\n").await?;
@@ -229,7 +249,7 @@ fn response(state: &mut Mailbox, tag: &str, command: &str) -> Vec<u8> {
             reply.extend_from_slice(b"* CAPABILITY IMAP4rev1 AUTH=XOAUTH2\r\n");
             "OK"
         }
-        ["SELECT", "INBOX"] => {
+        ["SELECT", "INBOX" | "\"INBOX\""] => {
             reply.extend_from_slice(
                 format!(
                     "* {} EXISTS\r\n* OK [UIDVALIDITY {}] mailbox generation\r\n",
@@ -263,19 +283,27 @@ fn response(state: &mut Mailbox, tag: &str, command: &str) -> Vec<u8> {
                     .unwrap_or(body.len());
                 let bytes = &body[..body.len().min(cap)];
                 reply.extend_from_slice(
-                    format!(
-                        "* 1 FETCH (UID {uid} RFC822.SIZE {} BODY[]<0> {{{}}}\r\n",
-                        body.len(),
-                        bytes.len()
-                    )
-                    .as_bytes(),
+                    format!("* 1 FETCH (UID {uid} RFC822.SIZE {} BODY[]<0> ", body.len())
+                        .as_bytes(),
                 );
+                let quoted = state.quoted_bodies.contains(&uid);
+                if quoted {
+                    assert!(bytes.iter().all(u8::is_ascii_alphanumeric));
+                    reply.push(b'"');
+                } else {
+                    reply.extend_from_slice(format!("{{{}}}\r\n", bytes.len()).as_bytes());
+                }
                 reply.extend_from_slice(bytes);
+                if quoted {
+                    reply.push(b'"');
+                }
                 reply.extend_from_slice(b")\r\n");
             }
             "OK"
         }
-        ["UID", "STORE", uids, "+FLAGS.SILENT", "(\\Seen)"] if !state.fail_store => {
+        ["UID", "STORE", uids, "+FLAGS.SILENT", "(\\Seen)"]
+            if state.store_reply == StoreReply::Accept =>
+        {
             state
                 .seen
                 .extend(uids.split(',').map(|uid| uid.parse::<u32>().expect("UID")));

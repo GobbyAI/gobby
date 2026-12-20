@@ -5,20 +5,17 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gobby_core::family::ConfigEpoch;
 use serde_json::{Map, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::{
-    ClientConfig, RootCertStore, crypto::ring::default_provider, pki_types::ServerName,
-};
+use tokio_rustls::rustls::RootCertStore;
 use uuid::Uuid;
 
 use super::tests::fake_http;
-use super::{EmailAdapter, imap_wire, inbound::RejectionDiagnostics, test_imap::Peer};
-use crate::adapter::{
-    AdapterError, ChannelAdapter, InboundAttachment, InboundDelivery, InboundMessage, SecretLookup,
+use super::{
+    Connection, EmailAdapter, EndpointPolicy, imap_wire,
+    inbound::RejectionDiagnostics,
+    test_imap::{Peer, StoreReply},
 };
+use crate::adapter::{AdapterError, ChannelAdapter, InboundDelivery, InboundMessage, SecretLookup};
 use crate::attachment_send::ATTACHMENT_CAP_KEY;
 use crate::model::ChannelConfig;
 use crate::polling::{InboundSink, PollingManager, SinkError};
@@ -74,95 +71,36 @@ fn channel(peer: &Peer) -> ChannelConfig {
     }
 }
 
-pub(super) enum TestTransport {
+enum TestTransport {
     PlainLoopback,
     Verified(RootCertStore),
-    StandardRoots,
 }
 
 impl EmailAdapter {
-    pub(super) async fn connect_imap_test(
+    async fn connect_imap_test(
         &self,
         channel: &ChannelConfig,
-        _secrets: &dyn SecretLookup,
+        secrets: &dyn SecretLookup,
         transport: TestTransport,
-        _allow_loopback_oauth: bool,
+        allow_loopback_oauth: bool,
     ) -> Result<(), AdapterError> {
         let generation = self.invalidate();
-        assert_eq!(channel.config_json["imap_host"], "127.0.0.1");
-        let port = channel.config_json["imap_port"]
-            .as_u64()
-            .expect("test port");
-        let port = u16::try_from(port).expect("loopback port");
-        if let TestTransport::PlainLoopback = transport {
-            let stream = TcpStream::connect(("127.0.0.1", port))
-                .await
-                .expect("fixture TCP");
-            fixture_greeting(stream).await;
+        let policy = if allow_loopback_oauth {
+            EndpointPolicy::LoopbackHttp
         } else {
-            let roots = match transport {
-                TestTransport::Verified(roots) => roots,
-                TestTransport::StandardRoots => {
-                    RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-                }
-                TestTransport::PlainLoopback => unreachable!(),
-            };
-            let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("fixture TLS versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let stream = TcpStream::connect(("127.0.0.1", port))
-                .await
-                .expect("fixture TCP");
-            let name = ServerName::try_from("127.0.0.1").expect("fixture server name");
-            let stream = TlsConnector::from(Arc::new(config))
-                .connect(name, stream)
-                .await
-                .map_err(|_| AdapterError::Transient("IMAP handshake failed".into()))?;
-            fixture_greeting(stream).await;
-        }
-        let mut state = self.state.lock().expect("email state lock");
-        super::verify_generation(&state, generation)?;
-        state.imap_probe_complete = true;
-        Ok(())
-    }
-}
-
-async fn fixture_greeting(stream: impl AsyncRead + Unpin) {
-    let mut greeting = String::new();
-    BufReader::new(stream)
-        .read_line(&mut greeting)
-        .await
-        .expect("fixture greeting");
-    assert!(greeting.starts_with("* OK "));
-}
-
-impl EmailAdapter {
-    fn seed_imap_batch(&self, batch_id: u64, attachment: bool) -> InboundMessage {
-        InboundMessage {
-            content: "Hello from Alice.".into(),
-            content_type: "text/plain".into(),
-            platform_message_id: Some("first@example.test".into()),
-            platform_thread_id: None,
-            platform_destination: "alice@example.test".into(),
-            sender: None,
-            attachments: if attachment {
-                vec![InboundAttachment {
-                    platform_file_id: format!("{batch_id}:41:7:1"),
-                    filename: Some("notes.txt".into()),
-                    content_type: Some("application/octet-stream".into()),
-                    media_type: None,
-                }]
-            } else {
-                Vec::new()
-            },
-            metadata: Map::from_iter([
-                ("imap_batch_id".into(), json!(batch_id)),
-                ("imap_uidvalidity".into(), json!(41)),
-                ("imap_uid".into(), json!(7)),
-            ]),
-        }
+            EndpointPolicy::Https
+        };
+        let mut connection = Connection::configured(channel, secrets, policy, None)?;
+        let roots = match transport {
+            TestTransport::PlainLoopback => None,
+            TestTransport::Verified(roots) => Some(roots),
+        };
+        connection
+            .imap
+            .as_mut()
+            .expect("fixture IMAP")
+            .use_test_transport(roots)?;
+        self.probe_and_publish(generation, connection).await
     }
 }
 
@@ -292,6 +230,15 @@ async fn imap_password_and_lifecycle() {
     let email = adapter(1024);
     let settings = channel(&peer);
     let secrets = Secrets::default();
+    let mut default_settings = settings.config_json.clone();
+    default_settings.remove("imap_port");
+    assert_eq!(
+        super::Imap::configured(&default_settings)
+            .expect("default config")
+            .expect("IMAP")
+            .port(),
+        993
+    );
     email
         .connect_imap_test(
             &settings,
@@ -317,7 +264,7 @@ async fn imap_password_and_lifecycle() {
 
 #[tokio::test]
 async fn imap_oauth_refresh_and_secret_refs() {
-    let peer = Peer::start(false, &[]).await;
+    let peer = Peer::start(true, &[]).await;
     let http = fake_http::FakeHttp::serve(vec![
         fake_http::Reply::json(&json!({"access_token":"initial-fixture", "expires_in":0})),
         fake_http::Reply::json(&json!({"access_token":"refreshed-fixture", "expires_in":120})),
@@ -339,10 +286,16 @@ async fn imap_oauth_refresh_and_secret_refs() {
     ]);
     let secrets = Secrets::default();
     email
-        .connect_imap_test(&settings, &secrets, TestTransport::PlainLoopback, true)
+        .connect_imap_test(
+            &settings,
+            &secrets,
+            TestTransport::Verified(peer.roots.clone().expect("test root")),
+            true,
+        )
         .await
         .expect("OAuth IMAP connect");
     assert!(poll(&email).await.is_empty());
+    assert_eq!(peer.tls_counts(), (2, 2));
     let commands = peer.commands();
     for token in ["initial-fixture", "refreshed-fixture"] {
         let sasl = STANDARD.encode(format!("user={ACCOUNT}\x01auth=Bearer {token}\x01\x01"));
@@ -410,7 +363,11 @@ async fn acknowledges_only_the_stored_subset() {
         ["first@example.test", "second@example.test"]
     );
     let commands = peer.commands();
-    assert!(commands.iter().any(|command| command == "SELECT INBOX"));
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command.as_str(), "SELECT INBOX" | "SELECT \"INBOX\""))
+    );
     assert!(
         commands
             .iter()
@@ -450,8 +407,8 @@ async fn ack_failure_and_uidvalidity_change() {
     let peer = Peer::start(false, &[(7, FIRST)]).await;
     let email = adapter(1024);
     connect(&email, &peer).await;
-    let first = [email.seed_imap_batch(1, false)];
-    peer.fail_store(true);
+    let first = poll(&email).await;
+    peer.store_reply(StoreReply::Refuse);
     assert!(
         matches!(
             email.acknowledge(&first).await,
@@ -462,7 +419,15 @@ async fn ack_failure_and_uidvalidity_change() {
     assert!(peer.seen().is_empty());
     let retry = poll(&email).await;
     assert_eq!(message_ids(&retry), message_ids(&first));
-    peer.fail_store(false);
+    peer.store_reply(StoreReply::Disconnect);
+    assert!(matches!(
+        email.acknowledge(&retry).await,
+        Err(AdapterError::Transient(_))
+    ));
+    assert!(peer.seen().is_empty());
+    let retry = poll(&email).await;
+    assert_eq!(message_ids(&retry), message_ids(&first));
+    peer.store_reply(StoreReply::Accept);
     peer.change_uidvalidity(42);
     let before = peer
         .commands()
@@ -490,10 +455,10 @@ async fn superseded_poll_cannot_acknowledge() {
     let peer = Peer::start(false, &[(7, FIRST)]).await;
     let email = adapter(1024);
     connect(&email, &peer).await;
-    let first = [email.seed_imap_batch(1, false)];
+    let first = poll(&email).await;
     email.disconnect().await.expect("replace generation");
     connect(&email, &peer).await;
-    let second = [email.seed_imap_batch(2, false)];
+    let second = poll(&email).await;
     assert_eq!(message_ids(&first), message_ids(&second));
     assert_eq!(
         first[0].metadata["imap_uidvalidity"],
@@ -553,13 +518,23 @@ async fn mime_body_charset_and_sender() {
 async fn message_ids_and_threading() {
     let reply = b"From: alice@example.test\r\nMessage-ID: <reply@example.test>\r\nIn-Reply-To: <parent@example.test>\r\nReferences: <elsewhere@example.test>\r\n\r\nreply\r\n";
     let fallback = b"From: bob@example.test\r\nReferences: <root@example.test> <last@example.test>\r\n\r\nreply\r\n";
-    let peer = Peer::start(false, &[(7, reply), (8, fallback), (9, SECOND)]).await;
+    let ambiguous = b"From: bob@example.test\r\nMessage-ID: <one@example.test> <two@example.test>\r\n\r\nbody\r\n";
+    let peer = Peer::start(
+        false,
+        &[(7, reply), (8, fallback), (9, SECOND), (10, ambiguous)],
+    )
+    .await;
     let email = adapter(4096);
     connect(&email, &peer).await;
     let messages = poll(&email).await;
     assert_eq!(
         message_ids(&messages),
-        ["reply@example.test", "imap:41:8", "second@example.test"]
+        [
+            "reply@example.test",
+            "imap:41:8",
+            "second@example.test",
+            "imap:41:10"
+        ]
     );
     assert_eq!(
         messages[0].platform_thread_id.as_deref(),
@@ -603,8 +578,8 @@ async fn attachment_overflow_and_stale_handles() {
     let peer = Peer::start(false, &[(7, ATTACHMENT)]).await;
     let email = adapter(1024);
     connect(&email, &peer).await;
-    let first = [email.seed_imap_batch(1, true)];
-    let second = [email.seed_imap_batch(2, true)];
+    let first = poll(&email).await;
+    let second = poll(&email).await;
     let old = &first[0].attachments[0];
     let current = &second[0].attachments[0];
     assert_eq!(
@@ -616,6 +591,13 @@ async fn attachment_overflow_and_stale_handles() {
         second[0].metadata["imap_uidvalidity"]
     );
     assert_ne!(old.platform_file_id, current.platform_file_id);
+    assert_eq!(
+        old.platform_file_id.split_once(':').map(|(_, tuple)| tuple),
+        current
+            .platform_file_id
+            .split_once(':')
+            .map(|(_, tuple)| tuple)
+    );
     let temp = tempfile::tempdir().expect("temp dir");
     let path = temp.path().join("received");
     assert!(email.fetch_attachment(old, &path, 3).await.is_err());
@@ -628,6 +610,58 @@ async fn attachment_overflow_and_stale_handles() {
     );
     assert!(email.fetch_attachment(current, &path, 3).await.is_err());
     assert_eq!(std::fs::read(path).expect("preserved bytes"), b"abc");
+}
+
+#[test]
+fn cancelled_fetch_keeps_batch_lock_until_file_admission() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("test runtime");
+    runtime.block_on(async {
+        let peer = Peer::start(false, &[(7, ATTACHMENT)]).await;
+        let email = adapter(1024);
+        connect(&email, &peer).await;
+        let messages = poll(&email).await;
+        let (_, connection) = email.connection().expect("connected email");
+        let operation = &connection.imap.as_ref().expect("IMAP").operation;
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("cancelled");
+
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            started.send(()).expect("signal blocked worker");
+            let _ = blocked.recv();
+        });
+        ready.await.expect("blocking pool occupied");
+        let mut fetch = Box::pin(email.fetch_attachment(&messages[0].attachments[0], &path, 3));
+        std::future::poll_fn(|cx| {
+            assert!(fetch.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(fetch);
+        let sealed = operation.try_lock().is_err();
+        email
+            .disconnect()
+            .await
+            .expect("invalidate pending admission");
+        drop(release);
+        blocker.await.expect("blocking pool released");
+        let _finished = tokio::time::timeout(Duration::from_secs(5), operation.lock())
+            .await
+            .expect("admission released the batch lock");
+        assert!(
+            sealed,
+            "the blocking job owns the batch lock after cancellation"
+        );
+        assert!(
+            !path.exists(),
+            "an invalidated job must not open its destination"
+        );
+    });
 }
 
 #[tokio::test]
@@ -666,6 +700,30 @@ async fn literal_guard_admits_only_bounded_framing() {
             "the guard requested the body after the rejected line: {reads:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn quoted_body_counts_toward_the_same_poll_budget() {
+    let quoted = b"IncompleteMail";
+    let peer = Peer::start(false, &[(6, FIRST), (7, quoted), (8, SECOND)]).await;
+    peer.quote_body(7);
+    let cap = 512;
+    let email = adapter(cap as u64);
+    connect(&email, &peer).await;
+    assert_eq!(
+        message_ids(&poll(&email).await),
+        ["first@example.test", "second@example.test"]
+    );
+    let commands = peer.commands();
+    let first_remaining = cap - FIRST.len();
+    let second_remaining = first_remaining - quoted.len();
+    assert!(commands.iter().any(|command| command
+        == &format!("UID FETCH 7 (UID RFC822.SIZE BODY.PEEK[]<0.{first_remaining}>)")));
+    assert!(
+        commands.iter().any(|command| command
+            == &format!("UID FETCH 8 (UID RFC822.SIZE BODY.PEEK[]<0.{second_remaining}>)")),
+        "the discarded quoted body debits only its own bytes"
+    );
 }
 
 #[tokio::test]
