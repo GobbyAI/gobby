@@ -49,6 +49,7 @@ pub mod run_list_route;
 mod run_liveness;
 pub mod run_outcome;
 pub mod run_reads;
+pub mod run_recovery;
 mod run_sandbox_record;
 pub use run_sandbox_record::{ending_violation_count, retained_violation_count};
 pub mod run_store;

@@ -16,6 +16,7 @@ use gobby_core::postgres_pool::{FenceCapture, Pool};
 
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+use crate::periodic::run_recovery;
 use gobby_codeindex::jobs::native as code_index;
 
 use crate::periodic::registry::{
@@ -451,6 +452,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         unhealthy_agents,
     )
     .cut(UNHEALTHY_AGENTS_CUT, unhealthy_agents_cut_active),
+    NativeEntry::existing(
+        agent_monitor::GROUP,
+        run_recovery::RUN_RECOVERY_STEP,
+        Some(claim_sweep::RUN_RECOVERY_FAMILY),
+        false,
+        run_recovery::step,
+    )
+    .cut(claim_sweep::RUN_RECOVERY_CUT, run_recovery::cut_active),
     NativeEntry::existing(
         agent_monitor::GROUP,
         ROTATION_STEP,

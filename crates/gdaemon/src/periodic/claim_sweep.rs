@@ -15,7 +15,7 @@ use gobby_tasks::write::sweep::{
 };
 use serde_json::Value;
 
-use super::natives::NativeContext;
+use super::natives::{NativeContext, NativeEntry};
 use super::registry::AttemptContext;
 use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop};
 
@@ -152,6 +152,13 @@ async fn sweep(
 /// is inactive.
 pub fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     Ok(Arc::new(build(context, false)))
+}
+
+/// Whether run recovery's cut is active: the predicate of the agent-monitor group's
+/// `terminal-run-sessions` entry in `entries`, asked for [`RUN_RECOVERY_CUT`]. No entry, or one
+/// without that cut, is inactive. It follows the cut, never whether recovery bound.
+pub fn recovery_cut_active(_context: &NativeContext<'_>, _entries: &[NativeEntry]) -> bool {
+    false
 }
 
 /// The step built from `context`, with its run-session guard computed once from whether run

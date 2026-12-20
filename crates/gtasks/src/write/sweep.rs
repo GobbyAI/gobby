@@ -289,3 +289,50 @@ pub async fn sweep_stale_claims(
     }
     Ok(SweepOutcome { released, held })
 }
+
+#[cfg(test)]
+mod release_text {
+    /// The sweep's release statement as it stood before its exceptions were shared with run
+    /// recovery (#27014). Sharing them must leave the statement byte for byte as it was.
+    const BEFORE_SHARING: &str = "UPDATE tasks SET claimed_by_session_id = NULL, updated_at = $1
+     WHERE id = $2 AND claimed_by_session_id = $3
+       AND closed_at IS NULL AND escalated_at IS NULL
+       AND COALESCE(is_escalated, FALSE) IS FALSE
+       AND NOT COALESCE((tasks.labels @> '[\"live-session\"]'::jsonb), FALSE)
+       AND NOT EXISTS (SELECT 1 FROM sessions s
+                       WHERE s.id = tasks.claimed_by_session_id AND s.status = ANY($4))
+       AND NOT EXISTS (
+           SELECT 1 FROM session_variables sv
+           WHERE sv.session_id = tasks.claimed_by_session_id
+             AND jsonb_typeof(sv.variables -> 'handoff_compact_continue_pending') = 'object'
+             AND jsonb_typeof(sv.variables -> 'handoff_compact_continue_pending' -> 'created_at') = 'string'
+             AND sv.variables -> 'handoff_compact_continue_pending' ->> 'created_at' >= $5
+             AND sv.variables -> 'handoff_compact_continue_pending' ->> 'created_at' <= $6)
+       AND NOT EXISTS (
+           SELECT 1 FROM sessions s JOIN session_variables sv ON sv.session_id = s.id
+           WHERE s.id = tasks.claimed_by_session_id
+             AND s.session_type = 'terminal' AND s.status = 'expired'
+             AND jsonb_typeof(sv.variables -> 'contested_terminal_expiry') = 'object'
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'cause' = ANY($7)
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' ~ $8
+             AND pg_input_is_valid(sv.variables -> 'contested_terminal_expiry' ->> 'created_at', 'timestamptz')
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' >= $9
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' <= $10)
+       AND NOT EXISTS (
+           SELECT 1 FROM session_variables sv
+           WHERE sv.session_id = tasks.claimed_by_session_id
+             AND jsonb_typeof(sv.variables -> 'operator_claim_hold') = 'object'
+             AND jsonb_typeof(sv.variables -> 'operator_claim_hold' -> 'actor_session_id') = 'string'
+             AND sv.variables -> 'operator_claim_hold' ->> 'actor_session_id' <> ''
+             AND jsonb_typeof(sv.variables -> 'operator_claim_hold' -> 'reason') = 'string'
+             AND sv.variables -> 'operator_claim_hold' ->> 'reason' <> ''
+             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' ~ $8
+             AND pg_input_is_valid(sv.variables -> 'operator_claim_hold' ->> 'created_at', 'timestamptz')
+             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' >= $9
+             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' <= $10)";
+
+    #[test]
+    fn r53_the_release_statement_is_byte_identical_after_sharing_its_exceptions() {
+        assert_eq!(super::RELEASE, BEFORE_SHARING);
+    }
+}

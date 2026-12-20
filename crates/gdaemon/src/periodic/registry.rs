@@ -14,6 +14,11 @@ pub use gobby_core::periodic::{
     AttemptContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
 };
 
+/// Native steps that, once bound, carry their own error rule instead of the Python step's:
+/// `(group, step, skip_rest_on_error, error_scope)`. Keys use the same constants that
+/// [`super::natives::NATIVE_STEPS`] registers, so a rename fails to compile.
+pub(crate) const OWN_SCOPES: &[(&str, &str, bool, &str)] = &[];
+
 /// A group's cadence when the driver times it itself: a native-only group, or the fallback
 /// for an op group whose iteration ended with no Python result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +123,13 @@ impl GroupSpec {
         let mut before = std::mem::take(steps);
         let after = before.split_off(at + 1);
         before.pop();
-        let (skip_rest_on_error, error_scope) = super::steps::python_rule(&self.group, step);
+        let (skip_rest_on_error, error_scope) = OWN_SCOPES
+            .iter()
+            .find(|(group, name, _, _)| *group == self.group && *name == step)
+            .map_or_else(
+                || super::steps::python_rule(&self.group, step),
+                |&(_, _, skip, scope)| (skip, scope),
+            );
         let mut parts = Vec::with_capacity(3);
         if !before.is_empty() {
             parts.push(SegmentSpec::Python { steps: before });
