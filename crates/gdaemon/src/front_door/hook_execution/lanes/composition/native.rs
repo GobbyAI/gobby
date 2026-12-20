@@ -103,25 +103,8 @@ impl Lanes {
     }
 }
 
-/// No model resolver is bound: a reported model is not recorded.
-struct UnboundModels;
-
-impl SessionStartRuntime for UnboundModels {
-    fn schedule_compact_continuation<'a>(&'a self, _row: &'a LifecycleRow) -> StartEffect<'a> {
-        Box::pin(async { Err(unbound("the compact continuation")) })
-    }
-
-    fn resolve_model<'a>(
-        &'a self,
-        _source: SessionSource,
-        _model: &'a str,
-    ) -> BoxFut<'a, Option<String>> {
-        Box::pin(async { None })
-    }
-}
-
-/// A prompt's reported model, resolved against the source's provider catalog on the hub. A prompt
-/// schedules no compact continuation.
+/// A prompt's or model switch's reported model, resolved against the source's provider catalog on
+/// the hub. Neither schedules a compact continuation.
 struct CatalogModels<'a>(&'a Pool);
 
 impl SessionStartRuntime for CatalogModels<'_> {
@@ -260,11 +243,12 @@ impl DoorHandlers<'_> {
             Some(Arc::clone(&handles.status)),
             Some(Arc::clone(&handles.activity)),
         );
+        let models = CatalogModels(&handles.pool);
         let ports = self.lanes.observation().ports(
             self.rows,
             &status,
             self.row().map(wake_binding),
-            &UnboundModels,
+            &models,
         );
         match event.event_type {
             Setup => observation::setup(event, &ports).await,

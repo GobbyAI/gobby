@@ -367,13 +367,19 @@ const ALIAS: &str = "synth";
 /// The row lives in this hub's own database.
 fn catalog_hub(provider: &str) -> Result<Hub> {
     let hub = live_hub(provider)?;
+    seed_catalog(&hub, provider)?;
+    Ok(hub)
+}
+
+/// Inserts the synthetic catalog row for `provider` into `hub`'s database.
+fn seed_catalog(hub: &Hub, provider: &str) -> Result<()> {
     connect_readwrite_without_grant(hub.database.url())?.execute(
         "INSERT INTO provider_model_capabilities
              (provider, canonical_model, display_name, aliases, generation, provenance)
          VALUES ($1, $2, 'Synthetic', jsonb_build_array($3::text), 1, '{}')",
         &[&provider, &CANONICAL, &ALIAS],
     )?;
-    Ok(hub)
+    Ok(())
 }
 
 /// Pair 5298 (py _model_observation.py:33-42 reported_model): a model switch that reports an
@@ -435,6 +441,31 @@ fn a_model_switch_to_an_unknown_alias_keeps_the_stored_model() -> Result<()> {
         "PostModelSwitch",
         json!({"from_model": "fixture-model-before", "to_model": "default"}),
     );
+
+    let (outcome, logs) = logged(&hub, pass(), &delivery)?;
+
+    assert!(outcome.is_ok(), "the door answers: {outcome:?}");
+    assert_eq!(
+        stored_model(&hub)?.as_deref(),
+        Some("fixture-model-before"),
+        "{:?}",
+        logs.lines()
+    );
+    Ok(())
+}
+
+/// Pair 5299 guard G1 (py reported_model resolves against the session's own source): an alias
+/// that only another provider's catalog knows is no model for an AGY session, so the session
+/// keeps the model it had.
+#[test]
+fn an_alias_from_another_providers_catalog_keeps_the_stored_model() -> Result<()> {
+    let hub = live_hub("agy")?;
+    seed_catalog(&hub, "claude")?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "UPDATE sessions SET model = 'fixture-model-before' WHERE id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    let delivery = agy_later_invocation(&hub, ALIAS);
 
     let (outcome, logs) = logged(&hub, pass(), &delivery)?;
 
