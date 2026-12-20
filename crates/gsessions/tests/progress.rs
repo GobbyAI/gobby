@@ -16,8 +16,8 @@ fn hook_progress_records_start_and_completion_for_the_admitted_session() -> Resu
     with_session("active", async |pool| {
         let data = json!({"session_id": Uuid::nil(), "tool_output": "done"});
 
-        record_tool_start(Some(&pool), SESSION, "Read", &data).await;
-        record_tool_completion(Some(&pool), SESSION, "Read", &data).await;
+        record_tool_start(Some(&pool), SESSION, "Read", &data, None).await;
+        record_tool_completion(Some(&pool), SESSION, "Read", &data, None).await;
 
         let history = recent_events(&pool, SESSION, 10).await?;
         assert_eq!(history.len(), 2);
@@ -50,7 +50,7 @@ fn hook_progress_uses_the_first_truthy_output_and_defaults_to_null() -> Result<(
         for (index, (mut data, expected)) in cases.into_iter().enumerate() {
             data["tool_input"] =
                 json!({"command": "uv run pytest tests/worker/test_worker_ops.py"});
-            record_tool_completion(Some(&pool), SESSION, "Bash", &data).await;
+            record_tool_completion(Some(&pool), SESSION, "Bash", &data, None).await;
 
             let history = recent_events(&pool, SESSION, 10).await?;
             assert_eq!(history.len(), index + 1);
@@ -64,15 +64,15 @@ fn hook_progress_uses_the_first_truthy_output_and_defaults_to_null() -> Result<(
 fn hook_progress_skips_missing_tracker_and_continues_after_write_failures() -> Result<()> {
     with_session("active", async |pool| {
         let data = json!({});
-        record_tool_start(None, SESSION, "Read", &data).await;
-        record_tool_completion(None, SESSION, "Read", &data).await;
-        record_tool_start(Some(&pool), Uuid::nil(), "Read", &data).await;
-        record_tool_completion(Some(&pool), Uuid::nil(), "Read", &data).await;
+        record_tool_start(None, SESSION, "Read", &data, None).await;
+        record_tool_completion(None, SESSION, "Read", &data, None).await;
+        record_tool_start(Some(&pool), Uuid::nil(), "Read", &data, None).await;
+        record_tool_completion(Some(&pool), Uuid::nil(), "Read", &data, None).await;
 
         assert!(recent_events(&pool, SESSION, 10).await?.is_empty());
         assert!(recent_events(&pool, Uuid::nil(), 10).await?.is_empty());
 
-        record_tool_start(Some(&pool), SESSION, "Read", &data).await;
+        record_tool_start(Some(&pool), SESSION, "Read", &data, None).await;
         let history = recent_events(&pool, SESSION, 10).await?;
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].kind, ProgressKind::ToolStarted);
@@ -92,14 +92,14 @@ fn loop_progress_classifies_and_cleans_like_python() -> Result<()> {
             boundary - TimeDelta::seconds(1),
         );
         assert_eq!(old.kind, ProgressKind::TestPassed);
-        record_event(&pool, SESSION, old).await?;
+        record_event(&pool, SESSION, None, old).await?;
 
         let wait = json!({"tool_name": "wait_for_agent"});
         let started = classify_tool_start("mcp__gobby__call_tool", &wait, boundary);
         assert_eq!(started.kind, ProgressKind::ToolStarted);
         assert_eq!(started.details["effective_tool_name"], "wait_for_agent");
         assert_eq!(started.details["is_passive_wait"], true);
-        let started = record_event(&pool, SESSION, started).await?;
+        let started = record_event(&pool, SESSION, None, started).await?;
         assert_eq!(started.details["consecutive_passive_waits"], 0);
         let complete = classify_tool_call(
             "mcp__gobby__call_tool",
@@ -107,7 +107,7 @@ fn loop_progress_classifies_and_cleans_like_python() -> Result<()> {
             &json!({"outcome": "replied"}),
             now,
         );
-        let complete = record_event(&pool, SESSION, complete).await?;
+        let complete = record_event(&pool, SESSION, None, complete).await?;
         assert_eq!(complete.details["consecutive_passive_waits"], 1);
 
         let active = classify_tool_start("Bash", &json!({"command": "cargo check"}), now);

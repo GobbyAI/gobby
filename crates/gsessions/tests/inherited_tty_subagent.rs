@@ -34,7 +34,7 @@ type Observed = (Option<InheritedTtyCount>, Value, Value);
 /// Store `variables`, count once, and return the outcome with the stored counter and flag.
 async fn count_from(pool: &Pool, variables: Value) -> Result<Observed> {
     store(pool, variables).await?;
-    let outcome = count_inherited_tty_subagent(pool, SESSION).await.ok();
+    let outcome = count_inherited_tty_subagent(pool, SESSION, None).await.ok();
     let after = stored(pool).await?.unwrap_or(Value::Null);
     Ok((
         outcome,
@@ -58,7 +58,9 @@ fn a_session_without_a_variables_row_counts_its_first_inherited_subagent() -> Re
                 &[&SESSION],
             )
             .await?;
-        let outcome = count_inherited_tty_subagent(&pool, SESSION).await.ok();
+        let outcome = count_inherited_tty_subagent(&pool, SESSION, None)
+            .await
+            .ok();
         assert_eq!(outcome, Some(COUNTED_ONE));
         let after = stored(&pool).await?.unwrap_or(Value::Null);
         assert_eq!(after["subagent_count"], json!(1));
