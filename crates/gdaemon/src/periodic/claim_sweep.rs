@@ -2,7 +2,7 @@
 //! only on a hub.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -10,7 +10,9 @@ use gobby_core::config::exact_key_default;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
-use gobby_tasks::write::sweep::{RunSessionGuard, sweep_stale_claims};
+use gobby_tasks::write::sweep::{
+    HeldClaimWarnings, RunSessionGuard, SweepOutcome, sweep_stale_claims,
+};
 use serde_json::Value;
 
 use super::natives::NativeContext;
@@ -48,6 +50,8 @@ struct ClaimSweepStep {
     /// Whether the sweep leaves an agent run's claims to run recovery, fixed when the lease
     /// builds the step.
     guard: RunSessionGuard,
+    /// The held claims already warned about, so each is warned once across sweeps.
+    warnings: Arc<Mutex<HeldClaimWarnings>>,
 }
 
 impl ClaimSweepStep {
@@ -82,6 +86,7 @@ impl NativeStep for ClaimSweepStep {
         let database_url = self.database_url.clone();
         let fence = self.fence.clone();
         let guard = self.guard;
+        let warnings = Arc::clone(&self.warnings);
         Box::pin(async move {
             if !enabled {
                 return NativeOutcome {
@@ -92,12 +97,18 @@ impl NativeStep for ClaimSweepStep {
                 };
             }
             match sweep(&database_url, fence, now, guard).await {
-                Ok(count) => NativeOutcome {
-                    ok: true,
-                    error: None,
-                    next_delay: None,
-                    count: Some(count),
-                },
+                Ok(outcome) => {
+                    warnings
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .warn(&outcome.held);
+                    NativeOutcome {
+                        ok: true,
+                        error: None,
+                        next_delay: None,
+                        count: Some(outcome.released),
+                    }
+                }
                 Err(error) => {
                     tracing::error!(target: "gobby.tasks", "stale claim sweep failed: {error}");
                     NativeOutcome {
@@ -118,7 +129,7 @@ async fn sweep(
     fence: Option<WriteFence>,
     now: DateTime<Utc>,
     guard: RunSessionGuard,
-) -> Result<u64, String> {
+) -> Result<SweepOutcome, String> {
     let pool = Pool::build(
         database_url,
         PoolSettings {
@@ -134,7 +145,6 @@ async fn sweep(
     };
     sweep_stale_claims(&pool, now, guard)
         .await
-        .map(|outcome| outcome.released)
         .map_err(|error| error.to_string())
 }
 
@@ -145,12 +155,23 @@ pub fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
 }
 
 /// The step built from `context`, with its run-session guard computed once from whether run
-/// recovery's cut is active and from the lease's family set.
-fn build(context: &NativeContext<'_>, _recovery_cut_active: bool) -> ClaimSweepStep {
+/// recovery's cut is active and from the lease's family set. With the cut active the guard is
+/// On unless the set shows the agents family does not run Native; a context without a set
+/// fails closed to On.
+fn build(context: &NativeContext<'_>, recovery_cut_active: bool) -> ClaimSweepStep {
+    let agents_run_native = context
+        .native_families
+        .is_none_or(|families| families.contains(RUN_RECOVERY_FAMILY));
+    let guard = if recovery_cut_active && agents_run_native {
+        RunSessionGuard::On
+    } else {
+        RunSessionGuard::Off
+    };
     ClaimSweepStep {
         database_url: context.database_url.to_owned(),
         fence: context.fence.cloned(),
-        guard: RunSessionGuard::Off,
+        guard,
+        warnings: Arc::default(),
     }
 }
 

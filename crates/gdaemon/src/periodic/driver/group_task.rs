@@ -13,6 +13,7 @@ use crate::periodic::admission::PlanSegment;
 use crate::periodic::registry::{
     AttemptContext, GroupSpec, LastResult, NativeStop, Registry, StepOutcome, StepResult,
 };
+use crate::periodic::steps;
 
 use super::{
     Backoff, Delivered, Mode, NATIVE_STOP_BOUND, PeriodicRequest, PortError, WorkerPort, stopping,
@@ -322,9 +323,27 @@ impl GroupTask {
         // The error scopes a failed native segment ended. A native segment of one is skipped;
         // a Python segment is told them, and the worker skips their steps.
         let mut skip_scopes: Vec<String> = Vec::new();
+        // A Python segment ended with skip_rest (or had no worker): later Python segments are
+        // dropped, and only a native whose scope no Python step of the group shares still runs.
+        let mut python_skipped = false;
         for (position, segment) in plan.iter().enumerate() {
             let index = u32::try_from(position).unwrap_or(u32::MAX);
             let end = match (segment, attempt) {
+                (PlanSegment::Python, _) if python_skipped => {
+                    result.skipped_rest = true;
+                    continue;
+                }
+                (
+                    PlanSegment::Native {
+                        step, error_scope, ..
+                    },
+                    _,
+                ) if python_skipped
+                    && !steps::outlasts_python_skip(&self.spec.group, step, error_scope) =>
+                {
+                    result.skipped_rest = true;
+                    continue;
+                }
                 (PlanSegment::Python, Some(attempt)) => {
                     self.python_segment(attempt, index, deadline, &skip_scopes)
                         .await?
@@ -366,9 +385,14 @@ impl GroupTask {
                 if result.error.is_none() {
                     result.error = end.error;
                 }
-                if end.skip_rest || end.timed_out {
-                    result.skipped_rest = position + 1 < plan.len();
+                if end.timed_out {
+                    result.skipped_rest |= position + 1 < plan.len();
                     break;
+                }
+                // Only a Python segment, or its no-worker arm, ends with skip_rest short of a
+                // timeout: a native segment's failure skips its own scope instead.
+                if end.skip_rest {
+                    python_skipped = true;
                 }
             }
         }
