@@ -16,6 +16,11 @@ use crate::mcp::surface::GatewayMount;
 #[cfg(unix)]
 use crate::startup::{StartForm, readiness::ReadinessProbes};
 
+/// The tools production serve compiles Native: none. A Native memory write needs the hook
+/// door's rule pass as the gateway's policy, so the hooks family resolves Native first.
+#[cfg(unix)]
+const PRODUCTION_NATIVE_TOOLS: &[crate::mcp::routing::ToolKey] = &[];
+
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
 /// `inherited` is the handoff tuple `main` captured, adopted before any startup effect.
 #[cfg(unix)]
@@ -24,7 +29,7 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
         crate::startup::START_FORM,
         RUNNER_DEFAULT,
         GatewayMount::default(),
-        &[],
+        PRODUCTION_NATIVE_TOOLS,
         crate::startup::readiness::ProductionProbes::new,
         inherited,
         None,
@@ -68,7 +73,15 @@ where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
 {
-    run_adopting(form, runner, mount, &[], probes, None, None)
+    run_adopting(
+        form,
+        runner,
+        mount,
+        PRODUCTION_NATIVE_TOOLS,
+        probes,
+        None,
+        None,
+    )
 }
 
 /// Runs the isolated no-worker example with its embedded publisher selected.
@@ -110,4 +123,31 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
     anyhow::bail!(
         "gdaemon serve is unsupported on Windows; launch the Python daemon with gobby start"
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_ingress::family::HOOKS_FAMILY;
+
+    use super::PRODUCTION_NATIVE_TOOLS;
+    use crate::front_door::registry::{FAMILIES, activation_plan};
+
+    /// HOOK-3 C2: the worker preflight answers no tool scope, so a memory tool production
+    /// compiles Native requires the hooks family, and with it the hook door's gateway policy,
+    /// to resolve Native by default.
+    #[test]
+    fn a_native_memory_tool_requires_native_hooks() {
+        let memory_native = PRODUCTION_NATIVE_TOOLS
+            .iter()
+            .any(|key| key.server == "gobby-memory");
+        let hooks_native = activation_plan(FAMILIES, &BTreeMap::new())
+            .iter()
+            .any(|entry| {
+                entry.family.name() == HOOKS_FAMILY && entry.backend == RouteBackend::Native
+            });
+        assert!(!memory_native || hooks_native);
+    }
 }

@@ -19,6 +19,7 @@ use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
 use crate::front_door::hook_execution::lanes::{Interactions, LaneHandles};
+use crate::front_door::hook_runtime::gateway_slot;
 use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions,
 };
@@ -238,14 +239,14 @@ async fn interactions(
     None
 }
 
-/// The gateway's pre-dispatch policy for the front door's routes. Unbound: the preflight as
-/// given.
+/// The gateway's pre-dispatch policy for the front door's routes: this door's when hooks are
+/// Native, otherwise the preflight as given.
 pub fn gateway(
-    _routes: &BTreeMap<String, RouteBackend>,
+    routes: &BTreeMap<String, RouteBackend>,
     preflight: Option<Arc<dyn PreDispatch>>,
-    _extensions: &mut Extensions,
+    extensions: &mut Extensions,
 ) -> Option<Arc<dyn PreDispatch>> {
-    preflight
+    gateway_slot::gateway(routes, preflight, extensions)
 }
 
 /// Takes the composed door out of the final context and binds its adapter port from it. Serve

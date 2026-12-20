@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_daemon::front_door::hook_runtime::gateway_slot::gateway;
-use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall};
+use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyError};
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterExecutionPort};
 use gobby_ingress::family::HOOKS_FAMILY;
 use gobby_ingress::{Door, SessionAdmission};
@@ -17,9 +17,10 @@ use tokio::time::Instant;
 
 use super::{
     ConfigEpoch, ContextExtensions, DoorParts, HUB_MACHINE_ID, Home, PEER, ScriptedAdapter, Step,
-    compose_seeded, corpus_rows, door_with, envelope, observe_with_calls, run_pool, session_post,
+    compose_seeded, corpus_rows, door_with, envelope, observe_with_calls, session_post,
     unkeyed_resolver, with_calls,
 };
+use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, uuid};
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -96,37 +97,60 @@ async fn the_door_admits_through_the_contexts_session_admission() {
 }
 
 /// Production's composition inserts one `Door` over the admission it hands the gateway's rule
-/// pass and fills the Native gateway's slot: the gateway serve built waits behind a slot taken
-/// through that door. Without the isolated test hub this fails.
+/// pass and fills the Native gateway's slot. A pass through the gateway serve built queues
+/// behind a hook that took the session's slot through that door under another spelling of the
+/// session id, and answers once the hook lets go. Without the isolated test hub this fails.
 #[test]
-fn the_composition_shares_its_admission_with_the_gateway() {
-    let run = crate::fixture_database::ready_database()
-        .expect("DATABASE_URL names the isolated test hub");
-    let home = Home::new(Some(HUB_MACHINE_ID));
+fn the_composition_shares_its_admission_with_the_gateway() -> anyhow::Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(HELD_SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let alias = HELD_SESSION.to_uppercase();
+    assert_ne!(
+        alias, HELD_SESSION,
+        "the hook spells the session id differently"
+    );
+    assert_eq!(
+        uuid(&alias)?,
+        uuid(HELD_SESSION)?,
+        "both spellings name one session"
+    );
     runtime().block_on(async {
         let mut seeded = ContextExtensions::new();
         let routes = BTreeMap::from([(HOOKS_FAMILY.to_owned(), RouteBackend::Native)]);
         let gateway = gateway(&routes, None, &mut seeded).expect("the Native gateway answers");
-        let (_hook_door, context) = compose_seeded(&home.path, run_pool(run.url()), seeded).await;
+        let (_hook_door, context) = compose_seeded(&hub.home, Arc::clone(&hub.pool), seeded).await;
         let door = context
             .extension::<Door>()
             .expect("the composition inserts the shared door");
-        let _hook = door
+        let hook = door
             .admission()
-            .acquire(HELD_SESSION, WAIT, Instant::now() + WAIT)
+            .acquire(&alias, WAIT, Instant::now() + WAIT)
             .await
-            .expect("the door takes the session's free slot");
-        let ctx = CallContext::new(HELD_SESSION, None);
+            .expect("the hook takes its session's free slot");
         let call = CanonicalCall {
             server: "fixture-server".to_owned(),
             tool: "fixture-tool".to_owned(),
             arguments: Map::new(),
         };
+        // Only a pass still queued at its deadline answers unavailable: a pass that took a
+        // slot reaches the rule pass, whose failures answer as a decision.
+        let queued = CallContext::new(HELD_SESSION, Some(PROJECT.to_owned()));
+        let _ = queued.policy_not_after.set(Instant::now() + HELD);
+        let answer = tokio::time::timeout(WAIT, gateway.before(&queued, &call))
+            .await
+            .expect("the queued pass answers by its deadline");
         assert!(
-            tokio::time::timeout(HELD, gateway.before(&ctx, &call))
-                .await
-                .is_err(),
-            "the composed gateway waits behind the door's slot for the same session"
+            matches!(answer, Err(PolicyError::Unavailable)),
+            "the composed gateway pass queues behind its session's hook however it spelled the id, got {answer:?}"
+        );
+        let ctx = CallContext::new(HELD_SESSION, Some(PROJECT.to_owned()));
+        let mut waiting = Box::pin(gateway.before(&ctx, &call));
+        let _ = tokio::time::timeout(HELD, &mut waiting).await;
+        drop(hook);
+        assert!(
+            matches!(tokio::time::timeout(WAIT, waiting).await, Ok(Ok(_))),
+            "the waiting pass runs and answers once the hook lets go"
         );
     });
+    Ok(())
 }

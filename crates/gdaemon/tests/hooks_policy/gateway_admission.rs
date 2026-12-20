@@ -68,8 +68,8 @@ fn a_gateway_pass_waits_behind_its_sessions_hook() -> Result<()> {
         );
         drop(hook);
         ensure!(
-            tokio::time::timeout(WAIT, queued).await.is_ok(),
-            "the waiting pass runs once the hook lets go"
+            matches!(tokio::time::timeout(WAIT, queued).await, Ok(Ok(_))),
+            "the waiting pass runs and answers once the hook lets go"
         );
         Ok(())
     })
@@ -98,6 +98,11 @@ fn a_queued_gateway_pass_fails_closed_at_its_deadline() -> Result<()> {
             matches!(answer, Err(PolicyError::Unavailable)),
             "a pass still queued at its deadline refuses as unavailable, got {answer:?}"
         );
+        let taken = passes
+            .admission
+            .acquire(SESSION, WAIT, Instant::now() + HELD)
+            .await;
+        ensure!(taken.is_none(), "the hook still holds its slot");
         Ok(())
     })
 }

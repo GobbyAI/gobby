@@ -283,18 +283,20 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         },
         audit: allow_audit.clone(),
     });
+    let admission = Arc::new(SessionAdmission::default());
     RulePasses {
         allow_audit,
-        admission: Arc::new(SessionAdmission::default()),
         gateway: Arc::new(GatewayPolicy {
             driver: Arc::clone(&driver),
             tools: Arc::clone(&registrations),
             pending: pending_tool_contexts,
             provider_contexts: pending,
             activation: Arc::clone(&activation),
+            admission: Arc::clone(&admission),
             pool,
             hub,
         }),
+        admission,
         hook: RulePass {
             driver,
             tools: registrations,

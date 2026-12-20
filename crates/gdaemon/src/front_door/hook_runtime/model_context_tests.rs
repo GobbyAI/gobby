@@ -191,6 +191,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
         pending: Arc::new(NoPending),
         provider_contexts: Arc::default(),
         activation: Arc::new(UnboundActivation),
+        admission: Arc::default(),
         pool,
         hub,
     };

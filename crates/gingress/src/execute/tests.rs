@@ -101,6 +101,57 @@ async fn older_session_waiter_cannot_be_overtaken() {
     ));
 }
 
+/// Every spelling of one session UUID waits in that session's one queue, in arrival order; text
+/// that is not a UUID keys its queue as written.
+#[tokio::test(start_paused = true)]
+async fn an_alias_spelling_waits_in_its_sessions_queue() {
+    const CANONICAL: &str = "4a000000-0000-4000-8000-0000000000ab";
+    const UPPER: &str = "4A000000-0000-4000-8000-0000000000AB";
+    const SIMPLE: &str = "4a0000000000400080000000000000ab";
+    let admission = Arc::new(Admission::default());
+    let deadline = Instant::now() + BOUND;
+    let held = admission
+        .acquire(CANONICAL, BOUND, deadline)
+        .await
+        .expect("the initial slot");
+    let mut context = Context::from_waker(Waker::noop());
+    let mut upper = Box::pin(admission.acquire(UPPER, BOUND, deadline));
+    let mut simple = Box::pin(admission.acquire(SIMPLE, BOUND, deadline));
+    assert!(
+        upper.as_mut().poll(&mut context).is_pending(),
+        "an upper-case spelling waits behind the session's holder"
+    );
+    assert!(
+        simple.as_mut().poll(&mut context).is_pending(),
+        "an unhyphenated spelling waits behind the session's holder"
+    );
+    let mut other = Box::pin(admission.acquire("other", BOUND, deadline));
+    assert!(
+        matches!(other.as_mut().poll(&mut context), Poll::Ready(Some(_))),
+        "another session acquires while the first is occupied"
+    );
+    let _text = admission
+        .acquire("fixture-session", BOUND, deadline)
+        .await
+        .expect("a text session takes its slot");
+    let mut shouted = Box::pin(admission.acquire("FIXTURE-SESSION", BOUND, deadline));
+    assert!(
+        matches!(shouted.as_mut().poll(&mut context), Poll::Ready(Some(_))),
+        "text that is not a UUID keys its own queue as written"
+    );
+
+    drop(held);
+    let Poll::Ready(Some(upper_slot)) = upper.as_mut().poll(&mut context) else {
+        panic!("the released slot goes to the older alias waiter");
+    };
+    assert!(simple.as_mut().poll(&mut context).is_pending());
+    drop(upper_slot);
+    assert!(
+        matches!(simple.as_mut().poll(&mut context), Poll::Ready(Some(_))),
+        "an alias's release frees the session's one slot"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancelled_session_waiter_passes_its_place_to_the_next_waiter() {
     let admission = Arc::new(Admission::default());

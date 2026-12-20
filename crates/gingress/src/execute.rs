@@ -785,12 +785,19 @@ impl SessionAdmission {
     /// Waits for the session's slot until `deadline`. A holder older than two timeouts is
     /// abandoned when a hook arrives or is woken, never at its abandon time, so a hook
     /// queued behind it times out on its own deadline.
+    ///
+    /// Every spelling of one session UUID shares that session's queue, because callers pass the
+    /// id as they received it (the door its header, the gateway its call context); text that is
+    /// not a UUID keys its queue as written.
     pub async fn acquire(
         self: &Arc<Self>,
         session: &str,
         timeout: Duration,
         deadline: Instant,
     ) -> Option<SessionSlot> {
+        let key =
+            uuid::Uuid::parse_str(session).map_or_else(|_| session.to_owned(), |id| id.to_string());
+        let session = key.as_str();
         let mut waiting = Waiting {
             admission: self,
             session,

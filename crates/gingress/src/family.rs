@@ -65,13 +65,23 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for HooksFamily<S> {
     fn router(&self) -> Router<S> {
         let context = self.context;
         let door = Arc::new(Door::default());
+        let missing = Arc::new(std::sync::Once::new());
         Router::new().route(
             EXECUTE_PATH,
             post(move |State(state): State<S>, request: Request| {
                 let door = Arc::clone(&door);
+                let missing = Arc::clone(&missing);
                 async move {
                     let context = context(&state);
-                    let door = context.extension::<Door>().unwrap_or(door);
+                    let door = context.extension::<Door>().unwrap_or_else(|| {
+                        // The gateway's rule pass shares no admission with this fallback.
+                        missing.call_once(|| {
+                            tracing::error!(
+                                "hook door has no composed admission; serving with its own"
+                            );
+                        });
+                        door
+                    });
                     execute::serve(context, &door, request).await
                 }
             }),
