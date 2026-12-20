@@ -6,7 +6,9 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableError;
 use gobby_ingress::seams::HandlerError;
-use gobby_workflows::engine::observers::task_bindings::{self as lifecycle, BindingStart};
+use gobby_workflows::engine::observers::task_bindings::{
+    self as lifecycle, AdmittedSession, BindingStart,
+};
 use gobby_workflows::event::HookEvent;
 use uuid::Uuid;
 
@@ -76,7 +78,14 @@ impl ToolServices for LaneToolServices<'_> {
                     .await
                     .map_err(|error| store_unavailable(owner.session, error));
             }
-            match lifecycle::start(self.pool, owner.session, self.execution_machine, event).await {
+            let admitted = AdmittedSession {
+                session_id: owner.session,
+                execution_machine_id: self.execution_machine,
+                project_id: owner.scope.project_id,
+                source: owner.source,
+                external_id: owner.external_id,
+            };
+            match lifecycle::start(self.pool, admitted, event).await {
                 Ok(BindingStart::Accepted) => Ok(()),
                 // task_tool_bindings.py:276-284.
                 Ok(BindingStart::StaleNativeAgents(calls)) => {
@@ -91,8 +100,8 @@ impl ToolServices for LaneToolServices<'_> {
                     BeforeToolOwnershipError::Refused(format!("Task {task} not found")),
                 ),
                 // Hardening with no Python counterpart: the session's checkouts resolve on
-                // another machine than this delivery's trusted one, or their snapshot failed,
-                // so nothing is admitted or written.
+                // another machine than this delivery's trusted one, the session no longer matches
+                // its admission, or the snapshot failed, so nothing is admitted or written.
                 Ok(BindingStart::CheckoutSnapshotUnavailable) => Err(handler(SNAPSHOT_UNAVAILABLE)),
                 Err(error) => Err(store_unavailable(owner.session, error)),
             }

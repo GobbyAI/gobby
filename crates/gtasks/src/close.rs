@@ -61,6 +61,19 @@ pub struct Closed {
     pub closed_ancestors: Vec<String>,
 }
 
+impl Closed {
+    /// What a close of `task_id` answers; `None` is a task that was already closed.
+    fn of(committed: Option<(Self, String)>, task_id: &str) -> Self {
+        committed.map_or_else(
+            || Self {
+                task_id: task_id.to_owned(),
+                closed_ancestors: Vec::new(),
+            },
+            |(closed, _)| closed,
+        )
+    }
+}
+
 /// The evaluator inputs one capture produced. `agent` can hold a plaintext credential, so this
 /// type has no `Debug`.
 pub struct PreparedClosure {
@@ -209,15 +222,8 @@ pub async fn close_task(
     request: &CloseRequest,
     evaluator: &dyn ClosureEvaluator,
 ) -> Result<Closed, CloseRefusal> {
-    Ok(
-        commit_close(pool, request, evaluator, None, async || Ok(()))
-            .await?
-            .map(|(closed, _)| closed)
-            .unwrap_or_else(|| Closed {
-                task_id: request.task_id.clone(),
-                closed_ancestors: Vec::new(),
-            }),
-    )
+    let committed = commit_close(pool, request, evaluator, None, async || Ok(())).await?;
+    Ok(Closed::of(committed, &request.task_id))
 }
 
 async fn commit_close(
@@ -331,12 +337,20 @@ async fn commit_close_on(
     .await
 }
 
-/// Applies the implicit close walk after a CRUD mutation has committed.
+/// The ancestors a vacated parent's walk closed, nearest first, and their committed close time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VacatedClose {
+    pub closed: Vec<String>,
+    pub stamp: String,
+}
+
+/// Applies the implicit close walk after a CRUD mutation has committed. `None` when the walk
+/// closed nothing.
 pub(crate) async fn close_vacated_parent(
     pool: &Pool,
     parent_id: &str,
     evaluator: &dyn ClosureEvaluator,
-) -> Result<(), CloseRefusal> {
+) -> Result<Option<VacatedClose>, CloseRefusal> {
     let mut walk = Walk {
         session: None,
         stamp: None,
@@ -345,11 +359,22 @@ pub(crate) async fn close_vacated_parent(
     walk.collect_ancestors(pool, Some(parent_id.to_owned()), "done", evaluator)
         .await?;
     if walk.levels.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     pool.fenced_transaction(None, async |tx| {
-        walk.replay(tx, false).await?;
-        Ok(())
+        let held = walk.replay(tx, false).await?;
+        // A prospective replay can leave a stamp behind when this one closes nothing.
+        Ok(walk
+            .stamp
+            .take()
+            .filter(|_| held > 0)
+            .map(|stamp| VacatedClose {
+                closed: walk.levels[..held]
+                    .iter()
+                    .map(|level| level.request.task_id.clone())
+                    .collect(),
+                stamp,
+            }))
     })
     .await
 }

@@ -291,7 +291,7 @@ fn other_families_keep_their_readiness_verdict() {
 /// moves through Proxy, Native, Compare and back behind the real front door, while a Python
 /// peer keeps its own surfaced statistics in the same database.
 ///
-/// The record routes are claimed by the record fixture alone, for the break-glass caller. The
+/// The record routes are claimed by the record fixture alone, for every admitted caller. The
 /// registered family leaves them to Python, so this proves the switch and not that production
 /// serves them.
 #[cfg(unix)]
@@ -305,12 +305,17 @@ mod cutover {
     use axum::extract::{Request, State};
     use axum::http::{Method, StatusCode};
     use axum::{Json, Router};
+    use gobby_core::admission::AgentClaims;
     use gobby_core::bootstrap::RouteBackend;
     use gobby_core::family::lifecycle::{ActivationEntry, activate_families};
     use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
     use gobby_core::postgres::connect_readwrite_without_grant;
     use gobby_core::postgres_pool::{Pool, PoolSettings};
-    use gobby_core::route_family::RouteFamily;
+    use gobby_core::route_family::{BoxFut, RouteFamily};
+    use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+    use gobby_daemon::front_door::admission::browser::{
+        BrowserTesting, BrowserTestingRegistry, CapabilityLiveness,
+    };
     use gobby_daemon::front_door::auth::AuthState;
     use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record, log_path};
     use gobby_daemon::front_door::health::BackendState;
@@ -318,6 +323,9 @@ mod cutover {
     use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
     use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
     use gobby_memory::MemoryFamily;
+    use gobby_test_support::credentials::{
+        AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+    };
     use gobby_test_support::database::RunDatabase;
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
@@ -337,6 +345,12 @@ mod cutover {
     const RECORDS: &str = "/api/memories";
     const SEARCH: &str = "/api/memories/search?q=Corpus";
     const DREAM: &str = "/memory/dream";
+    /// A Memory 2 route the record fixture never claims.
+    const MAINTENANCE: &str = "/api/memories/reconcile";
+    const FOREIGN_PROJECT: &str = "00000000-0000-0000-0000-0000000000f1";
+    const FOREIGN: &str = "f1c532a9-91d3-55d0-8bd2-534f4e767e42";
+    const AGENT_SESSION: &str = "00000000-0000-4000-8000-000000000a01";
+    const AGENT_KEY: [u8; 32] = [7; 32];
     const OTHER_FAMILY: &str = "projects";
     const OTHER_PATH: &str = "/api/projects";
     const NATIVE: &str = "gobby-gdaemon-cutover-native";
@@ -467,6 +481,50 @@ mod cutover {
         home: CredentialHome,
         python: Arc<Python>,
         read: usize,
+        /// Mints the managed browser-testing cookies the door admits.
+        registry: Arc<BrowserTestingRegistry>,
+    }
+
+    /// Every agent capability is live; the record rows refuse agents before liveness.
+    struct LiveAgents;
+
+    impl AgentAuthority for LiveAgents {
+        fn is_live<'a>(
+            &'a self,
+            _claims: &'a AgentClaims,
+        ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn resolve_session<'a>(
+            &'a self,
+            _reference: &'a str,
+            _project_id: &'a str,
+        ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// Every managed browser-testing capability is live.
+    struct LiveCapability;
+
+    impl CapabilityLiveness for LiveCapability {
+        fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+            Box::pin(async { true })
+        }
+    }
+
+    fn agent_claims() -> AgentClaims {
+        AgentClaims {
+            kind: "agent_run".into(),
+            session_id: AGENT_SESSION.into(),
+            project_id: PROJECT.into(),
+            machine_id: "memory-cutover-machine".into(),
+            agent_run_id: Some("memory-cutover-run".into()),
+            managed_execution_id: None,
+            iat: 0,
+            exp: i64::MAX,
+        }
     }
 
     /// What one request did outside its own reply.
@@ -541,8 +599,15 @@ mod cutover {
             let home = CredentialHome::new(BREAK_GLASS);
             let auth = AuthState::new("boot-secret".into(), None, Default::default())
                 .expect("front door authentication");
+            write_capability_signing_key(home.path(), &AGENT_KEY).expect("the signing key");
+            let registry = Arc::new(BrowserTestingRegistry::new());
             let mut state = FrontDoorState::new(target, BackendState::Down, Arc::new(auth))
-                .with_credential_home(home.path().to_owned());
+                .with_credential_home(home.path().to_owned())
+                .with_agent_authority(Arc::new(LiveAgents));
+            state.browser_testing = BrowserTesting::Native {
+                registry: Arc::clone(&registry),
+                liveness: Arc::new(LiveCapability),
+            };
             state.compare_log = Some(Arc::new(
                 CompareLog::open(home.path()).expect("the compare log"),
             ));
@@ -553,6 +618,7 @@ mod cutover {
                 home,
                 python: python_peer,
                 read: 0,
+                registry,
             }
         }
 
@@ -589,18 +655,42 @@ mod cutover {
 
         /// The reply to one break-glass request, and its effects alone.
         async fn send(&mut self, door: &FrontDoor, method: Method, path: &str) -> (Value, Effects) {
-            let request = axum::http::Request::builder()
+            let credential = [("x-gobby-break-glass", BREAK_GLASS.to_owned())];
+            let (status, reply, effects) =
+                self.send_as(door, method, path, &credential, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            (reply, effects)
+        }
+
+        /// The status and reply to one loopback request carrying `headers` and a JSON `body`,
+        /// and its effects alone.
+        async fn send_as(
+            &mut self,
+            door: &FrontDoor,
+            method: Method,
+            path: &str,
+            headers: &[(&str, String)],
+            body: Option<&Value>,
+        ) -> (StatusCode, Value, Effects) {
+            let mut request = axum::http::Request::builder()
                 .method(method)
                 .uri(path)
-                .header("host", "127.0.0.1")
-                .header("x-gobby-break-glass", BREAK_GLASS)
-                .body(Body::empty())
-                .expect("a request");
+                .header("host", "127.0.0.1");
+            for (name, value) in headers {
+                request = request.header(*name, value);
+            }
+            let request = match body {
+                Some(body) => request
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string())),
+                None => request.body(Body::empty()),
+            }
+            .expect("a request");
             let peer = SocketAddr::from(([127, 0, 0, 1], 45001));
             let response = tokio::time::timeout(TIMEOUT, door.handle(request, peer, false))
                 .await
                 .expect("the front door answers");
-            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let status = response.status();
             let body = response
                 .into_body()
                 .collect()
@@ -608,7 +698,20 @@ mod cutover {
                 .expect("a reply body")
                 .to_bytes();
             let reply = serde_json::from_slice(&body).expect("a JSON reply");
-            (reply, self.effects().await)
+            (status, reply, self.effects().await)
+        }
+
+        /// The live memory rows, every project's.
+        async fn rows(&self) -> i64 {
+            let connection = self.python.pool.get().await.expect("the row connection");
+            connection
+                .query_one(
+                    "SELECT count(*) FROM memories WHERE deleted_at IS NULL",
+                    &[],
+                )
+                .await
+                .expect("count the memory rows")
+                .get(0)
         }
 
         async fn effects(&mut self) -> Effects {
@@ -659,7 +762,7 @@ mod cutover {
 
         /// Python answers another family, and a memory write memory does not claim, once each.
         async fn assert_python_keeps_the_rest(&mut self, door: &FrontDoor) {
-            for (method, path) in [(Method::GET, OTHER_PATH), (Method::POST, RECORDS)] {
+            for (method, path) in [(Method::GET, OTHER_PATH), (Method::POST, MAINTENANCE)] {
                 let request = format!("{method} {path}");
                 let (reply, effects) = self.send(door, method, path).await;
                 assert_eq!(reply["from"], PYTHON, "{request}");
@@ -752,5 +855,211 @@ mod cutover {
         assert_eq!(effects, python_search());
         harness.assert_python_keeps_the_rest(&door).await;
         assert_eq!(harness.counts().await, [5, 5]);
+    }
+
+    /// The real door answers each caller class on the record rows as Python does, with the
+    /// memory family Native (memory-family 8.1, #26993). A refused request reaches neither
+    /// Python nor a handler; a managed browser's read is served natively with Python's
+    /// visibility, every project's records when it names none.
+    #[tokio::test]
+    async fn record_door_answers_each_caller_class() {
+        let database = tokio::task::spawn_blocking(seeded_database)
+            .await
+            .expect("the database fixture");
+        let mut harness = Harness::new(&database).await;
+        harness
+            .python
+            .pool
+            .get()
+            .await
+            .expect("a connection")
+            .batch_execute(&format!(
+                "INSERT INTO projects (id, name) VALUES ('{FOREIGN_PROJECT}', 'foreign');
+                 INSERT INTO memories (id, project_id, content)
+                 VALUES ('{FOREIGN}', '{FOREIGN_PROJECT}', 'A record of another project.');"
+            ))
+            .await
+            .expect("seed a foreign record");
+        let door = harness.select(RouteBackend::Native).await;
+        let rows = harness.rows().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock")
+            .as_secs() as i64;
+        let token = mint_agent_token(
+            &AGENT_KEY,
+            &AgentTokenClaims {
+                session_id: AGENT_SESSION,
+                project_id: PROJECT,
+                machine_id: "memory-cutover-machine",
+                iat: now - 60,
+                exp: now + 3600,
+                agent_run_id: Some("memory-cutover-run"),
+                managed_execution_id: None,
+                kind: Some("agent_run"),
+            },
+        );
+        let agent = [("authorization", format!("Bearer {token}"))];
+        let cookie = [(
+            "cookie",
+            format!(
+                "gobby_session={}",
+                harness.registry.mint("fixture-user", &agent_claims())
+            ),
+        )];
+        let body = json!({"content": "Refused at the door.", "rationale": "Never written."});
+
+        // No credential: Python's middleware refuses it, and so does the door.
+        let (status, reply, effects) = harness
+            .send_as(&door, Method::GET, RECORDS, &[], None)
+            .await;
+        assert_eq!(
+            (status, &reply["code"]),
+            (StatusCode::UNAUTHORIZED, &json!("missing_auth"))
+        );
+        assert_eq!(effects, Effects::default());
+
+        // An agent token: no record row is in the capability matrix.
+        for (method, payload) in [(Method::GET, None), (Method::POST, Some(&body))] {
+            let (status, reply, effects) = harness
+                .send_as(&door, method.clone(), RECORDS, &agent, payload)
+                .await;
+            assert_eq!(
+                (status, &reply["code"]),
+                (StatusCode::UNAUTHORIZED, &json!("route_not_permitted")),
+                "agent {method}"
+            );
+            assert_eq!(effects, Effects::default(), "agent {method}");
+        }
+
+        // A managed browser may not write, and may not name another project.
+        let (status, reply, effects) = harness
+            .send_as(&door, Method::POST, RECORDS, &cookie, Some(&body))
+            .await;
+        assert_eq!(
+            (status, &reply["code"]),
+            (StatusCode::FORBIDDEN, &json!("browser_authority_refused"))
+        );
+        assert_eq!(effects, Effects::default());
+        let foreign_selector = format!("{RECORDS}?project_id={FOREIGN_PROJECT}");
+        let (status, reply, effects) = harness
+            .send_as(&door, Method::GET, &foreign_selector, &cookie, None)
+            .await;
+        assert_eq!(
+            (status, reply),
+            (
+                StatusCode::FORBIDDEN,
+                json!({"error": "Browser project mismatch"})
+            )
+        );
+        assert_eq!(effects, Effects::default());
+        assert_eq!(harness.rows().await, rows, "no refused request wrote");
+
+        // A managed browser naming no project reads every project's records, natively.
+        let (status, reply, effects) = harness
+            .send_as(&door, Method::GET, RECORDS, &cookie, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let mut ids: Vec<_> = reply["memories"]
+            .as_array()
+            .expect("a record page")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a record id").to_owned())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, [FIRST, SECOND, FOREIGN]);
+        assert_eq!(effects, Effects::default(), "the native leg answered");
+        let (status, reply, effects) = harness
+            .send_as(
+                &door,
+                Method::GET,
+                &format!("{RECORDS}/{FOREIGN}"),
+                &cookie,
+                None,
+            )
+            .await;
+        assert_eq!((status, &reply["id"]), (StatusCode::OK, &json!(FOREIGN)));
+        assert_eq!(effects, Effects::default(), "the native leg answered");
+
+        // The door decides a record row on the decoded path: an encoded literal route is never
+        // read as a record id, and an encoded record row is still served natively.
+        for (method, path) in [
+            (Method::PUT, "/api/memories/%67raph"),
+            (Method::DELETE, "/api/memories/%73earch"),
+            (Method::DELETE, "/api/memories/%73tats"),
+        ] {
+            let request = format!("{method} {path}");
+            let (reply, effects) = harness.send(&door, method, path).await;
+            assert_eq!(reply["from"], PYTHON, "{request}");
+            assert_eq!(effects, Effects::python(&request), "{request}");
+        }
+        let (reply, effects) = harness
+            .send(&door, Method::GET, "/api/memories/%73tats")
+            .await;
+        assert!(reply.get("from").is_none(), "native stats: {reply}");
+        assert_eq!(effects, Effects::default(), "the native leg answered");
+    }
+
+    /// A record write is claimed in every mode: Proxy leaves it to Python, Native writes it
+    /// once with no Python request, and Compare runs Python alone and records the skip.
+    #[tokio::test]
+    async fn record_write_is_claimed_in_every_mode() {
+        let database = tokio::task::spawn_blocking(seeded_database)
+            .await
+            .expect("the database fixture");
+        let mut harness = Harness::new(&database).await;
+        let credential = [("x-gobby-break-glass", BREAK_GLASS.to_owned())];
+        let body = |content: &str| json!({"content": content, "rationale": "Proves the claim."});
+        let python_write = || Effects::python(&format!("POST {RECORDS}"));
+        let rows = harness.rows().await;
+
+        let door = harness.select(RouteBackend::Proxy).await;
+        let (status, reply, effects) = harness
+            .send_as(
+                &door,
+                Method::POST,
+                RECORDS,
+                &credential,
+                Some(&body("Proxy write.")),
+            )
+            .await;
+        assert_eq!((status, &reply["from"]), (StatusCode::OK, &json!(PYTHON)));
+        assert_eq!(effects, python_write());
+        assert_eq!(harness.rows().await, rows);
+
+        // Native, with a foreign Origin header: the door adds no origin rule of its own to a
+        // record write. This row carries the break-glass header, which a browser cannot send
+        // cross-site without a preflight, so it pins nothing about cookie writes; a cross-site
+        // write with an ordinary login cookie (left to SameSite=lax on both sides) is unpinned.
+        let door = harness.select(RouteBackend::Native).await;
+        let mut headers = credential.to_vec();
+        headers.push(("origin", "https://elsewhere.example".to_owned()));
+        let (status, reply, effects) = harness
+            .send_as(
+                &door,
+                Method::POST,
+                RECORDS,
+                &headers,
+                Some(&body("Native write.")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        assert_eq!(reply["content"], "Native write.");
+        assert_eq!(effects, Effects::default(), "Python served nothing");
+        assert_eq!(harness.rows().await, rows + 1);
+
+        let door = harness.select(RouteBackend::Compare).await;
+        let (status, reply, effects) = harness
+            .send_as(
+                &door,
+                Method::POST,
+                RECORDS,
+                &credential,
+                Some(&body("Compare write.")),
+            )
+            .await;
+        assert_eq!((status, &reply["from"]), (StatusCode::OK, &json!(PYTHON)));
+        assert_eq!(effects, python_write().compared(Outcome::Skipped, None));
+        assert_eq!(harness.rows().await, rows + 1, "the native leg never wrote");
     }
 }

@@ -7,7 +7,8 @@ use std::sync::{Arc, OnceLock};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{StatusCode, Uri},
+    http::{Method, StatusCode, Uri},
+    middleware,
     routing::get,
 };
 use serde::Deserialize;
@@ -25,20 +26,65 @@ const SEARCH: &str = "/api/memories/search";
 type StoreState = Arc<OnceLock<MemoryStore>>;
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
-pub(crate) fn record_request(uri: &Uri) -> bool {
-    if uri.path() == PREFIX {
-        return Query::<ListQuery>::try_from_uri(uri).is_ok();
-    }
-    if uri.path() == SEARCH {
-        return Query::<SearchQuery>::try_from_uri(uri).is_ok();
-    }
-    let member = uri
-        .path()
-        .strip_prefix(PREFIX)
-        .and_then(|suffix| suffix.strip_prefix('/'))
-        .is_some_and(|id| !id.is_empty() && !id.contains('/') && !matches!(id, "graph" | "search"));
-    member && Query::<ProjectQuery>::try_from_uri(uri).is_ok()
+/// Which of the 11 record rows a method and path name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Row {
+    List,
+    Search,
+    Stats,
+    One,
+    Write,
 }
+
+/// The record row a method and path name, if any. A first segment that names another
+/// memory route is a literal, never a record id, whatever the method.
+pub(crate) fn record_row(method: &Method, path: &str) -> Option<Row> {
+    let read = *method == Method::GET;
+    match path {
+        PREFIX if read => return Some(Row::List),
+        PREFIX if *method == Method::POST => return Some(Row::Write),
+        SEARCH if read => return Some(Row::Search),
+        STATS if read => return Some(Row::Stats),
+        _ => {}
+    }
+    let tail = path.strip_prefix(PREFIX)?.strip_prefix('/')?;
+    let (id, action) = match tail.split_once('/') {
+        Some((id, action)) => (id, Some(action)),
+        None => (tail, None),
+    };
+    if id.is_empty() || LITERALS.contains(&id) {
+        return None;
+    }
+    match (method, action) {
+        (&Method::GET, None) => Some(Row::One),
+        (&Method::PUT | &Method::DELETE, None) => Some(Row::Write),
+        (&Method::POST, Some("restore" | "promote" | "demote" | "move")) => Some(Row::Write),
+        _ => None,
+    }
+}
+
+/// Whether the request is a record row. A read whose query does not parse is left to
+/// Python, which answers it.
+pub(crate) fn record_request(method: &Method, uri: &Uri) -> bool {
+    match record_row(method, uri.path()) {
+        Some(Row::List) => Query::<ListQuery>::try_from_uri(uri).is_ok(),
+        Some(Row::Search) => Query::<SearchQuery>::try_from_uri(uri).is_ok(),
+        Some(Row::Stats | Row::One) => Query::<ProjectQuery>::try_from_uri(uri).is_ok(),
+        Some(Row::Write) => true,
+        None => false,
+    }
+}
+
+/// The first segments of the other memory routes under the prefix.
+const LITERALS: [&str; 7] = [
+    "graph",
+    "search",
+    "stats",
+    "reconcile",
+    "invalidate",
+    "embeddings",
+    "crossrefs",
+];
 
 pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Router<S> {
     Router::new()
@@ -46,6 +92,7 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Rou
         .route(STATS, get(stats))
         .route(SEARCH, get(search))
         .route("/api/memories/{memory_id}", get(one))
+        .route_layer(middleware::from_fn(admission::admit_read))
         .merge(writes::router())
         .merge(graph_reads::router())
         .with_state(state)

@@ -28,6 +28,21 @@ class CommunicationsConfig(BaseModel):
         ge=1,
         description="Largest content, in UTF-8 bytes, that POST /api/comms/attachment sends",
     )
+    webhook_max_body_bytes: int = Field(
+        default=1048576,
+        ge=1,
+        description="Largest webhook body, in bytes, that the native webhook route reads",
+    )
+    webhook_read_timeout_seconds: int = Field(
+        default=10,
+        ge=1,
+        description="Seconds a webhook body may take to reach the native webhook route",
+    )
+    webhook_max_verifications: int = Field(
+        default=16,
+        ge=1,
+        description="Webhook signature checks the native webhook route runs at once",
+    )
 
     @field_validator("webhook_base_url")
     @classmethod

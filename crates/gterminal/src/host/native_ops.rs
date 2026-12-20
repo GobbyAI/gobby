@@ -334,6 +334,24 @@ impl HostState {
         json!({"ok": true, "released": true})
     }
 
+    /// Drops the reservation a failed spawn named while it is still unprepared
+    /// and the request's key and terminal match it: the same proof spawn itself
+    /// accepts. A pane's own prepared reservation, as a failed respawn names,
+    /// stays. The caller holds the mutation gate.
+    pub(super) async fn release_failed_reservation(&self, extra: &Map<String, Value>) {
+        let field = |name| extra.get(name).and_then(Value::as_str).unwrap_or("");
+        let reservation_id = field("reservation_id");
+        let mut inner = self.inner.lock().await;
+        let matches = inner.reservations.get(reservation_id).is_some_and(|res| {
+            !res.prepared
+                && res.key == field("reserve_key")
+                && res.terminal_id == field("terminal_id")
+        });
+        if matches {
+            inner.reservations.remove(reservation_id);
+        }
+    }
+
     pub async fn spawn_commit(self: &Arc<Self>, extra: &Map<String, Value>) -> Value {
         let Ok(_gate) = self.mutation_gate.try_read() else {
             return err("host_upgrading");
