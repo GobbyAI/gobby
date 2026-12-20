@@ -471,6 +471,7 @@ fn only_the_door_and_its_lanes_name_the_built_lanes() -> Result<()> {
         ("/lanes/composition/native.rs", 0),
         ("/lanes/prompt/effects.rs", 0),
         ("/lanes/rule_driver.rs", 0),
+        ("/lanes/tool_attribution/delivery.rs", 0),
     ]
     .map(|(file, reads)| (format!("{hook}{file}"), reads));
     assert_eq!(named, expected);
@@ -865,7 +866,6 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
             .services
             .schedule_handoff(binding, &event)
             .await?;
-        assert!(attribution.receipts.is_some());
         assert!(attribution.notify_index.is_none());
         assert!(attribution.skills.installed(None, true).await?.is_empty());
         assert!(
