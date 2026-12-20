@@ -146,7 +146,9 @@ async fn sequence_repetition_renders_in_every_position() {
         "{% if false %}a{% elif [0] * 3 %}b{% endif %}",
         "{% macro m() %}{{ [0] * 3 }}{% endmacro %}{{ m() }}",
         "{% macro m(x=[0] * 3) %}{{ x | length }}{% endmacro %}{{ m() }}",
-        "{% macro m() %}x{% endmacro %}{% call m() %}{{ [0] * 3 }}{% endcall %}",
+        // Jinja refuses a call block on a macro that never names `caller` (TypeError), so the
+        // macro names it without calling it; function admission refuses only a call.
+        "{% macro m() %}{{ caller is defined }}{% endmacro %}{% call m() %}{{ [0] * 3 }}{% endcall %}",
         "{% filter upper %}{{ [0] * 3 }}{% endfilter %}",
         "{{ 1 if [0] * 3 else 2 }}",
     ];
