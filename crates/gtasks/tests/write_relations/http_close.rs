@@ -21,7 +21,7 @@ use gobby_tasks::closure::{
 use gobby_test_support::hub_guard::database_url_for_tests;
 
 use super::super::support::FOREIGN_PROJECT;
-use super::super::{BASE, bound_router, homed_router};
+use super::super::{BASE, bound_router, homed_router, task_request};
 use super::*;
 
 const CLOSED: &str = "(SELECT id FROM tasks WHERE closed_at IS NOT NULL) AS closed";
@@ -300,8 +300,106 @@ fn a_named_session_is_recorded_and_needs_no_claim() -> Result<()> {
     })
 }
 
-/// Only the closed task is published. Archiving the plan of a closed ancestor epic is not
-/// covered here; it is a condition on activating this route.
+/// Python archives the plan of every ancestor epic the close also closed
+/// (`storage/tasks/_close.py::_schedule_ancestor_epic_archive`). This route leaves the plan of
+/// the task named in the request alone, as Python's does.
+#[test]
+fn closing_the_last_child_archives_the_plans_of_its_ancestor_epics() -> Result<()> {
+    archives_ancestor_plans(async |router| close(router, CHILD, None).await)
+}
+
+/// A delete or a reparent of the last open child closes the same chain
+/// (`storage/tasks/_close.py::close_eligible_parent_chain`).
+#[test]
+fn deleting_the_last_child_archives_the_plans_of_its_ancestor_epics() -> Result<()> {
+    archives_ancestor_plans(async |router| {
+        let path = format!("/api/tasks/{CHILD}");
+        task_request(router, Method::DELETE, &path, Value::Null).await
+    })
+}
+
+#[test]
+fn reparenting_the_last_child_archives_the_plans_of_its_ancestor_epics() -> Result<()> {
+    archives_ancestor_plans(async |router| {
+        let path = format!("/api/tasks/{CHILD}");
+        let body = json!({"parent_task_id": null});
+        task_request(router, Method::PATCH, &path, body).await
+    })
+}
+
+/// Sends one request that takes the last open child from a chain of two epics, each with a plan.
+fn archives_ancestor_plans(
+    request: impl AsyncFnOnce(&mut Router) -> Result<(StatusCode, Value)>,
+) -> Result<()> {
+    with_hub(async move |client, pool, url| {
+        seed_sessions(&client).await?;
+        let home = Home::create()?;
+        home.register(&client, "{}").await?;
+        fs::create_dir_all(home.checkout().join(".gobby/plans"))?;
+        for (task, parent, seq, plan) in [
+            (CHILD, Some(ROOT), 2, "named"),
+            (ROOT, Some(BLOCKER), 1, "parent"),
+            (BLOCKER, None, 5, "grandparent"),
+        ] {
+            client
+                .execute(
+                    "UPDATE tasks SET task_type = 'epic', parent_task_id = $1::text::uuid
+                     WHERE id = $2::text::uuid",
+                    &[&parent, &task],
+                )
+                .await?;
+            let path = format!(".gobby/plans/{plan}.md");
+            fs::write(home.checkout().join(&path), plan)?;
+            client
+                .execute(
+                    "INSERT INTO plans
+                        (id, project_id, plan_id, plan_path, plan_kind, state, root_task_ref)
+                     VALUES (gen_random_uuid(), $1::text::uuid, $2, $3, 'implementation',
+                             'active', $4)",
+                    &[&PROJECT, &plan, &path, &format!("#{seq}")],
+                )
+                .await?;
+        }
+        let policy = Scripted::new(Policy::Allow);
+        let publisher = probe(&url, CLOSED);
+        let mut router = homed_router(pool, publisher, Some(policy), home.0.clone()).await?;
+        let (status, body) = request(&mut router).await?;
+        ensure!(status == StatusCode::OK, "answered {status} {body}");
+        for task in [ROOT, BLOCKER] {
+            let ancestor = row(&client, task).await?;
+            ensure!(ancestor["closed_at"].is_string(), "ancestor: {ancestor}");
+        }
+        for (plan, state, path) in [
+            ("named", "active", ".gobby/plans/named.md"),
+            ("parent", "archived", ".gobby/plans/completed/parent.md"),
+            (
+                "grandparent",
+                "archived",
+                ".gobby/plans/completed/grandparent.md",
+            ),
+        ] {
+            let stored = client
+                .query_one(
+                    "SELECT state, plan_path, archived_at IS NOT NULL FROM plans
+                     WHERE project_id = $1::text::uuid AND plan_id = $2",
+                    &[&PROJECT, &plan],
+                )
+                .await?;
+            let stored: (String, String, bool) = (stored.get(0), stored.get(1), stored.get(2));
+            ensure!(
+                stored == (state.to_owned(), path.to_owned(), state == "archived"),
+                "{plan} plan: {stored:?}"
+            );
+            ensure!(
+                fs::read_to_string(home.checkout().join(path))? == plan,
+                "{plan} plan file"
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Only the closed task is published.
 #[test]
 fn closing_the_last_child_closes_its_ancestor() -> Result<()> {
     for (case, kind) in [

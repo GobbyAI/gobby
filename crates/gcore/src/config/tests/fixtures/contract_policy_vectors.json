@@ -1564,6 +1564,30 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "communications.webhook_max_body_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.webhook_max_verifications",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.webhook_read_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "context_handoff.block_tokens",
       "public": "plain",
       "removed": false

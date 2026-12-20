@@ -170,6 +170,7 @@ fn kind(error: &AdapterError) -> &'static str {
         AdapterError::Config(_) => "config",
         AdapterError::Platform(_) => "platform",
         AdapterError::Transient(_) => "transient",
+        AdapterError::Malformed => "malformed",
         AdapterError::Unsupported => "unsupported",
     }
 }

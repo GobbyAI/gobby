@@ -4215,6 +4215,86 @@ async fn codex_and_denial_interrupts_match_python() {
     }
 }
 
+// The turn shapes of the sessions corpus case cursor_turn_interrupt_initiated that the rows
+// above do not hold (sessions/transcript_interrupt.py:85-97, 124-156, 186-197).
+#[tokio::test]
+async fn corpus_turn_shapes_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ScriptedReads, changed, event, observe};
+
+    let prompt = r#"{"type":"user","message":{"role":"user","content":"Prompt 0."}}"#;
+    let answer = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}"#;
+    let interrupt =
+        r#"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#;
+    let user = r#"{"type":"response_item","payload":{"type":"message","role":"user"}}"#;
+    let assistant = r#"{"type":"response_item","payload":{"type":"message","role":"assistant"}}"#;
+    let started = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
+    let stop = |source: SessionSource, path: serde_json::Value| {
+        event(
+            HookEventType::Stop,
+            source,
+            json!({"transcript_path": path}),
+        )
+    };
+    let none = Map::new();
+
+    let mut actual = Vec::new();
+    for (name, source, lines) in [
+        (
+            "a prompt after an interrupt",
+            SessionSource::Claude,
+            vec![interrupt, prompt],
+        ),
+        (
+            "an interrupt after an answer",
+            SessionSource::Claude,
+            vec![prompt, answer, interrupt],
+        ),
+        (
+            "two plain turns",
+            SessionSource::Claude,
+            vec![prompt, answer, prompt, answer],
+        ),
+        (
+            "a Codex turn start alone",
+            SessionSource::Codex,
+            vec![user, assistant, started],
+        ),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads {
+                transcript: Read::Available(lines.join("\n")),
+                ..Default::default()
+            },
+            Kind::Interrupt,
+            &stop(source, json!("fixture/transcript.jsonl")),
+            &none,
+        )
+        .await;
+        actual.push((name, result));
+    }
+    let interrupted = |flag: bool| changed(json!({"turn_interrupt_initiated": flag}));
+    assert_eq!(
+        actual,
+        vec![
+            ("a prompt after an interrupt", interrupted(true)),
+            ("an interrupt after an answer", interrupted(true)),
+            ("two plain turns", interrupted(false)),
+            ("a Codex turn start alone", interrupted(false)),
+        ]
+    );
+
+    // A Claude stop without a transcript path reads nothing and is no interrupt.
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Interrupt,
+        &stop(SessionSource::Claude, serde_json::Value::Null),
+        &none,
+    )
+    .await;
+    assert_eq!((result, reads), (interrupted(false), Vec::new()));
+}
+
 // Red 9e. A truthy MCP server or tool name that is not a string raises in Python, an observer
 // failure (workflows/observer_mcp.py:266-314; observer_dispatch.py:78-89). Each fixture holds
 // a ledger so the raise comes before any write.

@@ -26,9 +26,43 @@ pub(super) fn annotate_codex_hook_event(event: &mut HookEvent, hook_type: &str) 
     }
 }
 
+fn is_input_request(method: &str) -> bool {
+    matches!(
+        method,
+        "item/tool/requestUserInput"
+            | "item/requestUserInput"
+            | "turn/requestUserInput"
+            | "mcpServer/elicitation/request"
+    )
+}
+
+fn is_approval_request(method: &str) -> bool {
+    method.ends_with("/requestApproval")
+}
+
+/// The JSON-RPC id a request waits under and its `serverRequest/resolved` names, as text. A
+/// request's id comes only from the transport's key: its own `requestId` is provider content.
+fn rpc_wait_token(method: &str, params: &Map<String, Value>) -> Option<String> {
+    let key = if method == "serverRequest/resolved" {
+        "requestId"
+    } else if is_input_request(method) || is_approval_request(method) {
+        "_gobby_request_id"
+    } else {
+        return None;
+    };
+    match params.get(key)? {
+        Value::String(id) if !id.is_empty() => Some(id.clone()),
+        Value::Number(id) if id.is_i64() || id.is_u64() => Some(id.to_string()),
+        _ => None,
+    }
+}
+
 /// Annotate a normalized Codex app-server event with provider lifecycle evidence.
 pub fn annotate_codex_app_event(event: &mut HookEvent, method: &str, params: &Map<String, Value>) {
     correlate_hook_lifecycle(event);
+    if let Some(token) = rpc_wait_token(method, params) {
+        event.lifecycle.wait_token = Some(token);
+    }
     match method {
         "turn/completed" => {
             let status = match params.get("turn").and_then(Value::as_object) {
@@ -47,15 +81,10 @@ pub fn annotate_codex_app_event(event: &mut HookEvent, method: &str, params: &Ma
                 _ => TurnDisposition::Completed,
             };
         }
-        "item/tool/requestUserInput"
-        | "item/requestUserInput"
-        | "turn/requestUserInput"
-        | "mcpServer/elicitation/request"
-            if has_wait_token(event) =>
-        {
+        method if is_input_request(method) && has_wait_token(event) => {
             event.lifecycle.wait_kind = Some(WaitKind::Input);
         }
-        method if method.ends_with("/requestApproval") && has_wait_token(event) => {
+        method if is_approval_request(method) && has_wait_token(event) => {
             event.lifecycle.wait_kind = Some(WaitKind::Approval);
         }
         "serverRequest/resolved" if has_wait_token(event) => {

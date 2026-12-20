@@ -66,7 +66,7 @@ kind: manifest
             errors.as_slice(),
             [PlanStructureError::Detail(detail),
              PlanStructureError::ManifestInvariant(PlanManifestInvariantError {
-                kind: PlanManifestInvariantErrorKind::OrphanEntry { section_id: orphan }, ..
+                kind: PlanManifestInvariantErrorKind::OrphanEntry { section_id: orphan, .. }, ..
              }),
              PlanStructureError::ManifestInvariant(PlanManifestInvariantError {
                 kind: PlanManifestInvariantErrorKind::MissingEntry { section_id: missing }, ..
