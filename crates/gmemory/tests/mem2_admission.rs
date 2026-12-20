@@ -525,6 +525,9 @@ mod managed_browser_reads_as_python {
             .get()
             .await
             .expect("fixture connection");
+        // Every answer is collected first, each lock released and each job drained, so one
+        // mismatch cannot hide the rest of the matrix.
+        let mut reads = Vec::new();
         for selector in [Some(FOREIGN_PROJECT), None] {
             connection
                 .batch_execute(LOCK)
@@ -533,61 +536,101 @@ mod managed_browser_reads_as_python {
             let id = start_job(&router, selector).await;
             let explicit = format!("{REBUILD_STATUS}?job_id={id}");
             let unknown = format!("{REBUILD_STATUS}?job_id={UNKNOWN_JOB}");
-            let mut active = Vec::new();
-            for path in [REBUILD_STATUS, explicit.as_str(), unknown.as_str()] {
-                let operator = get(&router, path, Admission::Admitted(Caller::BreakGlass)).await;
-                let browser = get(&router, path, confined_browser()).await;
-                active.push((path, operator, browser));
+            for (path, state) in [
+                (REBUILD_STATUS, Some("running")),
+                (explicit.as_str(), Some("running")),
+                (unknown.as_str(), None),
+            ] {
+                reads.push(status_read(&router, selector, &id, path, state).await);
             }
             connection
                 .batch_execute("ROLLBACK")
                 .await
                 .expect("release rebuild query");
             retained_job(&router, &id).await;
-            for (path, operator, browser) in active {
-                if path == unknown {
-                    assert_eq!(operator.0, StatusCode::NOT_FOUND, "{path}: {}", operator.1);
-                } else {
-                    assert_eq!(operator.0, StatusCode::OK, "{path}: {}", operator.1);
-                    assert_eq!(operator.1["job_id"], id.as_str());
-                    assert_eq!(operator.1["status"], "running");
-                }
-                assert_eq!(
-                    browser, operator,
-                    "the browser reads {path} for selector {selector:?} as the operator"
-                );
-            }
             for path in [REBUILD_STATUS, explicit.as_str()] {
-                as_operator(&router, path).await;
+                reads.push(status_read(&router, selector, &id, path, Some("completed")).await);
             }
+        }
+        for read in reads {
+            let StatusRead {
+                label,
+                id,
+                state,
+                operator,
+                browser,
+            } = read;
+            match state {
+                Some(state) => {
+                    assert_eq!(operator.0, StatusCode::OK, "{label}: {}", operator.1);
+                    assert_eq!(operator.1["job_id"], id.as_str(), "{label}");
+                    assert_eq!(operator.1["status"], state, "{label}");
+                }
+                None => assert_eq!(operator.0, StatusCode::NOT_FOUND, "{label}: {}", operator.1),
+            }
+            assert_eq!(
+                browser, operator,
+                "the browser reads {label} as the operator"
+            );
         }
     }
 
-    /// admit_read's answer for every class Python refuses a read, a request the door sent
-    /// without an admission included.
-    async fn assert_read_refused(router: &Router, path: &str) {
+    /// One status read by the operator and by the browser, with the job state the operator
+    /// should see, or `None` for an unknown job.
+    struct StatusRead {
+        label: String,
+        id: String,
+        state: Option<&'static str>,
+        operator: (StatusCode, Value),
+        browser: (StatusCode, Value),
+    }
+
+    async fn status_read(
+        router: &Router,
+        selector: Option<&str>,
+        id: &str,
+        path: &str,
+        state: Option<&'static str>,
+    ) -> StatusRead {
+        StatusRead {
+            label: format!("{path} for selector {selector:?} ({state:?})"),
+            id: id.to_owned(),
+            state,
+            operator: get(router, path, Admission::Admitted(Caller::BreakGlass)).await,
+            browser: get(router, path, confined_browser()).await,
+        }
+    }
+
+    /// The answers of every class Python refuses a read, a request the door sent without an
+    /// admission included, collected before any assertion.
+    async fn refused_reads(router: &Router, path: &str) -> [(StatusCode, Value); 3] {
+        [
+            get(router, path, agent_caller()).await,
+            get(router, path, Admission::Unauthenticated).await,
+            send(router, Method::GET, path, None).await,
+        ]
+    }
+
+    /// admit_read's answer to each of `refused_reads`.
+    async fn assert_read_refused(path: &str, answers: [(StatusCode, Value); 3]) {
         let forbidden = answer(Refusal::new(StatusCode::FORBIDDEN, None).into_response()).await;
         let unavailable = answer(
             Refusal::new(StatusCode::SERVICE_UNAVAILABLE, Some(ADMISSION_UNAVAILABLE))
                 .into_response(),
         )
         .await;
-        assert_eq!(
-            get(router, path, agent_caller()).await,
-            forbidden,
-            "an agent is refused {path}"
+        let unauthenticated = (
+            StatusCode::UNAUTHORIZED,
+            json!({"detail": "Authentication required"}),
         );
+        let [agent, anonymous, absent] = answers;
+        assert_eq!(agent, forbidden, "an agent is refused {path}");
         assert_eq!(
-            get(router, path, Admission::Unauthenticated).await,
-            (
-                StatusCode::UNAUTHORIZED,
-                json!({"detail": "Authentication required"})
-            ),
+            anonymous, unauthenticated,
             "an unauthenticated caller is refused {path}"
         );
         assert_eq!(
-            send(router, Method::GET, path, None).await,
-            unavailable,
+            absent, unavailable,
             "a read without an admission is refused {path}"
         );
     }
@@ -605,7 +648,7 @@ mod managed_browser_reads_as_python {
             }),
         );
         let router = graph_router(&context).await;
-        assert_read_refused(&router, ENTITIES).await;
+        assert_read_refused(ENTITIES, refused_reads(&router, ENTITIES).await).await;
     }
 
     #[tokio::test]
@@ -625,12 +668,13 @@ mod managed_browser_reads_as_python {
             .await
             .expect("hold the rebuild query");
         let id = start_job(&router, Some(PROJECT)).await;
-        assert_read_refused(&router, REBUILD_STATUS).await;
+        let answers = refused_reads(&router, REBUILD_STATUS).await;
         connection
             .batch_execute("ROLLBACK")
             .await
             .expect("release rebuild query");
         retained_job(&router, &id).await;
+        assert_read_refused(REBUILD_STATUS, answers).await;
     }
 }
 
