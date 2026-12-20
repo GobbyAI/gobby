@@ -3,8 +3,9 @@
 //! The reference resolves through the same session lookup `show` uses. Without `--path` the
 //! restore runs on the native restore-transcript route with the looked-up UUID. With it, the
 //! archived transcript streams from the transcript route's archive-only answer and is written
-//! to the typed path here, with no processing-state reset, as Python's CLI does. `--all` is an
-//! owed feature, refused before any request.
+//! to the typed path here, with no processing-state reset, as Python's CLI does. `--all` wins
+//! over a reference and `--path`: one POST to the native restore-transcripts route restores
+//! every archive, and the list it answers is printed as Python prints it.
 
 use std::ffi::OsStr;
 use std::io::{self, Write};
@@ -42,6 +43,9 @@ pub(super) async fn run(
         Ok(request) => request,
         Err(output) => return output,
     };
+    let Some(reference) = reference else {
+        return restore_every(client, json_format).await;
+    };
     let id = match lookup(reference, path.is_none(), cwd, client).await {
         Ok(id) => id.to_string(),
         Err(output) => return output,
@@ -75,6 +79,110 @@ async fn restore_recorded(id: &str, client: &OperatorClient) -> Result<String, O
         .and_then(|body| nonempty(body, "path"))
         .map(str::to_owned)
         .ok_or_else(|| failure(INVALID_ANSWER))
+}
+
+/// `--all`: one POST restores every archive on the daemon. Only a 200 carrying the batch
+/// header, whose body is a list of Python's item shapes, is the route's own answer.
+async fn restore_every(client: &OperatorClient, json_format: bool) -> OperatorOutput {
+    let route = ["api", "sessions", "restore-transcripts"];
+    let response = match client.fetch(Method::POST, &route, &[], UNBOUNDED).await {
+        Ok(Fetched::Streaming(response)) => response,
+        Ok(Fetched::Refused(reply)) => return refused(reply),
+        Err(error) => return failure(&error.message),
+    };
+    let marked = response
+        .headers()
+        .get(BATCH_MARKER)
+        .is_some_and(|marker| marker == "native");
+    if response.status() != StatusCode::OK || !marked {
+        return failure(INVALID_ANSWER);
+    }
+    let list = response
+        .bytes()
+        .await
+        .ok()
+        .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+    let Some((list, items)) = list
+        .as_ref()
+        .and_then(|list| Some((list, batch_items(list)?)))
+    else {
+        return failure(INVALID_ANSWER);
+    };
+    if json_format {
+        return OperatorOutput::json(list).unwrap_or_else(OperatorOutput::from_error);
+    }
+    stdout(batch_text(&items))
+}
+
+/// The header the batch answer carries.
+const BATCH_MARKER: &str = "x-gobby-restore-batch";
+
+/// One item of the batch list, in Python's shapes.
+enum BatchItem<'a> {
+    Restored { session_id: &'a str, path: &'a str },
+    Skipped { reference: &'a str, reason: &'a str },
+}
+
+/// Every item of `list`, or none when any item is not one of Python's shapes.
+fn batch_items(list: &Value) -> Option<Vec<BatchItem<'_>>> {
+    list.as_array()?.iter().map(batch_item).collect()
+}
+
+fn batch_item(item: &Value) -> Option<BatchItem<'_>> {
+    let object = item.as_object().filter(|object| object.len() == 3)?;
+    let text = |key: &str| object.get(key).and_then(Value::as_str);
+    let session_id = || text("session_id").filter(|id| Uuid::try_parse(id).is_ok());
+    match text("status")? {
+        "restored" => Some(BatchItem::Restored {
+            session_id: session_id()?,
+            path: text("path").filter(|path| !path.is_empty())?,
+        }),
+        "skipped" => match text("reason")? {
+            reason @ "no session/path" => Some(BatchItem::Skipped {
+                reference: text("external_id")?,
+                reason,
+            }),
+            reason @ ("original exists" | "outside transcript folders") => {
+                Some(BatchItem::Skipped {
+                    reference: session_id()?,
+                    reason,
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Python's lines: each restored row, the skipped block when any, then the total.
+fn batch_text(items: &[BatchItem<'_>]) -> String {
+    let short = |reference: &str| {
+        escape_terminal_text(&reference.chars().take(12).collect::<String>()).into_owned()
+    };
+    let mut text = String::new();
+    let mut skipped = Vec::new();
+    let mut restored = 0;
+    for item in items {
+        match item {
+            BatchItem::Restored { session_id, path } => {
+                restored += 1;
+                text.push_str(&format!(
+                    "Restored {} -> {}\n",
+                    short(session_id),
+                    escape_terminal_text(path)
+                ));
+            }
+            BatchItem::Skipped { reference, reason } => {
+                skipped.push(format!("  {}: {reason}\n", short(reference)));
+            }
+        }
+    }
+    if !skipped.is_empty() {
+        text.push_str(&format!("\nSkipped {} session(s)\n", skipped.len()));
+        text.extend(skipped);
+    }
+    text.push_str(&format!("\nRestored {restored} transcript(s)\n"));
+    text
 }
 
 /// Python's `restore_transcript` to a typed path: an existing file is left alone, and the
@@ -236,8 +344,11 @@ fn report(id: &str, path: &str, json_format: bool) -> OperatorOutput {
     ))
 }
 
-/// Click's order: parse every argument, then the command body's own checks.
-fn parse(arguments: &[String]) -> Result<(&str, Option<&str>, bool), OperatorOutput> {
+/// Click's order: parse every argument, then the command body's own checks. No reference
+/// means `--all`.
+type Parsed<'a> = (Option<&'a str>, Option<&'a str>, bool);
+
+fn parse(arguments: &[String]) -> Result<Parsed<'_>, OperatorOutput> {
     let invalid = |problem: &str| usage(SYNTAX, COMMAND, problem);
     let (mut all, mut json_format, mut help) = (false, false, false);
     let mut path = None;
@@ -287,16 +398,20 @@ fn parse(arguments: &[String]) -> Result<(&str, Option<&str>, bool), OperatorOut
             )));
         }
     };
+    // `--all` wins over a reference and ignores `--path`, as Python's command does.
+    if all {
+        return Ok((None, None, json_format));
+    }
     // Python treats an empty reference as missing.
-    let Some(reference) = reference.filter(|reference| !all && !reference.is_empty()) else {
-        return Err(invalid(if all {
-            "Option '--all' is not yet supported."
-        } else {
-            "Provide a session reference or use --all"
-        }));
+    let Some(reference) = reference.filter(|reference| !reference.is_empty()) else {
+        return Err(invalid("Provide a session reference or use --all"));
     };
     // Python's `target_path or session.transcript_path`: an empty path means none.
-    Ok((reference, path.filter(|path| !path.is_empty()), json_format))
+    Ok((
+        Some(reference),
+        path.filter(|path| !path.is_empty()),
+        json_format,
+    ))
 }
 
 /// The looked-up session's UUID, once its row passes Python's external_id check and, when

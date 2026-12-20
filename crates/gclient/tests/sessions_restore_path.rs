@@ -45,6 +45,8 @@ enum Reply {
     Status(u16, Vec<u8>),
     /// A marked 200 that sends half its body and then never finishes.
     Stalled(Vec<u8>),
+    /// A JSON answer from the restore-all route; `marked` adds the batch header.
+    Batch(u16, Value, bool),
 }
 
 impl Reply {
@@ -90,6 +92,16 @@ impl Reply {
                 bytes.clone(),
                 bytes.len(),
             ),
+            Self::Batch(status, value, marked) => {
+                let body = value.to_string().into_bytes();
+                let length = body.len();
+                let extra = if *marked {
+                    "x-gobby-restore-batch: native\r\n"
+                } else {
+                    ""
+                };
+                (*status, "application/json", extra, body, length)
+            }
         };
         let mut wire = format!(
             "HTTP/1.1 {status} Scripted\r\ncontent-type: {kind}\r\n{extra}content-length: {declared}\r\nconnection: close\r\n\r\n"
@@ -860,3 +872,7 @@ fn relative_child() {
         }
     });
 }
+
+/// `gobby sessions restore --all` (#26880), on this file's scripted daemon.
+#[path = "sessions_restore_all.rs"]
+mod restore_all;
