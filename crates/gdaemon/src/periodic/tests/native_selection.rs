@@ -2031,45 +2031,15 @@ async fn drain_timeout_withholds_successor_owner() {
     .await;
     let withheld = registry.statuses();
     let counts_while_held = (tick.runs.load(Ordering::SeqCst), cleanup.run_count());
-    drop(release_on_unwind);
-
-    let settled = cron_proof_worker();
-    attach_cron_proof(
-        &handle,
-        GENERATION + 2,
-        settled.clone(),
-        Some(GENERATION + 2),
-    );
-    let admitted_after_join = timeout(bound, async {
-        while tick.runs.load(Ordering::SeqCst) < 2
-            || settled.starts(PROOF_CONTROL).is_empty()
-            || !CRON
-                .iter()
-                .all(|name| registry.statuses().group(name).unwrap().enabled)
-        {
-            sleep(20 * MS).await;
-        }
-    })
-    .await;
-    let after_join = registry.statuses();
-    handle.drain().await;
-
     assert!(
         admitted_control.is_ok(),
         "the unrelated row ran after the drain deadline"
-    );
-    assert!(
-        admitted_after_join.is_ok(),
-        "a new proven attachment ran after the join"
     );
     assert_eq!(
         counts_while_held,
         (1, 1),
         "neither mapped step ran while the predecessor was stuck"
     );
-    for worker in [&old, &blocked, &settled] {
-        assert!(CRON.iter().all(|group| worker.starts(group).is_empty()));
-    }
     for name in CRON {
         let row = withheld.group(name).unwrap();
         assert_eq!(
@@ -2077,7 +2047,54 @@ async fn drain_timeout_withholds_successor_owner() {
             (false, Some("withheld:previous_owner_unsettled")),
             "a mapped row with a stuck predecessor cannot report enabled: {name}"
         );
+    }
+
+    // Every mapped row is either admitted or withheld. Statuses reset at attach and the
+    // withholding is shown before admit, so once the new control row has started, this reads
+    // the new generation's decision.
+    let decided = || {
+        let statuses = registry.statuses();
+        CRON.iter().all(|name| {
+            let row = statuses.group(name).unwrap();
+            row.enabled || row.withheld.is_some()
+        })
+    };
+    drop(release_on_unwind);
+    timeout(bound, handle.settled())
+        .await
+        .expect("the predecessor's join ends once its drop is released");
+    let settled = cron_proof_worker();
+    attach_cron_proof(
+        &handle,
+        GENERATION + 2,
+        settled.clone(),
+        Some(GENERATION + 2),
+    );
+    timeout(bound, async {
+        while settled.starts(PROOF_CONTROL).is_empty() || !decided() {
+            sleep(20 * MS).await;
+        }
+    })
+    .await
+    .expect("the new proven attachment was admitted");
+    let after_join = registry.statuses();
+    for name in CRON {
         let row = after_join.group(name).unwrap();
-        assert_eq!((row.enabled, row.withheld.as_deref()), (true, None));
+        assert_eq!(
+            (row.enabled, row.withheld.as_deref()),
+            (true, None),
+            "a mapped row is admitted once its predecessor's join has ended: {name}"
+        );
+    }
+    timeout(bound, async {
+        while tick.runs.load(Ordering::SeqCst) < 2 {
+            sleep(20 * MS).await;
+        }
+    })
+    .await
+    .expect("a new proven attachment ran after the join");
+    handle.drain().await;
+    for worker in [&old, &blocked, &settled] {
+        assert!(CRON.iter().all(|group| worker.starts(group).is_empty()));
     }
 }
