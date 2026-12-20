@@ -33,6 +33,7 @@ pub type Construct = fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>;
 pub type CutPredicate = fn(&str, &NativeContext<'_>) -> bool;
 
 /// The stable cut identity and its owner's activation predicate.
+#[derive(Clone, Copy)]
 pub struct StepCut {
     pub id: &'static str,
     pub active: CutPredicate,
@@ -49,6 +50,7 @@ pub enum CohortPolicy {
 
 /// One native step: the loop-list step it runs, its group, the family whose activity gates
 /// its binding (`None`: no family gate), and whether it binds only on a hub.
+#[derive(Clone, Copy)]
 pub struct NativeEntry {
     pub step: &'static str,
     pub group: &'static str,
@@ -362,6 +364,25 @@ const fn expiry(construct: Construct, step: &'static str) -> NativeEntry {
         .cohort(sessions_jobs::EXPIRY_COHORT)
 }
 
+const UNHEALTHY_AGENTS: &str = "unhealthy-agents";
+
+/// The cut the loop list gives the step. The sessions steps share it and are active under it.
+const UNHEALTHY_AGENTS_CUT: &str = "CP-WAVE2-CUT";
+
+/// Never active, whatever mode the agents family is in, until the conditions A1 to A5 in
+/// [`gobby_agents::unhealthy`] hold.
+fn unhealthy_agents_cut_active(_id: &str, _context: &NativeContext<'_>) -> bool {
+    false
+}
+
+/// Refuses until the daemon has a host terminal and a session-end completion to give the
+/// sweep, conditions A2 and A5 in [`gobby_agents::unhealthy`].
+fn unhealthy_agents(_context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    Err(io::Error::other(
+        "the native unhealthy-run sweep has no host terminal or session-end port yet",
+    ))
+}
+
 const COMPACT_WORKFLOW_PRUNE: &str = "compact-workflow-prune";
 const PIPELINES_CUT: &str = "CP-WAVE4-CUT";
 
@@ -419,9 +440,17 @@ impl NativeStep for CompactWorkflowPrune {
     }
 }
 
-/// Every native step, in the order they bind.
+/// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
+    NativeEntry::existing(
+        agent_monitor::GROUP,
+        UNHEALTHY_AGENTS,
+        Some("agents"),
+        false,
+        unhealthy_agents,
+    )
+    .cut(UNHEALTHY_AGENTS_CUT, unhealthy_agents_cut_active),
     NativeEntry::existing(
         agent_monitor::GROUP,
         ROTATION_STEP,
@@ -535,6 +564,11 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         code_index::maintenance_step,
     )
     .cut(code_index::CUT, code_index::cut_active),
+];
+
+/// Every native step whose group no row of the loop inventory holds: each entry declares its
+/// own generation group. They bind after [`NATIVE_STEPS`], in this order.
+pub static GENERATION_STEPS: &[NativeEntry] = &[
     NativeEntry::generation(
         code_index::SYNC_GROUP,
         code_index::SYNC_STEP,
@@ -554,6 +588,11 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cut(code_index::CUT, code_index::cut_active),
 ];
+
+/// Every registered native step: [`NATIVE_STEPS`], then [`GENERATION_STEPS`].
+pub fn registered() -> impl Iterator<Item = &'static NativeEntry> {
+    NATIVE_STEPS.iter().chain(GENERATION_STEPS)
+}
 
 /// The sync worker's own group: Python's daemon task (runner_startup_code_index.py:143-160)
 /// polled every `code_index.sync_worker_interval_seconds` (default 5 s); each pass reports

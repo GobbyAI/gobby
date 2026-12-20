@@ -1,7 +1,9 @@
 //! Stores a run's terminal output, then stops the terminal, as `capture_then_kill_async` does
 //! in `src/gobby/agents/capture.py`.
 //!
-//! Dormant. No host binds [`RunTerminal`] yet.
+//! Dormant. No host binds [`RunTerminal`] yet. Nothing may call [`terminate_run`] until the
+//! caller hands each run it ended to the daemon's completion deliverer after commit, which
+//! also revokes the run's credentials, as Python's terminal transition does.
 //! The capture runs outside the write fence. An admitted stop runs inside it, holding the run
 //! row from its last check through the host stop; any other stop runs outside it.
 
@@ -270,9 +272,11 @@ pub(crate) async fn stop_recorded(
             Ok(Held::OtherAttempt) => return Err(StopFailure::OtherAttempt),
             Err(failure) => (failure_note(&failure.code), true),
         };
-        let present = is_present(terminal, bound).await?;
-        // A capture stored earlier outlives a later failure to read a terminal that is gone.
-        if !failed || present || state.capture_id.is_none() {
+        // The output of an attempt that was replaced meanwhile is not stored.
+        is_present(terminal, bound).await?;
+        // A capture stored earlier outlives a later failure to read the terminal. Python keeps
+        // it only once the terminal is gone (`src/gobby/agents/capture.py`).
+        if !failed || state.capture_id.is_none() {
             let capture = TerminalCapture {
                 text: &output.text,
                 truncated: output.truncated,

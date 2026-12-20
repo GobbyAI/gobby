@@ -639,7 +639,7 @@ pub(crate) async fn replay_target(
     let status: StatusSink = Arc::new(|_| {});
     let rows = HookRows::new(pool, &status, None, hub);
     let Some(session) = rows
-        .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE))
+        .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE), hub)
         .await?
     else {
         return Ok(None);

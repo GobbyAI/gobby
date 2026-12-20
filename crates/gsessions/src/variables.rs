@@ -40,7 +40,12 @@ const SKILL_LISTS: [&str; 3] = [
     "additional_skills",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLES`: only trusted runtime code writes these.
-pub const RESERVED: [&str; 39] = [
+///
+/// Difference from Python: the last three names (the recorded turn prompt and the found-work
+/// state) are reserved here only. Every caller of this list refuses them, so a user's rule
+/// effect, step handler, inline success variable, definition or registry variable that sets one
+/// is refused where Python accepts it. The runtime's own writers write them directly.
+pub const RESERVED: [&str; 42] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
@@ -80,6 +85,9 @@ pub const RESERVED: [&str; 39] = [
     "subagent_count",
     "is_spawned_agent",
     "_enforcement_denial_counts",
+    "_current_user_prompt",
+    "_found_work_deferred_tasks",
+    "_found_work_gate_armed_at",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLE_PREFIXES`.
 pub const RESERVED_PREFIXES: [&str; 4] = [

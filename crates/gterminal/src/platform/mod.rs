@@ -185,6 +185,11 @@ pub(crate) fn read_limited_reader(
     }
 }
 
+#[cfg(unix)]
+mod nofile;
+#[cfg(unix)]
+pub use nofile::raise_server_nofile_limit;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

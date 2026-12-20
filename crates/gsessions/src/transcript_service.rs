@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::family::SESSIONS;
 use crate::model::SessionRow;
 use crate::refs::python_uuid;
 use crate::transcript_restore::{RestoreError, RestoreOutcome, StdPublishOps, Target};
@@ -46,6 +47,42 @@ pub(crate) const MISSING_TRANSCRIPT_PATH: &str = "missing_transcript";
 const SOURCE_SAMPLE_LINES: usize = 64;
 /// Python's `find_transcript_on_disk` default window.
 const RECOVERY_MAX_AGE_DAYS: u32 = 90;
+
+/// The transcripts this hub may open: the folders each source keeps them in, for rows of the
+/// machine `hub`.
+#[derive(Clone, Debug)]
+pub struct HubTranscripts {
+    pub hub: Uuid,
+    pub folders: TranscriptFolders,
+}
+
+/// Reads the hub's transcripts as configured now.
+pub type HubTranscriptsSource = Arc<dyn Fn() -> Option<HubTranscripts> + Send + Sync>;
+
+impl HubTranscripts {
+    /// The bound Sessions family's, `None` until the daemon inserts its transcript host.
+    pub fn bound() -> Option<Self> {
+        let services = SESSIONS.services()?;
+        services
+            .transcripts()?
+            .hub_transcripts(Some(&services.config_epoch()))
+    }
+
+    /// Opens `path`, a transcript of `source` stored by a row of `machine`. Another machine's
+    /// row is refused before any file call; otherwise the path must open inside that source's
+    /// own folder.
+    pub fn open(
+        &self,
+        machine: Uuid,
+        source: &str,
+        path: &Path,
+    ) -> Result<fs::File, TranscriptReferenceError> {
+        if machine != self.hub {
+            return Err(TranscriptReferenceError::ForeignMachine);
+        }
+        self.folders.open(source, path)
+    }
+}
 
 /// The one transcript service the HTTP routes and the MCP tools share: the serve pool, the
 /// daemon home, whose `machine_id` file is the verified local identity, the user's home,
@@ -93,6 +130,22 @@ impl TranscriptHost {
             .map(|home| TranscriptFolders::new(home, config))
     }
 
+    /// This hub's machine and folders, `None` without a verified identity or a user home.
+    pub(crate) fn hub_transcripts(&self, config: Option<&ConfigEpoch>) -> Option<HubTranscripts> {
+        Some(HubTranscripts {
+            hub: self.machine()?,
+            folders: self.folders(config)?,
+        })
+    }
+
+    /// The verified local machine; a missing, unreadable or nil identity is none.
+    fn machine(&self) -> Option<Uuid> {
+        read_machine_id_from_home(&self.home)
+            .ok()
+            .and_then(|machine| python_uuid(machine.trim()))
+            .filter(|machine| !machine.is_nil())
+    }
+
     /// The folders a live transcript may be read from.
     pub(crate) fn transcript_roots(&self, config: Option<&ConfigEpoch>) -> Vec<PathBuf> {
         self.folders(config)
@@ -113,11 +166,8 @@ impl TranscriptHost {
         row: SessionRow,
         config: Option<&ConfigEpoch>,
     ) -> Result<Owned, NotOwned> {
-        let local = read_machine_id_from_home(&self.home)
-            .ok()
-            .and_then(|machine| python_uuid(machine.trim()));
-        match local {
-            Some(machine) if !machine.is_nil() && machine == row.machine_id => Ok(Owned {
+        match self.machine() {
+            Some(machine) if machine == row.machine_id => Ok(Owned {
                 archive_root: archive_root(&self.home, config),
                 folders: self.folders(config),
                 row,

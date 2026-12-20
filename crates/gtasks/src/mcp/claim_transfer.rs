@@ -9,12 +9,13 @@
 
 use std::sync::Arc;
 
-use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError};
+use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::descriptors::*;
+use super::update::{Speaker, speaker};
 use super::{Arguments, pool_failure, raised, recorded, scope, tool, write_failure};
 use crate::write::claim_transfer::{
     Authority, CheckoutProbe, ClaimHandOff, ClaimRelease, TransferError, TransferRefusal,
@@ -61,25 +62,23 @@ enum Transfer {
     HandOff,
 }
 
-/// The verified calling session and its project, or Python's `session_required` answer.
-fn verified_caller(context: &ToolContext, tool: &str) -> Result<Option<(Uuid, String)>, ToolError> {
-    let Some(ToolCaller::Session {
-        session_id,
-        project_id,
-        ..
-    }) = &context.caller
-    else {
-        return Ok(None);
-    };
-    if context.session_id.as_deref() != Some(session_id.as_str())
-        || context.project_id.as_deref() != Some(project_id.as_str())
-    {
-        return Err(raised(format!(
-            "{tool} requires the verified session and project"
-        )));
+/// The session the caller speaks for ([`speaker`]) and the dispatched project. `None`, for a
+/// sessionless call, a daemon-owned caller or no caller naming a session, is Python's missing
+/// session; each tool words that answer itself.
+pub(super) async fn verified_caller(
+    pool: &Pool,
+    context: &ToolContext,
+    tool: &str,
+) -> Result<Option<(Uuid, String)>, ToolError> {
+    match speaker(pool, context, tool).await? {
+        Speaker::Session(session) => {
+            let project = context.project_id.clone().ok_or_else(|| {
+                raised(format!("{tool} requires the verified session and project"))
+            })?;
+            Ok(Some((session, project)))
+        }
+        Speaker::Sessionless | Speaker::Unbound => Ok(None),
     }
-    let caller = Uuid::parse_str(session_id).map_err(raised)?;
-    Ok(Some((caller, project_id.clone())))
 }
 
 async fn release(
@@ -89,7 +88,8 @@ async fn release(
     context: ToolContext,
     args: Arguments<ReleaseTaskClaim>,
 ) -> Result<Value, ToolError> {
-    let Some((caller, project)) = verified_caller(&context, "release_task_claim")? else {
+    let Some((caller, project)) = verified_caller(&pool, &context, "release_task_claim").await?
+    else {
         return Ok(refusal(
             Transfer::Release,
             &TransferRefusal::SessionRequired,
@@ -139,7 +139,8 @@ async fn hand_off(
     context: ToolContext,
     args: Arguments<HandOffTaskClaim>,
 ) -> Result<Value, ToolError> {
-    let Some((caller, project)) = verified_caller(&context, "hand_off_task_claim")? else {
+    let Some((caller, project)) = verified_caller(&pool, &context, "hand_off_task_claim").await?
+    else {
         return Ok(refusal(
             Transfer::HandOff,
             &TransferRefusal::SessionRequired,

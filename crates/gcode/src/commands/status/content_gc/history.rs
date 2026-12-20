@@ -51,7 +51,8 @@ fn recent_root_trees(root: &Path, retention_days: i32) -> anyhow::Result<BTreeSe
     // `--since` would stop the walk at the first commit older than the window,
     // hiding recent ancestors of an old tip. `--since-as-filter` keeps walking.
     let since = format!("--since-as-filter={retention_days}.days");
-    let trees = git_stdout(root, &["log", "--all", &since, "--format=%T"])?;
+    let log = ["log", "--no-show-signature", "--all", &since, "--format=%T"];
+    let trees = git_stdout(root, &log)?;
     Ok(trees.lines().map(str::to_string).collect())
 }
 

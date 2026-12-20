@@ -122,7 +122,8 @@ impl DoorRuleDriver<'_> {
     }
 
     /// Whether this hook skips its rule pass (rule_evaluator.py:132). A tool decision never
-    /// does, whatever the bypass would answer.
+    /// does, whatever the bypass would answer, and neither does a bound session whose row
+    /// cannot be read: only a hook without a session asks the bypass without one.
     async fn bypassed(&self, event: &HookEvent, session_id: Option<Uuid>) -> bool {
         if matches!(
             event.event_type,
@@ -132,10 +133,13 @@ impl DoorRuleDriver<'_> {
         }
         let session = match session_id {
             None => None,
-            Some(id) => self.rows.get(id).await.unwrap_or_else(|error| {
-                tracing::warn!(target: "gobby.hooks", %error, "rule bypass session read failed");
-                None
-            }),
+            Some(id) => {
+                let Ok(Some(row)) = self.rows.get(id).await else {
+                    tracing::warn!(target: "gobby.hooks", "rule bypass session unavailable");
+                    return false;
+                };
+                Some(row)
+            }
         };
         self.lanes
             .rule_bypass()

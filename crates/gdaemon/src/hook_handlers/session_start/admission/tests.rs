@@ -133,7 +133,9 @@ impl StartAdmissionPorts for Script {
                     external_id,
                     kind,
                 } => Call::Exact(project, external_id.to_owned(), kind),
-                StartLookup::AcrossProjects(external_id) => Call::Across(external_id.to_owned()),
+                StartLookup::AcrossProjects { external_id, .. } => {
+                    Call::Across(external_id.to_owned())
+                }
             };
             self.answer(call).map(to_row)
         })
@@ -996,4 +998,155 @@ async fn remote_start_without_owned_row_has_no_local_effects() {
     let mut event = start(SessionSource::Claude, "startup");
     event.machine_id = Some(FOREIGN.to_string());
     assert_admission!(ports, &mut event, Ok(StartDisposition::Skip));
+}
+
+/// The collaborators a resolved, verified resume never calls, and the owner it verifies.
+struct VerifiedLaunch;
+
+impl super::native::StartAuthority for VerifiedLaunch {
+    fn search_clear_seat<'a>(
+        &'a self,
+        _: &'a HookEvent,
+    ) -> BoxFut<'a, Result<ClearSeat, HandlerError>> {
+        unreachable!("a resume searches no clear seat")
+    }
+
+    fn enrich_terminal<'a>(
+        &'a self,
+        _: &'a HookEvent,
+        _: Option<&'a ClearSeat>,
+    ) -> BoxFut<'a, StartTerminal> {
+        Box::pin(async {
+            StartTerminal {
+                context: Map::new(),
+                verified_owner: Some(LAUNCH),
+            }
+        })
+    }
+}
+
+type ProjectRead<'a, T> = BoxFut<'a, Result<T, gobby_ingress::pipeline::DispatchError>>;
+
+impl gobby_ingress::pipeline::project::ProjectReads for VerifiedLaunch {
+    fn by_session_id<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> ProjectRead<'a, Option<gobby_ingress::pipeline::project::ProjectSession>> {
+        unreachable!("the project is resolved")
+    }
+
+    fn cached_session<'a>(
+        &'a self,
+        _: &'a HookEvent,
+    ) -> ProjectRead<'a, Option<gobby_ingress::pipeline::project::ProjectSession>> {
+        unreachable!("the project is resolved")
+    }
+
+    fn active_session<'a>(
+        &'a self,
+        _: &'a HookEvent,
+    ) -> ProjectRead<'a, Option<gobby_ingress::pipeline::project::ProjectSession>> {
+        unreachable!("the project is resolved")
+    }
+
+    fn recover_session<'a>(
+        &'a self,
+        _: &'a HookEvent,
+    ) -> ProjectRead<'a, Option<gobby_ingress::pipeline::project::ProjectSession>> {
+        unreachable!("the project is resolved")
+    }
+
+    fn checkouts<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> ProjectRead<'a, Vec<gobby_ingress::pipeline::project::ProjectCheckout>> {
+        unreachable!("the project is resolved")
+    }
+
+    fn current_context(&self) -> ProjectRead<'_, Option<String>> {
+        unreachable!("the project is resolved")
+    }
+
+    fn local_project<'a>(&'a self, _: Option<&'a str>) -> ProjectRead<'a, Option<String>> {
+        unreachable!("the project is resolved")
+    }
+}
+
+impl gobby_ingress::sessions::startup_deferral::StartupMarkWriter for VerifiedLaunch {
+    fn record_mark<'a>(
+        &'a self,
+        _: gobby_ingress::sessions::coordinator::StartupKey<'a>,
+    ) -> ProjectRead<'a, ()> {
+        unreachable!("a resume defers no startup")
+    }
+}
+
+/// RED: a newer row of another machine hides the verified launch's row, which sits in another
+/// project, so the resume materializes without it.
+#[test]
+fn resume_finds_the_hubs_drifted_row_behind_a_newer_foreign_row() -> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
+
+    use super::native::NativeStartAdmission;
+    use crate::hook_handlers::test_support::with_hook_database;
+
+    with_hook_database(async |pool| {
+        let user = Uuid::from_u128(207);
+        let foreign_project = Uuid::from_u128(208);
+        let foreign_row = Uuid::from_u128(209);
+        let external = EXTERNAL.to_string();
+        let db = pool.get().await?;
+        db.execute("INSERT INTO users (id, email, name, password_hash) VALUES ($1, 'launch@example.invalid', 'Fixture', 'unused')", &[&user]).await?;
+        db.execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $3), ($2, $3)",
+            &[&HUB, &FOREIGN, &user],
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO projects (id, name)
+             VALUES ($1, 'fixture'), ($2, 'fixture-drifted'), ($3, 'fixture-foreign')",
+            &[&PROJECT, &OTHER_PROJECT, &foreign_project],
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, project_id, source, session_type,
+                                   status, updated_at)
+             VALUES ($1, $3, $4, $5, 'claude', 'terminal', 'active', now()),
+                    ($2, $3, $6, $7, 'claude', 'terminal', 'active', now() + interval '1 minute')",
+            &[
+                &LAUNCH,
+                &foreign_row,
+                &external,
+                &HUB,
+                &OTHER_PROJECT,
+                &FOREIGN,
+                &foreign_project,
+            ],
+        )
+        .await?;
+        drop(db);
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, HUB);
+        let ports = NativeStartAdmission {
+            scope: EpochScope::Local,
+            hub_machine: HUB,
+            resolved_project: Some(PROJECT),
+            pool: &pool,
+            rows: &rows,
+            projects: &VerifiedLaunch,
+            marks: &VerifiedLaunch,
+            authority: &VerifiedLaunch,
+            launch_binding: None,
+        };
+        let StartDisposition::Materialize { mode, row, .. } =
+            admit_session_start(&mut start(SessionSource::Claude, "resume"), &ports).await?
+        else {
+            anyhow::bail!("the resume did not reach materialization")
+        };
+        assert_eq!(mode, StartMode::Resume);
+        assert_eq!(row.map(|row| row.id), Some(LAUNCH));
+        Ok(())
+    })
 }

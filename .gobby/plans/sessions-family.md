@@ -2245,7 +2245,7 @@ Targets:
 - `crates/gsessions/src/processor_transcripts.rs`
 - `crates/gsessions/src/processor_usage.rs`
 - `crates/gsessions/src/tail_cursor.rs`
-- `crates/gsessions/src/turn_interrupt.rs`
+- `crates/gworkflows/src/engine/observers/interrupt.rs` (the live turn interrupt check)
 - `crates/gsessions/tests/processor.rs`
 
 **Research context:**

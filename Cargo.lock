@@ -3543,6 +3543,7 @@ dependencies = [
  "postgres",
  "regex",
  "serde",
+ "serde_json",
  "sha1",
  "sha2 0.11.0",
  "tempfile",
@@ -3775,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.51"
+version = "0.1.52"
 dependencies = [
  "base64 0.22.1",
  "bincode",

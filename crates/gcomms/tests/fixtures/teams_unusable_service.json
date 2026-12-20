@@ -1,0 +1,13 @@
+{
+  "serviceUrl": "https://fixture-user:fixture-route-private@smba.trafficmanager.net/amer/",
+  "header": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRtMS11bnVzYWJsZS1yb290LWZpeHR1cmUifQ",
+  "claims": "eyJpc3MiOiJodHRwczovL2FwaS5ib3RmcmFtZXdvcmsuY29tIiwiYXVkIjoiMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1IiwibmJmIjoxNzY1OTk5NzAwLCJleHAiOjE3NjYwMDMzMDAsInNlcnZpY2VVcmwiOiJodHRwczovL2ZpeHR1cmUtdXNlcjpmaXh0dXJlLXJvdXRlLXByaXZhdGVAc21iYS50cmFmZmljbWFuYWdlci5uZXQvYW1lci8ifQ",
+  "signature": "J6dTG_zP450Nqt0tEJwlqA8XFHQWWdUiM-wBoQnYkjPGGxwltMjHdTJSqT6w13t6pPOBiHHw1-R0XrIde7ZSsv5SDFRXpsx0O3IXcggnlyhpyNwHl5Rddb3EFWschn3rRVNWpt3Wn7LqBUYUSJHnZQ1d_B1CPW-gOWhiUSE98xaId5dOSnAszBSpwmYAJHXbA4J-cSOzDAKdTc_WLzPTekY_S_HM11EElIcwqIQO-_sFfmvcX7KcgBy0ugRXaGzGES2b23BfHs6FOlIwcDblIwnA3XwOGHT255XH0bZHVbdr1bFLFkhtG2sFuhSzu7llCk3hqV9Zq_t1MT_bQe1T6Q",
+  "key": {
+    "kty": "RSA",
+    "n": "tdiEGut0L0hLeSjpvdSgdroS5P-vdyJpQKNiMCaaivn8F7LpNXHcNIqrDudzBTf2ntiBFOK-uFosQHpOMsvm21-L9TX9lvj33RU1AlzVGUrvEGr6N_fyBzUVHv4onIqnaDycsj55dDEJOq2k-lomMFWWYuTWIb6Hn5GnzsI7wEWstPHwtu4wqe8VJxfdcj2239KnacvQCKNEWq5iCBcIGhzwZ3DNLCaLlnmSaZQF5Jepgc5g4JQLhvEr8qFgyohX8Uq_w61TLMrF7tvtp4Ae6E2sXh7ePyxzOV1d3Tbj70uGitidQZpEjPkFVTwGOwenQoxqF-rN3YnFn1cr0inSRQ",
+    "e": "AQAB",
+    "kid": "tm1-unusable-root-fixture",
+    "use": "sig"
+  }
+}

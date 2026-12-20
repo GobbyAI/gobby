@@ -292,12 +292,13 @@ mod compaction_ports {
     use time::OffsetDateTime;
 
     use super::*;
-    use crate::hook_execution::PROJECT;
+    use crate::hook_execution::{NODE, NODE_PROJECT, PROJECT};
 
     const CLAUDE: &str = "5a000000-0000-4000-8000-000000000001";
     const CODEX: &str = "5a000000-0000-4000-8000-000000000002";
     const DROID: &str = "5a000000-0000-4000-8000-000000000003";
     const GROK: &str = "5a000000-0000-4000-8000-000000000004";
+    const COLLIDING: &str = "5a000000-0000-4000-8000-000000000005";
     const FOREIGN_PROJECT: &str = "5a000000-0000-4000-8000-0000000000f0";
     const STAMP: &str = "compact_notification_started_at";
 
@@ -951,7 +952,56 @@ mod compaction_ports {
     // after the boundary, is the shortest held-then-replayed sequence.
     #[test]
     fn auto_pre_compact_effects_wait_for_the_transcript_boundary() -> Result<()> {
+        auto_pre_compact_settles_at_its_boundary(|_| Ok(()))
+    }
+
+    /// RED: the reader finds the newer terminal row of another machine and refuses it, so the held
+    /// PreCompact never replays.
+    #[test]
+    fn auto_pre_compact_waits_behind_a_newer_row_of_another_machine() -> Result<()> {
+        auto_pre_compact_settles_at_its_boundary(|lane| {
+            add_newer_collision(lane, NODE, NODE_PROJECT, "terminal")
+        })
+    }
+
+    /// RED: the reader finds the newer web chat row, which has no transcript, so the held PreCompact
+    /// never replays.
+    #[test]
+    fn auto_pre_compact_waits_behind_a_newer_web_chat_row() -> Result<()> {
+        auto_pre_compact_settles_at_its_boundary(|lane| {
+            add_newer_collision(lane, HUB, PROJECT, "web_chat")
+        })
+    }
+
+    /// Adds a row that shares the Claude session's external id and was updated after it.
+    fn add_newer_collision(
+        lane: &Lane,
+        machine: &str,
+        project: &str,
+        session_type: &str,
+    ) -> Result<()> {
+        let mut admin = connect_readwrite_without_grant(lane.hub.database.url())?;
+        admin.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, session_type,
+                                   updated_at)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, 'claude', $4::text::uuid, $5,
+                     now() + interval '1 minute')",
+            &[
+                &COLLIDING,
+                &external(CLAUDE),
+                &machine,
+                &project,
+                &session_type,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn auto_pre_compact_settles_at_its_boundary(
+        arrange: impl FnOnce(&Lane) -> Result<()>,
+    ) -> Result<()> {
         let lane = Lane::new()?;
+        arrange(&lane)?;
         let folder = lane.hub.home.join(".claude/projects/synthetic-project");
         std::fs::create_dir_all(&folder)?;
         let transcript = folder.join(format!("{}.jsonl", external(CLAUDE)));

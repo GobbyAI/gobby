@@ -134,7 +134,7 @@ async fn create_task(
     context: ToolContext,
     arguments: Arguments<CreateTask>,
 ) -> Result<Value, ToolError> {
-    let Some(session) = caller(&context, "create_task")? else {
+    let Some(session) = caller(&pool, &context, "create_task").await? else {
         return Ok(refused(
             "No session context available. Ensure session_id is set.",
         ));

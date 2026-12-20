@@ -17,7 +17,7 @@ use super::create::{validate_category, validate_domain, validate_task_type};
 use super::crud::WriteWithCloseError;
 use super::labels::{LabelActor, LabelRefusal, storage_rule, stored_labels, tool_rule};
 use super::{WriteError, column};
-use crate::close::close_vacated_parent;
+use crate::close::{VacatedClose, close_vacated_parent};
 use crate::closure::ClosureEvaluator;
 use crate::targets::{TargetCheck, checkout, missing};
 
@@ -102,26 +102,30 @@ pub async fn update_task_with_close(
     patch: &TaskPatch,
     evaluator: &dyn ClosureEvaluator,
 ) -> Result<Updated, WriteWithCloseError> {
-    update_checked_with_close(pool, task_id, patch, &UpdateCheck::default(), evaluator).await
+    let check = UpdateCheck::default();
+    let (updated, _) = update_checked_with_close(pool, task_id, patch, &check, evaluator).await?;
+    Ok(updated)
 }
 
-/// [`update_task_with_close`] with the MCP caller's checks applied inside the transaction.
+/// [`update_task_with_close`] with the caller's checks applied inside the transaction, and what
+/// the walk closed for the caller's plan archive.
 pub async fn update_checked_with_close(
     pool: &Pool,
     task_id: &str,
     patch: &TaskPatch,
     check: &UpdateCheck,
     evaluator: &dyn ClosureEvaluator,
-) -> Result<Updated, WriteWithCloseError> {
+) -> Result<(Updated, Option<VacatedClose>), WriteWithCloseError> {
     let updated = update_checked(pool, task_id, patch, check)
         .await
         .map_err(WriteWithCloseError::Write)?;
-    if let Some(parent_id) = &updated.closure_intent {
-        close_vacated_parent(pool, parent_id, evaluator)
+    let vacated = match &updated.closure_intent {
+        Some(parent_id) => close_vacated_parent(pool, parent_id, evaluator)
             .await
-            .map_err(WriteWithCloseError::AfterCommit)?;
-    }
-    Ok(updated)
+            .map_err(WriteWithCloseError::AfterCommit)?,
+        None => None,
+    };
+    Ok((updated, vacated))
 }
 
 /// Apply `patch` to `task_id` in one fenced transaction, recomputing descendant

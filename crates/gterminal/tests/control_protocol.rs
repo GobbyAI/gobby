@@ -2428,6 +2428,95 @@ fn host_upgrade_admission_is_serialized_and_rechecked() {
 }
 
 /// Plan gterm-host-handover 1.3.6.
+/// One failed spawn on a fresh host, then an upgrade whose probe exits 3.
+///
+/// The spawn names a fresh reservation and fails with `spawn_error`. Once the
+/// host has dropped that reservation, admission lets the attempt reach its
+/// probe, so the refusal carries the probe's exit status rather than
+/// `host_busy`. The dropped reservation then refuses a valid spawn.
+fn assert_failed_spawn_releases_reservation(
+    case: &str,
+    argv: serde_json::Value,
+    rows: i64,
+    spawn_error: &str,
+) {
+    let dir = temp_socket_dir();
+    let token = format!("control-token-{case}");
+    write_token(dir.path(), &token);
+    let (mut child, mut stream) = authed(dir.path(), &token);
+    let refusal = candidate_script(dir.path(), "refusal", "exit 3");
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let reserved = rpc(
+        &mut stream,
+        "reserve_observer",
+        json!({"terminal_id": case, "reserve_key": case}),
+    );
+    assert_eq!(reserved["ok"], true, "{case}: {reserved}");
+    let failed = seq_spawn(
+        &mut stream,
+        1,
+        json!({
+            "terminal_id": case,
+            "spawn_key": format!("{case}-first"),
+            "reservation_id": reserved["reservation_id"],
+            "reserve_key": case,
+            "argv": argv,
+            "cwd": cwd,
+            "rows": rows,
+            "cols": 80,
+        }),
+    );
+    assert_eq!(failed["ok"], false, "{case}: {failed}");
+    assert_eq!(failed["error"], spawn_error, "{case}: {failed}");
+
+    let upgrade = host_upgrade(
+        &mut stream,
+        &refusal,
+        &format!("attempt-{case}"),
+        serde_json::Value::Null,
+    );
+    assert_eq!(upgrade["error"], "upgrade_refused", "{case}: {upgrade}");
+    assert_eq!(
+        upgrade["detail"], "probe exit status: 3",
+        "{case}: {upgrade}"
+    );
+
+    let reused = seq_spawn(
+        &mut stream,
+        2,
+        json!({
+            "terminal_id": case,
+            "spawn_key": format!("{case}-again"),
+            "reservation_id": reserved["reservation_id"],
+            "reserve_key": case,
+            "argv": ["/bin/sh", "-c", "exit 0"],
+            "cwd": cwd,
+            "rows": 24,
+            "cols": 80,
+        }),
+    );
+    assert_eq!(reused["error"], "invalid_reservation", "{case}: {reused}");
+    shutdown_host(&mut child, &mut stream);
+}
+
+/// An empty argv fails inside spawn_prepared, after the reservation check
+/// (#26996). EMFILE at a low soft limit fails on the same path.
+#[test]
+fn spawn_failed_in_prepare_releases_its_reservation() {
+    assert_failed_spawn_releases_reservation("empty-argv", json!([]), 24, "spawn_failed");
+}
+
+/// Zero rows fails dimension validation, before the reservation check (#26996).
+#[test]
+fn spawn_refused_at_validation_releases_its_reservation() {
+    assert_failed_spawn_releases_reservation(
+        "zero-rows",
+        json!(["/bin/sh", "-c", "exit 0"]),
+        0,
+        "invalid_dimensions",
+    );
+}
+
 #[test]
 fn pane_text_retries_transient_capture_responses() {
     let (mut client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();

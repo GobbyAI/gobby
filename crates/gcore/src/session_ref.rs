@@ -348,6 +348,12 @@ pub fn py_isdigit(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| py_digit(c).is_some())
 }
 
+/// Whether `reference`, as written, is a short session form that Python's
+/// `try_resolve_session_field` rewrites: `<project>#N`, or digits after at most one `#`.
+pub fn is_short_form(reference: &str) -> bool {
+    qualified(reference).is_some() || py_isdigit(reference.strip_prefix('#').unwrap_or(reference))
+}
+
 /// The decimal text of Python's `int(text)` for a `text` [`py_isdigit`] accepts. `int()`
 /// refuses a digit that is not decimal before it checks the length.
 pub fn py_int(text: &str) -> Result<String, SessionRefError> {
@@ -532,6 +538,42 @@ mod tests {
             py_int(&long),
             Err(SessionRefError::InvalidLiteral { literal }) if literal == long
         ));
+    }
+
+    /// Python's `try_resolve_session_field` rewrites `<project>#N` and digits after at most one
+    /// `#`, on the text as written; `str.isdigit` reads digits beyond ASCII.
+    #[test]
+    fn a_short_form_is_what_python_rewrites() {
+        for short in [
+            "#7",
+            "7",
+            "0007",
+            "\u{663}",
+            "#\u{b2}",
+            "gobby#7",
+            "4a000000-0000-4000-8000-0000000000bb#7",
+        ] {
+            assert!(is_short_form(short), "{short:?}");
+        }
+        for kept in [
+            "##7",
+            "#",
+            "",
+            " 7",
+            "7 ",
+            "4a000000-0000-4000-8000-0000000000bb",
+            "abc",
+            "7a",
+            "gobby#",
+            "gob\nby#7",
+            " gobby#7",
+            "\u{1c}gobby#7",
+            "\u{1d}gobby#7",
+            "\u{1e}gobby#7",
+            "\u{1f}gobby#7",
+        ] {
+            assert!(!is_short_form(kept), "{kept:?}");
+        }
     }
 
     #[test]

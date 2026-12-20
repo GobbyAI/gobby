@@ -687,7 +687,7 @@ impl ChannelAdapter for TelegramAdapter {
 
 /// A `$secret:` reference resolved as Python's `replace("$secret:", "")` reads it; any other
 /// text is the value itself.
-fn resolve_reference(value: &str, secrets: &dyn SecretLookup) -> Option<String> {
+pub(crate) fn resolve_reference(value: &str, secrets: &dyn SecretLookup) -> Option<String> {
     if value.starts_with(SECRET_PREFIX) {
         secrets.resolve(&value.replace(SECRET_PREFIX, ""))
     } else {

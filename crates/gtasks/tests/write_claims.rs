@@ -14,11 +14,12 @@ use gobby_tasks::write::claims::{
     link_session_task, release_task_claim,
 };
 use gobby_tasks::write::transitions::{de_escalate_task, escalate_task, reopen_task};
+use gobby_test_support::hub_guard::database_url_for_tests;
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
 
-use support::{CHILD, PROJECT, ROOT, with_database_url};
+use support::{BLOCKED, CHILD, PROJECT, ROOT, with_database_url};
 
 const MACHINE: &str = "30000000-0000-4000-8000-000000000001";
 const FIRST: &str = "40000000-0000-4000-8000-000000000001";
@@ -472,6 +473,50 @@ fn reopen_clears_closed_child_and_ancestor() -> Result<()> {
             "repeat reopen: {refused:?}"
         );
         assert_eq!(snapshot(&client).await?, before);
+        Ok(())
+    })
+}
+
+/// Python stamps each reopened row as it writes it: the task, then its closed ancestors,
+/// nearest first (`reopen_task` and `clear_closure_in_txn`, storage/tasks/_transitions.py).
+#[test]
+fn reopen_stamps_the_task_then_each_ancestor_nearest_first() -> Result<()> {
+    database_url_for_tests()?;
+    with_claims(async |client, pool| {
+        client
+            .execute(
+                "UPDATE tasks SET parent_task_id = $1::text::uuid WHERE id = $2::text::uuid",
+                &[&BLOCKED, &ROOT],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE tasks SET closed_at = now(), closed_reason = 'done'
+                 WHERE id IN ($1::text::uuid, $2::text::uuid, $3::text::uuid)",
+                &[&CHILD, &ROOT, &BLOCKED],
+            )
+            .await?;
+        reopen_task(&pool, CHILD, None).await?;
+        let row = client
+            .query_one(
+                "SELECT child.updated_at < parent.updated_at,
+                        parent.updated_at < grandparent.updated_at,
+                        concat_ws(', ', child.updated_at, parent.updated_at,
+                                  grandparent.updated_at)
+                 FROM tasks child
+                 JOIN tasks parent ON parent.id = child.parent_task_id
+                 JOIN tasks grandparent ON grandparent.id = parent.parent_task_id
+                 WHERE child.id = $1::text::uuid
+                   AND grandparent.closed_at IS NULL AND parent.closed_at IS NULL",
+                &[&CHILD],
+            )
+            .await?;
+        let order: (bool, bool) = (row.get(0), row.get(1));
+        ensure!(
+            order == (true, true),
+            "child, parent, grandparent stamps: {}",
+            row.get::<_, String>(2)
+        );
         Ok(())
     })
 }

@@ -38,7 +38,7 @@ macro_rules! update_case {
 /// The holder every policy recording seeds with a fixed id; the spawned refusal names it.
 const UPDATE_HOLDER: &str = "badb532f-6283-50ed-aa5e-4b3ddb74fc63";
 /// The session id given to each other recorded principal, by label.
-const UPDATE_PRINCIPALS: [(&str, &str); 13] = [
+const UPDATE_PRINCIPALS: [(&str, &str); 14] = [
     ("writer", "d9000000-0000-4000-8000-000000000001"),
     ("plain", "d9000000-0000-4000-8000-000000000002"),
     ("visitor", "d9000000-0000-4000-8000-000000000003"),
@@ -52,6 +52,7 @@ const UPDATE_PRINCIPALS: [(&str, &str); 13] = [
     ("filer", "d9000000-0000-4000-8000-00000000000b"),
     ("receiver", "d9000000-0000-4000-8000-00000000000c"),
     ("claimer", "d9000000-0000-4000-8000-00000000000d"),
+    ("child", "d9000000-0000-4000-8000-00000000000e"),
 ];
 const UPDATE_ROOT: &str = "d9000000-0000-4000-8000-000000000011";
 const UPDATE_MOVED: &str = "d9000000-0000-4000-8000-000000000012";
@@ -83,7 +84,7 @@ pub(super) fn update_registry(url: &str, evaluator: &Arc<Vacated>) -> Result<Too
 
 /// [`update_registry`] over a pool armed with the write fence, as the daemon's pool is: the
 /// vacated-parent close runs in a fenced transaction, which an unarmed pool refuses.
-async fn armed_update_registry(
+pub(super) async fn armed_update_registry(
     client: &Client,
     url: &str,
     evaluator: &Arc<Vacated>,

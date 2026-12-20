@@ -15,7 +15,7 @@ use super::claims::{
     ClaimAuthorityRefusal, ClaimedTransition, release_projection, require_claim_authority_locked,
 };
 use super::{WriteError, column};
-use crate::close::{CloseRefusal, close_vacated_parent};
+use crate::close::{CloseRefusal, VacatedClose, close_vacated_parent};
 use crate::closure::ClosureEvaluator;
 
 pub use super::update::{TaskPatch, Updated, update_task, update_task_with_close};
@@ -53,15 +53,26 @@ pub async fn delete_task_with_close(
     mode: DeleteMode,
     evaluator: &dyn ClosureEvaluator,
 ) -> Result<Deleted, WriteWithCloseError> {
+    Ok(delete_task_closing(pool, task_id, mode, evaluator).await?.0)
+}
+
+/// [`delete_task_with_close`], with what the walk closed for the caller's plan archive.
+pub(crate) async fn delete_task_closing(
+    pool: &Pool,
+    task_id: &str,
+    mode: DeleteMode,
+    evaluator: &dyn ClosureEvaluator,
+) -> Result<(Deleted, Option<VacatedClose>), WriteWithCloseError> {
     let deleted = delete_task(pool, task_id, mode)
         .await
         .map_err(WriteWithCloseError::Write)?;
-    if let Some(parent_id) = &deleted.closure_intent {
-        close_vacated_parent(pool, parent_id, evaluator)
+    let vacated = match &deleted.closure_intent {
+        Some(parent_id) => close_vacated_parent(pool, parent_id, evaluator)
             .await
-            .map_err(WriteWithCloseError::AfterCommit)?;
-    }
-    Ok(deleted)
+            .map_err(WriteWithCloseError::AfterCommit)?,
+        None => None,
+    };
+    Ok((deleted, vacated))
 }
 
 /// How delete treats children and blocking dependents.
@@ -266,24 +277,26 @@ pub(crate) async fn delete_claimed(
     pool: &Pool,
     delete: &TaskDelete,
     evaluator: &dyn ClosureEvaluator,
-) -> Result<DeleteOutcome, WriteWithCloseError> {
+) -> Result<(DeleteOutcome, Option<VacatedClose>), WriteWithCloseError> {
     let deleted = pool
         .transaction(None, async |tx| authorized_delete_in(tx, delete).await)
         .await;
     let (seq, deleted) = match deleted {
         Ok(deleted) => deleted,
-        Err(DeleteRefusal::Stopped(outcome)) => return Ok(outcome),
+        Err(DeleteRefusal::Stopped(outcome)) => return Ok((outcome, None)),
         Err(DeleteRefusal::Write(error)) => return Err(WriteWithCloseError::Write(error)),
     };
-    if let Some(parent_id) = &deleted.closure_intent {
-        close_vacated_parent(pool, parent_id, evaluator)
+    let vacated = match &deleted.closure_intent {
+        Some(parent_id) => close_vacated_parent(pool, parent_id, evaluator)
             .await
-            .map_err(WriteWithCloseError::AfterCommit)?;
-    }
-    Ok(DeleteOutcome {
+            .map_err(WriteWithCloseError::AfterCommit)?,
+        None => None,
+    };
+    let outcome = DeleteOutcome {
         seq,
         kind: DeleteOutcomeKind::Deleted,
-    })
+    };
+    Ok((outcome, vacated))
 }
 
 async fn authorized_delete_in(

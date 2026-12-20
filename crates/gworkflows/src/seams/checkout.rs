@@ -2,15 +2,17 @@
 //! hub's disk or the delivery's node by origin (`src/gobby/hooks/checkout_reads.py`).
 
 use super::latch::{CheckoutReadCode, CheckoutReadError, CheckoutReadUnavailable, LatchedReads};
+use super::local_checkout::changes::{local_changed_paths, local_conflicted_paths, wait};
 use super::local_checkout::{LocalCheckout, PrefixRead};
 use super::source::{MAX_SOURCE_BYTES, read_checkout_source};
+use crate::engine::CheckoutChanges;
 use crate::normalize::pyre::py_strip;
 use gobby_core::deployment::LinkUnresolved;
 use gobby_core::git_child::{GitChildError, GitOutput};
 use gobby_core::hook_ledger::EpochScope;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -248,6 +250,49 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
             Checkout::Remote(node) => {
                 let cwd = node_path(node, cwd)?;
                 node.run_git(cwd, args, stdin, timeout)
+            }
+        }
+    }
+
+    /// What differs from HEAD among the tracked paths of the checkout at `root`, with the outcomes
+    /// of [`Self::run_git`]. No output means nothing differs.
+    pub fn tracked_changes(
+        &mut self,
+        root: &Path,
+        timeout: Duration,
+    ) -> Result<Result<GitOutput, GitChildError>, CheckoutReadError> {
+        match &self.checkout {
+            Checkout::Local(_) => {
+                Ok(root
+                    .to_str()
+                    .map_or(Err(GitChildError::SpawnFailed), |root| {
+                        let changes = CheckoutChanges::AgainstHead;
+                        wait(local_changed_paths(root, changes, Instant::now() + timeout))
+                    }))
+            }
+            Checkout::Remote(_) => {
+                let args = ["status", "--porcelain", "--untracked-files=no"];
+                self.run_git(root, &args.map(OsString::from), None, timeout)
+            }
+        }
+    }
+
+    /// The NUL-terminated names of the paths a merge left conflicted in the checkout at `root`,
+    /// with the outcomes of [`Self::run_git`].
+    pub fn conflicted_paths(
+        &mut self,
+        root: &Path,
+        timeout: Duration,
+    ) -> Result<Result<GitOutput, GitChildError>, CheckoutReadError> {
+        match &self.checkout {
+            Checkout::Local(_) => Ok(root
+                .to_str()
+                .map_or(Err(GitChildError::SpawnFailed), |root| {
+                    wait(local_conflicted_paths(root, Instant::now() + timeout))
+                })),
+            Checkout::Remote(_) => {
+                let args = ["diff", "-z", "--name-only", "--diff-filter=U"];
+                self.run_git(root, &args.map(OsString::from), None, timeout)
             }
         }
     }

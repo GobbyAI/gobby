@@ -12,7 +12,7 @@ use super::recovery::RECOVERY_ORDER;
 use super::service_inventory::{
     LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
 };
-use crate::periodic::{GroupSpec, SegmentSpec, natives::NATIVE_STEPS, steps};
+use crate::periodic::{GroupSpec, SegmentSpec, natives, steps};
 
 /// A unit of worker work that a native family can replace.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -246,7 +246,7 @@ fn validate_key(key: OwnerKey) -> Result<(), OwnerTableError> {
         }
         OwnerKey::Recovery(slot) => RECOVERY_ORDER.iter().any(|entry| entry.slot == slot),
         OwnerKey::PeriodicStep(id) => {
-            NATIVE_STEPS.iter().any(|entry| entry.step == id)
+            natives::registered().any(|entry| entry.step == id)
                 || steps::groups()
                     .iter()
                     .flat_map(|group| &group.segments)
