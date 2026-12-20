@@ -3,7 +3,8 @@
 //!
 //! Rows without real processes use a fake process table. Rows 6, 16 and 18 use real groups,
 //! only children these tests spawn into a new group of their own; a guard SIGKILLs that
-//! group and reaps its leader on every exit path, and every wait is bounded. A hub row
+//! group and reaps its leader on every exit path, and every wait is bounded. Rows 6.1 and
+//! 6.2 reap the leader as soon as it exits, as the gterm host reaps its own children. A hub row
 //! fails, never skips, when `DATABASE_URL` is unset.
 
 use std::collections::VecDeque;
@@ -488,6 +489,14 @@ impl OwnGroup {
         recorded(self.pgid(), json!(born))
     }
 
+    /// Reaps the leader if it has exited, without waiting.
+    fn reaped_now(&mut self) -> bool {
+        if matches!(self.leader.try_wait(), Ok(Some(_))) {
+            self.reaped = true;
+        }
+        self.reaped
+    }
+
     fn reap_leader(&mut self) {
         let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {
@@ -518,6 +527,50 @@ impl Drop for OwnGroup {
         if !self.reaped {
             let _ = self.leader.kill();
             let _ = self.leader.wait();
+        }
+    }
+}
+
+/// A group whose leader this test reaps as soon as it exits, as the gterm host reaps the
+/// leaders it spawned. A zombie-only group still answers `killpg(pgid, 0)` (state Z), so a
+/// stopped group empties only once its parent reaps the leader.
+///
+/// A reaper thread owns the group and polls `try_wait` until the leader exits or the test
+/// ends. Drop stops and joins it; a group still unreaped then gets [`OwnGroup`]'s drop, and a
+/// reaped one with no member gets no signal.
+struct HostedGroup {
+    pgid: i64,
+    record: Value,
+    done: Arc<AtomicBool>,
+    reaper: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HostedGroup {
+    fn spawn(script: &str) -> Self {
+        let mut group = OwnGroup::spawn(script);
+        let record = group.record();
+        let pgid = group.pgid();
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&done);
+        let reaper = std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) && !group.reaped_now() {
+                std::thread::sleep(POLL);
+            }
+        });
+        Self {
+            pgid,
+            record,
+            done,
+            reaper: Some(reaper),
+        }
+    }
+}
+
+impl Drop for HostedGroup {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(reaper) = self.reaper.take() {
+            let _ = reaper.join();
         }
     }
 }
@@ -685,12 +738,12 @@ async fn a_silent_host_and_a_dead_group_is_absent_and_stopped_without_a_signal()
 }
 
 /// Row 6: a silent host and a real group whose leader matches. SIGTERM that ends it is
-/// `Confirmed`.
+/// `Confirmed` once the leader's parent reaps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_host_stops_a_proven_group_with_sigterm() -> Result<()> {
     let hub = hub().await?;
-    let group = OwnGroup::spawn("exec sleep 30");
-    let bound = live_row(&hub.pool, group.record()).await?;
+    let group = HostedGroup::spawn("exec sleep 30");
+    let bound = live_row(&hub.pool, group.record.clone()).await?;
     let host = Arc::new(FakeHost::silent());
     let terminal = port(&hub.pool, &host, Arc::new(System));
 
@@ -698,17 +751,17 @@ async fn a_silent_host_stops_a_proven_group_with_sigterm() -> Result<()> {
         terminal.stop(Some(&bound), DEADLINE).await,
         Ok(Held::Attempt(StopOutcome::Confirmed))
     );
-    assert!(!member_alive(group.pgid()));
+    assert!(!member_alive(group.pgid));
     Ok(())
 }
 
 /// Row 6: a group that lives through SIGTERM is `Uncertain`; the next call, with the same
-/// identity, sends SIGKILL and is `Confirmed`.
+/// identity, sends SIGKILL and is `Confirmed` once the leader's parent reaps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_group_that_lives_through_sigterm_is_killed_on_the_next_call() -> Result<()> {
     let hub = hub().await?;
-    let group = OwnGroup::spawn(IGNORES_TERM);
-    let bound = live_row(&hub.pool, group.record()).await?;
+    let group = HostedGroup::spawn(IGNORES_TERM);
+    let bound = live_row(&hub.pool, group.record.clone()).await?;
     let host = Arc::new(FakeHost::silent());
     let terminal = port(&hub.pool, &host, Arc::new(System));
 
@@ -717,14 +770,14 @@ async fn a_group_that_lives_through_sigterm_is_killed_on_the_next_call() -> Resu
         Ok(Held::Attempt(StopOutcome::Uncertain))
     );
     assert!(
-        member_alive(group.pgid()),
+        member_alive(group.pgid),
         "SIGTERM is ignored, no SIGKILL yet"
     );
     assert_eq!(
         terminal.stop(Some(&bound), DEADLINE).await,
         Ok(Held::Attempt(StopOutcome::Confirmed))
     );
-    assert!(!member_alive(group.pgid()));
+    assert!(!member_alive(group.pgid));
     Ok(())
 }
 
