@@ -11,6 +11,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings, Transaction};
 use gobby_core::write_fence::WriteFence;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::processor::Processor;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -34,6 +35,10 @@ const TASK: &str = "5e5d0000-0000-4000-8000-000000000008";
 const FENCE: &str = "end-lane";
 const EPIC: &str = "_agent_workspace_epic_dir";
 const LINK_WAIT: Duration = Duration::from_secs(10);
+
+mod completion;
+mod decision;
+mod settle;
 
 /// A ledger the graceful settle never reaches: it only types the receipt owner.
 struct NoLedger;
@@ -208,11 +213,28 @@ impl Fixture {
         ended: Ended<'_>,
         receipts: Option<&ShellReceiptOwner<NoLedger>>,
     ) -> anyhow::Result<()> {
+        let processor = self.lanes.processor().context("the end lane's processor")?;
+        self.drive(ended, receipts, processor, false).await
+    }
+
+    /// Ends the session as the child of the admitted run RUN, over `processor`: the lane's own
+    /// processor has no worker in tests, so no pass could read the transcript.
+    async fn end_admitted(&self, ended: Ended<'_>, processor: &Processor) -> anyhow::Result<()> {
+        self.drive(ended, None, processor, true).await
+    }
+
+    async fn drive(
+        &self,
+        ended: Ended<'_>,
+        receipts: Option<&ShellReceiptOwner<NoLedger>>,
+        processor: &Processor,
+        has_admitted_run: bool,
+    ) -> anyhow::Result<()> {
         let status: StatusSink = Arc::new(|_| {});
         let ports = NativeEnd {
             pool: &self.pool,
             status: &status,
-            processor: self.lanes.processor().context("the end lane's processor")?,
+            processor,
             services: self.lanes.end_services(),
             receipts,
             binding: Some((
@@ -231,7 +253,7 @@ impl Fixture {
                     live_cli: false,
                     hub_local: true,
                     spawned: ended.spawned,
-                    has_admitted_run: false,
+                    has_admitted_run,
                 },
             )),
         };
@@ -559,6 +581,75 @@ fn session_end_links_the_commits_made_since_it_started() -> anyhow::Result<()> {
         .await
         .context("the tagged commit was never linked")??;
         assert_eq!(linked.as_array().map(Vec::len), Some(1));
+        Ok(())
+    })
+}
+
+/// Static E2. Two commits name the task; the older one predates the session.
+#[test]
+fn session_end_links_no_commit_older_than_the_session() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let root = fixture.homes.user_home.join("checkout");
+        std::fs::create_dir_all(&root)?;
+        let old = format!(
+            "{} +0000",
+            (OffsetDateTime::now_utc() - Duration::from_secs(7_200)).unix_timestamp()
+        );
+        let git = |args: &[&str]| -> anyhow::Result<String> {
+            let output = std::process::Command::new("/usr/bin/git")
+                .args(args)
+                .current_dir(&root)
+                .env_clear()
+                .envs([
+                    ("PATH", "/usr/bin:/bin"),
+                    ("GIT_CONFIG_NOSYSTEM", "1"),
+                    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                    ("GIT_AUTHOR_NAME", "Fixture"),
+                    ("GIT_AUTHOR_EMAIL", "fixture@example.invalid"),
+                    ("GIT_AUTHOR_DATE", old.as_str()),
+                    ("GIT_COMMITTER_NAME", "Fixture"),
+                    ("GIT_COMMITTER_EMAIL", "fixture@example.invalid"),
+                    ("GIT_COMMITTER_DATE", old.as_str()),
+                ])
+                .output()?;
+            anyhow::ensure!(output.status.success(), "fixture git {args:?} failed");
+            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+        };
+        git(&["init", "-q", "-b", "trunk"])?;
+        git(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "[end-lane-fixture-#7] before the session",
+        ])?;
+        let before = git(&["rev-parse", "HEAD"])?;
+        tagged_repo(&root)?;
+        let during = git(&["rev-parse", "HEAD"])?;
+        anyhow::ensure!(before != during, "the fixture needs two commits");
+        register_checkout(&fixture, &root).await?;
+        fixture.seed_task(json!([])).await?;
+        fixture
+            .end(Ended {
+                cwd: Some(&root),
+                ..Ended::new("exit")
+            })
+            .await?;
+        tokio::time::timeout(LINK_WAIT, async {
+            while fixture.commits().await? == json!([]) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("the session's own commit was never linked")??;
+        // Each commit is its own write, so give an older one time to follow.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let linked = fixture.commits().await?;
+        let linked = linked.as_array().context("the linked commits")?;
+        assert_eq!(linked.len(), 1, "{linked:?}");
+        let sha = linked[0].as_str().context("a linked commit")?;
+        assert!(during.starts_with(sha), "{sha} is not the session's commit");
         Ok(())
     })
 }
