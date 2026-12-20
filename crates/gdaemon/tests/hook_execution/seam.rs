@@ -347,6 +347,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
             "preparation",
             "project_reads",
             "prompt",
+            "queued_calls",
             "rule_driver",
             "session_end",
             "session_start",
