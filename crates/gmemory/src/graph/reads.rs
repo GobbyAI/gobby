@@ -34,6 +34,8 @@ pub(crate) enum ReadError {
     Unreachable(GraphQueryError),
     /// A reachable graph store failed the read.
     Failed(GraphQueryError),
+    /// The database lookup of the entities' active memories failed.
+    Backing,
 }
 
 impl From<GraphQueryError> for ReadError {
@@ -229,15 +231,21 @@ async fn visualize(
         Ok((graph, backing, project_id))
     })
     .await?;
+    // No caller sees entities whose active backing could not be checked: the memory store
+    // decides visibility. Python serves the unfiltered graph here; Rust refuses instead.
     match backing {
         Ok(backing) => {
             if let Err(error) =
                 filter_active(store, project_id.as_deref(), &mut graph, &backing).await
             {
                 log::warn!("Active backing lookup failed for memory graph: {error}");
+                return Err(ReadError::Backing);
             }
         }
-        Err(_) => log::warn!("Graph backing lookup failed for memory graph"),
+        Err(failure) => {
+            log::warn!("Graph backing lookup failed for memory graph");
+            return Err(failure.into());
+        }
     }
     Ok(json!({"entities": graph.entities, "relationships": graph.relationships}))
 }

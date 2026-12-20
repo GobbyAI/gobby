@@ -89,6 +89,15 @@ no project: it reports the one job and checks only `job_id`.
 The common door check still refuses a managed browser's foreign or empty selector with 403
 `Browser project mismatch`, as it does for the record reads.
 
+Named difference, Rust stricter: when the active-memory lookup fails, entities and neighbors
+answer every caller the fixed 500 (`Entity graph lookup failed`, `Entity neighbor lookup
+failed`). When the graph's backing query fails, they answer as for any graph-store failure:
+502 `FalkorDB unreachable`, otherwise that fixed 500. Python logs and serves the unfiltered graph with 200
+(`src/gobby/memory/services/knowledge_graph/reader.py`,
+`_filter_graph_by_active_memories`), which can show entities backed only by hidden or
+missing memories. The memory store decides visibility, so Rust refuses instead (COORD
+ruling on GREEN 5207).
+
 | Caller | Graph, entities, neighbors | Counts, rebuild status |
 | --- | --- | --- |
 | API key, operator, ordinary or managed browser cookie | served | served |
