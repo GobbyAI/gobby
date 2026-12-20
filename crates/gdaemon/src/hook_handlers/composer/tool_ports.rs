@@ -112,6 +112,14 @@ impl<B, L> NativeTools<'_, B, L> {
             .clone_from(&self.admission.execution_id);
         event
     }
+
+    /// The door-assigned tool call id that keys replay-idempotent writes; never a payload value.
+    fn call_id(&self) -> Option<&str> {
+        self.admission
+            .execution_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+    }
 }
 
 impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPorts
@@ -142,7 +150,9 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
         Box::pin(async move {
             self.admitted(session).await?;
             gobby_sessions::inherited_tty_subagent::count_inherited_tty_subagent(
-                self.pool, session, None,
+                self.pool,
+                session,
+                self.call_id(),
             )
             .await
             .map_err(|_| unavailable())?;
@@ -228,7 +238,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
                 session,
                 tool,
                 &json!({"tool_input": input}),
-                None,
+                self.call_id(),
             )
             .await;
             Ok(())
@@ -378,7 +388,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         session: &str,
     ) -> Result<(), HandlerError> {
         let owner = self.after_owner(session).await?;
-        track_tool_outcome(self.pool, owner.session, event)
+        track_tool_outcome(self.pool, owner.session, &self.correlated(event))
             .await
             .map_err(|_| unavailable())?;
         Ok(())
@@ -391,7 +401,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
                 owner.session,
                 tool,
                 &json!(&event.data),
-                None,
+                self.call_id(),
             )
             .await;
         }

@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::DomainError;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde::Deserialize;
 use serde::de::value::{Error as DecodeError, StrDeserializer};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 #[path = "progress_classify.rs"]
@@ -84,47 +85,80 @@ impl ProgressEvent {
     }
 }
 
+/// Record `event` for `session_id`. With a tool `call_id` the event is recorded once per call
+/// id and progress type: a replay writes nothing, leaves the passive-wait streak alone, and
+/// returns the stored row's `recorded_at`. Without one it records as Python does.
+///
+/// The check and the insert are one transaction under `PASSIVE_WAITS`, which serializes the
+/// daemon's writers; a second concurrent writer on the hub would void the once-only guarantee.
 pub async fn record_event(
     pool: &Pool,
     session_id: Uuid,
-    _call_id: Option<&str>,
+    call_id: Option<&str>,
     mut event: ProgressEvent,
 ) -> Result<ProgressEvent, DomainError> {
     let mut streaks = PASSIVE_WAITS.lock().await;
+    let call_id = call_id.filter(|id| !id.is_empty());
+    if let Some(id) = call_id {
+        event.details["call_id"] = json!(id);
+    }
     let passive = event.is_passive_wait();
     let completed = event.kind != ProgressKind::ToolStarted;
-    let streak = if passive {
-        let count = streaks.get(&session_id).copied().unwrap_or_default() + u64::from(completed);
-        event.details["consecutive_passive_waits"] = json!(count);
-        Some(count)
-    } else {
-        None
-    };
-
-    let details = match event.details.as_object() {
+    let streak = passive
+        .then(|| streaks.get(&session_id).copied().unwrap_or_default() + u64::from(completed));
+    let mut stored = event.details.clone();
+    if let Some(count) = streak {
+        stored["consecutive_passive_waits"] = json!(count);
+    }
+    let details = match stored.as_object() {
         Some(fields) if fields.is_empty() => None,
-        _ => Some(event.details.to_string()),
+        _ => Some(stored.to_string()),
     };
-    let row = pool
+    // The stored details carry the id JSON-encoded; LIKE only prefilters, the parse decides.
+    let pattern = call_id.map(|id| format!("%{}%", like_escape(&json!(id).to_string())));
+
+    let (row, inserted) = pool
         .transaction(None, async |txn| {
-            txn.query_one(
-                "INSERT INTO loop_progress
-                 (session_id, progress_type, tool_name, details, recorded_at, is_high_value)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING recorded_at",
-                &[
-                    &session_id,
-                    &event.kind.as_str(),
-                    &event.tool_name,
-                    &details,
-                    &event.recorded_at,
-                    &event.kind.is_high_value(),
-                ],
-            )
-            .await
+            if let (Some(id), Some(pattern)) = (call_id, &pattern) {
+                let candidates = txn
+                    .query(
+                        "SELECT details, recorded_at FROM loop_progress
+                         WHERE session_id = $1 AND progress_type = $2
+                           AND details LIKE $3 ESCAPE '\\'",
+                        &[&session_id, &event.kind.as_str(), pattern],
+                    )
+                    .await?;
+                if let Some(row) = candidates
+                    .into_iter()
+                    .find(|row| stored_call_id(row).as_deref() == Some(id))
+                {
+                    return Ok((row, false));
+                }
+            }
+            let row = txn
+                .query_one(
+                    "INSERT INTO loop_progress
+                     (session_id, progress_type, tool_name, details, recorded_at, is_high_value)
+                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING recorded_at",
+                    &[
+                        &session_id,
+                        &event.kind.as_str(),
+                        &event.tool_name,
+                        &details,
+                        &event.recorded_at,
+                        &event.kind.is_high_value(),
+                    ],
+                )
+                .await?;
+            Ok::<_, TransactionError>((row, true))
         })
         .await
         .map_err(DomainError::internal)?;
     event.recorded_at = row.try_get("recorded_at").map_err(DomainError::internal)?;
+    if !inserted {
+        return Ok(event);
+    }
+    event.details = stored;
 
     match streak {
         Some(count) if completed => {
@@ -136,6 +170,30 @@ pub async fn record_event(
         Some(_) => {}
     }
     Ok(event)
+}
+
+/// Escape `\`, `%` and `_` for a LIKE pattern with `ESCAPE '\'`.
+fn like_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+/// The `call_id` string a stored row's JSON details carry; other details carry none.
+fn stored_call_id(row: &Row) -> Option<String> {
+    let details: Option<&str> = row.try_get("details").ok()?;
+    match serde_json::from_str::<Value>(details?).ok()? {
+        Value::Object(mut fields) => match fields.remove("call_id")? {
+            Value::String(id) => Some(id),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub async fn recent_events(

@@ -12,6 +12,7 @@ pub mod clear_lineage;
 pub mod compact_continuation;
 pub mod composer;
 pub mod context_reuse;
+pub mod counted_calls;
 pub mod detail;
 pub mod end_status;
 pub mod events;
