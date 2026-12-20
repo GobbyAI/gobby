@@ -477,8 +477,15 @@ fn invalid(items: Vec<Value>) -> (StatusCode, Value) {
 
 #[tokio::test]
 async fn malformed_record_queries_are_claimed() {
-    let family = MemoryFamily::record_fixture();
+    let db = database(true).await;
+    let family = seeded_family(&db).await;
     let family: &dyn RouteFamily<()> = &family;
+    // Setup control: the started family claims a well-formed record read.
+    assert!(family.claims(&request(
+        &Method::GET,
+        "/api/memories?limit=1",
+        Some(operator())
+    )));
     for path in [
         "/api/memories?limit=abc".to_owned(),
         "/api/memories/search".into(),
@@ -606,7 +613,9 @@ async fn out_of_range_record_ints_answer_500() {
     assert_eq!(
         super::writes::memory_rows(&db).await,
         rows,
-        "no read reached the store"
+        // A read changes no row, so this pins no mutation only; parse-before-store is a
+        // GREEN source check.
+        "no stored row changed"
     );
 }
 

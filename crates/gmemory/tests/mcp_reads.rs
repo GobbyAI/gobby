@@ -395,28 +395,35 @@ async fn list_and_search_without_project_use_personal() {
     RouteFamily::<()>::start(&family, &context(pool(db.url())))
         .await
         .unwrap();
+    // Every tool and context outcome is collected first, so one failing case hides no other.
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
     for (tool, arguments) in [
         ("list_memories", json!({})),
         ("search_memories", json!({"query": "Fallback marker"})),
     ] {
         let personal = family
             .read_tool_fixture(tool, Some(PERSONAL), arguments.clone())
-            .await
-            .expect("an answer for the personal project");
-        assert_eq!(ids(&personal), [PERSONAL_ROW], "{tool}: {personal}");
-        for project in [None, Some("")] {
-            assert_eq!(
-                family
-                    .read_tool_fixture(tool, project, arguments.clone())
-                    .await,
-                Some(personal.clone()),
-                "{tool} with context project {project:?} reads the personal project"
-            );
+            .await;
+        let personal_ids = personal.as_ref().map(ids);
+        actual.push((tool, "Some(PERSONAL) ids", json!(personal_ids)));
+        expected.push((tool, "Some(PERSONAL) ids", json!([PERSONAL_ROW])));
+        for (context, project) in [("None", None), ("Some(\"\")", Some(""))] {
+            let reply = family
+                .read_tool_fixture(tool, project, arguments.clone())
+                .await;
+            actual.push((tool, context, json!(reply)));
+            expected.push((tool, context, json!(personal)));
         }
         let elsewhere = family
             .read_tool_fixture(tool, Some(LIST_PROJECT), arguments.clone())
-            .await
-            .expect("an answer for the named project");
-        assert_eq!(ids(&elsewhere), [ELSEWHERE_ROW], "{tool}: {elsewhere}");
+            .await;
+        actual.push((
+            tool,
+            "Some(LIST_PROJECT) ids",
+            json!(elsewhere.as_ref().map(ids)),
+        ));
+        expected.push((tool, "Some(LIST_PROJECT) ids", json!([ELSEWHERE_ROW])));
     }
+    assert_eq!(actual, expected);
 }
