@@ -224,9 +224,14 @@ impl HookExecution {
             Some(lanes) => lanes,
             None => {
                 let handles = self.context.extension::<LaneHandles>()?;
-                return Some(self.door.get_or_init(|| DoorLanes {
-                    lanes: Arc::new(Lanes::build(LaneHandles::clone(&handles), None)),
-                    manager: HookManager::default(),
+                return Some(self.door.get_or_init(|| {
+                    DoorLanes {
+                        lanes: Arc::new(
+                            Lanes::build(LaneHandles::clone(&handles), None)
+                                .announcing_labels(self.context.extension()),
+                        ),
+                        manager: HookManager::default(),
+                    }
                 }));
             }
         };

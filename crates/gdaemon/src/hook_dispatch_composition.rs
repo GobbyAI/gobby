@@ -35,6 +35,7 @@ use gobby_ingress::{
 };
 use gobby_sessions::{
     hook_rows::{HookList, HookRows},
+    ports::AutomaticTerminalRepair,
     processor::Processor,
     refs::{SessionReference, resolve_session_ref, resolve_session_ref_in_project},
 };
@@ -102,6 +103,8 @@ pub struct LaneHookOwners<'a> {
     pub activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
     /// The configured, confined transcript folders a stored transcript must open inside.
     pub transcript_folders: &'a gobby_sessions::transcripts::paths::TranscriptFolders,
+    /// The repair a Codex terminal hook runs on its saved native seat.
+    pub automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
 }
 
 /// Everything a dispatch attaches to its preparation owner.
@@ -125,6 +128,7 @@ impl HookDispatchComposition<'_> {
                 processor: Some(owners.processor),
                 activity_pulse: owners.activity_pulse,
                 transcript_folders: owners.transcript_folders,
+                automatic_terminal_repair: None,
             },
             native_bindings: Some(owners.native_bindings),
             #[cfg(test)]
@@ -230,6 +234,9 @@ impl HookDispatchComposition<'_> {
                     .with_machine_ingress();
                 if let Some(processor) = attached.owners.processor {
                     owner = owner.with_processor(processor);
+                }
+                if let Some(repair) = attached.owners.automatic_terminal_repair {
+                    owner = owner.with_automatic_terminal_repair(repair);
                 }
                 if let Some(reads) = attached.native_bindings {
                     owner = owner.with_native_binding_reconciliation(reads);
