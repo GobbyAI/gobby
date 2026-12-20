@@ -599,6 +599,7 @@ impl Lanes {
                 .filter(|_| matches!(scope, EpochScope::Local)),
             activity_pulse: &self.handles.activity,
             transcript_folders: &folders,
+            automatic_terminal_repair: Some(self.terminal_repair.get()),
         };
         let mut carried = StagedEffects::default();
         let response = composition

@@ -35,7 +35,9 @@ use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::AutomaticTerminalRepair;
 use gobby_sessions::processor::Processor;
+use gobby_sessions::status_sink_from;
 use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_terminals::WorkspaceRead;
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_workflows::event::{HookEvent, HookResponse, TurnDisposition, WaitKind, WaitResolution};
 use serde_json::{Map, Value};
@@ -57,6 +59,7 @@ use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::NativeToolsSlot;
+use crate::native_seat_repair::{NativeSeatRepair, SystemProbe};
 use crate::websocket::broker::BroadcastBroker;
 
 mod agent;
@@ -452,6 +455,7 @@ pub struct Lanes {
     compaction: Arc<dyn CompactionPart>,
     stop_runtime: Option<Arc<StopRuntime>>,
     receipt_inbox: Option<PathBuf>,
+    terminal_repair: TerminalRepair,
     worktree: WorktreeLane,
 }
 
@@ -529,6 +533,10 @@ impl Lanes {
             receipt_inbox: swap
                 .and_then(LaneOverrides::receipt_inbox)
                 .or_else(|| stop::receipt_inbox(&handles)),
+            terminal_repair: TerminalRepair::bind(
+                &handles,
+                swap.and_then(LaneOverrides::terminal_repair),
+            ),
             turns,
             worker_handoff,
             worktree,
@@ -652,5 +660,99 @@ impl Lanes {
 
     pub fn worktree(&self) -> &WorktreeLane {
         &self.worktree
+    }
+
+    /// The native terminal repair announces the pane labels its rebinds clear through
+    /// `workspaces`; an overridden repair is kept as it is. Without a reader a rebind still
+    /// clears the label and announces nothing.
+    pub(crate) fn announcing_labels(mut self, workspaces: Option<Arc<WorkspaceRead>>) -> Self {
+        if let Some(workspaces) = workspaces {
+            self.terminal_repair = self.terminal_repair.announcing_labels(workspaces);
+        }
+        self
+    }
+}
+
+/// The automatic terminal repair a Codex terminal hook runs: the terminal domain's native seat
+/// repair, or the one a test seam put in its place.
+enum TerminalRepair {
+    Native(NativeSeatRepair),
+    Override(Arc<dyn AutomaticTerminalRepair>),
+}
+
+impl TerminalRepair {
+    /// The override, or else the native seat repair over serve's handles.
+    fn bind(handles: &LaneHandles, swap: Option<Arc<dyn AutomaticTerminalRepair>>) -> Self {
+        match swap {
+            Some(repair) => Self::Override(repair),
+            None => Self::Native(NativeSeatRepair::new(
+                Arc::clone(&handles.pool),
+                handles.hub,
+                status_sink_from(
+                    Arc::clone(&handles.publisher),
+                    Some(Arc::clone(&handles.status)),
+                    Some(Arc::clone(&handles.activity)),
+                ),
+                Arc::new(SystemProbe),
+            )),
+        }
+    }
+
+    fn announcing_labels(self, workspaces: Arc<WorkspaceRead>) -> Self {
+        match self {
+            Self::Native(repair) => Self::Native(repair.announcing_labels(workspaces)),
+            kept @ Self::Override(_) => kept,
+        }
+    }
+
+    fn get(&self) -> &dyn AutomaticTerminalRepair {
+        match self {
+            Self::Native(repair) => repair,
+            Self::Override(repair) => &**repair,
+        }
+    }
+}
+
+#[cfg(test)]
+mod terminal_repair_tests {
+    use gobby_core::domain_error::DomainError;
+    use gobby_terminals::{
+        WorkspaceEventScope, WorkspaceOpError, WorkspaceReadPorts, WorkspaceReadSelection,
+        WorkspaceReadSnapshot,
+    };
+
+    use super::*;
+
+    struct Untouched;
+
+    impl AutomaticTerminalRepair for Untouched {
+        fn repair<'a>(&'a self, _: &'a SessionRow) -> BoxFut<'a, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct NoPorts;
+
+    impl WorkspaceReadPorts for NoPorts {
+        fn publish(&self, _: &str, _: WorkspaceEventScope<'_>, _: Value) {}
+
+        fn read(
+            &self,
+            _: WorkspaceReadSelection,
+            _: bool,
+        ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
+            panic!("binding the label reader reads nothing")
+        }
+    }
+
+    #[test]
+    fn announcing_labels_keeps_an_override() {
+        let swap: Arc<dyn AutomaticTerminalRepair> = Arc::new(Untouched);
+        let repair = TerminalRepair::Override(Arc::clone(&swap))
+            .announcing_labels(Arc::new(WorkspaceRead::new(Arc::new(NoPorts))));
+        let TerminalRepair::Override(kept) = repair else {
+            panic!("the override is replaced");
+        };
+        assert!(Arc::ptr_eq(&kept, &swap));
     }
 }

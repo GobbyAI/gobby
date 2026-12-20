@@ -9,11 +9,16 @@ use gobby_core::process_identity::table::{EnvironmentMatch, TerminalFacts};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_sessions::hook_rows::HookRows;
 use gobby_terminals::native_seat::{ProbeError, SEAT_KEYS};
+use gobby_terminals::{
+    WorkspaceEventScope, WorkspaceOpError, WorkspaceReadPorts, WorkspaceReadSelection,
+    WorkspaceReadSnapshot,
+};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{
     check_test_hub, database_url_for_tests, database_url_with_env,
 };
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
 
 use super::*;
 
@@ -29,6 +34,9 @@ const AGENT_RUN: Uuid = Uuid::from_u128(9);
 const HOLDER: Uuid = Uuid::from_u128(10);
 const COMPETITOR: Uuid = Uuid::from_u128(11);
 const ABSENT_TERMINAL: Uuid = Uuid::from_u128(12);
+const WORKSPACE: Uuid = Uuid::from_u128(13);
+const TAB: Uuid = Uuid::from_u128(14);
+const PANE: Uuid = Uuid::from_u128(15);
 
 const CLI: u32 = 100;
 const SHELL: u32 = 50;
@@ -702,6 +710,71 @@ fn repair_respects_holder() -> anyhow::Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Records each pane the label announcement asks for; it reads no row, so nothing publishes.
+struct AnnouncedPanes(mpsc::UnboundedSender<Uuid>);
+
+impl WorkspaceReadPorts for AnnouncedPanes {
+    fn publish(&self, _: &str, _: WorkspaceEventScope<'_>, _: Value) {}
+
+    fn read(
+        &self,
+        _: WorkspaceReadSelection,
+        _: bool,
+    ) -> BoxFut<'_, Result<WorkspaceReadSnapshot, WorkspaceOpError>> {
+        panic!("a label announcement reads no snapshot")
+    }
+
+    fn pane(&self, pane: Uuid) -> BoxFut<'_, Result<Option<(String, Value)>, WorkspaceOpError>> {
+        self.0
+            .send(pane)
+            .expect("the test reads every announcement");
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// A rebind away from an expired holder clears the label on the holder's pane and announces
+/// that pane once, after the commit (`storage/terminals.py:468`). A repair that finds the
+/// seat already bound clears nothing and announces nothing.
+#[test]
+fn repair_rebind_announces_the_holders_cleared_label() -> anyhow::Result<()> {
+    let setup = format!(
+        "{}
+         INSERT INTO workspaces (id, machine_id, ref, name)
+           VALUES ('{WORKSPACE}', '{MACHINE}', 0, 'labels');
+         INSERT INTO workspace_tabs (id, workspace_id, ref, project_id, position, layout)
+           VALUES ('{TAB}', '{WORKSPACE}', 0, '{PROJECT}', 0,
+                   '{{\"kind\": \"pane\", \"pane_id\": \"{PANE}\"}}'::jsonb);
+         INSERT INTO workspace_panes (id, tab_id, ref, terminal_id, owns_terminal, label)
+           VALUES ('{PANE}', '{TAB}', 0, '{TERMINAL}', true, 'holder label');",
+        holder("expired")
+    );
+    with_fixture(&setup, async |fixture| {
+        let (asked, mut announced) = mpsc::unbounded_channel();
+        let repair = fixture
+            .repair()
+            .announcing_labels(Arc::new(WorkspaceRead::new(Arc::new(AnnouncedPanes(
+                asked,
+            )))));
+        let session = fixture.session().await?;
+        assert_eq!(repair.outcome(&session).await?, bound(Some(HOLDER)));
+        let first = tokio::time::timeout(Duration::from_secs(5), announced.recv()).await;
+        assert_eq!(
+            first.ok().flatten(),
+            Some(PANE),
+            "the rebind announces the pane whose label it cleared"
+        );
+
+        let session = fixture.session().await?;
+        repair.outcome(&session).await?;
+        tokio::task::yield_now().await;
+        assert!(
+            announced.try_recv().is_err(),
+            "a seat already bound clears no label"
+        );
+        Ok(())
+    })
 }
 
 #[test]
