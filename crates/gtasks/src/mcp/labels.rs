@@ -95,7 +95,7 @@ async fn change(
     let action = if add { "add_label" } else { "remove_label" };
     let reference = reference.ok_or_else(|| raised("task_id is required"))?;
     let label = label.ok_or_else(|| raised("label is required"))?;
-    let session = caller(&context, action)?;
+    let session = caller(&pool, &context, action).await?;
     let (task_id, row) = {
         let client = pool.get().await.map_err(pool_failure)?;
         let id = match scope::task_id(&client, &context, reference, None).await? {

@@ -110,9 +110,17 @@ impl StartAdmissionPorts for NativeStartAdmission<'_> {
                         })
                         .await
                 }
-                StartLookup::AcrossProjects(external_id) => {
+                StartLookup::AcrossProjects {
+                    external_id,
+                    machine,
+                } => {
                     self.rows
-                        .find_by_external_id_any_project(external_id, source, Some("terminal"))
+                        .find_by_external_id_any_project(
+                            external_id,
+                            source,
+                            Some("terminal"),
+                            machine,
+                        )
                         .await
                 }
             }

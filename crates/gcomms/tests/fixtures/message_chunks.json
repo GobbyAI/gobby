@@ -1,0 +1,219 @@
+[
+  {
+    "content": "",
+    "limit": 5,
+    "chunks": [
+      ""
+    ]
+  },
+  {
+    "content": "short",
+    "limit": 5,
+    "chunks": [
+      "short"
+    ]
+  },
+  {
+    "content": "exactly ten",
+    "limit": 11,
+    "chunks": [
+      "exactly ten"
+    ]
+  },
+  {
+    "content": "hello world",
+    "limit": 5,
+    "chunks": [
+      "hello",
+      "world"
+    ]
+  },
+  {
+    "content": "hello world",
+    "limit": 6,
+    "chunks": [
+      "hello",
+      "world"
+    ]
+  },
+  {
+    "content": "hello world",
+    "limit": 8,
+    "chunks": [
+      "hello",
+      "world"
+    ]
+  },
+  {
+    "content": "one two three four five",
+    "limit": 9,
+    "chunks": [
+      "one two",
+      "three",
+      "four five"
+    ]
+  },
+  {
+    "content": "abcdefghijkl",
+    "limit": 5,
+    "chunks": [
+      "abcde",
+      "fghij",
+      "kl"
+    ]
+  },
+  {
+    "content": "ab cdefghijkl mn",
+    "limit": 5,
+    "chunks": [
+      "ab",
+      "cdefg",
+      "hijkl",
+      "mn"
+    ]
+  },
+  {
+    "content": "      lead",
+    "limit": 4,
+    "chunks": [
+      "    ",
+      "  le",
+      "ad"
+    ]
+  },
+  {
+    "content": "          ",
+    "limit": 4,
+    "chunks": [
+      "    ",
+      "    ",
+      "  "
+    ]
+  },
+  {
+    "content": "word          word",
+    "limit": 6,
+    "chunks": [
+      "word",
+      "word"
+    ]
+  },
+  {
+    "content": "tail        ",
+    "limit": 5,
+    "chunks": [
+      "tail"
+    ]
+  },
+  {
+    "content": "line one\nline two\nline three",
+    "limit": 10,
+    "chunks": [
+      "line",
+      "one\nline",
+      "two\nline",
+      "three"
+    ]
+  },
+  {
+    "content": "tab\there and\tthere",
+    "limit": 8,
+    "chunks": [
+      "tab\there",
+      "and\tther",
+      "e"
+    ]
+  },
+  {
+    "content": "a\u001c\u001c bcd efg",
+    "limit": 4,
+    "chunks": [
+      "a",
+      "bcd",
+      "efg"
+    ]
+  },
+  {
+    "content": "abc\u001f def",
+    "limit": 4,
+    "chunks": [
+      "abc",
+      "def"
+    ]
+  },
+  {
+    "content": "no\u00a0break space here",
+    "limit": 9,
+    "chunks": [
+      "no\u00a0break",
+      "space",
+      "here"
+    ]
+  },
+  {
+    "content": "wide\u3000space text",
+    "limit": 6,
+    "chunks": [
+      "wide\u3000s",
+      "pace",
+      "text"
+    ]
+  },
+  {
+    "content": "zero\u200bwidth text here",
+    "limit": 6,
+    "chunks": [
+      "zero\u200bw",
+      "idth",
+      "text",
+      "here"
+    ]
+  },
+  {
+    "content": "\ud83d\ude00\ud83d\ude01\ud83d\ude02\ud83d\ude03 \ud83d\ude04\ud83d\ude05",
+    "limit": 3,
+    "chunks": [
+      "\ud83d\ude00\ud83d\ude01\ud83d\ude02",
+      "\ud83d\ude03",
+      "\ud83d\ude04\ud83d\ude05"
+    ]
+  },
+  {
+    "content": "\u00e9\u00e8\u00ea \u00eb\u00e0\u00e2\u00e4 \u00fc",
+    "limit": 4,
+    "chunks": [
+      "\u00e9\u00e8\u00ea",
+      "\u00eb\u00e0\u00e2\u00e4",
+      "\u00fc"
+    ]
+  },
+  {
+    "content": "e\u0301e\u0301e\u0301 x",
+    "limit": 3,
+    "chunks": [
+      "e\u0301e",
+      "\u0301e\u0301",
+      "x"
+    ]
+  },
+  {
+    "content": "a b c d e f",
+    "limit": 1,
+    "chunks": [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "f"
+    ]
+  },
+  {
+    "content": "a  b",
+    "limit": 1,
+    "chunks": [
+      "a",
+      "b"
+    ]
+  }
+]

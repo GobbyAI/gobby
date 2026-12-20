@@ -28,8 +28,6 @@ struct ProcGroupMember {
     comm: String,
 }
 
-pub fn raise_server_nofile_limit() {}
-
 #[cfg(test)]
 pub(crate) fn should_draw_host_cursor_by_default() -> bool {
     running_inside_wsl()

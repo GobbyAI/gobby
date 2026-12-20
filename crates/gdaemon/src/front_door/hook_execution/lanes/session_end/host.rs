@@ -20,7 +20,7 @@ use gobby_agents::turn::{Cursor, TurnDisposition, TurnEvidence, current_turn};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::{ConfigEpoch, FramePublisher};
 use gobby_core::json::Json;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::hook_rows::HookRows;
@@ -98,16 +98,16 @@ impl<C> EndProcessorHost<C> {
     /// `session_manager.touch`: refreshes `updated_at` and nothing else.
     async fn touch(&self, session_id: Uuid) -> Result<(), DomainError> {
         self.pool
-            .get()
+            .transaction(None, async |txn| {
+                txn.execute(
+                    "UPDATE sessions SET updated_at = now() WHERE id = $1",
+                    &[&session_id],
+                )
+                .await?;
+                Ok::<_, TransactionError>(())
+            })
             .await
-            .map_err(DomainError::internal)?
-            .execute(
-                "UPDATE sessions SET updated_at = now() WHERE id = $1",
-                &[&session_id],
-            )
-            .await
-            .map_err(DomainError::internal)?;
-        Ok(())
+            .map_err(DomainError::internal)
     }
 
     /// Python's `reduce_transcript_interrupt`: ends the current turn as user-interrupted.

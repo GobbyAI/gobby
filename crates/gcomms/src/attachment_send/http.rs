@@ -71,20 +71,24 @@ const ESCAPED_BYTE: u64 = 6;
 const ENVELOPE_ALLOWANCE: u64 = 1024 * 1024;
 
 /// The most body bytes read under a content cap of `cap`, so content within the cap fits
-/// however JSON escapes it.
+/// however UTF-8 JSON escapes it. A heavily escaped UTF-16 or UTF-32 body can pass the limit
+/// although its content is within the cap.
 fn read_limit(cap: u64) -> u64 {
     cap.saturating_mul(ESCAPED_BYTE)
         .saturating_add(ENVELOPE_ALLOWANCE)
 }
 
+/// FastAPI's 400 detail for a body that could not be read.
+pub(crate) const UNREADABLE_BODY: &str = "There was an error parsing the body";
+
 /// Why a body was not read whole.
-enum ReadFailure {
+pub(crate) enum ReadFailure {
     OverLimit,
     Broken,
 }
 
 /// The whole of `body`, unless it passes `limit` bytes or its read fails.
-async fn read_limited(mut body: Body, limit: u64) -> Result<Vec<u8>, ReadFailure> {
+pub(crate) async fn read_limited(mut body: Body, limit: u64) -> Result<Vec<u8>, ReadFailure> {
     let mut bytes = Vec::new();
     while let Some(frame) = poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await {
         let Ok(data) = frame.map_err(|_| ReadFailure::Broken)?.into_data() else {
@@ -164,10 +168,7 @@ async fn send_attachment(route: &AttachmentRoute, request: Request) -> Response<
         Ok(bytes) => bytes,
         Err(ReadFailure::OverLimit) => return over_cap(cap),
         Err(ReadFailure::Broken) => {
-            return detail(
-                StatusCode::BAD_REQUEST,
-                "There was an error parsing the body",
-            );
+            return detail(StatusCode::BAD_REQUEST, UNREADABLE_BODY);
         }
     };
     let body = match read_body(&bytes, json) {
@@ -247,10 +248,7 @@ fn read_body(bytes: &[u8], json: bool) -> Result<AttachmentBody, (StatusCode, Va
     }
     let value = if json {
         let Some(text) = json_text(bytes) else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                json!({"detail": "There was an error parsing the body"}),
-            ));
+            return Err((StatusCode::BAD_REQUEST, json!({"detail": UNREADABLE_BODY})));
         };
         match serde_json::from_str::<Value>(&text) {
             Ok(value) => value,
@@ -365,11 +363,11 @@ fn over_cap(cap: u64) -> Response<Body> {
     )
 }
 
-fn detail(status: StatusCode, detail: &str) -> Response<Body> {
+pub(crate) fn detail(status: StatusCode, detail: &str) -> Response<Body> {
     json_response(status, &json!({"detail": detail}))
 }
 
-fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
+pub(crate) fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
     let mut response = Response::new(Body::from(body.to_string()));
     *response.status_mut() = status;
     response

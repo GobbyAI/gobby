@@ -396,6 +396,10 @@ mod mcp_runtime;
 #[cfg(unix)]
 mod mcp_session;
 
+#[cfg(unix)]
+#[path = "mcp_session_argument.rs"]
+mod mcp_session_argument;
+
 #[path = "native_ws_transport.rs"]
 mod native_ws_transport;
 

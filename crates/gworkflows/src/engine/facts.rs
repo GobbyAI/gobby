@@ -333,6 +333,8 @@ pub(super) async fn ownership_facts(
     }
 }
 
+mod checkout_changes;
+pub use checkout_changes::{CheckoutChanges, git_changed_paths, git_conflicted_paths};
 #[cfg(test)]
 mod checkout_landing_tests;
 pub(super) mod commit_review;

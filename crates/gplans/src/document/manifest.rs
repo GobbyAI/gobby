@@ -92,6 +92,7 @@ pub struct PlanManifest {
     pub errors: Vec<PlanManifestError>,
 }
 
+/// How the manifest disagrees with the plan's sections. The strings are untrusted plan text.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlanManifestInvariantErrorKind {
     OrphanEntry {

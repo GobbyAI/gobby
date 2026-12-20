@@ -25,8 +25,9 @@ use gobby_workflows::engine::native_driver::{
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::engine::{
-    ClaimedTaskCarriers, CleanLedgerRelease, FactReads, FoundWorkAssistantRow, FoundWorkLinkedTask,
-    OwnershipReadError, PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
+    CheckoutChanges, ClaimedTaskCarriers, CleanLedgerRelease, FactReads, FoundWorkAssistantRow,
+    FoundWorkLinkedTask, OwnershipReadError, PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
+    git_changed_paths, git_conflicted_paths,
 };
 use gobby_workflows::event::{HookEventType, SessionSource};
 use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
@@ -138,6 +139,21 @@ impl FactReads for LedgerReads {
             Status::Unavailable => git_reply(128, ""),
         };
         Box::pin(async move { reply })
+    }
+
+    fn changed_paths<'a>(
+        &'a self,
+        cwd: &'a str,
+        changes: CheckoutChanges<'a>,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+        Box::pin(git_changed_paths(self, cwd, changes))
+    }
+
+    fn conflicted_paths<'a>(
+        &'a self,
+        root: &'a str,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+        Box::pin(git_conflicted_paths(self, root))
     }
 
     fn main_checkout_target<'a>(

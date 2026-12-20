@@ -1,13 +1,13 @@
 //! Delivers a failed compact handoff whose provider boundary landed late, ported from
 //! Python's `sessions/handoff_reconciliation.py` and `sessions/transcript_cursor.py`.
 
-use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::handoff_records::{FoundWork, HandoffError, insert_compact_receipt};
@@ -16,6 +16,8 @@ use crate::handoff_state::{
     lock_variables, names_attempt, release_gate, store_variables, text,
 };
 use crate::refs::python_uuid;
+use crate::transcript_service::HubTranscripts;
+use crate::transcripts::paths::TranscriptFolders;
 
 const DELIVERY_FAILURES: &str = "context_compact_handoff_delivery_failures";
 pub(crate) const NOTIFICATION: &str = "compact_notification_started_at";
@@ -44,11 +46,12 @@ pub(crate) async fn reconcile_late_compact(
     pool: &Pool,
     session_id: Uuid,
     attempt_id: &str,
+    transcripts: Option<&HubTranscripts>,
 ) -> Result<Option<Delivered>, HandoffError> {
     pool.transaction(None, async |tx| -> Result<_, HandoffError> {
         let session = tx
             .query_opt(
-                "SELECT source, transcript_path, external_id FROM sessions
+                "SELECT machine_id, source, transcript_path, external_id FROM sessions
                  WHERE id = $1 AND status = 'active' FOR UPDATE",
                 &[&session_id],
             )
@@ -56,13 +59,14 @@ pub(crate) async fn reconcile_late_compact(
         let Some(session) = session else {
             return Ok(None);
         };
-        let source: String = session.get(0);
+        let stored = StoredTranscript::from_row(&session, 0);
+        let source = stored.source.as_str();
         let Some(mut variables) = lock_variables(tx, session_id).await? else {
             return Ok(None);
         };
         let (failed, gate) = (variables.get(FAILED), variables.get(GATE));
         let code = text(gate, "error_code");
-        let legacy = gate.is_some_and(|gate| is_legacy_enter_failure(gate, &source));
+        let legacy = gate.is_some_and(|gate| is_legacy_enter_failure(gate, source));
         let flag = |name: &str| {
             gate.and_then(|gate| gate.get(name))
                 .and_then(Value::as_bool)
@@ -107,18 +111,9 @@ pub(crate) async fn reconcile_late_compact(
             LATE_WINDOW
         };
         let deadline = authored + window;
-        let transcript: Option<String> = session.get(1);
-        let external_id = session.get(2);
         let notification = (!legacy).then(|| variables.get(NOTIFICATION)).flatten();
-        let confirmed = has_compact_boundary(
-            notification,
-            &source,
-            transcript,
-            external_id,
-            authored,
-            deadline,
-        )
-        .await;
+        let confirmed =
+            has_compact_boundary(notification, stored, authored, deadline, transcripts).await;
         if !confirmed {
             return Ok(None);
         }
@@ -142,14 +137,35 @@ pub(crate) async fn reconcile_late_compact(
     .await
 }
 
-/// The same bounded provider evidence protects both late delivery and expiry.
+/// A session's stored transcript, as the compact boundary check reads it.
+pub(crate) struct StoredTranscript {
+    machine: Uuid,
+    pub(crate) source: String,
+    path: Option<String>,
+    external_id: String,
+}
+
+impl StoredTranscript {
+    /// Reads `machine_id, source, transcript_path, external_id` from `row`, from column
+    /// `first` on.
+    pub(crate) fn from_row(row: &Row, first: usize) -> Self {
+        Self {
+            machine: row.get(first),
+            source: row.get(first + 1),
+            path: row.get(first + 2),
+            external_id: row.get(first + 3),
+        }
+    }
+}
+
+/// The same bounded provider evidence protects both late delivery and expiry. A rollout is
+/// read only for a Codex row of this hub's machine, and only inside the Codex folder.
 pub(crate) async fn has_compact_boundary(
     notification: Option<&Value>,
-    source: &str,
-    transcript: Option<String>,
-    external_id: String,
+    stored: StoredTranscript,
     since: DateTime<Utc>,
     deadline: DateTime<Utc>,
+    transcripts: Option<&HubTranscripts>,
 ) -> bool {
     if notification
         .and_then(Value::as_str)
@@ -157,13 +173,27 @@ pub(crate) async fn has_compact_boundary(
     {
         return true;
     }
-    let Some(path) = transcript.filter(|path| source == "codex" && !path.is_empty()) else {
+    let StoredTranscript {
+        machine,
+        source,
+        path,
+        external_id,
+    } = stored;
+    let Some(path) = path.filter(|path| source == "codex" && !path.is_empty()) else {
+        return false;
+    };
+    let Some(folders) = transcripts
+        .filter(|transcripts| transcripts.hub == machine)
+        .map(|transcripts| transcripts.folders.clone())
+    else {
         return false;
     };
     // A reader that panics has confirmed nothing.
-    tokio::task::spawn_blocking(move || rollout_compacted(&path, &external_id, since, deadline))
-        .await
-        .unwrap_or(false)
+    tokio::task::spawn_blocking(move || {
+        rollout_compacted(&folders, &path, &external_id, since, deadline)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Whether the text is a time with an offset between the two.
@@ -172,24 +202,19 @@ fn within(boundary: &str, authored: DateTime<Utc>, deadline: DateTime<Utc>) -> b
         .is_ok_and(|boundary| authored <= boundary && boundary <= deadline)
 }
 
-/// Whether this session's own rollout file records a compact in the window.
+/// Whether this session's own rollout file, inside the Codex folder, records a compact in the
+/// window. The held open never waits on a pipe, which matters while the session's rows are
+/// locked, and admits only a regular file.
 fn rollout_compacted(
+    folders: &TranscriptFolders,
     path: &str,
     external_id: &str,
     authored: DateTime<Utc>,
     deadline: DateTime<Utc>,
 ) -> bool {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    // The session's rows are locked here, so a pipe at this path is never waited on.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let Ok(file) = options.open(expand_user(path)) else {
+    let Ok(file) = folders.open("codex", &expand_user(path)) else {
         return false;
     };
-    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return false;
-    }
     let mut lines = BufReader::new(file).split(b'\n').map_while(Result::ok);
     let owned = lines
         .next()
@@ -229,17 +254,20 @@ mod tests {
 
     #[test]
     fn a_pipe_at_the_rollout_path_is_refused_without_waiting() {
-        let path = std::env::temp_dir().join(format!("gobby-rollout-{}", Uuid::new_v4()));
+        let home = tempfile::TempDir::new().expect("home");
+        let folders = TranscriptFolders::new(home.path(), None);
+        let sessions = home.path().join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).expect("Codex folder");
+        let path = sessions.join("rollout-thread.jsonl");
         let made = Command::new("mkfifo").arg(&path).status().expect("mkfifo");
         assert!(made.success(), "mkfifo: {made}");
         let rollout = path.to_str().expect("UTF-8 path").to_owned();
         let (sender, answer) = mpsc::channel();
         std::thread::spawn(move || {
             let now = Utc::now();
-            sender.send(rollout_compacted(&rollout, "thread", now, now))
+            sender.send(rollout_compacted(&folders, &rollout, "thread", now, now))
         });
         let answered = answer.recv_timeout(Duration::from_secs(10));
-        std::fs::remove_file(&path).expect("remove the pipe");
         assert_eq!(answered, Ok(false));
     }
 }

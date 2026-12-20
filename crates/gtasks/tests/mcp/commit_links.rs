@@ -50,7 +50,7 @@ fn auto_link_ok() -> Case {
 }
 
 /// A checkout holding one of the corpus's fixed histories, left on its trunk.
-struct Checkout(PathBuf);
+pub(super) struct Checkout(pub(super) PathBuf);
 
 impl Checkout {
     /// A repository with no commit yet.
@@ -66,7 +66,7 @@ impl Checkout {
     }
 
     /// `tests/contracts/recorder_v3_git.py::build_history`.
-    fn build(history: &str) -> Result<Self> {
+    pub(super) fn build(history: &str) -> Result<Self> {
         let checkout = Self::empty()?;
         let manifest = parsed(include_str!("../../../../tests/contracts/v3/manifest.json"));
         let history = &manifest["startup"]["tasks_mcp"]["git_histories"][history];

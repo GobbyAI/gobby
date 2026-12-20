@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{HashMap, hash_map::Entry},
     path::Path,
     sync::LazyLock,
 };
@@ -27,8 +27,8 @@ static DEPENDENCY_ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlanStructure<'a> {
     pub plan_id: &'a str,
-    /// Titles keyed by decimal phase number with leading zeros removed.
-    pub phases: BTreeMap<&'a str, String>,
+    /// Private, so that only the parser sets the numbers, which become JSON object keys.
+    phases: Vec<(&'a str, String)>,
     pub deliverable_count: usize,
     /// Acceptance details of the accepted deliverable sections.
     pub details: PlanSectionDetails<'a>,
@@ -38,6 +38,15 @@ pub struct PlanStructure<'a> {
     pub sections: Vec<PlanSection<'a>>,
     /// Whether the plan has a task manifest, which makes consumer coverage blocking.
     pub has_manifest_entries: bool,
+}
+
+impl PlanStructure<'_> {
+    /// Phase numbers, as ASCII digits without leading zeros, and titles in document order. A
+    /// repeated number keeps its first place and takes the last title.
+    #[must_use]
+    pub fn phases(&self) -> &[(&str, String)] {
+        &self.phases
+    }
 }
 
 #[derive(Debug)]
@@ -127,14 +136,21 @@ pub fn validate_implementation_structure<'a>(
     if deliverable_count == 0 {
         return Err(vec![Error::NoDeliverables]);
     }
-    let phases: BTreeMap<_, _> = outline
-        .sections
-        .iter()
-        .filter_map(|section| {
-            phase_number(section.section_id)
-                .map(|number| (number, clean_phase_title(section.title)))
-        })
-        .collect();
+    let mut phases: Vec<(&str, String)> = Vec::new();
+    let mut places: HashMap<&str, usize> = HashMap::new();
+    for section in &outline.sections {
+        let Some(number) = phase_number(section.section_id) else {
+            continue;
+        };
+        let title = clean_phase_title(section.title);
+        match places.entry(number) {
+            Entry::Occupied(place) => phases[*place.get()].1 = title,
+            Entry::Vacant(place) => {
+                place.insert(phases.len());
+                phases.push((number, title));
+            }
+        }
+    }
     if phases.is_empty() {
         return Err(vec![Error::NoPhases]);
     }

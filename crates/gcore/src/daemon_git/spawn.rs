@@ -67,7 +67,26 @@ pub fn spawn_environment(
     };
     // The daemon sets this at startup, so every child inherits it (runner.py:99).
     set(&mut env, GIT_OPTIONAL_LOCKS_ENV, "0".into());
+    override_configuration(&mut env);
     env
+}
+
+/// Turns the file monitor and signature display off, after the configuration `env` already
+/// carries in its `GIT_CONFIG_COUNT` entries. Git applies `GIT_CONFIG_PARAMETERS` after those, so
+/// it is removed.
+fn override_configuration(env: &mut EnvVars) {
+    env.retain(|(name, _)| name != "GIT_CONFIG_PARAMETERS");
+    // Git refuses a count it cannot read as a C `int`.
+    let mut count = lookup(env, "GIT_CONFIG_COUNT")
+        .and_then(|count| count.to_str()?.parse::<i32>().ok())
+        .filter(|count| (0..i32::MAX - 1).contains(count))
+        .unwrap_or(0);
+    for key in ["core.fsmonitor", "log.showSignature"] {
+        set(env, &format!("GIT_CONFIG_KEY_{count}"), key.into());
+        set(env, &format!("GIT_CONFIG_VALUE_{count}"), "false".into());
+        count += 1;
+    }
+    set(env, "GIT_CONFIG_COUNT", count.to_string().into());
 }
 
 fn lookup<'a>(env: &'a [(OsString, OsString)], key: &str) -> Option<&'a OsStr> {
