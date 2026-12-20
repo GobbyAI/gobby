@@ -23,6 +23,7 @@ mod landing;
 mod listing;
 mod observed_files;
 mod ops;
+mod ops_plan;
 mod ops_reindex;
 mod ops_write;
 mod scope;
@@ -462,6 +463,22 @@ pub fn reindex_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
             build: ops_reindex::tools,
         }),
     }]
+}
+
+/// Opens a synchronous hub connection for the code-index reads of plan validation, which run on
+/// a blocking thread. The daemon supplies it at activation, so no database address reaches this
+/// crate.
+pub type HubConnector = Arc<dyn Fn() -> Result<postgres::Client, postgres::Error> + Send + Sync>;
+
+/// The dormant `validate_plan_file` candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation. `current_machine` is this daemon's machine: the checkout and the
+/// code index are read for it.
+pub fn plan_file_candidate_fragments(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    connect: HubConnector,
+) -> Vec<Fragment> {
+    vec![ops_plan::fragment(pool, current_machine, connect)]
 }
 
 /// The dormant `set_landing_freeze` candidate on `gobby-tasks-ops`, separate from the production
