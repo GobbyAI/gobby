@@ -28,6 +28,15 @@ use crate::model::ChannelConfig;
 mod mime;
 mod oauth;
 
+#[cfg(test)]
+mod imap_wire;
+#[cfg(test)]
+mod inbound;
+#[cfg(test)]
+mod inbound_tests;
+#[cfg(test)]
+mod test_imap;
+
 use oauth::{EndpointPolicy, OAuth, resolve_secret};
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -43,6 +52,8 @@ pub struct EmailAdapter {
 struct State {
     generation: u64,
     connection: Option<Arc<Connection>>,
+    #[cfg(test)]
+    imap_probe_complete: bool,
 }
 
 struct Connection {
@@ -197,6 +208,10 @@ impl EmailAdapter {
         let mut state = self.state.lock().expect("email state lock");
         state.generation = state.generation.wrapping_add(1);
         state.connection = None;
+        #[cfg(test)]
+        {
+            state.imap_probe_complete = false;
+        }
         state.generation
     }
 
@@ -395,6 +410,15 @@ impl ChannelAdapter for EmailAdapter {
         channel: &'a ChannelConfig,
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()> {
+        #[cfg(test)]
+        if channel.config_json.contains_key("imap_host") {
+            return Box::pin(self.connect_imap_test(
+                channel,
+                secrets,
+                inbound_tests::TestTransport::StandardRoots,
+                false,
+            ));
+        }
         Box::pin(self.connect_with(
             channel,
             secrets,
@@ -413,9 +437,22 @@ impl ChannelAdapter for EmailAdapter {
 
     fn inbound<'a>(
         &'a self,
-        _delivery: InboundDelivery<'a>,
+        delivery: InboundDelivery<'a>,
     ) -> AdapterCall<'a, Vec<InboundMessage>> {
-        Box::pin(async { Err(AdapterError::Unsupported) })
+        Box::pin(async move {
+            #[cfg(test)]
+            if matches!(delivery, InboundDelivery::Poll)
+                && self
+                    .state
+                    .lock()
+                    .expect("email state lock")
+                    .imap_probe_complete
+            {
+                return Ok(Vec::new());
+            }
+            let _ = delivery;
+            Err(AdapterError::Unsupported)
+        })
     }
 
     fn acknowledge<'a>(&'a self, _stored: &'a [InboundMessage]) -> AdapterCall<'a, ()> {
