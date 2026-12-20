@@ -98,7 +98,7 @@ impl TranscriptFolders {
         self.0.iter().map(|(_, folder)| folder.clone()).collect()
     }
 
-    fn of(&self, source: &str) -> Option<&Path> {
+    pub(crate) fn of(&self, source: &str) -> Option<&Path> {
         self.0
             .iter()
             .find(|(name, _)| *name == source)

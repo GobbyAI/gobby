@@ -364,6 +364,25 @@ const fn expiry(construct: Construct, step: &'static str) -> NativeEntry {
         .cohort(sessions_jobs::EXPIRY_COHORT)
 }
 
+const UNHEALTHY_AGENTS: &str = "unhealthy-agents";
+
+/// The cut the loop list gives the step. The sessions steps share it and are active under it.
+const UNHEALTHY_AGENTS_CUT: &str = "CP-WAVE2-CUT";
+
+/// Never active, whatever mode the agents family is in, until the conditions A1 to A5 in
+/// [`gobby_agents::unhealthy`] hold.
+fn unhealthy_agents_cut_active(_id: &str, _context: &NativeContext<'_>) -> bool {
+    false
+}
+
+/// Refuses until the daemon has a host terminal and a session-end completion to give the
+/// sweep, conditions A2 and A5 in [`gobby_agents::unhealthy`].
+fn unhealthy_agents(_context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    Err(io::Error::other(
+        "the native unhealthy-run sweep has no host terminal or session-end port yet",
+    ))
+}
+
 const COMPACT_WORKFLOW_PRUNE: &str = "compact-workflow-prune";
 const PIPELINES_CUT: &str = "CP-WAVE4-CUT";
 
@@ -424,6 +443,14 @@ impl NativeStep for CompactWorkflowPrune {
 /// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
+    NativeEntry::existing(
+        agent_monitor::GROUP,
+        UNHEALTHY_AGENTS,
+        Some("agents"),
+        false,
+        unhealthy_agents,
+    )
+    .cut(UNHEALTHY_AGENTS_CUT, unhealthy_agents_cut_active),
     NativeEntry::existing(
         agent_monitor::GROUP,
         ROTATION_STEP,
