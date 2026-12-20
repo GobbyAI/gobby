@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::inbound::OPERATOR_QUESTION_KEY;
 use crate::inbound::files::ATTACHMENT_SHA256_KEY;
 
 /// The direction a message travelled, `comms_messages_direction_check`'s two values.
@@ -48,12 +49,24 @@ pub struct CommsMessage {
     pub metadata_json: Value,
 }
 
-/// Exclude the sink-owned attachment record from untrusted writes and public projections.
-pub(crate) fn without_attachment_digest(metadata: &Value) -> Cow<'_, Value> {
+pub(crate) const SINK_METADATA_KEYS: [&str; 2] = [ATTACHMENT_SHA256_KEY, OPERATOR_QUESTION_KEY];
+
+pub(crate) fn strip_sink_metadata(metadata: &mut Map<String, Value>) {
+    for key in SINK_METADATA_KEYS {
+        metadata.remove(key);
+    }
+}
+
+/// Exclude sink-owned metadata from untrusted writes and public projections.
+pub(crate) fn without_sink_metadata(metadata: &Value) -> Cow<'_, Value> {
     match metadata.as_object() {
-        Some(values) if values.contains_key(ATTACHMENT_SHA256_KEY) => {
+        Some(values)
+            if SINK_METADATA_KEYS
+                .iter()
+                .any(|key| values.contains_key(*key)) =>
+        {
             let mut values = values.clone();
-            values.remove(ATTACHMENT_SHA256_KEY);
+            strip_sink_metadata(&mut values);
             Cow::Owned(Value::Object(values))
         }
         _ => Cow::Borrowed(metadata),
@@ -64,7 +77,7 @@ fn serialize_message_metadata<S: Serializer>(
     metadata: &Value,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    without_attachment_digest(metadata).serialize(serializer)
+    without_sink_metadata(metadata).serialize(serializer)
 }
 
 /// The `comms_identities` columns Python's `list_identities` answers with.

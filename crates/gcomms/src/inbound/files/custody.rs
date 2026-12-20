@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::{ATTACHMENT_SHA256_KEY, AttachmentError, AttachmentRecord, StoredInboundAttachment};
 use crate::adapter::{AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment};
+use crate::inbound::voice::VoiceSnapshot;
 use crate::model::{CommsMessage, Direction};
 
 const ROOT_NAME: &str = "comms_attachments";
@@ -100,9 +101,11 @@ impl AttachmentRoot {
         adapter: &dyn ChannelAdapter,
         attachments: &[InboundAttachment],
         cap: u64,
+        capture_voice: bool,
     ) -> Result<CapturedAttachments, AttachmentError> {
         let mut staging = Staging::create(Arc::clone(self))?;
         let mut files = Vec::with_capacity(attachments.len());
+        let mut voice = None;
         for attachment in attachments {
             staging.verify_fetch_path()?;
             let name = staging.next_name();
@@ -114,21 +117,28 @@ impl AttachmentRoot {
                     AdapterError::Transient(_) => AttachmentError::Failed,
                     _ => AttachmentError::Refused,
                 })?;
-            (staging, files) = tokio::task::spawn_blocking(move || {
+            (staging, files, voice) = tokio::task::spawn_blocking(move || {
                 let mut staging = staging;
-                files.push(staging.publish(&name, fetched, cap)?);
-                Ok::<_, AttachmentError>((staging, files))
+                let (file, snapshot) =
+                    staging.publish(&name, fetched, cap, capture_voice && voice.is_none())?;
+                files.push(file);
+                Ok::<_, AttachmentError>((staging, files, voice.or(snapshot)))
             })
             .await
             .map_err(|_| AttachmentError::Failed)??;
         }
-        Ok(CapturedAttachments { staging, files })
+        Ok(CapturedAttachments {
+            staging,
+            files,
+            voice,
+        })
     }
 }
 
 pub(in crate::inbound) struct CapturedAttachments {
     staging: Staging,
     pub files: Vec<StoredInboundAttachment>,
+    pub voice: Option<VoiceSnapshot>,
 }
 
 impl CapturedAttachments {
@@ -201,7 +211,8 @@ impl Staging {
         fetched_name: &str,
         fetched: FetchedAttachment,
         cap: u64,
-    ) -> Result<StoredInboundAttachment, AttachmentError> {
+        capture_voice: bool,
+    ) -> Result<(StoredInboundAttachment, Option<VoiceSnapshot>), AttachmentError> {
         let source = open_regular(&self.directory, OsStr::new(fetched_name))?;
         let bytes = read_bounded(source, cap)?;
         let name = Uuid::new_v4().to_string();
@@ -227,14 +238,24 @@ impl Staging {
         )?;
         let path = self.root.path.join(&self.name).join(&name);
         let local_path = path.to_str().ok_or(AttachmentError::Refused)?.to_owned();
-        Ok(StoredInboundAttachment {
+        let file = StoredInboundAttachment {
             id: Uuid::new_v4(),
             filename: fetched.filename,
             content_type: fetched.content_type,
             local_path,
             size_bytes: bytes.len() as u64,
             sha256: hex::encode(Sha256::digest(&bytes)),
-        })
+        };
+        let voice = (capture_voice
+            && file
+                .content_type
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("audio/")))
+        .then(|| VoiceSnapshot {
+            bytes,
+            mime: file.content_type.clone(),
+        });
+        Ok((file, voice))
     }
 }
 

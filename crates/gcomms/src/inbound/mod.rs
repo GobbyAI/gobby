@@ -21,9 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use uuid::Uuid;
 
 use crate::adapter::InboundMessage;
-use crate::model::{
-    ChannelConfig, CommsIdentity, CommsMessage, Direction, without_attachment_digest,
-};
+use crate::model::{ChannelConfig, CommsIdentity, CommsMessage, Direction, without_sink_metadata};
 use crate::polling::{InboundSink, SinkError};
 use crate::runtime::ActiveChannels;
 use crate::store::StoreError;
@@ -32,6 +30,7 @@ use files::{ATTACHMENT_SHA256_KEY, AttachmentRoot, StoredInboundAttachment};
 
 pub type InboundCall<'a, T> = BoxFut<'a, Result<T, SinkError>>;
 
+pub(crate) use drain::OPERATOR_QUESTION_KEY;
 pub use drain::{
     AppliedQuestion, OperatorQuestionClaim, OperatorQuestionFeedback, OperatorSessions,
     QuestionRoute,
@@ -172,6 +171,8 @@ pub struct HubInboundSink {
     comms: Arc<dyn InboundComms>,
     channels: Arc<dyn ActiveChannels>,
     config: watch::Receiver<ConfigEpoch>,
+    transcriber: Option<Arc<dyn Transcriber>>,
+    transcription_timeout: std::time::Duration,
     attachments: Arc<AttachmentRoot>,
     deliveries: KeyLocks<(Uuid, String, String)>,
     bindings: KeyLocks<Uuid>,
@@ -187,7 +188,7 @@ pub async fn insert_with_attachments(
     if message.direction != Direction::Inbound {
         return Err(StoreError::Insert);
     }
-    let mut metadata = without_attachment_digest(&message.metadata_json).into_owned();
+    let mut metadata = without_sink_metadata(&message.metadata_json).into_owned();
     if !attachments.is_empty() {
         let digests: Map<String, Value> = attachments
             .iter()
@@ -225,10 +226,14 @@ impl HubInboundSink {
         config: watch::Receiver<ConfigEpoch>,
         files_home: &Path,
     ) -> Result<Self, SinkError> {
+        let transcription_timeout = voice::transcription_timeout(&config.borrow())
+            .ok_or("voice transcription timeout is unavailable")?;
         Ok(Self {
             comms,
             channels,
             config,
+            transcriber: None,
+            transcription_timeout,
             attachments: Arc::new(AttachmentRoot::open(files_home)?),
             deliveries: KeyLocks::default(),
             bindings: KeyLocks::default(),
@@ -241,7 +246,8 @@ impl HubInboundSink {
     }
 
     /// Installs the voice transcriber before the sink is shared.
-    pub fn with_transcriber(self, _transcriber: Arc<dyn Transcriber>) -> Self {
+    pub fn with_transcriber(mut self, transcriber: Arc<dyn Transcriber>) -> Self {
+        self.transcriber = Some(transcriber);
         self
     }
 }
@@ -264,7 +270,7 @@ impl InboundSink for HubInboundSink {
         Box::pin(self.handle_batch(channel_name, Some(channel_id), messages))
     }
 
-    fn idle<'a>(&'a self, _channel_name: &'a str) -> InboundCall<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn idle<'a>(&'a self, channel_name: &'a str) -> InboundCall<'a, ()> {
+        Box::pin(self.drain_operator_messages(channel_name))
     }
 }

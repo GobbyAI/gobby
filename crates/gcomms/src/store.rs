@@ -7,11 +7,9 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::inbound::files::StoredInboundAttachment;
-use crate::inbound::{InboundIdentity, insert_with_attachments};
+use crate::inbound::{InboundIdentity, OperatorQuestionClaim, insert_with_attachments};
 use crate::inbound_access::allowed_senders;
-use crate::model::{
-    ChannelConfig, CommsIdentity, CommsMessage, Direction, without_attachment_digest,
-};
+use crate::model::{ChannelConfig, CommsIdentity, CommsMessage, Direction, without_sink_metadata};
 
 /// The filters and page of a message list, as Python's `list_messages` takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +43,8 @@ pub enum StoreError {
     /// A stored direction outside `comms_messages_direction_check`.
     #[error("a communications message has an unknown direction")]
     Direction,
+    #[error("could not encode an operator question claim")]
+    QuestionClaim(#[source] serde_json::Error),
     /// A statement inside a transaction failed, or its commit did; the transaction is rolled
     /// back.
     #[error(transparent)]
@@ -402,27 +402,74 @@ pub async fn get_message(pool: &Pool, id: Uuid) -> Result<Option<CommsMessage>, 
 
 /// Settles committed mailbox deliveries and retrieves pending inbound rows in order.
 pub async fn recover_operator_messages(
-    _pool: &Pool,
-    _channel_id: Uuid,
+    pool: &Pool,
+    channel_id: Uuid,
 ) -> Result<Vec<CommsMessage>, StoreError> {
-    Ok(Vec::new())
+    let client = pool.get().await?;
+    client
+        .execute(
+            "UPDATE comms_messages AS msg
+             SET session_id = mailbox.to_session,
+                 metadata_json = msg.metadata_json - 'operator_pending'
+             FROM inter_session_messages AS mailbox
+             WHERE msg.channel_id = $1 AND msg.id = mailbox.id
+               AND mailbox.message_type = 'telegram_message'
+               AND msg.metadata_json @> '{\"operator_pending\":true}'::jsonb",
+            &[&channel_id],
+        )
+        .await?;
+    let rows = client
+        .query(
+            &format!(
+                "SELECT {MESSAGE_COLUMNS} FROM comms_messages
+                 WHERE channel_id = $1 AND direction = 'inbound'
+                   AND metadata_json @> '{{\"operator_pending\":true}}'::jsonb
+                 ORDER BY created_at, id"
+            ),
+            &[&channel_id],
+        )
+        .await?;
+    rows.iter().map(message).collect()
 }
 
 /// Completes an operator row against its effective session.
 pub async fn complete_operator_message(
-    _pool: &Pool,
-    _message_id: Uuid,
-    _session_id: Uuid,
+    pool: &Pool,
+    message_id: Uuid,
+    session_id: Uuid,
 ) -> Result<(), StoreError> {
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE comms_messages
+             SET session_id = $2, metadata_json = metadata_json - 'operator_pending'
+             WHERE id = $1",
+            &[&message_id, &session_id],
+        )
+        .await?;
     Ok(())
 }
 
 /// Records the first question disposition of a pending inbound row.
 pub async fn claim_operator_question(
-    _pool: &Pool,
-    _claim: &crate::inbound::OperatorQuestionClaim,
+    pool: &Pool,
+    claim: &OperatorQuestionClaim,
 ) -> Result<bool, StoreError> {
-    Ok(false)
+    let (message_id, channel_id) = claim.row_ids();
+    let marker = serde_json::to_value(claim).map_err(StoreError::QuestionClaim)?;
+    let written = pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE comms_messages
+             SET metadata_json = jsonb_set(metadata_json, '{operator_question}', $3)
+             WHERE id = $1 AND channel_id = $2 AND direction = 'inbound'
+               AND metadata_json @> '{\"operator_pending\":true}'::jsonb
+               AND NOT metadata_json ? 'operator_question'",
+            &[&message_id, &channel_id, &marker],
+        )
+        .await?;
+    Ok(written == 1)
 }
 
 /// Python's `get_message_by_platform_id` statement with its optional filters written as
@@ -525,7 +572,7 @@ pub async fn insert_message_in(
     tx: &Transaction<'_>,
     message: &CommsMessage,
 ) -> Result<(CommsMessage, bool), StoreError> {
-    let metadata = without_attachment_digest(&message.metadata_json);
+    let metadata = without_sink_metadata(&message.metadata_json);
     insert_message_with_metadata_in(tx, message, &metadata).await
 }
 

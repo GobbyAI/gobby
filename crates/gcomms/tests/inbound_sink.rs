@@ -10,6 +10,7 @@ mod question_drain;
 #[path = "common/inbound_sink.rs"]
 mod support;
 
+use std::fmt::{self, Write};
 use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -32,8 +33,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use support::{
-    CAP, CHANNEL, DESTINATION, Effect, Fetch, Fixture, Insert, attachment, inbound, session,
-    telegram,
+    CAP, CHANNEL, DESTINATION, Effect, Fetch, Fixture, Insert, OPERATOR_ERROR_MARKER,
+    VOICE_TIMEOUT_SECONDS, attachment, inbound, session, telegram,
 };
 
 fn row(channel: Uuid, id: &str, direction: Direction, destination: &str) -> CommsMessage {
@@ -875,6 +876,8 @@ fn operator_fixture() -> Fixture {
 
 #[tokio::test(start_paused = true)]
 async fn operator_idle_failure_uses_poll_backoff() {
+    let log = Arc::new(Mutex::new(String::new()));
+    let _guard = tracing::subscriber::set_default(PollLog(log.clone()));
     let f = operator_fixture();
     f.state.lock().unwrap().operator_target_error = true;
     let manager = PollingManager::new(
@@ -892,6 +895,39 @@ async fn operator_idle_failure_uses_poll_backoff() {
     manager.stop_polling(CHANNEL).await;
     retry.expect("idle error uses backoff instead of the normal 60-second poll interval");
     assert!(f.adapter.acknowledgments.lock().unwrap().is_empty());
+    let output = log.lock().unwrap();
+    assert!(output.contains("error polling the channel"), "{output}");
+    assert!(!output.contains(OPERATOR_ERROR_MARKER), "{output}");
+}
+
+struct PollLog(Arc<Mutex<String>>);
+
+struct PollFields<'a>(&'a mut String);
+
+impl tracing::field::Visit for PollFields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        write!(self.0, "{field}={value:?} ").expect("log text");
+    }
+}
+
+impl tracing::Subscriber for PollLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "gobby_comms::polling"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut PollFields(&mut self.0.lock().unwrap()));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 fn pending_operator_row(channel: Uuid, label: &str, order: i64) -> CommsMessage {
@@ -1210,7 +1246,7 @@ async fn voice_note_without_a_transcriber_is_stored_with_unavailable_status() {
         .results
         .lock()
         .unwrap()
-        .push_back(Fetch::Audio(b"audio fixture".to_vec()));
+        .push_back(Fetch::Audio(b"audio fixture".to_vec(), "audio/ogg"));
 
     let handled = f.sink.handle_inbound(CHANNEL, vec![note]).await.unwrap();
     assert_eq!(handled.len(), 1);
@@ -1235,6 +1271,7 @@ enum Transcript {
 struct VoiceStub {
     transcript: Transcript,
     calls: Mutex<Vec<(Vec<u8>, String)>>,
+    time_budget: Mutex<Option<Duration>>,
 }
 
 impl Transcriber for VoiceStub {
@@ -1246,9 +1283,11 @@ impl Transcriber for VoiceStub {
         &'a self,
         bytes: &'a [u8],
         mime: &'a str,
-        _: tokio::time::Instant,
+        deadline: tokio::time::Instant,
     ) -> BoxFut<'a, Result<String, TranscribeError>> {
         Box::pin(async move {
+            *self.time_budget.lock().unwrap() =
+                Some(deadline.saturating_duration_since(tokio::time::Instant::now()));
             self.calls
                 .lock()
                 .unwrap()
@@ -1266,6 +1305,7 @@ fn voice_fixture(transcript: Transcript) -> (Fixture, Arc<VoiceStub>) {
     let transcriber = Arc::new(VoiceStub {
         transcript,
         calls: Mutex::default(),
+        time_budget: Mutex::default(),
     });
     let fixture = Fixture::config(
         "telegram",
@@ -1280,10 +1320,10 @@ fn voice_fixture(transcript: Transcript) -> (Fixture, Arc<VoiceStub>) {
 async fn voice_transcribes_first_admitted_audio_bytes_and_persists_changes() {
     let (f, transcriber) = voice_fixture(Transcript::Text("fixture transcript"));
     f.adapter.results.lock().unwrap().extend([
-        Fetch::Audio(b"not a voice note".to_vec()),
+        Fetch::Audio(b"not a voice note".to_vec(), "audio/ogg"),
         Fetch::Bytes(b"text fixture".to_vec()),
-        Fetch::Audio(b"first audio".to_vec()),
-        Fetch::Audio(b"second audio".to_vec()),
+        Fetch::Audio(b"first audio".to_vec(), "Audio/OGG"),
+        Fetch::Audio(b"second audio".to_vec(), "audio/ogg"),
     ]);
     let mut non_voice = telegram("non-voice", "known", "private");
     non_voice.attachments.push(attachment("non-voice.ogg"));
@@ -1304,7 +1344,7 @@ async fn voice_transcribes_first_admitted_audio_bytes_and_persists_changes() {
     let calls = transcriber.calls.lock().unwrap();
     assert_eq!(
         calls.as_slice(),
-        &[(b"first audio".to_vec(), "audio/ogg".into())]
+        &[(b"first audio".to_vec(), "Audio/OGG".into())]
     );
     let state = f.state.lock().unwrap();
     let [non_voice, voice] = state.rows.as_slice() else {
@@ -1331,7 +1371,11 @@ async fn voice_transcribes_first_admitted_audio_bytes_and_persists_changes() {
     assert_eq!(published.sha256, hex::encode(Sha256::digest(&calls[0].0)));
 }
 
-async fn assert_voice_outcome(transcript: Transcript, audio: bool, status: &str) {
+async fn assert_voice_outcome(
+    transcript: Transcript,
+    audio: bool,
+    status: &str,
+) -> Option<Duration> {
     let (f, transcriber) = voice_fixture(transcript);
     let mut voice = telegram("voice", "known", "private");
     voice.content = "original caption".into();
@@ -1342,7 +1386,7 @@ async fn assert_voice_outcome(transcript: Transcript, audio: bool, status: &str)
             .results
             .lock()
             .unwrap()
-            .push_back(Fetch::Audio(b"audio fixture".to_vec()));
+            .push_back(Fetch::Audio(b"audio fixture".to_vec(), "audio/ogg"));
     }
     let handled = f.sink.handle_inbound(CHANNEL, vec![voice]).await.unwrap();
     assert_eq!(handled.len(), 1);
@@ -1354,6 +1398,7 @@ async fn assert_voice_outcome(transcript: Transcript, audio: bool, status: &str)
     assert_eq!(row.content, "original caption");
     assert!(row.metadata_json.get("voice_note_caption").is_none());
     assert_eq!(transcriber.calls.lock().unwrap().len(), usize::from(audio));
+    *transcriber.time_budget.lock().unwrap()
 }
 
 #[tokio::test]
@@ -1363,7 +1408,8 @@ async fn voice_transcriber_error_is_stored_as_failed() {
 
 #[tokio::test(start_paused = true)]
 async fn voice_transcriber_timeout_is_stored_as_failed() {
-    assert_voice_outcome(Transcript::Timeout, true, "failed").await;
+    let budget = assert_voice_outcome(Transcript::Timeout, true, "failed").await;
+    assert_eq!(budget, Some(Duration::from_secs(VOICE_TIMEOUT_SECONDS)));
 }
 
 #[tokio::test]

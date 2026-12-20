@@ -165,7 +165,16 @@ impl std::fmt::Display for PollError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Adapter(error) => write!(f, "{error}"),
-            Self::Sink(error) => write!(f, "{error}"),
+            Self::Sink(_) => f.write_str("communications inbound storage unavailable"),
+        }
+    }
+}
+
+impl Error for PollError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Adapter(error) => Some(error),
+            Self::Sink(error) => Some(error.as_ref()),
         }
     }
 }
@@ -235,9 +244,8 @@ impl Poll {
     /// The backoff absorbs an unreachable platform, which logs nothing. Any other failure
     /// logs at error once per streak of failures and one warning line after that, so an
     /// outage cannot flood the log (`polling.py:126-150`). The text passes the redaction
-    /// boundary first and is bounded. Redaction catches known credential shapes only, so
-    /// keeping message content out of the text rests on the [`AdapterError`] and
-    /// [`SinkError`] contracts that every adapter and sink must keep.
+    /// boundary first and is bounded. Adapter errors carry safe diagnostic text. Sink
+    /// errors can carry storage or interaction details, so only their fixed message is logged.
     fn log_failure(
         &self,
         error: &PollError,

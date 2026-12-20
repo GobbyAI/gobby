@@ -29,11 +29,17 @@ use uuid::Uuid;
 pub const CHANNEL: &str = "fixture";
 pub const DESTINATION: &str = "-42";
 pub const CAP: u64 = 16;
+pub const VOICE_TIMEOUT_SECONDS: u64 = 7;
+pub const OPERATOR_ERROR_MARKER: &str = "fixture-operator-source-marker";
+
+#[derive(Debug, thiserror::Error)]
+#[error("fixture operator target storage failure: {0}")]
+struct OperatorTargetError(#[source] std::io::Error);
 
 #[derive(Clone)]
 pub enum Fetch {
     Bytes(Vec<u8>),
-    Audio(Vec<u8>),
+    Audio(Vec<u8>, &'static str),
     MoveStaging(PathBuf),
     WriteThenFail,
     PolicyRefused,
@@ -108,9 +114,9 @@ impl ChannelAdapter for Adapter {
                     std::fs::write(into, bytes).unwrap();
                     "text/plain"
                 }
-                Fetch::Audio(bytes) => {
+                Fetch::Audio(bytes, mime) => {
                     std::fs::write(into, bytes).unwrap();
-                    "audio/ogg"
+                    mime
                 }
                 Fetch::MoveStaging(detached) => {
                     std::fs::write(into, b"fixture bytes").unwrap();
@@ -515,7 +521,9 @@ impl InboundComms for Backend {
                 .effects
                 .push(Effect::Reconcile(conversation_id.into()));
             if state.operator_target_error {
-                return Err("fixture operator target storage failure".into());
+                return Err(
+                    OperatorTargetError(std::io::Error::other(OPERATOR_ERROR_MARKER)).into(),
+                );
             }
             Ok(state.operator_target)
         })
@@ -794,6 +802,10 @@ impl Fixture {
             revision: 1,
             active_values: Arc::new(Map::from_iter([
                 (ATTACHMENT_CAP_KEY.to_owned(), json!(CAP)),
+                (
+                    "voice.transcription_timeout_seconds".to_owned(),
+                    json!(VOICE_TIMEOUT_SECONDS),
+                ),
                 (
                     "communications.auto_create_sessions".to_owned(),
                     json!(auto_create_sessions),

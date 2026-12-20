@@ -363,11 +363,66 @@ impl ConversationBindings {
     /// Chooses the live terminal session for the resolved operator conversation.
     pub async fn reconcile_operator(
         &self,
-        _channel: &ChannelConfig,
-        _conversation_id: Option<&str>,
-        _sessions: &dyn crate::inbound::OperatorSessions,
+        channel: &ChannelConfig,
+        conversation_id: Option<&str>,
+        sessions: &dyn crate::inbound::OperatorSessions,
     ) -> Result<Option<Uuid>, BindingError> {
+        let Some(conversation_id) = conversation_id else {
+            return Ok(None);
+        };
+        let _gate = self.gate.lock().await;
+        let mut holder = self.raw_holder(channel.id, conversation_id);
+        if self.is_live_terminal(holder).await? {
+            return Ok(holder);
+        }
+        let Some(project) = channel
+            .config_json
+            .get("operator_project_id")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return Ok(None);
+        };
+        let candidates = sessions
+            .live_project_sessions(project, crate::telegram_fallback::LIVE_SESSION_LIMIT)
+            .await?;
+        holder = self.raw_holder(channel.id, conversation_id);
+        if self.is_live_terminal(holder).await? {
+            return Ok(holder);
+        }
+        if let Some(holder) = holder {
+            self.clear_held(channel.id, conversation_id, holder).await?;
+        }
+        for candidate in candidates {
+            if !sessions.can_auto_attach(&candidate).await? {
+                continue;
+            }
+            let result = match self
+                .prepare_attach(channel, conversation_id, candidate.id)
+                .await
+            {
+                Ok(claim) => self.commit(&claim).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => return Ok(Some(candidate.id)),
+                Err(BindingError::Refused(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
         Ok(None)
+    }
+
+    async fn is_live_terminal(&self, holder: Option<Uuid>) -> Result<bool, StoreError> {
+        let Some(holder) = holder else {
+            return Ok(false);
+        };
+        Ok(self.comms.session(holder).await?.is_some_and(|session| {
+            is_live(&session)
+                && !UNATTACHABLE_SOURCES.contains(&session.source.as_str())
+                && session.source != "system"
+                && session.session_type.as_deref() != Some(WEB_CHAT_SESSION_TYPE)
+        }))
     }
 
     pub fn new(comms: Arc<dyn BindingComms>) -> Self {
@@ -477,21 +532,32 @@ impl ConversationBindings {
         // Python's preliminary checks, before the gate: channel, session, ownership, then the
         // unchecked step's id check and the transcript length.
         let channel = self.active_telegram_channel(channel_name).await?;
+        let claim = self
+            .prepare_attach(&channel, conversation_id, session_id)
+            .await?;
+        let _gate = self.gate.lock().await;
+        self.commit(&claim).await
+    }
+
+    async fn prepare_attach(
+        &self,
+        channel: &ChannelConfig,
+        conversation_id: &str,
+        session_id: Uuid,
+    ) -> Result<Claim, BindingError> {
         let session = attachable(self.comms.session(session_id).await?)?;
-        if !owns_channel(&channel, &session) {
+        if !owns_channel(channel, &session) {
             return Err(Refusal::ProjectOwnership.into());
         }
         let managed = managed_kind(conversation_id)?;
         let offset = self.offset_of(&session).await;
-        let claim = Claim {
+        Ok(Claim {
             key: BindingKey::new(channel.id, conversation_id),
             session_id,
             managed,
             offset,
             switching: false,
-        };
-        let _gate = self.gate.lock().await;
-        self.commit(&claim).await
+        })
     }
 
     /// Replaces the conversation's holder with `session_id`, with no project check and no

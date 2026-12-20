@@ -404,8 +404,7 @@ struct Edit {
 
 struct CommsState {
     channels: Vec<ChannelConfig>,
-    attached_destination: Option<String>,
-    attached_session: Option<Uuid>,
+    binding: Option<(Uuid, String)>,
     stored_reply_source: Option<CommsMessage>,
     send_failure: Option<String>,
     sent: Vec<CommsMessage>,
@@ -427,8 +426,7 @@ impl FakeComms {
         Self {
             state: Mutex::new(CommsState {
                 channels: vec![telegram_channel()],
-                attached_destination: Some("dm:42".to_owned()),
-                attached_session: Some(SESSION_ID),
+                binding: Some((SESSION_ID, "dm:42".to_owned())),
                 stored_reply_source: None,
                 send_failure: None,
                 sent: Vec::new(),
@@ -460,6 +458,48 @@ impl FakeComms {
     fn last_edit(&self) -> Edit {
         self.state().edits.last().cloned().expect("a keyboard edit")
     }
+
+    fn send_selected(
+        &self,
+        channel_name: &str,
+        expected_channel_id: Option<Uuid>,
+        content: &str,
+        session_id: Option<Uuid>,
+        metadata: Map<String, Value>,
+    ) -> Result<CommsMessage, AdapterError> {
+        let mut state = self.state();
+        if let Some(failure) = &state.send_failure {
+            return Err(AdapterError::Transient(failure.clone()));
+        }
+        let channel = state
+            .channels
+            .iter()
+            .find(|channel| channel.name == channel_name);
+        if let Some(expected) = expected_channel_id
+            && !channel.is_some_and(|channel| channel.enabled && channel.id == expected)
+        {
+            return Err(AdapterError::Unsupported);
+        }
+        let index = u128::try_from(state.sent.len()).expect("count");
+        let message = CommsMessage {
+            id: Uuid::from_u128(0x66666666_6666_4666_8666_000000000000 + index),
+            channel_id: channel.map_or(Uuid::nil(), |channel| channel.id),
+            direction: Direction::Outbound,
+            content: content.to_owned(),
+            created_at: created_at(),
+            identity_id: None,
+            content_type: "text".to_owned(),
+            platform_message_id: Some(format!("platform-{index}")),
+            platform_thread_id: None,
+            session_id,
+            status: "sent".to_owned(),
+            error: None,
+            metadata_json: Value::Object(metadata),
+        };
+        state.sent.push(message.clone());
+        self.sends.send_replace(state.sent.len());
+        Ok(message)
+    }
 }
 
 impl QuestionComms for FakeComms {
@@ -489,7 +529,11 @@ impl QuestionComms for FakeComms {
         Box::pin(async move {
             let mut state = self.state();
             state.destination_lookups.push((channel_id, session_id));
-            Ok(state.attached_destination.clone())
+            Ok(state
+                .binding
+                .as_ref()
+                .filter(|(holder, _)| *holder == session_id)
+                .map(|(_, destination)| destination.clone()))
         })
     }
 
@@ -503,7 +547,11 @@ impl QuestionComms for FakeComms {
             state
                 .session_lookups
                 .push((channel_id, destination.to_owned()));
-            Ok(state.attached_session)
+            Ok(state
+                .binding
+                .as_ref()
+                .filter(|(_, bound_destination)| bound_destination == destination)
+                .map(|(holder, _)| *holder))
         })
     }
 
@@ -531,37 +579,27 @@ impl QuestionComms for FakeComms {
         session_id: Option<Uuid>,
         metadata: Map<String, Value>,
     ) -> BoxFut<'a, Result<CommsMessage, AdapterError>> {
+        Box::pin(
+            async move { self.send_selected(channel_name, None, content, session_id, metadata) },
+        )
+    }
+
+    fn send_question_feedback<'a>(
+        &'a self,
+        channel_name: &'a str,
+        expected_channel_id: Uuid,
+        content: &'a str,
+        metadata: Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), AdapterError>> {
         Box::pin(async move {
-            let count = {
-                let mut state = self.state();
-                if let Some(failure) = &state.send_failure {
-                    return Err(AdapterError::Transient(failure.clone()));
-                }
-                let index = u128::try_from(state.sent.len()).expect("count");
-                let channel_id = state
-                    .channels
-                    .iter()
-                    .find(|c| c.name == channel_name)
-                    .map_or(Uuid::nil(), |c| c.id);
-                state.sent.push(CommsMessage {
-                    id: Uuid::from_u128(0x66666666_6666_4666_8666_000000000000 + index),
-                    channel_id,
-                    direction: Direction::Outbound,
-                    content: content.to_owned(),
-                    created_at: created_at(),
-                    identity_id: None,
-                    content_type: "text".to_owned(),
-                    platform_message_id: Some(format!("platform-{index}")),
-                    platform_thread_id: None,
-                    session_id,
-                    status: "sent".to_owned(),
-                    error: None,
-                    metadata_json: Value::Object(metadata),
-                });
-                state.sent.len()
-            };
-            self.sends.send_replace(count);
-            Ok(self.last_sent())
+            self.send_selected(
+                channel_name,
+                Some(expected_channel_id),
+                content,
+                None,
+                metadata,
+            )?;
+            Ok(())
         })
     }
 
@@ -806,7 +844,7 @@ async fn test_attached_question_sends_options_and_callback_answers() {
 #[tokio::test(start_paused = true)]
 async fn test_topic_feedback_preserves_thread_without_impersonating_target() {
     let harness = Harness::new();
-    harness.comms.state().attached_destination = Some("topic:42:117".to_owned());
+    harness.comms.state().binding = Some((SESSION_ID, "topic:42:117".to_owned()));
     let task = harness.start(tool_input()).await;
     let metadata = harness.prompt().metadata_json;
     assert_eq!(metadata["thread_id"], json!("117"));
@@ -851,7 +889,7 @@ async fn test_terminal_answer_wins_and_second_tap_is_resolved() {
 #[tokio::test(start_paused = true)]
 async fn test_unattached_question_sends_nothing() {
     let harness = Harness::new();
-    harness.comms.state().attached_destination = None;
+    harness.comms.state().binding = None;
     let result = harness.ask("", &tool_input()).await;
     assert!(
         matches!(result, Ok(None)),
@@ -982,7 +1020,7 @@ async fn typed_question_classification_has_no_feedback_and_tracks_terminal_outco
     assert_eq!(harness.comms.sent().len(), sends_after_other);
     assert!(harness.pending.resolves().is_empty());
 
-    harness.comms.state().attached_session = Some(OTHER_SESSION_ID);
+    harness.comms.state().binding = Some((OTHER_SESSION_ID, "dm:42".into()));
     assert_eq!(
         harness.controller.classify(&channel, &reply).await.unwrap(),
         QuestionRoute::Terminal(OperatorQuestionFeedback::AlreadyResolved)
@@ -1007,6 +1045,35 @@ fn bound_question_claim(harness: &Harness, message: &CommsMessage) -> OperatorQu
         question_index: 0,
         question_key: "Which framework?".into(),
     }
+}
+
+#[tokio::test]
+async fn operator_question_feedback_stays_off_a_same_name_replacement() {
+    let harness = Harness::new();
+    let original = telegram_channel();
+    let feedback = OperatorQuestionFeedback::AlreadyResolved;
+    harness
+        .controller
+        .operator_feedback(&original, "42", None, feedback)
+        .await;
+    assert_eq!(harness.comms.last_sent().channel_id, original.id);
+
+    let replacement = ChannelConfig {
+        id: Uuid::new_v4(),
+        ..original.clone()
+    };
+    harness.comms.state().channels = vec![replacement.clone()];
+    harness
+        .controller
+        .operator_feedback(&original, "42", None, feedback)
+        .await;
+    let messages = harness.comms.sent();
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.channel_id != replacement.id)
+    );
+    assert_eq!(messages.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1050,7 +1117,7 @@ async fn question_claim_rechecks_original_binding_before_retrying_a_failed_resol
         );
     }
     assert_eq!(harness.pending.resolves().len(), 1);
-    harness.comms.state().attached_session = Some(OTHER_SESSION_ID);
+    harness.comms.state().binding = Some((OTHER_SESSION_ID, "dm:42".into()));
     assert_eq!(
         harness
             .controller
@@ -1142,7 +1209,7 @@ async fn operator_drain_classifies_terminal_replies_with_the_registered_controll
                 OperatorQuestionFeedback::AlreadyResolved
             }
             "no longer attached" => {
-                harness.comms.state().attached_destination = None;
+                harness.comms.state().binding = None;
                 OperatorQuestionFeedback::AlreadyResolved
             }
             "no Other" => OperatorQuestionFeedback::ChooseOther,
@@ -1779,6 +1846,17 @@ impl QuestionComms for DetachableComms {
     ) -> BoxFut<'a, Result<CommsMessage, AdapterError>> {
         self.inner
             .send_message(channel_name, content, session_id, metadata)
+    }
+
+    fn send_question_feedback<'a>(
+        &'a self,
+        channel_name: &'a str,
+        expected_channel_id: Uuid,
+        content: &'a str,
+        metadata: Map<String, Value>,
+    ) -> BoxFut<'a, Result<(), AdapterError>> {
+        self.inner
+            .send_question_feedback(channel_name, expected_channel_id, content, metadata)
     }
 
     fn edit_keyboard_message<'a>(
