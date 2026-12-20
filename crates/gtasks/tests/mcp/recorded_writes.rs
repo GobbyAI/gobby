@@ -299,6 +299,27 @@ fn check_named(
     }
 }
 
+/// Takes the `worked_on` link out of the recorded `session_tasks` rows. Python's after-tool
+/// observer writes it after the tool returns, so the tool alone must write the other rows and not
+/// this one; the observer's row is replayed through the gateway under #25976 (ruling 356c3eda).
+fn observer_row_removed(recording: &mut Value) -> Result<()> {
+    let entries = recording["db_delta"].as_array_mut().context("db_delta")?;
+    let links = entries
+        .iter_mut()
+        .find(|entry| entry["table"] == "session_tasks")
+        .context("no recorded session_tasks rows")?;
+    let added = links["recorded"]["added"]
+        .as_array_mut()
+        .context("session_tasks added")?;
+    let count = added.len();
+    added.retain(|row| row["action"] != "worked_on");
+    ensure!(
+        added.len() + 1 == count,
+        "the recording holds no single worked_on link"
+    );
+    Ok(())
+}
+
 /// Replays one case and adds its differences to `differences`. An `Err` is a broken recording or
 /// a failed query, not a difference.
 async fn replay_recorded(
@@ -307,11 +328,14 @@ async fn replay_recorded(
     case: &Recorded,
     differences: &mut Vec<String>,
 ) -> Result<()> {
-    let recording = parsed(case.json);
+    let mut recording = parsed(case.json);
     ensure!(
         recording["name"] == case.name,
         "the file holds another case"
     );
+    if case.name == "tasks_mcp_authority_lineage_claim" {
+        observer_row_removed(&mut recording)?;
+    }
     let (principals, _checkout) = seed(client, case, &recording).await?;
     let (context, caller) = context(case, &recording, &principals)?;
     let prefix = format!("{}/", case.name);
