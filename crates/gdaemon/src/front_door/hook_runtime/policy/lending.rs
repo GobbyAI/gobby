@@ -19,6 +19,7 @@ use gobby_workflows::engine::driver::{
 use gobby_workflows::engine::native_driver::{
     DriverStore, HubDriverStore, NativeRuleDriver, OwnedHubDriverStore,
 };
+use gobby_workflows::engine::pass::PassDriver;
 use gobby_workflows::event::{HookDecision, HookEventType};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -248,5 +249,9 @@ impl RuleDriver for LendingDriver {
 
     fn outcome_snapshot(&self) -> gobby_workflows::engine::driver::OutcomeSnapshot {
         self.driver.outcome_snapshot()
+    }
+
+    fn installed_pass(&self) -> Option<Arc<PassDriver>> {
+        self.driver.installed_pass()
     }
 }

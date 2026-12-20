@@ -282,6 +282,56 @@ struct ScopeRun {
     definition_name: String,
 }
 
+/// The installed-scope evaluator the gateway policy and a hook's inline calls share: the hook
+/// driver's own pass over the hub. It answers only for a memory write; every other call is
+/// not evaluated, so a session without a definition binding keeps its other Native tools.
+pub(crate) struct InstalledScope {
+    driver: Arc<PassDriver>,
+    pool: Arc<Pool>,
+}
+
+impl InstalledScope {
+    pub(crate) fn new(driver: Arc<PassDriver>, pool: Arc<Pool>) -> Self {
+        Self { driver, pool }
+    }
+
+    /// An evaluator over `pool` with a pass of its own, for a fixture with no hook driver.
+    #[cfg(test)]
+    pub(crate) fn fixture(pool: Arc<Pool>) -> Self {
+        use gobby_workflows::engine::compiled::{CompiledRules, rule_functions};
+        use gobby_workflows::templates::Templates;
+        let rules = CompiledRules::new(Arc::new(rule_functions), Arc::new(Templates::new()));
+        Self::new(Arc::new(PassDriver::new(rules)), pool)
+    }
+
+    /// The installed scope of `caller`'s memory write `call`: `NoMatch` when no rule
+    /// classifies it, and `NotEvaluated` for any call that is not a memory write.
+    pub(crate) async fn memory_write_scope(
+        &self,
+        caller: &VerifiedScopeCaller<'_>,
+        call: &CanonicalCall,
+    ) -> Result<ToolScopeEvaluation, PolicyError> {
+        if !super::in_process::requires_memory_write_scope(&call.server, &call.tool) {
+            return Ok(ToolScopeEvaluation::NotEvaluated);
+        }
+        evaluate_scope(&self.driver, &self.pool, caller, call).await
+    }
+}
+
+/// The installed scope of `caller`'s `call`, with no rule matching it read as `NoMatch`.
+async fn evaluate_scope(
+    driver: &PassDriver,
+    pool: &Arc<Pool>,
+    caller: &VerifiedScopeCaller<'_>,
+    call: &CanonicalCall,
+) -> Result<ToolScopeEvaluation, PolicyError> {
+    Ok(
+        evaluate_verified_installed_scope(driver, pool, caller, call)
+            .await?
+            .map_or(ToolScopeEvaluation::NoMatch, ToolScopeEvaluation::Decision),
+    )
+}
+
 #[cfg(test)]
 struct FixtureEffectPolicy<'a> {
     driver: &'a PassDriver,
@@ -308,13 +358,7 @@ impl PreDispatch for FixtureEffectPolicy<'_> {
         caller: &'a VerifiedScopeCaller<'_>,
         call: &'a CanonicalCall,
     ) -> BoxFut<'a, Result<ToolScopeEvaluation, PolicyError>> {
-        Box::pin(async move {
-            Ok(
-                evaluate_verified_installed_scope(self.driver, self.pool, caller, call)
-                    .await?
-                    .map_or(ToolScopeEvaluation::NoMatch, ToolScopeEvaluation::Decision),
-            )
-        })
+        Box::pin(evaluate_scope(self.driver, self.pool, caller, call))
     }
 }
 
