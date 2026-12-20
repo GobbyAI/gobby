@@ -77,6 +77,43 @@ pub(super) fn waiting_trees(variables: &Value) -> BTreeMap<String, JobTree> {
         .collect()
 }
 
+/// The stopped calls that wait on an output file, as `settle_ended_owner_calls` selects them in
+/// `src/gobby/workflows/owner_end_settle.py`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct StoppedCalls {
+    pub(super) snapshots: Vec<String>,
+    /// Each call's id and checkout root.
+    pub(super) shell: Vec<(String, String)>,
+    pub(super) git: BTreeSet<String>,
+}
+
+pub(super) fn stopped_calls(variables: &Value, stopped: &BTreeSet<String>) -> StoppedCalls {
+    let waiting = |key: &str| {
+        variables
+            .get(key)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, entry)| entry["output_path"].is_string())
+    };
+    StoppedCalls {
+        snapshots: waiting(SNAPSHOTS)
+            .filter(|(id, _)| stopped.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect(),
+        shell: waiting(CALLS)
+            .filter(|(id, _)| stopped.contains(*id))
+            .filter_map(|(id, entry)| Some((id.clone(), entry["root"].as_str()?.to_owned())))
+            .collect(),
+        git: waiting(GIT_OPERATIONS)
+            .filter(|(_, entry)| entry["pending"].as_bool() == Some(true))
+            .filter_map(|(_, entry)| entry["call_id"].as_str())
+            .filter(|id| stopped.contains(*id))
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
 pub(super) struct ScopedState {
     pub(super) terminal: Value,
     pub(super) variables: Value,
@@ -322,6 +359,7 @@ impl Store<'_> {
         call_id: &str,
         after: Option<&Digests>,
         event: ShellEditTime,
+        completion: Completion,
     ) -> anyhow::Result<()> {
         self.pool
             .transaction(None, async |txn| {
@@ -331,7 +369,8 @@ impl Store<'_> {
                     SessionVariableTransfer::new(peers.keys().copied().chain([self.session]));
                 txn.acquire_lock(&lock).await?;
                 self.require_scope(txn).await?;
-                if !self.hold_registration(txn, root).await? {
+                let registered = self.hold_registration(txn, root).await?;
+                if !registered && completion == Completion::Reported {
                     return Ok(());
                 }
                 // Keep the registered receipt in flight until the scan is complete.
@@ -347,14 +386,20 @@ impl Store<'_> {
                     return Ok(());
                 };
                 // Pending/background calls can only be settled by a separate completion proof.
-                if call["pending_receipt"].as_bool() == Some(true)
-                    || call["output_path"].is_string()
+                if completion == Completion::Reported
+                    && (call["pending_receipt"].as_bool() == Some(true)
+                        || call["output_path"].is_string())
                 {
                     return Ok(());
                 }
-                let Ok(before) = serde_json::from_value(call["dirty"].clone()) else {
+                let before: Option<Digests> = serde_json::from_value(call["dirty"].clone()).ok();
+                if before.is_none() && completion == Completion::Reported {
                     return Ok(());
-                };
+                }
+                // A stopped call never waits again: without a registered checkout and a readable
+                // first scan it settles with nothing attributed.
+                let after = after.filter(|_| registered && before.is_some());
+                let before = before.unwrap_or_default();
                 let peer_overlap = self
                     .mark_peers_overlapped(txn, peers, root, event.now)
                     .await?;
@@ -420,6 +465,7 @@ impl Store<'_> {
         call_id: &str,
         receipt: Option<&BackgroundReceipt>,
         job_tree: Option<&JobTree>,
+        completion: Completion,
     ) -> anyhow::Result<()> {
         self.pool
             .transaction(None, async |txn| {
@@ -443,7 +489,8 @@ impl Store<'_> {
                 else {
                     return Ok(());
                 };
-                if !self.hold_registration(txn, root).await? {
+                let registered = self.hold_registration(txn, root).await?;
+                if !registered && completion == Completion::Reported {
                     return Ok(());
                 }
                 mutate_in(
@@ -465,8 +512,10 @@ impl Store<'_> {
                             .and_then(|value| serde_json::from_value(value).ok())
                             .unwrap_or_default();
                         // The locked scan and the write are one observation of the claimed ledger.
+                        // An unregistered checkout is never read.
                         let paths = owned
                             .keys()
+                            .filter(|_| registered)
                             .filter_map(|path| {
                                 Some((path.clone(), checkout_fingerprint(Path::new(root), path)?))
                             })
@@ -620,6 +669,15 @@ impl Store<'_> {
         }
         Ok(peers)
     }
+}
+
+/// What proves a call ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Completion {
+    /// The call's own result, which does not end a background call.
+    Reported,
+    /// The call's recorded job tree, stopped and empty.
+    JobsStopped,
 }
 
 pub(super) struct ShellEditTime {

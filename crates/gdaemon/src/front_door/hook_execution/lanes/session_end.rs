@@ -1,22 +1,20 @@
 //! The session-end lane: the session processor slot and the end services. The lane builds the
 //! processor over its own host; building it starts no poll loop and registers no session.
-//! Every end service still refuses as unbound.
+//! The end services read and write only inside the admitted owner's scope; the door, which
+//! holds the event, admits the ended run.
 
 use std::sync::Arc;
 
-use gobby_core::route_family::BoxFut;
-use gobby_ingress::seams::HandlerError;
 use gobby_sessions::processor::Processor;
-use uuid::Uuid;
 
 use super::LaneHandles;
-use crate::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
-use crate::hook_handlers::composer::provider_recovery::WakeBinding;
-use crate::hook_handlers::session_end::{SessionEndStep, SessionEndTerminal};
+use crate::hook_handlers::composer::end_ports::EndServices;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 
+mod decision;
 mod host;
+mod services;
 #[cfg(test)]
 mod tests;
 
@@ -36,58 +34,6 @@ fn processor_with<C: WorkerChannel + Send + Sync + 'static>(
     Some(Arc::new(Processor::new(Arc::new(host), cache_dir)))
 }
 
-pub(super) fn end_services(_handles: &LaneHandles) -> Arc<dyn EndServices + Send + Sync> {
-    Arc::new(UnboundEnd)
-}
-
-struct UnboundEnd;
-
-impl EndServices for UnboundEnd {
-    fn apply<'a>(
-        &'a self,
-        _owner: WakeBinding<'a>,
-        _step: SessionEndStep<'a>,
-    ) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async { Err(unbound()) })
-    }
-
-    fn attested_turns<'a>(
-        &'a self,
-        _owner: WakeBinding<'a>,
-    ) -> BoxFut<'a, Result<u32, HandlerError>> {
-        Box::pin(async { Err(unbound()) })
-    }
-
-    fn workflow_cleanup_available(&self) -> Result<bool, HandlerError> {
-        Err(unbound())
-    }
-
-    fn live_terminal<'a>(
-        &'a self,
-        _owner: WakeBinding<'a>,
-    ) -> BoxFut<'a, Result<Option<SessionEndTerminal>, HandlerError>> {
-        Box::pin(async { Err(unbound()) })
-    }
-
-    fn admit_run<'a>(
-        &'a self,
-        _owner: WakeBinding<'a>,
-    ) -> BoxFut<'a, Result<Option<EndRun<'a>>, HandlerError>> {
-        Box::pin(async { Err(unbound()) })
-    }
-
-    fn decision<'a>(
-        &'a self,
-        _owner: WakeBinding<'a>,
-        _run_id: Uuid,
-        _attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
-        Box::pin(async { Err(unbound()) })
-    }
-}
-
-fn unbound() -> HandlerError {
-    HandlerError::SeamUnavailable {
-        message: "the session-end lane is unbound".to_owned(),
-    }
+pub(super) fn end_services(handles: &LaneHandles) -> Arc<dyn EndServices + Send + Sync> {
+    Arc::new(services::LaneEnd::new(handles))
 }

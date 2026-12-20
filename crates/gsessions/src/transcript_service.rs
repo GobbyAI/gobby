@@ -32,7 +32,7 @@ use crate::transcripts::raw_read::{
     ConfinedPrimary, TranscriptFile, TranscriptReference, TranscriptReferenceError,
     TranscriptRoots, archive_file_name, archive_lines, open_regular_io, regular_file_metadata,
 };
-use crate::transcripts::reader::{TranscriptCounts, cli_format, live_counts};
+use crate::transcripts::reader::{TranscriptCounts, cli_format, index_activity, live_counts};
 use crate::transcripts::render::RenderedMessage;
 use crate::transcripts::source::resolve_effective_source;
 use crate::transcripts::window::{WindowOrder, WindowRequest, render_indexed_window};
@@ -459,6 +459,62 @@ pub enum TranscriptReaderError {
     ForeignMachine,
     #[error("session not found")]
     SessionNotFound,
+}
+
+/// Python's `get_activity_counts`: the session's tool calls, then its turns, from the live
+/// transcript, else the archive. `None` when there is no session or no transcript to count.
+pub async fn activity_counts(
+    host: &TranscriptHost,
+    config: Option<&ConfigEpoch>,
+    session_id: Uuid,
+) -> Result<Option<[i64; 2]>, TranscriptReaderError> {
+    let Some(row) = literal_row(host.pool(), session_id)
+        .await
+        .map_err(|_| TranscriptReaderError::Unavailable)?
+    else {
+        return Ok(None);
+    };
+    let owned = host
+        .owned(row, config)
+        .map_err(|NotOwned| TranscriptReaderError::ForeignMachine)?;
+    host.blocking(move || count_activity(&owned))
+        .await
+        .and_then(|counts| counts)
+        .map_err(|_| TranscriptReaderError::Unavailable)
+}
+
+fn count_activity(owned: &Owned) -> io::Result<Option<[i64; 2]>> {
+    let count = |file: TranscriptFile<'_>| -> io::Result<Option<[i64; 2]>> {
+        let format = cli_format(&effective_source(file, &owned.row.source)?);
+        let session = owned.row.id.to_string();
+        let index = build_index_with_clock(file, format, &session, chrono::Utc::now)?;
+        let counts = index_activity(&index);
+        Ok(Some(
+            [counts.tool_call_count, counts.turn_count]
+                .map(|count| i64::try_from(count).unwrap_or(i64::MAX)),
+        ))
+    };
+    if let Some(live) = live_transcript(owned) {
+        return count(live.file());
+    }
+    let archive = owned
+        .archive_file()
+        .filter(|path| regular_file_metadata(path).is_some());
+    let Some(archive) = archive else {
+        return Ok(None);
+    };
+    match count(TranscriptFile::from(archive.as_path())) {
+        // Python reads an archive it cannot decompress as no transcript.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(None)
+        }
+        counts => counts,
+    }
 }
 
 /// Python's `get_rendered_messages`: a head window of at most 200 rendered groups from the

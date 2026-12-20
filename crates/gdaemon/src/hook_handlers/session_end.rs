@@ -38,14 +38,24 @@ pub enum SessionEndStep<'a> {
     CancelSpawnedClear,
     ResetOperatorIdentity,
     SettleGracefulOwner,
-    EnqueueAutoLink { cwd: Option<&'a str> },
-    CompleteAdmittedRun { attested_turns: Option<u32> },
+    EnqueueAutoLink {
+        cwd: Option<&'a str>,
+    },
+    CompleteAdmittedRun {
+        attested_turns: Option<u32>,
+    },
     UnbindEpicWorkspace,
     DeleteStepInstances,
+    /// Stops transcript processing for the session, also after an earlier step's error.
+    UnregisterProcessor,
     ReleasePlanningLocks,
     WriteStatus(SessionEndStatus),
-    ReleaseTerminal { terminal_id: Uuid },
-    MarkTerminalExited { terminal_id: Uuid },
+    ReleaseTerminal {
+        terminal_id: Uuid,
+    },
+    MarkTerminalExited {
+        terminal_id: Uuid,
+    },
 }
 
 pub trait SessionEndPorts: Sync {
@@ -74,7 +84,6 @@ pub async fn session_end(
         return Ok(allow);
     }
 
-    ports.apply(MarkRecentlyHandled).await?;
     let reason = end_reason(event.data.get("reason"));
     let previous_status = binding.previous_status.as_deref();
     let status = classify_end_status(reason, Some(&binding.session_type), previous_status);
@@ -83,70 +92,83 @@ pub async fn session_end(
     let reconcile_terminal = terminal_outcome && !spawned_clear;
     let session_id = binding.session_id;
 
-    if reason == SessionEndReason::Clear {
-        let step = if spawned_clear {
-            CancelSpawnedClear
-        } else {
-            ResetOperatorIdentity
-        };
-        ports.apply(step).await?;
-    }
-    if matches!(
-        reason,
-        SessionEndReason::Exit | SessionEndReason::Logout | SessionEndReason::PromptInputExit
-    ) {
-        apply_best_effort(
-            ports,
-            session_id,
-            "settle graceful owner",
-            SettleGracefulOwner,
-        )
-        .await;
-    }
-    let cwd = event.data.get("cwd").and_then(Value::as_str);
-    apply_best_effort(
-        ports,
-        session_id,
-        "enqueue auto-link",
-        EnqueueAutoLink { cwd },
-    )
-    .await;
-
-    if reconcile_terminal {
-        if binding.has_admitted_run {
-            let attested_turns = if binding.hub_local {
-                None
+    let settled: Result<(), HandlerError> = async {
+        ports.apply(MarkRecentlyHandled).await?;
+        if reason == SessionEndReason::Clear {
+            let step = if spawned_clear {
+                CancelSpawnedClear
             } else {
-                Some(ports.attested_turns().await.unwrap_or_else(|_| {
-                    tracing::warn!(%session_id, "SessionEnd could not read attested turns");
-                    0
-                }))
+                ResetOperatorIdentity
             };
+            ports.apply(step).await?;
+        }
+        if matches!(
+            reason,
+            SessionEndReason::Exit | SessionEndReason::Logout | SessionEndReason::PromptInputExit
+        ) {
             apply_best_effort(
                 ports,
                 session_id,
-                "complete admitted run",
-                CompleteAdmittedRun { attested_turns },
+                "settle graceful owner",
+                SettleGracefulOwner,
             )
             .await;
         }
+        let cwd = event.data.get("cwd").and_then(Value::as_str);
         apply_best_effort(
             ports,
             session_id,
-            "unbind epic workspace",
-            UnbindEpicWorkspace,
+            "enqueue auto-link",
+            EnqueueAutoLink { cwd },
         )
         .await;
+
+        if reconcile_terminal {
+            if binding.has_admitted_run {
+                let attested_turns = if binding.hub_local {
+                    None
+                } else {
+                    Some(ports.attested_turns().await.unwrap_or_else(|_| {
+                        tracing::warn!(%session_id, "SessionEnd could not read attested turns");
+                        0
+                    }))
+                };
+                apply_best_effort(
+                    ports,
+                    session_id,
+                    "complete admitted run",
+                    CompleteAdmittedRun { attested_turns },
+                )
+                .await;
+            }
+            apply_best_effort(
+                ports,
+                session_id,
+                "unbind epic workspace",
+                UnbindEpicWorkspace,
+            )
+            .await;
+        }
+        if terminal_outcome && ports.workflow_cleanup_available()? {
+            apply_best_effort(
+                ports,
+                session_id,
+                "delete step instances",
+                DeleteStepInstances,
+            )
+            .await;
+        }
+        Ok(())
     }
-    if terminal_outcome && ports.workflow_cleanup_available()? {
-        apply_best_effort(
-            ports,
-            session_id,
-            "delete step instances",
-            DeleteStepInstances,
-        )
-        .await;
-    }
+    .await;
+    apply_best_effort(
+        ports,
+        session_id,
+        "unregister the transcript processor",
+        UnregisterProcessor,
+    )
+    .await;
+    settled?;
     apply_best_effort(
         ports,
         session_id,
