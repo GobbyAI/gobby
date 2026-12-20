@@ -22,7 +22,9 @@ use gobby_core::{
 };
 use gobby_tasks::write::backup::{BackupFile, backup, restore};
 use gobby_test_support::database::start_migrated_run_database;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{
+    DbUrlError, GuardMode, HubGuard, check_test_hub, database_url_for_tests,
+};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
@@ -37,14 +39,6 @@ const PROJECT: &str = "5e000000-0000-4000-8000-000000000001";
 const FOREIGN_PROJECT: &str = "5e000000-0000-4000-8000-000000000002";
 const FOREIGN_TASK: &str = "5e000000-0000-4000-8000-0000000b0001";
 const SEEDED_TASKS: usize = 8;
-
-/// The allocated isolated hubs, as a literal allowlist checked before any connection.
-const HUBS: [&str; 4] = [
-    "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test",
-    "postgresql://gobby_test:gobby_test@127.0.0.1:60893/gobby_test",
-    "postgresql://gobby_test:gobby_test@127.0.0.1:60894/gobby_test",
-    "postgresql://gobby_test:gobby_test@127.0.0.1:60895/gobby_test",
-];
 
 const SEEDED: &[&str] = &["projects", "sessions", "tasks"];
 const WITH_SESSIONS: &[&str] = &["projects", "sessions"];
@@ -85,6 +79,22 @@ fn block(name: &str) -> Result<&'static str> {
     Ok(rest.find("\n-- block: ").map_or(rest, |end| &rest[..end]))
 }
 
+/// Admits `url` only as an allocated isolated test hub, before any connection: GOBBY_TEST_PROTECT=1,
+/// then the shared guard (loopback gobby_test on the allocated test ports), whose answer must be
+/// test-hub mode. A rehearsal profile is refused.
+fn admit_test_hub(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<HubGuard> {
+    ensure!(
+        env("GOBBY_TEST_PROTECT").as_deref() == Some("1"),
+        "backup replay runs only with GOBBY_TEST_PROTECT=1"
+    );
+    let guard = check_test_hub(Some(url), env, None)?;
+    ensure!(
+        guard.mode == GuardMode::TestHub,
+        "backup replay runs only against an allocated test hub, never a rehearsal profile"
+    );
+    Ok(guard)
+}
+
 /// Runs `test` on a fresh migrated database holding exactly the named seed blocks.
 fn with_blocks(blocks: &[&str], test: impl AsyncFnOnce(Client, Pool) -> Result<()>) -> Result<()> {
     let url = match database_url_for_tests() {
@@ -95,11 +105,7 @@ fn with_blocks(blocks: &[&str], test: impl AsyncFnOnce(Client, Pool) -> Result<(
         }
         Err(error) => return Err(error.into()),
     };
-    ensure!(
-        HUBS.contains(&url.as_str()) && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
-        "backup replay runs only against an allocated isolated hub with GOBBY_TEST_PROTECT=1"
-    );
-    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let guard = admit_test_hub(&url, &|name| std::env::var(name).ok())?;
     let identity = schema_identity();
     let database = start_migrated_run_database(
         &guard,
@@ -265,6 +271,41 @@ fn records(content: &str) -> Result<Vec<Value>> {
         .lines()
         .map(serde_json::from_str)
         .collect::<serde_json::Result<_>>()?)
+}
+
+/// A rehearsal profile the shared guard accepts is refused here before any connection: nothing
+/// listens on its port, and the refusal comes from the admission alone.
+#[test]
+fn a_rehearsal_profile_is_refused_before_any_connection() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let home = scratch.0.join("rehearsal-home");
+    fs::create_dir(&home)?;
+    let profile = scratch.0.join("rehearsal-profile.json");
+    let body = json!({
+        "gobby_home": home.display().to_string(),
+        "postgres_host": "127.0.0.1",
+        "postgres_system_identifier": "7000000000000000001",
+        "services": {"postgres": {"port": 61503}},
+    });
+    write_private(&profile, &body.to_string())?;
+    let profile = profile.display().to_string();
+    let env = |name: &str| match name {
+        "GOBBY_TEST_PROTECT" => Some("1".to_owned()),
+        "GOBBY_HUB_REHEARSAL_PROFILE" => Some(profile.clone()),
+        _ => None,
+    };
+    let url = "postgresql://gobby_test:gobby_test@127.0.0.1:61503/gobby_test";
+    assert_eq!(
+        check_test_hub(Some(url), &env, None)?.mode,
+        GuardMode::Rehearsal,
+        "the shared guard alone accepts the profile"
+    );
+    let refused = admit_test_hub(url, &env).expect_err("the fixture refuses a rehearsal profile");
+    assert!(
+        refused.to_string().contains("never a rehearsal profile"),
+        "{refused}"
+    );
+    Ok(())
 }
 
 #[test]

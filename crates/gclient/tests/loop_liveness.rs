@@ -897,6 +897,8 @@ struct LatencyRow {
 /// path (memory b59e4ce9). Prints one row per pane count, then the table.
 #[tokio::test]
 async fn keystroke_latency_by_pane_count() {
+    // 100 extra panes hold more than launchd's default soft limit of 256 descriptors.
+    gobby_terminal::platform::raise_server_nofile_limit();
     let mut table = Vec::new();
     for extra in LATENCY_PANE_COUNTS {
         let mock = MockDaemon::start("local-token").await;
