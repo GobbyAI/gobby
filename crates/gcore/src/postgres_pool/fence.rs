@@ -75,6 +75,17 @@ impl FenceCapture {
         CAPTURED.try_with(Clone::clone).ok()
     }
 
+    /// Whether a transaction bound by this capture, or by a clone of it, was refused because its
+    /// authority was revoked or its epoch had risen.
+    pub fn refused(&self) -> bool {
+        false
+    }
+
+    /// Whether the capture in force on this task, if any, saw such a refusal.
+    pub fn current_refused() -> bool {
+        Self::current().is_some_and(|capture| capture.refused())
+    }
+
     /// `work` carrying the capture in force on this task, if any, for `tokio::spawn`: a task
     /// spawned from a request keeps the binding the request entered with.
     pub fn carry<F: Future>(work: F) -> impl Future<Output = F::Output> {

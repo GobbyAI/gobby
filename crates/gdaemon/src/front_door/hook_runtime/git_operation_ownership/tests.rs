@@ -35,6 +35,8 @@ struct State {
 struct Host {
     state: Arc<Mutex<State>>,
     rolled_back: Arc<tokio::sync::Notify>,
+    /// Whether each rollback ran with a write-fence capture in force, in run order.
+    carried: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Host {
@@ -97,7 +99,13 @@ impl GitOperationHost for Host {
     ) -> BoxFut<'static, Result<(), GitOperationError>> {
         let state = Arc::clone(&self.state);
         let rolled_back = Arc::clone(&self.rolled_back);
+        let carried = Arc::clone(&self.carried);
         Box::pin(async move {
+            let capture = gobby_core::postgres_pool::FenceCapture::current();
+            carried
+                .lock()
+                .expect("lock carried")
+                .push(capture.is_some());
             assert_eq!(scope, SCOPE);
             change(&mut state.lock().expect("lock fixture state").entries)?;
             rolled_back.notify_one();
@@ -412,5 +420,77 @@ async fn finish_clears_unproved_entries_and_preserves_a_concurrent_replacement()
         "unproved entries are removed"
     );
     assert_eq!(host.state().entries.get("/replacement"), Some(&replacement));
+    Ok(())
+}
+
+/// A capture of a pool that is never connected: what the request's scope carries.
+fn request_capture() -> gobby_core::postgres_pool::FenceCapture {
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    Pool::build(
+        "postgresql://gobby_test:gobby_test@127.0.0.1:1/gobby_test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-rollback-capture".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )
+    .expect("an unconnected pool")
+    .with_fence(gobby_core::write_fence::WriteFence::new(
+        "rollbackfence001",
+        1,
+    ))
+    .capture_fence()
+}
+
+/// RED 5163 F17: the reservation rollback writes to the hub, so it keeps the write fence of the
+/// request that published the reservation, whether it is awaited after a refusal or started
+/// from `Drop` when the delivery expires. FAILS at RED: both run on a bare spawn.
+#[tokio::test]
+async fn reservation_rollback_keeps_the_requests_write_fence() -> Result<(), GitOperationError> {
+    let capture = request_capture();
+
+    // Awaited: a peer owns the root, so begin refuses and rolls its reservation back.
+    let refused = Host::default();
+    refused.snapshot("/peer", Some("merge-1"), json!({}));
+    refused.state().peer = Some("/peer".into());
+    let owner = GitOperationOwnership::new(&refused);
+    let result = capture
+        .clone()
+        .scope(owner.begin_git_operation_call(SCOPE, "peer contender", &["/peer"]))
+        .await;
+    assert!(
+        matches!(result, Err(GitOperationError::Refused(_))),
+        "{result:?}"
+    );
+
+    // From `Drop`: the delivery expires during the peer read.
+    let previous =
+        json!({"call_id": "prior", "identity": "merge-1", "started_at": 42, "hashes": {}});
+    let expired = Host::with_entries(json!({"/repo": previous}));
+    expired.snapshot("/repo", Some("merge-1"), json!({}));
+    expired.state().stall_peer = true;
+    let owner = GitOperationOwnership::new(&expired);
+    let result = capture
+        .scope(tokio::time::timeout(
+            Duration::from_millis(10),
+            owner.begin_git_operation_call(SCOPE, "expired", &["/repo"]),
+        ))
+        .await;
+    assert!(result.is_err(), "delivery expires during the peer read");
+    tokio::time::timeout(Duration::from_secs(1), expired.rolled_back.notified())
+        .await
+        .expect("the dropped rollback runs");
+
+    let carried = |host: &Host| host.carried.lock().expect("lock carried").clone();
+    assert_eq!(
+        carried(&refused),
+        [true],
+        "the awaited rollback keeps the fence"
+    );
+    assert_eq!(
+        carried(&expired),
+        [true],
+        "the dropped rollback keeps the fence"
+    );
     Ok(())
 }
