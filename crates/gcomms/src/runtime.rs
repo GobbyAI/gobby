@@ -155,6 +155,7 @@ pub struct ActiveChannel {
 /// Finds connected channels by name (Python's `_adapters` and `_channel_by_name`).
 pub trait ActiveChannels: Send + Sync {
     fn active_channel(&self, name: &str) -> Option<ActiveChannel>;
+    fn active_channels(&self) -> Vec<ActiveChannel>;
 }
 
 /// The channels' adapter connections and their runtime state. Clones share one runtime.
@@ -169,6 +170,17 @@ impl ActiveChannels for ChannelRuntime {
             config: active.channel.clone(),
             adapter: Arc::clone(&active.adapter),
         })
+    }
+
+    fn active_channels(&self) -> Vec<ActiveChannel> {
+        self.state()
+            .active
+            .values()
+            .map(|active| ActiveChannel {
+                config: active.channel.clone(),
+                adapter: Arc::clone(&active.adapter),
+            })
+            .collect()
     }
 }
 
