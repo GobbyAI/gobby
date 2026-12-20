@@ -18,6 +18,7 @@ use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSour
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::super::super::replay_evidence::AdmittedHookDelivery;
 use super::super::Lanes;
 use super::chain::UnboundHandlers;
 use super::refusal::refusal;
@@ -154,6 +155,8 @@ impl SessionStartRuntime for UnboundModels {
 
 /// One delivery's handlers.
 pub(super) struct DoorHandlers<'a> {
+    pub delivery: &'a AdmittedHookDelivery,
+    pub skipped_begin: &'a OnceLock<()>,
     pub lanes: &'a Lanes,
     pub rows: &'a HookRows<'a>,
     /// The row the door bound.
@@ -214,7 +217,14 @@ impl DoorHandlers<'_> {
             debug_echo_enabled: stop.debug_echo,
             shutting_down: self.shutting_down,
         };
-        agent::before_agent(event, &ports).await
+        let Some(replay) = self.delivery.turn_replay() else {
+            return agent::before_agent(event, &ports).await;
+        };
+        if let Some(response) = agent::before_agent_replay(event, &ports, replay).await? {
+            return Ok(response);
+        }
+        let _ = self.skipped_begin.set(());
+        Ok(HookResponse::default())
     }
 
     /// The repository a local worktree hook acts in: the project's registered checkout the hook

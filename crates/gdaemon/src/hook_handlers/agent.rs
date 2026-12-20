@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use gobby_agents::turn::{TurnEvidence, TurnTransition};
+use gobby_agents::turn::{KeylessBeginReplay, TurnEvidence, TurnTransition};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::envelope::Envelope;
 use gobby_ingress::handlers::agent::skill_hint::{
@@ -103,6 +103,19 @@ pub trait AgentTurns: Send + Sync {
         session: Uuid,
         evidence: TurnEvidence,
     ) -> BoxFut<'_, Result<Option<TurnTransition>, HandlerError>>;
+    /// Check replay freshness atomically with begin. A port without that capability refuses.
+    fn begin_replay(
+        &self,
+        _session: Uuid,
+        _evidence: TurnEvidence,
+        _replay: KeylessBeginReplay,
+    ) -> BoxFut<'_, Result<Option<TurnTransition>, HandlerError>> {
+        Box::pin(async {
+            Err(HandlerError::SeamUnavailable {
+                message: "detached turn begin is unavailable".into(),
+            })
+        })
+    }
     fn end(
         &self,
         session: Uuid,
@@ -179,14 +192,36 @@ pub async fn before_agent_with_receipts(
     ports: &AgentPorts<'_>,
     receipt: Option<AdmittedPromptReceipt<'_>>,
 ) -> Result<HookResponse, HandlerError> {
+    Ok(before_agent_prompt(event, ports, receipt, None)
+        .await?
+        .unwrap_or_default())
+}
+
+/// A detached prompt that could not begin returns no response or begin effects.
+pub(crate) async fn before_agent_replay(
+    event: &mut HookEvent,
+    ports: &AgentPorts<'_>,
+    replay: KeylessBeginReplay,
+) -> Result<Option<HookResponse>, HandlerError> {
+    before_agent_prompt(event, ports, None, Some(replay)).await
+}
+
+async fn before_agent_prompt(
+    event: &mut HookEvent,
+    ports: &AgentPorts<'_>,
+    receipt: Option<AdmittedPromptReceipt<'_>>,
+    replay: Option<KeylessBeginReplay>,
+) -> Result<Option<HookResponse>, HandlerError> {
     let prompt = event
         .data
         .get("prompt")
         .and_then(Value::as_str)
         .unwrap_or("");
     let trimmed = strip(prompt);
-    if let Some(session) = ports.session {
-        prepare_admitted_prompt(event, ports, session, prompt, trimmed, receipt).await;
+    if let Some(session) = ports.session
+        && !prepare_admitted_prompt(event, ports, session, prompt, trimmed, receipt, replay).await?
+    {
+        return Ok(None);
     }
 
     if is_help_prompt(trimmed) {
@@ -213,16 +248,16 @@ pub async fn before_agent_with_receipts(
                 .map(|(_, body)| body)
                 .filter(|body| !body.is_empty())
                 .unwrap_or(&content);
-            return Ok(HookResponse {
+            return Ok(Some(HookResponse {
                 decision: HookDecision::Block,
                 reason: Some(reason.into()),
                 ..HookResponse::default()
-            });
+            }));
         }
-        return Ok(HookResponse {
+        return Ok(Some(HookResponse {
             context: Some(content),
             ..HookResponse::default()
-        });
+        }));
     }
 
     let mut response = HookResponse::default();
@@ -258,7 +293,7 @@ pub async fn before_agent_with_receipts(
         );
     }
     apply_debug_echo(event.event_type, ports.debug_echo_enabled, &mut response);
-    Ok(response)
+    Ok(Some(response))
 }
 
 pub async fn after_agent(
@@ -311,7 +346,31 @@ async fn prepare_admitted_prompt(
     prompt: &str,
     trimmed: &str,
     receipt: Option<AdmittedPromptReceipt<'_>>,
-) {
+    replay: Option<KeylessBeginReplay>,
+) -> Result<bool, HandlerError> {
+    let closes_session =
+        trimmed.eq_ignore_ascii_case("/clear") || trimmed.eq_ignore_ascii_case("/exit");
+    let replay_transition = if let Some(replay) = replay
+        && event.lifecycle.provider_turn_key.is_none()
+        && !closes_session
+        && !ports.shutting_down
+    {
+        let Some(evidence) =
+            best_effort(event, "project turn evidence", project_turn_evidence(event))
+        else {
+            return Ok(false);
+        };
+        let transition = ports
+            .turns
+            .begin_replay(session.id, evidence, replay)
+            .await?;
+        if !transition.as_ref().is_some_and(|turn| turn.applied) {
+            return Ok(false);
+        }
+        transition
+    } else {
+        None
+    };
     let _ = best_effort(
         event,
         "report attention",
@@ -357,32 +416,38 @@ async fn prepare_admitted_prompt(
         }
     }
 
-    if trimmed.eq_ignore_ascii_case("/clear") || trimmed.eq_ignore_ascii_case("/exit") {
+    if closes_session {
         let _ = best_effort(
             event,
             "dispatch session summary",
             ports.host.dispatch_summary(session).await,
         );
+        return Ok(true);
+    }
+    let transition = if replay_transition.is_some() {
+        replay_transition
     } else if !ports.shutting_down
         && let Some(evidence) =
             best_effort(event, "project turn evidence", project_turn_evidence(event))
     {
-        let transition = best_effort(
+        best_effort(
             event,
             "begin turn",
             ports.turns.begin(session.id, evidence).await,
         )
-        .flatten();
-        if let Some(receipt) = receipt
-            && let Some(generation) =
-                transition.and_then(|turn| receipt_generation(turn, session.id))
-        {
-            receipt
-                .publisher
-                .publish(session, prompt, receipt.occurred_at, generation)
-                .await;
-        }
+        .flatten()
+    } else {
+        None
+    };
+    if let Some(receipt) = receipt
+        && let Some(generation) = transition.and_then(|turn| receipt_generation(turn, session.id))
+    {
+        receipt
+            .publisher
+            .publish(session, prompt, receipt.occurred_at, generation)
+            .await;
     }
+    Ok(true)
 }
 
 fn receipt_generation(turn: TurnTransition, session: Uuid) -> Option<i64> {

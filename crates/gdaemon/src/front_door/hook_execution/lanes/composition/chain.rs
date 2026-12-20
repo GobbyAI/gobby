@@ -31,7 +31,11 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::super::super::{RulePass, row_binding};
+use super::super::super::{
+    RulePass,
+    replay_evidence::{AdmittedHookDelivery, receipt_session},
+    row_binding,
+};
 use super::super::Lanes;
 use super::super::session_start::deferred_startup;
 use super::DeliveryOwners;
@@ -196,6 +200,8 @@ impl HookHandlers for UnboundHandlers {
 
 /// What one pass of a delivery dispatches with.
 pub(in crate::front_door::hook_execution) struct DoorPass<'a> {
+    pub delivery: &'a AdmittedHookDelivery,
+    pub skipped_begin: &'a OnceLock<()>,
     pub manager: &'a HookManager,
     pub pass: &'a RulePass,
     pub rows: &'a HookRows<'a>,
@@ -505,6 +511,8 @@ impl Lanes {
         admission: &mut dyn AdmissionRelease,
     ) -> Result<Dispatched, DispatchError> {
         let DoorPass {
+            delivery,
+            skipped_begin,
             manager,
             pass,
             rows,
@@ -562,6 +570,8 @@ impl Lanes {
         };
         let webhooks = rules.webhooks();
         let native = DoorHandlers {
+            delivery,
+            skipped_begin,
             lanes: self,
             rows,
             bound: row,
@@ -651,25 +661,6 @@ impl Lanes {
             exported: pass.exported,
         })
     }
-}
-
-/// The session a delivery's one receipt goes to: its live pass's, or that of the deferred start
-/// that ended the delivery before it (hook_manager.py:484-506). Two sessions in one delivery, or
-/// startup effects no receipt would carry, refuse it, so nothing staged is dropped.
-fn receipt_session(
-    live: Option<Uuid>,
-    start: Option<Uuid>,
-    carried: &StagedEffects,
-) -> Result<Option<Uuid>, DispatchError> {
-    let session = match (live, start) {
-        (Some(live), Some(start)) if live != start => None,
-        (live, start) => Some(live.or(start)),
-    };
-    match session {
-        Some(None) if *carried != StagedEffects::default() => None,
-        session => session,
-    }
-    .ok_or(DispatchError::Rule(DriverError::SeamUnavailable))
 }
 
 #[cfg(test)]
