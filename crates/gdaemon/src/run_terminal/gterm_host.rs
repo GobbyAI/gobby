@@ -10,15 +10,18 @@
 //! (with `None`, a stop by the host path also ends `Uncertain`). The pid is never logged.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::control::ControlError;
-use gobby_terminals::host::HostInfo;
+use gobby_terminals::host::{HostInfo, HostOptions, open_control};
 use uuid::Uuid;
 
 use super::{RunHost, RunHostControl};
+
+/// What a successful open proved: the pid, the epoch and the start fingerprint.
+type Proof = (u32, String, u64);
 
 /// The gterm host of this machine, as the run terminals reach it.
 pub struct GtermRunHost {
@@ -27,8 +30,8 @@ pub struct GtermRunHost {
     machine: Uuid,
     /// The live start fingerprint of a pid; `gobby_terminals::host::host_start_fingerprint`.
     fingerprint: fn(u32) -> Option<u64>,
-    /// What the last successful open proved: the pid, the epoch and the start fingerprint.
-    proven: Mutex<Option<(u32, String, u64)>>,
+    /// What the last successful open proved.
+    proven: Mutex<Option<Proof>>,
 }
 
 impl GtermRunHost {
@@ -60,43 +63,45 @@ impl GtermRunHost {
 
     /// Keep what a successful open proved. A host whose start fingerprint was not read
     /// proves no pid, and clears the one kept before.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "dormant until GREEN 5140 wires the unhealthy sweep"
-        )
-    )]
     pub(crate) fn prove(&self, info: &HostInfo) {
-        let _ = info;
-        unimplemented!("GREEN 5140")
+        *self.kept() = info
+            .start_fingerprint
+            .map(|start| (info.pid, info.epoch.clone(), start));
     }
 
     /// The epoch of the open that proved the kept pid.
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "dormant until GREEN 5140 wires the unhealthy sweep"
-        )
+        expect(dead_code, reason = "read by the gterm host rows only")
     )]
     pub(crate) fn proven_epoch(&self) -> Option<String> {
-        unimplemented!("GREEN 5140")
+        self.kept().as_ref().map(|(_, epoch, _)| epoch.clone())
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Option<Proof>> {
+        self.proven.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl RunHost for GtermRunHost {
     fn open(&self) -> BoxFut<'_, Result<Box<dyn RunHostControl>, ControlError>> {
+        // A refusal names its kind only, never a configured value or path.
+        let refused = |kind: &'static str| ControlError::Io(std::io::Error::other(kind));
         Box::pin(async move {
-            // RED 5139: read so the stub compiles clean; GREEN 5140 dials with them.
-            let _ = (&self.pool, &self.home, self.machine);
-            unimplemented!("GREEN 5140")
+            let options = HostOptions::from_pool(&self.pool, &self.home, self.machine.to_string())
+                .await
+                .map_err(|_| refused("terminal host settings could not be read"))?
+                .ok_or_else(|| refused("terminal host is not configured"))?;
+            let (client, info) = open_control(&options)
+                .await
+                .map_err(|_| refused("terminal host connection failed"))?;
+            self.prove(&info);
+            Ok(Box::new(client) as Box<dyn RunHostControl>)
         })
     }
 
     fn pid(&self) -> Option<u32> {
-        // RED 5139: read so the stub compiles clean; GREEN 5140 answers from them.
-        let _ = (self.fingerprint, &self.proven);
-        unimplemented!("GREEN 5140")
+        let (pid, start) = self.kept().as_ref().map(|(pid, _, start)| (*pid, *start))?;
+        ((self.fingerprint)(pid) == Some(start)).then_some(pid)
     }
 }

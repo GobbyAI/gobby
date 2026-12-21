@@ -366,8 +366,9 @@ async fn settle_absent(
 }
 
 /// Read what `select_dead_terminal_reason` decides on for the locked run `run_id`, as
-/// `_dead_terminal_reason` reads it. Every input that cannot be read reads as a death.
-async fn dead_terminal_run(
+/// `_dead_terminal_reason` reads it. Every input that cannot be read reads as a death. The
+/// unhealthy sweep's ports read it too (`unhealthy_ports.rs`).
+pub(crate) async fn dead_terminal_run(
     tx: &Transaction<'_>,
     run_id: Uuid,
     inputs: &DeadReasonInputs,

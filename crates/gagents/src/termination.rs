@@ -99,18 +99,47 @@ pub async fn terminate_ended_session_run(
     request: &EndedSessionRun<'_>,
 ) -> Result<EndedRunOutcome, RunReadError> {
     let outcome = pool
-        .fenced_transaction(None, async |tx| settle(tx, sessions, request).await)
+        .fenced_transaction(None, async |tx| settle(tx, sessions, request, None).await)
         .await?;
-    let status = match outcome {
+    match outcome {
         EndedRunOutcome::Terminated { status } | EndedRunOutcome::AlreadyTerminal { status } => {
-            stored_text(status)
+            hand_off(delivery, request.run_id, status).await;
         }
         EndedRunOutcome::OwnedByTerminator
         | EndedRunOutcome::SessionNotBound
         | EndedRunOutcome::NotFound
-        | EndedRunOutcome::AttemptChanged => return Ok(outcome),
-    };
-    let run_id = request.run_id;
+        | EndedRunOutcome::AttemptChanged => {}
+    }
+    Ok(outcome)
+}
+
+/// As [`terminate_ended_session_run`], for a caller that holds no admission for the hook that
+/// ended the session and read `request`'s ids and `attempt` from the run's own row. Under the
+/// run's row lock it settles the run only while the run is pending or running at `attempt`; a
+/// run at another attempt answers [`EndedRunOutcome::AttemptChanged`], with no write and no
+/// hand-off. A run already settled is not handed off either: the owner that settled it owns
+/// its delivery.
+pub async fn terminate_ended_session_attempt(
+    pool: &Pool,
+    delivery: &dyn CompletionDelivery,
+    sessions: StatusSink,
+    request: &EndedSessionRun<'_>,
+    attempt: RunAttempt,
+) -> Result<EndedRunOutcome, RunReadError> {
+    let outcome = pool
+        .fenced_transaction(None, async |tx| {
+            settle(tx, sessions, request, Some(attempt)).await
+        })
+        .await?;
+    if let EndedRunOutcome::Terminated { status } = outcome {
+        hand_off(delivery, request.run_id, status).await;
+    }
+    Ok(outcome)
+}
+
+/// Hand a settled run's completion off once, after commit.
+async fn hand_off(delivery: &dyn CompletionDelivery, run_id: Uuid, status: RunStatus) {
+    let status = stored_text(status);
     // The run is already settled, so a refusal while the daemon stops changes nothing here.
     let _ = delivery
         .deliver_completion(CompletionHandoff::Composed {
@@ -128,34 +157,20 @@ pub async fn terminate_ended_session_run(
             message: format!("Agent {run_id} completed with status {status}"),
         })
         .await;
-    Ok(outcome)
 }
 
-/// As [`terminate_ended_session_run`], for a caller that holds no admission for the hook that
-/// ended the session and read `request`'s ids and `attempt` from the run's own row. Under the
-/// run's row lock it settles the run only while the run is pending or running at `attempt`; a
-/// run at another attempt answers [`EndedRunOutcome::AttemptChanged`], with no write and no
-/// hand-off.
-pub async fn terminate_ended_session_attempt(
-    pool: &Pool,
-    delivery: &dyn CompletionDelivery,
-    sessions: StatusSink,
-    request: &EndedSessionRun<'_>,
-    attempt: RunAttempt,
-) -> Result<EndedRunOutcome, RunReadError> {
-    let _ = (pool, delivery, sessions, request, attempt);
-    unimplemented!("GREEN 5140")
-}
-
+/// Settle the run under its row lock. With `attempt`, a pending or running run at another
+/// attempt answers [`EndedRunOutcome::AttemptChanged`] and is not written.
 async fn settle(
     tx: &Transaction<'_>,
     sessions: StatusSink,
     request: &EndedSessionRun<'_>,
+    attempt: Option<RunAttempt>,
 ) -> Result<EndedRunOutcome, RunReadError> {
     let Some(row) = tx
         .query_opt(
             "SELECT status, pending_terminal_action IS NOT NULL, child_session_id,
-                    terminal_id
+                    terminal_id, started_at
              FROM agent_runs WHERE id = $1 FOR UPDATE",
             &[&request.run_id],
         )
@@ -185,6 +200,13 @@ async fn settle(
     let stored = status_from_stored(row.get(0))?;
     if !matches!(stored, RunStatus::Pending | RunStatus::Running) {
         return Ok(EndedRunOutcome::AlreadyTerminal { status: stored });
+    }
+    let read = RunAttempt {
+        terminal_id,
+        started_at: row.get(4),
+    };
+    if attempt.is_some_and(|attempt| attempt != read) {
+        return Ok(EndedRunOutcome::AttemptChanged);
     }
     if row.get(1) {
         return Ok(EndedRunOutcome::OwnedByTerminator);

@@ -287,8 +287,7 @@ pub struct HostInfo {
 /// The live start fingerprint of `pid`, as [`HostInfo::start_fingerprint`] records it. `None`
 /// when no such process exists or its start cannot be read, which proves nothing.
 pub fn host_start_fingerprint(pid: u32) -> Option<u64> {
-    let _ = pid;
-    unimplemented!("GREEN 5140")
+    process_start_fingerprint(pid).ok().flatten()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

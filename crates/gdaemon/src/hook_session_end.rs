@@ -212,10 +212,6 @@ impl<'a> OwnerSessionEndReleases<'a> {
 
     /// The release owners for run `run_id` and its child session `session_id`, both read from
     /// the run's own row, under the preconditions of [`terminate_session_end_run`].
-    #[expect(
-        dead_code,
-        reason = "RED 5139 stub: the GREEN 5140 completion builds it"
-    )]
     pub(crate) fn for_run(
         pool: &'a Pool,
         scope: SessionEndScope,
@@ -223,8 +219,15 @@ impl<'a> OwnerSessionEndReleases<'a> {
         session_id: Uuid,
         sandbox: &'a dyn SessionEndSandboxReaping,
     ) -> Self {
-        let _ = (pool, scope, run_id, session_id, sandbox);
-        unimplemented!("GREEN 5140")
+        Self {
+            pool,
+            sandbox,
+            request: SessionEndSandboxRequest {
+                scope,
+                session_id,
+                run_id,
+            },
+        }
     }
 
     async fn lock_admitted_run(
@@ -391,17 +394,11 @@ pub async fn terminate_admitted_session_end(
         held_terminals: termination.held_terminals,
     };
     let outcome = terminate_session_end(pool, delivery, sessions, &request).await?;
-    let worktrees = SessionEndRelease::Worktrees { session_id };
-    let sandbox = SessionEndRelease::Sandbox { run_id };
-    let terminated = [
-        worktrees,
-        SessionEndRelease::RunClone { run_id },
-        SessionEndRelease::DispatchMutex { run_id },
-        SessionEndRelease::SpawnLeaseMarker { run_id },
-        SessionEndRelease::StepInstances { session_id },
-        sandbox,
+    let terminated = terminated_releases(run_id, session_id);
+    let already_terminal = [
+        SessionEndRelease::Worktrees { session_id },
+        SessionEndRelease::Sandbox { run_id },
     ];
-    let already_terminal = [worktrees, sandbox];
     let requests = match outcome {
         EndedRunOutcome::Terminated { .. } => terminated.as_slice(),
         EndedRunOutcome::AlreadyTerminal { .. } => already_terminal.as_slice(),
@@ -410,24 +407,34 @@ pub async fn terminate_admitted_session_end(
         | EndedRunOutcome::NotFound
         | EndedRunOutcome::AttemptChanged => return Ok(outcome),
     };
+    release_in_order(releases, requests).await;
+    Ok(outcome)
+}
+
+/// Every release step of a run this ending settled, in order.
+fn terminated_releases(run_id: Uuid, session_id: Uuid) -> [SessionEndRelease; 6] {
+    [
+        SessionEndRelease::Worktrees { session_id },
+        SessionEndRelease::RunClone { run_id },
+        SessionEndRelease::DispatchMutex { run_id },
+        SessionEndRelease::SpawnLeaseMarker { run_id },
+        SessionEndRelease::StepInstances { session_id },
+        SessionEndRelease::Sandbox { run_id },
+    ]
+}
+
+/// Attempt each release in order; a failed step is logged and the next still runs.
+async fn release_in_order(releases: &dyn SessionEndReleases, requests: &[SessionEndRelease]) {
     for &release in requests {
         if let Err(error) = releases.release(release).await {
             tracing::warn!(?release, %error, "SessionEnd resource release failed");
         }
     }
-    Ok(outcome)
 }
 
 /// A run that one ending settles with no admission, as its caller read it from the run's own
 /// row in one pass. The attempt is never a token: it only names the attempt that was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "dormant until GREEN 5140 wires the unhealthy sweep"
-    )
-)]
 pub(crate) struct RowEndedRun {
     pub(crate) run_id: Uuid,
     /// The run's child session.
@@ -448,13 +455,6 @@ pub(crate) struct RowEndedRun {
 /// pending or running at `run.attempt` with `run.session_id` bound to it. Any other run is
 /// left as it is, with no release step: unlike the admitted end, a run another owner already
 /// settled gets none either.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "dormant until GREEN 5140 wires the unhealthy sweep"
-    )
-)]
 pub(crate) async fn terminate_session_end_run(
     pool: &Pool,
     delivery: &dyn CompletionDelivery,
@@ -463,14 +463,25 @@ pub(crate) async fn terminate_session_end_run(
     termination: SessionEndTermination<'_>,
     releases: &dyn SessionEndReleases,
 ) -> Result<EndedRunOutcome, RunReadError> {
-    let _ = (
-        pool,
-        delivery,
-        sessions,
-        run,
-        termination,
-        releases,
-        terminate_ended_session_attempt,
-    );
-    unimplemented!("GREEN 5140")
+    let RowEndedRun {
+        run_id,
+        session_id,
+        attempt,
+    } = run;
+    let request = EndedSessionRun {
+        run_id,
+        session_id,
+        action: termination.action,
+        result: termination.result,
+        tool_calls_count: termination.tool_calls_count,
+        turns_used: termination.turns_used,
+        sandbox_violations: termination.sandbox_violations,
+        held_terminals: termination.held_terminals,
+    };
+    let outcome =
+        terminate_ended_session_attempt(pool, delivery, sessions, &request, attempt).await?;
+    if let EndedRunOutcome::Terminated { .. } = outcome {
+        release_in_order(releases, &terminated_releases(run_id, session_id)).await;
+    }
+    Ok(outcome)
 }

@@ -10,12 +10,30 @@ Python-only and is retired with the port.
 
 from __future__ import annotations
 
+import logging
+
+from gobby.worker.gate import current_owner
+
+logger = logging.getLogger(__name__)
+
 
 async def reconcile_remote_runs() -> dict[str, bool | int]:
     """Run the remote run reconcile once.
 
     Answers ``{"available": False}`` when the owner has no reconciler, and
     ``{"available": True, "cleaned": n}`` otherwise. A failed reconcile is logged, as
-    Python's sweep logs it, and counts nothing. It never raises.
+    Python's sweep logs it, and counts nothing. Called as a worker op, inside its owner
+    scope, it never raises; outside one, ``current_owner`` raises ``RuntimeError``.
     """
-    raise NotImplementedError("GREEN 5140")
+    monitor = getattr(current_owner(), "agent_lifecycle_monitor", None)
+    health = getattr(monitor, "_health_monitor", None)
+    reconciler = getattr(health, "_remote_reconciler", None)
+    if reconciler is None:
+        return {"available": False}
+    try:
+        cleaned = int(await reconciler.reconcile())
+    except Exception as error:
+        # The failure's own text can quote a row, so only its type is logged.
+        logger.warning("Remote run reconciliation failed: %s", type(error).__name__)
+        cleaned = 0
+    return {"available": True, "cleaned": cleaned}
