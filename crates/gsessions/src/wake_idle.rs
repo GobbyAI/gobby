@@ -19,11 +19,21 @@ const EVENT: &str = "session_updated";
 pub async fn idle_restart_stale(
     tx: &Transaction<'_>,
     session: Uuid,
-    _observed_updated_at: DateTime<Utc>,
-    _horizon_ms: i64,
+    observed_updated_at: DateTime<Utc>,
+    horizon_ms: i64,
     sink: &StatusSink,
 ) -> Result<bool, TransactionError> {
-    idle(tx, "WHERE id = $1", &[&session], sink).await
+    idle(
+        tx,
+        "AND last_activity IS NOT NULL
+           AND FLOOR(EXTRACT(EPOCH FROM updated_at) * 1000)::bigint <= $4
+           AND FLOOR(EXTRACT(EPOCH FROM last_activity) * 1000)::bigint <= $4",
+        session,
+        observed_updated_at,
+        Some(horizon_ms),
+        sink,
+    )
+    .await
 }
 
 /// Idles an active session whose turn has settled, if its last update is still
@@ -32,25 +42,34 @@ pub async fn idle_restart_stale(
 pub async fn idle_prompt(
     tx: &Transaction<'_>,
     session: Uuid,
-    _observed_updated_at: DateTime<Utc>,
+    observed_updated_at: DateTime<Utc>,
     sink: &StatusSink,
 ) -> Result<bool, TransactionError> {
-    idle(tx, "WHERE id = $1", &[&session], sink).await
+    idle(tx, "", session, observed_updated_at, None, sink).await
 }
 
+/// Idles the row only while it is active and its last update is still `observed`, plus
+/// `extra`, which reads the horizon as `$4`. last_activity is left alone.
 async fn idle(
     tx: &Transaction<'_>,
-    condition: &str,
-    params: &[&(dyn ToSql + Sync)],
+    extra: &str,
+    session: Uuid,
+    observed: DateTime<Utc>,
+    horizon_ms: Option<i64>,
     sink: &StatusSink,
 ) -> Result<bool, TransactionError> {
     let now = Utc::now();
+    let mut params: Vec<&(dyn ToSql + Sync)> = vec![&now, &session, &observed];
+    if let Some(horizon_ms) = &horizon_ms {
+        params.push(horizon_ms);
+    }
     let rows = tx
         .query(
             &format!(
-                "UPDATE sessions SET status = 'idle', updated_at = NOW() {condition} {CHANGED}"
+                "UPDATE sessions SET status = 'idle', updated_at = $1
+                 WHERE id = $2 AND status = 'active' AND updated_at = $3 {extra} {CHANGED}"
             ),
-            params,
+            &params,
         )
         .await?;
     for row in &rows {

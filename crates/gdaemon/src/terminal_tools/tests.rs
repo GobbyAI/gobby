@@ -37,6 +37,9 @@ const PROJECT: &str = "26000000-0000-4000-8000-000000000003";
 const CALLER: &str = "26000000-0000-4000-8000-000000000004";
 const TARGET: &str = "26000000-0000-4000-8000-000000000005";
 const TERMINAL: &str = "26000000-0000-4000-8000-000000000006";
+/// How long the fixture waits for the scripted worker's reply: every script answers at once
+/// except a wedged one, which this bound ends.
+const WORKER_REPLY_BUDGET: Duration = Duration::from_secs(2);
 const OTHER_USER: &str = "26000000-0000-4000-8000-000000000007";
 const OTHER_MACHINE: &str = "26000000-0000-4000-8000-000000000008";
 
@@ -251,7 +254,8 @@ fn invoke_with(
         adjust(&mut context);
         let script = rig(answers);
         let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
-        let registry = ToolRegistry::new(vec![family_with(pool, ops, source)])?;
+        let registry =
+            ToolRegistry::new(vec![family_with(pool, ops, source, WORKER_REPLY_BUDGET)])?;
         let response = registry
             .call("gobby-sessions", tool, context, arguments)
             .await?;

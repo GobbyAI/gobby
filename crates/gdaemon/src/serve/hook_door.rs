@@ -13,9 +13,9 @@ use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
-use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_sessions::{StatusWorker, status_sink};
 use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
@@ -25,7 +25,6 @@ use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions,
 };
 use crate::front_door::hook_runtime::observer_host::ObserverHost;
-use crate::front_door::hook_runtime::policy::status_sink;
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::worker_ops::WorkerOps;
@@ -86,12 +85,10 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
     let handles = lane_handles(ctx, parts, &inputs);
     // Dormant until a lane dispatches through it; readers take it as a ctx extension. It gets
     // no terminal services yet, so a local terminal wake stays unconfirmed.
-    let wake_host = status_sink(ctx)
-        .map(|sink| NativeAttentionHost::new(Arc::clone(&inputs.pool), inputs.hub, None, sink));
+    let wake_host =
+        NativeAttentionHost::new(Arc::clone(&inputs.pool), inputs.hub, None, status_sink(ctx));
     let door = hook_extensions(inputs, &mut parts.extensions).await;
-    if let Some(wake_host) = wake_host {
-        parts.extensions.insert(wake_host);
-    }
+    parts.extensions.insert(wake_host);
     let drain = recovery_steps(ctx, parts);
     let hold_open_interactions = interactions(ctx, parts).await;
     if let Some(handles) = handles {

@@ -171,6 +171,17 @@ pub trait AttentionHost: Send + Sync {
         &'a self,
         terminal_id: &'a str,
     ) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>>;
+    /// Locks `terminal_id` for a focus replay, only while it is still the pane `withheld`
+    /// names: the host's own record of the pane the wake was withheld from. Every write of
+    /// the locked terminal keeps that authority. A host that cannot honour the record locks
+    /// nothing, so a replay never writes under ordinary authority.
+    fn lock_withheld_terminal<'a>(
+        &'a self,
+        _terminal_id: &'a str,
+        _withheld: &'a (dyn std::any::Any + Send + Sync),
+    ) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
+        Box::pin(async { None })
+    }
     /// Reads only the owning node's current report. Missing or stale reports read as unknown.
     fn node_composer<'a>(
         &'a self,

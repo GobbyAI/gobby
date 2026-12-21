@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use gobby_core::mcp::{
     LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolServer,
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 use crate::state_services::terminal_effects::{RecipientPolicy, TargetGate, TerminalToolEffects};
@@ -22,18 +24,20 @@ pub(crate) fn family<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
 ) -> Box<dyn ToolFamily> {
-    family_with(pool, ops, Arc::new(HubTranscripts::bound))
+    family_with(pool, ops, Arc::new(HubTranscripts::bound), INVOKE_DEADLINE)
 }
 
-/// The family over a given source of the hub's transcripts.
+/// The family over a given source of the hub's transcripts, each worker invoke held to
+/// `invoke_budget`.
 fn family_with<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
     transcripts: HubTranscriptsSource,
+    invoke_budget: Duration,
 ) -> Box<dyn ToolFamily> {
     Box::new(TerminalTools(Arc::new(TerminalService {
         pool,
-        effects: TerminalToolEffects(ops),
+        effects: TerminalToolEffects { ops, invoke_budget },
         transcripts,
     })))
 }
