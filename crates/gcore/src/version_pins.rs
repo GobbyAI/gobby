@@ -26,7 +26,7 @@ pub const MANAGED_BIN_VERSION_PINS: &[ManagedBinaryPin] = &[
     },
     ManagedBinaryPin {
         name: "gterm",
-        version: "0.1.52",
+        version: "0.1.53",
         published: false,
     },
     ManagedBinaryPin {

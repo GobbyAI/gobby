@@ -7,7 +7,7 @@ MANAGED_BIN_VERSION_PINS: dict[str, str] = {
     "ghook": "0.9.107",
     "gcode": "1.9.144",
     "gdaemon": "0.4.196",
-    "gterm": "0.1.52",
+    "gterm": "0.1.53",
     "gclient": "0.1.167",
     "gmcp": "0.1.71",
 }
