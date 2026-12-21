@@ -691,7 +691,6 @@ fn library_writes_all_code_facts() {
             "file",
             "symbols",
             "delete_stale_symbols",
-            "delete_non_symbols",
             "imports",
             "calls",
             "inheritance",

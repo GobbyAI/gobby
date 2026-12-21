@@ -1,7 +1,10 @@
 //! A reparse of an unchanged content version leaves that version's fact rows in place.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::super::file::{index_file, write_parsed_file_facts};
 use super::super::selector_blob::HeadBlobs;
@@ -11,7 +14,9 @@ use super::serial_db::{
     SummaryPreservationCleanup, cleanup_summary_preservation_project,
     connect_summary_preservation_test_db, seed_primary_checkout, test_uuid_param, unique_test_uuid,
 };
+use crate::db;
 use crate::index::{api, hasher, parser};
+use crate::models::CallRelation;
 use crate::node::ParsedFacts;
 
 const SOURCE: &str = "import os
@@ -93,6 +98,7 @@ type Snapshot = BTreeMap<FactKey, RowVersion>;
 /// A primary checkout holding `pkg/mod.py`, its cleanup guard and the file's path.
 struct Checkout {
     conn: postgres::Client,
+    database_url: String,
     project_id: String,
     root: tempfile::TempDir,
     path: PathBuf,
@@ -110,12 +116,13 @@ impl Checkout {
         std::fs::write(&path, SOURCE).expect("write source file");
         cleanup_summary_preservation_project(&mut conn, &project_id).expect("pre-clean rows");
         let cleanup = SummaryPreservationCleanup {
-            database_url,
+            database_url: database_url.clone(),
             project_id: project_id.clone(),
         };
         seed_primary_checkout(&mut conn, &project_id, root.path()).expect("seed checkout");
         Self {
             conn,
+            database_url,
             project_id,
             root,
             path,
@@ -176,30 +183,129 @@ impl Checkout {
 
     /// Writes `facts` as the file's current version through the PostgreSQL sink.
     fn write_facts(&mut self, facts: &ParsedFacts) {
-        let content_hash = self.content_hash();
-        let machine_id = gobby_core::machine::read_local_machine_id().expect("read machine id");
-        let mut tx = self.conn.transaction().expect("start parsed write");
-        let mut sink = PostgresCodeFactSink::new(
-            &mut tx,
-            &self.project_id,
-            self.root.path(),
-            api::IndexWriteMode::Primary,
-            &machine_id,
-        )
-        .expect("seed project row");
-        write_parsed_file_facts(
-            &mut sink,
-            &self.project_id,
-            "pkg/mod.py",
-            "python",
-            &content_hash,
-            SOURCE.len(),
-            facts,
-        )
-        .expect("write parsed facts");
-        tx.commit().expect("commit parsed write");
+        write_version(&mut self.conn, &self.project_id, self.root.path(), facts)
+            .expect("write parsed facts");
     }
 
+    /// A new connection to the test database, for a concurrent writer.
+    fn connect(&self) -> postgres::Client {
+        db::connect_readwrite(&self.database_url).expect("connect concurrent writer")
+    }
+
+    /// The stored calls of the version, each as `callee_name:line:target_kind`.
+    fn stored_calls(&mut self) -> BTreeSet<String> {
+        self.conn
+            .query(
+                "SELECT callee_name || ':' || line || ':' || callee_target_kind
+                 FROM code_calls WHERE project_id = $1",
+                &[&test_uuid_param(&self.project_id)],
+            )
+            .expect("read stored calls")
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    /// The version's `(graph_synced, vectors_synced)` flags.
+    fn sync_flags(&mut self) -> (bool, bool) {
+        let row = self
+            .conn
+            .query_one(
+                "SELECT graph_synced, vectors_synced FROM code_indexed_files WHERE project_id = $1",
+                &[&test_uuid_param(&self.project_id)],
+            )
+            .expect("read version sync flags");
+        (row.get(0), row.get(1))
+    }
+
+    /// Marks the version's projections synced, as a finished projection pass does.
+    fn mark_synced(conn: &mut impl postgres::GenericClient, project_id: &str) {
+        conn.execute(
+            "UPDATE code_indexed_files SET graph_synced = true, vectors_synced = true
+             WHERE project_id = $1",
+            &[&test_uuid_param(project_id)],
+        )
+        .expect("mark version synced");
+    }
+}
+
+/// Writes `facts` as the file's current version through the PostgreSQL sink in one
+/// transaction, as `index_file` does after its parse.
+fn write_version(
+    conn: &mut postgres::Client,
+    project_id: &str,
+    root: &Path,
+    facts: &ParsedFacts,
+) -> anyhow::Result<()> {
+    let content_hash = hasher::content_hash(SOURCE.as_bytes());
+    let machine_id = gobby_core::machine::read_local_machine_id()
+        .map_err(|error| anyhow::anyhow!("read machine id: {error}"))?;
+    let mut tx = conn.transaction()?;
+    let mut sink = PostgresCodeFactSink::new(
+        &mut tx,
+        project_id,
+        root,
+        api::IndexWriteMode::Primary,
+        &machine_id,
+    )?;
+    write_parsed_file_facts(
+        &mut sink,
+        project_id,
+        "pkg/mod.py",
+        "python",
+        &content_hash,
+        SOURCE.len(),
+        facts,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Each proposed call as `callee_name:line:target_kind`, as `Checkout::stored_calls` renders it.
+fn proposed_calls(facts: &ParsedFacts) -> BTreeSet<String> {
+    facts
+        .calls
+        .iter()
+        .map(|call| {
+            format!(
+                "{}:{}:{}",
+                call.callee_name,
+                call.line,
+                call.callee_target_kind.as_str()
+            )
+        })
+        .collect()
+}
+
+/// `facts` without its last call.
+fn without_last_call(facts: &ParsedFacts) -> ParsedFacts {
+    let mut changed = facts.clone();
+    changed.calls.pop().expect("a call to remove");
+    changed
+}
+
+/// Waits until the backend `pid` is blocked on a lock. The deadline only bounds a failure.
+fn wait_for_lock_wait(conn: &mut postgres::Client, pid: i32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let waiting: bool = conn
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'
+                 )",
+                &[&pid],
+            )
+            .expect("observe concurrent writer")
+            .get(0);
+        if waiting {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the concurrent writer never waited on the version row lock");
+}
+
+impl Checkout {
     /// One combined snapshot of the project's rows in `tables`.
     fn snapshot(&mut self, tables: &[FactTable]) -> Snapshot {
         let mut snapshot = Snapshot::new();
@@ -347,4 +453,209 @@ fn changed_calls_at_one_version_rewrite_only_those_rows() {
             version.label
         );
     }
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn unchanged_reparse_keeps_projection_flags_and_changed_calls_dirty_graph() {
+    let mut checkout = Checkout::new("gcode-reparse-flags");
+    let facts = checkout.parsed_facts();
+    checkout.write_facts(&facts);
+    Checkout::mark_synced(&mut checkout.conn, &checkout.project_id);
+
+    checkout.write_facts(&facts);
+    assert_eq!(
+        checkout.sync_flags(),
+        (true, true),
+        "an unchanged reparse keeps both projections synced"
+    );
+
+    checkout.write_facts(&without_last_call(&facts));
+    assert_eq!(
+        checkout.sync_flags(),
+        (false, true),
+        "a changed call dirties the graph projection only"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn stale_local_import_promotion_does_not_resurrect_retired_call() {
+    let mut checkout = Checkout::new("gcode-stale-promotion");
+    let facts = checkout.parsed_facts();
+    let template = facts
+        .calls
+        .first()
+        .expect("the fixture parses a call")
+        .clone();
+    let pending = |name: &str, line: usize| {
+        let mut call = CallRelation::new(
+            template.caller_symbol_id.clone(),
+            name.to_string(),
+            template.file_path.clone(),
+            line,
+        )
+        .with_local_import_target(name.to_string(), vec!["pkg/other.py".to_string()]);
+        call.content_hash = checkout.content_hash();
+        call
+    };
+    let retired = pending("retired_import", 201);
+    let kept = pending("kept_import", 202);
+    let mut with_pending = facts.clone();
+    with_pending.calls.extend([retired.clone(), kept.clone()]);
+    checkout.write_facts(&with_pending);
+    let mut reparsed = facts.clone();
+    reparsed.calls.push(kept.clone());
+    // A reparse retires one pending call after a promotion pass has read both.
+    checkout.write_facts(&reparsed);
+
+    let target = facts
+        .symbols
+        .first()
+        .expect("the fixture parses a symbol")
+        .id
+        .clone();
+    let resolve = |call: &CallRelation| {
+        CallRelation::new(
+            call.caller_symbol_id.clone(),
+            call.callee_name.clone(),
+            call.file_path.clone(),
+            call.line,
+        )
+        .with_symbol_target(target.clone())
+    };
+    let mut tx = checkout.conn.transaction().expect("start promotion");
+    api::promote_local_import_calls(
+        &mut tx,
+        &checkout.project_id,
+        &[retired.clone(), kept.clone()],
+        &[resolve(&retired), resolve(&kept)],
+    )
+    .expect("promote pending calls");
+    tx.commit().expect("commit promotion");
+
+    let mut expected = proposed_calls(&facts);
+    expected.insert("kept_import:202:symbol".to_string());
+    assert_eq!(
+        checkout.stored_calls(),
+        expected,
+        "the retired pending call stays retired and the kept one is promoted"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn stale_before_snapshot_keeps_projection_dirty() {
+    let mut checkout = Checkout::new("gcode-reparse-moved-read");
+    let facts = checkout.parsed_facts();
+    let changed = without_last_call(&facts);
+    let content_hash = checkout.content_hash();
+    checkout.write_facts(&facts);
+
+    // Writer B holds the version row lock, the lock a promotion takes, rewrites the calls
+    // and leaves the projection synced to its rows, as if projected before writer A reads.
+    let mut holder = checkout.connect();
+    let mut tx = holder.transaction().expect("start writer B");
+    tx.execute(
+        "SELECT 1 FROM code_indexed_files
+         WHERE project_id = $1 AND file_path = 'pkg/mod.py' AND content_hash = $2
+         FOR NO KEY UPDATE",
+        &[&test_uuid_param(&checkout.project_id), &content_hash],
+    )
+    .expect("lock the version row");
+    api::upsert_calls(
+        &mut tx,
+        &checkout.project_id,
+        "pkg/mod.py",
+        &content_hash,
+        &changed.calls,
+    )
+    .expect("writer B rewrites the calls");
+    Checkout::mark_synced(&mut tx, &checkout.project_id);
+
+    // Writer A reparses the original facts and must wait for B's version row lock.
+    let mut writer = checkout.connect();
+    let project_id = checkout.project_id.clone();
+    let root = checkout.root.path().to_path_buf();
+    let (pid_tx, pid_rx) = mpsc::channel();
+    let writer_a = thread::spawn(move || {
+        let pid: i32 = writer
+            .query_one("SELECT pg_backend_pid()", &[])
+            .expect("read writer A backend")
+            .get(0);
+        pid_tx.send(pid).expect("send writer A backend");
+        write_version(&mut writer, &project_id, &root, &facts).map(|()| facts)
+    });
+    let pid = pid_rx.recv().expect("receive writer A backend");
+    wait_for_lock_wait(&mut checkout.conn, pid);
+    let committed_b = tx.commit();
+    let written_a = writer_a.join().expect("writer A thread");
+
+    assert!(committed_b.is_ok(), "writer B commits: {committed_b:?}");
+    let facts = written_a.expect("writer A writes after B commits");
+    assert_eq!(
+        checkout.stored_calls(),
+        proposed_calls(&facts),
+        "writer A's proposal is the stored version"
+    );
+    assert_eq!(
+        checkout.sync_flags(),
+        (false, true),
+        "writer A compares against B's committed calls, so the graph stays dirty"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn concurrent_same_version_writes_leave_one_complete_proposal() {
+    let mut checkout = Checkout::new("gcode-reparse-concurrent");
+    let facts = checkout.parsed_facts();
+    checkout.write_facts(&facts);
+    let proposals = [facts.clone(), without_last_call(&facts)];
+    let barrier = Arc::new(Barrier::new(proposals.len()));
+    let writers = proposals
+        .iter()
+        .cloned()
+        .map(|proposal| {
+            let mut conn = checkout.connect();
+            let project_id = checkout.project_id.clone();
+            let root = checkout.root.path().to_path_buf();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                write_version(&mut conn, &project_id, &root, &proposal)
+            })
+        })
+        .collect::<Vec<_>>();
+    let results = writers
+        .into_iter()
+        .map(|writer| writer.join().expect("writer thread"))
+        .collect::<Vec<_>>();
+
+    for result in &results {
+        assert!(result.is_ok(), "each writer commits: {result:?}");
+    }
+    let stored = checkout.stored_calls();
+    assert!(
+        proposals
+            .iter()
+            .any(|proposal| proposed_calls(proposal) == stored),
+        "the stored calls are exactly one proposal: {stored:?}"
+    );
 }
