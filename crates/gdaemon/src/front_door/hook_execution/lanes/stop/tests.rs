@@ -9,11 +9,16 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use gobby_agents::attention::AttentionStore;
-use gobby_agents::messaging::wake::LiveWakeDispatcher;
+use gobby_agents::host::{
+    AttentionHost, NodeComposer, WakeEffect, WakeRoute, WakeState, WakeTerminal,
+};
+use gobby_agents::messaging::wake::{LiveWakeDispatcher, WAKE_PROMPT};
 use gobby_agents::turn::{QueuedPromptObservation, ResumedTool, TurnEvidence, TurnTransition};
+use gobby_core::domain_error::DomainError;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::StatusWorker;
@@ -31,6 +36,7 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use super::resume::NativeResume;
 use super::*;
 use crate::front_door::hook_execution::lanes::{LaneOverrides, Lanes};
 use crate::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
@@ -41,6 +47,7 @@ use crate::hook_handlers::stop::{
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_ops::tests::{Answer, Rig, rig};
 use crate::mcp::registry_hook::NativeToolsSlot;
+use crate::wake_host::NativeWebChatWake;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
 const HUB: Uuid = Uuid::from_u128(0x5709_0000_0000_4000_8000_0000_0000_0001);
@@ -341,6 +348,26 @@ impl Fixture {
         )
         .context("the stop lane builds its runtime")?;
         Ok(ports(runtime, EXTERNAL))
+    }
+
+    /// The Stop ports with the native resume over `host` in place of the worker shim; `rig`
+    /// stays the worker so a test can see that it hears nothing.
+    fn stop_native(&self, rig: &Rig, host: Arc<dyn AttentionHost>) -> anyhow::Result<NativeStop> {
+        let worker = self.stop(rig)?.runtime;
+        let resume = NativeResume::new(
+            Arc::clone(&self.handles.pool),
+            Arc::clone(&self.handles.wake),
+            host,
+            Arc::new(NativeWebChatWake),
+        );
+        let runtime = StopRuntime {
+            pool: Arc::clone(&worker.pool),
+            status: worker.status.clone(),
+            processor: Arc::clone(&worker.processor),
+            terminal: Arc::clone(&worker.terminal),
+            resume_wake: Arc::new(resume),
+        };
+        Ok(ports(Arc::new(runtime), EXTERNAL))
     }
 
     /// Stores one terminal provider failure, with no attention raised.
@@ -671,16 +698,59 @@ fn a_resume_commits_its_row_before_it_asks_for_one_wake() -> anyhow::Result<()> 
     })
 }
 
-/// M14 native: the provider resume wakes through the daemon's own `LiveWakeDispatcher`, and the
-/// Python worker gets no request. Deferred: no production `AttentionHost` or `WebChatWake`
-/// exists for the dispatcher yet. Until then the worker shim (the #26905 ruling) is the live
-/// path, pinned by a_resume_commits_its_row_before_it_asks_for_one_wake.
+/// An idle SDK seat with unread mail, whose resumer takes every wake and counts it.
+#[derive(Default)]
+struct SdkSeat {
+    wakes: Mutex<Vec<String>>,
+}
+
+impl AttentionHost for SdkSeat {
+    fn wake_state(&self, _session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
+        Box::pin(async {
+            Ok(Some(WakeState {
+                status: "idle".into(),
+                route: WakeRoute::Sdk,
+                unread: true,
+                debounced: false,
+                handoff_pending: false,
+                handoff_attempt: None,
+            }))
+        })
+    }
+
+    fn lock_terminal<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
+        Box::pin(async { None })
+    }
+
+    fn node_composer<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, NodeComposer> {
+        Box::pin(async { NodeComposer::Unknown })
+    }
+
+    fn wake_sdk<'a>(&'a self, _session: Uuid, prompt: &'a str) -> BoxFut<'a, WakeEffect> {
+        Box::pin(async move {
+            self.wakes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(prompt.to_owned());
+            WakeEffect::Delivered(Utc::now())
+        })
+    }
+
+    fn record_wake(&self, _session: Uuid, _sent_at: DateTime<Utc>) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// M14 native (C10): the provider resume commits its row and wakes through the daemon's own
+/// `LiveWakeDispatcher` once, and the Python worker gets no request. Production keeps the
+/// worker shim (the #26905 ruling) until activation, pinned by
+/// a_resume_commits_its_row_before_it_asks_for_one_wake (C10b).
 #[test]
-#[ignore = "native wake hosts: #27030"]
 fn a_resume_wakes_through_the_live_dispatcher_with_no_worker_request() -> anyhow::Result<()> {
     run(PLAIN, async |fixture| {
         let rig = rig([]);
-        let stop = fixture.stop(&rig)?;
+        let seat = Arc::new(SdkSeat::default());
+        let stop = fixture.stop_native(&rig, Arc::clone(&seat) as Arc<dyn AttentionHost>)?;
         let attempt = fixture.fail_turn(1).await?;
 
         let outcome = stop
@@ -689,6 +759,14 @@ fn a_resume_wakes_through_the_live_dispatcher_with_no_worker_request() -> anyhow
         assert!(rig.worker.frames().is_empty(), "{:?}", rig.worker.frames());
         assert_eq!(outcome, WakeOutcome::Delivered);
         assert_eq!(fixture.queued().await?, ["provider-error:8:1"]);
+        assert_eq!(
+            *seat
+                .wakes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [WAKE_PROMPT],
+            "one live wake"
+        );
         Ok(())
     })
 }

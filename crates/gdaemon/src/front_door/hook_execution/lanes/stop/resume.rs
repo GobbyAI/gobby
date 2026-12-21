@@ -3,10 +3,12 @@
 
 use std::sync::Arc;
 
+use gobby_agents::host::AttentionHost;
 use gobby_agents::messaging::mailbox::provider_resume::ProviderErrorResume;
 use gobby_agents::messaging::mailbox::{
     Mailbox, Message, WakeDispatcher, WakeOutcome as MessageWake,
 };
+use gobby_agents::messaging::wake::{LiveWakeDispatcher, WebChatWake};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -55,6 +57,53 @@ impl<C: WorkerChannel + Send + Sync + 'static> ProviderResumeWake for WorkerResu
                 _ => WakeOutcome::Failed,
             }
         })
+    }
+}
+
+/// The provider resume through the daemon's own dispatcher: the row, then one live wake, with no
+/// worker request. Production selects [`WorkerResume`] until activation.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "dormant until native resume activation")
+)]
+pub(super) struct NativeResume {
+    mailbox: Mailbox,
+    dispatcher: Arc<LiveWakeDispatcher>,
+    host: Arc<dyn AttentionHost>,
+    web_chat: Arc<dyn WebChatWake>,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "dormant until native resume activation")
+)]
+impl NativeResume {
+    pub(super) fn new(
+        pool: Arc<Pool>,
+        dispatcher: Arc<LiveWakeDispatcher>,
+        host: Arc<dyn AttentionHost>,
+        web_chat: Arc<dyn WebChatWake>,
+    ) -> Self {
+        Self {
+            mailbox: Mailbox::new(pool, Arc::new(NoMailboxWake)),
+            dispatcher,
+            host,
+            web_chat,
+        }
+    }
+}
+
+impl ProviderResumeWake for NativeResume {
+    fn resume<'a>(&'a self, resume: ProviderErrorResume<'a>) -> BoxFut<'a, WakeOutcome> {
+        // RED stub: queues nothing and wakes nobody.
+        let _ = (
+            &self.mailbox,
+            &self.dispatcher,
+            &self.host,
+            &self.web_chat,
+            resume,
+        );
+        Box::pin(async { WakeOutcome::Failed })
     }
 }
 

@@ -49,13 +49,25 @@ pub trait PaneForeground: Send + Sync {
     fn foreground<'a>(&'a self, terminal: &'a Terminal) -> BoxFut<'a, ForegroundProcess>;
 }
 
-/// The terminal services a local wake writes through. Serve passes none until the daemon owns
-/// a composer ledger, a composer probe, a turn observer and a pane foreground probe; until
-/// then a local terminal wake answers `send_keys_target_unconfirmed`.
-pub struct TerminalHandles {
+/// The terminal write route as one wake finds it. Each lease lifetime publishes its own, so a
+/// wake resolves it when it locks its pane.
+pub trait TerminalRoute: Send + Sync {
+    /// `None` while no write route is published: the wake answers unconfirmed.
+    fn resolve(&self) -> Option<ResolvedRoute>;
+}
+
+/// A published write route's coordinator, with the registry it was built with.
+#[derive(Clone)]
+pub struct ResolvedRoute {
     pub coordinator: Arc<Coordinator>,
-    /// The registry `coordinator` was built with: focus and viewers.
+    /// Focus and viewers.
     pub leases: Arc<Registry>,
+}
+
+/// The terminal services a local wake writes through. Without them, or while no write route is
+/// published, a local terminal wake answers `send_keys_target_unconfirmed`.
+pub struct TerminalHandles {
+    pub route: Arc<dyn TerminalRoute>,
     pub ledger: Arc<Mutex<ComposerLedger>>,
     pub probe: Arc<dyn ComposerProbe>,
     pub turn: Arc<dyn TurnProbe>,
@@ -158,7 +170,11 @@ impl NativeAttentionHost {
     ) -> Option<LocalWake<'_>> {
         let handles = self.terminal.as_ref()?;
         let id: Uuid = terminal_id.parse().ok()?;
-        let lease = handles.coordinator.lock_verified_submit(id).await;
+        let ResolvedRoute {
+            coordinator,
+            leases,
+        } = handles.route.resolve()?;
+        let lease = coordinator.lock_verified_submit_shared(id).await;
         let terminal = match self
             .pool
             .read_snapshot(async |tx| gobby_terminals::repository::get(tx, id).await)
@@ -175,6 +191,7 @@ impl NativeAttentionHost {
             LocalWake {
                 host: self,
                 handles,
+                leases,
                 lease,
                 terminal,
                 withheld,
@@ -187,7 +204,7 @@ impl NativeAttentionHost {
     /// the wake was withheld from; a replay withheld again keeps the pane its wake first was.
     async fn hold_if_focused(
         &self,
-        handles: &TerminalHandles,
+        leases: &Registry,
         terminal: &Terminal,
         withheld: Option<&PaneIdentity>,
         session: Uuid,
@@ -197,7 +214,7 @@ impl NativeAttentionHost {
             .unwrap_or_else(|| PaneIdentity::of(terminal));
         let mut holds = self.focus_holds.lock().await;
         holds.entry(terminal.id).or_default().insert(session, pane);
-        if handles.leases.focus_held(terminal.id).await {
+        if leases.focus_held(terminal.id).await {
             return true;
         }
         if let Some(sessions) = holds.get_mut(&terminal.id) {
@@ -214,7 +231,9 @@ impl NativeAttentionHost {
 pub(super) struct LocalWake<'a> {
     host: &'a NativeAttentionHost,
     handles: &'a TerminalHandles,
-    lease: VerifiedSubmitLease<'a>,
+    /// The registry of the route the lease was taken on.
+    leases: Arc<Registry>,
+    lease: VerifiedSubmitLease<'static>,
     /// The row as the lease found it.
     terminal: Terminal,
     /// For a focus replay, the pane its wake was withheld from.
@@ -243,7 +262,7 @@ impl WakeTerminal for LocalWake<'_> {
 
     fn hold_if_focused(&mut self, session: Uuid) -> BoxFut<'_, bool> {
         Box::pin(self.host.hold_if_focused(
-            self.handles,
+            &self.leases,
             &self.terminal,
             self.withheld.as_ref(),
             session,
@@ -264,6 +283,7 @@ impl WakeTerminal for LocalWake<'_> {
             let guard = WakeGuard {
                 host: self.host,
                 handles: self.handles,
+                leases: &self.leases,
                 wake: &request,
                 locked: PaneIdentity::of(&self.terminal),
                 withheld: self.withheld.clone(),
@@ -309,6 +329,7 @@ impl WakeTerminal for LocalWake<'_> {
 struct WakeGuard<'w, 'a> {
     host: &'w NativeAttentionHost,
     handles: &'w TerminalHandles,
+    leases: &'w Registry,
     wake: &'w GuardedWake<'a>,
     /// The pane as the lease found it.
     locked: PaneIdentity,
@@ -342,7 +363,7 @@ impl WakeGuard<'_, '_> {
         {
             return Err(UNCONFIRMED);
         }
-        if self.handles.leases.focus_held(terminal.id).await {
+        if self.leases.focus_held(terminal.id).await {
             return Err("pane_focused");
         }
         match self.handles.foreground.foreground(terminal).await {

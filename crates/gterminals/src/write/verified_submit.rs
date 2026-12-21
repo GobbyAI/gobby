@@ -105,6 +105,17 @@ impl Coordinator {
         }
     }
 
+    /// The same lease, owning a share of the coordinator, for a caller that holds the write
+    /// route only as an `Arc`.
+    pub async fn lock_verified_submit_shared(
+        self: &Arc<Self>,
+        terminal_id: Uuid,
+    ) -> VerifiedSubmitLease<'static> {
+        // RED stub: the share is leaked, so the coordinator never drops.
+        let coordinator: &'static Coordinator = Box::leak(Box::new(Arc::clone(self)));
+        coordinator.lock_verified_submit(terminal_id).await
+    }
+
     /// Submit or resume under the terminal write lock. Only a positively
     /// observed held copy can receive a bare Enter on retry.
     pub async fn submit_verified(

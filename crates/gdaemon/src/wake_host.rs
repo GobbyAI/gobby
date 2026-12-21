@@ -17,15 +17,19 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 mod node;
+mod production;
 mod reconcile;
 mod record;
 mod state;
 mod terminal;
 mod web_chat;
 
+pub use production::{
+    LedgerProbe, SeatForeground, SlotRoute, TranscriptTurn, focus_observer, load_ledger,
+};
 pub use reconcile::{Armed, PolicySnapshot, RestartPolicy};
 use terminal::PaneIdentity;
-pub use terminal::{PaneForeground, TerminalHandles, TurnProbe};
+pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
 pub use web_chat::NativeWebChatWake;
 
 const TARGET: &str = "gobby.wake";

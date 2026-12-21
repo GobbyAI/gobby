@@ -1,5 +1,6 @@
 //! Connection-scoped terminal lease state and ordered lifecycle publication.
 pub use crate::repository::Backend;
+use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
@@ -124,7 +125,12 @@ pub struct Registry {
     fault: watch::Sender<Option<PublicationFault>>,
     state: Mutex<RegistryState>,
     terminals: StdMutex<HashMap<Uuid, Weak<Mutex<()>>>>,
+    focus_observer: StdMutex<Option<FocusObserver>>,
 }
+
+/// Told the terminal whose last focused attachment stopped reporting focus. It is awaited
+/// with no registry or terminal lock held, so it may call back into the registry.
+pub type FocusObserver = Arc<dyn Fn(Uuid) -> BoxFuture<'static, ()> + Send + Sync>;
 
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const WRITE_CAPACITY: usize = 64;
@@ -306,9 +312,19 @@ impl Registry {
                 fault,
                 state: Mutex::new(RegistryState::default()),
                 terminals: StdMutex::default(),
+                focus_observer: StdMutex::default(),
             },
             rx,
         )
+    }
+
+    /// Installs the observer of focus loss, replacing any earlier one (Python's
+    /// `set_focus_observer`, terminals/leases.py:454-460).
+    pub fn set_focus_observer(&self, observer: FocusObserver) {
+        *self
+            .focus_observer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(observer);
     }
 
     /// The terminal's write and control-transition lock. Take it before any

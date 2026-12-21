@@ -1,4 +1,10 @@
-use gobby_terminals::leases::{Backend, Error, Registry, Requester, Viewer, WriteAdmit};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use gobby_terminals::leases::{
+    Backend, Error, FocusObserver, Registry, Requester, Viewer, WriteAdmit,
+};
 use uuid::Uuid;
 
 /// A fresh client connection bound to a fresh caller. Each attachment in a test
@@ -804,5 +810,121 @@ async fn message_numbers_are_attachment_scoped() -> anyhow::Result<()> {
         registry.next_message_seq(first).await,
         Err(Error::StaleAttachment)
     ));
+    Ok(())
+}
+
+/// The terminals each observer call named, in order.
+fn recording_observer() -> (FocusObserver, Arc<StdMutex<Vec<Uuid>>>) {
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let observer: FocusObserver = Arc::new({
+        let seen = Arc::clone(&seen);
+        move |terminal| -> BoxFuture<'static, ()> {
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(terminal);
+            Box::pin(async {})
+        }
+    });
+    (observer, seen)
+}
+
+fn seen(calls: &StdMutex<Vec<Uuid>>) -> Vec<Uuid> {
+    calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Python's `_notify_focus` (terminals/leases.py:476-483): the observer hears a terminal once its
+/// last focused attachment unfocuses, never while another attachment keeps focus, and never for
+/// a stale attachment.
+#[tokio::test]
+async fn focus_loss_tells_the_observer_once_the_last_viewer_unfocuses() -> anyhow::Result<()> {
+    let (registry, _events) = Registry::new(32);
+    let (observer, calls) = recording_observer();
+    registry.set_focus_observer(observer);
+    let terminal = Uuid::new_v4();
+    let (web_req, gclient_req) = (requester(), requester());
+    let web = registry
+        .attach(terminal, web_req, Viewer::Web, Backend::Native)
+        .await?;
+    let gclient = registry
+        .attach(terminal, gclient_req, Viewer::Gclient, Backend::Native)
+        .await?;
+    registry.set_focus(web, web_req, true).await?;
+    registry.set_focus(gclient, gclient_req, true).await?;
+
+    registry.set_focus(web, web_req, false).await?;
+    assert!(seen(&calls).is_empty(), "gclient still holds focus");
+    assert!(matches!(
+        registry.set_focus(gclient, web_req, false).await,
+        Err(Error::StaleAttachment)
+    ));
+    assert!(
+        seen(&calls).is_empty(),
+        "a stale attachment changes nothing"
+    );
+
+    registry.set_focus(gclient, gclient_req, false).await?;
+    assert_eq!(seen(&calls), [terminal]);
+    Ok(())
+}
+
+/// The observer is awaited after the registry lets go of the terminal: one that takes the
+/// terminal's lock and reads focus again finishes instead of deadlocking.
+#[tokio::test]
+async fn the_focus_observer_runs_with_no_registry_lock_held() -> anyhow::Result<()> {
+    let (registry, _events) = Registry::new(32);
+    let registry = Arc::new(registry);
+    let (reentered, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let observer: FocusObserver = Arc::new({
+        let registry = Arc::downgrade(&registry);
+        move |terminal| -> BoxFuture<'static, ()> {
+            let registry = registry.clone();
+            let reentered = reentered.clone();
+            Box::pin(async move {
+                let Some(registry) = registry.upgrade() else {
+                    return;
+                };
+                let _terminal = registry.lock(terminal).await;
+                let _ = reentered.send(registry.focus_held(terminal).await);
+            })
+        }
+    });
+    registry.set_focus_observer(observer);
+    let terminal = Uuid::new_v4();
+    let web_req = requester();
+    let web = registry
+        .attach(terminal, web_req, Viewer::Web, Backend::Native)
+        .await?;
+    registry.set_focus(web, web_req, true).await?;
+
+    let unfocus = tokio::time::timeout(
+        Duration::from_secs(5),
+        registry.set_focus(web, web_req, false),
+    )
+    .await;
+    assert!(unfocus.is_ok(), "the observer deadlocked on a held lock");
+    unfocus??;
+    assert_eq!(
+        heard.try_recv().ok(),
+        Some(false),
+        "the observer re-entered"
+    );
+    Ok(())
+}
+
+/// Gaining focus, or repeating an unfocused report, tells the observer nothing.
+#[tokio::test]
+async fn focus_gained_or_unchanged_never_tells_the_observer() -> anyhow::Result<()> {
+    let (registry, _events) = Registry::new(32);
+    let (observer, calls) = recording_observer();
+    registry.set_focus_observer(observer);
+    let terminal = Uuid::new_v4();
+    let web_req = requester();
+    let web = registry
+        .attach(terminal, web_req, Viewer::Web, Backend::Native)
+        .await?;
+    registry.set_focus(web, web_req, false).await?;
+    registry.set_focus(web, web_req, true).await?;
+    registry.set_focus(web, web_req, true).await?;
+    assert!(seen(&calls).is_empty());
     Ok(())
 }

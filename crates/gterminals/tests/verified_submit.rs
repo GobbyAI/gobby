@@ -230,6 +230,37 @@ async fn verified_submit_lease_excludes_other_composer_writers_until_drop() -> a
 }
 
 #[tokio::test]
+async fn a_shared_lease_holds_its_coordinator_only_until_drop() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let (registry, _events) = Registry::new(16);
+    let registry = Arc::new(registry);
+    let coordinator = Arc::new(Coordinator::new(
+        hub.coordinator_pool()?,
+        Arc::clone(&registry),
+        Runtimes { native: None },
+    ));
+    let terminal_id = Uuid::new_v4();
+    {
+        let _lease = coordinator.lock_verified_submit_shared(terminal_id).await;
+
+        assert_eq!(Arc::strong_count(&coordinator), 2);
+        assert!(
+            timeout(Duration::ZERO, registry.lock(terminal_id))
+                .await
+                .is_err()
+        );
+    }
+
+    assert_eq!(Arc::strong_count(&coordinator), 1);
+    assert!(
+        timeout(Duration::ZERO, registry.lock(terminal_id))
+            .await
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn empty_composer_after_separate_enter_verifies_submission() -> anyhow::Result<()> {
     assert_eq!(
         submit(ComposerState::Empty).await?,
