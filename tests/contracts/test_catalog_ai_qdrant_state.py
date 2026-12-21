@@ -34,7 +34,21 @@ CASE = "synthetic_qdrant_state"
 FAMILY = "catalog_ai"
 HOLD = {"method": "GET", "path_prefix": "/work", "nth": 2}
 STATE = {"channel": "qdrant_state", "match": {}}
-FORBIDDEN_PORTS = {6333, 6334, 26333, 60891, 60892, 60893, 60894, 60895, 60896, 60897}
+FORBIDDEN_PORTS = {
+    6333,
+    6334,
+    26333,
+    60891,
+    60892,
+    60893,
+    60894,
+    60895,
+    60896,
+    60897,
+    60898,
+    60899,
+    60900,
+}
 
 
 def test_case_scope_is_a_noop_for_a_plain_recorder_daemon(tmp_path: Path) -> None:
@@ -92,7 +106,7 @@ def _case(**extra: Any) -> dict[str, Any]:
 
 def test_runtime_seed_kinds_stay_out_of_per_case_seeding(tmp_path: Path) -> None:
     runtime_kinds = {"http", "sql", "wait_held", "hold_qdrant"}
-    prepared_kinds = {"project", "principal", "git", "team", "file", "symlink", "files"}
+    prepared_kinds = {"project", "principal", "git", "file", "symlink", "files"}
     assert recorder_v3_seeds.SEED_KINDS == runtime_kinds | prepared_kinds
     assert recorder_v3_case.PILOT_SEED_KINDS == prepared_kinds
     for kind in prepared_kinds:
