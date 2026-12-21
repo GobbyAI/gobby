@@ -30,6 +30,8 @@ pub struct WakeRequest<'a> {
     pub prompt: &'a str,
     pub require_unread: bool,
     pub bypass_debounce: bool,
+    /// A focus release re-dispatches only to the terminal it withheld the wake from.
+    pub expected_terminal: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -20,6 +20,8 @@ const SENT_AT: DateTime<Utc> = DateTime::UNIX_EPOCH;
 #[derive(Debug, Eq, PartialEq)]
 enum Call {
     ReadState(bool),
+    /// A read-only state read, recorded only when `split_reads` is set.
+    FreshState(bool),
     Lock,
     Probe,
     Attention(Option<String>),
@@ -50,6 +52,8 @@ struct Facts {
     foreground: ForegroundProcess,
     node: NodeComposer,
     effect: WakeEffect,
+    /// Records read_state apart from wake_state.
+    split_reads: bool,
     calls: Vec<Call>,
 }
 
@@ -92,6 +96,7 @@ impl Fixture {
                 foreground: ForegroundProcess::AgentCli,
                 node: NodeComposer::Unknown,
                 effect: WakeEffect::Delivered(SENT_AT),
+                split_reads: false,
                 calls: Vec::new(),
             }),
         }
@@ -137,6 +142,7 @@ impl Fixture {
                     prompt,
                     require_unread,
                     bypass_debounce,
+                    expected_terminal: None,
                 },
             )
             .await
@@ -151,6 +157,19 @@ impl AttentionHost for Fixture {
             let locked = self.composer_lock.try_lock().is_err();
             let mut facts = self.facts.lock().unwrap();
             facts.calls.push(Call::ReadState(locked));
+            Ok(facts.state.clone())
+        })
+    }
+
+    fn read_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
+        if !self.facts.lock().unwrap().split_reads {
+            return self.wake_state(session);
+        }
+        Box::pin(async move {
+            assert_eq!(session, self.session);
+            let locked = self.composer_lock.try_lock().is_err();
+            let mut facts = self.facts.lock().unwrap();
+            facts.calls.push(Call::FreshState(locked));
             Ok(facts.state.clone())
         })
     }
@@ -834,6 +853,66 @@ async fn releasing_focus_replays_an_unread_wake_once() {
     assert_eq!(fixture.release_focus().await, None);
 }
 
+async fn wake_expecting(fixture: &Fixture, expected: &str) -> LiveWake {
+    fixture
+        .dispatcher
+        .dispatch(
+            fixture,
+            fixture,
+            WakeRequest {
+                session: fixture.session,
+                prompt: WAKE_PROMPT,
+                require_unread: true,
+                bypass_debounce: false,
+                expected_terminal: Some(expected),
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// G4: a focus release re-dispatches only to the terminal it withheld the wake from, and a
+/// rebound route is refused before any terminal lock.
+#[tokio::test]
+async fn an_expected_terminal_refuses_a_rebound_route_before_the_lock() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        wake_expecting(&fixture, "withheld").await,
+        terminal_skip("send_keys_target_unconfirmed")
+    );
+    let calls = fixture.calls();
+    assert!(!calls.contains(&Call::Lock));
+    assert_no_delivery(&calls);
+    assert_eq!(
+        wake_expecting(&fixture, "terminal").await,
+        LiveWake::Delivered(WakeMethod::Terminal)
+    );
+}
+
+/// G5: only the read before the lock may reconcile; both reads under the lock are read-only.
+#[tokio::test]
+async fn reads_under_the_terminal_lock_are_read_only() {
+    let fixture = Fixture::new();
+    fixture.update(|facts| facts.split_reads = true);
+    assert_eq!(
+        fixture.wake().await,
+        LiveWake::Delivered(WakeMethod::Terminal)
+    );
+    let reads: Vec<Call> = fixture
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, Call::ReadState(_) | Call::FreshState(_)))
+        .collect();
+    assert_eq!(
+        reads,
+        [
+            Call::ReadState(false),
+            Call::FreshState(true),
+            Call::FreshState(true)
+        ]
+    );
+}
+
 fn web_chat_fixture(session: Uuid) -> Fixture {
     let fixture = Fixture {
         session,
@@ -849,6 +928,7 @@ fn wake_request(session: Uuid) -> WakeRequest<'static> {
         prompt: WAKE_PROMPT,
         require_unread: true,
         bypass_debounce: false,
+        expected_terminal: None,
     }
 }
 

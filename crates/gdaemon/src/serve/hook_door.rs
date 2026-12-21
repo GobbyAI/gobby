@@ -25,6 +25,7 @@ use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions,
 };
 use crate::front_door::hook_runtime::observer_host::ObserverHost;
+use crate::front_door::hook_runtime::policy::status_sink;
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::worker_ops::WorkerOps;
@@ -83,10 +84,14 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
         return;
     };
     let handles = lane_handles(ctx, parts, &inputs);
-    // Dormant until a lane dispatches through it; readers take it as a ctx extension.
-    let wake_host = NativeAttentionHost::new(Arc::clone(&inputs.pool), inputs.hub);
+    // Dormant until a lane dispatches through it; readers take it as a ctx extension. It gets
+    // no terminal services yet, so a local terminal wake stays unconfirmed.
+    let wake_host = status_sink(ctx)
+        .map(|sink| NativeAttentionHost::new(Arc::clone(&inputs.pool), inputs.hub, None, sink));
     let door = hook_extensions(inputs, &mut parts.extensions).await;
-    parts.extensions.insert(wake_host);
+    if let Some(wake_host) = wake_host {
+        parts.extensions.insert(wake_host);
+    }
     let drain = recovery_steps(ctx, parts);
     let hold_open_interactions = interactions(ctx, parts).await;
     if let Some(handles) = handles {

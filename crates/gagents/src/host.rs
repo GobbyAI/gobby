@@ -160,7 +160,13 @@ pub trait AttentionHost: Send + Sync {
         Box::pin(async { Err(ResponseTargetError::Unavailable) })
     }
 
+    /// The wake state, after any reconcile that may idle the session. Called once, before
+    /// any terminal lock.
     fn wake_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>>;
+    /// The wake state read with no reconcile, probe or write, for reads under a terminal lock.
+    fn read_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
+        self.wake_state(session)
+    }
     fn lock_terminal<'a>(
         &'a self,
         terminal_id: &'a str,
