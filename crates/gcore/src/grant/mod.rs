@@ -8,6 +8,7 @@ mod bundle;
 mod cache;
 pub mod fixture;
 mod handshake;
+mod handshake_bound;
 mod inspection;
 pub mod presentation;
 
@@ -35,6 +36,10 @@ pub use handshake::{
     AGENT_RUN_HEADER, CALLER_PROJECT_HEADER, CapabilityClaims, GRANT_HEADER, MACHINE_HEADER,
     MANAGED_BOOTSTRAP_ENV, MANAGED_EXECUTION_HEADER, SESSION_HEADER, TARGET_PROJECT_HEADER,
     daemon_reachable, encode_grant_header, parse_capability_token, reject_remote_endpoint,
+};
+pub use handshake_bound::{
+    DEFAULT_HANDSHAKE_BOUND, MAX_HANDSHAKE_BOUND, RUNTIME_HANDSHAKE_TIMEOUT_KEY, handshake_bound,
+    parse_handshake_bound,
 };
 pub use inspection::{CachedGrantInspection, inspect_cached_grant, inspect_cached_grant_at};
 

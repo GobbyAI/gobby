@@ -107,6 +107,7 @@ fn active_values() -> Value {
         "databases.falkordb.port": 16379,
         "databases.qdrant.api_key": null,
         "databases.qdrant.url": VECTORS_URL,
+        "runtime_handshake_timeout_seconds": 30.0,
         "voice.enabled": false,
         "voice.openai_compatible_audio": [],
         "voice.stt_enabled": false,

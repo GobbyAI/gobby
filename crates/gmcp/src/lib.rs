@@ -6,6 +6,7 @@ pub use gobby_core::mcp_canonical as canonical;
 pub mod contract;
 pub mod daemon;
 pub mod daemon_start;
+mod handshake_bound;
 mod restart_hold;
 pub mod server;
 mod session_binding;

@@ -9,6 +9,7 @@ use super::handshake::{
     self, HandshakeIdentity, MANAGED_BOOTSTRAP_ENV, challenge_and_handshake,
     deployment_token as derived_deployment_token, is_default_local_endpoint,
 };
+use super::handshake_bound::cached_handshake_bound;
 use super::inspection::annotate_source;
 use super::{
     AcquiredGrant, CachedSettings, GrantBundle, GrantError, GrantFileLock, GrantSource,
@@ -22,7 +23,6 @@ use managed::{
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-const DEFAULT_DEADLINE: Duration = Duration::from_secs(5);
 const DEFAULT_STALE_LOCK: Duration = Duration::from_secs(10);
 const REACHABILITY_PROBE: Duration = Duration::from_millis(150);
 
@@ -197,22 +197,32 @@ impl AcquireCtx {
         };
         let machine_id = crate::machine::read_machine_id_from_home(&home)
             .map_err(|error| GrantError::Malformed(error.to_string()))?;
+        let daemon_url = match request.daemon_url.clone() {
+            Some(url) => url,
+            None => match request.home {
+                Some(home) => crate::daemon_url::daemon_url_at(&home.join("bootstrap.yaml")),
+                None => crate::daemon_url::daemon_url(),
+            }
+            .map_err(|error| GrantError::BootstrapConfig(error.to_string()))?,
+        };
+        let bound = match request.deadline {
+            Some(deadline) => deadline,
+            None => cached_handshake_bound(
+                &home,
+                &daemon_url,
+                &project_id,
+                code_overlay_project_id.as_deref(),
+            ),
+        };
         Ok(Self {
             home,
             project_id,
             code_overlay_project_id,
             machine_id,
-            daemon_url: match request.daemon_url.clone() {
-                Some(url) => url,
-                None => match request.home {
-                    Some(home) => crate::daemon_url::daemon_url_at(&home.join("bootstrap.yaml")),
-                    None => crate::daemon_url::daemon_url(),
-                }
-                .map_err(|error| GrantError::BootstrapConfig(error.to_string()))?,
-            },
+            daemon_url,
             now: request.now.unwrap_or_else(unix_now),
             session_id: request.session_id.clone(),
-            deadline: Instant::now() + request.deadline.unwrap_or(DEFAULT_DEADLINE),
+            deadline: Instant::now() + bound,
             stale_lock_after: request.stale_lock_after.unwrap_or(DEFAULT_STALE_LOCK),
             managed_bootstrap: request.managed_bootstrap.clone(),
             managed_envelope: request.managed_envelope.clone(),

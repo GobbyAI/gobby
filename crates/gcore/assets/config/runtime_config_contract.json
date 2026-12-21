@@ -4959,6 +4959,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 30.0,
+      "description": "Seconds a managed runtime waits for the daemon's runtime handshake. Runtimes use the default for a value that is not above 0 and at most 300.",
+      "key": "runtime_handshake_timeout_seconds",
+      "machineExport": true,
+      "namespace": "runtime_handshake_timeout_seconds",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 0.6,
       "description": "Weight for embedding rank contributions in hybrid mode",
       "key": "search.embedding_weight",
