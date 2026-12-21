@@ -212,8 +212,9 @@ async fn stop_called_by_a_notification_callback_still_reaps_the_child() {
     let mut client = fake(&body, &[("TRAP", "-")]).await;
     let (mut stderr_writer, stderr_reader) = tokio::io::duplex(32);
     let running = client.running.get_mut().unwrap().as_mut().unwrap();
-    running.stderr.stop();
-    running.stderr = StderrDrain::from_reader(stderr_reader);
+    let process = running.process.as_mut().unwrap();
+    process.stderr.stop();
+    process.stderr = StderrDrain::from_reader(stderr_reader);
     let client = Arc::new(client);
     let inner = Arc::downgrade(&client);
     let handler: CodexNotificationCallback = Arc::new(move |_| {

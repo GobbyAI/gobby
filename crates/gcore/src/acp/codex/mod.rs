@@ -19,9 +19,11 @@ use super::diagnostics::{credential_values, diagnostic_excerpt, redact, redact_s
 use super::launch::{AGENT_TOKEN, env_get, remove_key, resolve_executable, set_key};
 use super::transport::{StderrDrain, Writer};
 use super::{CallbackFuture, ChildEnvironment, ClientError, SessionId};
+use attach::Outbound;
 use notifications::NotificationContext;
 use rpc::{Shared, lock};
 
+mod attach;
 #[cfg(test)]
 mod deadlines;
 mod notifications;
@@ -129,9 +131,20 @@ pub struct CodexClient {
 }
 
 impl CodexClient {
-    /// Spawn `codex app-server` and complete the `initialize` handshake
-    /// (`client_lifecycle.py:21-106`). Dropping the future kills the child.
+    /// Spawn `codex app-server`, or attach to the running daemon at `daemon_socket`, and
+    /// complete the `initialize` handshake (`client_lifecycle.py:21-106`). Dropping the
+    /// future kills a spawned child.
     pub async fn connect(
+        options: CodexLaunchOptions,
+        callbacks: CodexCallbacks,
+    ) -> Result<Self, ClientError> {
+        match options.daemon_socket.clone() {
+            Some(socket) => attach::connect(&socket, options, callbacks).await,
+            None => Self::spawn(options, callbacks).await,
+        }
+    }
+
+    async fn spawn(
         options: CodexLaunchOptions,
         callbacks: CodexCallbacks,
     ) -> Result<Self, ClientError> {
@@ -176,14 +189,39 @@ impl CodexClient {
         else {
             return Err(start_failure("stdio was not piped", &[], &credentials));
         };
-        let shared = Arc::new(Shared::new(Writer::new(stdin), callbacks, credentials));
+        let writer = Outbound::Lines(Writer::new(stdin));
+        let shared = Arc::new(Shared::new(writer, callbacks, credentials.clone()));
+        let reader = shared.clone();
+        let process = Process {
+            child,
+            stderr: StderrDrain::start(stderr),
+        };
+        Self::start(
+            shared,
+            move |deliveries| tokio::spawn(rpc::read(reader, stdout, deliveries)),
+            Some(process),
+            options.experimental_api,
+            |error, stderr| start_failure(error, stderr, &credentials),
+        )
+        .await
+    }
+
+    /// Start the reader and delivery tasks and complete `initialize`. A failed
+    /// handshake stops the connection and returns `failure` of the error and the
+    /// child's stderr.
+    async fn start(
+        shared: Arc<Shared>,
+        reader: impl FnOnce(mpsc::UnboundedSender<rpc::Delivery>) -> JoinHandle<()>,
+        process: Option<Process>,
+        experimental_api: bool,
+        failure: impl FnOnce(&str, &[u8]) -> ClientError,
+    ) -> Result<Self, ClientError> {
         let (deliveries, queue) = mpsc::unbounded_channel();
         let (stopping, stopped) = watch::channel(());
         let running = Running {
-            child,
-            reader: tokio::spawn(rpc::read(shared.clone(), stdout, deliveries)),
+            process,
+            reader: reader(deliveries),
             delivery: tokio::spawn(rpc::deliver(shared.clone(), queue)),
-            stderr: StderrDrain::start(stderr),
             stopping,
         };
         let mut client = Self {
@@ -191,7 +229,7 @@ impl CodexClient {
             running: Mutex::new(Some(running)),
             stopped,
         };
-        if let Err(error) = client.initialize(options.experimental_api).await {
+        if let Err(error) = client.initialize(experimental_api).await {
             let running = client
                 .running
                 .get_mut()
@@ -199,12 +237,12 @@ impl CodexClient {
             let Some(running) = running.as_ref() else {
                 return Err(error);
             };
-            running.stderr.wait_finished(STDERR_GRACE).await;
-            let error = start_failure(
-                &error.to_string(),
-                &running.stderr.snapshot(),
-                &client.shared.credentials,
-            );
+            let mut stderr = Vec::new();
+            if let Some(process) = &running.process {
+                process.stderr.wait_finished(STDERR_GRACE).await;
+                stderr = process.stderr.snapshot();
+            }
+            let error = failure(&error.to_string(), &stderr);
             client.stop().await?;
             return Err(error);
         }
@@ -492,22 +530,27 @@ impl CodexClient {
 
 /// What `stop` hands over to `teardown`.
 struct Running {
-    child: Child,
+    /// `None` when attached to a daemon, which the client never signals.
+    process: Option<Process>,
     reader: JoinHandle<()>,
     /// Runs notification callbacks.
     delivery: JoinHandle<()>,
-    stderr: StderrDrain,
     stopping: watch::Sender<()>,
 }
 
+/// A spawned `codex app-server`.
+struct Process {
+    child: Child,
+    stderr: StderrDrain,
+}
+
 /// Fail pending requests, stop the reader, callbacks and handlers, then terminate and
-/// reap the child.
+/// reap a spawned child, and close the connection.
 async fn teardown(shared: Arc<Shared>, running: Running) {
     let Running {
-        mut child,
+        process,
         reader,
         delivery,
-        stderr,
         stopping,
     } = running;
     shared.disconnect();
@@ -517,19 +560,26 @@ async fn teardown(shared: Arc<Shared>, running: Running) {
     if let Some(mut tasks) = shared.take_tasks() {
         tasks.shutdown().await;
     }
-    if matches!(child.try_wait(), Ok(None)) {
-        terminate(&mut child);
+    match process {
+        Some(Process { mut child, stderr }) => {
+            if matches!(child.try_wait(), Ok(None)) {
+                terminate(&mut child);
+            }
+            // One wait covers the child and the cancelled callback.
+            let ended = wait_for(CodexClock::ForcedClose, async {
+                let _ = tokio::join!(child.wait(), delivery);
+            });
+            if ended.await.is_err() {
+                // Python kills here without reaping; the native client also reaps.
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+            stderr.stop_and_join().await;
+        }
+        None => {
+            let _ = wait_for(CodexClock::ForcedClose, delivery).await;
+        }
     }
-    // One wait covers the child and the cancelled callback.
-    let ended = wait_for(CodexClock::ForcedClose, async {
-        let _ = tokio::join!(child.wait(), delivery);
-    });
-    if ended.await.is_err() {
-        // Python kills here without reaping; the native client also reaps.
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-    }
-    stderr.stop_and_join().await;
     shared.writer.close().await;
     drop(stopping);
 }
@@ -541,7 +591,9 @@ impl Drop for CodexClient {
         if let Some(running) = lock(&self.running).take() {
             running.reader.abort();
             running.delivery.abort();
-            running.stderr.stop();
+            if let Some(process) = &running.process {
+                process.stderr.stop();
+            }
         }
         drop(self.shared.take_tasks());
     }

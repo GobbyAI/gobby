@@ -277,6 +277,125 @@ async fn stop_closes_the_connection_and_leaves_the_daemon_serving() {
 }
 
 #[tokio::test]
+async fn a_daemon_close_is_answered_and_releases_the_socket() {
+    let mut daemon = Daemon::start();
+    let (client, mut peer) = attached(&mut daemon).await;
+    // Send the daemon's Close without waiting for the reply.
+    peer.send(Message::Close(None)).await.unwrap();
+    let reply = timeout(WAIT, peer.next())
+        .await
+        .expect("the client did not answer the daemon's close");
+    assert!(
+        matches!(reply, Some(Ok(Message::Close(_)))),
+        "expected a close frame, got {reply:?}"
+    );
+    // The client holds no half of the socket open: the daemon reads EOF.
+    let after = timeout(WAIT, peer.next())
+        .await
+        .expect("the client kept the socket open");
+    assert!(
+        !matches!(after, Some(Ok(_))),
+        "expected the stream to end, got {after:?}"
+    );
+    client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_daemon_that_stops_reading_cannot_hold_a_request_or_stop() {
+    // `CodexClock::Response` and `CodexClock::ForcedClose`, as `deadlines.rs` pins them.
+    const RESPONSE: Duration = Duration::from_secs(60);
+    const FORCED_CLOSE: Duration = Duration::from_secs(5);
+    const MARGIN: Duration = Duration::from_secs(1);
+    let mut daemon = Daemon::start();
+    // The daemon completes initialize, then never reads again but keeps the socket.
+    let (client, _peer) = attached(&mut daemon).await;
+    // From here the clock is virtual and jumps whenever every task waits, so the
+    // deadlines below pass at once and a missing bound fails at its outer timeout.
+    tokio::time::pause();
+    // One frame far larger than the socket buffers, so the write blocks.
+    let key = "k".repeat(8 << 20);
+    let asked = tokio::time::Instant::now();
+    let answer = timeout(RESPONSE + MARGIN, client.login_with_api_key(&key))
+        .await
+        .expect("a blocked write outlived the request deadline");
+    assert!(answer.is_err(), "a request to a stalled daemon succeeded");
+    assert!(asked.elapsed() <= RESPONSE + MARGIN);
+    let stopping = tokio::time::Instant::now();
+    timeout(FORCED_CLOSE + MARGIN, client.stop())
+        .await
+        .expect("stop outlived the forced-close bound behind a blocked write")
+        .unwrap();
+    assert!(stopping.elapsed() <= FORCED_CLOSE + MARGIN);
+}
+
+#[tokio::test]
+async fn a_write_that_outlives_the_close_bound_still_releases_the_socket() {
+    use tokio::io::AsyncReadExt;
+
+    // `CodexClock::ForcedClose`, as `deadlines.rs` pins it; well under the 60 s
+    // `CodexClock::Response` that bounds the write itself.
+    const FORCED_CLOSE: Duration = Duration::from_secs(5);
+    const MARGIN: Duration = Duration::from_secs(1);
+    let mut daemon = Daemon::start();
+    let (client, mut peer) = attached(&mut daemon).await;
+    let client = Arc::new(client);
+    tokio::time::pause();
+    // Each frame is far larger than the socket buffers. The first write holds the
+    // writer while the daemon reads nothing; the second queues behind it.
+    const FRAME: usize = 8 << 20;
+    let write = |client: &Arc<CodexClient>| {
+        let client = client.clone();
+        tokio::spawn(async move { client.login_with_api_key(&"k".repeat(FRAME)).await })
+    };
+    let holding = write(&client);
+    tokio::task::yield_now().await;
+    let queued = write(&client);
+    tokio::task::yield_now().await;
+    // A reserved opcode is a protocol error: the client loses the connection, and its
+    // close waits for the held writer until the forced-close bound expires.
+    peer.get_mut().write_all(&[0x83, 0x00]).await.unwrap();
+    let losing = async {
+        while client.state() == CodexConnectionState::Connected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(FORCED_CLOSE, losing)
+        .await
+        .expect("the client did not lose the connection");
+    // The close starts as the loss is published, so its bound has expired after this.
+    tokio::time::sleep(FORCED_CLOSE + MARGIN).await;
+    // The drain below needs socket wakeups, which a virtual clock that jumps on idle
+    // would race, so real time resumes; the request's write bound is still far off.
+    tokio::time::resume();
+    // Now the daemon drains the socket, so the held write completes. With no stop and
+    // no drop, the client must still give up the socket: the daemon reads EOF.
+    let drained = timeout(WAIT, async {
+        let mut buffer = vec![0; 64 << 10];
+        let mut total = 0;
+        loop {
+            match peer.get_mut().read(&mut buffer).await {
+                Ok(0) | Err(_) => return total,
+                Ok(read) => total += read,
+            }
+        }
+    });
+    let total = drained
+        .await
+        .expect("the write kept the socket after the connection was lost");
+    assert!(
+        total < 2 * FRAME,
+        "the queued write reached the socket after the connection was lost ({total} bytes)"
+    );
+    let queued = timeout(WAIT, queued).await.expect("the queued write hung");
+    assert!(
+        queued.unwrap().is_err(),
+        "a write queued behind the lost connection succeeded"
+    );
+    let _ = holding.await;
+    client.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_missing_socket_fails_to_start_naming_the_path() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("absent.sock");
