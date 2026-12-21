@@ -40,20 +40,26 @@ pub trait HookDiscovery: DiscoveryResults + Send + Sync {
     -> BoxFut<'a, Option<Value>>;
 }
 
+/// The first-turn server listing the pass queued, if any. Python's engine marks
+/// `servers_listed` as it queues this call, whatever the call returns (engine/core.py:470-479).
+pub(super) fn first_turn_listing(response: &HookResponse) -> Option<&Value> {
+    let Some(Value::Array(calls)) = response.metadata.get("mcp_calls") else {
+        return None;
+    };
+    calls.iter().find(|call| {
+        call["server"].as_str() == Some("_proxy")
+            && call["tool"].as_str() == Some("list_mcp_servers")
+            && call["inject_result"].as_bool() == Some(true)
+    })
+}
+
 pub(super) async fn capture_first_turn_discovery(
     response: &HookResponse,
     project: PassProject,
     discovery: Option<&dyn HookDiscovery>,
     deadline: Instant,
 ) -> Result<Vec<ContextPart>, DispatchError> {
-    let Some(Value::Array(calls)) = response.metadata.get("mcp_calls") else {
-        return Ok(Vec::new());
-    };
-    let Some(call) = calls.iter().find(|call| {
-        call["server"].as_str() == Some("_proxy")
-            && call["tool"].as_str() == Some("list_mcp_servers")
-            && call["inject_result"].as_bool() == Some(true)
-    }) else {
+    let Some(call) = first_turn_listing(response) else {
         return Ok(Vec::new());
     };
     let Some(name_filter) = call["arguments"]["name_filter"]
