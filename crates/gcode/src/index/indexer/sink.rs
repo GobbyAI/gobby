@@ -9,12 +9,6 @@ use crate::models::{
 };
 
 pub(super) trait CodeFactSink {
-    fn delete_file_non_symbol_facts(
-        &mut self,
-        project_id: &str,
-        file_path: &str,
-        content_hash: &str,
-    ) -> anyhow::Result<()>;
     fn delete_stale_file_symbols(
         &mut self,
         project_id: &str,
@@ -45,7 +39,13 @@ pub(super) trait CodeFactSink {
         content_hash: &str,
         inheritance: &[InheritanceRelation],
     ) -> anyhow::Result<usize>;
-    fn upsert_content_chunks(&mut self, chunks: &[ContentChunk]) -> anyhow::Result<usize>;
+    fn replace_content_chunks(
+        &mut self,
+        project_id: &str,
+        file_path: &str,
+        content_hash: &str,
+        chunks: &[ContentChunk],
+    ) -> anyhow::Result<usize>;
     fn read_version_facts(
         &mut self,
         project_id: &str,
@@ -94,15 +94,6 @@ impl<C> CodeFactSink for PostgresCodeFactSink<'_, C>
 where
     C: GenericClient,
 {
-    fn delete_file_non_symbol_facts(
-        &mut self,
-        project_id: &str,
-        file_path: &str,
-        content_hash: &str,
-    ) -> anyhow::Result<()> {
-        api::delete_content_version_non_symbol_facts(self.conn, project_id, file_path, content_hash)
-    }
-
     fn delete_stale_file_symbols(
         &mut self,
         project_id: &str,
@@ -164,8 +155,14 @@ where
         api::upsert_inheritance(self.conn, project_id, file_path, content_hash, inheritance)
     }
 
-    fn upsert_content_chunks(&mut self, chunks: &[ContentChunk]) -> anyhow::Result<usize> {
-        api::upsert_content_chunks(self.conn, chunks)
+    fn replace_content_chunks(
+        &mut self,
+        project_id: &str,
+        file_path: &str,
+        content_hash: &str,
+        chunks: &[ContentChunk],
+    ) -> anyhow::Result<usize> {
+        api::replace_content_chunks(self.conn, project_id, file_path, content_hash, chunks)
     }
 
     fn read_version_facts(
