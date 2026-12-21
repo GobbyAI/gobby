@@ -2,6 +2,7 @@
 
 mod fixtures;
 mod keyboard_edit;
+mod review_regressions;
 mod session_lookup;
 
 use std::sync::Arc;

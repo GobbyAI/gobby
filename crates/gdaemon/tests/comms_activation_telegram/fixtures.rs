@@ -67,6 +67,21 @@ impl Rig {
         adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
         chat: Option<TelegramChatInputs>,
     ) -> Result<Self> {
+        Self::compose(adapters, chat, None)
+    }
+
+    pub(super) fn with_decision_locks(
+        adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
+        locks: Arc<gobby_comms::telegram_decisions::DecisionLocks>,
+    ) -> Result<Self> {
+        Self::compose(adapters, None, Some(locks))
+    }
+
+    fn compose(
+        adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
+        chat: Option<TelegramChatInputs>,
+        locks: Option<Arc<gobby_comms::telegram_decisions::DecisionLocks>>,
+    ) -> Result<Self> {
         let database = crate::fixture_database::ready_database().context("isolated A2 hub")?;
         let pool = Arc::new(Pool::build(
             database.url(),
@@ -101,11 +116,18 @@ impl Rig {
             adapters: Arc::new(QueueFactory(Mutex::new(adapters.into_iter().collect()))),
             secrets: Arc::new(SecretStore::new(pool.clone(), home.path().to_owned())),
         };
-        let activation = match chat {
-            Some(chat) => {
+        let activation = match (chat, locks) {
+            (Some(chat), _) => {
                 CommsActivation::compose_with_telegram_chat(true, home.path(), config, inputs, chat)
             }
-            None => CommsActivation::compose(true, home.path(), config, inputs),
+            (None, Some(locks)) => CommsActivation::compose_with_decision_locks(
+                true,
+                home.path(),
+                config,
+                inputs,
+                locks,
+            ),
+            (None, None) => CommsActivation::compose(true, home.path(), config, inputs),
         }
         .map_err(|error| anyhow::anyhow!("native composition failed: {error}"))?
         .context("native owner enabled for the isolated fixture")?;
@@ -465,11 +487,7 @@ impl gobby_comms::telegram_adapter::ChannelConfigWriter for ConfigWriter {
     }
 }
 
-#[derive(Clone, Default)]
-pub(super) struct HttpLedger(
-    pub(super) Arc<Mutex<Vec<(axum::http::Method, String, Value)>>>,
-    Arc<Mutex<VecDeque<Value>>>,
-);
+pub(super) use super::review_regressions::{HttpLedger, telegram_loopback};
 
 #[derive(Clone, Default)]
 struct LogBuffer(Arc<Mutex<Vec<u8>>>);
@@ -505,49 +523,6 @@ pub(super) async fn capture_logs<F: std::future::Future>(future: F) -> (F::Outpu
     assert!(log.contains("fixture debug capture"));
     assert!(log.contains("fixture warning capture"));
     (result, log)
-}
-
-pub(super) async fn telegram_loopback(
-    axum::extract::State(ledger): axum::extract::State<HttpLedger>,
-    method: axum::http::Method,
-    uri: axum::http::Uri,
-    body: axum::body::Bytes,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-
-    let operation = uri.path().rsplit('/').next().unwrap_or_default();
-    ledger.0.lock().unwrap().push((
-        method,
-        operation.into(),
-        serde_json::from_slice(&body).unwrap_or(Value::Null),
-    ));
-    let result = match operation {
-        "getMe" => json!({"id": 42, "username": "fixture_bot"}),
-        "getUpdates" => serde_json::to_value(
-            ledger
-                .1
-                .lock()
-                .unwrap()
-                .pop_front()
-                .into_iter()
-                .collect::<Vec<_>>(),
-        )
-        .unwrap(),
-        "sendMessage" => json!({"message_id": 4215}),
-        _ => json!(true),
-    };
-    if operation == "sendMessage"
-        && body
-            .windows(b"fixture-redirect".len())
-            .any(|part| part == b"fixture-redirect")
-    {
-        return (
-            axum::http::StatusCode::TEMPORARY_REDIRECT,
-            [(axum::http::header::LOCATION, "/unexpected-redirect")],
-        )
-            .into_response();
-    }
-    axum::Json(json!({"ok": true, "result": result})).into_response()
 }
 
 pub(super) struct ActionHost(pub(super) Arc<Pool>);

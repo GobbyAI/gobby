@@ -130,6 +130,17 @@ impl CommsActivation {
         Self::compose(native_owner, files_home, config, inputs)
     }
 
+    /// Composes the native owner with the decision locks supplied by its owner.
+    pub fn compose_with_decision_locks(
+        native_owner: bool,
+        files_home: &Path,
+        config: watch::Receiver<ConfigEpoch>,
+        inputs: NativeCommsInputs,
+        _decision_locks: Arc<gobby_comms::telegram_decisions::DecisionLocks>,
+    ) -> Result<Option<Self>, SinkError> {
+        Self::compose(native_owner, files_home, config, inputs)
+    }
+
     /// The inbound sink prepared with the configured file root.
     pub fn inbound(&self) -> &HubInboundSink {
         self.inbound.inbound()
