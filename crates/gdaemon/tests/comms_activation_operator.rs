@@ -1786,3 +1786,106 @@ async fn telegram_config_writeback_and_rate_limit_reach_live_owner() -> Result<(
     rig.activation.runtime().stop().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn fallback_skips_invalid_definition_and_preserves_store_failure() -> Result<()> {
+    let rig = Rig::new(memory_adapters::<1>(), None, Map::new()).await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator fallback failure handling is composed");
+    let project = rig.project().await?;
+    let holder = rig.session(project, "active", "codex", None).await?;
+    let invalid = rig.session(project, "active", "codex", None).await?;
+    let successor = rig.session(project, "active", "codex", None).await?;
+    let channel = operator_channel("a3-fallback-invalid-definition", project);
+    rig.seed_channel(&channel).await?;
+    let client = rig.pool.get().await?;
+    for (session, name, description) in [
+        (invalid, "invalid-definition-fixture", json!({})),
+        (successor, "eligible-definition-fixture", Value::Null),
+    ] {
+        let body = json!({
+            "description": description,
+            "capabilities": ["auto_attach_operator_conversations"],
+            "surfaces": [],
+            "workflows": {"rule_selectors": {}}
+        });
+        client.execute(
+            "INSERT INTO agent_definitions (id, name, project_id, enabled, definition_json, source)
+             VALUES ($1, $2, $3, true, $4, 'custom')",
+            &[&Uuid::new_v4(), &name, &project, &body],
+        ).await?;
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+                &[&session, &json!({"_agent_type": name})],
+            )
+            .await?;
+    }
+    client
+        .execute(
+            "UPDATE sessions SET updated_at = CASE WHEN id = $1 THEN CURRENT_TIMESTAMP
+         ELSE CURRENT_TIMESTAMP - INTERVAL '1 hour' END WHERE id IN ($1, $2)",
+            &[&invalid, &successor],
+        )
+        .await?;
+    drop(client);
+
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    bind_session(
+        &binding_registry(operator)?,
+        binding_context(&rig, project, holder),
+        &channel,
+        holder,
+    )
+    .await?;
+    rig.set_status(holder, "ended").await?;
+    let destination = format!("dm:{CHAT}");
+
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    let capture = traces.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || TraceBuffer(capture.clone()))
+        .finish();
+    fixture_schema_change(
+        &rig,
+        "ALTER TABLE agent_definitions RENAME TO a3_unavailable_definitions".to_owned(),
+    )
+    .await?;
+    let failed_lookup = operator
+        .session_status_changed(holder)
+        .with_subscriber(subscriber)
+        .await;
+    fixture_schema_change(
+        &rig,
+        "ALTER TABLE a3_unavailable_definitions RENAME TO agent_definitions".to_owned(),
+    )
+    .await?;
+    failed_lookup.map_err(sink_failure)?;
+    let traces = String::from_utf8(traces.lock().unwrap().clone())?;
+    assert!(traces.lines().any(|line| {
+        line.contains("failed to reconcile Telegram targets")
+            && line.contains("error_kind=\"store\"")
+    }));
+    assert_eq!(
+        rig.config(&channel).await?["telegram_agent_targets"][&destination],
+        json!(holder)
+    );
+
+    operator
+        .session_status_changed(holder)
+        .await
+        .map_err(sink_failure)?;
+    assert_eq!(
+        rig.config(&channel).await?["telegram_agent_targets"][&destination],
+        json!(successor)
+    );
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
