@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 use super::super::ClientError;
 use super::super::content::py_str;
 use super::super::diagnostics::{redact, redacted_repr};
-use super::super::transport::Writer;
+use super::attach::Outbound;
 use super::notifications::NotificationContext;
 use super::run::queued_for_thread;
 use super::{
@@ -69,7 +69,7 @@ struct RunQueue {
 
 /// State shared by the client, its runs, the stdout reader and request handlers.
 pub(super) struct Shared {
-    pub(super) writer: Writer,
+    pub(super) writer: Outbound,
     link: Mutex<Link>,
     /// Frame writes, request handlers and abandoned-turn interrupts; `None` once stopped.
     tasks: Mutex<Option<JoinSet<()>>>,
@@ -84,7 +84,11 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    pub(super) fn new(writer: Writer, callbacks: CodexCallbacks, credentials: Vec<String>) -> Self {
+    pub(super) fn new(
+        writer: Outbound,
+        callbacks: CodexCallbacks,
+        credentials: Vec<String>,
+    ) -> Self {
         Self {
             writer,
             link: Mutex::new(Link {
@@ -182,7 +186,8 @@ impl Shared {
     }
 
     /// The provider is gone: fail every waiter and refuse later requests.
-    fn lost(&self) {
+    pub(super) fn lost(&self) {
+        self.writer.retire();
         let mut link = lock(&self.link);
         if link.live() {
             link.state = CodexConnectionState::Error;
@@ -261,10 +266,15 @@ impl Shared {
             id
         };
         let _registered = Registered { shared: self, id };
-        self.send(json!({"jsonrpc": "2.0", "method": method, "id": id, "params": params}))
-            .await?;
-        match wait_for(CodexClock::Response, reply).await {
-            Ok(reply) => reply.unwrap_or_else(|_| Err(not_connected())),
+        // One deadline covers the write and the reply, so a provider that stops
+        // reading cannot hold the call.
+        let call = async {
+            self.send(json!({"jsonrpc": "2.0", "method": method, "id": id, "params": params}))
+                .await?;
+            reply.await.unwrap_or_else(|_| Err(not_connected()))
+        };
+        match wait_for(CodexClock::Response, call).await {
+            Ok(result) => result,
             Err(_) => Err(ClientError::Timeout(format!(
                 "Codex request {method} timed out"
             ))),
@@ -409,7 +419,21 @@ impl Drop for Registered<'_> {
 }
 
 /// Retires the connection however its task ends, a panic included.
-struct Reading(Arc<Shared>);
+pub(super) struct Reading(pub(super) Arc<Shared>);
+
+impl Reading {
+    /// The read side of the frame seam: one JSON-RPC message, from a stdout line or a
+    /// WebSocket text frame. An invalid one is skipped.
+    pub(super) fn frame(&self, frame: &[u8], deliveries: &mpsc::UnboundedSender<Delivery>) {
+        match serde_json::from_slice(frame) {
+            Ok(Value::Object(message)) => self.0.dispatch(message, deliveries),
+            _ => log::warn!(
+                "Skipping invalid Codex app-server frame ({} bytes)",
+                frame.len()
+            ),
+        }
+    }
+}
 
 impl Drop for Reading {
     fn drop(&mut self) {
@@ -451,13 +475,7 @@ pub(super) async fn read(
                 return;
             }
         }
-        match serde_json::from_slice(&line) {
-            Ok(Value::Object(message)) => reading.0.dispatch(message, &deliveries),
-            _ => log::warn!(
-                "Skipping invalid Codex app-server frame ({} bytes)",
-                line.len()
-            ),
-        }
+        reading.frame(&line, &deliveries);
     }
 }
 
