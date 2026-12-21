@@ -1001,7 +1001,8 @@ async fn a_permit_wait_past_the_call_deadline_is_dispatch_unknown() {
         recording_backend("{\"compat\":1,\"payload\":\"0123456789abcdef\"}").await;
     let client = CompatClient::new(caller(backend), 1024, 1)
         .with_large_reply_bytes(16)
-        .with_deadlines(Duration::from_millis(300), Duration::from_millis(300));
+        .with_deadlines(Duration::from_millis(300), Duration::from_millis(300))
+        .with_reply_budget(Duration::from_millis(300));
     let parts = api_key_inbound(&[]);
 
     let first = client.call(&parts, call_req(Some(0.0))).await;
