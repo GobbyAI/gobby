@@ -775,10 +775,7 @@ impl CallbackAdmission for CallbackPolicy {
                     }
                 }
                 Some("agent_target")
-                    if candidate.session_id.is_none() && candidate.topic_id.is_none() =>
-                {
-                    ()
-                }
+                    if candidate.session_id.is_none() && candidate.topic_id.is_none() => {}
                 _ => return None,
             }
             let generation = self.generation.load(Ordering::Acquire);

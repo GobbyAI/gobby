@@ -14,6 +14,7 @@ use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, PollingManager, SinkError};
 use gobby_comms::runtime::{
     ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime, RetryPolicy,
 };
+use gobby_comms::telegram_decisions::DecisionLocks;
 use gobby_comms::webhook_ingress::BASE_URL_KEY;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
@@ -59,6 +60,7 @@ pub struct CommsActivation {
     inbound: PreparedComms,
     runtime: Arc<ChannelRuntime>,
     store: Arc<HubInboundStore>,
+    telegram: Arc<telegram::TelegramComms>,
 }
 
 impl CommsActivation {
@@ -83,15 +85,46 @@ impl CommsActivation {
         config: watch::Receiver<ConfigEpoch>,
         inputs: NativeCommsInputs,
     ) -> Result<Option<Self>, SinkError> {
+        Self::compose_inner(native_owner, files_home, config, inputs, None, None)
+    }
+
+    fn compose_inner(
+        native_owner: bool,
+        files_home: &Path,
+        config: watch::Receiver<ConfigEpoch>,
+        inputs: NativeCommsInputs,
+        chat: Option<telegram::TelegramChatInputs>,
+        decision_locks: Option<Arc<DecisionLocks>>,
+    ) -> Result<Option<Self>, SinkError> {
         if !native_owner {
             return Ok(None);
         }
+        let view = Arc::new(RuntimeView::default());
+        let context = inputs.actions.decision_context().cloned();
+        if let (Some(context), Some(locks)) = (&context, &decision_locks)
+            && !Arc::ptr_eq(&context.locks, locks)
+        {
+            return Err("Telegram decision composition supplied different owner locks".into());
+        }
+        let locks = context
+            .as_ref()
+            .map(|context| Arc::clone(&context.locks))
+            .or(decision_locks)
+            .unwrap_or_default();
+        let telegram = Arc::new(telegram::TelegramComms::new(
+            Arc::clone(&inputs.pool),
+            inputs.machine_id,
+            Arc::clone(&view),
+            chat,
+            context,
+            locks,
+        ));
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
             inputs.machine_id,
             inputs.actions,
+            Arc::clone(&telegram),
         ));
-        let view = Arc::new(RuntimeView::default());
         let adapter_config = config.clone();
         let inbound = PreparedComms::new(files_home, store.clone(), view.clone(), config)?;
         let policy = RetryPolicy::default();
@@ -116,6 +149,7 @@ impl CommsActivation {
             inbound,
             runtime,
             store,
+            telegram,
         }))
     }
 
@@ -125,9 +159,9 @@ impl CommsActivation {
         files_home: &Path,
         config: watch::Receiver<ConfigEpoch>,
         inputs: NativeCommsInputs,
-        _chat: telegram::TelegramChatInputs,
+        chat: telegram::TelegramChatInputs,
     ) -> Result<Option<Self>, SinkError> {
-        Self::compose(native_owner, files_home, config, inputs)
+        Self::compose_inner(native_owner, files_home, config, inputs, Some(chat), None)
     }
 
     /// Composes the native owner with the decision locks supplied by its owner.
@@ -136,9 +170,16 @@ impl CommsActivation {
         files_home: &Path,
         config: watch::Receiver<ConfigEpoch>,
         inputs: NativeCommsInputs,
-        _decision_locks: Arc<gobby_comms::telegram_decisions::DecisionLocks>,
+        decision_locks: Arc<DecisionLocks>,
     ) -> Result<Option<Self>, SinkError> {
-        Self::compose(native_owner, files_home, config, inputs)
+        Self::compose_inner(
+            native_owner,
+            files_home,
+            config,
+            inputs,
+            None,
+            Some(decision_locks),
+        )
     }
 
     /// The inbound sink prepared with the configured file root.
@@ -153,14 +194,14 @@ impl CommsActivation {
 
     /// The question port that GREEN 5293 binds to the native owner.
     pub fn question_comms(&self) -> Option<&dyn gobby_comms::telegram_questions::QuestionComms> {
-        None
+        Some(self.telegram.as_ref())
     }
 
     /// The decision port that GREEN 5293 binds to the native owner.
     pub fn decision_publisher(
         &self,
     ) -> Option<&dyn gobby_comms::telegram_decisions::DecisionPublisher> {
-        None
+        Some(self.telegram.publisher())
     }
 
     /// Last observed platform thread for this channel and session.
@@ -245,7 +286,11 @@ impl AdapterFactory for StoreAdapterFactory {
                 };
                 resolved.0.insert(name.to_owned(), value);
             }
-            self.adapters.connect(adapter, channel, &resolved).await
+            if channel.channel_type == "telegram" {
+                adapter.connect_native(channel, &resolved).await
+            } else {
+                self.adapters.connect(adapter, channel, &resolved).await
+            }
         })
     }
 }

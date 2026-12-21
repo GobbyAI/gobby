@@ -14,6 +14,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
 use crate::model::ChannelConfig;
+use crate::telegram_decisions::{EditError, StoredEdit};
 use crate::webhook_ingress::VerifiedTeamsDelivery;
 
 /// Why an adapter call did not complete. The text never carries a secret or message content.
@@ -155,6 +156,15 @@ pub trait ChannelAdapter: Send + Sync {
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()>;
 
+    /// Opens a connection for the native daemon owner.
+    fn connect_native<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        secrets: &'a dyn SecretLookup,
+    ) -> AdapterCall<'a, ()> {
+        self.connect(channel, secrets)
+    }
+
     /// Closes the connection (Python's `shutdown`). Like `connect`, it must finish within a
     /// deadline of its own.
     fn disconnect(&self) -> AdapterCall<'_, ()>;
@@ -179,6 +189,15 @@ pub trait ChannelAdapter: Send + Sync {
 
     /// Sends a message; the platform's message id when it returns one.
     fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>>;
+
+    /// Rewrites an existing stored message in place when the adapter supports it.
+    fn edit_stored<'a>(&'a self, _edit: StoredEdit<'a>) -> BoxFut<'a, Result<(), EditError>> {
+        Box::pin(async {
+            Err(EditError::NotApplied(
+                "stored message edits are unsupported".into(),
+            ))
+        })
+    }
 
     /// Sends the stored file at `file`, described by `attachment`, with a message; the
     /// platform's message id when it returns one.

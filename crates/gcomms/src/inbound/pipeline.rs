@@ -296,6 +296,7 @@ fn canonicalize(channel: &ChannelConfig, message: &mut InboundMessage) {
         "operator_pending",
         "telegram_first_contact_bound",
         "callback_decision_id",
+        "callback_answer_id",
     ] {
         message.metadata.remove(key);
     }

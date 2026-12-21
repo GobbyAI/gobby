@@ -122,23 +122,24 @@ async fn callback_ids_are_sink_owned() -> Result<()> {
         .handle_verified_inbound(CHANNEL, telegram.id, vec![message])
         .await
         .map_err(|error| anyhow::anyhow!("verified callback fixture: {error}"))?;
-    let settled = rig.actions.settlements.lock().unwrap();
-    assert_eq!(
-        settled.len(),
-        1,
-        "verified callback reaches the settlement boundary"
-    );
-    assert!(
-        settled[0]
-            .metadata_json
-            .get("callback_decision_id")
-            .is_none()
-    );
-    assert!(
-        settled[0].metadata_json.get("callback_answer_id").is_none(),
-        "A2.2: verified sink strips callback_answer_id before settlement"
-    );
-    drop(settled);
+    {
+        let settled = rig.actions.settlements.lock().unwrap();
+        assert_eq!(
+            settled.len(),
+            1,
+            "verified callback reaches the settlement boundary"
+        );
+        assert!(
+            settled[0]
+                .metadata_json
+                .get("callback_decision_id")
+                .is_none()
+        );
+        assert!(
+            settled[0].metadata_json.get("callback_answer_id").is_none(),
+            "A2.2: verified sink strips callback_answer_id before settlement"
+        );
+    }
 
     let fixture = CallbackRig::new().await?;
     let destination = CALLBACK_CHAT.to_string();
@@ -171,6 +172,7 @@ async fn callback_ids_are_sink_owned() -> Result<()> {
         .await?
         .context("edited source still stored")?;
     assert_eq!(stored.metadata_json["callback_generation"], 4);
+    let expected_message_id = CALLBACK_MESSAGE.to_string();
     assert!(
         fixture
             .ledger
@@ -181,7 +183,7 @@ async fn callback_ids_are_sink_owned() -> Result<()> {
             .any(|(_, method, body)| {
                 method == "editMessageText"
                     && body["chat_id"] == destination
-                    && body["message_id"] == CALLBACK_MESSAGE
+                    && body["message_id"].as_str() == Some(expected_message_id.as_str())
             })
     );
 

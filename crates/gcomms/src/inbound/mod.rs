@@ -91,6 +91,11 @@ pub trait InboundComms: Send + Sync {
         message: &'a CommsMessage,
         attachments: &'a [StoredInboundAttachment],
     ) -> BoxFut<'a, Result<Option<CommsMessage>, StoreError>>;
+    /// The owner context for native Telegram decisions, when available.
+    fn decision_context(&self) -> Option<&crate::telegram_decisions::DecisionContext> {
+        None
+    }
+
     fn settle_callback<'a>(
         &'a self,
         channel: &'a ChannelConfig,
