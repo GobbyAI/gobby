@@ -1,10 +1,16 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use gobby_agents::effects::EffectFailure;
+use gobby_agents::runs::RunStatus;
+use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
+use gobby_agents::session_end_decision::{IncompleteStep, ResultSources, SessionEndFacts};
+use gobby_agents::termination::EndedRunOutcome;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
+use gobby_daemon::hook_session_end::{SessionEndRelease, SessionEndReleases};
 use gobby_daemon::node_commands::{
     EmptyResult, ExitReason, ReplyResult, ReportAgent, ReportExit, StoppedResult,
 };
@@ -12,9 +18,10 @@ use gobby_daemon::nodes::remote_reconcile::{
     DeadTerminalReason, ExitSettlement, ExitTransition, SWEEP_CLEANUP_REASON,
 };
 use gobby_daemon::nodes::remote_reconcile_effects::{
-    AbsentSettled, AbsentTerminal, DeadReasonInputs, SpawnIdentity, SpawnIdentityError,
-    apply_absent_started, apply_fence_stopped, apply_spawn_identity, apply_sweep_cleanup,
-    apply_unlaunched_exit,
+    AbsentSettled, AbsentTerminal, CleanExit, CleanExitAdmission, CleanExitFacts, DeadReasonInputs,
+    SpawnIdentity, SpawnIdentityError, admit_clean_exit, apply_absent_started, apply_clean_exit,
+    apply_fence_stopped, apply_spawn_identity, apply_sweep_cleanup, apply_unlaunched_exit,
+    settle_clean_exit,
 };
 use gobby_sessions::mutate::StatusSink;
 use gobby_test_support::database::RunDatabase;
@@ -1337,5 +1344,528 @@ async fn a_proven_fence_still_fails_an_active_run_after_its_terminal_started() -
     assert_eq!(rows.terminal_state, "live");
     assert_eq!(rows.run_error.as_deref(), Some(DIED));
     assert_untouched_sibling(&rows);
+    Ok(())
+}
+
+/// Records what a clean exit hands off and releases.
+#[derive(Default)]
+struct CleanExitOwners {
+    completions: Mutex<usize>,
+    releases: Mutex<Vec<SessionEndRelease>>,
+}
+
+impl CompletionDelivery for CleanExitOwners {
+    fn deliver_completion(
+        &self,
+        _: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        Box::pin(async move {
+            *self.completions.lock().unwrap() += 1;
+            Ok(())
+        })
+    }
+}
+
+impl SessionEndReleases for CleanExitOwners {
+    fn release(&self, request: SessionEndRelease) -> BoxFut<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.releases.lock().unwrap().push(request);
+            Ok(())
+        })
+    }
+}
+
+impl CleanExitOwners {
+    fn completions(&self) -> usize {
+        *self.completions.lock().unwrap()
+    }
+
+    fn releases(&self) -> Vec<SessionEndRelease> {
+        self.releases.lock().unwrap().clone()
+    }
+}
+
+const CLEAN_SUMMARY: &str = "fixture clean exit summary";
+
+/// Facts for a clean exit with one tool call, a session summary and no turns of its own;
+/// the clean exit's attested turns decide the turn count.
+fn clean_facts(dead: DeadReasonInputs) -> CleanExitFacts<'static> {
+    CleanExitFacts {
+        dead,
+        facts: SessionEndFacts {
+            session: ResultSources {
+                summary_markdown: Some(CLEAN_SUMMARY),
+                last_assistant_content: None,
+            },
+            message_fallback: None,
+            refreshed: None,
+            run_counters: [1, 0],
+            session_counters: [0, 0],
+            transcript_counters: None,
+            attested_turns: 0,
+            closed_task: None,
+            incomplete_step: None,
+        },
+        sandbox_violations: None,
+        held_terminals: &[],
+    }
+}
+
+/// A clean exit whose absence already settled: the fixture provider's run, its last turn
+/// completed, its terminal exited.
+async fn clean_exit_fixture() -> Result<Option<Fixture>> {
+    let Some(fixture) = provider_fixture("{}").await? else {
+        return Ok(None);
+    };
+    fixture.lifecycle(COMPLETED_TURN).await?;
+    let settled_absence = apply_absent_started(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        fixture_provider_inputs(false),
+    )
+    .await?;
+    assert_eq!(
+        settled_absence,
+        Some(settled(
+            true,
+            Some(DeadTerminalReason::CompleteRun {
+                attested_turns: Some(3)
+            }),
+            false
+        ))
+    );
+    Ok(Some(fixture))
+}
+
+async fn run_result(fixture: &Fixture) -> Result<(Option<String>, i32, i32)> {
+    let row = fixture
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT result, tool_calls_count, turns_used FROM agent_runs WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1), row.get(2)))
+}
+
+fn session_end_set() -> Vec<SessionEndRelease> {
+    vec![
+        SessionEndRelease::Worktrees { session_id: CHILD },
+        SessionEndRelease::RunClone { run_id: RUN },
+        SessionEndRelease::DispatchMutex { run_id: RUN },
+        SessionEndRelease::SpawnLeaseMarker { run_id: RUN },
+        SessionEndRelease::StepInstances { session_id: CHILD },
+        SessionEndRelease::Sandbox { run_id: RUN },
+    ]
+}
+
+async fn complete_clean_exit(
+    fixture: &Fixture,
+    owners: &CleanExitOwners,
+    end: CleanExitFacts<'_>,
+) -> Result<Option<CleanExit>> {
+    Ok(apply_clean_exit(
+        &fixture.pool,
+        owners,
+        sink(),
+        owners,
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        end,
+    )
+    .await?)
+}
+
+/// Admit the fixture's clean exit; the admission commits before the caller settles it.
+async fn admit_fixture_exit(fixture: &Fixture) -> Result<Option<CleanExitAdmission<'static>>> {
+    Ok(admit_clean_exit(
+        &fixture.pool,
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        clean_facts(fixture_provider_inputs(false)),
+    )
+    .await?)
+}
+
+#[tokio::test]
+async fn a_clean_exit_completes_the_run_and_releases_the_session_end_set() -> Result<()> {
+    let Some(fixture) = clean_exit_fixture().await? else {
+        return Ok(());
+    };
+    let owners = CleanExitOwners::default();
+    let applied = complete_clean_exit(
+        &fixture,
+        &owners,
+        clean_facts(fixture_provider_inputs(false)),
+    )
+    .await?;
+    assert_eq!(
+        applied,
+        Some(CleanExit {
+            outcome: EndedRunOutcome::Terminated {
+                status: RunStatus::Success
+            },
+            unsettled: false,
+        })
+    );
+    let rows = fixture.rows().await?;
+    assert_eq!(rows.run_status, "success");
+    assert_eq!(rows.run_error, None);
+    assert!(rows.run_completed);
+    assert_eq!(rows.terminal_state, "exited");
+    assert_untouched_sibling(&rows);
+    // The node attested the three turns its forwarded hooks began.
+    assert_eq!(
+        run_result(&fixture).await?,
+        (Some(CLEAN_SUMMARY.to_owned()), 1, 3)
+    );
+    assert_eq!(owners.completions(), 1);
+    assert_eq!(owners.releases(), session_end_set());
+    Ok(())
+}
+
+/// The decision, not the clean exit, chooses the outcome: an incomplete step workflow fails
+/// the run with its reason.
+#[tokio::test]
+async fn a_clean_exit_fails_a_run_its_decision_fails() -> Result<()> {
+    let Some(fixture) = clean_exit_fixture().await? else {
+        return Ok(());
+    };
+    let owners = CleanExitOwners::default();
+    let mut end = clean_facts(fixture_provider_inputs(false));
+    end.facts.incomplete_step = Some(IncompleteStep {
+        workflow_name: "fixture-steps",
+        current_step: Some("verify"),
+        exit_condition: None,
+        eval_error: None,
+    });
+    let applied = complete_clean_exit(&fixture, &owners, end).await?;
+    assert_eq!(
+        applied,
+        Some(CleanExit {
+            outcome: EndedRunOutcome::Terminated {
+                status: RunStatus::Error
+            },
+            unsettled: false,
+        })
+    );
+    let rows = fixture.rows().await?;
+    assert_eq!(rows.run_status, "error");
+    assert_eq!(
+        rows.run_error.as_deref(),
+        Some(
+            "Agent session ended before step workflow completed; workflow=fixture-steps; \
+             current_step=verify; exit_condition=<none>"
+        )
+    );
+    assert_eq!(owners.completions(), 1);
+    assert_eq!(owners.releases(), session_end_set());
+    Ok(())
+}
+
+/// A clean exit of a run on the hub attests no turns: the caller's own count is replaced by
+/// zero, so the run's single tool call is its only activity.
+#[tokio::test]
+async fn a_clean_exit_on_the_hub_attests_no_turns() -> Result<()> {
+    let Some(fixture) = clean_exit_fixture().await? else {
+        return Ok(());
+    };
+    let owners = CleanExitOwners::default();
+    let mut end = clean_facts(DeadReasonInputs {
+        hub_machine_id: NODE,
+        ..fixture_provider_inputs(false)
+    });
+    end.facts.attested_turns = 9;
+    let applied = complete_clean_exit(&fixture, &owners, end).await?;
+    assert_eq!(
+        applied.map(|exit| exit.outcome),
+        Some(EndedRunOutcome::Terminated {
+            status: RunStatus::Success
+        })
+    );
+    assert_eq!(
+        run_result(&fixture).await?,
+        (Some(CLEAN_SUMMARY.to_owned()), 1, 0)
+    );
+    Ok(())
+}
+
+/// Guards: rows the snapshot does not name and an exit that is no longer clean are refused
+/// before anything is written, handed off or released. `row.machine_id` stands for the
+/// authenticated node, so a foreign machine is the node credential's mismatch.
+#[tokio::test]
+async fn refused_clean_exits_change_nothing() -> Result<()> {
+    let Some(fixture) = clean_exit_fixture().await? else {
+        return Ok(());
+    };
+    let before = fixture.rows().await?;
+    let generation = fixture.attempt_generation().await?;
+    for (case, row, attempt_generation, dead) in [
+        (
+            "foreign machine",
+            absent(HUB, RUN, TERM),
+            generation,
+            fixture_provider_inputs(false),
+        ),
+        (
+            "terminal bound to another run",
+            absent(NODE, OTHER_RUN, TERM),
+            generation,
+            fixture_provider_inputs(false),
+        ),
+        (
+            "unknown terminal",
+            absent(NODE, RUN, UNKNOWN),
+            generation,
+            fixture_provider_inputs(false),
+        ),
+        (
+            "unknown run",
+            absent(NODE, UNKNOWN, TERM),
+            generation,
+            fixture_provider_inputs(false),
+        ),
+        (
+            "respawned since the snapshot",
+            absent(NODE, RUN, TERM),
+            generation + 1,
+            fixture_provider_inputs(false),
+        ),
+        (
+            "completion already attempted",
+            absent(NODE, RUN, TERM),
+            generation,
+            fixture_provider_inputs(true),
+        ),
+        (
+            "provider has SessionEnd",
+            absent(NODE, RUN, TERM),
+            generation,
+            died_inputs(),
+        ),
+    ] {
+        let owners = CleanExitOwners::default();
+        let applied = apply_clean_exit(
+            &fixture.pool,
+            &owners,
+            sink(),
+            &owners,
+            row,
+            attempt_generation,
+            clean_facts(dead),
+        )
+        .await?;
+        assert_eq!(applied, None, "{case}");
+        assert_eq!(fixture.rows().await?, before, "{case}");
+        assert_eq!(owners.completions(), 0, "{case}");
+        assert!(owners.releases().is_empty(), "{case}");
+    }
+    Ok(())
+}
+
+/// Guards: a recorded termination owner, a protected run, a run no longer pending or
+/// running, a child no longer bound and a last turn that did not complete are refused
+/// before anything is written, handed off or released.
+#[tokio::test]
+async fn clean_exits_refused_by_the_locked_rows_change_nothing() -> Result<()> {
+    for (case, statement) in [
+        (
+            "termination owner recorded",
+            format!(
+                "UPDATE agent_runs SET pending_terminal_action = 'complete' WHERE id = '{RUN}'"
+            ),
+        ),
+        (
+            "recovery protected",
+            format!(
+                "UPDATE agent_runs SET resume_metadata_json = '{{\"reconciliation_pending\": true}}'::jsonb \
+                 WHERE id = '{RUN}'"
+            ),
+        ),
+        (
+            "run already ended",
+            format!("UPDATE agent_runs SET status = 'success' WHERE id = '{RUN}'"),
+        ),
+        (
+            "child no longer bound",
+            format!("UPDATE sessions SET agent_run_id = NULL WHERE id = '{CHILD}'"),
+        ),
+        (
+            "last turn interrupted",
+            format!(
+                "UPDATE attention_states SET payload = jsonb_build_object('turn_lifecycle', \
+                 '{{\"generation\": 3, \"turn_state\": \"terminal\", \"disposition\": \"user_interrupted\"}}'::jsonb) \
+                 WHERE entry_id = 'session:{CHILD}'"
+            ),
+        ),
+    ] {
+        let Some(fixture) = clean_exit_fixture().await? else {
+            return Ok(());
+        };
+        fixture.setup(&statement).await?;
+        let before = fixture.rows().await?;
+        let owners = CleanExitOwners::default();
+        let applied = complete_clean_exit(
+            &fixture,
+            &owners,
+            clean_facts(fixture_provider_inputs(false)),
+        )
+        .await?;
+        assert_eq!(applied, None, "{case}");
+        assert_eq!(fixture.rows().await?, before, "{case}");
+        assert_eq!(owners.completions(), 0, "{case}");
+        assert!(owners.releases().is_empty(), "{case}");
+    }
+    Ok(())
+}
+
+/// A termination owner that records its decision between the admission's commit and the
+/// settle owns the run: nothing is written, handed off or released, as
+/// `complete_agent_run` defers (session_coordinator.py:514-519).
+#[tokio::test]
+async fn a_termination_owner_between_commit_and_settle_gets_no_write_and_no_release() -> Result<()>
+{
+    let Some(fixture) = clean_exit_fixture().await? else {
+        return Ok(());
+    };
+    let admitted = admit_fixture_exit(&fixture).await?;
+    assert!(admitted.is_some(), "the clean exit is admitted");
+    let Some(admission) = admitted else {
+        return Ok(());
+    };
+    fixture
+        .setup(&format!(
+            "UPDATE agent_runs SET pending_terminal_action = 'complete' WHERE id = '{RUN}'"
+        ))
+        .await?;
+    let before = (fixture.rows().await?, run_result(&fixture).await?);
+    let owners = CleanExitOwners::default();
+    let settled = settle_clean_exit(&fixture.pool, &owners, sink(), &owners, admission).await?;
+    assert_eq!(
+        settled,
+        CleanExit {
+            outcome: EndedRunOutcome::OwnedByTerminator,
+            unsettled: false,
+        }
+    );
+    assert_eq!((fixture.rows().await?, run_result(&fixture).await?), before);
+    assert_eq!(owners.completions(), 0);
+    assert!(owners.releases().is_empty());
+    Ok(())
+}
+
+/// A run that ended between the admission's commit and the settle is left to the owner that
+/// settled it: nothing is written, handed off or released. This is the unhealthy sweep's
+/// settle with no hook admission (sec-23402-5140-item3-c; lead ruling 57f9feb6), and unlike
+/// `complete_agent_run`, which re-notifies and releases an already terminal run
+/// (session_coordinator.py:499-506).
+#[tokio::test]
+async fn a_run_ended_between_commit_and_settle_is_left_to_the_owner_that_settled_it() -> Result<()>
+{
+    let Some(fixture) = clean_exit_fixture().await? else {
+        return Ok(());
+    };
+    let admitted = admit_fixture_exit(&fixture).await?;
+    assert!(admitted.is_some(), "the clean exit is admitted");
+    let Some(admission) = admitted else {
+        return Ok(());
+    };
+    fixture
+        .setup(&format!(
+            "UPDATE agent_runs SET status = 'success', completed_at = NOW() WHERE id = '{RUN}'"
+        ))
+        .await?;
+    let before = (fixture.rows().await?, run_result(&fixture).await?);
+    let owners = CleanExitOwners::default();
+    let settled = settle_clean_exit(&fixture.pool, &owners, sink(), &owners, admission).await?;
+    assert_eq!(
+        settled,
+        CleanExit {
+            outcome: EndedRunOutcome::AlreadyTerminal {
+                status: RunStatus::Success
+            },
+            unsettled: false,
+        }
+    );
+    assert_eq!((fixture.rows().await?, run_result(&fixture).await?), before);
+    assert_eq!(owners.completions(), 0);
+    assert!(owners.releases().is_empty());
+    Ok(())
+}
+
+/// Guard: a run whose child session no longer names it by the settle is not the admitted
+/// session's run, so the settle's own lock leaves it untouched: nothing is written, handed
+/// off or released.
+#[tokio::test]
+async fn a_run_rebound_to_a_new_session_between_commit_and_settle_is_untouched() -> Result<()> {
+    let Some(fixture) = clean_exit_fixture().await? else {
+        return Ok(());
+    };
+    let admitted = admit_fixture_exit(&fixture).await?;
+    assert!(admitted.is_some(), "the clean exit is admitted");
+    let Some(admission) = admitted else {
+        return Ok(());
+    };
+    fixture
+        .setup(&format!(
+            "UPDATE sessions SET agent_run_id = NULL WHERE id = '{CHILD}'"
+        ))
+        .await?;
+    let before = (fixture.rows().await?, run_result(&fixture).await?);
+    let owners = CleanExitOwners::default();
+    let settled = settle_clean_exit(&fixture.pool, &owners, sink(), &owners, admission).await?;
+    assert_eq!(
+        settled,
+        CleanExit {
+            outcome: EndedRunOutcome::SessionNotBound,
+            unsettled: true,
+        }
+    );
+    assert_eq!((fixture.rows().await?, run_result(&fixture).await?), before);
+    assert_eq!(owners.completions(), 0);
+    assert!(owners.releases().is_empty());
+    Ok(())
+}
+
+/// Named difference ND1 (lead ruling 014ee83d), kept at Python parity: a run revived under a
+/// new terminal attempt with the same child session between the admission's commit and the
+/// settle is still settled. Python re-checks only status and `pending_terminal_action`
+/// between its check and the settle (agent_health.py:292-299; session_coordinator.py:499,
+/// :514-519), never the attempt or the terminal.
+#[tokio::test]
+async fn a_run_revived_under_a_new_attempt_between_commit_and_settle_settles_as_python_does()
+-> Result<()> {
+    let Some(fixture) = clean_exit_fixture().await? else {
+        return Ok(());
+    };
+    let admitted = admit_fixture_exit(&fixture).await?;
+    assert!(admitted.is_some(), "the clean exit is admitted");
+    let Some(admission) = admitted else {
+        return Ok(());
+    };
+    fixture
+        .setup(&format!(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1, state = 'live' \
+             WHERE id = '{TERM}'"
+        ))
+        .await?;
+    let owners = CleanExitOwners::default();
+    let settled = settle_clean_exit(&fixture.pool, &owners, sink(), &owners, admission).await?;
+    assert_eq!(
+        settled,
+        CleanExit {
+            outcome: EndedRunOutcome::Terminated {
+                status: RunStatus::Success
+            },
+            unsettled: false,
+        }
+    );
+    assert_eq!(fixture.rows().await?.run_status, "success");
+    assert_eq!(owners.completions(), 1);
+    assert_eq!(owners.releases(), session_end_set());
     Ok(())
 }
