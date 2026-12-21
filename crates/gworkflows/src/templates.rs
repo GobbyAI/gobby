@@ -8,7 +8,9 @@
 //! filter). [`Templates`] builds all three once and never mutates them afterwards.
 
 mod ast;
+mod bounded;
 mod filters;
+mod nested_format;
 mod sandbox;
 mod scoped;
 
@@ -247,6 +249,7 @@ impl Templates {
     pub fn new() -> Self {
         let mut bounded = sandbox::environment(TemplateMode::StrictWorkflow);
         bounded.set_fuel(Some(VALIDATION_RENDER_FUEL));
+        bounded::register(&mut bounded);
         Self {
             rule: sandbox::environment(TemplateMode::Rule),
             prompt: sandbox::environment(TemplateMode::Prompt),

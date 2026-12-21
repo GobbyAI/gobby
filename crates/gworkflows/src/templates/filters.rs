@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 pub use gobby_core::invisible_unicode::InvisibleCounts;
 use gobby_core::invisible_unicode::strip_invisible_unicode;
@@ -22,6 +23,39 @@ pub(super) fn register_jinja_filters(env: &mut Environment<'static>) {
     env.add_filter("filesizeformat", minijinja_contrib::filters::filesizeformat);
     env.add_filter("random", minijinja_contrib::filters::random);
     env.add_filter("striptags", minijinja_contrib::filters::striptags);
+    env.add_filter(
+        "batch",
+        |state: &State, value: Value, args: Rest<Value>, kwargs: Kwargs| {
+            let (count, fill_with) = counted("batch", "linecount", &args, &kwargs)?;
+            minijinja::filters::batch(state, value, count, fill_with)
+        },
+    );
+    env.add_filter(
+        "slice",
+        |state: &State, value: Value, args: Rest<Value>, kwargs: Kwargs| {
+            let (count, fill_with) = counted("slice", "slices", &args, &kwargs)?;
+            minijinja::filters::slice(state, value, count, fill_with)
+        },
+    );
+}
+
+/// The count and `fill_with` of Jinja2 `do_batch` or `do_slice`, which Python takes by
+/// position or keyword; minijinja's filters take them by position only.
+fn counted(
+    filter: &str,
+    count: &str,
+    args: &[Value],
+    kwargs: &Kwargs,
+) -> Result<(usize, Option<Value>), Error> {
+    let mut bound = bind(filter, &[count, "fill_with"], 1, args, kwargs)?;
+    let fill_with = bound.pop().flatten();
+    let count = bound
+        .pop()
+        .flatten()
+        .map_or(Ok(0), |count| int_arg(filter, &count))?;
+    let count = usize::try_from(count)
+        .map_err(|_| invalid(format!("{filter}() needs a non-negative count")))?;
+    Ok((count, fill_with))
 }
 
 /// Pay the render's fuel for `bytes` of work or allocation before doing it, at minijinja's own
@@ -29,7 +63,7 @@ pub(super) fn register_jinja_filters(env: &mut Environment<'static>) {
 /// `vm/fuel.rs:36-42`). A render with no fuel, as every runtime render is, pays nothing
 /// (`State::consume_fuel`, `vm/state.rs:473-482`), so only the bounded validation render is
 /// limited.
-fn charge(state: &State, bytes: usize) -> Result<(), Error> {
+pub(super) fn charge(state: &State, bytes: usize) -> Result<(), Error> {
     let fuel = u64::try_from(bytes.div_ceil(64)).unwrap_or(u64::MAX);
     state.consume_fuel(fuel.max(1))
 }
@@ -376,14 +410,56 @@ fn string_arg(filter: &str, value: Option<Value>) -> Result<String, Error> {
     }
 }
 
-fn compile(pattern: &str) -> Result<patterns::CompiledPattern, Error> {
-    patterns::compile(pattern).map_err(|error| invalid(error.to_string()))
+/// How a regex filter gets its compiled pattern and pays for a search: the runtime renders
+/// compile each call and pay as the matcher works; the bounded validation render
+/// (`super::bounded`) compiles within a size limit, caches, and pays for both up front.
+pub(super) trait PatternSource {
+    fn compile(
+        &self,
+        state: &State,
+        pattern: &str,
+    ) -> Result<Arc<patterns::CompiledPattern>, Error>;
+    /// Paid before a search of `subject` bytes runs.
+    fn before_search(&self, state: &State, subject: usize) -> Result<(), Error>;
+}
+
+struct Unbounded;
+
+impl PatternSource for Unbounded {
+    fn compile(&self, _: &State, pattern: &str) -> Result<Arc<patterns::CompiledPattern>, Error> {
+        patterns::compile(pattern)
+            .map(Arc::new)
+            .map_err(|error| invalid(error.to_string()))
+    }
+
+    fn before_search(&self, _: &State, _: usize) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+fn regex_search(
+    state: &State,
+    value: Value,
+    args: Rest<Value>,
+    kwargs: Kwargs,
+) -> Result<Value, Error> {
+    regex_search_with(&Unbounded, state, value, args, kwargs)
+}
+
+fn regex_replace(
+    state: &State,
+    value: Value,
+    args: Rest<Value>,
+    kwargs: Kwargs,
+) -> Result<Value, Error> {
+    regex_replace_with(&Unbounded, state, value, args, kwargs)
 }
 
 /// `re.search(pattern, str(value))`, returning `group` (default 1), group 0 when
 /// that group does not exist, None for a group that did not participate, and an
 /// empty string when nothing matches.
-fn regex_search(
+pub(super) fn regex_search_with(
+    patterns: &impl PatternSource,
     state: &State,
     value: Value,
     args: Rest<Value>,
@@ -392,9 +468,10 @@ fn regex_search(
     let mut bound = bind("regex_search", &["pattern", "group"], 1, &args, &kwargs)?;
     strict_subject(state, &value)?;
     let pattern = string_arg("regex_search", bound[0].take())?;
-    let compiled = compile(&pattern)?;
+    let compiled = patterns.compile(state, &pattern)?;
     let subject = py_str(&value);
     charge(state, subject.len())?;
+    patterns.before_search(state, subject.len())?;
     let Some(found) = engine::first(&compiled, &subject, |bytes| charge(state, bytes))? else {
         return Ok(Value::from(""));
     };
@@ -420,7 +497,8 @@ fn regex_search(
 }
 
 /// `re.sub(pattern, replacement, str(value))` with Python's replacement syntax.
-fn regex_replace(
+pub(super) fn regex_replace_with(
+    patterns: &impl PatternSource,
     state: &State,
     value: Value,
     args: Rest<Value>,
@@ -436,7 +514,7 @@ fn regex_replace(
     strict_subject(state, &value)?;
     let pattern = string_arg("regex_replace", bound[0].take())?;
     let replacement = string_arg("regex_replace", bound[1].take())?;
-    let compiled = compile(&pattern)?;
+    let compiled = patterns.compile(state, &pattern)?;
     let template = parse_replacement(&replacement, |name| engine::group_index(&compiled, name))?;
     let groups = engine::group_count(&compiled);
     if let Some(index) = template.iter().find_map(|piece| match piece {
@@ -447,6 +525,7 @@ fn regex_replace(
     }
     let subject = py_str(&value);
     charge(state, subject.len())?;
+    patterns.before_search(state, subject.len())?;
     let mut output = String::with_capacity(subject.len());
     // Every appended piece is paid for before it is copied.
     let push = |output: &mut String, text: &str| -> Result<(), Error> {

@@ -11,8 +11,8 @@ use minijinja::value::{Enumerator, Kwargs, Object, ObjectRepr, Rest, ValueKind};
 use minijinja::{AutoEscape, Environment, Error, ErrorKind, State, UndefinedBehavior};
 use serde_json::{Map, Value as Json};
 
-use super::filters;
 use super::{DryHelper, HelperError, TemplateHelper, TemplateMode};
+use super::{filters, nested_format};
 use crate::condition::{Args, value::Value as ConditionValue};
 
 type Value = minijinja::Value;
@@ -178,7 +178,7 @@ fn format_output(
         .map_err(|_| Error::new(ErrorKind::WriteFailure, "could not write output"))
 }
 
-fn sandboxed_method(
+pub(super) fn sandboxed_method(
     state: &mut State,
     value: &Value,
     name: &str,
@@ -202,6 +202,18 @@ fn sandboxed_method(
     // Jinja's StrictUndefined raises its undefined error on any attribute, methods included.
     if value.is_undefined() && state.undefined_behavior() == UndefinedBehavior::Strict {
         return Err(Error::new(ErrorKind::UndefinedError, "undefined value"));
+    }
+    // Python resolves fields nested in a format spec; minijinja's formatter does not parse them.
+    if name == "format"
+        && let Some(text) = value.as_str()
+        && let Some(expanded) = nested_format::expand(text, args)?
+    {
+        return minijinja_contrib::pycompat::unknown_method_callback(
+            state,
+            &Value::from(expanded),
+            name,
+            args,
+        );
     }
     minijinja_contrib::pycompat::unknown_method_callback(state, value, name, args)
 }
