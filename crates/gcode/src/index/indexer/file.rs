@@ -6,7 +6,7 @@ use postgres::Client;
 
 use crate::db::GraphFileFacts;
 use crate::index::semantic::{self, SemanticCallResolver};
-use crate::index::{chunker, hasher, languages, parser, walker};
+use crate::index::{api, chunker, hasher, languages, parser, walker};
 use crate::models::{CallTargetKind, ContentChunk, IndexedFile};
 use crate::node::ParsedFacts;
 use crate::vector::code_symbols::vector_input_fingerprint;
@@ -230,7 +230,14 @@ pub(super) fn write_parsed_file_facts(
     parsed: &ParsedFacts,
 ) -> anyhow::Result<FileIndexCounts> {
     let mut timings = IndexTimings::new("facts.file");
-    let before = sink.read_version_facts(project_id, rel, content_hash)?;
+    // Refuse a proposal row that names another version before anything is written.
+    api::ensure_symbols_scope(project_id, rel, content_hash, &parsed.symbols)?;
+    api::ensure_imports_scope(rel, &parsed.imports)?;
+    api::ensure_calls_scope(rel, content_hash, &parsed.calls)?;
+    api::ensure_inheritance_scope(rel, content_hash, &parsed.inheritance)?;
+    api::ensure_chunks_scope(project_id, rel, content_hash, &parsed.chunks)?;
+    // `upsert_file` takes the version's `code_indexed_files` row lock, which serializes
+    // every writer of this version, so the prior facts are read only once it is held.
     sink.upsert_file(&IndexedFile {
         id: IndexedFile::make_id(project_id, rel, content_hash),
         project_id: project_id.to_string(),
@@ -241,6 +248,7 @@ pub(super) fn write_parsed_file_facts(
         byte_size,
         indexed_at: epoch_secs_str(),
     })?;
+    let before = sink.read_version_facts(project_id, rel, content_hash)?;
     timings.phase("facts.symbols");
     let symbols_indexed = sink.upsert_symbols(&parsed.symbols)?;
     let current_symbol_ids = parsed
@@ -250,8 +258,6 @@ pub(super) fn write_parsed_file_facts(
         .collect::<Vec<_>>();
     timings.phase("facts.prune_symbols");
     sink.delete_stale_file_symbols(project_id, rel, content_hash, &current_symbol_ids)?;
-    timings.phase("facts.prune_other");
-    sink.delete_file_non_symbol_facts(project_id, rel, content_hash)?;
     timings.phase("facts.imports");
     let imports_indexed = sink.upsert_imports(project_id, rel, content_hash, &parsed.imports)?;
     timings.phase("facts.calls");
@@ -265,11 +271,8 @@ pub(super) fn write_parsed_file_facts(
         .filter(|call| call.callee_target_kind == CallTargetKind::Unresolved)
         .count();
     timings.phase("facts.write_chunks");
-    let chunks_indexed = if parsed.chunks.is_empty() {
-        0
-    } else {
-        sink.upsert_content_chunks(&parsed.chunks)?
-    };
+    let chunks_indexed =
+        sink.replace_content_chunks(project_id, rel, content_hash, &parsed.chunks)?;
 
     timings.phase("facts.projection_reset");
     reset_changed_projections(sink, project_id, rel, content_hash, &before, parsed)?;
@@ -367,7 +370,7 @@ pub(super) fn write_content_only_file_facts(
     byte_size: usize,
     chunks: &[ContentChunk],
 ) -> anyhow::Result<FileIndexCounts> {
-    let before = sink.read_version_facts(project_id, rel, content_hash)?;
+    api::ensure_chunks_scope(project_id, rel, content_hash, chunks)?;
     sink.upsert_file(&IndexedFile {
         id: IndexedFile::make_id(project_id, rel, content_hash),
         project_id: project_id.to_string(),
@@ -378,16 +381,15 @@ pub(super) fn write_content_only_file_facts(
         byte_size,
         indexed_at: epoch_secs_str(),
     })?;
-    sink.delete_file_non_symbol_facts(project_id, rel, content_hash)?;
+    let before = sink.read_version_facts(project_id, rel, content_hash)?;
+    sink.upsert_imports(project_id, rel, content_hash, &[])?;
+    sink.upsert_calls(project_id, rel, content_hash, &[])?;
+    sink.upsert_inheritance(project_id, rel, content_hash, &[])?;
     // Symbols are left untouched, so only dropped graph rows change the graph input.
     if !before.imports.is_empty() || !before.calls.is_empty() || !before.inheritance.is_empty() {
         sink.dirty_version_sync(project_id, rel, content_hash, false, true)?;
     }
-    let chunks_indexed = if chunks.is_empty() {
-        0
-    } else {
-        sink.upsert_content_chunks(chunks)?
-    };
+    let chunks_indexed = sink.replace_content_chunks(project_id, rel, content_hash, chunks)?;
 
     Ok(FileIndexCounts {
         file_path: rel.to_string(),

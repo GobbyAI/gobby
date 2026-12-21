@@ -522,16 +522,6 @@ struct RecordingCodeFactSink {
 }
 
 impl CodeFactSink for RecordingCodeFactSink {
-    fn delete_file_non_symbol_facts(
-        &mut self,
-        _project_id: &str,
-        _file_path: &str,
-        _content_hash: &str,
-    ) -> anyhow::Result<()> {
-        self.writes.push("delete_non_symbols");
-        Ok(())
-    }
-
     fn delete_stale_file_symbols(
         &mut self,
         _project_id: &str,
@@ -596,7 +586,13 @@ impl CodeFactSink for RecordingCodeFactSink {
         Ok(inheritance.len())
     }
 
-    fn upsert_content_chunks(&mut self, chunks: &[ContentChunk]) -> anyhow::Result<usize> {
+    fn replace_content_chunks(
+        &mut self,
+        _project_id: &str,
+        _file_path: &str,
+        _content_hash: &str,
+        chunks: &[ContentChunk],
+    ) -> anyhow::Result<usize> {
         self.writes.push("chunks");
         self.chunks += chunks.len();
         Ok(chunks.len())

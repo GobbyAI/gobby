@@ -133,21 +133,40 @@ pub(super) fn resolve_pending_in_chunks(
             timings.statement_completed();
             tx
         };
+        // Lock every owner version first, so a concurrent reparse of an owner either
+        // finishes before the promotion reads its rows or waits for it to commit.
+        api::lock_version_owners(
+            &mut tx,
+            project_id,
+            chunk
+                .iter()
+                .map(|call| (call.file_path.as_str(), call.content_hash.as_str())),
+        )?;
         repair.lookups +=
             resolve_chunk_lookups(&mut tx, project_id, machine_id, chunk, &mut answers)?;
         let mut replacements = Vec::with_capacity(chunk.len());
-        let mut promoted_owners = BTreeSet::new();
+        let mut hits = Vec::with_capacity(chunk.len());
         for call in chunk {
             match answers.get(&lookup_key(call)).cloned().flatten() {
                 Some(id) => {
                     repair.resolved += 1;
-                    promoted_owners.insert((call.file_path.as_str(), call.content_hash.as_str()));
+                    hits.push(true);
                     replacements.push(resolved_symbol_call(call, id));
                 }
-                None => replacements.push(unresolved_call(call)),
+                None => {
+                    hits.push(false);
+                    replacements.push(unresolved_call(call));
+                }
             }
         }
-        api::promote_local_import_calls(&mut tx, project_id, chunk, &replacements)?;
+        let replaced = api::promote_local_import_calls(&mut tx, project_id, chunk, &replacements)?;
+        // Only a hit whose pending row was still stored adds a CALLS edge to its owner.
+        let promoted_owners = chunk
+            .iter()
+            .zip(hits.iter().zip(&replaced))
+            .filter(|(_, (hit, replaced))| **hit && **replaced)
+            .map(|(call, _)| (call.file_path.as_str(), call.content_hash.as_str()))
+            .collect::<BTreeSet<_>>();
         // The new CALLS edges reach the graph only when the owner syncs again; the
         // dirty commits with its chunk, so a later failure cannot strand it.
         {
@@ -385,19 +404,28 @@ fn resolve_pending_local_import_inheritance(
     let resolved_count = to_promote.len();
     for chunk in to_promote.chunks(INHERITANCE_PROMOTION_BATCH) {
         let mut tx = conn.transaction()?;
+        api::lock_version_owners(
+            &mut tx,
+            project_id,
+            chunk
+                .iter()
+                .map(|(original, _)| (original.file_path.as_str(), original.content_hash.as_str())),
+        )?;
+        let mut changed = Vec::with_capacity(chunk.len());
         for (original, updated) in chunk {
-            api::promote_inheritance_row(&mut tx, project_id, original, updated)?;
-            db::dirty_graph_sync_for_file(
-                &mut tx,
-                project_id,
-                &original.file_path,
-                &original.content_hash,
-            )?;
+            // A row a reparse has since retired is not resurrected and dirties nothing.
+            if api::promote_inheritance_row(&mut tx, project_id, original, updated)? {
+                db::dirty_graph_sync_for_file(
+                    &mut tx,
+                    project_id,
+                    &original.file_path,
+                    &original.content_hash,
+                )?;
+                changed.push(original.file_path.clone());
+            }
         }
         tx.commit()?;
-        for (original, _) in chunk {
-            owners.insert(original.file_path.clone());
-        }
+        owners.extend(changed);
     }
     Ok(LocalImportRepair {
         pending: pending_count,

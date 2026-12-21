@@ -1,12 +1,21 @@
 use std::collections::HashSet;
 
+use anyhow::Context as _;
 use postgres::GenericClient;
 use serde::{Deserialize, Serialize};
 
 mod calls;
 pub mod file_state;
+mod version_facts;
 
 pub use calls::upsert_calls;
+pub(crate) use version_facts::{
+    ensure_calls_scope, ensure_chunks_scope, ensure_imports_scope, ensure_inheritance_scope,
+    ensure_symbols_scope,
+};
+pub use version_facts::{
+    lock_version_owners, replace_content_chunks, upsert_imports, upsert_inheritance,
+};
 
 pub use crate::index::indexer::{
     IndexDegradation, IndexDurations, IndexOptions, IndexOutcome, IndexProgressSink, IndexRequest,
@@ -20,8 +29,7 @@ use super::indexer::IndexTimings;
 use crate::db::{id_param, id_params, opt_id_param};
 use crate::graph::code_graph::WrittenEdgeKinds;
 use crate::models::{
-    CallRelation, ContentChunk, ImportRelation, IndexedFile, IndexedProject, InheritanceRelation,
-    Symbol,
+    CallRelation, ContentChunk, IndexedFile, IndexedProject, InheritanceRelation, Symbol,
 };
 
 #[cfg(test)]
@@ -117,36 +125,6 @@ pub fn delete_stale_file_symbols(
         )?
     };
     usize::try_from(deleted).map_err(|_| anyhow::anyhow!("deleted symbol count exceeds usize"))
-}
-
-pub fn delete_content_version_non_symbol_facts(
-    conn: &mut impl GenericClient,
-    project_id: &str,
-    file_path: &str,
-    content_hash: &str,
-) -> anyhow::Result<()> {
-    let project_id = id_param(project_id)?;
-    conn.execute(
-        "DELETE FROM code_content_chunks
-         WHERE project_id = $1 AND file_path = $2 AND content_hash = $3",
-        &[&project_id, &file_path, &content_hash],
-    )?;
-    conn.execute(
-        "DELETE FROM code_imports
-         WHERE project_id = $1 AND source_file = $2 AND content_hash = $3",
-        &[&project_id, &file_path, &content_hash],
-    )?;
-    conn.execute(
-        "DELETE FROM code_calls
-         WHERE project_id = $1 AND file_path = $2 AND content_hash = $3",
-        &[&project_id, &file_path, &content_hash],
-    )?;
-    conn.execute(
-        "DELETE FROM code_inheritance
-         WHERE project_id = $1 AND file_path = $2 AND content_hash = $3",
-        &[&project_id, &file_path, &content_hash],
-    )?;
-    Ok(())
 }
 
 pub fn upsert_symbols(conn: &mut impl GenericClient, symbols: &[Symbol]) -> anyhow::Result<usize> {
@@ -249,7 +227,20 @@ pub fn upsert_symbols(conn: &mut impl GenericClient, symbols: &[Symbol]) -> anyh
                 content_hash=excluded.content_hash,
                 summary=CASE WHEN excluded.content_hash != code_symbols.content_hash
                              THEN NULL ELSE code_symbols.summary END,
-                updated_at=NOW()",
+                updated_at=NOW()
+            WHERE (
+                code_symbols.name, code_symbols.qualified_name, code_symbols.kind,
+                code_symbols.byte_start, code_symbols.byte_end, code_symbols.line_start,
+                code_symbols.line_end, code_symbols.signature, code_symbols.docstring,
+                code_symbols.parent_symbol_id, code_symbols.language,
+                code_symbols.file_content_hash, code_symbols.content_hash
+            ) IS DISTINCT FROM (
+                excluded.name, excluded.qualified_name, excluded.kind,
+                excluded.byte_start, excluded.byte_end, excluded.line_start,
+                excluded.line_end, excluded.signature, excluded.docstring,
+                excluded.parent_symbol_id, excluded.language,
+                excluded.file_content_hash, excluded.content_hash
+            )",
             &[
                 &ids,
                 &project_ids,
@@ -680,60 +671,6 @@ pub fn mark_graph_unsynced(
     usize::try_from(updated).map_err(|_| anyhow::anyhow!("updated file count exceeds usize"))
 }
 
-pub fn upsert_imports(
-    conn: &mut impl GenericClient,
-    project_id: &str,
-    file_path: &str,
-    content_hash: &str,
-    imports: &[ImportRelation],
-) -> anyhow::Result<usize> {
-    let project_id = id_param(project_id)?;
-    conn.execute(
-        "DELETE FROM code_imports
-         WHERE project_id = $1 AND source_file = $2 AND content_hash = $3",
-        &[&project_id, &file_path, &content_hash],
-    )?;
-    let mut rows_affected = 0usize;
-    for batch in imports.chunks(FILE_FACT_INSERT_BATCH_SIZE) {
-        let file_paths: Vec<_> = batch
-            .iter()
-            .map(|import| import.file_path.as_str())
-            .collect();
-        let modules: Vec<_> = batch
-            .iter()
-            .map(|import| import.module_name.as_str())
-            .collect();
-        rows_affected += conn.execute(
-            "INSERT INTO code_imports (project_id, source_file, content_hash, target_module)
-             SELECT $1, source_file, $2, target_module
-             FROM unnest($3::text[], $4::text[]) AS incoming(source_file, target_module)
-             ON CONFLICT (project_id, source_file, content_hash, target_module) DO NOTHING",
-            &[&project_id, &content_hash, &file_paths, &modules],
-        )? as usize;
-    }
-    Ok(rows_affected)
-}
-
-pub fn upsert_inheritance(
-    conn: &mut impl GenericClient,
-    project_id: &str,
-    file_path: &str,
-    content_hash: &str,
-    inheritance: &[InheritanceRelation],
-) -> anyhow::Result<usize> {
-    let project_uuid = id_param(project_id)?;
-    conn.execute(
-        "DELETE FROM code_inheritance
-         WHERE project_id = $1 AND file_path = $2 AND content_hash = $3",
-        &[&project_uuid, &file_path, &content_hash],
-    )?;
-    let mut rows_affected = 0usize;
-    for relation in inheritance {
-        rows_affected += insert_inheritance(conn, project_id, content_hash, relation)?;
-    }
-    Ok(rows_affected)
-}
-
 fn insert_inheritance(
     conn: &mut impl GenericClient,
     project_id: &str,
@@ -776,13 +713,14 @@ fn insert_inheritance(
 
 /// Replace a pending inheritance row with an independently promoted form.
 /// A source hit clears only `source_external_module`; a target hit clears only
-/// `target_external_module`. A miss is not rewritten here.
+/// `target_external_module`. A miss is not rewritten here. Returns whether the original
+/// row was still stored and so was replaced.
 pub fn promote_inheritance_row(
     conn: &mut impl GenericClient,
     project_id: &str,
     original: &InheritanceRelation,
     resolved: &InheritanceRelation,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let project_uuid = id_param(project_id)?;
     let source_symbol_id = opt_id_param(original.source_symbol_id.as_deref().unwrap_or(""))?;
     let target_symbol_id = opt_id_param(original.target_symbol_id.as_deref().unwrap_or(""))?;
@@ -820,7 +758,7 @@ pub fn promote_inheritance_row(
     if deleted == 1 {
         insert_inheritance(conn, project_id, &original.content_hash, resolved)?;
     }
-    Ok(())
+    Ok(deleted == 1)
 }
 
 const LOCAL_IMPORT_PROMOTION_BATCH_SIZE: usize = 500;
@@ -828,44 +766,53 @@ const LOCAL_IMPORT_PROMOTION_BATCH_SIZE: usize = 500;
 /// Replace pending `local_import` call rows with their resolved forms. Each
 /// `originals[i]` is a pending row (identified by its persisted columns) and
 /// `resolved[i]` replaces it: a `Symbol` target on a hit, `Unresolved` on a miss.
-/// Each chunk runs one batched delete and one batched insert. Used by the
-/// post-write local-import resolution pass.
+/// Each chunk runs one batched delete and one batched insert. A replacement is
+/// written only when its original was still stored: a pending row a reparse has
+/// since retired is never resurrected. Returns, per original, whether it was
+/// replaced. Used by the post-write local-import resolution pass.
 pub fn promote_local_import_calls(
     conn: &mut impl GenericClient,
     project_id: &str,
     originals: &[CallRelation],
     resolved: &[CallRelation],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<bool>> {
     anyhow::ensure!(
         originals.len() == resolved.len(),
         "local-import promotion needs one resolved call per pending row"
     );
     let project_uuid = id_param(project_id)?;
     let mut timings = IndexTimings::counted("local_import_calls.promotion");
+    let mut replaced = Vec::with_capacity(originals.len());
     for (pending, replacements) in originals
         .chunks(LOCAL_IMPORT_PROMOTION_BATCH_SIZE)
         .zip(resolved.chunks(LOCAL_IMPORT_PROMOTION_BATCH_SIZE))
     {
-        delete_pending_local_import_calls(conn, &project_uuid, pending)?;
+        let matched = delete_pending_local_import_calls(conn, &project_uuid, pending)?;
         timings.statement_completed();
         let rows = pending
             .iter()
             .zip(replacements)
-            .map(|(original, replacement)| (original.content_hash.as_str(), replacement))
+            .zip(&matched)
+            .filter(|(_, matched)| **matched)
+            .map(|((original, replacement), _)| (original.content_hash.as_str(), replacement))
             .collect::<Vec<_>>();
-        calls::insert_call_batch(conn, &project_uuid, &rows)?;
+        if !rows.is_empty() {
+            calls::insert_call_batch(conn, &project_uuid, &rows)?;
+        }
         timings.statement_completed();
+        replaced.extend(matched);
     }
-    Ok(())
+    Ok(replaced)
 }
 
 /// Delete each pending row by its persisted columns. Pending rows carry no callee,
 /// and a NULL caller means module scope, so the caller predicate is NULL-aware.
+/// Returns, per original, whether a stored row matched and was deleted.
 fn delete_pending_local_import_calls(
     conn: &mut impl GenericClient,
     project_uuid: &uuid::Uuid,
     originals: &[CallRelation],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<bool>> {
     let caller_symbol_ids = originals
         .iter()
         .map(|call| opt_id_param(&call.caller_symbol_id))
@@ -890,13 +837,13 @@ fn delete_pending_local_import_calls(
         .iter()
         .map(|call| to_i32(call.line))
         .collect::<Vec<_>>();
-    conn.execute(
+    let deleted = conn.query(
         "DELETE FROM code_calls AS c
          USING unnest(
             $2::uuid[], $3::text[], $4::text[], $5::text[], $6::text[], $7::int4[]
-         ) AS p(
+         ) WITH ORDINALITY AS p(
             caller_symbol_id, callee_name, callee_external_module,
-            file_path, content_hash, line
+            file_path, content_hash, line, ordinal
          )
          WHERE c.project_id = $1
            AND c.callee_symbol_id IS NULL
@@ -906,7 +853,8 @@ fn delete_pending_local_import_calls(
            AND c.callee_external_module = p.callee_external_module
            AND c.file_path = p.file_path
            AND c.content_hash = p.content_hash
-           AND c.line = p.line",
+           AND c.line = p.line
+         RETURNING p.ordinal",
         &[
             project_uuid,
             &caller_symbol_ids,
@@ -917,7 +865,13 @@ fn delete_pending_local_import_calls(
             &lines,
         ],
     )?;
-    Ok(())
+    let mut matched = vec![false; originals.len()];
+    for row in deleted {
+        let ordinal: i64 = row.get(0);
+        let index = usize::try_from(ordinal - 1).context("promotion ordinal is positive")?;
+        matched[index] = true;
+    }
+    Ok(matched)
 }
 
 fn to_i32(value: usize) -> i32 {
