@@ -21,7 +21,8 @@ const SELECT_SESSION: &str = "SELECT s.status, s.agent_depth, s.session_type, \
              WHERE m.to_session = s.id AND m.delivered_at IS NULL), \
      (v.variables -> 'live_wake_sent_at')::text, \
      (v.variables -> '_handoff_turn_end_pending')::text, \
-     (v.variables -> 'set_handoff_pending')::text \
+     (v.variables -> 'set_handoff_pending')::text, \
+     s.source, s.updated_at, s.last_activity \
      FROM sessions s LEFT JOIN session_variables v ON v.session_id = s.id \
      WHERE s.id = $1";
 
@@ -45,6 +46,47 @@ struct Session {
     sent_at: Option<Value>,
     turn_end_pending: Option<Value>,
     handoff_marker: Option<Value>,
+    source: String,
+    updated_at: DateTime<Utc>,
+    last_activity: DateTime<Utc>,
+}
+
+/// What a reconcile reads of a session: its row's clocks, and the local terminal it is
+/// probed through, if any.
+pub(super) struct Facts {
+    pub(super) id: Uuid,
+    pub(super) status: String,
+    pub(super) session_type: String,
+    pub(super) source: String,
+    pub(super) updated_at: DateTime<Utc>,
+    pub(super) last_activity: DateTime<Utc>,
+    pub(super) terminal: Option<Uuid>,
+}
+
+pub(super) async fn facts(
+    pool: &Pool,
+    machine_id: Uuid,
+    id: Uuid,
+) -> Result<Option<Facts>, RepositoryError> {
+    pool.read_snapshot(async |tx| {
+        let Some(session) = session(tx, id).await? else {
+            return Ok(None);
+        };
+        let terminal = match route(tx, machine_id, &session).await? {
+            WakeRoute::LocalTerminal(terminal) => terminal.parse().ok(),
+            _ => None,
+        };
+        Ok(Some(Facts {
+            id,
+            status: session.status,
+            session_type: session.session_type,
+            source: session.source,
+            updated_at: session.updated_at,
+            last_activity: session.last_activity,
+            terminal,
+        }))
+    })
+    .await
 }
 
 pub(super) async fn wake_state(
@@ -107,6 +149,9 @@ async fn session(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Session>, Repo
         sent_at: json(6)?,
         turn_end_pending: json(7)?,
         handoff_marker: json(8)?,
+        source: row.try_get(9).map_err(TransactionError::from)?,
+        updated_at: row.try_get(10).map_err(TransactionError::from)?,
+        last_activity: row.try_get(11).map_err(TransactionError::from)?,
     }))
 }
 

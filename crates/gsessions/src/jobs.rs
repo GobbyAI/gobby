@@ -59,7 +59,8 @@ pub struct ExpirySettings {
 }
 
 /// What a status effect needs of a changed row. A pruned row is gone afterwards.
-const CHANGED: &str = "RETURNING id, project_id, agent_run_id, seq_num, source, updated_at,
+pub(crate) const CHANGED: &str =
+    "RETURNING id, project_id, agent_run_id, seq_num, source, updated_at,
     (SELECT name FROM projects WHERE projects.id = sessions.project_id)";
 
 /// A handoff nobody picked up for half an hour.
@@ -107,7 +108,7 @@ pub async fn run_expiry_step(
 }
 
 /// The effects of one changed row. Without its own time a transition takes the row's clock.
-fn effects(
+pub(crate) fn effects(
     row: &Row,
     status: &str,
     event: &'static str,

@@ -1,7 +1,7 @@
 //! The native attention host against hub rows, in a migrated run database of the isolated
 //! test hub, at parity with Python's live-wake inputs (events/wake.py:531-671, 954-990).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -13,28 +13,46 @@ use gobby_agents::messaging::wake::{
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_sessions::events::StatusEffects;
+use gobby_sessions::mutate::StatusSink;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{NativeAttentionHost, NativeWebChatWake};
+use super::{NativeAttentionHost, NativeWebChatWake, TerminalHandles};
 
 const USER: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0001);
-const LOCAL: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0002);
-const NODE: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0003);
-const PROJECT: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0004);
+pub(super) const LOCAL: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0002);
+pub(super) const NODE: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0003);
+pub(super) const PROJECT: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0004);
 const OTHER_PROJECT: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0005);
 const ATTEMPT: &str = "0123456789abcdef0123456789abcdef";
 
-fn id(n: u128) -> Uuid {
+pub(super) fn id(n: u128) -> Uuid {
     Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0001_0000 + n)
 }
 
-struct Hub {
+/// The status effects a host sent.
+#[derive(Clone, Default)]
+pub(super) struct Sent(Arc<StdMutex<Vec<StatusEffects>>>);
+
+impl Sent {
+    pub(super) fn sink(&self) -> StatusSink {
+        let sent = Arc::clone(&self.0);
+        Arc::new(move |effects| sent.lock().unwrap().push(effects))
+    }
+
+    pub(super) fn take(&self) -> Vec<StatusEffects> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+pub(super) struct Hub {
     _database: RunDatabase,
-    pool: Arc<Pool>,
-    host: NativeAttentionHost,
+    pub(super) pool: Arc<Pool>,
+    pub(super) host: NativeAttentionHost,
+    pub(super) sent: Sent,
 }
 
 fn pool(url: &str) -> Result<Arc<Pool>> {
@@ -50,6 +68,13 @@ fn pool(url: &str) -> Result<Arc<Pool>> {
 
 impl Hub {
     async fn new() -> Result<Self> {
+        Self::with(|_| None).await
+    }
+
+    /// A hub whose host gets the terminal services `terminal` builds over its pool.
+    pub(super) async fn with(
+        terminal: impl FnOnce(&Arc<Pool>) -> Option<TerminalHandles>,
+    ) -> Result<Self> {
         let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
         let database = tokio::task::spawn_blocking(move || {
@@ -78,16 +103,18 @@ impl Hub {
                      ('{PROJECT}', 'wake-home'), ('{OTHER_PROJECT}', 'wake-away');"
             ))
             .await?;
-        let host = NativeAttentionHost::new(Arc::clone(&pool), LOCAL);
+        let sent = Sent::default();
+        let host = NativeAttentionHost::new(Arc::clone(&pool), LOCAL, terminal(&pool), sent.sink());
         Ok(Self {
             _database: database,
             pool,
             host,
+            sent,
         })
     }
 
     /// One `sessions` row on this machine in PROJECT.
-    async fn session(
+    pub(super) async fn session(
         &self,
         session: Uuid,
         status: &str,
@@ -121,7 +148,7 @@ impl Hub {
 
     /// One native terminal row, bound to `session` when given. A pending row has no locator
     /// or host epoch yet (`terminals_pending_has_no_identity`).
-    async fn terminal(
+    pub(super) async fn terminal(
         &self,
         terminal: Uuid,
         machine: Uuid,
@@ -153,7 +180,11 @@ impl Hub {
     }
 
     /// One message to `session`, delivered at `delivered_at` when given.
-    async fn message(&self, session: Uuid, delivered_at: Option<DateTime<Utc>>) -> Result<()> {
+    pub(super) async fn message(
+        &self,
+        session: Uuid,
+        delivered_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
         let sent_at = Utc::now() - TimeDelta::minutes(10);
         self.pool
             .get()
@@ -180,7 +211,7 @@ impl Hub {
         Ok(())
     }
 
-    async fn stored_variables(&self, session: Uuid) -> Result<Option<Value>> {
+    pub(super) async fn stored_variables(&self, session: Uuid) -> Result<Option<Value>> {
         let row = self
             .pool
             .get()
@@ -216,7 +247,7 @@ impl Hub {
         Ok(())
     }
 
-    async fn state(&self, session: Uuid) -> Result<WakeState> {
+    pub(super) async fn state(&self, session: Uuid) -> Result<WakeState> {
         self.host
             .wake_state(session)
             .await?
@@ -229,6 +260,7 @@ impl Hub {
             prompt: WAKE_PROMPT,
             require_unread,
             bypass_debounce: false,
+            expected_terminal: None,
         };
         Ok(LiveWakeDispatcher::default()
             .dispatch(&self.host, &NativeWebChatWake, request)
@@ -472,7 +504,12 @@ async fn record_wake_writes_the_python_stamp() -> Result<()> {
 /// Unknown, Python's answer for a missing report.
 #[tokio::test]
 async fn node_composer_reads_unknown_without_a_native_report_store() -> Result<()> {
-    let host = NativeAttentionHost::new(pool("postgresql://test@127.0.0.1:1/test")?, LOCAL);
+    let host = NativeAttentionHost::new(
+        pool("postgresql://test@127.0.0.1:1/test")?,
+        LOCAL,
+        None,
+        Sent::default().sink(),
+    );
     let answer = host
         .node_composer(&id(60).to_string(), &NODE.to_string())
         .await;

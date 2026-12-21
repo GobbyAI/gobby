@@ -46,6 +46,8 @@ use crate::startup::progress::UNNAMED_STEP;
 
 #[path = "readiness_tests.rs"]
 mod readiness_tests;
+#[path = "restart_policy_tests.rs"]
+mod restart_policy_tests;
 
 const GENERATION: u64 = 7;
 /// The bind instant a driver is built with.

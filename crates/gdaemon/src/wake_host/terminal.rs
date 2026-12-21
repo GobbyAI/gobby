@@ -1,0 +1,498 @@
+//! Local terminal wakes: the one verified-submit lease a wake holds on its bound pane, the
+//! composer and turn reads under it, focus holds, and the guarded write.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+
+use chrono::Utc;
+use gobby_agents::attention::{AttentionStore, AttentionTransition};
+use gobby_agents::host::{
+    AttentionHost, ComposerActivity, ComposerState, ForegroundProcess, GuardedWake, WakeEffect,
+    WakeTerminal, WakeWrite,
+};
+use gobby_agents::messaging::wake::WAKE_PROMPT;
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
+use gobby_terminals::leases::Registry;
+use gobby_terminals::repository::{State, Terminal};
+use gobby_terminals::write::verified_submit::{
+    ComposerProbe, VerifiedSubmitLease, VerifiedSubmitOutcome, VerifiedSubmitRequest,
+    VerifiedWrite, VerifiedWriteGuard,
+};
+use gobby_terminals::write::{Coordinator, Refusal, Stage};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use super::{NativeAttentionHost, TARGET};
+
+#[cfg(test)]
+#[path = "terminal/tests.rs"]
+mod tests;
+
+/// Python's open-turn fingerprint for a transcript turn in flight (wake_activity.py).
+const TURN_OPEN: &str = "transcript-turn-open";
+/// The verified-submit action of a live wake; each session's wake is its own entry.
+const ACTION: &str = "live_wake";
+const UNCONFIRMED: &str = "send_keys_target_unconfirmed";
+/// Python's COMPOSER_BLOCKED_REASON and ATTENTION_BLOCKS (composer_attention.py:23-25).
+const COMPOSER_BLOCKED: &str = "composer_blocked";
+
+/// Whether a session's transcript shows a turn in flight. `None` when it cannot be read.
+pub trait TurnProbe: Send + Sync {
+    fn turn_open(&self, session: Uuid) -> BoxFut<'_, Option<bool>>;
+}
+
+/// What runs in a pane's foreground. A read failure answers unconfirmed.
+pub trait PaneForeground: Send + Sync {
+    fn foreground<'a>(&'a self, terminal: &'a Terminal) -> BoxFut<'a, ForegroundProcess>;
+}
+
+/// The terminal services a local wake writes through. Serve passes none until the daemon owns
+/// a composer ledger, a composer probe, a turn observer and a pane foreground probe; until
+/// then a local terminal wake answers `send_keys_target_unconfirmed`.
+pub struct TerminalHandles {
+    pub coordinator: Arc<Coordinator>,
+    /// The registry `coordinator` was built with: focus and viewers.
+    pub leases: Arc<Registry>,
+    pub ledger: Arc<Mutex<ComposerLedger>>,
+    pub probe: Arc<dyn ComposerProbe>,
+    pub turn: Arc<dyn TurnProbe>,
+    pub foreground: Arc<dyn PaneForeground>,
+    pub attention: Arc<AttentionStore>,
+}
+
+impl TerminalHandles {
+    /// Python's `probe_terminal_activity`: the composer ledger and the transcript turn. A
+    /// turn that cannot be read leaves the composer unknown.
+    pub(super) async fn activity(&self, terminal: Uuid, session: Uuid) -> ComposerActivity {
+        let mut activity = self.composer(terminal).await;
+        match self.turn.turn_open(session).await {
+            Some(true) => activity.open_turn_fingerprint = Some(TURN_OPEN.to_owned()),
+            Some(false) => {}
+            None => activity.state = ComposerState::Unknown,
+        }
+        activity
+    }
+
+    /// The ledger's delivery read, mapped as composer_ledger.py:215-228 maps it.
+    async fn composer(&self, terminal: Uuid) -> ComposerActivity {
+        let read = self
+            .ledger
+            .lock()
+            .await
+            .read_for_delivery(&terminal.to_string());
+        let (state, blocked_reason) = match read {
+            ComposerRead::Empty => (ComposerState::Empty, None),
+            ComposerRead::Draft { cursor_only } => {
+                (ComposerState::Draft, cursor_only.then_some("cursor"))
+            }
+            ComposerRead::Held {
+                text: Some(text),
+                unsubmitted,
+            } => (ComposerState::Held { text, unsubmitted }, None),
+            ComposerRead::Held { text: None, .. } => (ComposerState::Unknown, None),
+            ComposerRead::Blocked(reason) => (ComposerState::Unknown, Some(block_name(reason))),
+        };
+        ComposerActivity {
+            state,
+            blocked_reason: blocked_reason.map(str::to_owned),
+            open_turn_fingerprint: None,
+        }
+    }
+}
+
+fn block_name(reason: BlockReason) -> &'static str {
+    match reason {
+        BlockReason::Gap => "gap",
+        BlockReason::Interrupt => "interrupt",
+        BlockReason::ProviderLimit => "provider_limit",
+        BlockReason::Untracked => "untracked",
+    }
+}
+
+/// What makes a pane the same pane: its terminal, host, locator, attempt and process.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PaneIdentity {
+    id: Uuid,
+    machine_id: Uuid,
+    host_epoch: Option<String>,
+    locator_key: Option<String>,
+    attempt_generation: i32,
+    process: Option<Value>,
+}
+
+impl PaneIdentity {
+    fn of(terminal: &Terminal) -> Self {
+        Self {
+            id: terminal.id,
+            machine_id: terminal.machine_id,
+            host_epoch: terminal.host_epoch.clone(),
+            locator_key: terminal.locator_key.clone(),
+            attempt_generation: terminal.attempt_generation,
+            process: terminal.process.clone(),
+        }
+    }
+
+    /// `terminal` is this pane, live: no replacement attempt, process, host or locator.
+    fn is_live(&self, terminal: &Terminal) -> bool {
+        terminal.state == State::Live
+            && terminal.id == self.id
+            && terminal.machine_id == self.machine_id
+            && terminal.host_epoch == self.host_epoch
+            && terminal.locator_key == self.locator_key
+            && terminal.attempt_generation == self.attempt_generation
+            && terminal.process == self.process
+    }
+}
+
+impl NativeAttentionHost {
+    /// Takes the terminal's verified-submit lease, then proves the row is a live terminal on
+    /// this machine. A focus replay passes `withheld`, the pane its wake was withheld from:
+    /// the row must still be that pane, and every write of the lock keeps that authority.
+    pub(super) async fn lock_local(
+        &self,
+        terminal_id: &str,
+        withheld: Option<PaneIdentity>,
+    ) -> Option<LocalWake<'_>> {
+        let handles = self.terminal.as_ref()?;
+        let id: Uuid = terminal_id.parse().ok()?;
+        let lease = handles.coordinator.lock_verified_submit(id).await;
+        let terminal = match self
+            .pool
+            .read_snapshot(async |tx| gobby_terminals::repository::get(tx, id).await)
+            .await
+        {
+            Ok(terminal) => terminal?,
+            Err(error) => {
+                tracing::warn!(target: TARGET, terminal = %id, %error, "wake terminal read failed");
+                return None;
+            }
+        };
+        let live = terminal.state == State::Live && terminal.machine_id == self.machine_id;
+        (live && withheld.as_ref().is_none_or(|pane| pane.is_live(&terminal))).then_some(
+            LocalWake {
+                host: self,
+                handles,
+                lease,
+                terminal,
+                withheld,
+            },
+        )
+    }
+
+    /// Remembers `session` against `terminal` first, then reads focus, so a release cannot
+    /// slip between the two. Without focus the hold is dropped again. The hold keeps the pane
+    /// the wake was withheld from; a replay withheld again keeps the pane its wake first was.
+    async fn hold_if_focused(
+        &self,
+        handles: &TerminalHandles,
+        terminal: &Terminal,
+        withheld: Option<&PaneIdentity>,
+        session: Uuid,
+    ) -> bool {
+        let pane = withheld
+            .cloned()
+            .unwrap_or_else(|| PaneIdentity::of(terminal));
+        let mut holds = self.focus_holds.lock().await;
+        holds.entry(terminal.id).or_default().insert(session, pane);
+        if handles.leases.focus_held(terminal.id).await {
+            return true;
+        }
+        if let Some(sessions) = holds.get_mut(&terminal.id) {
+            sessions.remove(&session);
+            if sessions.is_empty() {
+                holds.remove(&terminal.id);
+            }
+        }
+        false
+    }
+}
+
+/// One wake's hold on its bound local pane.
+pub(super) struct LocalWake<'a> {
+    host: &'a NativeAttentionHost,
+    handles: &'a TerminalHandles,
+    lease: VerifiedSubmitLease<'a>,
+    /// The row as the lease found it.
+    terminal: Terminal,
+    /// For a focus replay, the pane its wake was withheld from.
+    withheld: Option<PaneIdentity>,
+}
+
+impl WakeTerminal for LocalWake<'_> {
+    fn activity(&mut self, session: Uuid) -> BoxFut<'_, ComposerActivity> {
+        Box::pin(self.handles.activity(self.terminal.id, session))
+    }
+
+    fn sync_composer_attention<'a>(
+        &'a mut self,
+        session: Uuid,
+        blocked_reason: Option<&'a str>,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let attention = &self.handles.attention;
+            if let Err(error) =
+                sync_attention(&self.host.pool, attention, session, blocked_reason).await
+            {
+                tracing::warn!(target: TARGET, %session, %error, "composer attention sync failed");
+            }
+        })
+    }
+
+    fn hold_if_focused(&mut self, session: Uuid) -> BoxFut<'_, bool> {
+        Box::pin(self.host.hold_if_focused(
+            self.handles,
+            &self.terminal,
+            self.withheld.as_ref(),
+            session,
+        ))
+    }
+
+    fn foreground(&mut self) -> BoxFut<'_, ForegroundProcess> {
+        self.handles.foreground.foreground(&self.terminal)
+    }
+
+    fn write<'a>(&'a mut self, request: GuardedWake<'a>) -> BoxFut<'a, WakeEffect> {
+        Box::pin(async move {
+            let text = match request.effect() {
+                WakeWrite::Prompt(prompt) => prompt,
+                WakeWrite::EnterOnly => WAKE_PROMPT,
+            };
+            let action_key = format!("{ACTION}:{}", request.session());
+            let guard = WakeGuard {
+                host: self.host,
+                handles: self.handles,
+                wake: &request,
+                locked: PaneIdentity::of(&self.terminal),
+                withheld: self.withheld.clone(),
+                text,
+                action_key: &action_key,
+                admitted: AtomicBool::new(false),
+                refusal: StdMutex::new(None),
+            };
+            let submitted = self
+                .lease
+                .submit(
+                    VerifiedSubmitRequest {
+                        terminal_id: self.terminal.id,
+                        action_key: action_key.clone(),
+                        idempotency_key: action_key.clone(),
+                        text: text.to_owned(),
+                    },
+                    &*self.handles.probe,
+                    Some(&guard),
+                )
+                .await;
+            match submitted {
+                Ok(VerifiedSubmitOutcome::Verified) => WakeEffect::Delivered(Utc::now()),
+                // The first write failed before reaching the pane and its entry was cleared.
+                Err(Refusal::Write(failure)) if failure.stage == Stage::None => {
+                    WakeEffect::Failed("terminal_write_failed")
+                }
+                // A write may have landed: the ledger and its entry stay for an Enter alone.
+                _ if guard.admitted.load(Ordering::SeqCst) => WakeEffect::Indeterminate,
+                _ => WakeEffect::Refused(
+                    guard
+                        .refusal
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .unwrap_or("composer_unconfirmed"),
+                ),
+            }
+        })
+    }
+}
+
+/// Rechecks the wake's whole authority immediately before each physical write.
+struct WakeGuard<'w, 'a> {
+    host: &'w NativeAttentionHost,
+    handles: &'w TerminalHandles,
+    wake: &'w GuardedWake<'a>,
+    /// The pane as the lease found it.
+    locked: PaneIdentity,
+    /// For a focus replay, the pane its wake was withheld from.
+    withheld: Option<PaneIdentity>,
+    text: &'w str,
+    action_key: &'w str,
+    /// Set once any write was let through.
+    admitted: AtomicBool,
+    /// Why the last check refused.
+    refusal: StdMutex<Option<&'static str>>,
+}
+
+impl WakeGuard<'_, '_> {
+    async fn check(&self, terminal: &Terminal, write: VerifiedWrite) -> Result<(), &'static str> {
+        let session = self.wake.session();
+        let current = self
+            .host
+            .read_state(session)
+            .await
+            .map_err(|_| UNCONFIRMED)?;
+        self.wake
+            .revalidate(current.as_ref(), self.wake.activity())?;
+        // Write authority is the row's own binding: a terminal-context route only names it.
+        if !self.locked.is_live(terminal)
+            || self
+                .withheld
+                .as_ref()
+                .is_some_and(|pane| !pane.is_live(terminal))
+            || terminal.session_id != Some(session)
+        {
+            return Err(UNCONFIRMED);
+        }
+        if self.handles.leases.focus_held(terminal.id).await {
+            return Err("pane_focused");
+        }
+        match self.handles.foreground.foreground(terminal).await {
+            ForegroundProcess::AgentCli => {}
+            ForegroundProcess::BareShell => return Err("send_keys_target_bare_shell"),
+            ForegroundProcess::Unconfirmed => return Err(UNCONFIRMED),
+        }
+        // A fresh, read-only turn reading per write: only a settled turn takes input.
+        if self.handles.turn.turn_open(session).await != Some(false) {
+            return Err("composer_unconfirmed");
+        }
+        let composer = self.handles.composer(terminal.id).await;
+        let proven = match write {
+            // Only the empty composer the dispatcher saw takes the text.
+            VerifiedWrite::Paste => {
+                composer.state == ComposerState::Empty && composer == *self.wake.activity()
+            }
+            // Only this wake's own held, unsubmitted text takes its Enter.
+            VerifiedWrite::Enter | VerifiedWrite::ResumeEnter => {
+                composer.blocked_reason.is_none()
+                    && matches!(
+                        &composer.state,
+                        ComposerState::Held { text, unsubmitted: true } if text == self.text
+                    )
+                    && terminal.unresolved_writes.get(self.action_key).is_some()
+            }
+            VerifiedWrite::Drain => false,
+        };
+        if proven {
+            Ok(())
+        } else {
+            Err("composer_unconfirmed")
+        }
+    }
+}
+
+impl VerifiedWriteGuard for WakeGuard<'_, '_> {
+    fn allows<'a>(&'a self, terminal: &'a Terminal, write: VerifiedWrite) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            match self.check(terminal, write).await {
+                Ok(()) => {
+                    self.admitted.store(true, Ordering::SeqCst);
+                    true
+                }
+                Err(reason) => {
+                    *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason);
+                    false
+                }
+            }
+        })
+    }
+}
+
+/// Python's `sync_composer_attention` (composer_attention.py:34-80): an interactive seat's
+/// item is raised while a gap, an interrupt or a cursor key withholds its wake, and retired
+/// otherwise. Another blocked item naming the seat is left alone.
+async fn sync_attention(
+    pool: &Pool,
+    store: &AttentionStore,
+    session: Uuid,
+    block: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let entry_id = format!("session:{session}");
+    let client = pool.get().await?;
+    let Some(seat) = client
+        .query_opt(
+            "SELECT COALESCE(s.agent_depth, 0),
+                    CASE WHEN s.seq_num IS NULL THEN s.id::text
+                         ELSE COALESCE(NULLIF(btrim(p.name), ''), s.project_id::text)
+                              || '#' || s.seq_num END
+             FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
+             WHERE s.id = $1",
+            &[&session],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let depth: i32 = seat.try_get(0)?;
+    if depth != 0 {
+        return Ok(());
+    }
+    let seat_ref: String = seat.try_get(1)?;
+    let current = client
+        .query_opt(
+            "SELECT attention_id, state, reason, fingerprint FROM attention_states
+             WHERE entry_id = $1",
+            &[&entry_id],
+        )
+        .await?;
+    drop(client);
+    let current = current
+        .map(|row| -> Result<_, tokio_postgres::Error> {
+            let id: String = row.try_get(0)?;
+            let state: Option<String> = row.try_get(1)?;
+            let reason: Option<String> = row.try_get(2)?;
+            let fingerprint: Option<String> = row.try_get(3)?;
+            Ok((id, state, reason, fingerprint))
+        })
+        .transpose()?;
+    let ours = current
+        .as_ref()
+        .is_some_and(|(_, _, reason, _)| reason.as_deref() == Some(COMPOSER_BLOCKED));
+    let cause = match block {
+        Some("cursor") => "a cursor or control key",
+        Some("gap") => "a terminal host event gap",
+        Some("interrupt") => "an interrupt",
+        _ => {
+            if let Some((id, _, _, fingerprint)) = current.as_ref().filter(|_| ours) {
+                store
+                    .transition(AttentionTransition {
+                        entry_id: &entry_id,
+                        expected_attention_id: Some(id),
+                        expected_fingerprint: fingerprint.as_deref(),
+                        ..AttentionTransition::default()
+                    })
+                    .await?;
+            }
+            return Ok(());
+        }
+    };
+    if !ours
+        && current
+            .as_ref()
+            .is_some_and(|(_, state, _, _)| state.as_deref() == Some("blocked"))
+    {
+        return Ok(());
+    }
+    let block = block.unwrap_or_default();
+    let fingerprint = format!("{COMPOSER_BLOCKED}:{block}");
+    let payload = json!({
+        "label": "Composer blocked",
+        "message": format!(
+            "Check pane has no draft; run release_composer(session_id=\"{seat_ref}\"). \
+             A wake is withheld after {cause} left its composer unconfirmed."
+        ),
+    });
+    let session_id = session.to_string();
+    store
+        .transition(AttentionTransition {
+            entry_id: &entry_id,
+            session_id: Some(&session_id),
+            state: Some("blocked"),
+            reason: Some(COMPOSER_BLOCKED),
+            kind: Some("actionable"),
+            fingerprint: Some(&fingerprint),
+            payload: Some(&payload),
+            expected_attention_id: current.as_ref().map(|(id, _, _, _)| id.as_str()),
+            ..AttentionTransition::default()
+        })
+        .await?;
+    Ok(())
+}

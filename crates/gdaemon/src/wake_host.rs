@@ -2,20 +2,30 @@
 //! the wake record, node composer reports and the web chat answer.
 //! Dormant: serve builds it once, and no lane dispatches through it until activation.
 
+use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use gobby_agents::host::{AttentionHost, NodeComposer, WakeEffect, WakeState, WakeTerminal};
+use gobby_agents::messaging::wake::{LiveWakeDispatcher, WAKE_PROMPT, WakeRequest, WebChatWake};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::mutate::StatusSink;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 mod node;
+mod reconcile;
 mod record;
 mod state;
+mod terminal;
 mod web_chat;
 
+pub use reconcile::{Armed, PolicySnapshot, RestartPolicy};
+use terminal::PaneIdentity;
+pub use terminal::{PaneForeground, TerminalHandles, TurnProbe};
 pub use web_chat::NativeWebChatWake;
 
 const TARGET: &str = "gobby.wake";
@@ -29,25 +39,123 @@ pub struct NativeAttentionHost {
     pool: Arc<Pool>,
     /// This daemon's machine id: a terminal on another machine routes as a node terminal.
     machine_id: Uuid,
+    /// None until serve owns the local terminal services.
+    terminal: Option<TerminalHandles>,
+    restart: RestartPolicy,
+    /// Carries the status effects of a reconcile that idles a session.
+    sink: StatusSink,
+    /// The sessions whose wake a focused pane withheld, by terminal.
+    /// Each withheld session keeps the identity of the pane it was withheld from.
+    focus_holds: Mutex<HashMap<Uuid, HashMap<Uuid, PaneIdentity>>>,
 }
 
 impl NativeAttentionHost {
-    pub fn new(pool: Arc<Pool>, machine_id: Uuid) -> Self {
-        Self { pool, machine_id }
+    /// `sink` carries the status effects of a reconcile that idles a session.
+    pub fn new(
+        pool: Arc<Pool>,
+        machine_id: Uuid,
+        terminal: Option<TerminalHandles>,
+        sink: StatusSink,
+    ) -> Self {
+        Self {
+            pool,
+            machine_id,
+            terminal,
+            restart: RestartPolicy::default(),
+            sink,
+            focus_holds: Mutex::default(),
+        }
+    }
+
+    /// Recovery arms this after a safe restart step and disarms it when a round begins.
+    pub fn restart_policy(&self) -> &RestartPolicy {
+        &self.restart
+    }
+
+    /// A viewer stopped focusing `terminal`: re-dispatches each wake that focus withheld
+    /// there, only to that terminal and only while its mailbox is unread (Python's
+    /// `release_focus_hold`, wake.py:235-245). The holds are taken before any dispatch, so a
+    /// re-dispatch that is withheld again registers anew. Each re-dispatch writes only while
+    /// the locked pane is still the one its wake was withheld from.
+    pub async fn release_focus(
+        &self,
+        dispatcher: &LiveWakeDispatcher,
+        web_chat: &dyn WebChatWake,
+        terminal: Uuid,
+    ) {
+        let sessions = self
+            .focus_holds
+            .lock()
+            .await
+            .remove(&terminal)
+            .unwrap_or_default();
+        let expected = terminal.to_string();
+        for (session, pane) in sessions {
+            let request = WakeRequest {
+                session,
+                prompt: WAKE_PROMPT,
+                require_unread: true,
+                bypass_debounce: false,
+                expected_terminal: None,
+            };
+            match dispatcher
+                .replay(self, web_chat, request, &expected, &pane)
+                .await
+            {
+                Ok(answer) => {
+                    tracing::debug!(target: TARGET, %session, %terminal, ?answer, "focus release wake");
+                }
+                Err(error) => {
+                    tracing::warn!(target: TARGET, %session, %terminal, %error, "focus release wake failed");
+                }
+            }
+        }
     }
 }
 
 impl AttentionHost for NativeAttentionHost {
+    /// Reconciles an active row first: a session the restart left active, or one whose turn
+    /// settled at an empty prompt, may be idled before the wake decides.
     fn wake_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
+        Box::pin(async move {
+            let state = state::wake_state(&self.pool, self.machine_id, session).await?;
+            if state.as_ref().is_some_and(|state| state.status == "active") {
+                let outcome = self.reconcile(session).await;
+                tracing::debug!(target: TARGET, %session, outcome, "wake reconcile");
+                if outcome == "idle" {
+                    return state::wake_state(&self.pool, self.machine_id, session).await;
+                }
+            }
+            Ok(state)
+        })
+    }
+
+    fn read_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
         Box::pin(state::wake_state(&self.pool, self.machine_id, session))
     }
 
-    /// Local terminal writes join with the terminal host; until then no terminal is locked.
+    /// Without terminal services no terminal is locked.
     fn lock_terminal<'a>(
         &'a self,
-        _terminal_id: &'a str,
+        terminal_id: &'a str,
     ) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
-        Box::pin(async { None })
+        Box::pin(async move {
+            let locked = self.lock_local(terminal_id, None).await?;
+            Some(Box::new(locked) as Box<dyn WakeTerminal + 'a>)
+        })
+    }
+
+    /// `withheld` must be this host's own pane record; any other record locks nothing.
+    fn lock_withheld_terminal<'a>(
+        &'a self,
+        terminal_id: &'a str,
+        withheld: &'a (dyn Any + Send + Sync),
+    ) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
+        Box::pin(async move {
+            let withheld = withheld.downcast_ref::<PaneIdentity>()?;
+            let locked = self.lock_local(terminal_id, Some(withheld.clone())).await?;
+            Some(Box::new(locked) as Box<dyn WakeTerminal + 'a>)
+        })
     }
 
     fn node_composer<'a>(
