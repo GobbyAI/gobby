@@ -33,6 +33,8 @@ use uuid::Uuid;
 
 use super::{RunHost, RunHostControl, RunTerminals};
 
+mod gterm_host;
+
 const PROJECT: Uuid = Uuid::from_u128(0x51130000_0000_4000_8000_000000000001);
 const USER: Uuid = Uuid::from_u128(0x51130000_0000_4000_8000_000000000002);
 const MACHINE: Uuid = Uuid::from_u128(0x51130000_0000_4000_8000_000000000003);

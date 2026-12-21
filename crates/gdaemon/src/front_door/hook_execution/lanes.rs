@@ -96,6 +96,7 @@ pub(super) use project_reads::resolve_project;
 pub use prompt::catalog::installed_catalog;
 pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
+pub(crate) use session_end::complete_dead_run;
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 #[cfg(test)]

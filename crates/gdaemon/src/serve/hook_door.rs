@@ -95,6 +95,8 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
             hold_open_interactions,
             ..handles
         });
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        crate::unhealthy_ports::install(&mut parts.extensions);
     }
     lifecycle_feeds(ctx, parts, &door);
     parts

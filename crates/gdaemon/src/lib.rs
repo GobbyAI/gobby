@@ -102,6 +102,8 @@ mod terminal_tools;
 pub mod transcript_mirror_ops;
 pub mod tree_adoption;
 pub mod ui_serving;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod unhealthy_ports;
 pub mod voice_audio;
 pub mod wake_host;
 pub mod web_chat_health;

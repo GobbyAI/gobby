@@ -39,6 +39,7 @@ const LINK_WAIT: Duration = Duration::from_secs(10);
 mod completion;
 mod decision;
 mod settle;
+mod sweep;
 
 /// A ledger the graceful settle never reaches: it only types the receipt owner.
 struct NoLedger;

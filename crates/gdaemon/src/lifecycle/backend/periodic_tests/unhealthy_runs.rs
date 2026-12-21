@@ -1,15 +1,14 @@
 //! The unhealthy-run sweep's registration (#26965): it takes its step's place in the monitor
-//! group's order when its cut is active, and on code defaults the worker keeps the step.
+//! group's order where the agents family runs Native, and the worker keeps the step elsewhere
+//! and on code defaults.
 
 use std::collections::BTreeSet;
 
-use super::{
-    HUB_BOOTSTRAP, NODE_BOOTSTRAP, PROBE_CUT, Path, SegmentSpec, fixture_cut_active, lease_home,
-    probe_native, unused,
-};
+use super::{HUB_BOOTSTRAP, NODE_BOOTSTRAP, SegmentSpec, lease_home, unused};
 use crate::periodic::natives::{NATIVE_STEPS, NativeEntry};
 use crate::periodic::registry::Registry;
 use crate::periodic::steps::groups;
+use crate::periodic::unhealthy_agents::tests::{Inputs, SweepLease};
 
 const GROUP: &str = "agent-monitor";
 const STEP: &str = "unhealthy-agents";
@@ -42,8 +41,9 @@ fn order(registry: &Registry) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// RED 5139 item 4: the cut is active under its id.
 #[test]
-fn the_sweep_overlays_its_worker_step_on_hubs_and_nodes_behind_its_own_cut() {
+fn the_sweep_overlays_its_worker_step_on_hubs_and_nodes_under_its_cut() {
     let entry = registration();
 
     assert_eq!(
@@ -58,11 +58,14 @@ fn the_sweep_overlays_its_worker_step_on_hubs_and_nodes_behind_its_own_cut() {
     );
     let cut = entry.cut.as_ref().expect("a cut of its own");
     assert_eq!(cut.id, "CP-WAVE2-CUT");
-    assert!(!(cut.active)(cut.id, &unused()), "the cut is not active");
+    assert!(
+        (cut.active)(cut.id, &unused()),
+        "the cut is active under its id"
+    );
 }
 
-/// The sessions steps share the cut's id and are active under it, so the id alone must not
-/// bind the sweep, even with its family Native.
+/// A lease on code defaults has no family context, so the step cannot build and the worker
+/// keeps it, even with the agents family Native.
 #[test]
 fn the_worker_keeps_the_step_on_code_defaults() {
     registration();
@@ -85,29 +88,26 @@ fn the_worker_keeps_the_step_on_code_defaults() {
     }
 }
 
-#[test]
-fn an_active_cut_puts_the_sweep_in_the_steps_place_and_out_of_the_workers_list() {
-    let entry = registration();
-    let bound = NativeEntry::existing(
-        entry.group,
-        entry.step,
-        entry.family,
-        entry.hub_only,
-        probe_native,
-    )
-    .cut(PROBE_CUT, fixture_cut_active);
+/// Binds the sweep's own registration over a lease that gives the step every input, and
+/// answers the group's order before the bind beside the bound registry.
+fn bind_over_a_full_lease(
+    native_families: &BTreeSet<&'static str>,
+) -> (Vec<(String, bool)>, Registry) {
+    let entry = *registration();
+    let lease = SweepLease::new(Inputs::ALL);
     let registry = Registry::new(groups());
     let before = order(&registry);
-    let mut context = unused();
-    context.home = Path::new("/probe-cut-active");
 
-    super::super::bind_natives(
-        &registry,
-        &[bound],
-        &context,
-        &BTreeSet::from(["agents"]),
-        true,
-    );
+    super::super::bind_natives(&registry, &[entry], &lease.context(), native_families, true);
+
+    (before, registry)
+}
+
+/// RED 5139 item 4: with the agents family Native, the sweep itself takes its step's place
+/// and the step leaves the worker's list.
+#[test]
+fn with_agents_native_the_sweep_takes_its_steps_place_and_leaves_the_workers_list() {
+    let (before, registry) = bind_over_a_full_lease(&BTreeSet::from(["agents"]));
 
     let expected: Vec<_> = before
         .into_iter()
@@ -118,4 +118,13 @@ fn an_active_cut_puts_the_sweep_in_the_steps_place_and_out_of_the_workers_list()
         .collect();
     assert_eq!(order(&registry), expected);
     assert!(registry.native(STEP).is_some());
+}
+
+/// With the agents family left with Python, nothing binds and the worker keeps the step.
+#[test]
+fn with_agents_left_with_python_the_worker_keeps_the_step() {
+    let (before, registry) = bind_over_a_full_lease(&BTreeSet::from(["runtime", "sessions"]));
+
+    assert_eq!(order(&registry), before);
+    assert!(registry.native(STEP).is_none());
 }

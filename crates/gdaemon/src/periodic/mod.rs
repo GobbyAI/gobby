@@ -16,6 +16,7 @@ pub mod run_recovery;
 pub mod runtime_rotation;
 pub mod steps;
 pub mod sweep;
+pub(crate) mod unhealthy_agents;
 
 use std::sync::Arc;
 

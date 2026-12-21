@@ -1,15 +1,17 @@
 //! The lifecycle monitor's health sweep over this machine's local runs, the local half of
 //! `check_unhealthy_agents` in `src/gobby/agents/agent_health.py`.
 //!
-//! Dormant. One pass ends each active run whose terminal is dead, whose process left its live
-//! terminal, or whose own timeout has passed. Nothing may bind it until:
-//!
-//! - A1: the remote reconcile, which Python runs inside the same step, has a step of its own;
-//! - A2: a production [`RunTerminal`] is bound, which proves a stop without the host;
-//! - A3: the credentials of an ended run are revoked after commit;
-//! - A4: the claimed task of an ended run is recovered;
-//! - A5: [`UnhealthyPorts::dead_terminal`] reaches the session-end completion, without which
-//!   every clean exit ends as a failure one pass later.
+//! One pass ends each active run whose terminal is dead, whose process left its live
+//! terminal, or whose own timeout has passed. The daemon's agent monitor binds it (#26965):
+//! the remote reconcile follows each pass as a worker op, the run's terminal is the daemon's
+//! host terminal, an ended run's credentials are revoked after commit, its claimed task is
+//! recovered by a later step of the same monitor pass, and [`UnhealthyPorts::dead_terminal`]
+//! reaches the session-end completion. A dead terminal in
+//! [`Sweep::held_terminals`] proves nothing while its spawn is in doubt, so its run is left
+//! for a later pass. So is a dead terminal outside [`Sweep::checked_terminals`]: the pass
+//! never asked about its spawn, so it is held as well (fail closed). A run on such a terminal
+//! that ends on its own verdict (its process left, or its timeout passed) still ends, but the
+//! terminal's row is kept, as a held terminal's is.
 //!
 //! Differences from Python:
 //!
@@ -98,6 +100,9 @@ pub struct Sweep<'a> {
     pub processes: &'a dyn ProcessTable,
     /// Terminals whose spawn is still in doubt, which keep their state.
     pub held_terminals: &'a [Uuid],
+    /// The terminals whose spawn the pass asked about, read before the pass reads its runs.
+    /// A dead terminal outside them is left, as a held one is.
+    pub checked_terminals: &'a [Uuid],
 }
 
 /// What one pass did.
@@ -241,6 +246,14 @@ impl UnhealthySweep {
                     _ => Verdict::Settled(Checked::Left),
                 })
             }
+            // A held terminal's spawn is still in doubt, and a terminal the pass never asked
+            // about may be, so neither death proves anything yet.
+            Ok(Held::Attempt(false))
+                if sweep.held_terminals.contains(&bound.terminal_id)
+                    || !sweep.checked_terminals.contains(&bound.terminal_id) =>
+            {
+                Ok(Verdict::Settled(Checked::Left))
+            }
             Ok(Held::Attempt(false)) => {
                 let unsettled = self.unsettled.contains(&run.id);
                 let death = sweep
@@ -332,13 +345,24 @@ impl UnhealthySweep {
                 captured: None,
             }
         };
+        // A terminal the pass never asked about may belong to a spawn still in doubt, so its
+        // row is kept as a held one's is, even when the run ends on its own verdict.
+        let unchecked = admitted
+            .terminal_id
+            .filter(|terminal| !sweep.checked_terminals.contains(terminal));
+        let held: Vec<Uuid> = sweep
+            .held_terminals
+            .iter()
+            .copied()
+            .chain(unchecked)
+            .collect();
         let request = RunTermination {
             intent,
             terminal_reason: None,
             close_details: None,
             counters: admission.counters,
             sandbox_violations: None,
-            held_terminals: sweep.held_terminals,
+            held_terminals: &held,
         };
         let (ended, _) = end_bound_run(
             sweep.pool,

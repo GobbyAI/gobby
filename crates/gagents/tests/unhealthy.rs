@@ -529,6 +529,23 @@ impl World<'_> {
     }
 
     async fn pass(&self, sweep: &mut UnhealthySweep) -> SweepPass {
+        self.pass_holding(sweep, &[]).await
+    }
+
+    /// Run one pass in which the given terminals are held: their spawn is still in doubt.
+    /// The pass checked every terminal of the machine's active runs, as the daemon reads them.
+    async fn pass_holding(&self, sweep: &mut UnhealthySweep, held: &[Uuid]) -> SweepPass {
+        let checked = self.active_terminals().await;
+        self.pass_checking(sweep, held, &checked).await
+    }
+
+    /// Run one pass that checked only `checked` and holds `held`.
+    async fn pass_checking(
+        &self,
+        sweep: &mut UnhealthySweep,
+        held: &[Uuid],
+        checked: &[Uuid],
+    ) -> SweepPass {
         let mut pass = sweep
             .pass(&Sweep {
                 pool: self.pool,
@@ -536,7 +553,8 @@ impl World<'_> {
                 machine_id: MACHINE,
                 ports: self,
                 processes: &self.processes,
-                held_terminals: &[],
+                held_terminals: held,
+                checked_terminals: checked,
             })
             .await
             .expect("the pass");
@@ -567,6 +585,23 @@ impl World<'_> {
 
     async fn status(&self, run: Uuid) -> String {
         self.stored(run).await.status
+    }
+
+    /// The terminals of the machine's active runs: what the daemon reads before each pass.
+    async fn active_terminals(&self) -> Vec<Uuid> {
+        let client = self.pool.get().await.expect("read connection");
+        client
+            .query(
+                "SELECT DISTINCT terminal_id FROM agent_runs
+                 WHERE status IN ('pending', 'running') AND machine_id = $1
+                   AND terminal_id IS NOT NULL",
+                &[&MACHINE],
+            )
+            .await
+            .expect("the active terminals")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
     }
 
     async fn terminal_state(&self, run: Uuid) -> String {
