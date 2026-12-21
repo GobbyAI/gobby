@@ -972,3 +972,23 @@ _ENV_ASSIGNMENT_ROWS: list[dict[str, object]] = json.loads(
 )
 def test_env_assignment_values_are_not_command_words(row: dict[str, object]) -> None:
     assert approval_command_word_expansion(row["command"]) is row["refused"]
+
+
+# Shared with the Rust guard test. A Git subcommand that is not built in runs whatever a
+# config file defines for it, and no guard reads config files, so it refuses when a later
+# word of its stage expands.
+_GIT_UNKNOWN_SUBCOMMAND_ROWS: list[dict[str, object]] = json.loads(
+    (
+        Path(__file__).resolve().parents[2]
+        / "crates/gworkflows/tests/fixtures/approval_git_unknown_subcommands.json"
+    ).read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize(
+    "row",
+    _GIT_UNKNOWN_SUBCOMMAND_ROWS,
+    ids=[str(row["source"]) for row in _GIT_UNKNOWN_SUBCOMMAND_ROWS],
+)
+def test_expanded_unknown_git_subcommands_refuse(row: dict[str, object]) -> None:
+    assert approval_command_word_expansion(row["command"]) is row["refused"]

@@ -12,6 +12,8 @@ const CASES: &str = include_str!("fixtures/rule_1h_approval_guard.json");
 const STANDING: &str = include_str!("fixtures/rule_1h_approval_guard_exported.json");
 const KNOWN_BAD: &str = include_str!("../../../tests/contracts/rules_known_bad.json");
 const ENV_ASSIGNMENTS: &str = include_str!("fixtures/approval_env_assignments.json");
+const GIT_UNKNOWN_SUBCOMMANDS: &str =
+    include_str!("fixtures/approval_git_unknown_subcommands.json");
 
 #[derive(Deserialize)]
 struct Case {
@@ -153,12 +155,10 @@ struct Row {
     refused: bool,
 }
 
-/// An env operand with a literal `NAME=` prefix is an assignment that env never runs, so
-/// only the commands env goes on to run can refuse. The Python guard answers each row the
-/// same way (`tests/workflows/test_approval_brace_guard.py`).
-#[tokio::test]
-async fn approval_guard_reads_env_assignments_as_values() {
-    let rows: Vec<Row> = serde_json::from_str(ENV_ASSIGNMENTS).expect("env rows parse");
+/// The rows of a shared fixture whose answer differs from its `refused` field. The Python
+/// guard answers each row the same way (`tests/workflows/test_approval_brace_guard.py`).
+async fn wrong_rows(fixture: &str) -> Vec<String> {
+    let rows: Vec<Row> = serde_json::from_str(fixture).expect("rows parse");
     assert!(!rows.is_empty());
     let condition = condition();
     let mut failures = Vec::new();
@@ -169,6 +169,23 @@ async fn approval_guard_reads_env_assignments_as_values() {
             failures.push(format!("{source}: expected {expected}, got {actual:?}"));
         }
     }
+    failures
+}
+
+/// An env operand with a literal `NAME=` prefix is an assignment that env never runs, so
+/// only the commands env goes on to run can refuse.
+#[tokio::test]
+async fn approval_guard_reads_env_assignments_as_values() {
+    let failures = wrong_rows(ENV_ASSIGNMENTS).await;
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A Git subcommand that is not built in runs whatever a config file defines for it, and no
+/// guard reads config files. Such a subcommand refuses when a later word of its stage
+/// expands; built-ins, and unknown subcommands with literal words, pass.
+#[tokio::test]
+async fn approval_guard_refuses_expanded_unknown_git_subcommands() {
+    let failures = wrong_rows(GIT_UNKNOWN_SUBCOMMANDS).await;
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
