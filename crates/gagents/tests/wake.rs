@@ -662,6 +662,47 @@ async fn sdk_wake_preserves_the_requested_prompt() {
     assert!(!calls.contains(&Call::Lock));
 }
 
+/// Python reports every debounced sub-agent wake without a terminal as `live_wake`
+/// (wake.py:654-655), before it looks for a resumer.
+#[tokio::test]
+async fn debounced_sdk_route_reports_the_live_wake_method() {
+    let fixture = Fixture::new();
+    fixture.update(|facts| {
+        let state = facts.state.as_mut().unwrap();
+        state.route = WakeRoute::Sdk;
+        state.debounced = true;
+    });
+    assert_eq!(
+        fixture.wake().await,
+        LiveWake::Deferred(Some(WakeMethod::LiveWake), "debounced")
+    );
+    let calls = fixture.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::Sdk(_) | Call::Record)),
+        "{calls:?}"
+    );
+}
+
+/// With no resumer, Python fails the wake with no method (wake_sdk.py:24-26), and nothing
+/// records a wake.
+#[tokio::test]
+async fn unavailable_sdk_wake_fails_without_a_method_or_record() {
+    let fixture = Fixture::new();
+    fixture.update(|facts| {
+        facts.state.as_mut().unwrap().route = WakeRoute::Sdk;
+        facts.effect = WakeEffect::Unavailable;
+    });
+    assert_eq!(
+        fixture.wake().await,
+        LiveWake::Failed(None, "no_live_wake_channel")
+    );
+    let calls = fixture.calls();
+    assert!(calls.contains(&Call::Sdk(WAKE_PROMPT.into())), "{calls:?}");
+    assert!(!calls.contains(&Call::Record), "{calls:?}");
+}
+
 #[tokio::test]
 async fn handoff_wait_allows_only_confirmed_continuation_into_an_empty_composer() {
     let fixture = Fixture::new();

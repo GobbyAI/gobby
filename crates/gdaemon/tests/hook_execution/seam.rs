@@ -383,6 +383,7 @@ fn one_production_site_builds_the_daemon_wide_hook_owners() -> Result<()> {
         ["RecoveryJobs", "::new()"],
         ["SessionCoordinator", "::default()"],
         ["AttentionStore", "::"],
+        ["NativeAttentionHost", "::new("],
     ] {
         let call = owner.concat();
         let sites: Vec<(String, usize)> = sources
