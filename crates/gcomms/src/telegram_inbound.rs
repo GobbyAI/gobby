@@ -73,13 +73,17 @@ pub fn parse_telegram_update(
     bot: TelegramBot<'_>,
     callbacks: &mut TelegramCallbackRegistry,
 ) -> Option<InboundMessage> {
-    if UPDATE_IDS.iter().any(|id| inexact(payload.pointer(id))) {
+    if !valid_update_ids(payload) {
         return None;
     }
     reaction_message(payload)
         .or_else(|| reaction_count_message(payload))
         .or_else(|| telegram_callback_message(payload, callbacks))
         .or_else(|| content_message(payload, bot))
+}
+
+pub(crate) fn valid_update_ids(payload: &Value) -> bool {
+    !UPDATE_IDS.iter().any(|id| inexact(payload.pointer(id)))
 }
 
 fn content_message(payload: &Value, bot: TelegramBot<'_>) -> Option<InboundMessage> {

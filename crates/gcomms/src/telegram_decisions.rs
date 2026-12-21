@@ -470,13 +470,50 @@ pub async fn edit_keyboard_message(
     conversation_id: &str,
     inline_keyboard: Option<&Value>,
 ) -> Result<(), DecisionError> {
-    let lock = ctx.locks.for_decision(message_id);
+    edit_keyboard_for_source(
+        ctx.store.as_ref(),
+        &ctx.locks,
+        telegram,
+        KeyboardEdit {
+            message_id,
+            content,
+            conversation_id,
+            inline_keyboard,
+        },
+        |_| Ok(()),
+    )
+    .await
+}
+
+/// A rewrite request for a stored keyboard message.
+pub struct KeyboardEdit<'a> {
+    pub message_id: Uuid,
+    pub content: &'a str,
+    pub conversation_id: &'a str,
+    pub inline_keyboard: Option<&'a Value>,
+}
+
+/// Rewrites under the decision lock after the caller verifies the loaded source.
+pub async fn edit_keyboard_for_source(
+    store: &dyn DecisionStore,
+    locks: &DecisionLocks,
+    telegram: &dyn DecisionPublisher,
+    edit: KeyboardEdit<'_>,
+    verify_source: impl FnOnce(&CommsMessage) -> Result<(), EditError>,
+) -> Result<(), DecisionError> {
+    let KeyboardEdit {
+        message_id,
+        content,
+        conversation_id,
+        inline_keyboard,
+    } = edit;
+    let lock = locks.for_decision(message_id);
     let _guard = lock.lock().await;
-    let current = ctx
-        .store
+    let current = store
         .get_message(message_id)
         .await?
         .ok_or(DecisionError::MissingMessage)?;
+    verify_source(&current)?;
     if let (Some(_), Some(state)) = (inline_keyboard, callback_state(&current)) {
         return Err(DecisionError::Closed {
             message_id,
@@ -484,15 +521,14 @@ pub async fn edit_keyboard_message(
         });
     }
     let generation = generation(&current.metadata_json);
-    let staged = ctx
-        .store
+    let staged = store
         .stage_callback_edit(message_id, generation, content, inline_keyboard)
         .await?;
     if !staged {
         return Err(DecisionError::Changed(message_id));
     }
     let published = publish(
-        ctx,
+        store,
         telegram,
         &current,
         content,
@@ -505,8 +541,7 @@ pub async fn edit_keyboard_message(
         Ok(()) => Ok(()),
         // Only an edit that definitely changed no existing chunk is rolled back.
         Err(error @ (EditError::NotApplied(_) | EditError::ChannelNotFound(_))) => {
-            let restored = ctx
-                .store
+            let restored = store
                 .restore_callback_edit(&current, generation + 1)
                 .await?;
             if !restored {
@@ -524,7 +559,7 @@ pub async fn edit_keyboard_message(
 /// Rewrites every chunk of a stored message; the adapter records new chunk ids before it
 /// attaches any keyboard (Python's `_publish`).
 async fn publish(
-    ctx: &DecisionContext,
+    store: &dyn DecisionStore,
     telegram: &dyn DecisionPublisher,
     source: &CommsMessage,
     content: &str,
@@ -543,7 +578,7 @@ async fn publish(
         .await
         .map_err(|_| EditError::Other("could not read the Telegram sender label".to_owned()))?;
     let recorder = StoredChunks {
-        store: ctx.store.as_ref(),
+        store,
         message_id: source.id,
     };
     telegram
@@ -620,7 +655,7 @@ async fn republish_decision(
             let keyboard = (!keyboard.is_null()).then_some(keyboard);
             let content = current.content.as_str();
             publish(
-                ctx,
+                ctx.store.as_ref(),
                 telegram,
                 current,
                 content,
@@ -694,7 +729,7 @@ async fn show_answer_status(
     retry_source.metadata_json = Value::Object(metadata);
     let content = format!("{}\n\n{}", decision.content, status_text(&answer));
     publish(
-        ctx,
+        ctx.store.as_ref(),
         telegram,
         &retry_source,
         &content,

@@ -21,12 +21,17 @@ use crate::commands::telegram_bot_commands;
 use crate::model::ChannelConfig;
 use crate::telegram_attachments;
 use crate::telegram_callbacks::{KeyboardScope, TelegramCallbackRegistry};
+use crate::telegram_decisions::{EditError, StoredEdit};
 use crate::telegram_formatting::{TELEGRAM_MAX_MESSAGE_LENGTH, labeled_chunks, py_strip};
 use crate::telegram_http::{TelegramHttp, TelegramHttpError};
-use crate::telegram_inbound::{TelegramBot, parse_telegram_update, parse_telegram_webhook};
+use crate::telegram_inbound::{TelegramBot, parse_telegram_update};
 use crate::telegram_link_previews::{normalize_link_preview_options, resolve_link_preview_options};
 use crate::telegram_proxy::resolve_telegram_proxy_url;
 use crate::webhook::verify_telegram;
+
+mod callback_admission;
+pub(crate) use callback_admission::CallbackOrigin;
+pub use callback_admission::{CallbackAdmission, CallbackCandidate, CallbackGrant};
 
 /// Where every Telegram Bot API call goes.
 pub use crate::telegram_http::TELEGRAM_API_ROOT;
@@ -61,11 +66,18 @@ pub trait ChannelConfigWriter: Send + Sync {
 pub(crate) struct Session {
     pub(crate) http: Arc<TelegramHttp>,
     channel_id: Uuid,
+    callback_mode: CallbackMode,
     bot_username: Option<String>,
     bot_user_id: Option<String>,
     /// The channel's webhook secret with any `$secret:` reference resolved.
     webhook_secret: Option<String>,
     pub(crate) link_preview_options: Option<Map<String, Value>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackMode {
+    Legacy,
+    Native,
 }
 
 /// The poll offset as a contiguous watermark (Python's `_advance_acknowledged_offset`).
@@ -139,6 +151,7 @@ impl State {
 pub struct TelegramAdapter {
     api_root: String,
     writer: Arc<dyn ChannelConfigWriter>,
+    callback_admission: Option<Arc<dyn CallbackAdmission>>,
     state: Mutex<State>,
 }
 
@@ -154,6 +167,7 @@ impl TelegramAdapter {
         Self {
             api_root: api_root.to_owned(),
             writer,
+            callback_admission: None,
             state: Mutex::new(State {
                 session: None,
                 offsets: Offsets::default(),
@@ -163,6 +177,12 @@ impl TelegramAdapter {
                 link_previews: VecDeque::new(),
             }),
         }
+    }
+
+    /// Requires the trusted native policy before consuming a callback entry.
+    pub fn with_callback_admission(mut self, admission: Arc<dyn CallbackAdmission>) -> Self {
+        self.callback_admission = Some(admission);
+        self
     }
 
     /// The state. No caller holds it across an `.await`.
@@ -199,6 +219,7 @@ impl TelegramAdapter {
         &self,
         channel: &ChannelConfig,
         secrets: &dyn SecretLookup,
+        callback_mode: CallbackMode,
     ) -> Result<(), AdapterError> {
         let config = &channel.config_json;
         let token = match config.get("bot_token") {
@@ -295,6 +316,7 @@ impl TelegramAdapter {
         state.session = Some(Session {
             http,
             channel_id: channel.id,
+            callback_mode,
             bot_username,
             bot_user_id,
             webhook_secret,
@@ -335,25 +357,30 @@ impl TelegramAdapter {
             }
         };
 
+        let mut decoded = Vec::with_capacity(updates.len());
+        for update in updates {
+            decoded.push((
+                update.get("update_id").and_then(py_int),
+                self.decode_update(update, &http).await,
+            ));
+        }
         let (messages, unsaved) = {
-            let mut guard = self.state();
-            let state = &mut *guard;
-            let Some(session) = state.session.as_ref() else {
-                return Err(AdapterError::Platform(NOT_CONNECTED.to_owned()));
-            };
-            let bot = TelegramBot {
-                username: session.bot_username.as_deref(),
-                user_id: session.bot_user_id.as_deref(),
-            };
+            let mut state = self.state();
+            if !state
+                .session
+                .as_ref()
+                .is_some_and(|session| Arc::ptr_eq(&session.http, &http))
+            {
+                return Ok(Vec::new());
+            }
             state.offsets.pending.clear();
             state.offsets.acknowledged.clear();
             let mut messages = Vec::new();
-            for update in updates {
-                let update_id = update.get("update_id").and_then(py_int);
+            for (update_id, message) in decoded {
                 if let Some(id) = update_id {
                     state.offsets.pending.push_back(id);
                 }
-                match parse_telegram_update(update, bot, &mut state.callbacks) {
+                match message {
                     Some(message) => messages.push(message),
                     None => {
                         if let Some(id) = update_id {
@@ -373,27 +400,32 @@ impl TelegramAdapter {
         Ok(messages)
     }
 
-    fn pushed(
+    async fn pushed(
         &self,
         payload: &[u8],
         headers: &[(String, String)],
     ) -> Result<Vec<InboundMessage>, AdapterError> {
-        let mut guard = self.state();
-        let state = &mut *guard;
-        let Some(session) = state.session.as_ref() else {
-            return Err(config_error(NOT_CONNECTED));
+        let connection = {
+            let state = self.state();
+            let session = state
+                .session
+                .as_ref()
+                .ok_or_else(|| config_error(NOT_CONNECTED))?;
+            let secret = session
+                .webhook_secret
+                .as_deref()
+                .ok_or_else(|| config_error("Telegram webhook secret is not configured"))?;
+            if !verify_telegram(headers, secret) {
+                return Err(config_error("Telegram webhook signature did not verify"));
+            }
+            Arc::clone(&session.http)
         };
-        let Some(secret) = session.webhook_secret.as_deref() else {
-            return Err(config_error("Telegram webhook secret is not configured"));
+        let Ok(update) = serde_json::from_slice(payload) else {
+            return Ok(Vec::new());
         };
-        if !verify_telegram(headers, secret) {
-            return Err(config_error("Telegram webhook signature did not verify"));
-        }
-        let bot = TelegramBot {
-            username: session.bot_username.as_deref(),
-            user_id: session.bot_user_id.as_deref(),
-        };
-        Ok(parse_telegram_webhook(payload, bot, &mut state.callbacks)
+        Ok(self
+            .decode_update(&update, &connection)
+            .await
             .into_iter()
             .collect())
     }
@@ -612,7 +644,20 @@ impl ChannelAdapter for TelegramAdapter {
         channel: &'a ChannelConfig,
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()> {
-        Box::pin(self.open(channel, secrets))
+        let mode = if self.callback_admission.is_some() {
+            CallbackMode::Native
+        } else {
+            CallbackMode::Legacy
+        };
+        Box::pin(self.open(channel, secrets, mode))
+    }
+
+    fn connect_native<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        secrets: &'a dyn SecretLookup,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(self.open(channel, secrets, CallbackMode::Native))
     }
 
     fn disconnect(&self) -> AdapterCall<'_, ()> {
@@ -631,7 +676,7 @@ impl ChannelAdapter for TelegramAdapter {
         Box::pin(async move {
             match delivery {
                 InboundDelivery::Poll => self.poll().await,
-                InboundDelivery::Pushed { payload, headers } => self.pushed(payload, headers),
+                InboundDelivery::Pushed { payload, headers } => self.pushed(payload, headers).await,
             }
         })
     }
@@ -658,6 +703,10 @@ impl ChannelAdapter for TelegramAdapter {
 
     fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
         Box::pin(self.send(message))
+    }
+
+    fn edit_stored<'a>(&'a self, edit: StoredEdit<'a>) -> BoxFut<'a, Result<(), EditError>> {
+        Box::pin(self.edit_stored_message(edit))
     }
 
     fn send_attachment<'a>(

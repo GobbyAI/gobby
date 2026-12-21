@@ -15,20 +15,29 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
 
+use super::telegram::TelegramComms;
+
 /// Persistence uses the daemon's hub and machine. Action ports retain their policy.
 pub(super) struct HubInboundStore {
     pool: Arc<Pool>,
     machine_id: Uuid,
     actions: Arc<dyn InboundComms>,
+    telegram: Arc<TelegramComms>,
     threads: Mutex<ThreadMap>,
 }
 
 impl HubInboundStore {
-    pub(super) fn new(pool: Arc<Pool>, machine_id: Uuid, actions: Arc<dyn InboundComms>) -> Self {
+    pub(super) fn new(
+        pool: Arc<Pool>,
+        machine_id: Uuid,
+        actions: Arc<dyn InboundComms>,
+        telegram: Arc<TelegramComms>,
+    ) -> Self {
         Self {
             pool,
             machine_id,
             actions,
+            telegram,
             threads: Mutex::new(ThreadMap::new(MAX_THREADS)),
         }
     }
@@ -117,7 +126,7 @@ impl InboundComms for HubInboundStore {
                 .map(|row| -> Result<ActionSession, tokio_postgres::Error> {
                     Ok(ActionSession {
                         id,
-                        seq_num: row.try_get("seq_num")?,
+                        seq_num: row.try_get::<_, Option<i32>>("seq_num")?.map(i64::from),
                         status: row.try_get("status")?,
                         terminal: row.try_get::<_, String>("session_type")? == "terminal",
                     })
@@ -168,7 +177,8 @@ impl InboundComms for HubInboundStore {
         channel: &'a ChannelConfig,
         message: &'a mut CommsMessage,
     ) -> InboundCall<'a, bool> {
-        self.actions.settle_callback(channel, message)
+        self.telegram
+            .settle_callback(self.actions.as_ref(), channel, message)
     }
 
     fn accept_callback<'a>(
@@ -176,7 +186,8 @@ impl InboundComms for HubInboundStore {
         channel: &'a ChannelConfig,
         message: &'a mut CommsMessage,
     ) -> InboundCall<'a, Option<CommsMessage>> {
-        self.actions.accept_callback(channel, message)
+        self.telegram
+            .accept_callback(self.actions.as_ref(), channel, message)
     }
 
     fn handle_session_action<'a>(
@@ -184,7 +195,12 @@ impl InboundComms for HubInboundStore {
         channel: &'a ChannelConfig,
         message: &'a CommsMessage,
     ) -> InboundCall<'a, bool> {
-        self.actions.handle_session_action(channel, message)
+        Box::pin(async move {
+            if self.actions.handle_session_action(channel, message).await? {
+                return Ok(true);
+            }
+            self.telegram.dispatch_chat(channel, message).await
+        })
     }
 
     fn emit_message_received<'a>(&'a self, message: &'a CommsMessage) -> InboundCall<'a, ()> {
