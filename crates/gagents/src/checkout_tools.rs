@@ -244,6 +244,9 @@ async fn serve(
         {
             return Ok(refused);
         }
+        // Reading the project's metadata opens its lock sidecar, creating it when absent. A
+        // read-only tool may still take this path: the sidecar is created idempotently, holds
+        // no state and writes no database row.
         match project_at(path).await? {
             Ok(project) => project,
             Err(refused) => return Ok(refused),

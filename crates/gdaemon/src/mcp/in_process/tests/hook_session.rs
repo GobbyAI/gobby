@@ -272,3 +272,70 @@ async fn a_hook_calls_authority_ends_with_the_call() {
     );
     assert_eq!(seen(&fixture.seen).len(), 1, "no second tool ran");
 }
+
+/// A rule's call of a writing non-memory tool runs as the bound session with no tool-scope
+/// evaluation, as in Python (parity item); the same tool called nested is refused (#26988).
+#[tokio::test]
+async fn a_writing_tool_runs_for_a_hook_and_is_refused_when_nested() {
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let rows = rows(&hub).await;
+    let db = hub_pool(hub.url());
+    let fixture = Fixture::new().await;
+
+    let hooked = call_for_hook_session(
+        &db,
+        &slot(&fixture),
+        &rows.plain,
+        (INNER, "write"),
+        Map::new(),
+        by_deadline(&unasked(hub.url())),
+    )
+    .await;
+    assert_eq!(
+        hooked,
+        Ok(json!({"written": true})),
+        "the hook's write runs"
+    );
+    let bound = bound_for(&fixture, &session_bearer()).await;
+    let nested = fixture
+        .call(INNER, "write", json!({}), bound.authority())
+        .await;
+    assert_eq!(
+        nested,
+        Err(InProcessDispatchError::Unauthorized),
+        "the nested write is refused"
+    );
+    let ran: Vec<_> = seen(&fixture.seen).iter().map(|call| call.tool).collect();
+    assert_eq!(ran, ["write"], "only the hook's write ran");
+}
+
+/// A rule's tool that nests a writing call: the inner call is refused, its handler never
+/// runs, and the outer call finishes with the refusal (security C5).
+#[tokio::test]
+async fn a_hook_tools_nested_write_is_refused_and_the_outer_call_finishes() {
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let rows = rows(&hub).await;
+    let db = hub_pool(hub.url());
+    let fixture = Fixture::new().await;
+
+    let relayed = call_for_hook_session(
+        &db,
+        &slot(&fixture),
+        &rows.plain,
+        (OUTER, "relay_write"),
+        Map::new(),
+        by_deadline(&unasked(hub.url())),
+    )
+    .await;
+    assert_eq!(
+        relayed,
+        Ok(json!({"nested_error": "Unauthorized"})),
+        "the outer call finishes with the inner refusal"
+    );
+    let calls = seen(&fixture.seen);
+    assert!(calls.is_empty(), "the inner write never ran: {calls:?}");
+}
