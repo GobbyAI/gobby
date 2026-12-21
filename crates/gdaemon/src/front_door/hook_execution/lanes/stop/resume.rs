@@ -3,9 +3,13 @@
 
 use std::sync::Arc;
 
+use gobby_agents::host::AttentionHost;
 use gobby_agents::messaging::mailbox::provider_resume::ProviderErrorResume;
 use gobby_agents::messaging::mailbox::{
     Mailbox, Message, WakeDispatcher, WakeOutcome as MessageWake,
+};
+use gobby_agents::messaging::wake::{
+    LiveWake, LiveWakeDispatcher, WAKE_PROMPT, WakeRequest, WebChatWake,
 };
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
@@ -52,6 +56,72 @@ impl<C: WorkerChannel + Send + Sync + 'static> ProviderResumeWake for WorkerResu
             match outcome["skipped"].as_str() {
                 // A debounced seat was woken moments ago, and its queued row waits for that turn.
                 Some("session_active" | "debounced") => WakeOutcome::SessionActive,
+                _ => WakeOutcome::Failed,
+            }
+        })
+    }
+}
+
+/// The provider resume through the daemon's own dispatcher: the row, then one live wake, with no
+/// worker request. Production selects [`WorkerResume`] until activation.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "dormant until native resume activation")
+)]
+pub(super) struct NativeResume {
+    mailbox: Mailbox,
+    dispatcher: Arc<LiveWakeDispatcher>,
+    host: Arc<dyn AttentionHost>,
+    web_chat: Arc<dyn WebChatWake>,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "dormant until native resume activation")
+)]
+impl NativeResume {
+    pub(super) fn new(
+        pool: Arc<Pool>,
+        dispatcher: Arc<LiveWakeDispatcher>,
+        host: Arc<dyn AttentionHost>,
+        web_chat: Arc<dyn WebChatWake>,
+    ) -> Self {
+        Self {
+            mailbox: Mailbox::new(pool, Arc::new(NoMailboxWake)),
+            dispatcher,
+            host,
+            web_chat,
+        }
+    }
+}
+
+impl ProviderResumeWake for NativeResume {
+    /// Logs nothing: the caller raises the seat's attention on a failure.
+    fn resume<'a>(&'a self, resume: ProviderErrorResume<'a>) -> BoxFut<'a, WakeOutcome> {
+        Box::pin(async move {
+            let queued = self.mailbox.write_provider_error_resume(resume).await;
+            if !matches!(queued, Ok(Some(_))) {
+                return WakeOutcome::Failed;
+            }
+            // Python's `dispatch_live_wake` defaults: the continue prompt, no unread requirement
+            // and no debounce bypass.
+            let request = WakeRequest {
+                session: resume.session_id,
+                prompt: WAKE_PROMPT,
+                require_unread: false,
+                bypass_debounce: false,
+                expected_terminal: None,
+            };
+            match self
+                .dispatcher
+                .dispatch(&*self.host, &*self.web_chat, request)
+                .await
+            {
+                Ok(LiveWake::Delivered(_)) => WakeOutcome::Delivered,
+                // A debounced seat was woken moments ago, and its queued row waits for that turn.
+                Ok(LiveWake::Deferred(_, "session_active" | "debounced")) => {
+                    WakeOutcome::SessionActive
+                }
                 _ => WakeOutcome::Failed,
             }
         })

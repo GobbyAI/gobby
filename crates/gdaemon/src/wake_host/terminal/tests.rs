@@ -31,6 +31,7 @@ use gobby_terminals::write::verified_submit::{ComposerProbe, ComposerState as Sc
 use gobby_terminals::write::{
     Coordinator, Delivery, Kind, Origin, Runtime, Runtimes, Step, WriteFailure,
 };
+use gobby_terminals::write_api::{Route, TokenSlot};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::{Mutex, Notify};
@@ -39,8 +40,20 @@ use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
 use super::super::tests::{Hub, LOCAL, PROJECT, id};
-use super::super::{NativeAttentionHost, NativeWebChatWake};
-use super::{PaneForeground, TerminalHandles, TurnProbe};
+use super::super::{
+    NativeAttentionHost, NativeWebChatWake, SlotRoute, focus_observer, load_ledger,
+};
+use super::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
+use crate::state::TerminalRouteSlot;
+
+/// A write route published once, for the life of the rig.
+struct FixedRoute(ResolvedRoute);
+
+impl TerminalRoute for FixedRoute {
+    fn resolve(&self) -> Option<ResolvedRoute> {
+        Some(self.0.clone())
+    }
+}
 
 /// The pane's host epoch, as `Hub::terminal` records it.
 const EPOCH: &str = "fixture";
@@ -327,16 +340,36 @@ impl PaneForeground for Pane {
 struct Rig {
     hub: Hub,
     pane: Arc<Pane>,
+    /// Set when the rig's host resolves its route from a serve slot, as production builds it.
+    published: Option<Published>,
     _events: Receiver<gobby_terminals::leases::LifecycleEvent>,
+}
+
+/// A host built as serve builds it: over the route slot, with the production focus observer.
+struct Published {
+    host: Arc<NativeAttentionHost>,
+    slot: TerminalRouteSlot,
+    coordinator: Arc<Coordinator>,
+    dispatcher: Arc<LiveWakeDispatcher>,
 }
 
 impl Rig {
     async fn new() -> Result<Self> {
+        Self::build(None).await
+    }
+
+    /// A rig whose host resolves the route from an empty serve slot and reads `ledger`.
+    async fn published(ledger: ComposerLedger) -> Result<Self> {
+        Self::build(Some(ledger)).await
+    }
+
+    async fn build(published: Option<ComposerLedger>) -> Result<Self> {
         let mut built = None;
         let hub = Hub::with(|pool| {
             let (registry, events) = Registry::new(16);
             let leases = Arc::new(registry);
-            let ledger = Arc::new(Mutex::new(ComposerLedger::default()));
+            let publish = published.is_some();
+            let ledger = Arc::new(Mutex::new(published.unwrap_or_default()));
             let pane = Arc::new(Pane {
                 pool: Arc::clone(pool),
                 leases: Arc::clone(&leases),
@@ -370,24 +403,68 @@ impl Rig {
                 || (Utc::now(), Instant::now()),
                 |_| Box::pin(async {}),
             ));
-            built = Some((Arc::clone(&pane), events));
-            Some(TerminalHandles {
-                coordinator,
-                leases,
+            let handles = |route: Arc<dyn TerminalRoute>| TerminalHandles {
+                route,
                 ledger,
                 probe: pane.clone(),
                 turn: pane.clone(),
-                foreground: pane,
+                foreground: pane.clone(),
                 attention,
-            })
+            };
+            if !publish {
+                built = Some((Arc::clone(&pane), events, None));
+                return Some(handles(Arc::new(FixedRoute(ResolvedRoute {
+                    coordinator,
+                    leases,
+                }))));
+            }
+            let slot = TerminalRouteSlot::default();
+            let dispatcher = Arc::new(LiveWakeDispatcher::default());
+            let host = Arc::new_cyclic(|host| {
+                let observer = focus_observer(
+                    host.clone(),
+                    Arc::clone(&dispatcher),
+                    Arc::new(NativeWebChatWake),
+                );
+                let route = SlotRoute::new(Arc::clone(&slot), observer);
+                let handles = handles(Arc::new(route));
+                NativeAttentionHost::new(Arc::clone(pool), LOCAL, Some(handles), Arc::new(|_| {}))
+            });
+            let published = Published {
+                host,
+                slot,
+                coordinator,
+                dispatcher,
+            };
+            built = Some((Arc::clone(&pane), events, Some(published)));
+            None
         })
         .await?;
-        let (pane, events) = built.context("the rig built its pane")?;
+        let (pane, events, published) = built.context("the rig built its pane")?;
         Ok(Self {
             hub,
             pane,
+            published,
             _events: events,
         })
+    }
+
+    /// The host this rig dispatches through.
+    fn host(&self) -> &NativeAttentionHost {
+        self.published
+            .as_ref()
+            .map_or(&self.hub.host, |published| &published.host)
+    }
+
+    /// Publishes the rig's write route into its serve slot, as a native runtime start does.
+    fn publish(&self) -> Result<()> {
+        let published = self.published.as_ref().context("a published rig")?;
+        let route = Route::new(Arc::clone(&published.coordinator), TokenSlot::default());
+        *published
+            .slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(route));
+        Ok(())
     }
 
     /// Session `n`, idle with unread mail at depth `depth`, bound to its own live terminal
@@ -433,7 +510,7 @@ impl Rig {
             expected_terminal: expected,
         };
         Ok(dispatcher
-            .dispatch(&self.hub.host, &NativeWebChatWake, request)
+            .dispatch(self.host(), &NativeWebChatWake, request)
             .await?)
     }
 
@@ -443,8 +520,7 @@ impl Rig {
     }
 
     async fn release(&self, dispatcher: &LiveWakeDispatcher, terminal: Uuid) {
-        self.hub
-            .host
+        self.host()
             .release_focus(dispatcher, &NativeWebChatWake, terminal)
             .await;
     }
@@ -1153,8 +1229,11 @@ async fn reads_under_the_terminal_lock_are_read_only() -> Result<()> {
         .terminal
         .as_ref()
         .context("the rig has terminal services")?
+        .route
+        .resolve()
+        .context("the rig publishes its route")?
         .coordinator
-        .lock_verified_submit(terminal)
+        .lock_verified_submit_shared(terminal)
         .await;
     let witness = LockWitness {
         host: &rig.hub.host,
@@ -1793,5 +1872,120 @@ async fn each_idling_sends_one_status_effect() -> Result<()> {
     rig.pane.fire(Interrupt::Draft(id(343))).await;
     assert_eq!(reconciled(&rig, drafted).await?, "active");
     assert!(rig.hub.sent.take().is_empty());
+    Ok(())
+}
+
+/// Waits a bounded time for the pane to have taken `count` writes.
+async fn written(rig: &Rig, count: usize) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.pane.writes().len() < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the pane took the replayed wake")
+}
+
+/// Waits a bounded time for the session's `live_wake_sent_at`, which a released wake stamps on
+/// its own task after its last pane write.
+async fn stamped(rig: &Rig, session: Uuid) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.sent_at(session).await?.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await
+    .context("the replayed wake stamped its session")?
+}
+
+/// C7: a host built as serve builds it writes nothing while no route is published, then
+/// delivers through the published coordinator, on a lease that owns its share of it.
+#[tokio::test]
+async fn a_serve_built_host_writes_only_through_a_published_route() -> Result<()> {
+    let rig = Rig::published(ComposerLedger::default()).await?;
+    let (session, _terminal) = rig.seat(400).await?;
+
+    assert_eq!(
+        rig.dispatch(session).await?,
+        skipped("send_keys_target_unconfirmed")
+    );
+    assert!(rig.pane.writes().is_empty(), "no route, no write");
+
+    rig.publish()?;
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    assert_eq!(rig.pane.writes(), wake_typed());
+    assert!(rig.sent_at(session).await?.is_some());
+    Ok(())
+}
+
+/// C8: the focus observer the slot installs releases a held wake when the published registry
+/// reports the last viewer gone, with no direct release call. A second focused viewer keeps the
+/// hold until it leaves too.
+#[tokio::test]
+async fn focus_loss_on_the_published_registry_replays_the_held_wake() -> Result<()> {
+    let rig = Rig::published(ComposerLedger::default()).await?;
+    rig.publish()?;
+    let dispatcher = &rig
+        .published
+        .as_ref()
+        .context("a published rig")?
+        .dispatcher;
+    let (session, terminal) = rig.seat(410).await?;
+    let web = Requester {
+        connection: Uuid::new_v4(),
+        caller: Uuid::new_v4(),
+    };
+    let second = rig
+        .pane
+        .leases
+        .attach(terminal, web, Viewer::Web, Backend::Native)
+        .await?;
+    rig.pane.leases.set_focus(second, web, true).await?;
+    rig.pane.focus(terminal, true).await;
+
+    assert_eq!(
+        rig.dispatch_with(dispatcher, session, None).await?,
+        skipped("pane_focused")
+    );
+    rig.pane.focus(terminal, false).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        rig.pane.writes().is_empty(),
+        "the web viewer keeps the hold"
+    );
+
+    rig.pane.leases.set_focus(second, web, false).await?;
+    written(&rig, 2).await?;
+    assert_eq!(rig.pane.writes(), wake_typed());
+    stamped(&rig, session).await
+}
+
+/// C9 (D3): the host reads the ledger snapshot as loaded and never saves it. A snapshot still
+/// awaiting its subscription leaves the composer unconfirmed, so the wake writes nothing and
+/// the file keeps its bytes and its modification time.
+#[tokio::test]
+async fn a_serve_built_host_never_saves_the_ledger_snapshot() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    std::fs::create_dir_all(home.path().join("runtime"))?;
+    let snapshot = home.path().join("runtime/composer_ledger.json");
+    let mut saved = ComposerLedger::default();
+    saved.record_spawn(&id(421).to_string(), EPOCH);
+    saved.save(&snapshot)?;
+    let (bytes, modified) = (
+        std::fs::read(&snapshot)?,
+        std::fs::metadata(&snapshot)?.modified()?,
+    );
+    let rig = Rig::published(load_ledger(home.path())).await?;
+    rig.publish()?;
+    let (session, _terminal) = rig.seat(420).await?;
+
+    assert_eq!(
+        rig.dispatch(session).await?,
+        skipped("composer_unconfirmed")
+    );
+    assert!(rig.pane.writes().is_empty());
+    assert_eq!(std::fs::read(&snapshot)?, bytes);
+    assert_eq!(std::fs::metadata(&snapshot)?.modified()?, modified);
     Ok(())
 }
