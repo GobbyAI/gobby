@@ -62,25 +62,25 @@
   {
     "source": "config alias with an expanded subcommand: export",
     "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!gobby'; git x se$()ssions $D",
-    "python": false,
+    "python": true,
     "native": true
   },
   {
     "source": "config alias with an expanded subcommand: export, joined by and",
     "command": "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!gobby' && git x se$()ssions $D",
-    "python": false,
+    "python": true,
     "native": true
   },
   {
     "source": "opaque config parameters: export",
     "command": "export GIT_CONFIG_PARAMETERS=ignored; git x se$()ssions $D",
-    "python": false,
+    "python": true,
     "native": true
   },
   {
     "source": "opaque config parameters: export, joined by and",
     "command": "export GIT_CONFIG_PARAMETERS=ignored && git x se$()ssions $D",
-    "python": false,
+    "python": true,
     "native": true
   },
   {

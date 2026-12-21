@@ -7,6 +7,7 @@
 //! cannot read answers true. The guard cannot follow variable values.
 
 mod git;
+mod git_subcommands;
 mod slots;
 mod subjects;
 mod words;
