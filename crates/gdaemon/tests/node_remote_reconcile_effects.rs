@@ -1758,11 +1758,14 @@ async fn a_termination_owner_between_commit_and_settle_gets_no_write_and_no_rele
     Ok(())
 }
 
-/// A run that ended between the admission's commit and the settle is not written again; its
-/// completion is handed off again and its worktrees and sandbox are released, as
-/// `complete_agent_run` does for an already terminal run (session_coordinator.py:499-506).
+/// A run that ended between the admission's commit and the settle is left to the owner that
+/// settled it: nothing is written, handed off or released. This is the unhealthy sweep's
+/// settle with no hook admission (sec-23402-5140-item3-c; lead ruling 57f9feb6), and unlike
+/// `complete_agent_run`, which re-notifies and releases an already terminal run
+/// (session_coordinator.py:499-506).
 #[tokio::test]
-async fn a_run_ended_between_commit_and_settle_releases_worktrees_and_sandbox() -> Result<()> {
+async fn a_run_ended_between_commit_and_settle_is_left_to_the_owner_that_settled_it() -> Result<()>
+{
     let Some(fixture) = clean_exit_fixture().await? else {
         return Ok(());
     };
@@ -1789,14 +1792,8 @@ async fn a_run_ended_between_commit_and_settle_releases_worktrees_and_sandbox() 
         }
     );
     assert_eq!((fixture.rows().await?, run_result(&fixture).await?), before);
-    assert_eq!(owners.completions(), 1);
-    assert_eq!(
-        owners.releases(),
-        vec![
-            SessionEndRelease::Worktrees { session_id: CHILD },
-            SessionEndRelease::Sandbox { run_id: RUN },
-        ]
-    );
+    assert_eq!(owners.completions(), 0);
+    assert!(owners.releases().is_empty());
     Ok(())
 }
 
