@@ -6,12 +6,11 @@ pub use embedding_generation::{ServingConsumer, ServingSource};
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{net::SocketAddr, path::Path};
 
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{
@@ -430,6 +429,7 @@ where
             ));
         }
         extensions.insert(gobby_terminals::ws::TerminalHandle::default());
+        extensions.insert_shared(Arc::clone(&state.terminal_route));
         extensions.insert(broker.clone());
         crate::workspace_effects::composition::WorkspaceRoutes::default().install_reads(
             &mut extensions,

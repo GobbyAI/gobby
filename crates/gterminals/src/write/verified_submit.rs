@@ -71,10 +71,26 @@ pub enum VerifiedSubmitOutcome {
 
 /// A sequence of verified submit operations for one terminal.
 pub struct VerifiedSubmitLease<'a> {
-    coordinator: &'a Coordinator,
+    coordinator: CoordinatorRef<'a>,
     terminal_id: Uuid,
     lock: Arc<tokio::sync::OwnedMutexGuard<()>>,
     action_hold: Option<&'a ActionHold>,
+}
+
+/// The coordinator a lease writes through: borrowed, or shared by a caller that resolves the
+/// write route per use and so cannot lend it for the lease's lifetime.
+enum CoordinatorRef<'a> {
+    Borrowed(&'a Coordinator),
+    Shared(Arc<Coordinator>),
+}
+
+impl CoordinatorRef<'_> {
+    fn get(&self) -> &Coordinator {
+        match self {
+            Self::Borrowed(coordinator) => coordinator,
+            Self::Shared(coordinator) => coordinator,
+        }
+    }
 }
 
 impl Coordinator {
@@ -98,7 +114,7 @@ impl Coordinator {
     /// Acquire the same write lock used by the terminal's other composer writers.
     pub async fn lock_verified_submit(&self, terminal_id: Uuid) -> VerifiedSubmitLease<'_> {
         VerifiedSubmitLease {
-            coordinator: self,
+            coordinator: CoordinatorRef::Borrowed(self),
             terminal_id,
             lock: Arc::new(self.acquire(terminal_id).await),
             action_hold: None,
@@ -111,9 +127,12 @@ impl Coordinator {
         self: &Arc<Self>,
         terminal_id: Uuid,
     ) -> VerifiedSubmitLease<'static> {
-        // RED stub: the share is leaked, so the coordinator never drops.
-        let coordinator: &'static Coordinator = Box::leak(Box::new(Arc::clone(self)));
-        coordinator.lock_verified_submit(terminal_id).await
+        VerifiedSubmitLease {
+            coordinator: CoordinatorRef::Shared(Arc::clone(self)),
+            terminal_id,
+            lock: Arc::new(self.acquire(terminal_id).await),
+            action_hold: None,
+        }
     }
 
     /// Submit or resume under the terminal write lock. Only a positively
@@ -189,7 +208,7 @@ impl VerifiedSubmitLease<'_> {
             return Err(Refusal::IdempotencyConflict);
         }
         let key = request.action_key.as_str();
-        let coordinator = self.coordinator;
+        let coordinator = self.coordinator.get();
         let terminal = coordinator.require(id).await?;
         if guard.is_some()
             && terminal
@@ -364,7 +383,7 @@ impl Coordinator {
 impl VerifiedSubmitLease<'_> {
     /// Read a bounded fresh composer observation under the existing lease.
     pub async fn probe(&self, probe: &dyn ComposerProbe) -> Result<ComposerState, Refusal> {
-        let terminal = self.coordinator.require(self.terminal_id).await?;
+        let terminal = self.coordinator.get().require(self.terminal_id).await?;
         Ok(read_composer(probe, &terminal).await)
     }
 
@@ -387,7 +406,7 @@ impl VerifiedSubmitLease<'_> {
             }
             ComposerKey::EraseLeft(_) => return Ok(None),
         };
-        let coordinator = self.coordinator;
+        let coordinator = self.coordinator.get();
         let id = self.terminal_id;
         let terminal = coordinator.require(id).await?;
         let action = composer_key_action(&request.action_key);

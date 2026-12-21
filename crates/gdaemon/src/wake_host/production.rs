@@ -2,18 +2,23 @@
 //! the composer ledger snapshot, the transcript turn and the pane's foreground process.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 
 use gobby_agents::host::ForegroundProcess;
 use gobby_agents::messaging::wake::{LiveWakeDispatcher, WebChatWake};
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use gobby_terminals::composer_ledger::ComposerLedger;
+use gobby_sessions::tail_cursor::{TurnObservation, TurnObserver};
+use gobby_sessions::transcripts::paths::TranscriptFolders;
+use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
 use gobby_terminals::leases::{FocusObserver, Registry};
-use gobby_terminals::native_seat::SeatProbe;
+use gobby_terminals::native_seat::{
+    Foreground, SeatProbe, foreground_cli_check, inspect_foreground,
+};
 use gobby_terminals::repository::Terminal;
 use gobby_terminals::write::verified_submit::{ComposerProbe, ComposerState};
+use serde_json::Value;
 use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
@@ -45,43 +50,87 @@ impl SlotRoute {
 
 impl TerminalRoute for SlotRoute {
     fn resolve(&self) -> Option<ResolvedRoute> {
-        // RED stub: never resolves.
-        let _ = (&self.slot, &self.observer, &self.installed);
-        None
+        let route = self
+            .slot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let coordinator = Arc::clone(route.coordinator());
+        let leases = Arc::clone(coordinator.leases());
+        let mut installed = self
+            .installed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !installed
+            .upgrade()
+            .is_some_and(|current| Arc::ptr_eq(&current, &leases))
+        {
+            leases.set_focus_observer(Arc::clone(&self.observer));
+            *installed = Arc::downgrade(&leases);
+        }
+        Some(ResolvedRoute {
+            coordinator,
+            leases,
+        })
     }
 }
 
-/// Re-dispatches the wakes a focused pane withheld once its last viewer unfocuses.
+/// Re-dispatches the wakes a focused pane withheld once its last viewer unfocuses. The release
+/// runs on its own task, so a viewer's focus report never waits on a wake write.
 pub fn focus_observer(
     host: Weak<NativeAttentionHost>,
     dispatcher: Arc<LiveWakeDispatcher>,
     web_chat: Arc<dyn WebChatWake>,
 ) -> FocusObserver {
-    // RED stub: releases nothing.
-    let _ = (host, dispatcher, web_chat);
-    Arc::new(|_terminal: Uuid| Box::pin(async {}))
+    Arc::new(move |terminal: Uuid| {
+        let (host, dispatcher, web_chat) =
+            (host.clone(), Arc::clone(&dispatcher), Arc::clone(&web_chat));
+        Box::pin(async move {
+            let Some(host) = host.upgrade() else {
+                return;
+            };
+            tokio::spawn(async move {
+                host.release_focus(&dispatcher, &*web_chat, terminal).await;
+            });
+        })
+    })
 }
 
 /// Reads the composer from the ledger snapshot. The daemon never saves it.
 pub struct LedgerProbe(pub Arc<Mutex<ComposerLedger>>);
 
 impl ComposerProbe for LedgerProbe {
+    /// An empty composer reads empty and daemon-held text reads as that draft; anything else,
+    /// a gap or an operator draft included, fails closed.
     fn read<'a>(
         &'a self,
         terminal: &'a Terminal,
     ) -> futures_util::future::BoxFuture<'a, ComposerState> {
-        // RED stub: always unreadable.
-        let _ = (&self.0, terminal);
-        Box::pin(async { ComposerState::Unreadable })
+        Box::pin(async move {
+            match self
+                .0
+                .lock()
+                .await
+                .read_for_delivery(&terminal.id.to_string())
+            {
+                ComposerRead::Empty => ComposerState::Empty,
+                ComposerRead::Held {
+                    text: Some(text), ..
+                } => ComposerState::Draft(text),
+                _ => ComposerState::Unreadable,
+            }
+        })
     }
 }
 
-/// The composer ledger snapshot under `home`, read once; a missing or unreadable file reads
-/// as an empty ledger awaiting its subscription.
+/// The composer ledger snapshot under `home`, read once; a missing file reads as an empty
+/// ledger, and an unreadable one as an empty ledger awaiting its subscription.
 pub fn load_ledger(home: &Path) -> ComposerLedger {
-    // RED stub: always empty.
-    let _ = home;
-    ComposerLedger::default()
+    ComposerLedger::load(&home.join("runtime/composer_ledger.json")).unwrap_or_else(|_| {
+        let mut ledger = ComposerLedger::default();
+        ledger.await_subscription();
+        ledger
+    })
 }
 
 /// Reads a session's transcript for a turn in flight: only a row of this hub's machine, and
@@ -107,13 +156,48 @@ impl TranscriptTurn {
             config,
         }
     }
+
+    /// The session's source and transcript path, for a row of this hub's machine only.
+    async fn transcript(&self, session: Uuid) -> Option<(String, Option<String>)> {
+        if self.hub.is_nil() {
+            return None;
+        }
+        let row = self
+            .pool
+            .get()
+            .await
+            .ok()?
+            .query_opt(
+                "SELECT source, transcript_path FROM sessions WHERE id = $1 AND machine_id = $2",
+                &[&session, &self.hub],
+            )
+            .await
+            .ok()??;
+        Some((row.try_get(0).ok()?, row.try_get(1).ok()?))
+    }
 }
 
 impl TurnProbe for TranscriptTurn {
+    /// Python's `_transcript_turn_open`: a source that records no turn reads closed, and an
+    /// unreadable or unconfined transcript reads unknown.
     fn turn_open(&self, session: Uuid) -> BoxFut<'_, Option<bool>> {
-        // RED stub: never readable.
-        let _ = (&self.pool, self.hub, &self.user_home, &self.config, session);
-        Box::pin(async { None })
+        Box::pin(async move {
+            let (source, path) = self.transcript(session).await?;
+            let folders = {
+                let config = self.config.borrow();
+                TranscriptFolders::new(&self.user_home, Some(&config))
+            };
+            tokio::task::spawn_blocking(move || {
+                let path = path.as_deref().map(Path::new);
+                match TurnObserver::open(&folders, &source, path, TurnObservation::Settled) {
+                    Ok(None) => Some(false),
+                    Ok(Some(mut observer)) => observer.observe().map(|settled| !settled),
+                    Err(_) => None,
+                }
+            })
+            .await
+            .ok()?
+        })
     }
 }
 
@@ -127,12 +211,52 @@ impl SeatForeground {
     pub fn new(pool: Arc<Pool>, probe: Arc<dyn SeatProbe>) -> Self {
         Self { pool, probe }
     }
+
+    /// The source and recorded terminal context of the pane's session, on the pane's machine.
+    async fn seat(&self, terminal: &Terminal) -> Option<(String, Value)> {
+        let session = terminal.session_id?;
+        let row = self
+            .pool
+            .get()
+            .await
+            .ok()?
+            .query_opt(
+                "SELECT source, terminal_context FROM sessions WHERE id = $1 AND machine_id = $2",
+                &[&session, &terminal.machine_id],
+            )
+            .await
+            .ok()??;
+        Some((
+            row.try_get(0).ok()?,
+            row.try_get::<_, Option<Value>>(1).ok()??,
+        ))
+    }
 }
 
 impl PaneForeground for SeatForeground {
+    /// The session's recorded CLI owns the pane's foreground and carries the session's source
+    /// name. Unlike Python's `_foreground_agent_cli`, a bare shell is not told apart: every
+    /// other answer is unconfirmed.
     fn foreground<'a>(&'a self, terminal: &'a Terminal) -> BoxFut<'a, ForegroundProcess> {
-        // RED stub: never confirms.
-        let _ = (&self.pool, &self.probe, terminal);
-        Box::pin(async { ForegroundProcess::Unconfirmed })
+        Box::pin(async move {
+            let Some((source, context)) = self.seat(terminal).await else {
+                return ForegroundProcess::Unconfirmed;
+            };
+            let probe = Arc::clone(&self.probe);
+            tokio::task::spawn_blocking(move || {
+                let Some(context) = context.as_object() else {
+                    return ForegroundProcess::Unconfirmed;
+                };
+                let Foreground::Owned { pid, .. } = inspect_foreground(&*probe, context) else {
+                    return ForegroundProcess::Unconfirmed;
+                };
+                match foreground_cli_check(&*probe, pid, &source) {
+                    Ok(()) => ForegroundProcess::AgentCli,
+                    Err(_) => ForegroundProcess::Unconfirmed,
+                }
+            })
+            .await
+            .unwrap_or(ForegroundProcess::Unconfirmed)
+        })
     }
 }

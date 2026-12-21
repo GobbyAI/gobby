@@ -1886,6 +1886,19 @@ async fn written(rig: &Rig, count: usize) -> Result<()> {
     .context("the pane took the replayed wake")
 }
 
+/// Waits a bounded time for the session's `live_wake_sent_at`, which a released wake stamps on
+/// its own task after its last pane write.
+async fn stamped(rig: &Rig, session: Uuid) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.sent_at(session).await?.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await
+    .context("the replayed wake stamped its session")?
+}
+
 /// C7: a host built as serve builds it writes nothing while no route is published, then
 /// delivers through the published coordinator, on a lease that owns its share of it.
 #[tokio::test]
@@ -1945,8 +1958,7 @@ async fn focus_loss_on_the_published_registry_replays_the_held_wake() -> Result<
     rig.pane.leases.set_focus(second, web, false).await?;
     written(&rig, 2).await?;
     assert_eq!(rig.pane.writes(), wake_typed());
-    assert!(rig.sent_at(session).await?.is_some());
-    Ok(())
+    stamped(&rig, session).await
 }
 
 /// C9 (D3): the host reads the ledger snapshot as loaded and never saves it. A snapshot still

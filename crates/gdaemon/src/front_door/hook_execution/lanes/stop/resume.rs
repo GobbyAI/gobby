@@ -8,7 +8,9 @@ use gobby_agents::messaging::mailbox::provider_resume::ProviderErrorResume;
 use gobby_agents::messaging::mailbox::{
     Mailbox, Message, WakeDispatcher, WakeOutcome as MessageWake,
 };
-use gobby_agents::messaging::wake::{LiveWakeDispatcher, WebChatWake};
+use gobby_agents::messaging::wake::{
+    LiveWake, LiveWakeDispatcher, WAKE_PROMPT, WakeRequest, WebChatWake,
+};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -94,16 +96,35 @@ impl NativeResume {
 }
 
 impl ProviderResumeWake for NativeResume {
+    /// Logs nothing: the caller raises the seat's attention on a failure.
     fn resume<'a>(&'a self, resume: ProviderErrorResume<'a>) -> BoxFut<'a, WakeOutcome> {
-        // RED stub: queues nothing and wakes nobody.
-        let _ = (
-            &self.mailbox,
-            &self.dispatcher,
-            &self.host,
-            &self.web_chat,
-            resume,
-        );
-        Box::pin(async { WakeOutcome::Failed })
+        Box::pin(async move {
+            let queued = self.mailbox.write_provider_error_resume(resume).await;
+            if !matches!(queued, Ok(Some(_))) {
+                return WakeOutcome::Failed;
+            }
+            // Python's `dispatch_live_wake` defaults: the continue prompt, no unread requirement
+            // and no debounce bypass.
+            let request = WakeRequest {
+                session: resume.session_id,
+                prompt: WAKE_PROMPT,
+                require_unread: false,
+                bypass_debounce: false,
+                expected_terminal: None,
+            };
+            match self
+                .dispatcher
+                .dispatch(&*self.host, &*self.web_chat, request)
+                .await
+            {
+                Ok(LiveWake::Delivered(_)) => WakeOutcome::Delivered,
+                // A debounced seat was woken moments ago, and its queued row waits for that turn.
+                Ok(LiveWake::Deferred(_, "session_active" | "debounced")) => {
+                    WakeOutcome::SessionActive
+                }
+                _ => WakeOutcome::Failed,
+            }
+        })
     }
 }
 

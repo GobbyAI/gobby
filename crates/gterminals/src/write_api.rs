@@ -311,6 +311,11 @@ impl Route {
         }
     }
 
+    /// The coordinator this route writes through.
+    pub fn coordinator(&self) -> &Arc<Coordinator> {
+        &self.shared.coordinator
+    }
+
     /// Admitted effects that have not settled.
     pub fn active(&self) -> usize {
         self.shared.active.load(Ordering::SeqCst)

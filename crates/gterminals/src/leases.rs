@@ -4,7 +4,7 @@ use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
-use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, watch};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, mpsc, watch};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +286,11 @@ impl RegistryState {
             Ok(())
         }
     }
+    fn focus_held(&self, terminal: Uuid) -> bool {
+        self.terminals
+            .get(&terminal)
+            .is_some_and(|t| t.records.values().any(|r| !r.finalized && r.focused))
+    }
     fn terminal(&self, token: Attachment) -> Result<&Terminal, Error> {
         self.terminals
             .get(&token.terminal_id)
@@ -457,12 +462,16 @@ impl Registry {
         requester: Requester,
         reason: &str,
     ) -> Result<Option<Finalized>, Error> {
-        let _terminal = self.lock(attachment.terminal_id).await;
+        let guard = self.lock(attachment.terminal_id).await;
         let mut state = self.state.lock().await;
         state
             .terminal(attachment)?
             .record_owned(attachment, requester, true)?;
-        self.finalize_locked(&mut state, attachment, reason).await
+        let held = state.focus_held(attachment.terminal_id);
+        let finalized = self.finalize_locked(&mut state, attachment, reason).await;
+        self.settle_focus(attachment.terminal_id, held, state, guard)
+            .await;
+        finalized
     }
     /// Fence new attachments and list the live ones shutdown must settle.
     pub async fn close_admission(&self) -> Vec<Attachment> {
@@ -477,16 +486,21 @@ impl Registry {
             .collect()
     }
     /// Settle one attachment after `close_admission`: finalize it as
-    /// `daemon_shutdown`. Dropping the future commits nothing, so the attachment
-    /// stays live for the shutdown barrier to retry.
+    /// `daemon_shutdown`. Dropping the future before the focus observer runs commits
+    /// nothing, so the attachment stays live for the shutdown barrier to retry.
     pub async fn finalize_shutdown(
         &self,
         attachment: Attachment,
     ) -> Result<Option<Finalized>, Error> {
-        let _terminal = self.lock(attachment.terminal_id).await;
+        let guard = self.lock(attachment.terminal_id).await;
         let mut state = self.state.lock().await;
-        self.finalize_locked(&mut state, attachment, "daemon_shutdown")
-            .await
+        let held = state.focus_held(attachment.terminal_id);
+        let finalized = self
+            .finalize_locked(&mut state, attachment, "daemon_shutdown")
+            .await;
+        self.settle_focus(attachment.terminal_id, held, state, guard)
+            .await;
+        finalized
     }
     async fn finalize_locked(
         &self,
@@ -540,9 +554,10 @@ impl Registry {
         requester: Requester,
         takeover: bool,
     ) -> Result<Control, Error> {
-        let _terminal = self.lock(attachment.terminal_id).await;
+        let guard = self.lock(attachment.terminal_id).await;
         let mut state = self.state.lock().await;
         state.healthy(self, None)?;
+        let held = state.focus_held(attachment.terminal_id);
         let t = state.terminal(attachment)?;
         let viewer = t.record_owned(attachment, requester, false)?.viewer;
         let answer = |granted, reason: Option<&str>| Control {
@@ -586,6 +601,8 @@ impl Registry {
             state.sequence = sequence;
             permit.send(event);
         }
+        self.settle_focus(attachment.terminal_id, held, state, guard)
+            .await;
         Ok(Control {
             granted: true,
             reason: None,
@@ -602,9 +619,10 @@ impl Registry {
         attachment: Attachment,
         requester: Requester,
     ) -> Result<Control, Error> {
-        let _terminal = self.lock(attachment.terminal_id).await;
+        let guard = self.lock(attachment.terminal_id).await;
         let mut state = self.state.lock().await;
         state.healthy(self, None)?;
+        let held = state.focus_held(attachment.terminal_id);
         let t = state.terminal_mut(attachment)?;
         t.record_owned(attachment, requester, false)?;
         let mut sizing = None;
@@ -614,10 +632,13 @@ impl Registry {
             t.record_mut(attachment)?.focused = false;
             sizing = t.elect();
         }
+        let generation = t.view.generation;
+        self.settle_focus(attachment.terminal_id, held, state, guard)
+            .await;
         Ok(Control {
             granted: false,
             reason: Some("released".into()),
-            generation: t.view.generation,
+            generation,
             displaced: None,
             sizing,
         })
@@ -630,24 +651,47 @@ impl Registry {
         requester: Requester,
         focused: bool,
     ) -> Result<(), Error> {
-        let _terminal = self.lock(attachment.terminal_id).await;
+        let guard = self.lock(attachment.terminal_id).await;
         let mut state = self.state.lock().await;
         state.healthy(self, None)?;
+        let held = state.focus_held(attachment.terminal_id);
         state
             .terminal_mut(attachment)?
             .record_owned_mut(attachment, requester)?
             .focused = focused;
+        self.settle_focus(attachment.terminal_id, held, state, guard)
+            .await;
         Ok(())
     }
 
     /// Whether any live attachment of `terminal` reports focus.
     pub async fn focus_held(&self, terminal: Uuid) -> bool {
-        self.state
+        self.state.lock().await.focus_held(terminal)
+    }
+
+    /// Ends a control transition: releases both locks, then tells the observer when the
+    /// transition took the terminal's last focus, `held` being the focus before it.
+    async fn settle_focus(
+        &self,
+        terminal: Uuid,
+        held: bool,
+        state: MutexGuard<'_, RegistryState>,
+        guard: OwnedMutexGuard<()>,
+    ) {
+        let lost = held && !state.focus_held(terminal);
+        drop(state);
+        drop(guard);
+        if !lost {
+            return;
+        }
+        let observer = self
+            .focus_observer
             .lock()
-            .await
-            .terminals
-            .get(&terminal)
-            .is_some_and(|t| t.records.values().any(|r| !r.finalized && r.focused))
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(observer) = observer {
+            observer(terminal).await;
+        }
     }
 
     /// The next relayed message number of `attachment`, starting at 1.
