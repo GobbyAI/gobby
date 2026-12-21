@@ -122,7 +122,7 @@ impl StartLifecyclePorts for Script {
         _: &'a LifecycleScope,
         write: SessionStartWrite<'a>,
         transcript: Option<&'a str>,
-    ) -> BoxFut<'a, Result<Option<Uuid>, HandlerError>> {
+    ) -> BoxFut<'a, Result<StartWrite, HandlerError>> {
         Box::pin(async move {
             let call = match write {
                 SessionStartWrite::Refresh(row) => Call::Refresh(row.id),
@@ -141,7 +141,9 @@ impl StartLifecyclePorts for Script {
             };
             self.observe(call);
             assert_eq!(transcript, self.transcript.as_deref());
-            self.write.clone()
+            self.write
+                .clone()
+                .map(|id| id.map_or(StartWrite::Unavailable, StartWrite::Row))
         })
     }
 

@@ -176,11 +176,11 @@ async fn locked_compact_row(
         .pop())
 }
 
-fn ended(status: Option<&str>) -> bool {
+pub(super) fn ended(status: Option<&str>) -> bool {
     matches!(status, Some("awaiting_handoff" | "expired"))
 }
 
-fn empty(row: &SessionRow) -> bool {
+pub(super) fn empty(row: &SessionRow) -> bool {
     // A stored path can be outside this checkout. Preserve the row without probing it.
     row.transcript_path.as_deref().is_none_or(str::is_empty)
         && !row.had_edits.unwrap_or(false)
@@ -207,7 +207,7 @@ fn empty(row: &SessionRow) -> bool {
         && row.agent_run_id.is_none()
 }
 
-async fn retained(tx: &Transaction<'_>, id: Uuid) -> Result<bool, TransactionError> {
+pub(super) async fn retained(tx: &Transaction<'_>, id: Uuid) -> Result<bool, TransactionError> {
     if !blocking_references(tx, id).await?.is_empty()
         || tx
             .query_one(

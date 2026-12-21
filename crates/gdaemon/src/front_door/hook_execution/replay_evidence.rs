@@ -1,11 +1,13 @@
 //! Delivery facts supplied by the admitted door, independent of the translated event.
 
 use gobby_agents::turn::KeylessBeginReplay;
+use gobby_core::admission::VerifiedSocketPeer;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::{
     adapters::{agy::start_clears_help_deferral, parse_enqueued_at},
     envelope::EnvelopeKey,
     pipeline::{DispatchError, receipt::ReceiptRequest},
+    sessions::cli_claim::ProvenCli,
 };
 use gobby_workflows::{
     engine::{driver::DriverError, receipt_effects::StagedEffects},
@@ -14,27 +16,48 @@ use gobby_workflows::{
 use serde_json::json;
 use uuid::Uuid;
 
+use super::session_claim::ProvenClaim;
 use super::steps::Translator;
+
+/// The kernel-verified socket peer of a delivery, and the CLI its claim proved to own the
+/// session it names. Neither is ever read from the payload.
+#[derive(Clone, Default)]
+pub(in crate::front_door::hook_execution) struct DeliveryCaller {
+    pub peer: Option<VerifiedSocketPeer>,
+    pub claim: Option<ProvenCli>,
+}
+
+impl DeliveryCaller {
+    pub(super) fn new(peer: Option<VerifiedSocketPeer>, claim: Option<&ProvenClaim>) -> Self {
+        let claim = claim.map(ProvenClaim::owner);
+        Self { peer, claim }
+    }
+}
 
 pub(in crate::front_door::hook_execution) struct AdmittedHookDelivery {
     spool_key: Option<EnvelopeKey>,
     detached_replay: bool,
     replay: KeylessBeginReplay,
+    caller: DeliveryCaller,
+    receipt_id: Option<String>,
 }
 
 impl AdmittedHookDelivery {
     /// An in-process delivery: no spool key and never a detached replay, so no begin is skipped.
+    /// No kernel proved a caller and no receipt addresses it.
     pub(super) fn in_process() -> Self {
         Self {
             spool_key: None,
             detached_replay: false,
             replay: KeylessBeginReplay { enqueued_at: None },
+            caller: DeliveryCaller::new(None, None),
+            receipt_id: None,
         }
     }
 
     pub(super) fn project(adapter: &Translator, detached_replay: bool) -> (Self, Option<String>) {
         let delivery = adapter.delivery();
-        let provenance = Self {
+        let mut provenance = Self {
             spool_key: delivery.key,
             detached_replay,
             replay: KeylessBeginReplay {
@@ -44,6 +67,8 @@ impl AdmittedHookDelivery {
                     .and_then(parse_enqueued_at)
                     .map(|time| time.to_utc()),
             },
+            caller: adapter.caller.clone(),
+            receipt_id: None,
         };
         // Receipts address the live decision when present, while replay consumers always
         // receive the canonical spool key. No receipt ID was projected for a non-object body.
@@ -60,11 +85,21 @@ impl AdmittedHookDelivery {
         } else {
             provenance.spool_key().map(|key| key.as_str().to_owned())
         };
+        provenance.receipt_id.clone_from(&receipt_id);
         (provenance, receipt_id)
     }
 
     pub(in crate::front_door::hook_execution) fn spool_key(&self) -> Option<&EnvelopeKey> {
         self.spool_key.as_ref()
+    }
+
+    pub(in crate::front_door::hook_execution) fn caller(&self) -> &DeliveryCaller {
+        &self.caller
+    }
+
+    /// The id the delivery's receipt goes under, when it has one.
+    pub(in crate::front_door::hook_execution) fn receipt_id(&self) -> Option<&str> {
+        self.receipt_id.as_deref()
     }
 
     pub(in crate::front_door::hook_execution) fn is_detached_replay(&self) -> bool {

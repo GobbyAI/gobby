@@ -36,12 +36,12 @@ use super::super::super::{
     row_binding,
 };
 use super::super::Lanes;
-use super::super::session_start::deferred_startup;
+use super::super::session_start::{DeferredDelivery, deferred_startup};
 use super::DeliveryOwners;
 use super::checks::{DoorHealth, DoorTerminal};
 use super::native::DoorHandlers;
 use crate::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
-use crate::front_door::hook_runtime::policy::reconcile_ahead;
+use crate::front_door::hook_runtime::policy::{SessionActivation, reconcile_ahead};
 use crate::hook_deferred_activation::StartupAdmission;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_dispatch_composition::LaneHookOwners;
@@ -230,6 +230,9 @@ struct HeldEffects<'a> {
     live_event: &'a Value,
     /// The operator tools registered when the pass started.
     classes: ToolClassPolicy,
+    /// The activation a start's session is reconciled with ahead of its rules.
+    activation: &'a dyn SessionActivation,
+    scope: EpochScope,
     live: Mutex<LivePass>,
 }
 
@@ -303,6 +306,23 @@ impl RuleDriver for HeldEffects<'_> {
                 self.settle_session(&mut input).await?;
             }
             let session = input.session_id;
+            // A start reaches its rules only once its handler accepted it and settled its row
+            // (ordering.rs refuses a blocked or unbound start first), and Python reconciles that
+            // session then, ahead of the rules (hook_manager.py:570-586). Live or replayed, this
+            // is the start's one reconcile; the door runs none before its handler.
+            if input.event.event_type == HookEventType::SessionStart
+                && let Some(session) = session
+            {
+                reconcile_ahead(
+                    self.activation,
+                    &*input.event,
+                    session,
+                    Some(self.project),
+                    Some(self.scope),
+                    input.deadline,
+                )
+                .await;
+            }
             // The pass's session helpers read the hub's rows within the resolved project.
             let definitions = hook_definition_reads(Arc::clone(self.pool));
             let mut helpers = HookRuleHelperQueries::new(
@@ -495,8 +515,11 @@ impl Lanes {
             .rule_driver(&*pass.driver, rows, agent)
             .matching_no_row(matches_no_row);
         // Python reconciles only a session with a platform id (session_activation.py:136-142);
-        // the repair writes, so it runs only for the bound row's own project.
-        if let Some(own) = bound.as_ref().filter(|row| row.project_id == project) {
+        // the repair writes, so it runs only for the bound row's own project. A start is
+        // reconciled after its handler instead, by the rules it reaches ([`HeldEffects`]).
+        if event.event_type != HookEventType::SessionStart
+            && let Some(own) = bound.as_ref().filter(|row| row.project_id == project)
+        {
             reconcile_ahead(
                 &*pass.activation,
                 event,
@@ -530,6 +553,8 @@ impl Lanes {
             picked,
             live_event: &live_event,
             classes: pass.tools.tool_classes(),
+            activation: &*pass.activation,
+            scope,
             live: Mutex::default(),
         };
         let webhooks = rules.webhooks();
@@ -561,14 +586,25 @@ impl Lanes {
             } else {
                 Arc::new(NotAPrompt)
             };
+        // Only a local delivery's peer can prove the terminal a deferred start settles.
+        let peer = delivery
+            .caller()
+            .peer
+            .clone()
+            .filter(|_| matches!(scope, EpochScope::Local));
         let startup = deferred_startup(
             &self.handles,
-            Arc::clone(&pass.driver),
-            Arc::clone(&pass.tools),
+            self.session_start(),
+            DeferredDelivery {
+                rules: Arc::clone(&pass.driver),
+                tools: Arc::clone(&pass.tools),
+                help,
+                peer,
+            },
             self.webhooks(),
-            help,
             self.agent_instructions(),
             self.startup_claim_commit(),
+            self.turns_arc(),
         );
         let deferral = startup.for_delivery(&held, &webhooks, &held);
         let mut composition = self.composition(DeliveryOwners {

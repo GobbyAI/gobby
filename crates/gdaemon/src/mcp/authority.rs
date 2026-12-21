@@ -227,6 +227,22 @@ impl EffectAuthority {
         }
     }
 
+    /// Whether this is an agent or session bearer whose verified claims name exactly this
+    /// session, project and machine. Claims that do not parse as ids match nothing.
+    pub(crate) fn binds(&self, session: Uuid, project: Uuid, machine: Uuid) -> bool {
+        let Kind::Agent {
+            session_id,
+            project_id,
+            machine_id,
+            ..
+        } = &self.0
+        else {
+            return false;
+        };
+        let is = |claim: &str, id: Uuid| Uuid::parse_str(claim).is_ok_and(|claim| claim == id);
+        is(session_id, session) && is(project_id, project) && is(machine_id, machine)
+    }
+
     /// The daemon-owned authority this is, if it is one.
     pub fn daemon_owned_authority(&self) -> Option<&DaemonOwnedAuthority> {
         match &self.0 {

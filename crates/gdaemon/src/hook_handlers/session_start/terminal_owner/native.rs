@@ -22,6 +22,7 @@ use crate::front_door::hook_execution::lanes::TurnComposer;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 
 /// Database and composer services for the dormant, local SessionStart owner.
+#[derive(Clone)]
 pub struct NativeTerminalStore {
     pool: Arc<Pool>,
     machine: Uuid,

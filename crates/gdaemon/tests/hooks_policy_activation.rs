@@ -74,6 +74,7 @@ impl SessionActivation for Recording {
         session_id: Uuid,
         project: Option<Uuid>,
         _hook_scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             if let Ok(mut calls) = self.calls.lock() {

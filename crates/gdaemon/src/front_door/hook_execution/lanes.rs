@@ -670,11 +670,12 @@ impl Lanes {
         &self.worktree
     }
 
-    /// The native terminal repair announces the pane labels its rebinds clear through
-    /// `workspaces`; an overridden repair is kept as it is. Without a reader a rebind still
-    /// clears the label and announces nothing.
+    /// The native terminal repair and the session-start lane announce the pane labels their
+    /// rebinds clear through `workspaces`; an overridden repair is kept as it is. Without a
+    /// reader a rebind still clears the label and announces nothing.
     pub(crate) fn announcing_labels(mut self, workspaces: Option<Arc<WorkspaceRead>>) -> Self {
         if let Some(workspaces) = workspaces {
+            self.start = self.start.announcing_labels(Arc::clone(&workspaces));
             self.terminal_repair = self.terminal_repair.announcing_labels(workspaces);
         }
         self

@@ -54,8 +54,8 @@ use super::saved_results::claims;
 use super::{
     Built, Checkouts, DENY_REASON, Delivery, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT,
     Parts, Recorder, SESSION, admitted, allow, binding, claude_render_for, codex_port, deny,
-    hub_registration, hub_tool_call, identity, node, run, session_counts, session_text,
-    unavailable, unverified, uuid,
+    hub_registration, hub_tool_call, node, run, session_counts, session_text, unavailable,
+    unverified, uuid,
 };
 use crate::hooks_ingress::{
     DoorParts, Home, PEER, RemoteKey, delivery, door_with, hook_post, known_key, observe,
@@ -934,32 +934,12 @@ fn unbound_family_answers(event: &str, hook_type: &'static str, fields: Value) -
         .response;
 
     assert!(pass.seen().is_some(), "{event}: the rule pass runs");
-    // A SessionStart is the session's first context-building hook, so it also carries the
-    // identity block (event_enrichment.py:108-117, adapters/base.py:56-80).
-    let expected = match event {
-        "SessionStart" => HookResponse {
-            context: Some(identity(SESSION, EXTERNAL)),
-            ..HookResponse::default()
-        },
-        _ => HookResponse::default(),
-    };
     assert_eq!(
         Value::Object(response).to_string(),
-        Value::Object(claude_render_for(hook_type, expected)).to_string(),
+        Value::Object(claude_render_for(hook_type, HookResponse::default())).to_string(),
         "{event}"
     );
     Ok(())
-}
-
-/// Q2 (PASS guard). Holds while the lanes have no session-start owner; that lane's own rows take
-/// over once it adds one.
-#[test]
-fn q2_an_unbound_start_answers_as_today() -> Result<()> {
-    unbound_family_answers(
-        "SessionStart",
-        "session-start",
-        json!({"source": "startup"}),
-    )
 }
 
 /// D1. A start with no header whose external id another machine's live row owns registers

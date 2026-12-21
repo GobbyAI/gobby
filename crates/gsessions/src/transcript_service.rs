@@ -131,7 +131,7 @@ impl TranscriptHost {
     }
 
     /// This hub's machine and folders, `None` without a verified identity or a user home.
-    pub(crate) fn hub_transcripts(&self, config: Option<&ConfigEpoch>) -> Option<HubTranscripts> {
+    pub fn hub_transcripts(&self, config: Option<&ConfigEpoch>) -> Option<HubTranscripts> {
         Some(HubTranscripts {
             hub: self.machine()?,
             folders: self.folders(config)?,

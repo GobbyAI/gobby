@@ -518,6 +518,7 @@ fn a_compact_start_from_another_process_is_refused() -> Result<()> {
     // names the compacting one on purpose: the claim is satisfied, so admission's
     // terminal-identity check is what the row tests.
     Cli::ended()?.stores(&hub, "claude", CANONICAL, EXTERNAL, "expired")?;
+    hub.variables(CANONICAL, &json!({"handoff_source": "compact"}))?;
     transcribed(&hub)?;
     let before = session(&hub, CANONICAL)?;
     let compacted = compact(&hub, Cli::own()?, json!({}))?;
@@ -530,6 +531,12 @@ fn a_compact_start_from_another_process_is_refused() -> Result<()> {
         &[CANONICAL],
         &[before],
         &[session(&hub, CANONICAL)?],
+    );
+    // Only the start consumes the mark; the replaying hook's revive leaves it.
+    assert_eq!(
+        variables(&hub, CANONICAL)?["handoff_source"],
+        "compact",
+        "a refused start leaves the compact mark"
     );
     Ok(())
 }

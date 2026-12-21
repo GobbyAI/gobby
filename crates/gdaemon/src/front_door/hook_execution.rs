@@ -93,8 +93,7 @@ pub type CodexObservationsFactory = dyn Fn(EpochScope, Uuid, Option<&SessionRow>
 pub struct CodexObservationsPort(pub Arc<CodexObservationsFactory>);
 
 /// The production factory. It trusts only Codex's sessions directory under the OS `home`
-/// (Python's `CODEX_SESSIONS_DIR`, codex_impl/client.py:35); without a home it observes
-/// nothing.
+/// (Python's `CODEX_SESSIONS_DIR`, codex_impl/client.py:35); without a home it observes nothing.
 pub fn session_codex_observations(home: Option<&Path>) -> CodexObservationsPort {
     let trusted: Vec<PathBuf> = home
         .map(|home| home.join(".codex/sessions"))
@@ -424,6 +423,7 @@ impl HookExecution {
             codex,
             hub,
             row: codex_row,
+            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref()),
         });
         let empty = AdapterOutcome {
             response: Map::new(),

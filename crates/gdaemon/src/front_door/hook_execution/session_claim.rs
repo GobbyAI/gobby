@@ -197,6 +197,11 @@ pub(super) fn settles(live: bool, evaluated: bool, response: &Map<String, Value>
 }
 
 impl ProvenClaim {
+    /// The CLI proven to own the hook's session.
+    pub(super) fn owner(&self) -> ProvenCli {
+        self.owner
+    }
+
     /// Pins the owner and mints its session's credential. A missing signing key skips only the
     /// credential, and a failure costs the hook nothing else.
     pub(super) async fn settle(&self, pool: &Pool, home: &Path) -> Option<SessionCredential> {

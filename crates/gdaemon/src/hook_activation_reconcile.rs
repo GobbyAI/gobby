@@ -12,6 +12,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gobby_agents::activation::ActivationError;
 use gobby_agents::step_instances::{StepInstanceState, step_instance_state};
@@ -127,11 +128,14 @@ pub enum SessionStartActivation {
     Unbound,
 }
 
-/// The session-start agent activation (Agents 1, #26229). The owner derives the identity.
+/// The session-start agent activation (Agents 1, #26229). The owner derives the identity. Its
+/// step-lock wait ends by `deadline`, the reconcile's own, and a dropped activation closes its
+/// connection.
 pub trait DefaultAgentActivation: Send + Sync {
     fn activate(
         &self,
         start: VerifiedSessionStart,
+        deadline: tokio::time::Instant,
     ) -> BoxFut<'_, Result<SessionStartActivation, ActivationError>>;
 }
 
@@ -205,13 +209,19 @@ impl ActivationReconcile {
     /// A hook with no machine scope or no project is refused before any read: the authenticated
     /// identity of an unscoped caller is the caller's to supply as a scope. So is an event the
     /// reconcile does not run before (hook_manager.py:586, :628).
+    ///
+    /// Both step-lock transactions end their lock waits by `deadline` and are armed from their
+    /// checkout: one dropped mid-wait closes its connection instead of returning it to the pool
+    /// with a backend still queued on the lock.
     pub async fn reconcile_body(
         &self,
         event: &HookEvent,
         session_id: Uuid,
         project: Option<Uuid>,
         hook_scope: Option<EpochScope>,
+        deadline: Instant,
     ) -> Result<ReconcileOutcome, DriverError> {
+        let deadline = tokio::time::Instant::from_std(deadline);
         if !matches!(
             event.event_type,
             HookEventType::SessionStart | HookEventType::BeforeAgent | HookEventType::BeforeTool
@@ -284,7 +294,7 @@ impl ActivationReconcile {
                     machine_id: scope.machine,
                     source: event.source,
                 };
-                match self.agents.activate(start).await {
+                match self.agents.activate(start, deadline).await {
                     Ok(SessionStartActivation::Applied) => {
                         settled = true;
                         (session, variables) = match self.admit(scope).await? {
@@ -301,7 +311,9 @@ impl ActivationReconcile {
                     // no identity fallback and no markers.
                     Ok(SessionStartActivation::Held) | Err(_) => {
                         if !activation_missing.is_empty() {
-                            return self.finish(scope, missing, Repair::Baseline).await;
+                            return self
+                                .finish(scope, missing, Repair::Baseline, deadline)
+                                .await;
                         }
                     }
                 }
@@ -312,17 +324,21 @@ impl ActivationReconcile {
             let lock = StepInstanceMutation::new(session_id);
             let recovered = self
                 .pool
-                .fenced_transaction(Some(&lock), async |txn| -> Result<_, BodyError> {
-                    let locked = match admit_row(txn, scope, Guard::Shared).await? {
-                        Ok(locked) => locked,
-                        Err(reason) => return Ok(Err(reason)),
-                    };
-                    let project_id = Some(locked.project_id);
-                    recover_step_instance_in(txn, session_id, project_id, &variables)
-                        .await
-                        .map(Ok)
-                        .map_err(|_| BodyError::Storage)
-                })
+                .fenced_transaction_until(
+                    deadline,
+                    Some(&lock),
+                    async |txn| -> Result<_, BodyError> {
+                        let locked = match admit_row(txn, scope, Guard::Shared).await? {
+                            Ok(locked) => locked,
+                            Err(reason) => return Ok(Err(reason)),
+                        };
+                        let project_id = Some(locked.project_id);
+                        recover_step_instance_in(txn, session_id, project_id, &variables)
+                            .await
+                            .map(Ok)
+                            .map_err(|_| BodyError::Storage)
+                    },
+                )
                 .await
                 .map_err(BodyError::driver)?;
             match recovered {
@@ -341,6 +357,7 @@ impl ActivationReconcile {
                 confirmed_absent,
                 settled,
             },
+            deadline,
         )
         .await
     }
@@ -415,11 +432,12 @@ impl ActivationReconcile {
         scope: Scope,
         mut missing: Vec<&'static str>,
         repair: Repair,
+        deadline: tokio::time::Instant,
     ) -> Result<ReconcileOutcome, DriverError> {
         let lock = StepInstanceMutation::new(scope.session_id);
         let written = self
             .pool
-            .fenced_transaction(Some(&lock), async |txn| -> Result<_, BodyError> {
+            .fenced_transaction_until(deadline, Some(&lock), async |txn| -> Result<_, BodyError> {
                 txn.acquire_lock(&SessionVariableMutation {
                     session_id: scope.session_id,
                 })
@@ -513,6 +531,7 @@ impl SessionActivation for ActivationReconcile {
         session_id: Uuid,
         project: Option<Uuid>,
         hook_scope: Option<EpochScope>,
+        deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             // A pool that was never armed refuses before any step writes.
@@ -522,10 +541,10 @@ impl SessionActivation for ActivationReconcile {
                 .map_err(|_| DriverError::SeamUnavailable)?;
             let first = self
                 .first
-                .reconcile(event, session_id, project, hook_scope)
+                .reconcile(event, session_id, project, hook_scope, deadline)
                 .await;
             let body = self
-                .reconcile_body(event, session_id, project, hook_scope)
+                .reconcile_body(event, session_id, project, hook_scope, deadline)
                 .await;
             first.and(body.map(|_| ()))
         })

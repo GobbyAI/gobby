@@ -77,6 +77,16 @@ pub enum SessionStartWrite<'a> {
     },
 }
 
+/// What a lifecycle write did.
+#[derive(Debug, Eq, PartialEq)]
+pub enum StartWrite {
+    Row(Uuid),
+    /// The write found no row to answer with.
+    Unavailable,
+    /// The owner refused the write with its own text.
+    Refused(String),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TerminalBinding {
     Settled,
@@ -95,6 +105,10 @@ pub enum LifecycleEffect {
     ExpireStaleTerminal,
     RecordClearSubmit,
     RegisterTranscript,
+    /// Expire the parent a registration names (flow.py:418-425).
+    ExpireRegisteredParent,
+    /// Record the provider's own session id on the spawned run (flow.py:617-618).
+    RecordRunNativeSession,
 }
 
 pub trait StartLifecyclePorts: Sync {
@@ -111,7 +125,7 @@ pub trait StartLifecyclePorts: Sync {
         scope: &'a LifecycleScope,
         write: SessionStartWrite<'a>,
         transcript: Option<&'a str>,
-    ) -> BoxFut<'a, Result<Option<Uuid>, HandlerError>>;
+    ) -> BoxFut<'a, Result<StartWrite, HandlerError>>;
 
     fn read<'a>(&'a self, id: Uuid) -> BoxFut<'a, Result<Option<LifecycleRow>, HandlerError>>;
 
@@ -199,6 +213,10 @@ pub async fn materialize_session_start(
         predecessor.as_ref(),
         pre_created,
     ) else {
+        // Python rebinds any resolved resume row and refuses one it cannot (handoff.py:248).
+        if let (false, StartMode::Resume, Some(row)) = (pre_created, &mode, &selected) {
+            return Ok(ineligible_resume(row));
+        }
         return Ok(refuse("SessionStart identity is unverified"));
     };
     let external = external.to_owned();
@@ -211,10 +229,7 @@ pub async fn materialize_session_start(
     // Python's texts when the write returns no row: a rebind that finds the row ineligible
     // (handoff.py:248) and a compact start left without a session id (flow.py:412-416).
     let absent = match &write {
-        SessionStartWrite::Resume(row) => Some(MaterializedStart::Refuse(format!(
-            "Session {} is ineligible for explicit resume",
-            row.id
-        ))),
+        SessionStartWrite::Resume(row) => Some(ineligible_resume(row)),
         SessionStartWrite::Refresh(_) => Some(refuse("SessionStart verified row is unavailable")),
         SessionStartWrite::Compact { .. } => {
             Some(refuse("Compact reactivation did not return a session ID."))
@@ -227,11 +242,13 @@ pub async fn materialize_session_start(
     let transcript = ports
         .derive_transcript(event, transcript_row, &external)
         .await?;
-    let Some(id) = ports
+    let id = match ports
         .write(event, scope, write, transcript.as_deref())
         .await?
-    else {
-        return Ok(absent.unwrap_or(MaterializedStart::WithoutRow));
+    {
+        StartWrite::Row(id) => id,
+        StartWrite::Unavailable => return Ok(absent.unwrap_or(MaterializedStart::WithoutRow)),
+        StartWrite::Refused(reason) => return Ok(MaterializedStart::Refuse(reason)),
     };
     if target.is_some_and(|target| target != id)
         || predecessor.as_ref().is_some_and(|row| row.id == id)
@@ -251,6 +268,12 @@ pub async fn materialize_session_start(
         || row.identity.status.as_deref() != Some("active")
     {
         return Ok(refuse("SessionStart materialized row changed"));
+    }
+    // flow.py:418-425: a start written under a named parent expires that parent.
+    if !pre_created && mode != StartMode::Compact && row.parent_id.is_some() {
+        ports
+            .effect(event, &row, LifecycleEffect::ExpireRegisteredParent)
+            .await?;
     }
 
     if row.transcript_path != transcript {
@@ -288,6 +311,13 @@ fn owns_row(row: &StartRow, machine: Uuid, project: Uuid, source: SessionSource)
 
 fn refuse(reason: &'static str) -> MaterializedStart {
     MaterializedStart::Refuse(reason.into())
+}
+
+fn ineligible_resume(row: &StartRow) -> MaterializedStart {
+    MaterializedStart::Refuse(format!(
+        "Session {} is ineligible for explicit resume",
+        row.id
+    ))
 }
 
 fn select_write<'a>(
@@ -376,6 +406,9 @@ async fn activate_precreated(
     let binding = ports.bind_terminal(event, row, false).await?;
     expire_and_retry(event, row, binding, ports).await?;
     register_transcript(event, row, ports).await;
+    if row.agent_run_id.is_some() {
+        best_effort(event, row, RecordRunNativeSession, ports).await;
+    }
     best_effort(event, row, PrepareIndex, ports).await;
     for effect in [BindWorkspace, RestoreFoundWorkGate, SeedParentTurn] {
         best_effort(event, row, effect, ports).await;

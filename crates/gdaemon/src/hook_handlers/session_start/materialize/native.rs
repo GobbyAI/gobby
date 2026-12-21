@@ -5,18 +5,20 @@ use std::path::Path;
 use gobby_agents::session_start_activation::{
     VerifiedSessionStartActivation, reconcile_bound_session_start_activation,
 };
+use gobby_agents::spawn_resume_metadata::record_provider_native_session;
 use gobby_core::{domain_error::DomainError, postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::clear_lineage::{
     ClearSuccessorClaims, VerifiedClearSuccessor, bind_verified_clear_successor,
 };
+use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::{
     hook_rows::{
         HookLaunchBinding, HookLaunchRowKind, HookMutationScope, HookRegistration, HookRows,
         HookStartRefresh, RegistrationParent, StartRefreshKind,
         resume::HookResumeRebind,
-        start_refresh::{HookStartTarget, StartFact},
+        start_refresh::{CompactRefresh, HookStartTarget, StartFact},
     },
     processor::Processor,
     transcripts::paths::{TranscriptFolders, find_deferred_hook_transcript},
@@ -28,8 +30,8 @@ use uuid::Uuid;
 
 use super::{
     LifecycleEffect, LifecycleRow, LifecycleScope, MaterializedStart, SessionStartWrite,
-    StartLifecyclePorts, StartRow, StartRowKind, TerminalBinding, current_terminal_context,
-    materialize_session_start,
+    StartLifecyclePorts, StartRow, StartRowKind, StartWrite, TerminalBinding,
+    current_terminal_context, materialize_session_start,
 };
 use crate::agent_workspaces::AgentWorkspaceBinding;
 use crate::hook_handlers::{
@@ -154,6 +156,17 @@ pub async fn materialize_native_session_start(
             "SessionStart has no local lifecycle authority".into(),
         ));
     }
+    // Admission strips an inherited launch from a fresh start's event (strip_inherited_launch),
+    // so the registration follows the event as admitted, never the payload as delivered.
+    if !event.data.contains_key("parent_session_id") {
+        input.registration.parent = RegistrationParent::Infer;
+    }
+    if !event.data.contains_key("workflow_name") {
+        input.registration.workflow_name = None;
+    }
+    if !event.data.contains_key("agent_depth") {
+        input.registration.agent_depth = 0;
+    }
     if matches!(
         &admission,
         StartDisposition::Materialize {
@@ -203,8 +216,8 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
         scope: &'a LifecycleScope,
         write: SessionStartWrite<'a>,
         transcript: Option<&'a str>,
-    ) -> BoxFut<'a, Result<Option<Uuid>, HandlerError>> {
-        Box::pin(self.rows.write(
+    ) -> BoxFut<'a, Result<StartWrite, HandlerError>> {
+        Box::pin(self.rows.start_write(
             event,
             scope,
             write,
@@ -284,6 +297,46 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
                         .map_err(|_| unavailable());
                 }
                 ExpireStaleTerminal => return Err(unavailable()),
+                ExpireRegisteredParent => {
+                    let RegistrationParent::Explicit(Some(parent)) =
+                        &self.input.registration.parent
+                    else {
+                        return Ok(());
+                    };
+                    if *parent == identity.id {
+                        return Ok(());
+                    }
+                    // Only a parent of the admitted machine and project is expired; a failure
+                    // keeps the answer (flow.py:426-427).
+                    let scope = mutation_scope(self.scope.machine, self.scope.project);
+                    if let Err(error) = self
+                        .rows
+                        .rows
+                        .expire_registered_parent(*parent, scope)
+                        .await
+                    {
+                        tracing::warn!(?error, "Failed to mark parent session as expired");
+                    }
+                    return Ok(());
+                }
+                RecordRunNativeSession => {
+                    let Some(run) = row.agent_run_id else {
+                        return Ok(());
+                    };
+                    // A database error is logged and the start continues (flow.py:744).
+                    if let Err(error) = record_provider_native_session(
+                        self.rows.pool,
+                        run,
+                        self.scope.machine,
+                        identity.id,
+                        &identity.external_id,
+                    )
+                    .await
+                    {
+                        tracing::debug!(?error, "Failed to record provider native session id");
+                    }
+                    return Ok(());
+                }
             };
             self.rows
                 .rows
@@ -292,6 +345,43 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
                 .map_err(|_| unavailable())
         })
     }
+}
+
+fn lifecycle_row(mut row: SessionRow) -> Option<LifecycleRow> {
+    let parent_id = row.parent_session_id;
+    let agent_run_id = row.agent_run_id;
+    let transcript_path = row.transcript_path.take();
+    let terminal_context = row.terminal_context.take().and_then(|value| match value {
+        Value::Object(context) => Some(context),
+        _ => None,
+    });
+    Some(LifecycleRow {
+        identity: start_row(row)?,
+        parent_id,
+        agent_run_id,
+        transcript_path,
+        terminal_context,
+    })
+}
+
+/// The terminal effects a deferred start owes its session on the first work prompt, in
+/// Python's order (materialize.py:232-236, :272-284): the initial bind with the delivery's
+/// terminal context, the context-reuse expiry of the session the same CLI ran before, then the
+/// bind retry that expiry frees. A row that is not a start row has no terminal to settle.
+pub async fn settle_deferred_terminal(
+    terminal: &dyn StartTerminalEffects,
+    event: &HookEvent,
+    session: SessionRow,
+) -> Result<(), HandlerError> {
+    let Some(row) = lifecycle_row(session) else {
+        return Ok(());
+    };
+    let binding = bind_terminal(terminal, event, &row, false).await?;
+    expire_terminal(terminal, event, &row, binding).await?;
+    if binding == TerminalBinding::RetryAfterExpiry {
+        bind_terminal(terminal, event, &row, true).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn bind_terminal(
@@ -389,22 +479,7 @@ impl NativeStartRows<'_> {
 
     pub async fn read(&self, id: Uuid) -> Result<Option<LifecycleRow>, HandlerError> {
         let row = self.rows.get(id).await.map_err(|_| unavailable())?;
-        Ok(row.and_then(|mut row| {
-            let parent_id = row.parent_session_id;
-            let agent_run_id = row.agent_run_id;
-            let transcript_path = row.transcript_path.take();
-            let terminal_context = row.terminal_context.take().and_then(|value| match value {
-                Value::Object(context) => Some(context),
-                _ => None,
-            });
-            Some(LifecycleRow {
-                identity: start_row(row)?,
-                parent_id,
-                agent_run_id,
-                transcript_path,
-                terminal_context,
-            })
-        }))
+        Ok(row.and_then(lifecycle_row))
     }
 
     pub async fn derive_transcript(
@@ -468,6 +543,7 @@ impl NativeStartRows<'_> {
         .map_err(|_| unavailable())
     }
 
+    /// The row a write answers with, when it answers with one.
     pub async fn write(
         &self,
         event: &HookEvent,
@@ -476,6 +552,24 @@ impl NativeStartRows<'_> {
         transcript: Option<&str>,
         registration: HookRegistration<'_>,
     ) -> Result<Option<Uuid>, HandlerError> {
+        let written = self
+            .start_write(event, scope, request, transcript, registration)
+            .await?;
+        Ok(match written {
+            StartWrite::Row(id) => Some(id),
+            StartWrite::Unavailable | StartWrite::Refused(_) => None,
+        })
+    }
+
+    pub async fn start_write(
+        &self,
+        event: &HookEvent,
+        scope: &LifecycleScope,
+        request: SessionStartWrite<'_>,
+        transcript: Option<&str>,
+        registration: HookRegistration<'_>,
+    ) -> Result<StartWrite, HandlerError> {
+        let answer = |id: Option<Uuid>| id.map_or(StartWrite::Unavailable, StartWrite::Row);
         if event.event_type != HookEventType::SessionStart
             || event
                 .machine_id
@@ -483,11 +577,11 @@ impl NativeStartRows<'_> {
                 .and_then(|id| Uuid::parse_str(id).ok())
                 != Some(scope.machine)
         {
-            return Ok(None);
+            return Ok(StartWrite::Unavailable);
         }
         let observed = event.session_id.trim();
         if observed.is_empty() {
-            return Ok(None);
+            return Ok(StartWrite::Unavailable);
         }
         let source = event.source.as_str();
         match request {
@@ -502,10 +596,11 @@ impl NativeStartRows<'_> {
                     ..registration
                 })
                 .await
+                .map(answer)
                 .map_err(|_| unavailable()),
             SessionStartWrite::Refresh(row) => {
                 if scope.verified_precreated != Some(row.id) || row.source != event.source {
-                    return Ok(None);
+                    return Ok(StartWrite::Unavailable);
                 }
                 let scope = mutation_scope(scope.machine, row.project_id);
                 let external = observed;
@@ -525,25 +620,30 @@ impl NativeStartRows<'_> {
                     .await
                     .map_err(|_| unavailable())?
                 {
-                    return Ok(None);
+                    return Ok(StartWrite::Unavailable);
                 }
-                self.refresh(
-                    row,
-                    scope,
-                    external,
-                    transcript,
-                    StartRefreshKind::PreCreated {
-                        terminal_context: registration.terminal_context,
-                    },
-                )
-                .await
+                self.rows
+                    .refresh_session_start(HookStartRefresh {
+                        target: HookStartTarget {
+                            scope,
+                            external_id: external,
+                            ..start_target(row)
+                        },
+                        accepted_transcript_path: transcript,
+                        kind: StartRefreshKind::PreCreated {
+                            terminal_context: registration.terminal_context,
+                        },
+                    })
+                    .await
+                    .map(|row| answer(row.map(|row| row.id)))
+                    .map_err(|_| unavailable())
             }
             SessionStartWrite::Resume(row) => {
                 let Some(resume) = scope
                     .verified_resume
                     .filter(|resume| resume.session_id == row.id && row.source == event.source)
                 else {
-                    return Ok(None);
+                    return Ok(StartWrite::Unavailable);
                 };
                 self.rows
                     .rebind_resumed_terminal(HookResumeRebind {
@@ -560,7 +660,7 @@ impl NativeStartRows<'_> {
                         sandbox_enabled: registration.sandbox_enabled,
                     })
                     .await
-                    .map(|row| row.map(|row| row.id))
+                    .map(|row| answer(row.map(|row| row.id)))
                     .map_err(|_| unavailable())
             }
             SessionStartWrite::Compact {
@@ -574,14 +674,16 @@ impl NativeStartRows<'_> {
                         && row.source == event.source
                         && row.kind == StartRowKind::Terminal
                 }) else {
-                    return Ok(None);
+                    return Ok(StartWrite::Unavailable);
                 };
                 let scope = mutation_scope(scope.machine, scope.project);
                 if let Some(rotated) = rotated_external_id {
                     if rotated != observed {
-                        return Ok(None);
+                        return Ok(StartWrite::Unavailable);
                     }
-                    return droid_compact_start(
+                    // An unsettled rotation reaches Python's reconcile with a rebind, which
+                    // fails with its default text (flow.py:328-347).
+                    let settled = droid_compact_start(
                         event,
                         DroidCompactStart {
                             scope,
@@ -594,43 +696,50 @@ impl NativeStartRows<'_> {
                         self.pool,
                         self.rows,
                     )
-                    .await
-                    .map(|settled| settled.then_some(row.id));
+                    .await?;
+                    return Ok(if settled {
+                        StartWrite::Row(row.id)
+                    } else {
+                        compact_refused(&CompactRefresh::Unreconciled, row.id)
+                    });
                 }
-                self.refresh(
-                    row,
+                let target = HookStartTarget {
                     scope,
-                    &row.external_id,
-                    transcript,
-                    StartRefreshKind::CanonicalCompact,
-                )
-                .await
+                    ..start_target(row)
+                };
+                let refreshed = self
+                    .rows
+                    .refresh_compact_start(target, transcript)
+                    .await
+                    .map_err(|_| unavailable())?;
+                Ok(match refreshed {
+                    CompactRefresh::Activated(activated) => StartWrite::Row(activated.id),
+                    refused => compact_refused(&refused, row.id),
+                })
             }
         }
     }
+}
 
-    async fn refresh(
-        &self,
-        row: &StartRow,
-        scope: HookMutationScope,
-        external_id: &str,
-        transcript: Option<&str>,
-        kind: StartRefreshKind<'_>,
-    ) -> Result<Option<Uuid>, HandlerError> {
-        self.rows
-            .refresh_session_start(HookStartRefresh {
-                target: HookStartTarget {
-                    scope,
-                    external_id,
-                    ..start_target(row)
-                },
-                accepted_transcript_path: transcript,
-                kind,
-            })
-            .await
-            .map(|row| row.map(|row| row.id))
-            .map_err(|_| unavailable())
-    }
+/// Python's compact refusal, `"{error_code}: {error}"` (flow.py:344-347,
+/// session_activity.py:103-158).
+fn compact_refused(refusal: &CompactRefresh, session: Uuid) -> StartWrite {
+    StartWrite::Refused(match refusal {
+        CompactRefresh::NotFound => {
+            format!("session_not_found: Compact session {session} was not found.")
+        }
+        CompactRefresh::Deleted => {
+            format!("session_deleted: Compact session {session} is deleted.")
+        }
+        CompactRefresh::Conflict => "compact_identity_conflict: Compact session identity \
+            conflicts with populated or retained terminal rows."
+            .to_owned(),
+        CompactRefresh::Activated(_) | CompactRefresh::Unreconciled => {
+            "compact_identity_reconciliation_failed: Compact session activity reconciliation \
+             failed."
+                .to_owned()
+        }
+    })
 }
 
 fn mutation_scope(machine_id: Uuid, project_id: Uuid) -> HookMutationScope {

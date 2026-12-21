@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gobby_core::admission::VerifiedSocketPeer;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
@@ -18,6 +19,7 @@ use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::status_sink_from;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
+use gobby_terminals::WorkspaceRead;
 use gobby_workflows::engine::driver::RuleDriver;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
@@ -29,7 +31,7 @@ use crate::agent_workspaces::AgentWorkspaceBinding;
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_clear_seat::HubClearSeat;
 use crate::hook_deferred_activation::{
-    AgentInstructions, HubDeferredMaterialization, HubMaterializedActivation,
+    AgentInstructions, CallerTerminal, HubDeferredMaterialization, HubMaterializedActivation,
     HubTranscriptRederive, StartupClaimCommit,
 };
 use crate::hook_handlers::composer::start_authority::{
@@ -54,6 +56,9 @@ pub struct StartLane {
     user_home: PathBuf,
     config: watch::Receiver<ConfigEpoch>,
     workspaces: PathBuf,
+    /// The reader a rebind announces its cleared pane label through; without one it announces
+    /// nothing.
+    labels: Option<Arc<WorkspaceRead>>,
 }
 
 /// One admitted delivery's inputs. Each comes from a verified source, never the payload,
@@ -155,12 +160,7 @@ impl StartLane {
                 };
                 authority = authority.prove_local_cli(&self.pool, caller, clear).await?;
             }
-            let store = NativeTerminalStore::new(
-                Arc::clone(&self.pool),
-                self.hub,
-                input.status.clone(),
-                input.turns,
-            );
+            let store = self.terminal_store(input.status.clone(), input.turns);
             let terminal = TerminalOwner::new(store, authority.cli());
             Ok(StartAdmissionParts {
                 scope: input.scope,
@@ -186,6 +186,26 @@ impl StartLane {
     fn workspace(&self) -> AgentWorkspaceBinding {
         AgentWorkspaceBinding::new(self.workspaces.clone())
     }
+
+    /// The store a start's terminal binds and expiries write through, announcing this lane's
+    /// cleared pane labels.
+    fn terminal_store(
+        &self,
+        status: StatusSink,
+        turns: Arc<dyn TurnComposer>,
+    ) -> NativeTerminalStore {
+        let store = NativeTerminalStore::new(Arc::clone(&self.pool), self.hub, status, turns);
+        match &self.labels {
+            Some(labels) => store.announcing_labels(Arc::clone(labels)),
+            None => store,
+        }
+    }
+
+    /// Announce the pane labels this lane's rebinds clear through `labels`.
+    pub(super) fn announcing_labels(mut self, labels: Arc<WorkspaceRead>) -> Self {
+        self.labels = Some(labels);
+        self
+    }
 }
 
 /// The start lane over the hub pool, the configured transcript folders and the agent
@@ -197,27 +217,40 @@ pub(super) fn bind(handles: &LaneHandles) -> StartLane {
         user_home: handles.user_home.clone(),
         config: handles.config.clone(),
         workspaces: handles.home.join("agents_workspaces"),
+        labels: None,
     }
 }
 
 /// The hub's deferred startup for one delivery, with that delivery's help routing and the
 /// configured transcript folders. The door runs it only through
 /// [`HubDeferredMaterialization::for_delivery`], so `rules` never drives its startup there.
+/// The session's terminal is settled through `start`'s store and the delivery's peer, as a
+/// start settles it.
 pub(super) fn deferred_startup(
     handles: &LaneHandles,
-    rules: Arc<dyn RuleDriver>,
-    tools: Arc<dyn RegisteredTools>,
+    start: &StartLane,
+    delivery: DeferredDelivery,
     webhooks: Arc<dyn Webhooks>,
-    help: Arc<dyn HelpRouting + Send + Sync>,
     agent_instructions: Arc<dyn AgentInstructions>,
     startup_claim: Arc<dyn StartupClaimCommit>,
+    turns: Arc<dyn TurnComposer>,
 ) -> HubDeferredMaterialization {
+    let DeferredDelivery {
+        rules,
+        tools,
+        help,
+        peer,
+    } = delivery;
     let status = status_sink_from(
         Arc::clone(&handles.publisher),
         Some(Arc::clone(&handles.status)),
         Some(Arc::clone(&handles.activity)),
     );
     let folders = TranscriptFolders::new(&handles.user_home, Some(&handles.config.borrow()));
+    let terminal = CallerTerminal {
+        store: start.terminal_store(Arc::clone(&status), turns),
+        peer,
+    };
     HubDeferredMaterialization {
         pool: Arc::clone(&handles.pool),
         status: Arc::clone(&status),
@@ -226,11 +259,14 @@ pub(super) fn deferred_startup(
         tools,
         webhooks,
         help,
-        body: Arc::new(HubMaterializedActivation::new(
-            Arc::clone(&handles.pool),
-            AgentWorkspaceBinding::new(handles.home.join("agents_workspaces")),
-            handles.hub,
-        )),
+        body: Arc::new(
+            HubMaterializedActivation::new(
+                Arc::clone(&handles.pool),
+                AgentWorkspaceBinding::new(handles.home.join("agents_workspaces")),
+                handles.hub,
+            )
+            .with_caller_terminal(terminal),
+        ),
         transcript: Arc::new(HubTranscriptRederive::new(
             Arc::clone(&handles.pool),
             status,
@@ -240,4 +276,13 @@ pub(super) fn deferred_startup(
         agent_instructions,
         startup_claim,
     }
+}
+
+/// One delivery's own inputs to its deferred startup.
+pub(super) struct DeferredDelivery {
+    pub rules: Arc<dyn RuleDriver>,
+    pub tools: Arc<dyn RegisteredTools>,
+    pub help: Arc<dyn HelpRouting + Send + Sync>,
+    /// A local delivery's verified socket peer, whose live CLI alone proves its terminal.
+    pub peer: Option<VerifiedSocketPeer>,
 }

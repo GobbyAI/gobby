@@ -892,3 +892,38 @@ fn terminate_terminal_reports_worker_exit_refusal_and_failure() -> Result<()> {
     }
     Ok(())
 }
+
+/// Unbound, the terminal tools' transcripts are none, and a capture refuses them as it refuses
+/// an absent source. Only the first bind takes.
+#[test]
+fn terminal_transcripts_refuse_unbound_and_bind_once() -> Result<()> {
+    let holder = super::TerminalTranscripts::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let stored = super::transcript::Stored {
+        machine: Uuid::from_u128(1),
+        source: "codex",
+        path: Some("/absent/transcript.jsonl"),
+    };
+    let unbound = runtime.block_on(super::transcript::capture(
+        Some(stored),
+        10,
+        holder.current(),
+    ));
+    assert_eq!(unbound, Err("transcript_not_found".to_owned()));
+    let bound = |hub: u128| -> HubTranscriptsSource {
+        let transcripts = HubTranscripts {
+            hub: Uuid::from_u128(hub),
+            folders: TranscriptFolders::new(Path::new("/absent"), None),
+        };
+        Arc::new(move || Some(transcripts.clone()))
+    };
+    holder.bind(bound(1));
+    holder.bind(bound(2));
+    assert_eq!(
+        holder.current().map(|transcripts| transcripts.hub),
+        Some(Uuid::from_u128(1))
+    );
+    Ok(())
+}

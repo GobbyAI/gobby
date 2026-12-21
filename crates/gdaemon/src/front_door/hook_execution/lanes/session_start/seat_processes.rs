@@ -131,10 +131,7 @@ fn codex_processes(
             codex_parent,
         });
     }
-    if found.is_empty() {
-        return Ok(found);
-    }
-    Err("the seat capture is unbound")
+    Ok(found)
 }
 
 #[cfg(test)]
