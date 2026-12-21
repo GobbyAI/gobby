@@ -425,9 +425,21 @@ impl Rig {
         sequence: i32,
         status: &str,
     ) -> Result<()> {
+        self.seed_session_in_project(session, sequence, status, None)
+            .await
+    }
+
+    pub(super) async fn seed_session_in_project(
+        &self,
+        session: Uuid,
+        sequence: i32,
+        status: &str,
+        project_name: Option<&str>,
+    ) -> Result<()> {
         let connection = self.pool.get().await?;
         let owner = Uuid::new_v4();
         let project = Uuid::new_v4();
+        let project_id = project.to_string();
         connection.execute(
             "INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'Fixture', 'x')",
             &[&owner, &format!("{owner}@fixture.test")],
@@ -442,7 +454,7 @@ impl Rig {
         connection
             .execute(
                 "INSERT INTO projects (id, name) VALUES ($1, $2)",
-                &[&project, &project.to_string()],
+                &[&project, &project_name.unwrap_or(&project_id)],
             )
             .await?;
         connection.execute(

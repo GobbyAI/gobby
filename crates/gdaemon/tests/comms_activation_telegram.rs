@@ -365,7 +365,8 @@ async fn decision_publisher_preserves_live_channel_and_sender_label() -> Result<
     let mut disabled = channel("a2-disabled", "telegram");
     disabled.enabled = false;
     let session = Uuid::new_v4();
-    rig.seed_session(session, 20, "active").await?;
+    rig.seed_session_in_project(session, 20, "active", Some("label-responder"))
+        .await?;
     rig.seed_channel(&selected).await?;
     rig.seed_channel(&disabled).await?;
     rig.activation.runtime().activate(&selected).await?;
@@ -386,7 +387,7 @@ async fn decision_publisher_preserves_live_channel_and_sender_label() -> Result<
             .sender_label(&selected, Some(session))
             .await?
             .as_deref(),
-        Some("Responder (#20)")
+        Some("Responder (label-responder#20)")
     );
     assert_eq!(
         publisher.sender_label(&selected, None).await?.as_deref(),

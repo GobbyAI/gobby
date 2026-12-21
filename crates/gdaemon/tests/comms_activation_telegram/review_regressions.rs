@@ -301,7 +301,8 @@ async fn named_seat_sender_label_uses_definition_display_name() -> Result<()> {
     let channel = channel("a2-named-seat-label", "telegram");
     let session = Uuid::new_v4();
     rig.seed_channel(&channel).await?;
-    rig.seed_session(session, 35, "active").await?;
+    rig.seed_session_in_project(session, 35, "active", Some("label-named-seat"))
+        .await?;
     let connection = rig.pool.get().await?;
     connection
         .execute(
@@ -322,7 +323,7 @@ async fn named_seat_sender_label_uses_definition_display_name() -> Result<()> {
         .activation
         .decision_publisher()
         .context("named seat must resolve its configured display label")?;
-    let expected = format!("{} (#35)", "Fieldnote ".repeat(8));
+    let expected = format!("{} (label-named-seat#35)", "Fieldnote ".repeat(8));
     assert_eq!(
         publisher
             .sender_label(&channel, Some(session))
@@ -343,7 +344,46 @@ async fn named_seat_sender_label_uses_definition_display_name() -> Result<()> {
             .sender_label(&channel, Some(session))
             .await?
             .as_deref(),
-        Some("Codex (#35)")
+        Some("Codex (label-named-seat#35)")
+    );
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn padded_default_sender_label_uses_definition_display_name() -> Result<()> {
+    let adapter: Arc<dyn ChannelAdapter> = Arc::new(Adapter::default());
+    let rig = Rig::new([adapter])?;
+    let channel = channel("a2-padded-default-label", "telegram");
+    let session = Uuid::new_v4();
+    rig.seed_channel(&channel).await?;
+    rig.seed_session_in_project(session, 36, "active", Some("label-padded-default"))
+        .await?;
+    let connection = rig.pool.get().await?;
+    connection
+        .execute(
+            "UPDATE sessions SET source = 'codex' WHERE id = $1",
+            &[&session],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+            &[&session, &json!({"_agent_type": " default "})],
+        )
+        .await?;
+    drop(connection);
+    rig.activation.runtime().activate(&channel).await?;
+    let publisher = rig
+        .activation
+        .decision_publisher()
+        .expect("padded default seat must resolve its definition display label");
+    assert_eq!(
+        publisher
+            .sender_label(&channel, Some(session))
+            .await?
+            .as_deref(),
+        Some("Default (label-padded-default#36)")
     );
     rig.activation.runtime().stop().await;
     Ok(())
