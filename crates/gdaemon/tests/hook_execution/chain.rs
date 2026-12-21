@@ -64,6 +64,8 @@ use crate::hooks_ingress::{
 
 #[path = "chain/after_dispatch.rs"]
 mod after_dispatch;
+#[path = "chain/shared_worker.rs"]
+mod shared_worker;
 
 /// Python's T1 refusal head (src/gobby/hooks/event_handlers/_tool.py:76-81).
 const T1_HEAD: &str = "Shell command blocked before execution: Gobby cannot prove its working \
