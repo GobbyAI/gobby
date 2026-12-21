@@ -1059,7 +1059,11 @@ async fn fallback_uses_scoped_reads_and_real_attach_admission() -> Result<()> {
         .operator_io()
         .expect("operator fallback port is composed");
     let definition = "attachment-successor-fixture";
-    let body = json!({"capabilities": ["auto_attach_operator_conversations"]});
+    let body = json!({
+        "capabilities": ["auto_attach_operator_conversations"],
+        "surfaces": [],
+        "workflows": {"rule_selectors": {}}
+    });
     let client = rig.pool.get().await?;
     client
         .execute(
