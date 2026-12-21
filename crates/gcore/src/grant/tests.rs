@@ -600,6 +600,7 @@ enum Step {
     Handshake { grant: Box<GrantBundle> },
     Config { revision: i64 },
     Reject { status: u16, body: String },
+    Delayed { delay: Duration, step: Box<Step> },
 }
 
 struct Scripted {
@@ -644,6 +645,11 @@ fn spawn_scripted(steps: Vec<Step>) -> Scripted {
     let requests = thread::spawn(move || {
         let mut captured = Vec::new();
         for step in steps {
+            // A delayed step answers only after its delay, as a daemon slowed by role DDL would.
+            let (delay, step) = match step {
+                Step::Delayed { delay, step } => (Some(delay), *step),
+                step => (None, step),
+            };
             let request = loop {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return captured;
@@ -696,7 +702,11 @@ fn spawn_scripted(steps: Vec<Step>) -> Scripted {
                             .to_string(),
                         ),
                         Step::Reject { status, body } => (*status, body.clone()),
+                        Step::Delayed { .. } => unreachable!("delays are unwrapped above"),
                     };
+                    if let Some(delay) = delay {
+                        thread::sleep(delay);
+                    }
                     let _ = write!(
                         stream,
                         "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1009,6 +1019,57 @@ fn stale_cached_schema_rehandshakes_when_reachable() {
     let _ = join(scripted);
     assert_eq!(acquired.source, GrantSource::Handshake);
     assert_eq!(acquired.bundle.schema_identity, expected_schema_identity());
+}
+
+#[test]
+fn rehandshake_waits_only_the_cached_handshake_bound() {
+    // With no caller deadline, the handshake wait comes from the project's cached runtime
+    // settings. A daemon slower than that bound is a timeout, not a long block.
+    let harness = Harness::new();
+    let mut cached = fixture_grant(PrincipalKind::Interactive);
+    cached.deployment.token = deployment_token(&harness.home);
+    cached = cached.with_checksum();
+    let settings = CachedSettings {
+        config_revision: cached.config_revision,
+        settings: [(
+            "runtime_handshake_timeout_seconds".to_string(),
+            "1".to_string(),
+        )]
+        .into_iter()
+        .collect(),
+    };
+    write_cache(&harness, &cached, Some(&settings));
+
+    let scripted = spawn_scripted(vec![
+        Step::Delayed {
+            delay: Duration::from_secs(2),
+            step: Box::new(Step::Challenge {
+                valid: true,
+                token: TOKEN.into(),
+            }),
+        },
+        Step::Handshake {
+            grant: Box::new(cached.clone()),
+        },
+        Step::Config {
+            revision: cached.config_revision,
+        },
+    ]);
+    write_binding_for(&harness, &scripted.url, &cached.deployment.token);
+    let mut request = harness.request(Some(scripted.url.clone()));
+    request.deadline = None;
+    let started = Instant::now();
+    let outcome = rehandshake(&request);
+    // The script thread is not joined: after a timeout it waits on an accept that never comes.
+    assert_eq!(
+        outcome.err(),
+        Some(GrantError::Timeout),
+        "a 1 s cached bound must time out a 2 s challenge"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the timeout must come from the 1 s bound, not the slow daemon"
+    );
 }
 
 #[test]

@@ -812,12 +812,13 @@ async fn serve_door(listener: TcpListener, door: &FrontDoor, sent: &Mutex<Vec<St
     }
 }
 
-/// What gmcp asks the daemon for its own use around a call: whether it is up, and the servers'
-/// and the tools' timeouts.
-const GMCP_OWN_REQUESTS: [&str; 3] = [
+/// What gmcp asks the daemon for its own use around a call: whether it is up, the servers'
+/// and the tools' timeouts, and its runtime config (read once, for the handshake bound).
+const GMCP_OWN_REQUESTS: [&str; 4] = [
     "GET /api/health",
     "GET /api/mcp/servers",
     "GET /api/mcp/bridge/tool-timeouts",
+    "GET /api/runtime/config",
 ];
 
 /// `requests`, each `METHOD target`, without [`GMCP_OWN_REQUESTS`]: every request made to answer

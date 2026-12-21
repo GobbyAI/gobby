@@ -25,6 +25,13 @@ fn fixture(text: &str) -> Result<Value> {
     serde_json::from_str(text).context("fixture is valid JSON")
 }
 
+/// The lookups gmcp makes for its own use around a first call: the runtime config, then the
+/// tool budgets.
+const GMCP_LOOKUPS: [&str; 2] = [
+    "GET /api/runtime/config",
+    "GET /api/mcp/bridge/tool-timeouts",
+];
+
 /// The launch probe precedes the per-call response sequence.
 fn start_daemon(mut responses: Vec<Response>) -> Result<StubDaemon> {
     responses.insert(0, Response::json(200, json!({"status": "healthy"})));
@@ -989,11 +996,12 @@ fn complete_route_argument_errors_retain_transport_values() -> Result<()> {
     // The daemon owns pre-dispatch validation; this stub is transport only.
     for field in ["arguments", "args"] {
         let raw = json!("{");
-        // start_daemon prepends launch health; call_tool also fetches its budgets.
-        let mut responses = vec![Response::json(
-            200,
-            json!({"success": true, "tool_timeouts": {}}),
-        )];
+        // start_daemon prepends launch health; call_tool also fetches the runtime config once,
+        // then its budgets.
+        let mut responses = vec![
+            Response::json(200, json!({"config_revision": 1, "settings": {}})),
+            Response::json(200, json!({"success": true, "tool_timeouts": {}})),
+        ];
         responses.extend(
             (0..8).map(|_| {
                 Response::json(200, json!({"success": false, "error": "fixture refusal"}))
@@ -1217,9 +1225,10 @@ fn padded_session_ids_are_refused_and_send_nothing() -> Result<()> {
         canonical(gmcp.call_tool("list_tools", arguments)?),
         local_refusal("server_name must name one server")
     );
-    // `call_tool` looks up the tool budgets before it builds the call, as Python does.
+    // `call_tool` looks up the tool budgets before it builds the call, as Python does, and
+    // reads the runtime config once with that first lookup.
     let mut sent = request_targets(&daemon);
-    sent.retain(|target| target != "GET /api/mcp/bridge/tool-timeouts");
+    sent.retain(|target| !GMCP_LOOKUPS.contains(&target.as_str()));
     assert!(sent.is_empty(), "{sent:?}");
     Ok(())
 }
@@ -1244,7 +1253,7 @@ fn padded_project_ids_are_refused_and_send_nothing() -> Result<()> {
         );
     }
     let mut sent = request_targets(&daemon);
-    sent.retain(|target| target != "GET /api/mcp/bridge/tool-timeouts");
+    sent.retain(|target| !GMCP_LOOKUPS.contains(&target.as_str()));
     assert!(sent.is_empty(), "{sent:?}");
     Ok(())
 }
