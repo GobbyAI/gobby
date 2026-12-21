@@ -193,17 +193,20 @@ fn t1_the_payload_names_no_worker() -> Result<()> {
 }
 
 /// G1 (FAIL at RED: refused before the rule pass). The start the rule pass reads names the worker
-/// as its owner process, even when the payload names another (session_claim.py:79-87).
+/// as its owner process, even when the payload names another (session_claim.py:79-87). The
+/// worker is this live process: the door drops a parent pid it cannot inspect
+/// (terminal_context.rs record_local_parent = terminal_context.py:231-253).
 #[test]
 fn g1_the_start_names_the_worker_as_its_owner() -> Result<()> {
     let hub = quiet_hub()?;
-    let mut start = start_from(&hub, worker(OWNER_PID, CLI_START));
+    let (live, live_start) = live_process()?;
+    let mut start = start_from(&hub, worker(live, live_start));
     start.input["terminal_context"] = json!({"parent_pid": OTHER_PID});
     let seen = Arc::new(OwnerSeen::default());
     let outcome = through_door_to(&hub, &seen, &start)?;
     assert_eq!(claim_refusal(&outcome), None, "the start is not refused");
     let pids: Vec<_> = seen.owners()?.into_iter().map(|[pid, ..]| pid).collect();
-    assert_eq!(pids, [Some(json!(OWNER_PID))]);
+    assert_eq!(pids, [Some(json!(live))]);
     Ok(())
 }
 
