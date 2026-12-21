@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gobby_agents::activation::ActivationOutcome;
 use gobby_agents::session_start_activation::{
@@ -72,6 +73,7 @@ impl SessionActivation for SessionStartDefinitionActivation {
         session_id: Uuid,
         project: Option<Uuid>,
         hook_scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             if (event.event_type, hook_scope)
@@ -136,6 +138,7 @@ impl SessionActivation for SessionStartTranscriptActivation {
         session_id: Uuid,
         project: Option<Uuid>,
         hook_scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             let (HookEventType::SessionStart, Some(EpochScope::Local), Some(project_id)) =

@@ -34,6 +34,7 @@ impl SessionActivation for ActivationRecorder {
         session: Uuid,
         _: Option<Uuid>,
         _: Option<EpochScope>,
+        _: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             let before_rules = self.fixture.seen.lock().unwrap().is_empty();

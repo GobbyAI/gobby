@@ -144,6 +144,16 @@ async fn get(home: &Path) -> Result<String, Refused> {
     blocking(move || read_document(root.as_deref())).await
 }
 
+/// The stored document as a session start seeds it (profile.py:66-77), read as `GET` reads it:
+/// an absent document is empty. A daemon that is not the files owner reads nothing and says so.
+pub async fn read_user_profile(home: &Path) -> Result<String, String> {
+    get(home).await.map_err(|refused| match refused {
+        Refused::RemoteTarget => "this daemon is not the files owner".to_owned(),
+        Refused::Detail(_, detail) => detail,
+        Refused::Internal(cause) => cause,
+    })
+}
+
 pub(crate) async fn check_put(
     services: &ProjectServices,
     headers: &HeaderMap,

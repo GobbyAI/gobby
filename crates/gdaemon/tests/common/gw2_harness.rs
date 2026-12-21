@@ -581,8 +581,8 @@ impl GatewayHarness {
         GmcpStdio(Arc::clone(self), test)
     }
 
-    /// The daemon's Gobby home.
-    fn gobby_home(&self) -> PathBuf {
+    /// The daemon's Gobby home, which is also its `HOME`.
+    pub fn gobby_home(&self) -> PathBuf {
         self.daemon.home().join("home")
     }
 

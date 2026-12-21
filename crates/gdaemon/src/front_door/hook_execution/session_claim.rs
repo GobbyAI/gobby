@@ -308,6 +308,14 @@ pub(super) fn settles(live: bool, evaluated: bool, response: &Map<String, Value>
 }
 
 impl ProvenClaim {
+    /// The CLI proven to own the hook's session. A shared worker's claim proves no CLI.
+    pub(super) fn owner(&self) -> Option<ProvenCli> {
+        match &self.owner {
+            Owner::Cli(owner) => Some(*owner),
+            Owner::Worker(_) => None,
+        }
+    }
+
     /// Pins the owner and mints its session's credential. A missing signing key skips only the
     /// credential, and a failure costs the hook nothing else. A worker's start mints only for
     /// the worker the registry names at mint time (session_credential.py).

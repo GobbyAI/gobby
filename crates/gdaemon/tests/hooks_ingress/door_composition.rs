@@ -468,6 +468,10 @@ fn a_rule_refused_tool_call_writes_no_progress_row() {
         *reason = json!(format!(
             "{header} (full reason shown earlier this turn — scroll up)."
         ));
+        // The first work hook of a fresh door carries the session banner and later ones do
+        // not, as measured on Python for this exact sequence (PROBE-23392, #26898).
+        let mut first = denial.clone();
+        first["body"]["systemMessage"] = json!("\nGobby Session ID: synthetic-app#1 (<session>)");
         let before = loop_progress(run.url());
         for attempt in 0..3 {
             let refused = deliver(
@@ -482,7 +486,7 @@ fn a_rule_refused_tool_call_writes_no_progress_row() {
             .await;
             let mut refused = refused;
             refused["body"] = scrub_session(refused["body"].take());
-            let answer = if attempt == 0 { &denial } else { &repeat };
+            let answer = if attempt == 0 { &first } else { &repeat };
             assert_eq!(
                 &refused, answer,
                 "attempt {attempt} is answered with the rule's refusal"

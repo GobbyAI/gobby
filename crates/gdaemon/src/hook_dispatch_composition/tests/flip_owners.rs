@@ -50,6 +50,11 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+/// A reconcile deadline these rows never reach.
+fn ample() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
 async fn deliver_staged(
     composition: &HookDispatchComposition<'_>,
     manager: &mut HookManager,
@@ -301,6 +306,7 @@ impl DefaultAgentActivation for BodySeams {
     fn activate(
         &self,
         start: VerifiedSessionStart,
+        _deadline: tokio::time::Instant,
     ) -> BoxFut<'_, Result<SessionStartActivation, ActivationError>> {
         Box::pin(async move {
             let stored = stored_transcript(&self.pool, start.session_id)
@@ -456,7 +462,13 @@ fn session_activation_refuses_an_unarmed_pool() -> Result<()> {
 
         let (activation, seams) = codex_activation(&unarmed, &codex);
         let outcome = activation
-            .reconcile(&event, MATCHED, Some(PROJECT), Some(EpochScope::Local))
+            .reconcile(
+                &event,
+                MATCHED,
+                Some(PROJECT),
+                Some(EpochScope::Local),
+                ample(),
+            )
             .await;
         assert!(
             matches!(outcome, Err(DriverError::SeamUnavailable)),
@@ -483,7 +495,13 @@ fn session_activation_refuses_an_unarmed_pool() -> Result<()> {
         )?);
         let (activation, seams) = codex_activation(&armed, &codex);
         let outcome = activation
-            .reconcile(&event, MATCHED, Some(PROJECT), Some(EpochScope::Local))
+            .reconcile(
+                &event,
+                MATCHED,
+                Some(PROJECT),
+                Some(EpochScope::Local),
+                ample(),
+            )
             .await;
         assert!(outcome.is_ok(), "an armed pool activates: {outcome:?}");
         assert_eq!(
@@ -517,7 +535,13 @@ fn session_activation_rechecks_the_matched_transcript_once() -> Result<()> {
         for session in [OTHER_MACHINE_ROW, OTHER_PROJECT_ROW] {
             let event = session_start(session, &transcript(session)?);
             let outcome = activation
-                .reconcile(&event, session, Some(PROJECT), Some(EpochScope::Local))
+                .reconcile(
+                    &event,
+                    session,
+                    Some(PROJECT),
+                    Some(EpochScope::Local),
+                    ample(),
+                )
                 .await;
             assert_eq!(
                 stored_transcript(&pool, session).await?,
@@ -533,6 +557,7 @@ fn session_activation_rechecks_the_matched_transcript_once() -> Result<()> {
                 MATCHED,
                 Some(PROJECT),
                 Some(EpochScope::Local),
+                ample(),
             )
             .await;
         assert_eq!(

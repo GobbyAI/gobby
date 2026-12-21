@@ -77,7 +77,7 @@ impl StartLifecyclePorts for TerminalWitness<'_> {
         _: &'a LifecycleScope,
         _: SessionStartWrite<'a>,
         _: Option<&'a str>,
-    ) -> BoxFut<'a, Result<Option<Uuid>, HandlerError>> {
+    ) -> BoxFut<'a, Result<StartWrite, HandlerError>> {
         panic!("the terminal witness has an already settled row")
     }
 
