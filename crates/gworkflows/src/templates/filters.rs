@@ -23,6 +23,39 @@ pub(super) fn register_jinja_filters(env: &mut Environment<'static>) {
     env.add_filter("filesizeformat", minijinja_contrib::filters::filesizeformat);
     env.add_filter("random", minijinja_contrib::filters::random);
     env.add_filter("striptags", minijinja_contrib::filters::striptags);
+    env.add_filter(
+        "batch",
+        |state: &State, value: Value, args: Rest<Value>, kwargs: Kwargs| {
+            let (count, fill_with) = counted("batch", "linecount", &args, &kwargs)?;
+            minijinja::filters::batch(state, value, count, fill_with)
+        },
+    );
+    env.add_filter(
+        "slice",
+        |state: &State, value: Value, args: Rest<Value>, kwargs: Kwargs| {
+            let (count, fill_with) = counted("slice", "slices", &args, &kwargs)?;
+            minijinja::filters::slice(state, value, count, fill_with)
+        },
+    );
+}
+
+/// The count and `fill_with` of Jinja2 `do_batch` or `do_slice`, which Python takes by
+/// position or keyword; minijinja's filters take them by position only.
+fn counted(
+    filter: &str,
+    count: &str,
+    args: &[Value],
+    kwargs: &Kwargs,
+) -> Result<(usize, Option<Value>), Error> {
+    let mut bound = bind(filter, &[count, "fill_with"], 1, args, kwargs)?;
+    let fill_with = bound.pop().flatten();
+    let count = bound
+        .pop()
+        .flatten()
+        .map_or(Ok(0), |count| int_arg(filter, &count))?;
+    let count = usize::try_from(count)
+        .map_err(|_| invalid(format!("{filter}() needs a non-negative count")))?;
+    Ok((count, fill_with))
 }
 
 /// Pay the render's fuel for `bytes` of work or allocation before doing it, at minijinja's own

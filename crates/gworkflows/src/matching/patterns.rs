@@ -144,9 +144,11 @@ pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
 /// [`compile`] with every engine's compiled program held to `size_limit` bytes: the linear
 /// engine's program and lazy DFA, and the fallback's delegated programs ([`fallback_plan`]
 /// checks those before the fallback builds them). A pattern over the limit is refused by both
-/// engines instead of falling back to an unbounded one. `pay` is asked for each batch of
-/// programs before any of them is built, with an upper bound on their number, so a caller can
-/// charge `size_limit` for each; when it declines, the pattern is refused as over budget.
+/// engines instead of falling back to an unbounded one. Each linear build is tried within the
+/// [`size_classes`] of `size_limit`, smallest first, and `pay` is asked for the bytes of a
+/// class before a build within it; the fallback's delegates are asked for together, each at
+/// the largest class its runs needed. When `pay` declines, the pattern is refused as over
+/// budget.
 pub fn compile_bounded(
     pattern: &str,
     size_limit: usize,
@@ -201,15 +203,10 @@ fn compile_engine(
     };
     let linear = match bound.as_mut() {
         None => regex::Regex::new(pattern),
-        Some(bound) => {
-            if !(bound.pay)(1) {
-                return Err(over_budget);
-            }
-            regex::RegexBuilder::new(pattern)
-                .size_limit(bound.size_limit)
-                .dfa_size_limit(bound.size_limit)
-                .build()
-        }
+        Some(bound) => match build_in_classes(pattern, bound) {
+            Some((built, _)) => built,
+            None => return Err(over_budget),
+        },
     };
     Ok(match linear {
         Ok(regex) => CompiledEngine::Linear(regex),
@@ -218,18 +215,30 @@ fn compile_engine(
                 None => fancy_regex::Regex::new(pattern).map_err(fallback_kind),
                 Some(bound) => {
                     let plan = fallback_plan(pattern);
-                    if !(bound.pay)(plan.programs()) {
-                        return Err(over_budget);
+                    // Each delegate is a subtree of a run, so it is paid at the largest class
+                    // any run needed, and never below the smallest.
+                    let mut largest = size_classes(bound.size_limit).next().unwrap_or(0);
+                    let mut fits = true;
+                    for run in &plan.runs {
+                        let Some((built, class)) = build_in_classes(run, bound) else {
+                            return Err(over_budget);
+                        };
+                        if matches!(built, Err(regex::Error::CompiledTooBig(_))) {
+                            fits = false;
+                            break;
+                        }
+                        largest = largest.max(class);
                     }
-                    let limit = bound.size_limit;
-                    if plan.runs.iter().all(|run| run_fits(run, limit)) {
+                    if !fits {
+                        Err(FallbackCompileErrorKind::Compile)
+                    } else if !(bound.pay)(plan.delegates.saturating_mul(largest)) {
+                        return Err(over_budget);
+                    } else {
                         fancy_regex::RegexBuilder::new(pattern)
-                            .delegate_size_limit(limit)
-                            .delegate_dfa_size_limit(limit)
+                            .delegate_size_limit(bound.size_limit)
+                            .delegate_dfa_size_limit(bound.size_limit)
                             .build()
                             .map_err(fallback_kind)
-                    } else {
-                        Err(FallbackCompileErrorKind::Compile)
                     }
                 }
             };
@@ -271,13 +280,6 @@ struct FallbackPlan {
     runs: Vec<String>,
     /// An upper bound on the delegates the fallback build compiles.
     delegates: usize,
-}
-
-impl FallbackPlan {
-    /// The run checks and the delegates: every program the fallback path builds.
-    fn programs(&self) -> usize {
-        self.runs.len().saturating_add(self.delegates)
-    }
 }
 
 /// Plans the fallback's builds from its parse tree, which costs only the pattern text. A
@@ -374,15 +376,37 @@ fn run_text(run: &[fancy_regex::Expr]) -> String {
     text
 }
 
-/// Whether `text`, one run, compiles within `size_limit`.
-fn run_fits(text: &str, size_limit: usize) -> bool {
-    !matches!(
-        regex::RegexBuilder::new(text)
-            .size_limit(size_limit)
-            .dfa_size_limit(size_limit)
-            .build(),
-        Err(regex::Error::CompiledTooBig(_))
-    )
+/// The program sizes a bounded build tries, smallest first: a sixteenth of `limit`, growing
+/// fourfold up to `limit` (16, 64 and 256 KiB at the validation render's 256 KiB).
+fn size_classes(limit: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some((limit / 16).max(1).min(limit)), move |&class| {
+        (class < limit).then(|| class.saturating_mul(4).min(limit))
+    })
+}
+
+/// Builds `pattern` on the linear engine within each of `bound`'s size classes in turn, paying
+/// for a class before building within it and moving up only when the program is too big for
+/// it. Returns the last build with the class it was built within, or `None` when `pay`
+/// declines. The lazy DFA keeps the whole limit: its cache grows only while a search runs.
+fn build_in_classes(
+    pattern: &str,
+    bound: &mut Bound<'_>,
+) -> Option<(Result<regex::Regex, regex::Error>, usize)> {
+    let mut last = None;
+    for class in size_classes(bound.size_limit) {
+        if !(bound.pay)(class) {
+            return None;
+        }
+        let built = regex::RegexBuilder::new(pattern)
+            .size_limit(class)
+            .dfa_size_limit(bound.size_limit)
+            .build();
+        if !matches!(built, Err(regex::Error::CompiledTooBig(_))) {
+            return Some((built, class));
+        }
+        last = Some((built, class));
+    }
+    last
 }
 
 impl CompiledPattern {

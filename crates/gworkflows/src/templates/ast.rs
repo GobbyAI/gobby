@@ -11,7 +11,7 @@ use minijinja::syntax::SyntaxConfig;
 use super::sandbox::{self, py_type_name};
 use super::{CompileError, LiteralPattern, RegexFilter, TemplateMode};
 
-pub(super) fn parse_source(source: &str) -> Result<Stmt<'_>, CompileError> {
+fn parse_source(source: &str) -> Result<Stmt<'_>, CompileError> {
     parse(source, "<template>", SyntaxConfig::default())
         .map_err(|error| CompileError::Syntax(error.to_string()))
 }
@@ -21,7 +21,7 @@ fn offsets(span: Span) -> Range<usize> {
 }
 
 /// Visit every expression in source order, parents before children.
-pub(super) fn walk_stmt<'a>(stmt: &'a Stmt<'a>, visit: &mut impl FnMut(&'a Expr<'a>)) {
+fn walk_stmt<'a>(stmt: &'a Stmt<'a>, visit: &mut impl FnMut(&'a Expr<'a>)) {
     match stmt {
         Stmt::Template(node) => walk_body(&node.children, visit),
         Stmt::EmitExpr(node) => walk_expr(&node.expr, visit),

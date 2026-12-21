@@ -1,21 +1,19 @@
 //! Containment of the authored-input validation render (#26879).
 //!
-//! The bounded validation render (`Templates::render_bounded`) refuses, before it starts, the
-//! forms whose size no budget can follow ([`refused_form`]), and pays before it allocates for
-//! the built-ins minijinja charges only after they return ([`register`]). Runtime renders carry
-//! no fuel and use none of this.
+//! The bounded validation render (`Templates::render_bounded`) admits every form a Python
+//! render admits and refuses only on its budget: it pays before it allocates for the built-ins
+//! minijinja charges only after they return ([`register`]). Runtime renders carry no fuel and
+//! use none of this.
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use minijinja::machinery::ast::{BinOpKind, CallArg, Expr, Stmt, UnaryOpKind};
 use minijinja::value::{Kwargs, Rest, StringInput};
 use minijinja::{Environment, Error, ErrorKind, State, Value};
 
-use super::ast::{parse_source, walk_stmt};
 use super::filters::{self, PatternSource};
-use super::sandbox;
+use super::{nested_format, sandbox};
 use crate::matching::patterns::{self, CompiledPattern};
 
 /// minijinja charges one fuel per 64 bytes of data (`UNITS_PER_FUEL` over `BYTE_COST`,
@@ -27,7 +25,9 @@ const BYTES_PER_FUEL: usize = 64;
 /// pattern per pass, and search work grows with the program, so the validation render holds
 /// every engine to 256 KiB: room for a few Unicode classes (one `\w` takes about 50 KB), far
 /// below a counted repeat of one (security 8036db5c and 0688dccd, with the measured worst
-/// admitted compile and search in `docs/port/record.md`).
+/// admitted compile and search in `docs/port/record.md`). A program is built within size
+/// classes of 16, 64 and 256 KiB, smallest first, and pays each class it is built within, so a
+/// small pattern pays the 256-fuel floor and a loop of them is bounded by the budget.
 const PATTERN_SIZE_LIMIT: usize = 256 * 1024;
 
 /// Fuel paid per subject byte before a search (security 8036db5c and 0688dccd). At 256 KiB the
@@ -42,189 +42,6 @@ const FORMAT_FIELD_SLACK: usize = 330;
 
 /// How much `!r` or `!a` can grow a field's text: an escaped byte becomes at most `\xNN`.
 const REPR_GROWTH: usize = 4;
-
-/// The fixed start of every refusal of a form the validation render does not admit.
-const REFUSAL_PREFIX: &str = "template form not admitted in validation: ";
-
-const REPETITION: &str = "sequence repetition";
-const CONTAINER_ITEM: &str = "non-literal container item";
-const CONSTRUCTOR: &str = "non-literal constructor argument";
-const ADDITION: &str = "non-literal addition";
-const FILL: &str = "fill value";
-const NAMESPACE_SET: &str = "namespace container assignment";
-const MAPPED_DEFAULT: &str = "mapped default";
-const NESTED_FIELD: &str = "nested format field";
-
-// --- Forms refused before the render ----------------------------------------------------------
-
-/// The first form in `source` the validation render refuses, or `None`. A source that does
-/// not parse is left to the render, which reports its syntax error.
-///
-/// Every expression position is walked ([`walk_stmt`]). Refused: a container literal with a
-/// non-literal item; `dict()` or `namespace()` with a non-literal argument; `+` unless one side
-/// is a number literal or both sides are literal-valued; `*` unless it is between literals (a
-/// string literal and a number literal, or two number literals); `batch` or `slice` with a
-/// fill value; `map` with a default; and a namespace attribute set to a container expression.
-/// With these refused, every remaining N-fold repeat of a value is bounded by the template text
-/// or goes through a concatenation minijinja pays for before it builds.
-pub(super) fn refused_form(source: &str) -> Option<&'static str> {
-    let root = parse_source(source).ok()?;
-    let mut refused = None;
-    walk_stmt(&root, &mut |expr| {
-        if refused.is_none() {
-            refused = expression_form(expr);
-        }
-    });
-    refused.or_else(|| namespace_form(&root))
-}
-
-/// The refusal text for `form`.
-pub(super) fn refusal_text(form: &str) -> String {
-    format!("{REFUSAL_PREFIX}{form}")
-}
-
-/// The error a refused form raises inside the render.
-fn refusal(form: &str) -> Error {
-    Error::new(ErrorKind::InvalidOperation, refusal_text(form))
-}
-
-/// The fixed refusal text a render error carries, when it is one of this module's refusals.
-pub(super) fn refusal_of(error: &Error) -> Option<&str> {
-    error.detail().filter(|detail| {
-        error.kind() == ErrorKind::InvalidOperation && detail.starts_with(REFUSAL_PREFIX)
-    })
-}
-
-fn expression_form(expr: &Expr<'_>) -> Option<&'static str> {
-    match expr {
-        Expr::List(node) => (!node.items.iter().all(is_literal)).then_some(CONTAINER_ITEM),
-        Expr::Tuple(node) => (!node.items.iter().all(is_literal)).then_some(CONTAINER_ITEM),
-        Expr::Map(node) => {
-            (!node.keys.iter().chain(&node.values).all(is_literal)).then_some(CONTAINER_ITEM)
-        }
-        Expr::Call(node) if is_constructor(&node.expr) => {
-            (!node.args.iter().all(is_literal_argument)).then_some(CONSTRUCTOR)
-        }
-        Expr::BinOp(node) if matches!(node.op, BinOpKind::Add) => {
-            let admitted = is_number(&node.left)
-                || is_number(&node.right)
-                || (is_literal_valued(&node.left) && is_literal_valued(&node.right));
-            (!admitted).then_some(ADDITION)
-        }
-        Expr::BinOp(node) if matches!(node.op, BinOpKind::Mul) => {
-            let (left, right) = (&node.left, &node.right);
-            let admitted = (is_string(left) && is_number(right))
-                || (is_number(left) && (is_string(right) || is_number(right)));
-            (!admitted).then_some(REPETITION)
-        }
-        Expr::Filter(node) if matches!(node.name, "batch" | "slice") => {
-            let positional = node
-                .args
-                .iter()
-                .filter(|arg| matches!(arg, CallArg::Pos(_)))
-                .count();
-            let filled = positional >= 2
-                || node.args.iter().any(|arg| match arg {
-                    CallArg::Kwarg(name, _) => *name == "fill_with",
-                    CallArg::PosSplat(_) | CallArg::KwargSplat(_) => true,
-                    CallArg::Pos(_) => false,
-                });
-            filled.then_some(FILL)
-        }
-        Expr::Filter(node) if node.name == "map" => {
-            let defaulted = node.args.iter().any(|arg| match arg {
-                CallArg::Kwarg(name, _) => *name == "default",
-                CallArg::PosSplat(_) | CallArg::KwargSplat(_) => true,
-                CallArg::Pos(_) => false,
-            }) || matches!(
-                node.args.first(),
-                Some(CallArg::Pos(Expr::Const(name)))
-                    if matches!(name.value.as_str(), Some("default" | "d"))
-            );
-            defaulted.then_some(MAPPED_DEFAULT)
-        }
-        _ => None,
-    }
-}
-
-/// `{% set ns.attr = <container literal or constructor> %}` anywhere in the template.
-fn namespace_form(stmt: &Stmt<'_>) -> Option<&'static str> {
-    let body = |stmts: &[Stmt<'_>]| stmts.iter().find_map(namespace_form);
-    match stmt {
-        Stmt::Set(node) => {
-            let container = matches!(node.expr, Expr::List(_) | Expr::Tuple(_) | Expr::Map(_))
-                || matches!(&node.expr, Expr::Call(call) if is_constructor(&call.expr));
-            (matches!(node.target, Expr::GetAttr(_)) && container).then_some(NAMESPACE_SET)
-        }
-        Stmt::Template(node) => body(&node.children),
-        Stmt::ForLoop(node) => body(&node.body).or_else(|| body(&node.else_body)),
-        Stmt::IfCond(node) => body(&node.true_body).or_else(|| body(&node.false_body)),
-        Stmt::WithBlock(node) => body(&node.body),
-        Stmt::SetBlock(node) => body(&node.body),
-        Stmt::AutoEscape(node) => body(&node.body),
-        Stmt::FilterBlock(node) => body(&node.body),
-        Stmt::Block(node) => body(&node.body),
-        Stmt::Macro(node) => body(&node.body),
-        Stmt::CallBlock(node) => body(&node.macro_decl.body),
-        Stmt::EmitExpr(_)
-        | Stmt::EmitRaw(_)
-        | Stmt::Import(_)
-        | Stmt::FromImport(_)
-        | Stmt::Extends(_)
-        | Stmt::Include(_)
-        | Stmt::Do(_) => None,
-    }
-}
-
-fn is_constructor(callee: &Expr<'_>) -> bool {
-    matches!(callee, Expr::Var(var) if matches!(var.id, "dict" | "namespace"))
-}
-
-fn is_literal_argument(arg: &CallArg<'_>) -> bool {
-    match arg {
-        CallArg::Pos(expr) | CallArg::Kwarg(_, expr) => is_literal(expr),
-        CallArg::PosSplat(_) | CallArg::KwargSplat(_) => false,
-    }
-}
-
-fn is_number(expr: &Expr<'_>) -> bool {
-    match expr {
-        Expr::Const(node) => node.value.is_number(),
-        Expr::UnaryOp(node) => matches!(node.op, UnaryOpKind::Neg) && is_number(&node.expr),
-        _ => false,
-    }
-}
-
-fn is_string(expr: &Expr<'_>) -> bool {
-    matches!(expr, Expr::Const(node) if node.value.as_str().is_some())
-}
-
-/// A constant, a negated number, or a container literal of literals.
-fn is_literal(expr: &Expr<'_>) -> bool {
-    match expr {
-        Expr::Const(_) => true,
-        Expr::UnaryOp(_) => is_number(expr),
-        Expr::List(node) => node.items.iter().all(is_literal),
-        Expr::Tuple(node) => node.items.iter().all(is_literal),
-        Expr::Map(node) => node.keys.iter().chain(&node.values).all(is_literal),
-        _ => false,
-    }
-}
-
-/// A literal, an inline `if` choosing between literal-valued branches, or the sum of two
-/// literal-valued operands: an expression whose size the template text fixes.
-fn is_literal_valued(expr: &Expr<'_>) -> bool {
-    match expr {
-        Expr::IfExpr(node) => {
-            is_literal_valued(&node.true_expr)
-                && node.false_expr.as_ref().is_none_or(is_literal_valued)
-        }
-        Expr::BinOp(node) if matches!(node.op, BinOpKind::Add) => {
-            is_literal_valued(&node.left) && is_literal_valued(&node.right)
-        }
-        _ => is_literal(expr),
-    }
-}
 
 // --- Pre-checked built-ins ---------------------------------------------------------------------
 
@@ -425,20 +242,44 @@ fn method(state: &mut State, value: &Value, name: &str, args: &[Value]) -> Resul
                     return sandbox::sandboxed_method(state, value, name, &[Value::from(items)]);
                 }
             }
-            ("format", _) => ensure(state, format_size(state, text, args)?)?,
+            ("format", _) => {
+                let cap = budget(state).unwrap_or(usize::MAX);
+                let widest = args.iter().map(|arg| text_len(arg, cap)).max().unwrap_or(0);
+                // A field nested in a spec is formatted on its own while the spec is expanded:
+                // each one is paid like a field, and every number in the text bounds the widths
+                // their own specs name.
+                let nested = nested_format::nested_fields(text);
+                if nested > 0 {
+                    let per_field = widest
+                        .saturating_mul(REPR_GROWTH)
+                        .saturating_add(FORMAT_FIELD_SLACK);
+                    ensure(
+                        state,
+                        text.len()
+                            .saturating_add(spec_numbers(text))
+                            .saturating_add(nested.saturating_mul(per_field)),
+                    )?;
+                }
+                // The format itself is sized on the expanded text, so a width a nested field
+                // supplies is charged like a written one. The delegate expands again from the
+                // original text: expanding the expansion would read braces a value brought in.
+                let expanded = nested_format::expand(text, args)?;
+                ensure(
+                    state,
+                    format_size(widest, expanded.as_deref().unwrap_or(text)),
+                )?;
+            }
             _ => {}
         }
     }
     sandbox::sandboxed_method(state, value, name, args)
 }
 
-/// An upper bound on `text.format(*args)`: the literal text, and for every replacement field
-/// the longest argument's text (grown by `!r` or `!a`), every number its spec names (width and
-/// precision) and [`FORMAT_FIELD_SLACK`]. A replacement field nested in a spec is refused: its
-/// width is known only while formatting.
-fn format_size(state: &State, text: &str, args: &[Value]) -> Result<usize, Error> {
-    let cap = budget(state).unwrap_or(usize::MAX);
-    let widest = args.iter().map(|arg| text_len(arg, cap)).max().unwrap_or(0);
+/// An upper bound on formatting `text`, which holds no nested field, with arguments whose
+/// longest text is `widest` bytes: the literal text, and for every replacement field the
+/// longest argument's text (grown by `!r` or `!a`), every number its spec names (width and
+/// precision) and [`FORMAT_FIELD_SLACK`].
+fn format_size(widest: usize, text: &str) -> usize {
     let mut bytes = 0usize;
     let mut rest = text;
     while let Some(at) = rest.find(['{', '}']) {
@@ -459,9 +300,6 @@ fn format_size(state: &State, text: &str, args: &[Value]) -> Result<usize, Error
             break;
         };
         let field = &tail[1..end];
-        if field.contains('{') {
-            return Err(refusal(NESTED_FIELD));
-        }
         let growth = if field.contains("!r") || field.contains("!a") {
             REPR_GROWTH
         } else {
@@ -474,7 +312,7 @@ fn format_size(state: &State, text: &str, args: &[Value]) -> Result<usize, Error
             .saturating_add(FORMAT_FIELD_SLACK);
         rest = &tail[end + 1..];
     }
-    Ok(bytes.saturating_add(rest.len()))
+    bytes.saturating_add(rest.len())
 }
 
 /// The sum of every run of digits in a format spec: at least its width plus its precision.
@@ -504,13 +342,12 @@ impl PatternSource for BoundedPatterns {
         if let Some(compiled) = cached {
             return Ok(compiled);
         }
-        // Every program is paid at the bound before it is built: the linear attempt, and on
-        // the fallback path each run check and each delegate (static d2be1af6).
+        // Every program is paid before it is built, at the size class it is built within: each
+        // linear attempt, and on the fallback path each run check and each delegate (static
+        // d2be1af6). `compile_bounded` asks for bytes; the smallest class is 256 fuel.
         let mut declined = None;
-        let mut pay = |programs: usize| {
-            let fuel = PATTERN_SIZE_LIMIT
-                .saturating_mul(programs)
-                .div_ceil(BYTES_PER_FUEL);
+        let mut pay = |bytes: usize| {
+            let fuel = bytes.div_ceil(BYTES_PER_FUEL);
             match state.consume_fuel(u64::try_from(fuel).unwrap_or(u64::MAX)) {
                 Ok(()) => true,
                 Err(error) => {

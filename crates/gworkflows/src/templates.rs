@@ -10,6 +10,7 @@
 mod ast;
 mod bounded;
 mod filters;
+mod nested_format;
 mod sandbox;
 mod scoped;
 
@@ -301,12 +302,6 @@ impl Templates {
             ast::check_source_literals(source).map_err(|error| {
                 minijinja::Error::new(ErrorKind::SyntaxError, error.to_string())
             })?;
-            if let Some(form) = bounded::refused_form(source) {
-                return Err(minijinja::Error::new(
-                    ErrorKind::InvalidOperation,
-                    bounded::refusal_text(form),
-                ));
-            }
             template
                 .render_captured_to(sandbox::dry_context(context, helpers), &mut *output)
                 .map(drop)
@@ -316,9 +311,6 @@ impl Templates {
             Err(error) if error.kind() == ErrorKind::OutOfFuel => {
                 Err(RenderError::Template(WORK_LIMIT_MESSAGE.to_owned()))
             }
-            Err(error) if bounded::refusal_of(&error).is_some() => Err(RenderError::Template(
-                bounded::refusal_of(&error).unwrap_or_default().to_owned(),
-            )),
             Err(_) if output.overflowed => {
                 Err(RenderError::Template(OUTPUT_LIMIT_MESSAGE.to_owned()))
             }
