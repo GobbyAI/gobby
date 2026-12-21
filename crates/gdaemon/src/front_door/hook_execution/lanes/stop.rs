@@ -1,7 +1,7 @@
 //! The stop and receipts lane: the pending delivery-receipt sweep a non-decision hook runs
 //! before its handler (py routes/mcp/hooks.py:458-462), the stop runtime and the receipt inbox.
-//! With no hub inbox drain bound it sweeps nothing; there is no inbox, as the door does today. The
-//! stop runtime needs the lanes' processor, and nothing in production reads it yet.
+//! With no hub inbox drain bound it sweeps nothing. The receipt inbox is the hook inbox under the
+//! Gobby home. The stop runtime needs the lanes' processor, and nothing in production reads it yet.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -69,8 +69,10 @@ fn runtime_with<C: WorkerChannel + Send + Sync + 'static>(
     }))
 }
 
-pub(super) fn receipt_inbox(_handles: &LaneHandles) -> Option<PathBuf> {
-    None
+/// The hook inbox ghook writes its ACKs to, `<gobby_home>/hooks/inbox`, from which a local
+/// decision hook settles its session's prior delivery receipt.
+pub(super) fn receipt_inbox(handles: &LaneHandles) -> Option<PathBuf> {
+    Some(handles.home.join("hooks").join("inbox"))
 }
 
 struct UnboundReceiptSweep;
