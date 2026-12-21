@@ -145,6 +145,9 @@ windows-sys = { version = "0.61.2", features = [
 tempfile = "3"
 serial_test = "3"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "test-util", "time"] }
+# The fake Codex daemon in the attach tests accepts WebSocket clients on a unix socket.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 gobby-test-support = { path = "../gtest-support" }
 
 # The child-tree fixture's console control handler and the Windows teardown tests' process probes.

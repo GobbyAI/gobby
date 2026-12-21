@@ -1,0 +1,331 @@
+//! Attach mode: the client talks to a running Codex daemon over the WebSocket that
+//! `codex app-server --listen unix://PATH` serves, and spawns no child. The fake daemon
+//! below accepts WebSocket clients on a unix socket and hands each one to the test,
+//! which plays the daemon's side frame by frame.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::time::timeout;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+
+use super::*;
+
+const WAIT: Duration = Duration::from_secs(5);
+const SECRET: &str = "synthetic-attach-secret";
+
+type Peer = WebSocketStream<UnixStream>;
+/// One attach-refused setting: its field name and how a case sets it.
+type Setting = (&'static str, fn(&mut CodexLaunchOptions));
+
+/// A fake daemon listening in its own directory, which is also the client's whole
+/// `PATH`: no `codex` executable can be found there, so a client that spawns instead of
+/// attaching fails to start.
+struct Daemon {
+    dir: tempfile::TempDir,
+    socket: PathBuf,
+    peers: mpsc::UnboundedReceiver<Peer>,
+    /// Connections accepted on the socket, WebSocket or not.
+    accepted: Arc<AtomicUsize>,
+}
+
+impl Daemon {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("codex.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (sender, peers) = mpsc::unbounded_channel();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                if let Ok(peer) = tokio_tungstenite::accept_async(stream).await {
+                    let _ = sender.send(peer);
+                }
+            }
+        });
+        Self {
+            dir,
+            socket,
+            peers,
+            accepted,
+        }
+    }
+
+    async fn peer(&mut self) -> Peer {
+        timeout(WAIT, self.peers.recv())
+            .await
+            .expect("no client attached to the daemon socket")
+            .unwrap()
+    }
+}
+
+fn attach(socket: &Path, path_dir: &Path) -> CodexLaunchOptions {
+    CodexLaunchOptions {
+        daemon_socket: Some(socket.to_path_buf()),
+        parent_env: [
+            ("PATH".into(), path_dir.as_os_str().to_owned()),
+            ("GOBBY_TEST_TOKEN".into(), SECRET.into()),
+        ]
+        .into_iter()
+        .collect(),
+        ..CodexLaunchOptions::default()
+    }
+}
+
+/// The next frame, which must be text holding exactly one JSON-RPC message.
+async fn frame(peer: &mut Peer) -> Value {
+    let message = timeout(WAIT, peer.next())
+        .await
+        .expect("no frame from the client")
+        .expect("the client closed the connection")
+        .unwrap();
+    let Message::Text(text) = message else {
+        panic!("expected a text frame, got {message:?}");
+    };
+    serde_json::from_str(&text).expect("a frame holds one JSON message")
+}
+
+async fn send(peer: &mut Peer, value: Value) {
+    peer.send(Message::text(value.to_string())).await.unwrap();
+}
+
+/// Play the daemon's side of `initialize` and return the attached client.
+async fn attached(daemon: &mut Daemon) -> (CodexClient, Peer) {
+    let connecting = tokio::spawn(CodexClient::connect(
+        attach(&daemon.socket, daemon.dir.path()),
+        CodexCallbacks::default(),
+    ));
+    let mut peer = daemon.peer().await;
+    let initialize = frame(&mut peer).await;
+    assert_eq!(initialize["method"], "initialize");
+    send(&mut peer, json!({"id": initialize["id"], "result": {}})).await;
+    assert_eq!(frame(&mut peer).await["method"], "initialized");
+    let client = timeout(WAIT, connecting).await.unwrap().unwrap().unwrap();
+    (client, peer)
+}
+
+/// The message of the start failure `connect` must return: a `ClientError::Launch`.
+async fn start_error(options: CodexLaunchOptions) -> String {
+    let error = timeout(
+        WAIT,
+        CodexClient::connect(options, CodexCallbacks::default()),
+    )
+    .await
+    .expect("connect did not finish")
+    .err()
+    .expect("connect succeeded");
+    match error {
+        ClientError::Launch(message) => message,
+        other => panic!("expected a start failure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn attach_initializes_over_a_websocket_on_the_daemon_socket() {
+    let mut daemon = Daemon::start();
+    let (client, _peer) = attached(&mut daemon).await;
+    assert_eq!(client.state(), CodexConnectionState::Connected);
+    client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn requests_and_server_messages_travel_one_per_text_frame() {
+    let mut daemon = Daemon::start();
+    let (client, mut peer) = attached(&mut daemon).await;
+    let (notes, mut noted) = mpsc::unbounded_channel();
+    let handler: CodexNotificationCallback = Arc::new(move |note: CodexNotification| {
+        let _ = notes.send(note.params);
+        Box::pin(async { Ok(()) })
+    });
+    client.add_notification_handler("note", handler);
+    let approval: CodexApprovalCallback = Arc::new(|method: String, params: Value| {
+        Box::pin(async move { Ok(json!({"method": method, "threadId": params["threadId"]})) })
+    });
+    client.register_approval_handler(approval);
+
+    let daemon_side = async {
+        let request = frame(&mut peer).await;
+        assert_eq!(request["method"], "account/status");
+        send(&mut peer, json!({"method": "note", "params": {"n": 1}})).await;
+        let ask = json!({
+            "id": 77,
+            "method": "item/commandExecution/requestApproval",
+            "params": {"threadId": "thread-9"},
+        });
+        send(&mut peer, ask).await;
+        let answer = frame(&mut peer).await;
+        assert_eq!(answer["id"], 77);
+        assert_eq!(
+            answer["result"],
+            json!({"method": "item/commandExecution/requestApproval", "threadId": "thread-9"})
+        );
+        send(
+            &mut peer,
+            json!({"id": request["id"], "result": {"ok": true}}),
+        )
+        .await;
+    };
+    let (status, ()) = tokio::join!(client.account_status(), daemon_side);
+    assert_eq!(status.unwrap(), json!({"ok": true}));
+    let note = timeout(WAIT, noted.recv()).await.unwrap().unwrap();
+    assert_eq!(note, json!({"n": 1}));
+    client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn attach_refuses_settings_that_cannot_reach_the_daemon() {
+    let mut daemon = Daemon::start();
+    let cases: [Setting; 6] = [
+        ("command", |o| o.command = "/bin/sh".into()),
+        ("global_args", |o| o.global_args = vec!["--version".into()]),
+        ("config_overrides", |o| {
+            o.config_overrides = vec!["model=x".into()]
+        }),
+        ("enabled_features", |o| {
+            o.enabled_features = vec!["x".into()]
+        }),
+        ("disabled_features", |o| {
+            o.disabled_features = vec!["x".into()]
+        }),
+        ("env_overrides", |o| {
+            o.env_overrides = [("X".into(), "1".into())].into_iter().collect();
+        }),
+    ];
+    for (field, set) in cases {
+        let mut options = attach(&daemon.socket, daemon.dir.path());
+        set(&mut options);
+        let error = timeout(
+            WAIT,
+            CodexClient::connect(options, CodexCallbacks::default()),
+        )
+        .await
+        .expect("connect did not finish")
+        .err()
+        .expect("connect succeeded");
+        let ClientError::Refused(message) = &error else {
+            panic!("{field}: expected a refusal, got {error}");
+        };
+        assert!(message.contains(field), "{field}: {message}");
+    }
+    // The listener accepts in arrival order, so a refused attach that had connected
+    // would be counted before this one.
+    let (client, _peer) = attached(&mut daemon).await;
+    assert_eq!(
+        daemon.accepted.load(Ordering::SeqCst),
+        1,
+        "a refused attach connected"
+    );
+    client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_closes_the_connection_and_leaves_the_daemon_serving() {
+    let mut daemon = Daemon::start();
+    let (client, mut peer) = attached(&mut daemon).await;
+    // A callback that never finishes on its own. Each call owns a fresh witness and
+    // hands the test a weak reference to it, so only that call keeps it alive.
+    let (entered, mut entry) = mpsc::unbounded_channel();
+    let handler: CodexNotificationCallback = Arc::new(move |_note: CodexNotification| {
+        let witness = Arc::new(());
+        let _ = entered.send(Arc::downgrade(&witness));
+        Box::pin(async move {
+            std::future::pending::<()>().await;
+            drop(witness);
+            Ok(())
+        })
+    });
+    client.add_notification_handler("note", handler);
+    send(&mut peer, json!({"method": "note", "params": {}})).await;
+    let call = timeout(WAIT, entry.recv())
+        .await
+        .expect("the callback did not start")
+        .unwrap();
+    assert_eq!(call.strong_count(), 1);
+    let stopping = async {
+        timeout(WAIT, client.stop())
+            .await
+            .expect("stop did not finish")
+            .unwrap();
+        // Sampled the moment stop returns, before anything else can run.
+        assert_eq!(
+            call.strong_count(),
+            0,
+            "stop returned with the callback still alive"
+        );
+    };
+    // The daemon reads the client's Close and sends its own Close back, so a client
+    // that waits for the closing handshake can finish.
+    let closing = async {
+        let frame = timeout(WAIT, peer.next()).await.expect("no close frame");
+        let _ = timeout(WAIT, peer.flush()).await;
+        frame
+    };
+    let ((), closing) = tokio::join!(stopping, closing);
+    assert!(
+        matches!(closing, Some(Ok(Message::Close(_)))),
+        "expected a close frame, got {closing:?}"
+    );
+    let (again, _peer) = attached(&mut daemon).await;
+    assert_eq!(again.state(), CodexConnectionState::Connected);
+    again.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_socket_fails_to_start_naming_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("absent.sock");
+    let error = start_error(attach(&socket, dir.path())).await;
+    assert!(error.contains(&socket.display().to_string()), "{error}");
+}
+
+#[tokio::test]
+async fn a_peer_that_is_not_a_websocket_fails_to_start_naming_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("plain.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let reply = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n";
+        let _ = stream.write_all(reply).await;
+    });
+    let error = start_error(attach(&socket, dir.path())).await;
+    assert!(error.contains(&socket.display().to_string()), "{error}");
+}
+
+#[tokio::test]
+async fn a_daemon_that_closes_before_initialize_fails_to_start_naming_the_path() {
+    let mut daemon = Daemon::start();
+    let options = attach(&daemon.socket, daemon.dir.path());
+    let connecting = tokio::spawn(start_error(options));
+    let mut peer = daemon.peer().await;
+    assert_eq!(frame(&mut peer).await["method"], "initialize");
+    peer.close(None).await.unwrap();
+    let error = timeout(WAIT, connecting).await.unwrap().unwrap();
+    assert!(
+        error.contains(&daemon.socket.display().to_string()),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn an_initialize_error_from_the_daemon_is_redacted() {
+    let mut daemon = Daemon::start();
+    let options = attach(&daemon.socket, daemon.dir.path());
+    let connecting = tokio::spawn(start_error(options));
+    let mut peer = daemon.peer().await;
+    let initialize = frame(&mut peer).await;
+    let refusal = json!({"code": -32000, "message": format!("bad token {SECRET}")});
+    send(&mut peer, json!({"id": initialize["id"], "error": refusal})).await;
+    let error = timeout(WAIT, connecting).await.unwrap().unwrap();
+    assert!(!error.contains(SECRET), "{error}");
+    assert!(
+        error.contains(&daemon.socket.display().to_string()),
+        "{error}"
+    );
+}
