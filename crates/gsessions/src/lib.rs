@@ -90,6 +90,7 @@ pub mod transcripts;
 pub mod usage;
 pub mod usage_ledger;
 pub mod variables;
+pub mod wake_idle;
 
 pub use family::{
     SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker, status_sink,
