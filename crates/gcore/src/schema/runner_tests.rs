@@ -1212,9 +1212,13 @@ fn interactive_role_expiry_follows_the_grant_and_rewrites_only_when_short() -> a
     RoleExpiry::read(&mut client, &rotated)?.assert_one_lifetime_past_grant(LIFETIME, "rotate");
 
     // (4) The issue path's own rotation, past the reuse ceiling, does the same.
+    // Both columns move together: principal_lifetime_guard refuses a binding whose
+    // expires_at is more than 24 hours after its issued_at.
     client.execute(
         "UPDATE gobby_agent_auth.principal_bindings \
-         SET issued_at = issued_at - INTERVAL '25 hours' WHERE role_name::TEXT = $1",
+         SET issued_at = issued_at - INTERVAL '25 hours', \
+             expires_at = expires_at - INTERVAL '25 hours' \
+         WHERE role_name::TEXT = $1",
         &[&rotated],
     )?;
     let (successor, reused) = issue(&mut client, LIFETIME)?;
