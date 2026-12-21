@@ -159,11 +159,32 @@ fn start_daemon() -> Result<FullDaemon, FullDaemonError> {
 
 /// The grant credential's headers: the operator bearer, then the presented grant, as the Python
 /// harness's `grant_headers` builds them (tests/e2e/test_runtime_boundary.py:734-765).
+///
+/// The handshake waits [`ADMISSION_WAIT`] rather than the replay's ten seconds: issuing the
+/// grant creates a database role, and on a shared test hub under whole-suite load that role
+/// write can queue past ten seconds behind other runs' catalog changes.
 fn grant_headers(daemon: &FullDaemon) -> Vec<(String, String)> {
     let body = json!({"machine_id": MACHINE_ID, "project_id": PROJECT_ID});
     let url = format!("{}/api/runtime/handshake", daemon.front_door());
-    let (status, payload) =
-        post_json(&url, Some(daemon.operator_key()), &body).expect("the handshake answers");
+    let response = match agent()
+        .post(&url)
+        .timeout(ADMISSION_WAIT)
+        .set(
+            "Authorization",
+            &format!("Bearer {}", daemon.operator_key()),
+        )
+        .send_json(&body)
+    {
+        Ok(response) => response,
+        Err(error) => {
+            let text = error.to_string();
+            error
+                .into_response()
+                .unwrap_or_else(|| panic!("the handshake answers: {text}"))
+        }
+    };
+    let status = response.status();
+    let payload: Value = response.into_json().expect("the handshake body is JSON");
     assert_eq!(status, 200, "the handshake was refused: {payload}");
     let grant = parse_grant_json(payload["grant"].to_string().as_bytes())
         .expect("the handshake grant parses");
