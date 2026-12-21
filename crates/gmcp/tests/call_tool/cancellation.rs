@@ -88,6 +88,9 @@ impl Daemon {
                 match pending.path.as_str() {
                     STOP => return Ok(()),
                     "/api/health" => pending.answer(200, json!({"status":"healthy"}))?,
+                    "/api/runtime/config" => {
+                        pending.answer(200, json!({"config_revision":1,"settings":{}}))?;
+                    }
                     INVENTORY if !hold_inventory => {
                         pending.answer(200, json!({"success":true,"tool_timeouts":{}}))?;
                     }
