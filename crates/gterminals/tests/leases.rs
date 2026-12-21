@@ -928,3 +928,105 @@ async fn focus_gained_or_unchanged_never_tells_the_observer() -> anyhow::Result<
     assert!(seen(&calls).is_empty());
     Ok(())
 }
+
+/// Python's `take_control` (terminals/leases.py:512): a takeover that unfocuses the displaced
+/// holder tells the observer once no attachment keeps focus.
+#[tokio::test]
+async fn a_takeover_that_unfocuses_the_holder_tells_the_observer() -> anyhow::Result<()> {
+    let (registry, _events) = Registry::new(32);
+    let (observer, calls) = recording_observer();
+    registry.set_focus_observer(observer);
+    let terminal = Uuid::new_v4();
+    let (first_req, second_req) = (requester(), requester());
+    let first = registry
+        .attach(terminal, first_req, Viewer::Web, Backend::Native)
+        .await?;
+    let second = registry
+        .attach(terminal, second_req, Viewer::Web, Backend::Native)
+        .await?;
+    registry.take_control(first, first_req, false).await?;
+    registry.set_focus(first, first_req, true).await?;
+
+    let taken = registry.take_control(second, second_req, true).await?;
+    assert_eq!(taken.displaced, Some(first.id));
+    assert_eq!(seen(&calls), [terminal]);
+    Ok(())
+}
+
+/// Python's `release_control` (terminals/leases.py:536): releasing a focused lease tells the
+/// observer only when no other attachment keeps focus, and taking a free lease tells it
+/// nothing.
+#[tokio::test]
+async fn releasing_a_focused_lease_tells_the_observer_once_no_focus_is_left() -> anyhow::Result<()>
+{
+    let (registry, _events) = Registry::new(32);
+    let (observer, calls) = recording_observer();
+    registry.set_focus_observer(observer);
+    let terminal = Uuid::new_v4();
+    let (first_req, second_req) = (requester(), requester());
+    let first = registry
+        .attach(terminal, first_req, Viewer::Web, Backend::Native)
+        .await?;
+    let second = registry
+        .attach(terminal, second_req, Viewer::Web, Backend::Native)
+        .await?;
+    registry.take_control(first, first_req, false).await?;
+    registry.set_focus(first, first_req, true).await?;
+    registry.set_focus(second, second_req, true).await?;
+
+    registry.release_control(first, first_req).await?;
+    assert!(seen(&calls).is_empty(), "the second viewer keeps focus");
+    registry.take_control(second, second_req, false).await?;
+    assert!(seen(&calls).is_empty(), "a free lease displaces nobody");
+    registry.release_control(second, second_req).await?;
+    assert_eq!(seen(&calls), [terminal]);
+    Ok(())
+}
+
+/// Python's `finalize` (terminals/leases.py:563): finalizing a focused viewer tells the observer
+/// once no live attachment keeps focus. The observer runs after the registry lets go, so one
+/// that takes the terminal's lock and reads focus again finishes.
+#[tokio::test]
+async fn finalizing_the_last_focused_viewer_tells_the_observer_with_no_lock_held()
+-> anyhow::Result<()> {
+    let (registry, _events) = Registry::new(32);
+    let registry = Arc::new(registry);
+    let (reentered, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let observer: FocusObserver = Arc::new({
+        let registry = Arc::downgrade(&registry);
+        move |terminal| -> BoxFuture<'static, ()> {
+            let registry = registry.clone();
+            let reentered = reentered.clone();
+            Box::pin(async move {
+                let Some(registry) = registry.upgrade() else {
+                    return;
+                };
+                let _terminal = registry.lock(terminal).await;
+                let _ = reentered.send((terminal, registry.focus_held(terminal).await));
+            })
+        }
+    });
+    registry.set_focus_observer(observer);
+    let terminal = Uuid::new_v4();
+    let (web_req, gclient_req) = (requester(), requester());
+    let web = registry
+        .attach(terminal, web_req, Viewer::Web, Backend::Native)
+        .await?;
+    let gclient = registry
+        .attach(terminal, gclient_req, Viewer::Gclient, Backend::Native)
+        .await?;
+    registry.set_focus(web, web_req, true).await?;
+    registry.set_focus(gclient, gclient_req, true).await?;
+
+    registry.finalize(web, web_req, "detach").await?;
+    assert!(heard.try_recv().is_err(), "gclient still holds focus");
+    let finalized = tokio::time::timeout(
+        Duration::from_secs(5),
+        registry.finalize(gclient, gclient_req, "detach"),
+    )
+    .await;
+    assert!(finalized.is_ok(), "the observer deadlocked on a held lock");
+    finalized??;
+    assert_eq!(heard.try_recv().ok(), Some((terminal, false)));
+    Ok(())
+}
