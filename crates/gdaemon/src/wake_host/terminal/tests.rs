@@ -54,6 +54,14 @@ enum Interrupt {
     ReplacePane(Uuid),
     /// The terminal is bound to another session.
     Rebind { terminal: Uuid, session: Uuid },
+    /// The terminal loses its session binding; its row stays live.
+    Unbind(Uuid),
+    /// The pane's process is replaced under the same terminal and attempt.
+    NewProcess(Uuid),
+    /// The pane moves to another host locator under the same terminal and attempt.
+    MoveLocator(Uuid),
+    /// The transcript's turn answer changes: `None` reads as a probe failure.
+    Turn(Option<bool>),
     /// The session reads its mailbox.
     MailboxRead(Uuid),
     /// The session's status changes.
@@ -165,6 +173,31 @@ impl Pane {
                 )
                 .await;
             }
+            Interrupt::Unbind(terminal) => {
+                self.execute(
+                    "UPDATE terminals SET session_id = NULL WHERE id = $1",
+                    &[&terminal],
+                )
+                .await;
+            }
+            Interrupt::NewProcess(terminal) => {
+                self.execute(
+                    "UPDATE terminals
+                     SET process = jsonb_build_object(
+                         'pid', COALESCE((process->>'pid')::int, 0) + 1)
+                     WHERE id = $1",
+                    &[&terminal],
+                )
+                .await;
+            }
+            Interrupt::MoveLocator(terminal) => {
+                self.execute(
+                    "UPDATE terminals SET locator_key = locator_key || ':moved' WHERE id = $1",
+                    &[&terminal],
+                )
+                .await;
+            }
+            Interrupt::Turn(open) => *self.turn.lock().unwrap() = open,
             Interrupt::MailboxRead(session) => {
                 self.execute(
                     "UPDATE inter_session_messages SET delivered_at = now()
@@ -432,6 +465,21 @@ impl Rig {
             .query_one("SELECT status FROM sessions WHERE id = $1", &[&session])
             .await?
             .get(0))
+    }
+
+    /// The session row's (status, updated_at, last_activity).
+    async fn row(&self, session: Uuid) -> Result<(String, DateTime<Utc>, DateTime<Utc>)> {
+        let row = self
+            .hub
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT status, updated_at, last_activity FROM sessions WHERE id = $1",
+                &[&session],
+            )
+            .await?;
+        Ok((row.get(0), row.get(1), row.get(2)))
     }
 
     /// The session's attention item: (state, reason, fingerprint), when a row exists.
@@ -963,25 +1011,30 @@ async fn every_write_passes_the_guard() -> Result<()> {
 }
 
 /// T13: the guard reads state without a reconcile: a session that turns active between
-/// the text and Enter stays active, takes no Enter, and the wake is indeterminate.
+/// the text and Enter stays active, takes no Enter, and the wake is indeterminate. The guard
+/// writes nothing to the row: no idling, no compare-and-set of its update or activity time,
+/// and no status effect, though its turn reads a settled transcript an idle-prompt reconcile
+/// would idle.
 #[tokio::test]
 async fn the_guard_reads_state_without_a_reconcile() -> Result<()> {
     let rig = Rig::new().await?;
     let (session, terminal) = rig.seat(190).await?;
     claude(&rig, session).await?;
+    let (_, updated_at, last_activity) = rig.row(session).await?;
+    rig.hub.sent.take();
     Pane::arm(&rig.pane.after_paste, Interrupt::Status(session, "active"));
     assert_eq!(
         rig.dispatch(session).await?,
         LiveWake::Indeterminate(WakeMethod::Terminal)
     );
-    assert_eq!(rig.pane.kinds(), [Kind::Text]);
+    assert_eq!(rig.pane.kinds(), [Kind::Text], "no Enter");
     assert_eq!(rig.ledger(terminal).await, held_wake());
-    assert_eq!(rig.status(session).await?, "active");
     assert_eq!(
-        rig.pane.turn_reads.load(Ordering::SeqCst),
-        1,
-        "only the dispatcher's activity read probes the turn"
+        rig.row(session).await?,
+        ("active".to_owned(), updated_at, last_activity),
+        "the row is exactly as the change left it"
     );
+    assert!(rig.hub.sent.take().is_empty(), "no status effect");
     Ok(())
 }
 
@@ -1154,6 +1207,185 @@ async fn a_blocked_composer_raises_and_retires_its_attention_item() -> Result<()
     );
     assert_eq!(rig.attention(spawned).await?, None);
     Ok(())
+}
+
+/// A rig whose same-fixture control seat `n` took the wake, its writes then cleared.
+async fn controlled_rig(n: u128) -> Result<Rig> {
+    let rig = Rig::new().await?;
+    let (control, _) = rig.seat(n).await?;
+    assert_eq!(rig.dispatch(control).await?, delivered(), "control");
+    rig.pane.writes.lock().unwrap().clear();
+    Ok(rig)
+}
+
+/// T16, case 1: write authority is the binding itself. A terminal the session reaches only
+/// through its terminal context, with no session bound to the row, takes no write. A
+/// same-fixture bound seat takes the wake.
+#[tokio::test]
+async fn a_context_routed_unbound_terminal_takes_no_write() -> Result<()> {
+    let rig = controlled_rig(400).await?;
+    let (session, terminal) = rig.seat(402).await?;
+    rig.pane.fire(Interrupt::Unbind(terminal)).await;
+    assert_eq!(
+        rig.dispatch(session).await?,
+        skipped("send_keys_target_unconfirmed")
+    );
+    assert!(rig.pane.writes().is_empty(), "{:?}", rig.pane.writes());
+    Ok(())
+}
+
+/// T16, case 2: a terminal unbound at final admission, after the dispatcher's own reads, is
+/// refused the text with nothing written; the unbinding is proved to have fired first.
+#[tokio::test]
+async fn an_unbinding_before_the_text_refuses_it() -> Result<()> {
+    let rig = controlled_rig(404).await?;
+    let (session, terminal) = rig.seat(406).await?;
+    Pane::arm(&rig.pane.on_foreground, Interrupt::Unbind(terminal));
+    let answer = rig.dispatch(session).await?;
+    assert!(
+        rig.pane.on_foreground.lock().unwrap().is_none(),
+        "the unbinding fired at final admission"
+    );
+    assert_eq!(answer, skipped("send_keys_target_unconfirmed"));
+    assert!(rig.pane.writes().is_empty(), "{:?}", rig.pane.writes());
+    Ok(())
+}
+
+/// T16, case 3: a terminal unbound between the text and its Enter takes no Enter.
+#[tokio::test]
+async fn an_unbinding_before_the_enter_withholds_it() -> Result<()> {
+    let rig = controlled_rig(408).await?;
+    let (session, terminal) = rig.seat(410).await?;
+    Pane::arm(&rig.pane.after_paste, Interrupt::Unbind(terminal));
+    assert_eq!(
+        rig.dispatch(session).await?,
+        LiveWake::Indeterminate(WakeMethod::Terminal)
+    );
+    assert!(rig.pane.after_paste.lock().unwrap().is_none());
+    assert_eq!(rig.pane.kinds(), [Kind::Text], "no Enter");
+    assert_eq!(rig.ledger(terminal).await, held_wake());
+    Ok(())
+}
+
+/// T17: a focus release replays a withheld wake only into the pane it was withheld from. The
+/// pane is replaced by `replace` under the same terminal id before focus is lost, so the
+/// release writes nothing, records no wake, and a second release types nothing. The mail stays
+/// unread and the session stays bound, so only the pane's identity refuses; an ordinary wake
+/// afterwards reaches the new pane. A same-fixture held wake on an unchanged pane replays once.
+async fn a_release_skips_a_pane_replaced_by(replace: fn(Uuid) -> Interrupt) -> Result<()> {
+    let rig = Rig::new().await?;
+    let dispatcher = LiveWakeDispatcher::default();
+
+    let (control, control_terminal) = rig.seat(420).await?;
+    rig.pane.focus(control_terminal, true).await;
+    assert_eq!(
+        rig.dispatch_with(&dispatcher, control, None).await?,
+        skipped("pane_focused")
+    );
+    rig.pane.focus(control_terminal, false).await;
+    rig.release(&dispatcher, control_terminal).await;
+    assert_eq!(rig.pane.writes(), wake_typed(), "control");
+    rig.pane.writes.lock().unwrap().clear();
+
+    let (session, terminal) = rig.seat(422).await?;
+    rig.pane.focus(terminal, true).await;
+    assert_eq!(
+        rig.dispatch_with(&dispatcher, session, None).await?,
+        skipped("pane_focused")
+    );
+    rig.pane.fire(replace(terminal)).await;
+    rig.pane.focus(terminal, false).await;
+    rig.release(&dispatcher, terminal).await;
+    assert!(rig.pane.writes().is_empty(), "{:?}", rig.pane.writes());
+    assert!(rig.sent_at(session).await?.is_none());
+    rig.release(&dispatcher, terminal).await;
+    assert!(rig.pane.writes().is_empty(), "second release");
+
+    assert_eq!(
+        rig.dispatch_with(&dispatcher, session, None).await?,
+        delivered(),
+        "an ordinary wake reaches the new pane"
+    );
+    Ok(())
+}
+
+/// T17, case 1: a new attempt of the terminal.
+#[tokio::test]
+async fn a_release_skips_a_new_attempt() -> Result<()> {
+    a_release_skips_a_pane_replaced_by(Interrupt::ReplacePane).await
+}
+
+/// T17, case 2: a new process in the same attempt.
+#[tokio::test]
+async fn a_release_skips_a_new_process() -> Result<()> {
+    a_release_skips_a_pane_replaced_by(Interrupt::NewProcess).await
+}
+
+/// T17, case 3: a new host locator in the same attempt.
+#[tokio::test]
+async fn a_release_skips_a_new_locator() -> Result<()> {
+    a_release_skips_a_pane_replaced_by(Interrupt::MoveLocator).await
+}
+
+/// T18, before the text: each write needs a fresh reading of no open turn. The turn reads
+/// `turn` from the dispatcher's foreground read on (after its activity read saw it settled,
+/// before the text), so the text is refused with nothing written. The change is proved to have
+/// fired in that phase, and a same-fixture seat with a settled turn takes the wake.
+async fn a_turn_change_before_the_text_refuses_it(turn: Option<bool>) -> Result<()> {
+    let rig = controlled_rig(450).await?;
+    let (session, _) = rig.seat(452).await?;
+    Pane::arm(&rig.pane.on_foreground, Interrupt::Turn(turn));
+    let answer = rig.dispatch(session).await?;
+    assert!(
+        rig.pane.on_foreground.lock().unwrap().is_none(),
+        "the change fired before the text"
+    );
+    assert_eq!(answer, skipped("composer_unconfirmed"));
+    assert!(rig.pane.writes().is_empty(), "{:?}", rig.pane.writes());
+    Ok(())
+}
+
+/// T18, before the Enter: the turn reads `turn` from just after the text, so the Enter is
+/// withheld and the text stays held.
+async fn a_turn_change_before_the_enter_withholds_it(turn: Option<bool>) -> Result<()> {
+    let rig = controlled_rig(460).await?;
+    let (session, terminal) = rig.seat(462).await?;
+    Pane::arm(&rig.pane.after_paste, Interrupt::Turn(turn));
+    assert_eq!(
+        rig.dispatch(session).await?,
+        LiveWake::Indeterminate(WakeMethod::Terminal)
+    );
+    assert!(
+        rig.pane.after_paste.lock().unwrap().is_none(),
+        "the change fired after the text"
+    );
+    assert_eq!(rig.pane.kinds(), [Kind::Text], "no Enter");
+    assert_eq!(rig.ledger(terminal).await, held_wake());
+    Ok(())
+}
+
+/// T18, case 1: a turn opens before the text.
+#[tokio::test]
+async fn an_opened_turn_refuses_the_text() -> Result<()> {
+    a_turn_change_before_the_text_refuses_it(Some(true)).await
+}
+
+/// T18, case 2: the transcript turns unreadable before the text.
+#[tokio::test]
+async fn an_unreadable_turn_refuses_the_text() -> Result<()> {
+    a_turn_change_before_the_text_refuses_it(None).await
+}
+
+/// T18, case 3: a turn opens between the text and its Enter.
+#[tokio::test]
+async fn an_opened_turn_withholds_the_enter() -> Result<()> {
+    a_turn_change_before_the_enter_withholds_it(Some(true)).await
+}
+
+/// T18, case 4: the transcript turns unreadable between the text and its Enter.
+#[tokio::test]
+async fn an_unreadable_turn_withholds_the_enter() -> Result<()> {
+    a_turn_change_before_the_enter_withholds_it(None).await
 }
 
 /// When the restart left a session active: an hour before the test's horizon.
