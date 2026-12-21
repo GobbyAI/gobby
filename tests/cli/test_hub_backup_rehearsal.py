@@ -87,7 +87,7 @@ def stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RehearsalHarness:
     containers, volumes = {}, {}
     for digit, (role, inner, outer, mount) in enumerate(
         (
-            ("postgres", 5432, 60898, "/var/lib/postgresql"),
+            ("postgres", 5432, 60901, "/var/lib/postgresql"),
             ("qdrant", 6333, 6339, "/qdrant/storage"),
             ("falkordb", 6379, 16390, "/var/lib/falkordb/data"),
         ),
@@ -149,7 +149,8 @@ def test_profile_routes_backup_to_owned_datastores(stack: RehearsalHarness) -> N
 
 
 @pytest.mark.parametrize(
-    "port", [60891, 60892, 60893, 60894, 60895, 60896, 60897, 6333, 6379, 60990]
+    "port",
+    [60891, 60892, 60893, 60894, 60895, 60896, 60897, 60898, 60899, 60900, 6333, 6379, 60990],
 )
 def test_profile_rejects_shared_endpoints_before_access(stack: RehearsalHarness, port: int) -> None:
     stack.data["services"]["postgres"]["port"] = port
