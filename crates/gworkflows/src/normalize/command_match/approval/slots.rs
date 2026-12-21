@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::git::{after_flags, alias_stage, configured_stage, global_option_words};
+use super::git_subcommands::{runs_configured_command, word_expands};
 use super::subjects::{Setup, Subject};
 use super::words::{WordSyntax, basename_is, has_active, single_field, slot_hazard, word_syntax};
 use super::{Guarded, MAX_DEPTH, Unreadable, unwrapped};
@@ -244,6 +245,18 @@ impl Stage<'_> {
                     if matches!(word.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
                         pending.push((argv[index + 1..].to_vec(), depth + 1));
                     }
+                }
+            }
+            if name == "git"
+                && let Some(offset) = self.tail_index(&argv)
+            {
+                // A subcommand that is not built in runs what a config file defines for it.
+                let expands = self.raw[offset..]
+                    .iter()
+                    .map(|raw| word_expands(raw))
+                    .collect::<Guarded<Vec<_>>>()?;
+                if runs_configured_command(&argv, &expands) {
+                    return Ok(true);
                 }
             }
             if name == "git"

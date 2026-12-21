@@ -32,6 +32,11 @@ from gobby.hooks._shell_execution_words import _unwrap
 from gobby.hooks.provider_launch_guard import _python_name, _python_program
 
 from .approval_git_scripts import git_shell_scripts
+from .approval_git_subcommands import (
+    _GIT_BUILTIN_SUBCOMMANDS,
+    _GIT_READ_ONLY_SUBCOMMANDS,
+    git_runs_configured_command,
+)
 from .condition_helpers import _GIT_GLOBAL_FLAGS, _GIT_GLOBAL_VALUE_OPTIONS
 from .engine.command_matching import (
     LanguageBodies,
@@ -56,59 +61,6 @@ _UV_ENVIRONMENT = re.compile(r"UV_PROJECT_ENVIRONMENT=[\w./-]+")
 _PYTHON_STDIN_OPTIONS = frozenset({"-B", "-E", "-I", "-O", "-OO", "-P", "-q", "-s", "-S", "-u"})
 # Script arguments: no operator, redirection, quote, expansion, brace, glob or tilde.
 _PLAIN_ARGUMENT = re.compile(r"[\w./@%+=:,-]+")
-# Git subcommands whose operands are revisions or pathspecs. Git runs a program
-# from a positional only for subcommands such as `bisect run`, so these stay data.
-_GIT_READ_ONLY_SUBCOMMANDS = frozenset(
-    {
-        "blame",
-        "cat-file",
-        "describe",
-        "diff",
-        "log",
-        "ls-files",
-        "ls-tree",
-        "rev-list",
-        "rev-parse",
-        "show",
-        "shortlog",
-        "status",
-    }
-)
-_GIT_BUILTIN_SUBCOMMANDS = _GIT_READ_ONLY_SUBCOMMANDS | {
-    "add",
-    "am",
-    "apply",
-    "archive",
-    "bisect",
-    "branch",
-    "checkout",
-    "cherry-pick",
-    "clean",
-    "clone",
-    "commit",
-    "config",
-    "fetch",
-    "gc",
-    "grep",
-    "init",
-    "merge",
-    "mv",
-    "notes",
-    "pull",
-    "push",
-    "rebase",
-    "reflog",
-    "remote",
-    "reset",
-    "restore",
-    "revert",
-    "rm",
-    "stash",
-    "submodule",
-    "switch",
-    "tag",
-    "worktree",
-}
 _ASSIGNMENT_HEADS = frozenset({"export", "declare", "local", "readonly", "typeset"})
 # A double-quoted expansion that can still yield one word per element: "$@", "${a[@]}", and
 # any indirect "${!a}", since a may name arr[@] or @.
@@ -509,6 +461,19 @@ def _slot_hazard(raw: str, *, quoted_expansions: bool = True) -> bool:
     )
 
 
+def _git_word_expands(raw: str) -> bool:
+    """Whether a word expands: a parameter, substitution, brace, glob or process substitution.
+
+    ``$'...'`` is quoting, so it does not expand. A word that opens with an unquoted
+    parenthesis is the body of ``<(...)`` or ``>(...)``.
+    """
+    if any(_word_syntax(raw)) or raw.startswith("("):
+        return True
+    return any(
+        active and char in "*?[" for char, active in _characters(raw, parameter_wildcard=False)
+    )
+
+
 def _command_slots(subject: str, *, strict: bool = False) -> bool:
     """Inspect two CLI positional slots, skipping literal flags and --config.
 
@@ -617,6 +582,10 @@ def _stage_slots(words: list[str], raw: list[str], *, strict: bool = False) -> b
             and len(argv) <= len(words)
             and argv[1:] == words[len(words) - len(argv) + 1 :]
         ):
+            # A subcommand that is not built in runs what a config file defines for it.
+            expands = [_git_word_expands(word) for word in raw[len(words) - len(argv) :]]
+            if git_runs_configured_command(argv, expands):
+                return True
             cursor = 1
             while cursor < len(argv):
                 word = argv[cursor]
