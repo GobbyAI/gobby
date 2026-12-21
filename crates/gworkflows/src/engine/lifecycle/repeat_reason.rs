@@ -23,6 +23,11 @@ const COLLAPSE_NOTE: &str = "(full reason shown earlier this turn — scroll up)
 const FALLBACK_RULE: &str = "rule-engine-block";
 /// `INSTRUCTION_CALL_PREFIXES` (instruction_requirements.py:106).
 const INSTRUCTION_CALL_PREFIXES: [&str; 2] = ["get_skill(", "get_skill_file("];
+/// The shared skill-fetch directive `format_skill_block_reason` keys on (formatting.py:45).
+const SKILL_FETCH_CALL: &str = "call_tool(\"gobby-skills\", \"get_skill";
+/// `SKILL_BLOCK_ATOMICITY_NOTICE` (formatting.py:37-40).
+const ATOMICITY_NOTICE: &str = "The blocked tool call never executed. No compound-shell segment \
+    ran. After loading the required instructions, rerun the entire tool call.";
 
 static RULE_REASON: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^Rule enforced by Gobby: \[([^\]]+)\]").expect("rule reason header pattern")
@@ -42,8 +47,15 @@ static BACKTICK_FORM: LazyLock<Regex> =
 
 /// The verbose-once step of `_finalize_block_response` (evaluation.py:315-317, 396-406), run
 /// after the block's recovery state is recorded. The rule is `rule_name`, else the one in the
-/// reason's standard header, else `rule-engine-block`.
-pub(super) fn finalize(state: &mut State, rule_name: Option<&str>, response: &mut HookResponse) {
+/// reason's standard header, else `rule-engine-block`. On a BeforeTool event the skill-block
+/// atomicity notice is added last, after the collapse (evaluation.py:409-412), so the stored
+/// signature keeps the reason without it.
+pub(super) fn finalize(
+    state: &mut State,
+    rule_name: Option<&str>,
+    before_tool: bool,
+    response: &mut HookResponse,
+) {
     if response.decision != HookDecision::Block {
         return;
     }
@@ -68,6 +80,28 @@ pub(super) fn finalize(state: &mut State, rule_name: Option<&str>, response: &mu
         shown.push(Value::String(signature));
         state.scope_set(SHOWN, Value::Array(shown));
     }
+    if before_tool && let Some(reason) = response.reason.as_deref().and_then(skill_block_reason) {
+        response.reason = Some(reason);
+    }
+}
+
+/// `format_skill_block_reason` (formatting.py:43-56): a reason carrying the shared skill-fetch
+/// directive gains the atomicity notice once, under the header and any bare load-call line.
+fn skill_block_reason(reason: &str) -> Option<String> {
+    if !reason.contains(SKILL_FETCH_CALL) {
+        return None;
+    }
+    let replaced = reason.replace(ATOMICITY_NOTICE, "");
+    let guidance = py_strip(&replaced);
+    if !guidance.starts_with("Rule enforced by Gobby: [") {
+        return Some(format!("{ATOMICITY_NOTICE}\n{guidance}"));
+    }
+    let (header, guidance) = guidance.split_once('\n').unwrap_or((guidance, ""));
+    let (lead, rest) = guidance.split_once('\n').unwrap_or((guidance, ""));
+    if is_instruction_call_line(lead) {
+        return Some(format!("{header}\n{lead}\n{ATOMICITY_NOTICE}\n{rest}"));
+    }
+    Some(format!("{header}\n{ATOMICITY_NOTICE}\n{guidance}"))
 }
 
 /// `block_reason_signature` (blocked_tool_recovery.py:125-127).
