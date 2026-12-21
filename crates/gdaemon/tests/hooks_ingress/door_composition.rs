@@ -433,12 +433,13 @@ fn a_local_explicit_project_is_trusted_as_python_trusts_it() {
 }
 
 /// Row 11, parts (1) and (2): a rule-refused BeforeTool is answered with the refusal and
-/// writes no `loop_progress` row. The refusal is decided by the rule pass before any tool
-/// handler runs (gingress pipeline/ordering.rs:564, :606-607), so the stagnation clock is
-/// not reset by a refusal loop. Part (3), the allowed control's TOOL_STARTED row, waits for the
-/// door's progress writer. Until that writer binds (#26890), no door path writes a
-/// `loop_progress` row at all, so the unchanged-count assertion is vacuous: it starts to
-/// discriminate only once an allowed call writes one.
+/// writes no `loop_progress` row. The first refusal of the turn carries the full reason and
+/// each identical repeat the collapsed one (evaluation.py:395-406). The refusal is decided by
+/// the rule pass before any tool handler runs (gingress pipeline/ordering.rs:564, :606-607),
+/// so the stagnation clock is not reset by a refusal loop. Part (3), the allowed control's
+/// TOOL_STARTED row, waits for the door's progress writer. Until that writer binds (#26890),
+/// no door path writes a `loop_progress` row at all, so the unchanged-count assertion is
+/// vacuous: it starts to discriminate only once an allowed call writes one.
 #[test]
 fn a_rule_refused_tool_call_writes_no_progress_row() {
     // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line
@@ -456,6 +457,17 @@ fn a_rule_refused_tool_call_writes_no_progress_row() {
             json!(200)
         );
         let denial = expected(&corpus_rows("rule_outcomes")["denial"]);
+        // Within one turn the identical refusal repeats as its header and the collapse note.
+        let mut repeat = denial.clone();
+        let reason = &mut repeat["body"]["hookSpecificOutput"]["permissionDecisionReason"];
+        let header = reason
+            .as_str()
+            .and_then(|full| full.split_once('\n'))
+            .map(|(header, _)| header.to_owned())
+            .expect("the corpus denial reason has a header line");
+        *reason = json!(format!(
+            "{header} (full reason shown earlier this turn — scroll up)."
+        ));
         let before = loop_progress(run.url());
         for attempt in 0..3 {
             let refused = deliver(
@@ -470,8 +482,9 @@ fn a_rule_refused_tool_call_writes_no_progress_row() {
             .await;
             let mut refused = refused;
             refused["body"] = scrub_session(refused["body"].take());
+            let answer = if attempt == 0 { &denial } else { &repeat };
             assert_eq!(
-                refused, denial,
+                &refused, answer,
                 "attempt {attempt} is answered with the rule's refusal"
             );
         }
