@@ -1574,3 +1574,6 @@ mod barrier;
 
 #[path = "hook_inbox_drain_acks.rs"]
 mod acks;
+
+#[path = "hook_inbox_drain_claimant.rs"]
+mod claimant;

@@ -973,6 +973,8 @@ enum Step {
     Outcome(AdapterOutcome),
     /// Runs as `Gated`, then answers with this exact outcome.
     GatedOutcome(Arc<Gate>, AdapterOutcome),
+    /// Runs as `Gated`, then fails with this error.
+    GatedFail(Arc<Gate>, AdapterExecutionError),
 }
 
 /// A worker the test holds open: it answers `{"continue": true}`, or fails when `fails`.
@@ -1094,6 +1096,11 @@ impl AdapterExecution for ScriptedAdapter {
                     gate.started.notify_one();
                     gate.release.notified().await;
                     Ok(outcome)
+                }
+                Some(Step::GatedFail(gate, error)) => {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                    Err(error)
                 }
                 Some(Step::Stall(delay)) => {
                     tokio::time::sleep(delay).await;
