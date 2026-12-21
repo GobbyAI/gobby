@@ -22,7 +22,8 @@ use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerWire}
 use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWsHost, VoiceWsHostPort};
 use serde_json::{Map, Value, json};
 
-const VOICE_MESSAGES: [&str; 5] = [
+const VOICE_MESSAGES: [&str; 6] = [
+    "tts_pin",
     "tts_stop",
     "voice_audio",
     "voice_mode_toggle",
