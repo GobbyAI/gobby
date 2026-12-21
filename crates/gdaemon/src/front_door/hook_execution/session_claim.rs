@@ -311,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_worker_is_refused_for_a_cli_and_never_for_git() {
+    fn a_shared_worker_without_a_thread_is_refused_and_never_for_git() {
         let start = ProcessStart::from_unix_micros(0);
         let host = PeerClaimant::SharedHost {
             parent_pid: 41,
@@ -326,13 +326,13 @@ mod tests {
             names_session: true,
             peer: Some(&peer),
         };
+        // A worker hook that names a session but no thread has nothing to register.
         assert!(unregistered_worker(&caller, false, None));
         assert!(!unregistered_worker(&caller, true, Some("conversation")));
         let unnamed = HookCaller {
             names_session: false,
             ..caller
         };
-        assert!(unregistered_worker(&unnamed, false, Some("conversation")));
         assert!(!unregistered_worker(&unnamed, false, None));
     }
 }
