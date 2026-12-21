@@ -874,8 +874,10 @@ fn first_turn_inventory_runs_before_the_handler_in_verified_scope() {
     );
 }
 
+/// Python marks the session once the listing is queued, whatever the
+/// inventory returns (workflows/engine/core.py:467-478), so a failed read does not retry.
 #[test]
-fn first_turn_inventory_failure_preserves_decision_and_can_retry() {
+fn first_turn_inventory_failure_preserves_decision_and_marks_listed() {
     for decision in [HookDecision::Allow, HookDecision::Block] {
         let (response, staged) = first_turn_inventory(None, decision);
         assert_eq!(response.decision, decision);
@@ -883,7 +885,14 @@ fn first_turn_inventory_failure_preserves_decision_and_can_retry() {
             assert_eq!(response.reason.as_deref(), Some("fixture rule block"));
         }
         assert!(response.context_contributors().is_empty());
-        assert!(staged == StagedEffects::default());
+        assert_eq!(
+            staged.session_id,
+            Some(json!("2851582c-2f9f-463c-852d-7f8bacb39aea"))
+        );
+        assert_eq!(
+            staged.session_variables,
+            Some(json!({"servers_listed": true}))
+        );
     }
 }
 
