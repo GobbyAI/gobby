@@ -1427,6 +1427,7 @@ fn a_payload_machine_does_not_select_the_reconciled_scope() -> Result<()> {
 fn a_stalled_reconcile_does_not_stall_the_hook() -> Result<()> {
     const BUDGET: Duration = Duration::from_secs(8);
     let hub = start_hub()?;
+    no_default_agent(&hub)?;
     Cli::own()?.stores(&hub, "claude", CANONICAL, EXTERNAL, "active")?;
     let call = || hook(&hub, EpochScope::Local, HUB, "pre-tool-use", "PreToolUse");
     let pass = Recorder::new(allow);
