@@ -144,6 +144,12 @@ async fn get(home: &Path) -> Result<String, Refused> {
     blocking(move || read_document(root.as_deref())).await
 }
 
+/// The stored document as a session start seeds it (profile.py:66-77), read as `GET` reads it.
+/// RED stub: it answers an empty document until GREEN reads it.
+pub async fn read_user_profile(_home: &Path) -> Result<String, String> {
+    Ok(String::new())
+}
+
 pub(crate) async fn check_put(
     services: &ProjectServices,
     headers: &HeaderMap,

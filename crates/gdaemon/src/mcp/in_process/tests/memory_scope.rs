@@ -287,6 +287,9 @@ async fn door_gateway(pool: Arc<Pool>, hub: Uuid, home: &Path) -> (Arc<dyn PreDi
     let (_epoch, config) = watch::channel(ConfigEpoch::unpublished());
     let door = hook_extensions(
         HookExtensionInputs {
+            coordinator: Arc::new(
+                gobby_ingress::sessions::coordinator::SessionCoordinator::default(),
+            ),
             pool,
             hub,
             home: home.to_owned(),

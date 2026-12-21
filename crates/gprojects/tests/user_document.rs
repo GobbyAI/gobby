@@ -19,6 +19,7 @@ use gobby_core::family::{
 };
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_projects::ProjectsFamily;
+use gobby_projects::user_document::read_user_profile;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -172,6 +173,34 @@ async fn get_matches_python() {
             StatusCode::NOT_FOUND,
             json!({ "detail": "files_home is missing" })
         )
+    );
+}
+
+/// A session start reads the document as `GET` does: stripped, and empty when absent. A daemon
+/// that is not the files owner reads nothing.
+#[tokio::test]
+#[cfg(unix)]
+async fn a_session_start_reads_the_profile_as_get_does() {
+    let fixture = Fixture::new();
+    let path = serde_json::to_string(fixture.files.to_str().unwrap()).unwrap();
+    let bootstrap = fixture.home.join("bootstrap.yaml");
+    fs::write(
+        &bootstrap,
+        format!("datastore_mode: local\nfiles_home: {path}\n"),
+    )
+    .unwrap();
+    fs::write(fixture.files.join(PROFILE), " \r\nhello\r\n地球\r\n ").unwrap();
+    assert_eq!(
+        read_user_profile(&fixture.home).await,
+        Ok("hello\n地球".to_owned())
+    );
+    fs::remove_file(fixture.files.join(PROFILE)).unwrap();
+    assert_eq!(read_user_profile(&fixture.home).await, Ok(String::new()));
+    let remote = "datastore_mode: remote\nhub_daemon_url: https://hub.example\n";
+    fs::write(&bootstrap, remote).unwrap();
+    assert_eq!(
+        read_user_profile(&fixture.home).await,
+        Err("this daemon is not the files owner".to_owned())
     );
 }
 
