@@ -254,7 +254,8 @@ impl ToolFamily for CarrierFamily {
                     Ok::<Value, ToolError>(json!({"echo": true}))
                 }
             },
-        );
+        )
+        .read_only(true);
         let probe = Arc::clone(&self.0);
         let wait = ToolDefinition::new(
             wait_tool(),
@@ -269,7 +270,8 @@ impl ToolFamily for CarrierFamily {
                     Ok::<Value, ToolError>(json!({"released": args.timeout}))
                 }
             },
-        );
+        )
+        .read_only(true);
         ToolServer::new(CARRIER, "Fixture carrier family", vec![relay, echo, wait])
     }
 }
