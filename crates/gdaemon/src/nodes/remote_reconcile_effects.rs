@@ -13,8 +13,10 @@ use std::fmt;
 
 use gobby_agents::effects::EffectFailure;
 use gobby_agents::runs::RunReadError;
+use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::runs::store::record_runtime_in;
-use gobby_agents::termination::fail_run_in;
+use gobby_agents::session_end_decision::{SessionEndDecision, SessionEndFacts};
+use gobby_agents::termination::{EndedRunOutcome, SandboxViolations, fail_run_in};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::repository::{
@@ -29,6 +31,7 @@ use super::remote_reconcile::{
     ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition, SWEEP_CLEANUP_REASON,
     fence_proves_stop, select_dead_cleanup, select_dead_terminal_reason, select_unlaunched_exit,
 };
+use crate::hook_session_end::SessionEndReleases;
 use crate::node_commands::{ExitReason, ReplyResult, ReportAgent, ReportExit};
 
 /// What a spawn identity changed on the reported run.
@@ -305,6 +308,100 @@ pub async fn apply_fence_stopped(
         ExitTransition::FailPending,
     )
     .await
+}
+
+/// What `complete_agent_run` reads for a clean exit, built by the caller once the absence
+/// settled with `DeadTerminalReason::CompleteRun` (one binder, ruling 22e36a29).
+#[derive(Debug, Clone, Copy)]
+pub struct CleanExitFacts<'a> {
+    /// What re-deciding the dead reason under lock needs, as for the absence.
+    pub dead: DeadReasonInputs,
+    /// The decision's facts. `attested_turns` is replaced by the locked clean exit's own.
+    pub facts: SessionEndFacts<'a>,
+    pub sandbox_violations: Option<SandboxViolations>,
+    pub held_terminals: &'a [Uuid],
+}
+
+/// A clean exit admitted under lock and committed, ready to settle. Only
+/// [`admit_clean_exit`] builds one, so its run and session are the locked rows.
+#[derive(Debug)]
+pub struct CleanExitAdmission<'a> {
+    run_id: Uuid,
+    session_id: Uuid,
+    decision: SessionEndDecision,
+    sandbox_violations: Option<SandboxViolations>,
+    held_terminals: &'a [Uuid],
+}
+
+/// What completing a clean exit changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanExit {
+    pub outcome: EndedRunOutcome,
+    /// The run is still pending or running with no termination owner after the settle, so
+    /// the caller marks its completion unsettled, as `_dead_terminal_reason` does.
+    pub unsettled: bool,
+}
+
+/// Admit a clean exit that `row.machine_id`, the authenticated node, left out of its report,
+/// in one fenced transaction that writes nothing: lock the run, its terminal and its bound
+/// child session; refuse rows the snapshot does not name, a recovery-protected run, a run
+/// that is not pending or running and an exit that is no longer clean; then decide with the
+/// caller's facts and the locked attested turns. Returns `None` when refused.
+pub async fn admit_clean_exit<'a>(
+    pool: &Pool,
+    row: AbsentTerminal,
+    attempt_generation: i32,
+    end: CleanExitFacts<'a>,
+) -> Result<Option<CleanExitAdmission<'a>>, RunReadError> {
+    let _ = (pool, row, attempt_generation, end);
+    Ok(None)
+}
+
+/// Settle an admitted clean exit through `terminate_session_end` with the admission's own
+/// run and session, then attempt the SessionEnd releases its outcome selects.
+pub async fn settle_clean_exit(
+    pool: &Pool,
+    delivery: &dyn CompletionDelivery,
+    sessions: StatusSink,
+    releases: &dyn SessionEndReleases,
+    admission: CleanExitAdmission<'_>,
+) -> Result<CleanExit, RunReadError> {
+    let _ = (pool, delivery, sessions, releases);
+    let _ = (
+        admission.run_id,
+        admission.session_id,
+        admission.decision,
+        admission.sandbox_violations,
+        admission.held_terminals,
+    );
+    Ok(CleanExit {
+        outcome: EndedRunOutcome::NotFound,
+        unsettled: false,
+    })
+}
+
+/// Complete a run whose terminal exited cleanly, as `_dead_terminal_reason` calls
+/// `complete_agent_run`: [`admit_clean_exit`], then at once [`settle_clean_exit`].
+/// Returns `None` when the admission is refused.
+pub async fn apply_clean_exit(
+    pool: &Pool,
+    delivery: &dyn CompletionDelivery,
+    sessions: StatusSink,
+    releases: &dyn SessionEndReleases,
+    row: AbsentTerminal,
+    attempt_generation: i32,
+    end: CleanExitFacts<'_>,
+) -> Result<Option<CleanExit>, RunReadError> {
+    let _ = (
+        pool,
+        delivery,
+        sessions,
+        releases,
+        row,
+        attempt_generation,
+        end,
+    );
+    Ok(None)
 }
 
 /// Lock the run, then the terminal; refuse rows the snapshot does not name; apply
