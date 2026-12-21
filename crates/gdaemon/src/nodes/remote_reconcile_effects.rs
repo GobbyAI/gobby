@@ -455,7 +455,7 @@ async fn lock_clean_exit(
     let Some(run) = lock_run(tx, row.run_id).await? else {
         return Ok(None);
     };
-    if run.recovery_protected || !run.active {
+    if run.recovery_protected || !run.active || moved_off(&run, row) {
         return Ok(None);
     }
     let Some(terminal) = get_for_update(tx, row.terminal_id).await? else {
@@ -525,7 +525,8 @@ async fn completion_unsettled(tx: &Transaction<'_>, run_id: Uuid) -> Result<bool
 /// Lock the run, then the terminal; refuse rows the snapshot does not name; apply
 /// `transition` to the terminal; then, as `_settle_dead` does, fail a still pending or
 /// running run with its dead reason. Ruling 6032d3d7 (A): the run is settled whatever the
-/// terminal transition returned.
+/// terminal transition returned, except a run that moved to another terminal (#27047):
+/// the transition still applies and the run is left untouched.
 async fn settle_absent(
     pool: &Pool,
     sessions: StatusSink,
@@ -554,6 +555,15 @@ async fn settle_absent(
             ExitTransition::FailPending => fail_pending_in(tx, row.terminal_id).await?,
             ExitTransition::MarkExited => mark_exited_in(tx, row.terminal_id).await?,
         };
+        // The run moved to another terminal: it is left alone (#27047).
+        if moved_off(&run, row) {
+            tracing::debug!(run_id = %row.run_id, terminal_id = %row.terminal_id, "run moved off");
+            return Ok(terminal_changed.then_some(AbsentSettled {
+                terminal_changed,
+                dead: None,
+                run_failed: false,
+            }));
+        }
         let (dead, run_state) = if run.active {
             let dead_run = dead_terminal_run(tx, row.run_id, &inputs).await?;
             (
@@ -673,6 +683,14 @@ struct LockedRun {
     active: bool,
     /// Queued, pending or running: not success, error, timeout or cancelled.
     unfinished: bool,
+    /// The terminal the run names, `None` before its spawn reported an identity.
+    terminal_id: Option<Uuid>,
+}
+
+/// The run names a terminal other than the snapshot's: it moved off `row`'s terminal.
+fn moved_off(run: &LockedRun, row: AbsentTerminal) -> bool {
+    run.terminal_id
+        .is_some_and(|terminal_id| terminal_id != row.terminal_id)
 }
 
 /// Lock `run_id` and read what the effects decide on, or `None` when the run is missing.
@@ -685,7 +703,8 @@ async fn lock_run(tx: &Transaction<'_>, run_id: Uuid) -> Result<Option<LockedRun
                     OR COALESCE(metadata ->> 'daemon_stop_resume_phase', '')
                         IN ('prepared', 'launch_requested', 'runtime_persisted'),
                     status IN ('pending', 'running'),
-                    status IN ('queued', 'pending', 'running')
+                    status IN ('queued', 'pending', 'running'),
+                    terminal_id
              FROM agent_runs, LATERAL (SELECT CASE
                  WHEN jsonb_typeof(resume_metadata_json) = 'string'
                      AND pg_input_is_valid(resume_metadata_json #>> '{}', 'jsonb')
@@ -700,6 +719,7 @@ async fn lock_run(tx: &Transaction<'_>, run_id: Uuid) -> Result<Option<LockedRun
         recovery_protected: row.get(0),
         active: row.get(1),
         unfinished: row.get(2),
+        terminal_id: row.get(3),
     }))
 }
 
