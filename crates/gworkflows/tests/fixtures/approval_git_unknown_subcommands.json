@@ -51,6 +51,9 @@
  {"source": "mergetool is not treated as a built-in", "command": "git mergetool \"$F\"", "refused": true},
  {"source": "difftool is not treated as a built-in", "command": "git difftool \"$F\"", "refused": true},
  {"source": "filter-branch is not treated as a built-in", "command": "git filter-branch --tree-filter \"$CMD\" HEAD", "refused": true},
+ {"source": "for-each-repo runs git with its arguments", "command": "git for-each-repo --config=k x $S", "refused": true},
+ {"source": "hook run passes its arguments to a configured hook", "command": "git hook run h -- $S", "refused": true},
+ {"source": "submodule--helper foreach runs its command", "command": "git submodule--helper foreach \"$CMD\"", "refused": true},
  {"source": "a scripted command found through GIT_EXEC_PATH", "command": "GIT_EXEC_PATH=/scratch/x git subtree split -P \"$D\"", "refused": true},
  {"source": "built-in log with a quoted revision variable", "command": "git log \"$REV\"", "refused": false},
  {"source": "built-in commit with a message from a substitution", "command": "git commit -m \"$(cat /scratch/msg)\"", "refused": false},
@@ -71,6 +74,7 @@
  {"source": "built-in after --git-dir and its value", "command": "git --git-dir /g log \"$REV\"", "refused": false},
  {"source": "built-in after --work-tree and its value", "command": "git --work-tree /w log \"$REV\"", "refused": false},
  {"source": "built-in after --super-prefix and its value", "command": "git --super-prefix p/ log \"$REV\"", "refused": false},
+ {"source": "hook run with literal words", "command": "git hook run pre-commit", "refused": false},
  {"source": "unknown subcommand with an ANSI-C quoted word", "command": "git x $'a b'", "refused": false},
  {"source": "unknown subcommand with a quoted glob", "command": "git x \"*\"", "refused": false},
  {"source": "built-in help with a quoted topic variable", "command": "git help \"$T\"", "refused": false}
