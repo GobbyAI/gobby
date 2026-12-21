@@ -603,6 +603,8 @@ async fn stalled_hooks_are_bounded_and_release_capacity() -> anyhow::Result<()> 
     let name = unique_application_name();
     let acquire_timeout = Duration::from_secs(1);
     let pool = Pool::build(&database_url, settings(&name, 2, acquire_timeout))?;
+    // The checkout bound, not the reset bound, must end the stalled recycle below.
+    pool.set_recycle_timeout(Duration::from_secs(30));
     let _held = pool.get().await?;
     assert_eq!(pool.inner.status().size, 1);
 
@@ -1539,5 +1541,86 @@ async fn settled_raw_statement_reuses_its_connection() -> anyhow::Result<()> {
         pid == settled,
         "settled raw checkout was discarded instead of reused: pid {settled} became {pid}"
     );
+    Ok(())
+}
+
+/// A configured reset bound, below the registry default, is the one a busy connection's
+/// recycle waits out before the pool discards it and opens a fresh one.
+#[tokio::test]
+async fn configured_recycle_timeout_bounds_the_checkout() -> anyhow::Result<()> {
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let configured = Duration::from_millis(300);
+    let ceiling = Duration::from_millis(900);
+    assert!(ceiling < default_recycle_timeout());
+    let name = unique_application_name();
+    let pool = Arc::new(Pool::build(
+        &database_url,
+        settings(&name, 2, Duration::from_secs(5)),
+    )?);
+    pool.set_recycle_timeout(configured);
+    // One slot stays held, so the next checkout can only recycle the busy connection.
+    let _held_slot = pool.get().await?;
+    let (held, key) = hold_fresh_lock(&database_url).await?;
+    let pid = Arc::new(AtomicI32::new(0));
+    let task = tokio::spawn({
+        let (pool, pid) = (pool.clone(), pid.clone());
+        async move {
+            let client = pool.get().await?;
+            let (backend, ..) = session(&client).await?;
+            pid.store(backend, Ordering::SeqCst);
+            client.query_one(BLOCK_ON_KEY, &[&key]).await?;
+            anyhow::Ok(())
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let blocked = loop {
+        let candidate = pid.load(Ordering::SeqCst);
+        if candidate != 0
+            && held
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE pid = $1 AND wait_event_type = 'Lock')",
+                    &[&candidate],
+                )
+                .await?
+                .try_get::<_, bool>(0)?
+        {
+            break candidate;
+        }
+        anyhow::ensure!(
+            !task.is_finished(),
+            "the statement settled before its lock wait"
+        );
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the blocked statement never reached its lock wait"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    task.abort();
+    anyhow::ensure!(
+        task.await
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "the task was not cancelled"
+    );
+
+    let started = Instant::now();
+    let replacement = pool.get().await?;
+    let waited = started.elapsed();
+    anyhow::ensure!(
+        waited < ceiling,
+        "the checkout took {waited:?}; the configured {configured:?} reset bound did not apply"
+    );
+    let (fresh, ..) = session(&replacement).await?;
+    anyhow::ensure!(
+        fresh != blocked,
+        "the blocked backend pid {blocked} was handed out again"
+    );
+    drop(held);
     Ok(())
 }

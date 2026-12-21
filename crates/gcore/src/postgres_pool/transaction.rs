@@ -1,9 +1,9 @@
 //! The transaction boundary: one checkout, its commit outcome, and the
 //! advisory locks and after-commit callbacks that belong to it.
 //!
-//! A checkout guard owns the pooled connection. It is armed before `COMMIT`
-//! or `ROLLBACK` is awaited, or from the checkout when the transaction has a
-//! deadline, and disarmed only when the rollback succeeds, the
+//! A checkout guard owns the pooled connection. It is armed from the checkout,
+//! so a transaction dropped mid-statement never lends its busy connection
+//! again, and disarmed only when the rollback succeeds, the
 //! commit succeeds, or `COMMIT` returns a definite server rejection; dropped
 //! armed, it detaches the connection from the pool and closes it. A failed
 //! `ROLLBACK` is therefore never logged or returned: its connection is
@@ -483,8 +483,8 @@ impl Transaction<'_> {
 /// Owns the pooled connection while a transaction is open.
 struct Checkout {
     object: Option<deadpool_postgres::Client>,
-    /// Set while `COMMIT` or `ROLLBACK` is unresolved, when the session's
-    /// transaction state is unknown, and for the whole of a transaction with a deadline.
+    /// Set from the checkout until `COMMIT` or `ROLLBACK` settles the session's
+    /// transaction state.
     armed: bool,
 }
 
@@ -607,9 +607,10 @@ impl Pool {
             self.note_refused();
             return Err(TransactionError::from(StaleAuthority::revoked()).into());
         }
+        // Armed from its checkout, as every guarded transaction is.
         let mut checkout = Checkout {
             object: None,
-            armed: false,
+            armed: true,
         };
         let object = checkout
             .object
@@ -641,7 +642,6 @@ impl Pool {
         };
         let Transaction { inner, .. } = transaction;
 
-        checkout.armed = true;
         let value = match outcome {
             Ok(value) => value,
             Err(error) => {
@@ -726,11 +726,11 @@ impl Pool {
         // The checkout drops at the end of this block, after everything that
         // borrows it, so the callbacks run with the connection back in the pool.
         let (value, callbacks) = {
-            // A transaction with a deadline is armed from its checkout: its caller may drop it
-            // at that deadline, mid-statement, and such a connection must not go back.
+            // Armed from its checkout: a caller may drop it mid-statement, and such a
+            // connection must not go back. Only a settled COMMIT or ROLLBACK disarms it.
             let mut checkout = Checkout {
                 object: None,
-                armed: deadline.is_some(),
+                armed: true,
             };
             let checked_out = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, self.get())
@@ -804,7 +804,6 @@ impl Pool {
                 outcome => outcome,
             };
 
-            checkout.armed = true;
             let value = match outcome {
                 Ok(value) => value,
                 Err(error) => {

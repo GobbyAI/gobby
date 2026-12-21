@@ -2299,6 +2299,16 @@
           "default": "auto",
           "description": "Runtime PostgreSQL pool maximum, or 'auto' for capacity sizing."
         },
+        "database_concurrency.pool_recycle_timeout_ms": {
+          "type": "integer",
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 1000,
+          "description": "Milliseconds a returned pool connection may spend resetting before discard."
+        },
         "databases.falkordb.graph_min_score": {
           "type": "number",
           "namespace": "databases",

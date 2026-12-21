@@ -2667,6 +2667,18 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 1000,
+      "description": "Milliseconds a returned pool connection may spend resetting before discard.",
+      "key": "database_concurrency.pool_recycle_timeout_ms",
+      "machineExport": false,
+      "namespace": "database_concurrency",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": 0.5,
       "description": "Minimum entity vector similarity score for graph search (0.0-1.0)",
       "key": "databases.falkordb.graph_min_score",

@@ -21,7 +21,8 @@ pub use transaction::{BoundedScope, LockTarget, Savepoint, Transaction, Transact
 
 use std::sync::Arc;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use deadpool_postgres::{Hook, HookError, ManagerConfig, RecyclingMethod, Runtime};
@@ -31,6 +32,17 @@ use tokio_postgres::Client;
 const RUNTIME_ROLE: &str = "gobby_daemon_runtime";
 const APPLICATION_NAME_PREFIX: &str = "gobby-gdaemon";
 const MINIMUM_SHARE: usize = 2;
+
+/// The registry key whose value bounds `post_recycle`, in milliseconds.
+pub const RECYCLE_TIMEOUT_KEY: &str = "database_concurrency.pool_recycle_timeout_ms";
+
+/// The registry default of [`RECYCLE_TIMEOUT_KEY`].
+pub fn default_recycle_timeout() -> Duration {
+    let millis = crate::config::exact_key_default(RECYCLE_TIMEOUT_KEY)
+        .and_then(serde_json::Value::as_u64)
+        .expect("the embedded runtime contract gives the pool recycle timeout an integer default");
+    Duration::from_millis(millis)
+}
 
 /// Sizing and identity for one native pool.
 #[derive(Debug, Clone)]
@@ -82,6 +94,9 @@ pub struct Pool {
     endpoint: String,
     listen_config: Arc<tokio_postgres::Config>,
     listen_session: SessionHook,
+    /// How long `post_recycle` may take, in milliseconds. A connection whose reset outlasts
+    /// it, such as one dropped while its statement still runs, is discarded.
+    recycle_timeout_ms: Arc<AtomicU64>,
 
     /// What this pool's guarded transactions are bound to.
     fence: Arc<fence::FenceSlot>,
@@ -125,6 +140,8 @@ impl Pool {
         let recycle = SessionHook::new(name);
         #[cfg(test)]
         let (create_stall, recycle_stall) = (create.stall.clone(), recycle.stall.clone());
+        let recycle_timeout_ms = Arc::new(AtomicU64::new(millis(default_recycle_timeout())));
+        let recycle_bound = Arc::clone(&recycle_timeout_ms);
         let inner = deadpool_postgres::Pool::builder(manager)
             .max_size(settings.max_size)
             .runtime(Runtime::Tokio1)
@@ -134,7 +151,18 @@ impl Pool {
             }))
             .post_recycle(Hook::async_fn(move |client, _| {
                 let hook = recycle.clone();
-                Box::pin(async move { hook.restore(client).await })
+                let bound = Duration::from_millis(recycle_bound.load(Ordering::Relaxed));
+                // An error discards the connection; deadpool then opens a fresh one.
+                Box::pin(async move {
+                    tokio::time::timeout(bound, hook.restore(client))
+                        .await
+                        .unwrap_or_else(|_| {
+                            log::debug!(
+                                "discarding a pooled connection whose reset outlasted {bound:?}"
+                            );
+                            Err(HookError::message("the connection reset timed out"))
+                        })
+                })
             }))
             .build()
             .map_err(|error| PoolError::InvalidConfig(error.into()))?;
@@ -146,6 +174,7 @@ impl Pool {
             endpoint: target.endpoint,
             listen_config: Arc::new(target.config),
             listen_session: SessionHook::new(name),
+            recycle_timeout_ms,
             fence: Arc::default(),
             #[cfg(test)]
             create_stall,
@@ -154,6 +183,17 @@ impl Pool {
             #[cfg(test)]
             rollback_gate: Default::default(),
         })
+    }
+
+    /// Bound every later `post_recycle` by `timeout`, which [`RECYCLE_TIMEOUT_KEY`] sets.
+    pub fn set_recycle_timeout(&self, timeout: Duration) {
+        self.recycle_timeout_ms
+            .store(millis(timeout).max(1), Ordering::Relaxed);
+    }
+
+    /// The bound each `post_recycle` currently runs under.
+    pub fn recycle_timeout(&self) -> Duration {
+        Duration::from_millis(self.recycle_timeout_ms.load(Ordering::Relaxed))
     }
 
     /// Pool size and idle connections, for observation.
@@ -223,6 +263,11 @@ impl Pool {
             ) => Err(PoolError::Closed),
         }
     }
+}
+
+/// Whole milliseconds, saturating.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug, thiserror::Error)]
