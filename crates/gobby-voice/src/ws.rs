@@ -101,10 +101,6 @@ pub trait VoiceWsHost: Send + Sync {
         text: &'a str,
     ) -> BoxFut<'a, Result<(), WsHandlerError>>;
 
-    /// Return the speech scope that loses its final listener on this disconnect.
-    /// The connection owner answers before removing its attachment metadata.
-    fn detaching_session(&self, connection: &WsConnection) -> Option<String>;
-
     /// Check for idle Voice resources after an owner event releases speech state.
     fn unload_if_idle(&self);
 
@@ -403,7 +399,8 @@ impl WsLifecyclePort for VoiceWs {
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
             if !matches!(connection.caller, Caller::BrowserConfined(_))
-                && let Some(session) = self.host.detaching_session(connection)
+                // RED 4805 stub: the base release, keyed by the new disconnect.
+                && let Some(session) = self.attached.disconnect(connection.id).await
             {
                 self.release_session(&session).await;
             }

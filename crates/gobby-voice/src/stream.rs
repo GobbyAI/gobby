@@ -72,6 +72,37 @@ pub struct ReplyListeners {
     chunk_index: u64,
 }
 
+// RED 4805 stub: accessors only.
+impl ReplyListeners {
+    /// Whether no listener takes this reply.
+    pub fn is_empty(&self) -> bool {
+        self.listeners.is_empty()
+    }
+
+    /// The listeners still taking this reply.
+    pub fn listeners(&self) -> &[Listener] {
+        &self.listeners
+    }
+
+    /// The session the reply belongs to.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// The reply's ID.
+    pub fn reply_id(&self) -> &str {
+        &self.reply_id
+    }
+}
+
+/// RED 4805 stub: never produced.
+pub struct DueReply {
+    /// The moved listener alone.
+    pub listeners: ReplyListeners,
+    /// The reply's final text.
+    pub text: String,
+}
+
 struct Subscription {
     listener: Listener,
     session_id: String,
@@ -116,12 +147,60 @@ impl ListenerStreams {
         }
     }
 
+    /// RED 4805 stub: speech is always on; nothing changes.
+    pub fn set_enabled(&mut self, connection: WsConnectionId, _enabled: bool) -> bool {
+        self.subscriptions.contains_key(&connection)
+    }
+
+    /// RED 4805 stub: pins are ignored.
+    pub fn set_pinned(&mut self, connection: WsConnectionId, _pinned: bool) -> bool {
+        self.subscriptions.contains_key(&connection)
+    }
+
+    /// The connection's current listener.
+    pub fn listener(&self, connection: WsConnectionId) -> Option<Listener> {
+        self.subscriptions
+            .get(&connection)
+            .map(|subscription| subscription.listener)
+    }
+
+    /// The session the connection hears now.
+    pub fn session(&self, connection: WsConnectionId) -> Option<&str> {
+        self.subscriptions
+            .get(&connection)
+            .map(|subscription| subscription.session_id.as_str())
+    }
+
+    /// RED 4805 stub: any bound listener hears its session.
+    pub fn is_spoken(&self, session_id: &str) -> bool {
+        self.subscriptions
+            .values()
+            .any(|subscription| subscription.session_id == session_id)
+    }
+
+    /// RED 4805 stub: ends nothing.
+    pub fn abandon(&mut self, reply: &mut ReplyListeners) {
+        reply.listeners.clear();
+    }
+
+    /// RED 4805 stub: nothing is held.
+    pub fn stop_session(&mut self, _session_id: &str) {}
+
+    /// RED 4805 stub: nothing is held.
+    pub fn stop_all(&mut self) {}
+
+    /// RED 4805 stub: nothing becomes due.
+    pub fn take_due(&mut self) -> Vec<DueReply> {
+        Vec::new()
+    }
+
     /// Capture the listener set once for a reply in the admitted session.
     pub fn begin_reply(
-        &self,
+        &mut self,
         session_id: &str,
         conversation_id: &str,
         reply_id: &str,
+        _text: &str,
     ) -> ReplyListeners {
         let listeners = self
             .subscriptions

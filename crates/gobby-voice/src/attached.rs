@@ -3,10 +3,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use gobby_core::family::websocket::WsConnectionId;
 use gobby_core::route_family::BoxFut;
 use gobby_core::voice::{AttachedVoice, VoiceError};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
+
+use crate::reply_speech::{ReplyAudio, SpeechOutcome};
+use crate::stream::{FrameReceipt, ListenerWire};
 
 /// Speech for one reply, created only when a session has text to speak.
 /// Dropping the reply must release its speech resources and cancel queued output.
@@ -18,7 +22,17 @@ pub trait ReplySpeech: Send {
     fn flush(&mut self) -> BoxFut<'_, Result<(), VoiceError>>;
 }
 
-type SpeechFactory = dyn Fn(&str, &str) -> Option<Box<dyn ReplySpeech>> + Send + Sync;
+type SpeechFactory =
+    dyn Fn(&str, &str, Box<dyn ReplyAudio>) -> Option<Box<dyn ReplySpeech>> + Send + Sync;
+
+/// RED 4805 stub: reply audio reaches no listener.
+struct Discard;
+
+impl ReplyAudio for Discard {
+    fn audio(&mut self, _sample_rate: u32, _pcm: &[u8]) {}
+
+    fn finish(&mut self, _outcome: SpeechOutcome) {}
+}
 
 #[derive(Default)]
 struct Reply {
@@ -68,12 +82,49 @@ impl AttachedSpeech {
     /// Create an observer with a lazy speech factory, called with the session
     /// and reply IDs. A default observer has no speech service and reports mode off.
     pub fn new(
-        speech: impl Fn(&str, &str) -> Option<Box<dyn ReplySpeech>> + Send + Sync + 'static,
+        speech: impl Fn(&str, &str, Box<dyn ReplyAudio>) -> Option<Box<dyn ReplySpeech>>
+        + Send
+        + Sync
+        + 'static,
+        _wire: impl ListenerWire + Send + 'static,
     ) -> Self {
         Self {
             speech: Some(Box::new(speech)),
             ..Self::default()
         }
+    }
+
+    /// RED 4805 stub: focus is ignored.
+    pub fn focus(&self, _connection: WsConnectionId, _session_id: Option<&str>) {}
+
+    /// RED 4805 stub: the session-wide mode of the base.
+    pub async fn set_speech(&self, _connection: WsConnectionId, session_id: &str, enabled: bool) {
+        if enabled {
+            self.set_mode(session_id, true);
+        } else {
+            self.disable(session_id).await;
+        }
+    }
+
+    /// RED 4805 stub: pins are ignored.
+    pub fn set_pinned(&self, _connection: WsConnectionId, _pinned: bool) {}
+
+    /// RED 4805 stub: receipts are ignored.
+    pub fn written(&self, _receipt: FrameReceipt) {}
+
+    /// RED 4805 stub: no listener state.
+    pub async fn disconnect(&self, _connection: WsConnectionId) -> Option<String> {
+        None
+    }
+
+    /// RED 4805 stub: the final-reply entry does not exist yet.
+    pub async fn speak_final_reply(
+        &self,
+        _session_id: &str,
+        _reply_id: &str,
+        _text: &str,
+    ) -> Result<(), VoiceError> {
+        Ok(())
     }
 
     /// Set the mode for an already resolved session.
@@ -186,7 +237,9 @@ impl AttachedVoice for AttachedSpeech {
                 .speech_lifetime
                 .get_or_insert_with(|| session.released.clone());
             let mut reply = replies.active.remove(id).unwrap_or_default();
-            let fed = feed_delta(&mut reply, content, || factory(session_id, id));
+            let fed = feed_delta(&mut reply, content, || {
+                factory(session_id, id, Box::new(Discard))
+            });
             if !complete {
                 replies.active.insert(id.to_owned(), reply);
                 return fed;
