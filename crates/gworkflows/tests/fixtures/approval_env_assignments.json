@@ -21,6 +21,7 @@
  {"source": "env quoted array elements inside literal text split into words", "command": "env FOO=x\"${a[@]}\"y cargo fmt", "refused": true},
  {"source": "env quoted array keys split into words", "command": "env FOO=\"${!a[@]}\" cargo fmt", "refused": true},
  {"source": "env quoted variable names by prefix split into words", "command": "env FOO=\"${!pre@}\" cargo fmt", "refused": true},
+ {"source": "env quoted indirect expansion can name an array's elements", "command": "env FOO=\"${!a}\" cargo fmt", "refused": true},
  {"source": "env quoted joined array elements stay one value", "command": "env FOO=\"${a[*]}\" cargo fmt", "refused": false},
  {"source": "env quoted joined positional parameters stay one value", "command": "env FOO=\"$*\" cargo fmt", "refused": false},
  {"source": "env --split, an abbreviated --split-string, runs its string as a command line", "command": "env --split FOO=\"1 g$(printf o)bby sessions approve-dirty-paths s7\"", "refused": true},

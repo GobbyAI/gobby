@@ -120,7 +120,7 @@
     {
       "source": "src/gobby/install/shared/workflows/rules/task-enforcement/block-dirty-path-approval-cli.yaml",
       "location": "rules.block-dirty-path-approval-cli.effects[0].command_pattern",
-      "pattern": "(?<![\\w.-])sessions(?![\\w-])(?:\\s+-[\\w-]+)*\\s+approve-dirty-paths(?![\\w-])|^(?!\\s*(?:uv\\s+run\\s+)?gobby\\s+sessions\\s+list(?![\\w-])(?:[^;&|\\n`$]|\\$(?!\\())*$)(?=[\\s\\S]*(?<![\\w./-])sessions(?![\\w-]))(?=[\\s\\S]*[$`])",
+      "pattern": "(?<![\\w.-])sessions(?![\\w-])(?:\\s+-[\\w-]+)*\\s+approve-dirty-paths(?![\\w-])|^(?!\\s*(?:uv\\s+run\\s+)?gobby\\s+sessions\\s+list(?![\\w-])(?:[^;&|\\n`$]|\\$(?!\\())*$)(?=[\\s\\S]*(?:(?<![\\w.-])gobby(?:\\.cli)?(?![\\w./-])|[$`]|[\"']\\s)[^;&|\\n]*?(?<![\\w./-])sessions(?![\\w-]))(?=[\\s\\S]*[$`])",
       "consumer": "BOOL",
       "disposition": "fallback"
     },
