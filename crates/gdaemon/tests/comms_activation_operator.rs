@@ -2309,3 +2309,221 @@ async fn startup_reconciles_ended_targets_before_polling() -> Result<()> {
     rig.activation.runtime().stop().await;
     Ok(())
 }
+
+/// Polls without delivering anything and publishes its `(polls, disconnects)`. The sender
+/// closes when the adapter is dropped, so no poll loop or runtime entry can still hold it.
+struct LifecycleProbe(tokio::sync::watch::Sender<(usize, usize)>);
+
+type Lifecycle = tokio::sync::watch::Receiver<(usize, usize)>;
+
+fn lifecycle_probe() -> (Arc<dyn ChannelAdapter>, Lifecycle) {
+    let (sender, lifecycle) = tokio::sync::watch::channel((0, 0));
+    (Arc::new(LifecycleProbe(sender)), lifecycle)
+}
+
+impl ChannelAdapter for LifecycleProbe {
+    fn supports_webhooks(&self) -> bool {
+        false
+    }
+
+    fn supports_polling(&self) -> bool {
+        true
+    }
+
+    fn connect<'a>(&'a self, _: &'a ChannelConfig, _: &'a dyn SecretLookup) -> AdapterCall<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn disconnect(&self) -> AdapterCall<'_, ()> {
+        Box::pin(async {
+            self.0.send_modify(|(_, disconnects)| *disconnects += 1);
+            Ok(())
+        })
+    }
+
+    fn inbound<'a>(&'a self, _: InboundDelivery<'a>) -> AdapterCall<'a, Vec<InboundMessage>> {
+        self.0.send_modify(|(polls, _)| *polls += 1);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn acknowledge<'a>(&'a self, _: &'a [InboundMessage]) -> AdapterCall<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn outbound<'a>(&'a self, _: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn send_attachment<'a>(
+        &'a self,
+        _: &'a OutboundMessage,
+        _: &'a OutboundAttachment,
+        _: &'a Path,
+    ) -> AdapterCall<'a, Option<String>> {
+        panic!("the fixture does not send files")
+    }
+
+    fn fetch_attachment<'a>(
+        &'a self,
+        _: &'a InboundAttachment,
+        _: &'a Path,
+        _: u64,
+    ) -> AdapterCall<'a, FetchedAttachment> {
+        panic!("the fixture does not receive files")
+    }
+}
+
+/// Waits until the adapter is dropped, then answers its final `(polls, disconnects)`.
+async fn released(lifecycle: &mut Lifecycle) -> Result<(usize, usize)> {
+    tokio::time::timeout(WAIT, async { while lifecycle.changed().await.is_ok() {} })
+        .await
+        .context("the interrupted adapter is still held")?;
+    Ok(*lifecycle.borrow())
+}
+
+/// Seeds a channel whose one stored target is an ended session without a successor.
+async fn ended_target_channel(rig: &Rig, name: &str) -> Result<ChannelConfig> {
+    let project = rig.project().await?;
+    let ended = rig.session(project, "ended", "codex", None).await?;
+    let mut channel = operator_channel(name, project);
+    channel.config_json.insert(
+        "telegram_agent_targets".into(),
+        json!({format!("dm:{CHAT}"): ended}),
+    );
+    rig.seed_channel(&channel).await?;
+    Ok(channel)
+}
+
+/// Runs `start` until its reconcile waits for the channel row that `holder` has locked.
+async fn block_startup(
+    rig: &Rig,
+    start: &mut BoxFut<'_, Result<(), gobby_comms::polling::SinkError>>,
+    holder: i32,
+) -> Result<()> {
+    tokio::select! {
+        blocked = wait_until_blocks(rig, holder) => blocked,
+        started = start => {
+            panic!("startup finished without reconciling the ended target: {started:?}")
+        }
+    }
+}
+
+/// The F3 witness: the blocked startup has published exactly this channel and has not
+/// registered its poll. No adapter reference outlives the check.
+async fn assert_published_unpolled(
+    runtime: &gobby_comms::runtime::ChannelRuntime,
+    channel: &ChannelConfig,
+) -> Result<()> {
+    assert_eq!(
+        runtime
+            .active_channel(&channel.name)
+            .map(|active| active.config.id),
+        Some(channel.id),
+        "the blocked startup must already have published the channel"
+    );
+    let blocked = runtime.channel_status(&channel.name).await?;
+    assert_eq!(
+        (&blocked["active"], &blocked["is_polling"]),
+        (&json!(true), &json!(false)),
+        "the blocked startup must not have registered its poll"
+    );
+    Ok(())
+}
+
+const HOLD_CHANNEL_ROW: &str = "SELECT id FROM comms_channels WHERE id = $1 FOR NO KEY UPDATE";
+
+#[tokio::test]
+async fn dropped_startup_leaves_no_active_channel() -> Result<()> {
+    let (dropped, mut dropped_lifecycle) = lifecycle_probe();
+    let (restarted, mut restarted_lifecycle) = lifecycle_probe();
+    let rig = Rig::new([dropped, restarted], None, Map::new()).await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator dropped startup port is composed");
+    let runtime = rig.activation.runtime();
+    let channel = ended_target_channel(&rig, "a3-startup-dropped").await?;
+    let mut locker = rig.pool.get().await?;
+    let locker_pid = backend_pid(&locker).await?;
+    let tx = locker.transaction().await?;
+    tx.query_one(HOLD_CHANNEL_ROW, &[&channel.id]).await?;
+
+    let mut start = operator.start_channel(&channel);
+    block_startup(&rig, &mut start, locker_pid).await?;
+    assert_published_unpolled(runtime, &channel).await?;
+    drop(start);
+    assert!(
+        runtime.active_channel(&channel.name).is_none(),
+        "a dropped startup must not leave its channel active"
+    );
+    tx.commit().await?;
+    assert_eq!(
+        released(&mut dropped_lifecycle).await?,
+        (0, 1),
+        "a dropped startup must disconnect its adapter once and never poll it"
+    );
+
+    tokio::time::timeout(WAIT, operator.start_channel(&channel))
+        .await
+        .context("start the channel again")?
+        .map_err(sink_failure)?;
+    assert_eq!(
+        runtime.channel_status(&channel.name).await?["is_polling"],
+        json!(true),
+        "the channel must poll after a second startup"
+    );
+    tokio::time::timeout(WAIT, restarted_lifecycle.wait_for(|(polls, _)| *polls > 0))
+        .await
+        .context("first poll after the second startup")??;
+    runtime.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deactivation_overtakes_a_blocked_startup() -> Result<()> {
+    let (adapter, mut lifecycle) = lifecycle_probe();
+    let rig = Rig::new([adapter], None, Map::new()).await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator deactivated startup port is composed");
+    let runtime = rig.activation.runtime();
+    let channel = ended_target_channel(&rig, "a3-startup-deactivated").await?;
+    let mut locker = rig.pool.get().await?;
+    let locker_pid = backend_pid(&locker).await?;
+    let tx = locker.transaction().await?;
+    tx.query_one(HOLD_CHANNEL_ROW, &[&channel.id]).await?;
+
+    let mut start = operator.start_channel(&channel);
+    block_startup(&rig, &mut start, locker_pid).await?;
+    assert_published_unpolled(runtime, &channel).await?;
+    // `start` is not polled here, so a transition lock held by its reconcile stays held.
+    tokio::time::timeout(WAIT, runtime.deactivate(&channel.name, Some(&channel)))
+        .await
+        .context("deactivate while the reconcile is blocked")?;
+    assert!(
+        runtime.active_channel(&channel.name).is_none(),
+        "the deactivated channel must not stay active"
+    );
+    tx.commit().await?;
+    let superseded = tokio::time::timeout(WAIT, start)
+        .await
+        .context("finish the overtaken startup")?
+        .expect_err("an overtaken startup must not succeed");
+    assert_eq!(
+        superseded.downcast_ref::<gobby_comms::runtime::ActivationError>(),
+        Some(&gobby_comms::runtime::ActivationError::Superseded),
+        "{superseded}"
+    );
+    assert!(
+        runtime.active_channel(&channel.name).is_none(),
+        "an overtaken startup must not reactivate its channel"
+    );
+    assert_eq!(
+        released(&mut lifecycle).await?,
+        (0, 1),
+        "an overtaken startup must disconnect its adapter once and never poll it"
+    );
+    runtime.stop().await;
+    Ok(())
+}
