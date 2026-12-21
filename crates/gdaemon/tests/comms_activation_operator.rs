@@ -55,7 +55,7 @@ struct Rig {
     machine: Uuid,
     owner: Uuid,
     home: tempfile::TempDir,
-    _database: RunDatabase,
+    database: RunDatabase,
 }
 
 impl Rig {
@@ -143,7 +143,7 @@ impl Rig {
             machine,
             owner,
             home,
-            _database: database,
+            database,
         })
     }
 
@@ -592,9 +592,9 @@ impl InboundComms for Actions {
 
     fn claim_operator_question<'a>(
         &'a self,
-        _: &'a OperatorQuestionClaim,
+        claim: &'a OperatorQuestionClaim,
     ) -> InboundCall<'a, bool> {
-        unreachable!("the composed store owns durable claims")
+        Box::pin(async move { Ok(store::claim_operator_question(&self.pool, claim).await?) })
     }
 
     fn apply_operator_question<'a>(
@@ -1058,6 +1058,23 @@ async fn fallback_uses_scoped_reads_and_real_attach_admission() -> Result<()> {
         .activation
         .operator_io()
         .expect("operator fallback port is composed");
+    let definition = "attachment-successor-fixture";
+    let body = json!({"capabilities": ["auto_attach_operator_conversations"]});
+    let client = rig.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO agent_definitions (id, name, project_id, enabled, definition_json, source)
+         VALUES ($1, $2, $3, true, $4, 'custom')",
+            &[&Uuid::new_v4(), &definition, &project, &body],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+            &[&successor, &json!({"_agent_type": definition})],
+        )
+        .await?;
+    drop(client);
     operator
         .start_channel(&channel)
         .await
@@ -1542,7 +1559,7 @@ async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
             .expect("channel active")
     };
     let before_failure = active();
-    rig.pool.get().await?.batch_execute(&format!(
+    fixture_schema_change(&rig, format!(
         "ALTER TABLE comms_channels ADD CONSTRAINT a3_refuse_target CHECK \
          (id <> '{}'::uuid OR config_json #>> '{{telegram_agent_targets,dm:{CHAT}}}' IS DISTINCT FROM '{successor}')",
         channel.id,
@@ -1567,11 +1584,11 @@ async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
         .await?
         .context("failed write leaves holder offset available")?;
     assert_eq!(failed_offset, offset);
-    rig.pool
-        .get()
-        .await?
-        .batch_execute("ALTER TABLE comms_channels DROP CONSTRAINT a3_refuse_target")
-        .await?;
+    fixture_schema_change(
+        &rig,
+        "ALTER TABLE comms_channels DROP CONSTRAINT a3_refuse_target".to_owned(),
+    )
+    .await?;
 
     press_agent_menu(
         &rig,
@@ -1597,6 +1614,16 @@ async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
     assert_displaced_config_write(&rig, operator, &channel).await?;
     rig.activation.runtime().stop().await;
     Ok(())
+}
+
+async fn fixture_schema_change(rig: &Rig, sql: String) -> Result<()> {
+    let url = rig.database.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut client = gobby_core::postgres::connect_readwrite_without_grant(&url)?;
+        client.batch_execute(&sql)?;
+        Ok(())
+    })
+    .await?
 }
 
 struct TraceBuffer(Arc<Mutex<Vec<u8>>>);
