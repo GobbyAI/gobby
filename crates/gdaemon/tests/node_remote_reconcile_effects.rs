@@ -41,6 +41,7 @@ const TERM: Uuid = uuid!("26769000-0000-4000-8000-000000000008");
 const OTHER_CHILD: Uuid = uuid!("26769000-0000-4000-8000-000000000009");
 const OTHER_RUN: Uuid = uuid!("26769000-0000-4000-8000-00000000000a");
 const UNKNOWN: Uuid = uuid!("26769000-0000-4000-8000-00000000000b");
+const OTHER_TERM: Uuid = uuid!("26769000-0000-4000-8000-00000000000c");
 const DEPLOYMENT: &str = "node-remote-reconcile-effects-fixture";
 const LOCATOR_KEY: &str = "native:reconcile-effects-host:fixture-slot";
 const SPAWN_KEY: &str = "native:reconcile-effects-host:spawn-slot";
@@ -154,6 +155,33 @@ impl Fixture {
             )
             .await?;
         Ok(())
+    }
+
+    /// Move `RUN` to a second, pending terminal, as a respawn does, while `TERM` still names
+    /// the run.
+    async fn move_run_to_other_terminal(&self) -> Result<()> {
+        self.setup(&format!(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                 project_id, session_id, agent_run_id)
+             VALUES ('{OTHER_TERM}', 'native', 'gobby', 'pending', 'reconcile-effects-respawn',
+                 '{NODE}', '{PROJECT}', '{CHILD}', '{RUN}');
+             UPDATE agent_runs SET terminal_id = '{OTHER_TERM}' WHERE id = '{RUN}';"
+        ))
+        .await
+    }
+
+    /// `OTHER_TERM`'s state and the run it names.
+    async fn other_terminal(&self) -> Result<(String, Option<Uuid>)> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT state, agent_run_id FROM terminals WHERE id = $1",
+                &[&OTHER_TERM],
+            )
+            .await?;
+        Ok((row.get(0), row.get(1)))
     }
 
     /// Apply fixture setup statements.
@@ -1198,6 +1226,70 @@ async fn refused_absent_settlements_change_nothing() -> Result<()> {
     Ok(())
 }
 
+/// A run that moved to another terminal keeps running: the absence of the terminal it left
+/// exits only that terminal (#27047).
+#[tokio::test]
+async fn an_absence_of_a_terminal_the_run_moved_off_exits_only_the_terminal() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "live").await? else {
+        return Ok(());
+    };
+    fixture.move_run_to_other_terminal().await?;
+    let before = fixture.rows().await?;
+    let applied = apply_absent_started(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        died_inputs(),
+    )
+    .await?;
+    assert_eq!(applied, Some(settled(true, None, false)));
+    assert_eq!(
+        fixture.rows().await?,
+        Rows {
+            terminal_state: "exited".to_owned(),
+            ..before
+        }
+    );
+    assert_eq!(
+        fixture.other_terminal().await?,
+        ("pending".to_owned(), Some(RUN))
+    );
+    Ok(())
+}
+
+/// A proven fence of a pending terminal its run moved off fails only that terminal (#27047).
+#[tokio::test]
+async fn a_fence_of_a_terminal_the_run_moved_off_fails_only_the_terminal() -> Result<()> {
+    let Some(fixture) = Fixture::new("running", "{}", "pending").await? else {
+        return Ok(());
+    };
+    fixture.move_run_to_other_terminal().await?;
+    let before = fixture.rows().await?;
+    let applied = apply_fence_stopped(
+        &fixture.pool,
+        sink(),
+        absent(NODE, RUN, TERM),
+        fixture.attempt_generation().await?,
+        Ok(&stopped(true)),
+        died_inputs(),
+    )
+    .await?;
+    assert_eq!(applied, Some(settled(true, None, false)));
+    assert_eq!(
+        fixture.rows().await?,
+        Rows {
+            terminal_state: "exited".to_owned(),
+            ..before
+        }
+    );
+    assert_eq!(
+        fixture.other_terminal().await?,
+        ("pending".to_owned(), Some(RUN))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_proven_fence_fails_the_pending_terminal_and_its_run() -> Result<()> {
     let proven_stop = stopped(true);
@@ -1720,6 +1812,30 @@ async fn clean_exits_refused_by_the_locked_rows_change_nothing() -> Result<()> {
         assert_eq!(owners.completions(), 0, "{case}");
         assert!(owners.releases().is_empty(), "{case}");
     }
+    Ok(())
+}
+
+/// A clean exit of a terminal its run moved off is refused: nothing is written, handed off or
+/// released, and the terminal stays exited as its absence left it (#27047).
+#[tokio::test]
+async fn a_clean_exit_of_a_terminal_the_run_moved_off_changes_nothing() -> Result<()> {
+    let Some(fixture) = clean_exit_fixture().await? else {
+        return Ok(());
+    };
+    fixture.move_run_to_other_terminal().await?;
+    let before = fixture.rows().await?;
+    assert_eq!(before.terminal_state, "exited");
+    let owners = CleanExitOwners::default();
+    let applied = complete_clean_exit(
+        &fixture,
+        &owners,
+        clean_facts(fixture_provider_inputs(false)),
+    )
+    .await?;
+    assert_eq!(applied, None);
+    assert_eq!(fixture.rows().await?, before);
+    assert_eq!(owners.completions(), 0);
+    assert!(owners.releases().is_empty());
     Ok(())
 }
 
