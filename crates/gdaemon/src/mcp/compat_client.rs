@@ -79,6 +79,17 @@ impl CompatError {
             CompatError::NoOutboundForm => "no_outbound_form",
         }
     }
+
+    /// Whether the endpoint answered Python's admission gate's refusal: 503 with the code
+    /// `shutdown_in_progress`. The gate refuses before any route runs, so nothing was
+    /// dispatched. Any other status or code is not the gate's.
+    pub fn is_shutdown_refusal(&self) -> bool {
+        matches!(
+            self,
+            CompatError::Status(503, body)
+                if body.get("code").and_then(Json::as_str) == Some("shutdown_in_progress")
+        )
+    }
 }
 
 /// A `tools/context` request.
