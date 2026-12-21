@@ -881,6 +881,7 @@ async fn a_change_between_text_and_enter_withholds_the_enter() -> Result<()> {
         };
         *rig.pane.foreground.lock().unwrap() = ForegroundProcess::AgentCli;
         rig.pane.writes.lock().unwrap().clear();
+        *rig.pane.frame.lock().unwrap() = None;
         Pane::arm(&rig.pane.after_paste, interrupt);
         assert_eq!(
             rig.dispatch(session).await?,
@@ -985,6 +986,7 @@ async fn enter_alone_needs_the_same_session_and_pane() -> Result<()> {
     // The terminal now serves another session: its held text is not that session's wake.
     let (first, shared) = rig.seat(170).await?;
     rig.pane.writes.lock().unwrap().clear();
+    *rig.pane.frame.lock().unwrap() = None;
     Pane::arm(&rig.pane.after_paste, Interrupt::BareShell);
     rig.dispatch(first).await?;
     *rig.pane.foreground.lock().unwrap() = ForegroundProcess::AgentCli;
