@@ -261,6 +261,11 @@ class DaemonConfig(BaseModel):
         default=10.0,
         description="Daemon health check interval in seconds",
     )
+    runtime_handshake_timeout_seconds: float = Field(
+        default=30.0,
+        description="Seconds a managed runtime waits for the daemon's runtime handshake. "
+        "Runtimes use the default for a value that is not above 0 and at most 300.",
+    )
     test_mode: bool = Field(
         default=False,
         description="Run daemon in test mode (enables test endpoints)",

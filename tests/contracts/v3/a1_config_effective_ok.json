@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:f0bbc871e5101fea3a314012e25f9de2b0d8324c"
+    "head:11ab3d9d6700874a320b797a3be57a71b4ff1176"
   ],
   "ledger_key": "HTTP GET /api/config/effective",
   "request": {
@@ -32,7 +32,8 @@
         "databases.falkordb.host": "127.0.0.1",
         "databases.falkordb.port": "16379",
         "databases.qdrant.url": "@default_vectors_url@",
-        "indexing.respect_gitignore": "true"
+        "indexing.respect_gitignore": "true",
+        "runtime_handshake_timeout_seconds": "30.0"
       }
     }
   },

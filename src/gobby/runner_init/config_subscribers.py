@@ -234,6 +234,9 @@ _PER_OPERATION_ROUTES: Mapping[str, _ConsumerRoute] = {
     ),
     "recommend_tools": _route("tool recommendation", "request ConfigRuntime.capture"),
     "rules": _route("rule evaluation", "operation ConfigRuntime.capture"),
+    "runtime_handshake_timeout_seconds": _route(
+        "runtime grant acquisition", "acquisition cached runtime settings"
+    ),
     "search": _route("memory search", "operation ConfigRuntime.capture"),
     "session_feedback": _route(
         "session-feedback survey rules",

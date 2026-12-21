@@ -4364,6 +4364,16 @@
           "machineExport": false,
           "default": true
         },
+        "runtime_handshake_timeout_seconds": {
+          "type": "number",
+          "namespace": "runtime_handshake_timeout_seconds",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 30.0,
+          "description": "Seconds a managed runtime waits for the daemon's runtime handshake. Runtimes use the default for a value that is not above 0 and at most 300."
+        },
         "search.embedding_weight": {
           "type": "number",
           "namespace": "search",

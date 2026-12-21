@@ -34,6 +34,7 @@
         "daemon_health_check_interval": 10.0,
         "max_active_agents": 20,
         "mcp_allowed_hosts": [],
+        "runtime_handshake_timeout_seconds": 30.0,
         "test_mode": true,
         "worktrees_dir": "~/.gobby/worktrees",
         "agent_build": {
@@ -1206,6 +1207,7 @@
         "daemon_health_check_interval": 10.0,
         "max_active_agents": 20,
         "mcp_allowed_hosts": [],
+        "runtime_handshake_timeout_seconds": 30.0,
         "test_mode": true,
         "worktrees_dir": "~/.gobby/worktrees",
         "agent_build": {
