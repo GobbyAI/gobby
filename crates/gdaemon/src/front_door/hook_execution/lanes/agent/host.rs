@@ -1,12 +1,10 @@
 //! The agent handlers' host services on the hub: the attention self-report
-//! (`_agent.py:93-108`) and the boundary summary.
-//!
-//! RED 5135a stub: it answers as the unbound host does. GREEN 5324 stores the self-report and
-//! wires this host in place of the unbound one.
+//! (`_agent.py:85-108`) and the boundary summary.
 
 use std::sync::Arc;
 
 use gobby_agents::attention::AttentionStore;
+use gobby_core::domain_error::DomainErrorClass;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::seams::HandlerError;
 use gobby_workflows::event::HookEvent;
@@ -20,40 +18,63 @@ use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 #[cfg(test)]
 mod tests;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until GREEN 5324 wires the agent host")
-)]
 pub(super) struct HubAgentHost {
+    attention: Arc<AttentionStore>,
     summaries: Arc<dyn SummaryScheduler>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "dormant until GREEN 5324 wires the agent host")
-)]
 impl HubAgentHost {
     pub(super) fn new(
-        _attention: Arc<AttentionStore>,
+        attention: Arc<AttentionStore>,
         summaries: Arc<dyn SummaryScheduler>,
     ) -> Self {
-        Self { summaries }
+        Self {
+            attention,
+            summaries,
+        }
     }
 }
 
 impl AgentHostServices for HubAgentHost {
+    /// A hook that carries no report asks nothing. A report holds exactly a text and a lifetime;
+    /// any other report, or one the store refuses as invalid, is dropped and the hook still
+    /// answers. Only the store's own failure is an error.
     fn report_attention<'a>(
         &'a self,
-        _binding: WakeBinding<'a>,
+        binding: WakeBinding<'a>,
         event: &'a HookEvent,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
-        let answer = match event.data.get("attention_metadata") {
-            None | Some(Value::Null) => Ok(()),
-            Some(_) => Err(HandlerError::SeamUnavailable {
-                message: "the agent lane's attention report is unbound".to_owned(),
-            }),
-        };
-        Box::pin(async { answer })
+        Box::pin(async move {
+            let report = match event.data.get("attention_metadata") {
+                None | Some(Value::Null) => return Ok(()),
+                Some(Value::Object(report))
+                    if report.len() == 2
+                        && report.contains_key("text")
+                        && report.contains_key("ttl_ms") =>
+                {
+                    report
+                }
+                Some(_) => {
+                    tracing::warn!("dropped an invalid attention self-report payload");
+                    return Ok(());
+                }
+            };
+            let entry = format!("session:{}", binding.session);
+            match self
+                .attention
+                .set_metadata(&entry, &report["text"], &report["ttl_ms"])
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(error) if error.class() == DomainErrorClass::Validation => {
+                    tracing::warn!("dropped an invalid attention self-report");
+                    Ok(())
+                }
+                Err(_) => Err(HandlerError::Handler {
+                    message: "attention_metadata_store.set: attention store unavailable".into(),
+                }),
+            }
+        })
     }
 
     fn dispatch_summary<'a>(
