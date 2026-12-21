@@ -20,6 +20,11 @@ const RANGE_LIMIT: usize = 64;
 static NUMBER_RANGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A-?\p{Nd}+\.\.-?\p{Nd}+(?:\.\.-?\p{Nd}+)?\z").expect("number range pattern")
 });
+/// A double-quoted expansion that can still yield one word per element: `"$@"`, `"${a[@]}"`,
+/// and any indirect `"${!a}"`, since `a` may name `arr[@]` or `@` (`_SPLITTING_EXPANSION`).
+static SPLITTING_EXPANSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$(?:@|\{(?:!|@|\w+(?:\[@\]|@)))").expect("splitting expansion pattern")
+});
 static CHARACTER_RANGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A(.)\.\.(.)(?:\.\.-?(\p{Nd}+))?\z").expect("character range pattern")
 });
@@ -226,6 +231,16 @@ fn characters(raw: &str) -> Guarded<Vec<Character>> {
 /// Whether an unquoted character of `set` is in the word.
 pub(super) fn has_active(raw: &str, set: &str) -> Guarded<bool> {
     Ok(characters(raw)?.iter().any(|ch| ch.is_active(set)))
+}
+
+/// Whether a word stays one field: no unquoted expansion, brace or glob character
+/// (`_single_field`). An env operand is an ordinary argument, so an unquoted expansion in it
+/// is split into words, any of which can become the command env runs. Quoting does not join
+/// the elements of an `@` expansion. An unreadable word is not one field.
+pub(super) fn single_field(raw: &str) -> bool {
+    !SPLITTING_EXPANSION.is_match(raw)
+        && read(raw, Symbol::Literal('$'), false)
+            .is_ok_and(|characters| !characters.iter().any(|ch| ch.is_active("{}$`*?[")))
 }
 
 /// Whether a command-position word holds a brace or an expansion.
