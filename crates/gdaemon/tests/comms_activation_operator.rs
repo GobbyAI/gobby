@@ -1889,3 +1889,423 @@ async fn fallback_skips_invalid_definition_and_preserves_store_failure() -> Resu
     rig.activation.runtime().stop().await;
     Ok(())
 }
+
+/// Polls until `condition`, a query over `pid`, answers true.
+async fn wait_for_lock_state(rig: &Rig, condition: &str, pid: i32) -> Result<()> {
+    let observer = rig.pool.get().await?;
+    tokio::time::timeout(WAIT, async {
+        while !observer
+            .query_one(condition, &[&pid])
+            .await?
+            .get::<_, bool>(0)
+        {
+            tokio::task::yield_now().await;
+        }
+        Ok::<(), tokio_postgres::Error>(())
+    })
+    .await
+    .context("the expected database lock wait")??;
+    Ok(())
+}
+
+/// Waits until a backend waits for a lock behind `holder`.
+async fn wait_until_blocks(rig: &Rig, holder: i32) -> Result<()> {
+    let condition = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+         WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))";
+    wait_for_lock_state(rig, condition, holder).await
+}
+
+async fn backend_pid(client: &tokio_postgres::Client) -> Result<i32> {
+    Ok(client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0))
+}
+
+#[tokio::test]
+async fn agent_menu_refuses_a_channel_replaced_after_approval() -> Result<()> {
+    const INSERT_GATE: i64 = 5349;
+    let loopback = TelegramLoopback::new().await?;
+    let root = loopback.root.clone();
+    let rig = Rig::with_operator_inputs(
+        [],
+        loopback.config(),
+        OperatorIoInputs {
+            stt_engine: None,
+            transcript_roots: Vec::new(),
+            telegram_adapter: Some(Arc::new(move |writer| {
+                TelegramAdapter::with_api_root(&root, writer)
+            })),
+        },
+    )
+    .await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator menu switch port is composed");
+    let project = rig.project().await?;
+    let successor = rig.session(project, "active", "codex", None).await?;
+    let channel = telegram_channel("a3-menu-replaced", project);
+    rig.seed_channel(&channel).await?;
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    let tools = binding_registry(operator)?;
+
+    // The menu handler runs before and after the inbound insert. Stopping in the insert
+    // separates the two. The trigger's name sorts after the foreign-key triggers, so the
+    // insert already holds its lock on comms_channels when it stops.
+    fixture_schema_change(
+        &rig,
+        format!(
+            "CREATE FUNCTION a3_hold_inbound() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock({INSERT_GATE}); RETURN NULL; END $$; \
+             CREATE TRIGGER a3_hold_inbound AFTER INSERT ON comms_messages \
+             FOR EACH ROW WHEN (NEW.direction = 'inbound') EXECUTE FUNCTION a3_hold_inbound()"
+        ),
+    )
+    .await?;
+    let gate = rig.pool.get().await?;
+    let gate_pid = backend_pid(&gate).await?;
+    gate.execute("SELECT pg_advisory_lock($1)", &[&INSERT_GATE])
+        .await?;
+
+    let mut replacement = channel.clone();
+    replacement.id = Uuid::new_v4();
+    let replacement_config = Value::Object(replacement.config_json.clone());
+    let payload = json!({"op": "set", "channel_id": channel.id, "session_id": successor});
+    let mut locker = rig.pool.get().await?;
+    let locker_pid = backend_pid(&locker).await?;
+    let press = press_agent_menu(&rig, &channel, &loopback, Some("agent_target"), payload);
+    tokio::pin!(press);
+    let replace = async {
+        wait_until_blocks(&rig, gate_pid).await?;
+        let tx = locker.transaction().await?;
+        tokio::try_join!(
+            async {
+                tx.batch_execute("LOCK TABLE comms_channels IN ACCESS EXCLUSIVE MODE")
+                    .await?;
+                Ok::<(), anyhow::Error>(())
+            },
+            async {
+                let queued = "SELECT cardinality(pg_blocking_pids($1)) > 0";
+                wait_for_lock_state(&rig, queued, locker_pid).await?;
+                gate.execute("SELECT pg_advisory_unlock($1)", &[&INSERT_GATE])
+                    .await?;
+                Ok(())
+            },
+        )?;
+        // The approved press has reached its first channel access after the check.
+        wait_until_blocks(&rig, locker_pid).await?;
+        tx.execute(
+            "UPDATE comms_channels SET name = $2 WHERE id = $1",
+            &[&channel.id, &format!("retired-{}", channel.id)],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO comms_channels (id, channel_type, name, enabled, config_json, webhook_secret) \
+             VALUES ($1, 'telegram', $2, true, $3, $4)",
+            &[
+                &replacement.id,
+                &replacement.name,
+                &replacement_config,
+                &replacement.webhook_secret,
+            ],
+        )
+        .await?;
+        tokio::time::timeout(WAIT, rig.activation.runtime().activate(&replacement))
+            .await
+            .context("activate the replacement")??;
+        Ok::<_, anyhow::Error>(tx)
+    };
+    let tx = tokio::select! {
+        tx = replace => tx?,
+        pressed = &mut press => {
+            panic!("the menu press finished before the replacement: {pressed:?}")
+        }
+    };
+    tx.commit().await?;
+    // The displaced adapter is disconnected, so only the press's completion is required.
+    drop(
+        tokio::time::timeout(WAIT, press)
+            .await
+            .context("finish the displaced press")?,
+    );
+
+    assert_eq!(
+        rig.config(&replacement).await?,
+        replacement_config,
+        "the replacement must not receive the displaced selection"
+    );
+    assert_eq!(
+        rig.config(&channel).await?["telegram_agent_targets"],
+        json!({}),
+        "the displaced channel must keep its stored targets"
+    );
+    let active = rig
+        .activation
+        .runtime()
+        .active_channel(&channel.name)
+        .context("replacement active")?;
+    assert_eq!(active.config.id, replacement.id);
+    assert_eq!(
+        active.config.config_json["telegram_agent_targets"],
+        json!({})
+    );
+    let listed = tools
+        .call(
+            "gobby-communications",
+            "list_conversation_attachments",
+            binding_context(&rig, project, successor),
+            json!({}),
+        )
+        .await?;
+    assert_eq!(listed["attachments"], json!([]), "{listed}");
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_target_write_keeps_the_successor_mirror_offset() -> Result<()> {
+    let rig = Rig::new(memory_adapters::<2>(), None, Map::new()).await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator mirror rollback port is composed");
+    let transcript = rig.home.path().canonicalize()?.join("successor.jsonl");
+    let attached = b"attached here\n";
+    std::fs::write(&transcript, attached)?;
+    let project = rig.project().await?;
+    let session = rig
+        .session(project, "active", "codex", Some(&transcript))
+        .await?;
+    let channel = operator_channel("a3-mirror-rollback", project);
+    rig.seed_channel(&channel).await?;
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    let tools = binding_registry(operator)?;
+    let context = || binding_context(&rig, project, session);
+    let conversation = format!("dm:{CHAT}");
+    let arguments = json!({"channel": channel.name, "conversation_id": conversation});
+    bind_session(&tools, context(), &channel, session).await?;
+    let detached = tools
+        .call(
+            "gobby-communications",
+            "detach_conversation",
+            context(),
+            arguments.clone(),
+        )
+        .await?;
+    assert_ne!(detached["success"], json!(false), "{detached}");
+    let before = rig.config(&channel).await?;
+    assert_eq!(before["telegram_agent_targets"], json!({}));
+
+    std::fs::write(&transcript, b"attached here\nwritten while detached\n")?;
+    fixture_schema_change(&rig, format!(
+        "ALTER TABLE comms_channels ADD CONSTRAINT a3_refuse_target CHECK \
+         (id <> '{}'::uuid OR config_json #>> '{{telegram_agent_targets,{conversation}}}' IS DISTINCT FROM '{session}')",
+        channel.id,
+    )).await?;
+    let refused = tools
+        .call(
+            "gobby-communications",
+            "attach_conversation",
+            context(),
+            arguments,
+        )
+        .await?;
+    assert_eq!(refused["success"], json!(false), "{refused}");
+    assert_eq!(rig.config(&channel).await?, before);
+    fixture_schema_change(
+        &rig,
+        "ALTER TABLE comms_channels DROP CONSTRAINT a3_refuse_target".to_owned(),
+    )
+    .await?;
+
+    // A restored target becomes the holder without measuring the transcript again.
+    let targets = json!({"telegram_agent_targets": {conversation: session}});
+    rig.pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE comms_channels SET config_json = config_json || $2 WHERE id = $1",
+            &[&channel.id, &targets],
+        )
+        .await?;
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    let (_, offset) = operator
+        .open_mirror(&rig.caller(project, session), session, &transcript)
+        .await?
+        .context("restored holder has its transcript")?;
+    assert_eq!(
+        offset,
+        attached.len() as u64,
+        "a refused target write must keep the session's prior mirror offset"
+    );
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// Polls without delivering anything and publishes how often it was polled.
+struct PollProbe(tokio::sync::watch::Sender<usize>);
+
+impl ChannelAdapter for PollProbe {
+    fn supports_webhooks(&self) -> bool {
+        false
+    }
+
+    fn supports_polling(&self) -> bool {
+        true
+    }
+
+    fn connect<'a>(&'a self, _: &'a ChannelConfig, _: &'a dyn SecretLookup) -> AdapterCall<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn disconnect(&self) -> AdapterCall<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn inbound<'a>(&'a self, _: InboundDelivery<'a>) -> AdapterCall<'a, Vec<InboundMessage>> {
+        self.0.send_modify(|polls| *polls += 1);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn acknowledge<'a>(&'a self, _: &'a [InboundMessage]) -> AdapterCall<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn outbound<'a>(&'a self, _: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn send_attachment<'a>(
+        &'a self,
+        _: &'a OutboundMessage,
+        _: &'a OutboundAttachment,
+        _: &'a Path,
+    ) -> AdapterCall<'a, Option<String>> {
+        panic!("the fixture does not send files")
+    }
+
+    fn fetch_attachment<'a>(
+        &'a self,
+        _: &'a InboundAttachment,
+        _: &'a Path,
+        _: u64,
+    ) -> AdapterCall<'a, FetchedAttachment> {
+        panic!("the fixture does not receive files")
+    }
+}
+
+#[tokio::test]
+async fn startup_reconciles_ended_targets_before_polling() -> Result<()> {
+    let (sender, mut polls) = tokio::sync::watch::channel(0_usize);
+    let adapter: Arc<dyn ChannelAdapter> = Arc::new(PollProbe(sender));
+    let rig = Rig::new([adapter], None, Map::new()).await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator startup port is composed");
+    let project = rig.project().await?;
+    let ended = rig.session(project, "ended", "codex", None).await?;
+    let successor = rig.session(project, "active", "codex", None).await?;
+    let definition = "startup-successor-fixture";
+    let body = json!({
+        "capabilities": ["auto_attach_operator_conversations"],
+        "surfaces": [],
+        "workflows": {"rule_selectors": {}}
+    });
+    let client = rig.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO agent_definitions (id, name, project_id, enabled, definition_json, source)
+         VALUES ($1, $2, $3, true, $4, 'custom')",
+            &[&Uuid::new_v4(), &definition, &project, &body],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+            &[&successor, &json!({"_agent_type": definition})],
+        )
+        .await?;
+    drop(client);
+    let conversation = format!("dm:{CHAT}");
+    let mut channel = operator_channel("a3-startup-order", project);
+    channel.config_json.insert(
+        "telegram_agent_targets".into(),
+        json!({conversation.as_str(): ended}),
+    );
+    rig.seed_channel(&channel).await?;
+
+    // This lock stops the reconcile's update, and lets reads and foreign-key checks through.
+    let mut locker = rig.pool.get().await?;
+    let locker_pid = backend_pid(&locker).await?;
+    let tx = locker.transaction().await?;
+    tx.query_one(
+        "SELECT id FROM comms_channels WHERE id = $1 FOR NO KEY UPDATE",
+        &[&channel.id],
+    )
+    .await?;
+    let mut start = operator.start_channel(&channel);
+    let reconciling = tokio::select! {
+        blocked = wait_until_blocks(&rig, locker_pid) => {
+            blocked?;
+            true
+        }
+        started = &mut start => {
+            started.map_err(sink_failure)?;
+            false
+        }
+    };
+    assert!(
+        reconciling,
+        "startup finished without reconciling the ended target"
+    );
+    // A started poll loop is registered at once, even if its first poll has not run yet.
+    let runtime = rig.activation.runtime();
+    assert_eq!(
+        runtime
+            .active_channel(&channel.name)
+            .map(|active| active.config.id),
+        Some(channel.id)
+    );
+    let blocked = runtime.channel_status(&channel.name).await?;
+    assert_eq!(
+        (&blocked["active"], &blocked["is_polling"]),
+        (&json!(true), &json!(false)),
+        "the poll loop was registered before the ended target was reconciled"
+    );
+    assert_eq!(
+        *polls.borrow(),
+        0,
+        "polling started before the ended target was reconciled"
+    );
+    tx.commit().await?;
+    tokio::time::timeout(WAIT, start)
+        .await
+        .context("finish startup")?
+        .map_err(sink_failure)?;
+    let started = runtime.channel_status(&channel.name).await?;
+    assert_eq!(
+        started["is_polling"],
+        json!(true),
+        "startup must leave the channel polling"
+    );
+    assert_eq!(
+        rig.config(&channel).await?["telegram_agent_targets"][&conversation],
+        json!(successor)
+    );
+    tokio::time::timeout(WAIT, polls.wait_for(|polls| *polls > 0))
+        .await
+        .context("first poll after startup")??;
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
