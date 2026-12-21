@@ -982,6 +982,42 @@ fn an_endpoint_failure_answers_that_the_call_may_have_run() {
     });
 }
 
+/// After the stop closes admission, Python's admission gate refuses the endpoint 503
+/// `shutdown_in_progress` before any route runs, so the call never ran: it answers the
+/// refusal. Only that exact status and code is the gate's; any other 5xx may have run.
+#[test]
+fn the_admission_gates_refusal_answers_the_refusal_and_never_that_the_call_may_have_run() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let gate = json!({"error": "Daemon is shutting down", "code": "shutdown_in_progress"});
+        for (status, body, answer) in [
+            (
+                503,
+                gate.clone(),
+                "Error: the compatibility endpoint refused the call",
+            ),
+            (
+                503,
+                json!({"error": "Service Unavailable"}),
+                "Error: the call may have run; its reply was lost",
+            ),
+            (
+                500,
+                gate,
+                "Error: the call may have run; its reply was lost",
+            ),
+        ] {
+            let fixture = Fixture::new(&hub, true).await;
+            fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+            fixture.endpoint(Ep::Status(status, body.clone()));
+            let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+            assert_eq!(text(&result), answer, "{status} {body}");
+            assert_eq!(fixture.log.events(), ["op before", "endpoint"], "{status}");
+        }
+    });
+    assert!(hub.stored().is_empty());
+}
+
 /// The first wait tool the wrapper contract names: a call the wrapper guards with a limit.
 fn wait_tool() -> String {
     let contract: Value = serde_json::from_str(include_str!(concat!(
