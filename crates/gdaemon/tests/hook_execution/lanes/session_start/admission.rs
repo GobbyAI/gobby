@@ -4,11 +4,12 @@
 //! and a signed shell named `codex` for a Codex seat.
 
 use std::io;
+use std::io::Write as _;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -44,8 +45,8 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::hook_execution::{
-    Delivery, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT, Parts, Recorder, allow, binding,
-    node, run,
+    Delivery, ENVELOPE, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT, Parts, Recorder, allow,
+    binding, node, run, unverified,
 };
 
 const DEPLOYMENT: &str = "26898000-0000-4000-8000-0000000000f1";
@@ -125,8 +126,19 @@ impl Cli {
         })
     }
 
+    /// A live CLI that stays this test process's own. The door runs in this process, so its pid
+    /// is the daemon's, and the claim gate never proves a daemon (session_claim.rs `claimant`).
+    /// One `/bin/cat` per process stands in, alive while its held stdin stays open.
     fn own() -> Result<Self> {
-        Self::of(std::process::id())
+        static OWN: OnceLock<Child> = OnceLock::new();
+        let child = match OWN.get() {
+            Some(child) => child,
+            None => {
+                let child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn()?;
+                OWN.get_or_init(|| child)
+            }
+        };
+        Self::of(child.id())
     }
 
     /// A CLI that has exited, so its stored identity is provably dead.
@@ -197,6 +209,7 @@ fn start(hub: &Hub, cli: Cli, mode: &str, extra: Value) -> Delivery {
     Delivery::claude("session-start", EpochScope::Local, input)
         .peer(Some(cli.peer()))
         .hub_key()
+        .envelope(ENVELOPE)
 }
 
 /// The rendered answer to a delivery the door accepted.
@@ -260,8 +273,209 @@ fn written(path: PathBuf) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A refused Claude start answers a bare continue, its `reason` unrendered, as Python's does:
+/// the block (_session_start/flow.py:264-265) meets a session-start contract with no decision
+/// style (adapters/claude_contract.py:38, :44-49), and adapters/claude_code.py renders a reason
+/// only for a top-level block. The refusal shows in what the start stored. `reason` names the
+/// refusal the row expects only to label a failure: no answer carries it, so it asserts nothing.
+fn assert_bare_refusal(answer: &str, reason: &str) {
+    let answer: Value = serde_json::from_str(answer).expect("the answer is JSON");
+    assert_eq!(answer, json!({"continue": true}), "refused with {reason:?}");
+}
+
 fn assert_refused(answer: &str, reason: &str) {
     assert!(answer.contains(reason), "expected {reason:?} in {answer}");
+}
+
+/// Points the thread's stored row at its Claude transcript. The compaction reader opens only a
+/// stored row's transcript, found by the thread (lanes/compaction/reader.rs), never a path a
+/// payload names; without one a held compact start is never replayed.
+fn transcribed(hub: &Hub) -> Result<()> {
+    let transcript = claude_transcript(hub)?;
+    sql(
+        hub,
+        &format!(
+            "UPDATE sessions SET transcript_path = '{}' WHERE external_id = '{EXTERNAL}'",
+            transcript.display()
+        ),
+    )
+}
+
+/// What a settled compact start left: the answer Claude got for the start, the sessions whose
+/// activation the status worker announced, and the CLI that compacted.
+struct Compacted {
+    answer: String,
+    activated: Vec<String>,
+    cli: Cli,
+}
+
+/// A compact start of `cli` through one door, settled as Claude settles it.
+///
+/// The door holds a compact Claude start and answers it bare (gingress pipeline/compaction.rs
+/// `route_in_project`; pipeline/ordering.rs returns the held default). Its hold is in memory on
+/// that door, so every delivery here goes through one binding. Once the start is held, the
+/// transcript gains a compact boundary, and the next hook of the session finds it and replays
+/// the start ahead of itself. Every compact row runs through here, so the rows where the start
+/// revives `CANONICAL` (the ghost and parent rows) witness the replay that the refusal rows'
+/// unchanged storage rests on.
+///
+/// The replaying hook is admitted activity in its own right, and writes the thread's row by
+/// itself: it fills the terminal context's `cwd` and `parent_name`, touches `updated_at` and
+/// `last_activity`, and brings an expired row no live CLI holds back to active, announcing that
+/// as the start would (gsessions register.rs:621, sink :656-660). So a refusal row names the
+/// revive it expects exactly, and the compact mark only the start consumes is the witness that
+/// tells a revived row from a refused one ([`assert_compact_activated`]).
+fn compact(hub: &Hub, cli: Cli, extra: Value) -> Result<Compacted> {
+    let stored = thread(hub, EXTERNAL)?.context("the thread has a stored row")?;
+    let transcript = stored["transcript_path"]
+        .as_str()
+        .map(PathBuf::from)
+        .context("the thread's row names its transcript (transcribed)")?;
+    // Claude compacts a thread its CLI started, and that startup pinned the CLI. Without the pin
+    // the claim gate refuses the replaying hook before any scan (gingress sessions/cli_claim.rs,
+    // `StartupUnpinned`), and the start stays held. Pins are not session rows, so no row's
+    // `before` sees this.
+    sql(
+        hub,
+        &format!(
+            "INSERT INTO session_startup_marks
+                (machine_id, source, external_id, cli_pid, cli_create_time)
+             VALUES ('{HUB}', 'claude', '{EXTERNAL}', {}, {})",
+            cli.pid, cli.born
+        ),
+    )?;
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&sent);
+    let worker = StatusWorker(Arc::new(move |op: &'static str, params: Value| {
+        if let Ok(mut seen) = seen.lock() {
+            seen.push((op, params));
+        }
+    }));
+    let pass = Recorder::new(allow);
+    let door = binding(
+        hub,
+        Parts {
+            status: Some(Arc::new(worker)),
+            ..Parts::with(&pass)
+        },
+    );
+    let mut payload = json!({"transcript_path": transcript});
+    if let (Some(payload), Value::Object(extra)) = (payload.as_object_mut(), extra) {
+        payload.extend(extra);
+    }
+    let held = run(&door, &start(hub, cli, "compact", payload))?
+        .map_err(|error| anyhow::anyhow!("the door refused: {error:?}"))?;
+    let boundary = json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": "b1",
+        "timestamp": Utc::now().to_rfc3339(),
+    });
+    let mut file = std::fs::OpenOptions::new().append(true).open(&transcript)?;
+    writeln!(file, "{boundary}")?;
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Read",
+        "tool_input": {"file_path": "README.md"},
+        "tool_response": {},
+        "transcript_path": transcript,
+    });
+    let next = Delivery::claude("post-tool-use", EpochScope::Local, input)
+        .peer(Some(cli.peer()))
+        .hub_key()
+        .envelope(ENVELOPE);
+    // A refused hook never reaches the scan, so the start would stay held: each call proves the
+    // replaying hook was admitted. Its answer is not what a row asks about.
+    run(&door, &next)?
+        .map_err(|error| anyhow::anyhow!("the replaying hook was refused: {error:?}"))?;
+    let sent = sent
+        .lock()
+        .map_err(|_| anyhow::anyhow!("a poisoned recorder"))?;
+    let activated = sent
+        .iter()
+        .filter(|(op, params)| {
+            *op == "communications.session_status_transition" && params["status"] == "active"
+        })
+        .filter_map(|(_, params)| params["session_id"].as_str().map(str::to_owned))
+        .collect();
+    Ok(Compacted {
+        answer: Value::Object(held.response).to_string(),
+        activated,
+        cli,
+    })
+}
+
+/// `row` without what the admitted replaying hook of `cli` writes by itself ([`compact`]): the
+/// terminal context's `cwd` and `parent_name` (gingress sessions/terminal_context.rs, written
+/// by gsessions hook_rows.rs `BACKFILL_TERMINAL_CONTEXT`), `updated_at`, `last_activity`, and
+/// the status of a row `stored` expired, which that hook's activity revives (gsessions
+/// register.rs `revive_terminal_row`). Where `stored` names another CLI, the backfill writes
+/// every key once one differs (hook_rows/terminal_backfill.rs), so the identity goes as well.
+/// Everything else the start owns stays: the thread, the binding, and the startup columns.
+fn start_owned(stored: &Value, cli: Cli, mut row: Value) -> Value {
+    let foreign = stored["terminal_context"]["parent_pid"] != json!(cli.pid);
+    if let Some(row) = row.as_object_mut() {
+        row.remove("updated_at");
+        row.remove("last_activity");
+        if stored["status"] == "expired" {
+            row.remove("status");
+        }
+        if let Some(Value::Object(context)) = row.get_mut("terminal_context") {
+            context.remove("cwd");
+            context.remove("parent_name");
+            if foreign {
+                context.remove("parent_pid");
+                context.remove("parent_create_time");
+            }
+        }
+    }
+    row
+}
+
+/// A refused compact start: Claude got a bare continue, the only activations announced are
+/// exactly `revived`, the replaying hook's own revive of a row stored expired (see each row),
+/// and every row holds what the start owns ([`start_owned`]) as it was `before`.
+fn assert_compact_refused(
+    compacted: &Compacted,
+    reason: &str,
+    revived: &[&str],
+    before: &[Value],
+    after: &[Value],
+) {
+    assert_bare_refusal(&compacted.answer, reason);
+    assert_eq!(
+        compacted.activated, revived,
+        "a refused start activates nothing; only the replaying hook's revive is announced"
+    );
+    assert_eq!(after.len(), before.len());
+    for (stored, row) in before.iter().zip(after) {
+        assert_eq!(
+            start_owned(stored, compacted.cli, row.clone()),
+            start_owned(stored, compacted.cli, stored.clone()),
+            "no row is claimed or revived"
+        );
+    }
+}
+
+/// A compact start that brought `CANONICAL` back announced its activation and consumed its
+/// compact mark. Only the start consumes the mark (gsessions hook_rows/start_refresh.rs
+/// `COMPACT_MARKER`); the replaying hook's revive leaves it (register.rs
+/// `revive_terminal_row`).
+fn assert_compact_activated(hub: &Hub, compacted: &Compacted) -> Result<()> {
+    assert!(
+        compacted.activated.iter().any(|id| id == CANONICAL),
+        "the activation is announced: {:?}",
+        compacted.activated
+    );
+    assert_eq!(
+        variables(hub, CANONICAL)?.get("handoff_source"),
+        None,
+        "the start consumed the compact mark"
+    );
+    Ok(())
 }
 
 /// R1 (S18a): two sessions waiting on one CLI leave a compact start with no one owner.
@@ -271,12 +485,28 @@ fn an_ambiguous_compact_identity_is_refused() -> Result<()> {
     let cli = Cli::own()?;
     cli.stores(&hub, "claude", CANONICAL, "compacted-1", "awaiting_handoff")?;
     cli.stores(&hub, "claude", SIBLING, "compacted-2", "awaiting_handoff")?;
-    let answer = answer(&hub, &start(&hub, cli, "compact", json!({})))?;
-    assert_refused(
-        &answer,
+    // The thread's earlier row, of a CLI that has exited, holds the transcript the replay reads;
+    // its terminal identity is not this CLI's, so it is no compact candidate. The startup pin
+    // `compact` seeds names this CLI on purpose: the claim is satisfied, so admission's
+    // terminal-identity check is what the row tests.
+    Cli::ended()?.stores(&hub, "claude", OTHER, EXTERNAL, "expired")?;
+    transcribed(&hub)?;
+    let stored = || -> Result<_> {
+        Ok([
+            session(&hub, CANONICAL)?,
+            session(&hub, SIBLING)?,
+            session(&hub, OTHER)?,
+        ])
+    };
+    let before = stored()?;
+    let compacted = compact(&hub, cli, json!({}))?;
+    assert_compact_refused(
+        &compacted,
         "Compact restart terminal identity matches multiple persisted sessions.",
+        &[],
+        &before,
+        &stored()?,
     );
-    assert_eq!(thread(&hub, EXTERNAL)?, None, "no session is registered");
     Ok(())
 }
 
@@ -284,14 +514,23 @@ fn an_ambiguous_compact_identity_is_refused() -> Result<()> {
 #[test]
 fn a_compact_start_from_another_process_is_refused() -> Result<()> {
     let hub = start_hub()?;
+    // The row's terminal context names an ended CLI, while the startup pin `compact` seeds
+    // names the compacting one on purpose: the claim is satisfied, so admission's
+    // terminal-identity check is what the row tests.
     Cli::ended()?.stores(&hub, "claude", CANONICAL, EXTERNAL, "expired")?;
+    transcribed(&hub)?;
     let before = session(&hub, CANONICAL)?;
-    let answer = answer(&hub, &start(&hub, Cli::own()?, "compact", json!({})))?;
-    assert_refused(
-        &answer,
+    let compacted = compact(&hub, Cli::own()?, json!({}))?;
+    // The row is stored expired and no live CLI holds it, so the replaying hook revives it by
+    // itself and announces that (gsessions register.rs:621, sink :656-660): exactly that
+    // announcement, and nothing of the start's.
+    assert_compact_refused(
+        &compacted,
         "Compact restart terminal identity does not match the persisted session.",
+        &[CANONICAL],
+        &[before],
+        &[session(&hub, CANONICAL)?],
     );
-    assert_eq!(session(&hub, CANONICAL)?, before);
     Ok(())
 }
 
@@ -307,15 +546,24 @@ fn a_populated_sibling_refuses_the_compact_start() -> Result<()> {
         &hub,
         &format!("UPDATE sessions SET turn_count = 1 WHERE id = '{SIBLING}'"),
     )?;
-    let before = (session(&hub, CANONICAL)?, session(&hub, SIBLING)?);
-    let answer = answer(&hub, &start(&hub, cli, "compact", json!({})))?;
-    assert_refused(
-        &answer,
+    transcribed(&hub)?;
+    let before = [session(&hub, CANONICAL)?, session(&hub, SIBLING)?];
+    let compacted = compact(&hub, cli, json!({}))?;
+    // The live sibling holds the CLI, so the replaying hook revives nothing (gsessions
+    // register.rs `live_cli_holder`) and no activation is announced.
+    assert_compact_refused(
+        &compacted,
         "compact_identity_conflict: Compact session identity conflicts with populated or \
          retained terminal rows.",
+        &[],
+        &before,
+        &[session(&hub, CANONICAL)?, session(&hub, SIBLING)?],
     );
-    let after = (session(&hub, CANONICAL)?, session(&hub, SIBLING)?);
-    assert_eq!(after, before);
+    assert_eq!(
+        variables(&hub, CANONICAL)?["handoff_source"],
+        "compact",
+        "a refused start leaves the compact mark"
+    );
     Ok(())
 }
 
@@ -325,13 +573,19 @@ fn an_expired_row_without_a_compact_mark_is_refused() -> Result<()> {
     let hub = start_hub()?;
     let cli = Cli::own()?;
     cli.stores(&hub, "claude", CANONICAL, EXTERNAL, "expired")?;
+    transcribed(&hub)?;
     let before = session(&hub, CANONICAL)?;
-    let answer = answer(&hub, &start(&hub, cli, "compact", json!({})))?;
-    assert_refused(
-        &answer,
+    let compacted = compact(&hub, cli, json!({}))?;
+    // The row is stored expired and nothing else holds the CLI, so the replaying hook revives it
+    // by itself and announces that (gsessions register.rs:621, sink :656-660): exactly that
+    // announcement, and nothing of the start's.
+    assert_compact_refused(
+        &compacted,
         "compact_identity_reconciliation_failed: Compact session activity reconciliation failed.",
+        &[CANONICAL],
+        &[before],
+        &[session(&hub, CANONICAL)?],
     );
-    assert_eq!(session(&hub, CANONICAL)?, before);
     Ok(())
 }
 
@@ -341,13 +595,16 @@ fn a_deleted_row_refuses_the_compact_start() -> Result<()> {
     let hub = start_hub()?;
     let cli = Cli::own()?;
     cli.stores(&hub, "claude", CANONICAL, EXTERNAL, "deleted")?;
+    transcribed(&hub)?;
     let before = session(&hub, CANONICAL)?;
-    let answer = answer(&hub, &start(&hub, cli, "compact", json!({})))?;
-    assert_refused(
-        &answer,
+    let compacted = compact(&hub, cli, json!({}))?;
+    assert_compact_refused(
+        &compacted,
         &format!("session_deleted: Compact session {CANONICAL} is deleted."),
+        &[],
+        &[before],
+        &[session(&hub, CANONICAL)?],
     );
-    assert_eq!(session(&hub, CANONICAL)?, before);
     Ok(())
 }
 
@@ -360,34 +617,11 @@ fn a_compact_start_deletes_its_empty_ghost() -> Result<()> {
     cli.stores(&hub, "claude", CANONICAL, EXTERNAL, "expired")?;
     hub.variables(CANONICAL, &json!({"handoff_source": "compact"}))?;
     cli.stores(&hub, "claude", SIBLING, "ghost", "active")?;
-    let sent = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&sent);
-    let worker = StatusWorker(Arc::new(move |op: &'static str, params: Value| {
-        if let Ok(mut seen) = seen.lock() {
-            seen.push((op, params));
-        }
-    }));
-    let pass = Recorder::new(allow);
-    let parts = Parts {
-        status: Some(Arc::new(worker)),
-        ..Parts::with(&pass)
-    };
-    run(
-        &binding(&hub, parts),
-        &start(&hub, cli, "compact", json!({})),
-    )?
-    .map_err(|error| anyhow::anyhow!("the door refused: {error:?}"))?;
+    transcribed(&hub)?;
+    let compacted = compact(&hub, cli, json!({}))?;
+    assert_compact_activated(&hub, &compacted)?;
     assert_eq!(session(&hub, CANONICAL)?["status"], "active");
     assert_eq!(row(&hub, "sessions", "id", SIBLING)?, None);
-    let sent = sent
-        .lock()
-        .map_err(|_| anyhow::anyhow!("a poisoned recorder"))?;
-    let activated = sent.iter().any(|(op, params)| {
-        *op == "communications.session_status_transition"
-            && params["session_id"] == CANONICAL
-            && params["status"] == "active"
-    });
-    assert!(activated, "the activation is announced: {sent:?}");
     Ok(())
 }
 
@@ -410,8 +644,9 @@ fn a_compact_start_spares_ghosts_outside_its_scope() -> Result<()> {
              UPDATE sessions SET project_id = '{NODE_PROJECT}' WHERE id = '{OTHER}'"
         ),
     )?;
+    transcribed(&hub)?;
     let (node, project) = (session(&hub, SIBLING)?, session(&hub, OTHER)?);
-    answer(&hub, &start(&hub, cli, "compact", json!({})))?;
+    assert_compact_activated(&hub, &compact(&hub, cli, json!({}))?)?;
     assert_eq!(
         session(&hub, SIBLING)?,
         node,
@@ -509,7 +744,9 @@ fn a_start_marks_an_indexed_project() -> Result<()> {
     Ok(())
 }
 
-/// R12 (SM8): a fresh start retires the session its CLI ran before, and no other CLI's.
+/// R12 (SM8): a fresh start retires the session its CLI ran before, and no other CLI's. A
+/// fresh startup is deferred to the first work prompt (GREEN session_start/admission.rs:396-405
+/// `record_deferral`, as Python defers it), so the row sends that prompt before it looks.
 #[test]
 fn a_fresh_start_expires_the_session_its_cli_ran_before() -> Result<()> {
     let hub = start_hub()?;
@@ -520,9 +757,30 @@ fn a_fresh_start_expires_the_session_its_cli_ran_before() -> Result<()> {
         .cli
         .stores(&hub, "claude", SIBLING, "elsewhere", "active")?;
     answer(&hub, &start(&hub, cli, "startup", json!({})))?;
+    // The new session has no row yet, so its first prompt carries no session header. ghook
+    // sends a prompt's terminal context as it sends a start's (ghook terminal_context.rs
+    // `enabled_for_hook`).
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "Summarise the open tasks in this project.",
+        "terminal_context": cli.context(),
+    });
+    let prompt = Delivery::claude("user-prompt-submit", EpochScope::Local, input)
+        .peer(Some(cli.peer()))
+        .hub_key()
+        .envelope(ENVELOPE);
+    answer_with(&hub, &prompt, Some(Arc::new(Ports { processor: None })))?;
     let started = thread(&hub, EXTERNAL)?.context("the start is registered")?;
     assert_eq!(started["status"], "active");
     assert_eq!(session(&hub, CANONICAL)?["status"], "expired");
+    let stored = variables(&hub, CANONICAL)?;
+    assert_eq!(
+        stored["contested_terminal_expiry"]["cause"],
+        "context_reuse"
+    );
     assert_eq!(session(&hub, SIBLING)?["status"], "active");
     Ok(())
 }
@@ -773,8 +1031,9 @@ fn a_start_spares_itself_and_a_compacted_rows_parent() -> Result<()> {
     cli.stores(&hub, "claude", CANONICAL, EXTERNAL, "expired")?;
     hub.variables(CANONICAL, &json!({"handoff_source": "compact"}))?;
     Cli::ended()?.stores(&hub, "claude", SIBLING, "parent", "active")?;
+    transcribed(&hub)?;
     let parent = json!({"parent_session_id": SIBLING});
-    answer(&hub, &start(&hub, cli, "compact", parent))?;
+    assert_compact_activated(&hub, &compact(&hub, cli, parent)?)?;
     assert_eq!(session(&hub, CANONICAL)?["status"], "active");
     assert_eq!(session(&hub, SIBLING)?["status"], "active");
     Ok(())
@@ -914,8 +1173,30 @@ fn a_start_claims_its_context_and_registers_its_transcript() -> Result<()> {
 /// The mark a finished activation leaves.
 const ACTIVATED: &str = "_session_activation_completed";
 
-/// A Claude hook of the session `CANONICAL`, whose payload names `machine`.
-fn hook(hub: &Hub, scope: EpochScope, machine: &str, kind: &'static str, event: &str) -> Delivery {
+/// Configures no default agent. The fixture hub has neither a `default_agent` setting nor an
+/// enabled definition of the default agent. So a session that stores no agent would hold its
+/// activation (gagents session_start_activation.rs: `Held("definition_unavailable")`). The
+/// reconcile would then write only its baseline, with no [`ACTIVATED`] mark
+/// (hook_activation_reconcile.rs `Repair::Baseline`). With `"none"`, the owner answers unbound
+/// and the reconcile finishes. Only the rows that read [`ACTIVATED`] off such a session call
+/// this.
+fn no_default_agent(hub: &Hub) -> Result<()> {
+    sql(
+        hub,
+        r#"INSERT INTO config_store (key, value) VALUES ('default_agent', '"none"')"#,
+    )
+}
+
+/// A Claude hook of the session `CANONICAL`, whose payload names `machine`. A local one comes
+/// as [`start`]'s does: the hub's key, an admitted envelope and the live CLI the kernel proved.
+/// A node's keeps the node's own key (`Delivery::claude`).
+fn hook(
+    hub: &Hub,
+    scope: EpochScope,
+    machine: &str,
+    kind: &'static str,
+    event: &str,
+) -> Result<Delivery> {
     let cwd = match scope {
         EpochScope::Local => hub.project_dir.as_str(),
         EpochScope::Remote(_) => "/srv/node-app",
@@ -929,7 +1210,14 @@ fn hook(hub: &Hub, scope: EpochScope, machine: &str, kind: &'static str, event: 
         "tool_name": "Read",
         "tool_input": {"file_path": "README.md"},
     });
-    Delivery::claude(kind, scope, input).header(CANONICAL)
+    let delivery = Delivery::claude(kind, scope, input).header(CANONICAL);
+    Ok(match scope {
+        EpochScope::Local => delivery
+            .peer(Some(Cli::own()?.peer()))
+            .hub_key()
+            .envelope(ENVELOPE),
+        EpochScope::Remote(_) => delivery,
+    })
 }
 
 /// R16 (9664): a start repairs the missing agent identity and its step state, then marks both.
@@ -970,6 +1258,9 @@ fn a_start_activates_the_stored_agent_and_its_steps() -> Result<()> {
 fn a_grok_start_records_only_a_transcript_under_its_folder() -> Result<()> {
     for inside in [true, false] {
         let hub = start_hub()?;
+        // The session stores no agent: without this its activation is held, and no mark is
+        // written ([`no_default_agent`]).
+        no_default_agent(&hub)?;
         let cli = Cli::own()?;
         cli.stores(&hub, "grok", CANONICAL, EXTERNAL, "active")?;
         // A temporary path holds no other character that Grok escapes.
@@ -1009,6 +1300,9 @@ fn a_grok_start_records_only_a_transcript_under_its_folder() -> Result<()> {
 fn an_agy_start_records_only_its_own_transcript() -> Result<()> {
     for (inside, linked) in [(true, false), (false, false), (true, true)] {
         let hub = start_hub()?;
+        // The session stores no agent: without this its activation is held, and no mark is
+        // written ([`no_default_agent`]).
+        no_default_agent(&hub)?;
         let cli = Cli::own()?;
         cli.stores(&hub, "agy", CANONICAL, EXTERNAL, "active")?;
         let logs = format!("{EXTERNAL}/.system_generated/logs/transcript_full.jsonl");
@@ -1051,6 +1345,9 @@ fn an_agy_start_records_only_its_own_transcript() -> Result<()> {
 fn a_droid_start_records_only_its_own_transcript() -> Result<()> {
     for (inside, linked) in [(true, false), (false, false), (true, true)] {
         let hub = start_hub()?;
+        // The session stores no agent: without this its activation is held, and no mark is
+        // written ([`no_default_agent`]).
+        no_default_agent(&hub)?;
         let cli = Cli::own()?;
         cli.stores(&hub, "droid", CANONICAL, EXTERNAL, "active")?;
         let name = format!("{EXTERNAL}.jsonl");
@@ -1088,32 +1385,38 @@ fn only_prompts_and_tool_calls_reconcile_after_the_start() -> Result<()> {
         ("post-tool-use", "PostToolUse", Value::Null),
     ] {
         let hub = start_hub()?;
+        // The session stores no agent: without this its activation is held, and no mark is
+        // written ([`no_default_agent`]).
+        no_default_agent(&hub)?;
         Cli::own()?.stores(&hub, "claude", CANONICAL, EXTERNAL, "active")?;
-        activated(&hub, &hook(&hub, EpochScope::Local, HUB, kind, event))?;
+        activated(&hub, &hook(&hub, EpochScope::Local, HUB, kind, event)?)?;
         let stored = variables(&hub, CANONICAL)?;
         assert_eq!(stored[ACTIVATED], expected, "{event}");
     }
     Ok(())
 }
 
-/// R18 (9683): a node's own delivery reconciles its session; a local one that only names the
-/// node does not.
+/// R18 (9683): a local delivery that only names a node does not reconcile the node's session.
+/// A node's own hook that names a conversation is refused before any reconcile: the hub cannot
+/// prove the CLI behind it (GREEN session_claim.rs:158; Python `session_claim.py` `claim_hook`,
+/// a 403 `claimant_unverified`).
 #[test]
 fn a_payload_machine_does_not_select_the_reconciled_scope() -> Result<()> {
-    for (scope, expected) in [(node()?, json!(true)), (EpochScope::Local, Value::Null)] {
+    for (label, scope) in [("node", node()?), ("local", EpochScope::Local)] {
         let hub = start_hub()?;
+        // The session stores no agent: without this its activation is held, and no mark is
+        // written whatever the scope ([`no_default_agent`]).
+        no_default_agent(&hub)?;
         hub.session(CANONICAL, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
-        let delivery = hook(&hub, scope, NODE, "pre-tool-use", "PreToolUse");
+        let delivery = hook(&hub, scope, NODE, "pre-tool-use", "PreToolUse")?;
         let pass = Recorder::new(allow);
-        // The door may refuse the mismatch; what matters is what it wrote.
-        let _ = run(&binding(&hub, activating(&pass)), &delivery)?;
+        let outcome = run(&binding(&hub, activating(&pass)), &delivery)?;
+        if !matches!(scope, EpochScope::Local) {
+            assert_eq!(outcome, unverified(), "a node's hook");
+        }
         let stored = variables(&hub, CANONICAL)?;
-        assert_eq!(stored[ACTIVATED], expected);
-        // Known limitation, as in Python: a node's session gets a folder on the hub's disk.
-        let on_the_hub = stored["_agent_workspace_dir"]
-            .as_str()
-            .map(|folder| Path::new(folder).starts_with(&hub.home) && Path::new(folder).is_dir());
-        assert_eq!(on_the_hub, expected.as_bool());
+        assert_eq!(stored[ACTIVATED], Value::Null, "{label}");
+        assert_eq!(stored["_agent_workspace_dir"], Value::Null, "{label}");
     }
     Ok(())
 }
@@ -1132,20 +1435,22 @@ fn a_stalled_reconcile_does_not_stall_the_hook() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let (elapsed, answered) = runtime.block_on(hub.pool.transaction(
-        Some(&lock),
-        async |_txn| -> Result<_> {
+    // The lock holder is another process's connection, so it takes none of the door's pool.
+    let holder = own_pool(&hub)?;
+    let (elapsed, answered) =
+        runtime.block_on(holder.transaction(Some(&lock), async |_txn| -> Result<_> {
             let begun = Instant::now();
-            let delivery = call().deadline(begun + BUDGET);
+            let delivery = call()?.deadline(begun + BUDGET);
             let outcome = door.execute(delivery.admitted()).await;
             Ok((begun.elapsed(), outcome.is_ok()))
-        },
-    ))?;
+        }))?;
     assert!(answered, "the hook answers while the reconcile is stuck");
     assert!(elapsed < BUDGET, "the hook took {elapsed:?}");
     assert!(pass.seen().is_some(), "the rule pass still ran");
     assert_eq!(variables(&hub, CANONICAL)?[ACTIVATED], Value::Null);
-    activated(&hub, &call())?;
+    // The next hook goes through the same door on the runtime its pool's connections belong to.
+    let outcome = runtime.block_on(door.execute(call()?.admitted()));
+    outcome.map_err(|error| anyhow::anyhow!("the door refused: {error:?}"))?;
     assert_eq!(variables(&hub, CANONICAL)?[ACTIVATED], true);
     Ok(())
 }
@@ -1182,7 +1487,7 @@ fn a_work_prompt_runs_the_deferred_start() -> Result<()> {
         }),
     )?;
     let kind = "user-prompt-submit";
-    let delivery = hook(&hub, EpochScope::Local, HUB, kind, "UserPromptSubmit");
+    let delivery = hook(&hub, EpochScope::Local, HUB, kind, "UserPromptSubmit")?;
     let ports = Ports { processor: None };
     answer_with(&hub, &delivery, Some(Arc::new(ports)))?;
     let stored = variables(&hub, CANONICAL)?;
@@ -1268,10 +1573,20 @@ fn a_proven_seats_clear_retires_its_predecessor() -> Result<()> {
     assert_eq!(facts["_agent_type"], "default");
     assert_eq!(facts["_clear_identity_reset"], true);
     assert_eq!(facts["parent_turn_seq"], 0);
+    // The clear bind's own mark: gsessions clear_lineage.rs:53-56 and :144-147 are the only
+    // writers of this key in crates/ (Python `_terminal_lineage.py`). The successor's parent
+    // stays null whether the bind runs or not, so the parent link witnesses nothing.
+    assert_eq!(variables(&hub, CANONICAL)?[FRESH_SESSION_RETIRED], true);
     Ok(())
 }
 
-/// Two seats in one directory: either could have run the clear, so neither session retires.
+/// Written by the clear bind on the predecessor it retires, and by nothing else.
+const FRESH_SESSION_RETIRED: &str = "fresh_session_retired";
+
+/// Two seats in one directory: either could have run the clear, so no clear binds a
+/// predecessor. The clearing CLI's own session still expires, by context reuse: the new
+/// session shares its terminal context (GREEN materialize/native.rs:366 `expire_terminal`;
+/// Python `materialize.py:272`, `terminal_runtime.py:136`, `handoff_identity.py:70`).
 #[test]
 fn an_ambiguous_seats_clear_retires_nothing() -> Result<()> {
     let hub = start_hub()?;
@@ -1282,12 +1597,18 @@ fn an_ambiguous_seats_clear_retires_nothing() -> Result<()> {
         .cli
         .stores(&hub, "codex", SIBLING, "neighbour", "active")?;
     let (id, rollout) = cleared_thread(&hub)?;
-    let before = [session(&hub, CANONICAL)?, session(&hub, SIBLING)?];
+    let before = session(&hub, SIBLING)?;
     answer(&hub, &clear(&hub, seat.cli, &id, &rollout, seat.cli))?;
-    let successor = thread(&hub, &id)?.context("the new thread is tracked")?;
-    // Security C1: an ambiguous seat binds nothing: no retirement, no parent link.
-    assert_eq!([session(&hub, CANONICAL)?, session(&hub, SIBLING)?], before);
-    assert_eq!(successor["parent_session_id"], Value::Null);
+    thread(&hub, &id)?.context("the new thread is tracked")?;
+    // Security C1: an ambiguous seat binds nothing, so the clear retires no session.
+    assert_eq!(session(&hub, SIBLING)?, before);
+    assert_eq!(session(&hub, CANONICAL)?["status"], "expired");
+    let stored = variables(&hub, CANONICAL)?;
+    assert_eq!(
+        stored["contested_terminal_expiry"]["cause"],
+        "context_reuse"
+    );
+    assert_eq!(stored.get(FRESH_SESSION_RETIRED), None, "no clear bind ran");
     Ok(())
 }
 
@@ -1325,7 +1646,17 @@ fn a_spawned_runs_clear_is_refused() -> Result<()> {
     spawned(&hub, CANONICAL, "codex")?;
     let (id, rollout) = cleared_thread(&hub)?;
     let answer = answer(&hub, &clear(&hub, seat.cli, &id, &rollout, seat.cli))?;
-    assert_refused(&answer, "Clear ends this spawned agent run.");
+    // Codex renders a start block whole (codex_impl/hooks_adapter.py:647-652; gingress
+    // adapters/codex.rs:315-326).
+    let answer: Value = serde_json::from_str(&answer)?;
+    assert_eq!(
+        answer,
+        json!({
+            "continue": false,
+            "decision": "block",
+            "reason": "Clear ends this spawned agent run.",
+        })
+    );
     assert_eq!(thread(&hub, &id)?, None, "the refused clear is not tracked");
     Ok(())
 }

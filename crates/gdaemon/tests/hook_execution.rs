@@ -637,6 +637,11 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     if let Some(workspaces) = parts.workspaces {
         extensions.insert(workspaces);
     }
+    // Serve builds the lanes' worker from the context's (serve/hook_door.rs), so the door's own
+    // session rows announce to the same one.
+    if let Some(status) = &parts.status {
+        extensions.insert_shared(Arc::clone(status));
+    }
     if let Some(handles) = handles {
         let status = parts.status.unwrap_or_else(|| Arc::clone(&handles.status));
         let handles = LaneHandles {
