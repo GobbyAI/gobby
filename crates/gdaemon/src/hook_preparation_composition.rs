@@ -129,7 +129,11 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
         effect: PreparationEffect,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
         if effect == PreparationEffect::SettleReceipts
-            && event.event_type == HookEventType::BeforeTool
+            && matches!(
+                event.event_type,
+                HookEventType::BeforeTool | HookEventType::PermissionRequest
+            )
+            && matches!(scope, EpochScope::Local)
             && let (Some(inbox), Some(session)) = (self.receipt_inbox, session)
         {
             return Box::pin(self.sessions.settle_receipts(inbox, scope, session));
