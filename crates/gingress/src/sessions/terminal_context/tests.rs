@@ -144,3 +144,32 @@ fn uninspectable_local_codex_hook_drops_unverified_pane_hints() {
         ]
     );
 }
+
+/// T1 (RED 5376, PASS guard). A local parent that is Codex's shared app-server worker names no
+/// single session, so the whole process identity is cleared and nothing else is
+/// (`record_local_parent`). No other test reached this branch.
+#[test]
+fn a_codex_shared_host_parent_clears_the_whole_process_identity() {
+    let mut context: Map<String, Value> = PROCESS_IDENTITY_KEYS
+        .iter()
+        .map(|key| ((*key).to_owned(), json!(51)))
+        .collect();
+    context.insert("terminal_label".into(), json!("kept"));
+    let mut reads = Vec::new();
+    let output = enrich_terminal_context(Some(&context), None, Some(EpochScope::Local), |pid| {
+        reads.push(pid);
+        Some(ProcessFacts {
+            birth: ProcessBirthIdentity {
+                name: "codex".into(),
+                created_at: 42.5,
+            },
+            argv: vec!["codex".into(), "--managed-daemon".into()],
+            ..fixture_facts()
+        })
+    });
+    assert_eq!(
+        output.map(Value::Object),
+        Some(json!({"terminal_label": "kept"}))
+    );
+    assert_eq!(reads, vec![51]);
+}

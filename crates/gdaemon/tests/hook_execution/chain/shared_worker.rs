@@ -192,21 +192,31 @@ fn t1_the_payload_names_no_worker() -> Result<()> {
     Ok(())
 }
 
-/// G1 (FAIL at RED: refused before the rule pass). The start the rule pass reads names the worker
-/// as its owner process, even when the payload names another (session_claim.py:79-87). The
-/// worker is this live process: the door drops a parent pid it cannot inspect
-/// (terminal_context.rs record_local_parent = terminal_context.py:231-253).
+/// G1 (RED 5376, FAIL at RED on the Block: the start's own expired row is refused before the rule
+/// pass). A worker's start over its thread's expired row is answered, registers the thread to the
+/// verified worker, and runs one rule pass whose start names no owner process: neither the pid
+/// nor the birth the payload lies about, nor the worker's (start_authority.rs drops a pid no CLI
+/// proof backs). The earlier expectation, the worker's pid, came from the fixture: its worker is
+/// this test process, which `is_codex_shared_host` does not recognise. This row asserts native
+/// behaviour and claims no Python parity (lead ruling 9cb73fb7).
 #[test]
-fn g1_the_start_names_the_worker_as_its_owner() -> Result<()> {
+fn g1_the_start_names_no_owner_process() -> Result<()> {
     let hub = quiet_hub()?;
     let (live, live_start) = live_process()?;
     let mut start = start_from(&hub, worker(live, live_start));
-    start.input["terminal_context"] = json!({"parent_pid": OTHER_PID});
+    start.input["terminal_context"] = json!({
+        "parent_pid": OTHER_PID,
+        "parent_create_time": CLI_START + 7,
+    });
     let seen = Arc::new(OwnerSeen::default());
     let outcome = through_door_to(&hub, &seen, &start)?;
     assert_eq!(claim_refusal(&outcome), None, "the start is not refused");
-    let pids: Vec<_> = seen.owners()?.into_iter().map(|[pid, ..]| pid).collect();
-    assert_eq!(pids, [Some(json!(live))]);
+    assert!(outcome.is_ok(), "the start is answered: {outcome:?}");
+    let owners = seen.owners()?;
+    assert_eq!(owners.len(), 1, "one rule pass ran: {outcome:?}");
+    let [pid, birth, _] = &owners[0];
+    assert_eq!((pid, birth), (&None, &None), "{outcome:?}");
+    assert_eq!(registered(&hub)?, worker_entry(live, live_start)?);
     Ok(())
 }
 

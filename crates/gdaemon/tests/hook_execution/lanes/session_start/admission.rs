@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use gobby_core::admission::{PeerClaimant, ProcessStart, VerifiedSocketPeer};
+use gobby_core::capability_signing_key::ensure_capability_signing_key;
 use gobby_core::domain_error::DomainError;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -25,7 +26,7 @@ use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::hook_execution::lanes::LaneOverrides;
 use gobby_daemon::front_door::hook_execution::session_codex_observations;
 use gobby_daemon::hook_deferred_activation::StartupClaimCommit;
-use gobby_ingress::adapter_execution::AdapterExecution;
+use gobby_ingress::adapter_execution::{AdapterExecution, AdapterOutcome};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::model::SessionRow;
@@ -44,6 +45,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use crate::hook_execution::chain::OwnerSeen;
 use crate::hook_execution::{
     Delivery, ENVELOPE, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT, Parts, Recorder, allow,
     binding, node, run, unverified,
@@ -925,6 +927,282 @@ fn a_start_forgets_a_terminal_it_cannot_bind() -> Result<()> {
         assert_eq!(context.get("gobby_terminal_id"), None, "held {held}");
         assert_eq!(context["parent_pid"], cli.pid);
     }
+    Ok(())
+}
+
+/// The pane `SIBLING`, whose process is `pane`'s shell, bound to `holder` when one is named.
+fn pane_terminal(hub: &Hub, pane: &Pane, holder: Option<&str>) -> Result<()> {
+    let process = json!({"pgid": pane.child.id(), "start_time": pane.started});
+    let holder = holder.map_or("NULL".to_owned(), |id| format!("'{id}'"));
+    sql(
+        hub,
+        &format!(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                project_id, locator, locator_key, host_epoch, process, session_id)
+             VALUES ('{SIBLING}', 'native', 'gobby', 'live', 'fixture', '{HUB}', '{PROJECT}',
+                '{{\"pane\": \"fixture\"}}', 'fixture', 'fixture', '{process}', {holder})"
+        ),
+    )
+}
+
+/// `cli`'s terminal context, naming the pane `SIBLING`.
+fn on_pane(cli: Cli) -> Value {
+    let mut context = cli.context();
+    context["gobby_terminal_id"] = json!(SIBLING);
+    context
+}
+
+/// Stores `id` as a terminal session of `cli`'s, with `context` as its terminal context.
+fn stored_on(
+    hub: &Hub,
+    cli: Cli,
+    id: &str,
+    external: &str,
+    status: &str,
+    context: &Value,
+) -> Result<()> {
+    cli.stores(hub, "claude", id, external, status)?;
+    sql(
+        hub,
+        &format!("UPDATE sessions SET terminal_context = '{context}' WHERE id = '{id}'"),
+    )
+}
+
+/// The door's outcome for `delivery`, and the session its rule pass ran bound to, if one ran.
+fn ruled(hub: &Hub, delivery: &Delivery) -> Result<(AdapterOutcome, Option<String>)> {
+    let pass = Recorder::new(allow);
+    let parts = Parts {
+        codex: Some(session_codex_observations(Some(hub.home.as_path()))),
+        ..Parts::with(&pass)
+    };
+    let outcome = run(&binding(hub, parts), delivery)?
+        .map_err(|error| anyhow::anyhow!("the door refused: {error:?}"))?;
+    let bound = pass
+        .seen()
+        .and_then(|seen| seen.session_id)
+        .map(|id| id.to_string());
+    Ok((outcome, bound))
+}
+
+/// Asserts that the start over the row `CANONICAL` was not blocked and ran its rules bound to it.
+fn assert_ruled(outcome: &AdapterOutcome, bound: Option<&str>) {
+    assert_eq!(
+        bound,
+        Some(CANONICAL),
+        "the start's rules run bound to its row: {:?}",
+        outcome.response
+    );
+}
+
+/// B1 (RED 5376, FAIL at RED on the Block). A CLI's startup over its own expired row, whose
+/// variables were already deleted, is not blocked: its rules run bound to the row, the default
+/// agent is activated with its variables, and the pane its CLI runs in is bound to the row. At
+/// the end of the start the row is still expired and no credential was returned. The activation
+/// mark is not asserted: the later reconcile refuses an expired row by design
+/// (hook_activation_reconcile.rs). Active control: `a_start_binds_the_terminal_its_cli_runs_in`.
+#[test]
+fn a_startup_over_its_own_expired_row_binds_activates_and_runs_its_rules() -> Result<()> {
+    const AGENT: &str = "fixture-expired-start-agent";
+    const DEFINITION: &str = "26898000-0000-4000-8000-0000000000d2";
+    let hub = start_hub()?;
+    ensure_capability_signing_key(&hub.home)?;
+    let pane = Pane::launch()?;
+    pane_terminal(&hub, &pane, None)?;
+    stored_on(
+        &hub,
+        pane.cli,
+        CANONICAL,
+        EXTERNAL,
+        "expired",
+        &on_pane(pane.cli),
+    )?;
+    sql(
+        &hub,
+        &format!(
+            r#"DELETE FROM session_variables WHERE session_id = '{CANONICAL}';
+               INSERT INTO agent_definitions (id, name, project_id, enabled, definition_json, source)
+               VALUES ('{DEFINITION}', '{AGENT}', NULL, true,
+                 '{{"provider": "inherit", "surfaces": ["persona"],
+                    "prompts": {{"persona": "Synthetic persona."}},
+                    "workflows": {{"rule_selectors": {{}}}}}}',
+                 'custom');
+               INSERT INTO config_store (key, value) VALUES ('default_agent', '"{AGENT}"')"#
+        ),
+    )?;
+    let reported = json!({"terminal_context": on_pane(pane.cli)});
+    let (outcome, bound) = ruled(&hub, &start(&hub, pane.cli, "startup", reported))?;
+    assert_ruled(&outcome, bound.as_deref());
+    let stored = variables(&hub, CANONICAL)?;
+    assert_eq!(stored["_agent_type"], AGENT, "{stored}");
+    assert!(stored["_agent_definition_hash"].is_string(), "{stored}");
+    assert_eq!(session(&hub, CANONICAL)?["status"], "expired");
+    assert_eq!(outcome.credential, None, "an expired row mints nothing");
+    let terminal = row(&hub, "terminals", "id", SIBLING)?.context("the terminal exists")?;
+    assert_eq!(terminal["session_id"], CANONICAL);
+    Ok(())
+}
+
+/// L1 (RED 5376, FAIL at RED on the Block). A startup over its own expired row never takes a pane
+/// whose holder is another live session with its CLI running: the holder keeps the pane and stays
+/// live, though the pane also verifies for the starting CLI. The holder's context names the pane
+/// too, so no sibling expiry may reach it. The start is not blocked and its rules run.
+#[test]
+fn a_startup_over_its_own_expired_row_leaves_a_live_holders_pane() -> Result<()> {
+    let hub = start_hub()?;
+    let pane = Pane::launch()?;
+    let holder = Cli::own()?;
+    stored_on(
+        &hub,
+        holder,
+        OTHER,
+        "another-thread",
+        "active",
+        &on_pane(holder),
+    )?;
+    pane_terminal(&hub, &pane, Some(OTHER))?;
+    stored_on(
+        &hub,
+        pane.cli,
+        CANONICAL,
+        EXTERNAL,
+        "expired",
+        &on_pane(pane.cli),
+    )?;
+    let reported = json!({"terminal_context": on_pane(pane.cli)});
+    let (outcome, bound) = ruled(&hub, &start(&hub, pane.cli, "startup", reported))?;
+    assert_ruled(&outcome, bound.as_deref());
+    let terminal = row(&hub, "terminals", "id", SIBLING)?.context("the terminal exists")?;
+    assert_eq!(terminal["session_id"], OTHER, "the holder keeps the pane");
+    assert_eq!(session(&hub, OTHER)?["status"], "active");
+    Ok(())
+}
+
+/// A startup from the CLI on its own pane over its expired row, whose stored terminal context is
+/// `stored`; the pane `SIBLING` runs another pane's shell, so its terminal proof is refused. The
+/// pane is bound to `holder`. Returns the hub, after the start, and the outcome.
+fn refused_pane_start(stored: Option<Cli>, holder: &str) -> Result<(Hub, AdapterOutcome)> {
+    let hub = start_hub()?;
+    let own = Pane::launch()?;
+    let elsewhere = Pane::launch()?;
+    if holder == OTHER {
+        let other = Cli::own()?;
+        stored_on(
+            &hub,
+            other,
+            OTHER,
+            "another-thread",
+            "active",
+            &other.context(),
+        )?;
+    }
+    let stored = on_pane(stored.unwrap_or(own.cli));
+    stored_on(&hub, own.cli, CANONICAL, EXTERNAL, "expired", &stored)?;
+    pane_terminal(&hub, &elsewhere, Some(holder))?;
+    let reported = json!({"terminal_context": on_pane(own.cli)});
+    let (outcome, bound) = ruled(&hub, &start(&hub, own.cli, "startup", reported))?;
+    assert_ruled(&outcome, bound.as_deref());
+    assert_eq!(session(&hub, CANONICAL)?["status"], "expired");
+    Ok((hub, outcome))
+}
+
+/// R1 (RED 5376, FAIL at RED on the Block). A startup over its own expired row, whose stored pid
+/// and birth are its CLI's and whose pane is still bound to it, releases that pane when the
+/// terminal proof is refused, and the row forgets the pane. The row stays expired.
+#[test]
+fn a_refused_pane_bound_to_the_expired_row_is_released() -> Result<()> {
+    let (hub, _) = refused_pane_start(None, CANONICAL)?;
+    let terminal = row(&hub, "terminals", "id", SIBLING)?.context("the terminal exists")?;
+    assert_eq!(terminal["session_id"], Value::Null, "the pane is released");
+    let context = &session(&hub, CANONICAL)?["terminal_context"];
+    assert_eq!(context.get("gobby_terminal_id"), None, "{context}");
+    Ok(())
+}
+
+/// R1b (RED 5376, FAIL at RED on the Block). As R1, but the refused pane is bound to another
+/// live session: that binding is unchanged.
+#[test]
+fn a_refused_pane_bound_to_another_session_is_kept() -> Result<()> {
+    let (hub, _) = refused_pane_start(None, OTHER)?;
+    let terminal = row(&hub, "terminals", "id", SIBLING)?.context("the terminal exists")?;
+    assert_eq!(
+        terminal["session_id"], OTHER,
+        "the other session keeps the pane"
+    );
+    Ok(())
+}
+
+/// R1c (RED 5376, FAIL at RED on the Block). As R1, but the row stores another, ended CLI's pid
+/// and birth: the pane binding and the stored terminal id are unchanged, because this start's CLI
+/// is not the one the row last stored.
+#[test]
+fn a_refused_pane_of_another_cli_process_is_kept() -> Result<()> {
+    let (hub, _) = refused_pane_start(Some(Cli::ended()?), CANONICAL)?;
+    let terminal = row(&hub, "terminals", "id", SIBLING)?.context("the terminal exists")?;
+    assert_eq!(
+        terminal["session_id"], CANONICAL,
+        "the binding is unchanged"
+    );
+    let context = &session(&hub, CANONICAL)?["terminal_context"];
+    assert_eq!(context["gobby_terminal_id"], SIBLING, "{context}");
+    Ok(())
+}
+
+/// The pid this rows' worker child hooks from; no process has it.
+const WORKER_HOOK_PID: u32 = 918_273_645;
+
+/// A3 (RED 5376, PASS guard). A Codex shared worker's start over the active row registered to
+/// that worker, whose payload lies about a live CLI's pid and birth and names a pane: the rule
+/// pass sees no owner process, the pane is not bound, and the stored row holds neither the
+/// payload's nor the worker's pid or birth. A worker has no CLI proof, so it gets no verified
+/// owner and no verified session (start_authority.rs `prove_local_cli`); the door shows neither
+/// directly, so this row asserts their effects. The worker is a pane's shell, so the pane would
+/// verify for it if a worker could bind.
+#[test]
+fn a_shared_workers_start_proves_no_owner_and_binds_no_pane() -> Result<()> {
+    let hub = start_hub()?;
+    let pane = Pane::launch()?;
+    let born = pane.cli.born.floor() as i64;
+    let start_time = ProcessStart::from_unix_micros(born * 1_000_000);
+    let claimant = PeerClaimant::SharedHost {
+        parent_pid: pane.cli.pid,
+        start: start_time,
+    };
+    let worker = VerifiedSocketPeer::new(WORKER_HOOK_PID, start_time, Some(claimant));
+    pane_terminal(&hub, &pane, None)?;
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                session_type, terminal_context)
+             VALUES ('{CANONICAL}', '{EXTERNAL}', '{HUB}', 'codex', '{PROJECT}', 'active',
+                'terminal', '{{}}');
+             INSERT INTO codex_thread_hosts (machine_id, external_id, host_pid, host_create_time)
+             VALUES ('{HUB}', '{EXTERNAL}', {}, {born})",
+            pane.cli.pid
+        ),
+    )?;
+    let liar = Cli::own()?;
+    let reported = json!({"terminal_context": on_pane(liar)});
+    let mut delivery = start(&hub, liar, "startup", reported)
+        .source("codex")
+        .peer(Some(worker));
+    delivery.hook_type = "SessionStart";
+    let seen = Arc::new(OwnerSeen::default());
+    let parts = Parts {
+        codex: Some(session_codex_observations(Some(hub.home.as_path()))),
+        ..Parts::with(&seen)
+    };
+    let outcome = run(&binding(&hub, parts), &delivery)?
+        .map_err(|error| anyhow::anyhow!("the door refused: {error:?}"))?;
+    let owners = seen.owners()?;
+    assert_eq!(owners.len(), 1, "one rule pass ran: {:?}", outcome.response);
+    let [pid, birth, _] = &owners[0];
+    assert_eq!((pid, birth), (&None, &None), "{:?}", outcome.response);
+    let terminal = row(&hub, "terminals", "id", SIBLING)?.context("the terminal exists")?;
+    assert_eq!(terminal["session_id"], Value::Null, "no pane is bound");
+    let context = &session(&hub, CANONICAL)?["terminal_context"];
+    assert_eq!(context.get("parent_pid"), None, "{context}");
+    assert_eq!(context.get("parent_create_time"), None, "{context}");
     Ok(())
 }
 

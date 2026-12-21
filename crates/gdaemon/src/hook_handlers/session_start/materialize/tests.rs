@@ -810,6 +810,41 @@ async fn row_changed_after_registration_cannot_authorize_activation() {
     script.assert_exhausted();
 }
 
+/// C1 (RED 5376, PASS guard). A startup may keep an expired row only when that row was already
+/// expired when the start selected it. A row selected active that reads back expired changed
+/// under the start, so it is refused before any effect.
+#[tokio::test]
+async fn startup_over_an_active_row_that_reads_back_expired_is_refused() {
+    let source = SessionSource::Claude;
+    let mut row = materialized(EXTERNAL, source);
+    row.identity.status = Some("expired".into());
+    let prior = identity(SESSION, EXTERNAL, source, "active");
+    let script = Script::new(
+        vec![
+            derive(EXTERNAL, None),
+            Call::Register {
+                prior: Some(prior.id),
+                predecessor: None,
+            },
+            Call::Read(SESSION),
+        ],
+        row,
+    );
+    let mut event = start(source, EXTERNAL, "startup");
+    let result = materialize_session_start(
+        &mut event,
+        &scope(),
+        select(StartMode::Startup, Some(prior), None),
+        &script,
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(MaterializedStart::Refuse(_))),
+        "{result:?}"
+    );
+    script.assert_exhausted();
+}
+
 #[tokio::test]
 async fn ineligible_resume_refuses_before_read_or_activation() {
     let source = SessionSource::Claude;

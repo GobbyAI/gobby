@@ -763,14 +763,14 @@ fn c4_a_refused_hook_replays_unproven_and_settles_no_owner() -> Result<()> {
 const OWNER_FIELDS: [&str; 3] = ["parent_pid", "parent_create_time", "parent_name"];
 
 /// The `OWNER_FIELDS` one rule pass reads.
-type Owner = [Option<Value>; 3];
+pub(super) type Owner = [Option<Value>; 3];
 
 /// Records the owner each rule pass reads.
 #[derive(Default)]
-struct OwnerSeen(Mutex<Vec<Owner>>);
+pub(super) struct OwnerSeen(Mutex<Vec<Owner>>);
 
 impl OwnerSeen {
-    fn owners(&self) -> Result<Vec<Owner>> {
+    pub(super) fn owners(&self) -> Result<Vec<Owner>> {
         let seen = self
             .0
             .lock()

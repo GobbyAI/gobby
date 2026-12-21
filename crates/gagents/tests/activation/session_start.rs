@@ -317,3 +317,42 @@ fn session_start_refuses_a_mismatched_local_context() -> Result<()> {
         Ok(())
     })
 }
+
+/// N2 (RED 5376, PASS guard). The ordinary bound activation stays active-only: on an expired
+/// row it is held and writes nothing. Only the separate entry point for a row the start accepted
+/// may activate an expired one (plan 5376/5377, K3).
+#[test]
+fn bound_session_start_holds_an_expired_row_and_writes_nothing() -> Result<()> {
+    with_db(async |pool| {
+        configure_default(&pool, CONFIGURED).await?;
+        seed_definition(&pool, CONFIGURED).await?;
+        let before = json!({"fixture_unchanged": true});
+        put_variables(&pool, &before).await?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET session_type = 'terminal', status = 'expired' WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        let binding = workspace();
+        let outcome = reconcile_bound_session_start_activation(
+            &pool,
+            &binding,
+            admitted(),
+            "activation",
+            "terminal",
+        )
+        .await?;
+        assert_eq!(
+            outcome,
+            Some(ActivationOutcome::Held {
+                status: "session_context_mismatch",
+                current: None,
+            })
+        );
+        assert_eq!(stored_variables(&pool).await?, before);
+        assert!(binding.take_calls().is_empty());
+        Ok(())
+    })
+}
