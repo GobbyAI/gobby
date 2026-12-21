@@ -1,6 +1,5 @@
 use std::io;
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -104,14 +103,10 @@ fn process_state_reads_own_process_as_running() {
 fn process_state_exited_child_is_definitely_not_running() {
     let mut child = Command::new("true").spawn().expect("spawn true");
     let pid = child.id();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut state = process_state(pid);
-    while matches!(state, ProcessState::Running(_)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-        state = process_state(pid);
-    }
+    // A child partway through its exit may read `Unreadable` on macOS, so wait for the exit.
+    wait_unreaped(&child).expect("true exits");
     // Both report the unreaped child as a zombie: macOS through its KERN_PROC_PID entry.
-    assert_eq!(state, ProcessState::Zombie);
+    assert_eq!(process_state(pid), ProcessState::Zombie);
     child.wait().expect("reap true");
     assert_eq!(process_state(pid), ProcessState::Absent);
 }
