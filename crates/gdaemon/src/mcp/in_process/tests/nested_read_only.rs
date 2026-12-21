@@ -4,10 +4,23 @@
 //! call (`call_for_hook_session`, tests/hook_session.rs) and a pipeline step's call
 //! (`call_in_process`) are not nested entries and are unchanged.
 
+use std::path::PathBuf;
+
+use gobby_ai::AiState;
+use gobby_ai::config::SecretSource;
+use gobby_ai::host::{
+    AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
+};
+use gobby_core::mcp::ToolCaller;
 use gobby_memory::MemoryFamily;
 use gobby_memory::mcp::descriptors::descriptors;
+use gobby_runtime::secrets::SecretError;
+use gobby_terminals::WorkspaceMcp;
+use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
+use tokio::sync::watch;
 
 use super::*;
+use crate::mcp::in_process::DecisionsFamily;
 use crate::mcp::in_process::memory::MemoryWriteFamily;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
@@ -187,4 +200,156 @@ async fn the_seven_memory_writes_stay_refused_when_nested() {
         })
         .collect();
     assert_eq!(answers, refused);
+}
+
+const WORKSPACES: &str = "gobby-workspaces";
+const GET_WORKSPACE: &str = "get_workspace";
+
+/// The workspace read and the decision call: read-only, as Python declares them, with an
+/// effect a nested caller must not trigger (the dead-pane sweep, a paid endpoint and a
+/// caller-named file upload).
+fn effectful_reads() -> [(&'static str, &'static str, Value); 2] {
+    [
+        (WORKSPACES, GET_WORKSPACE, json!({"workspace": "w"})),
+        (
+            DecisionsFamily::SERVER,
+            DecisionsFamily::EVALUATE,
+            json!({"state": {}, "questions": {}}),
+        ),
+    ]
+}
+
+/// A host the decision call must never reach.
+struct Unreachable;
+
+impl AiHost for Unreachable {
+    fn send(&self, _: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        panic!("a refused decision call must not reach its endpoint")
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        panic!("a decision call must not run a command")
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+impl SecretSource for Unreachable {
+    fn open_sealed<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+    ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        panic!("a refused decision call must not open a sealed value")
+    }
+
+    fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
+        panic!("a refused decision call must not resolve a secret")
+    }
+}
+
+/// The real workspace and decision families, Native, over a workspace service that is not
+/// composed, so no handler can sweep a pane.
+fn effectful_tools() -> Arc<NativeTools> {
+    let host = Arc::new(Unreachable);
+    let (_, config) = watch::channel(None);
+    let ai = AiState::new(config, Arc::clone(&host) as _, host as _);
+    let registry = ToolRegistry::new(vec![
+        Box::new(WorkspaceMcp::new(None)),
+        Box::new(DecisionsFamily::new(ai)),
+    ])
+    .expect("the workspace and decision registry");
+    let table = BackendTable::new(
+        effectful_reads().map(|(server, tool, _)| (ToolKey::new(server, tool), Backend::Native)),
+        Some(Arc::new(Counting::default()) as Arc<dyn PreDispatch>),
+    )
+    .expect("Native workspace and decision entries");
+    Arc::new(NativeTools::new(
+        registry,
+        table,
+        Arc::new(CountingSessions::default()) as Arc<dyn CallerSessions>,
+    ))
+}
+
+/// The workspace read and the decision call stay read-only, but neither may be called
+/// nested: each is refused through both entries before its handler runs.
+#[tokio::test]
+async fn a_read_only_tool_declared_not_nested_callable_is_refused_when_nested() {
+    let tools = effectful_tools();
+    let fixture = Fixture::new().await;
+    let bound = bound_for(&fixture, &session_bearer()).await;
+
+    let mut answers = Vec::new();
+    for (entry, dispatcher) in nested_entries(&tools) {
+        for (server, tool, arguments) in effectful_reads() {
+            let Value::Object(arguments) = arguments else {
+                unreachable!("the arguments are an object")
+            };
+            let answer = dispatcher
+                .call(server, tool, arguments, bound.authority())
+                .await;
+            answers.push((entry, tool, answer));
+        }
+    }
+
+    let refused: Vec<_> = ["NativeDispatch", "NativeToolsSlot"]
+        .into_iter()
+        .flat_map(|entry| {
+            effectful_reads()
+                .map(|(_, tool, _)| (entry, tool, Err(InProcessDispatchError::Unauthorized)))
+        })
+        .collect();
+    assert_eq!(answers, refused);
+}
+
+/// The nested refusal changes no top-level path: both tools still classify read-only for
+/// the rule pass (the step gate admits them as Python does), and a top-level workspace read
+/// reaches its handler, which answers for the uncomposed service.
+#[tokio::test]
+async fn a_tool_not_nested_callable_still_runs_and_classifies_read_only_at_top_level() {
+    let tools = effectful_tools();
+    let slot = NativeToolsSlot::default();
+    slot.fill(&tools);
+
+    for (server, tool, _) in effectful_reads() {
+        assert!(
+            slot.is_read_only(server, tool)
+                .await
+                .expect("the registration query"),
+            "{server}/{tool} classifies read-only"
+        );
+    }
+    let context = ToolContext {
+        session_id: Some(SESSION.into()),
+        caller: Some(ToolCaller::Browser {
+            user_id: "user".into(),
+        }),
+        ..ToolContext::default()
+    };
+    let answer = tools
+        .registry()
+        .call(
+            WORKSPACES,
+            GET_WORKSPACE,
+            context,
+            json!({"workspace": "w"}),
+        )
+        .await
+        .expect("the top-level workspace read runs");
+    // The handler ran: with no workspace service bound it answers that ops are not configured.
+    assert_eq!(
+        answer,
+        json!({
+            "success": false,
+            "code": "terminal_failed",
+            "error": "Workspace ops are not configured",
+        }),
+        "the handler answered: {answer}"
+    );
 }

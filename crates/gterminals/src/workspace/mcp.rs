@@ -347,9 +347,11 @@ impl ToolFamily for WorkspaceMcp {
                     [],
                     {}
                 ),
+                // Some callers' reads sweep dead panes (`scope`), so no other tool may call it.
                 tool!(self.0, "get_workspace", "Read a workspace with its tabs and panes.", Inventory, ["workspace"], {
                     "workspace": {"type":"string"}
-                }),
+                })
+                .nested_callable(false),
                 tool!(self.0, "create_workspace", "Return the workspace named `name`, creating it.", Write, [], {
                     "name": {"type":"string", "default":"default"}
                 }),

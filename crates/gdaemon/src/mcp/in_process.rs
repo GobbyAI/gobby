@@ -598,8 +598,12 @@ impl InProcessDispatch for NativeDispatch {
         args: Map<String, Value>,
         authority: &'a DispatchAuthority,
     ) -> BoxFut<'a, Result<Value, InProcessDispatchError>> {
+        let tools = self.slot.get();
+        if refuses_nested(tools.as_deref(), (server, tool)) {
+            return Box::pin(async { Err(InProcessDispatchError::Unauthorized) });
+        }
         Box::pin(dispatch(
-            self.slot.get(),
+            tools,
             self.metrics.as_deref(),
             (server, tool),
             args,
@@ -617,8 +621,28 @@ impl InProcessDispatch for NativeToolsSlot {
         args: Map<String, Value>,
         authority: &'a DispatchAuthority,
     ) -> BoxFut<'a, Result<Value, InProcessDispatchError>> {
-        Box::pin(dispatch(self.get(), None, (server, tool), args, authority))
+        let tools = self.get();
+        if refuses_nested(tools.as_deref(), (server, tool)) {
+            return Box::pin(async { Err(InProcessDispatchError::Unauthorized) });
+        }
+        Box::pin(dispatch(tools, None, (server, tool), args, authority))
     }
+}
+
+/// A nested call reaches a native tool only when the routed registration declares it
+/// read-only and nested-callable; an unregistered native entry is refused too. A proxied tool keeps its worker's
+/// own policy, and absent tools are left to `dispatch`, which answers `SeamUnavailable`.
+fn refuses_nested(tools: Option<&NativeTools>, (server, tool): (&str, &str)) -> bool {
+    tools.is_some_and(|tools| {
+        let server = super::resolve::routed(tools.table(), server, tool);
+        matches!(
+            tools.table().resolved_dispatch(&server, tool),
+            Dispatch::Native(_)
+        ) && !tools
+            .registry()
+            .tool(&server, tool)
+            .is_some_and(|registration| registration.read_only() && registration.nested_callable())
+    })
 }
 
 /// Dispatches `server`/`tool` on the backend the table selects, under the receipt

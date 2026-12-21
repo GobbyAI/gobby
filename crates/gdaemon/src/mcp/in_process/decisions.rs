@@ -40,7 +40,10 @@ impl ToolFamily for DecisionsFamily {
                 async move { Ok::<Value, ToolError>(evaluate_request(&ai, args).await) }
             },
         )
-        .read_only(true);
+        .read_only(true)
+        // A call is paid egress and can upload a file the caller names, so no other tool may
+        // make it.
+        .nested_callable(false);
         ToolServer::new(
             Self::SERVER,
             "Decision classifier over the configured decision wire",
