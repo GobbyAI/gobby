@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 ConcurrencyValue = Literal["auto"] | int
 
@@ -21,6 +21,11 @@ class DatabaseConcurrencyConfig(BaseModel):
     coverage_max_concurrency: ConcurrencyValue = Field(
         default="auto",
         description="Concurrent plan coverage evaluations, or 'auto' for CPU sizing.",
+    )
+    pool_recycle_timeout_ms: StrictInt = Field(
+        default=1000,
+        ge=1,
+        description="Milliseconds a returned pool connection may spend resetting before discard.",
     )
 
     @field_validator(
