@@ -45,14 +45,33 @@ pub trait RecoveryPorts: Send + Sync {
     }
 }
 
-/// This machine's answer for process group `pgid`.
+/// This machine's answer for process group `pgid`: signal 0 to the group. A group id of 1 or
+/// less names no single group, so it proves nothing.
 #[must_use]
-pub fn os_group(_pgid: i32) -> GroupState {
-    GroupState::Unknown
+pub fn os_group(pgid: i32) -> GroupState {
+    if pgid <= 1 {
+        return GroupState::Unknown;
+    }
+    let Some(pid) = rustix::process::Pid::from_raw(pgid) else {
+        return GroupState::Unknown;
+    };
+    match rustix::process::test_kill_process_group(pid) {
+        Ok(()) | Err(rustix::io::Errno::PERM) => GroupState::Alive,
+        Err(rustix::io::Errno::SRCH) => GroupState::Dead,
+        Err(_) => GroupState::Unknown,
+    }
 }
 
-/// This machine's uptime, counting sleep.
+/// This machine's uptime, counting sleep: `CLOCK_BOOTTIME` on Linux, and `CLOCK_MONOTONIC` on
+/// macOS, which keeps counting while the machine sleeps.
 #[must_use]
 pub fn os_uptime() -> Option<Duration> {
-    None
+    #[cfg(target_os = "linux")]
+    let clock = rustix::time::ClockId::Boottime;
+    #[cfg(not(target_os = "linux"))]
+    let clock = rustix::time::ClockId::Monotonic;
+    let now = rustix::time::clock_gettime(clock);
+    let seconds = u64::try_from(now.tv_sec).ok()?;
+    let nanos = u32::try_from(now.tv_nsec).ok()?;
+    Some(Duration::new(seconds, nanos))
 }

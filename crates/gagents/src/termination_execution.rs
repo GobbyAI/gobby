@@ -373,7 +373,7 @@ async fn lock(
 
 /// A run a daemon stop cancelled that recovery has not taken over, as Python's
 /// `is_daemon_stop_parked` reads it.
-fn parked(status: RunStatus, reason: Option<&str>, metadata: Option<Value>) -> bool {
+pub(crate) fn parked(status: RunStatus, reason: Option<&str>, metadata: Option<Value>) -> bool {
     status == RunStatus::Cancelled
         && reason == Some("daemon_stop")
         && PARKED_MARKERS.iter().all(|marker| {

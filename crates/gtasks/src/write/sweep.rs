@@ -6,13 +6,14 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, SecondsFormat, Timelike, Utc};
 use gobby_core::postgres_pool::Pool;
+use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
 use super::run_claim_release::runs_of_session;
 use super::{WriteError, column, isoformat};
 
 /// `LIVE_SESSION_STATUS_ORDER` (src/gobby/storage/sessions/_constants.py:43-52).
-pub(super) const LIVE_STATUSES: &[&str] = &[
+pub const LIVE_STATUSES: &[&str] = &[
     "active",
     "paused",
     "waiting",
@@ -48,33 +49,46 @@ const CANDIDATES: &str = "SELECT tasks.id, tasks.claimed_by_session_id, owner.st
        AND NOT EXISTS (SELECT 1 FROM sessions s
                        WHERE s.id = tasks.claimed_by_session_id AND s.status = ANY($1))";
 
-/// `release_task_claim` (_automation.py:59-75) with `OWNER_MAY_RESUME_GUARD_SQL`
-/// (src/gobby/storage/tasks/_owner_shield.py:27-77) and its stamp conditions
-/// (src/gobby/storage/sessions/_operator_claim_hold.py:32-44), predicates verbatim.
-const RELEASE: &str = "UPDATE tasks SET claimed_by_session_id = NULL, updated_at = $1
-     WHERE id = $2 AND claimed_by_session_id = $3
-       AND closed_at IS NULL AND escalated_at IS NULL
-       AND COALESCE(is_escalated, FALSE) IS FALSE
-       AND NOT COALESCE((tasks.labels @> '[\"live-session\"]'::jsonb), FALSE)
-       AND NOT EXISTS (SELECT 1 FROM sessions s
-                       WHERE s.id = tasks.claimed_by_session_id AND s.status = ANY($4))
+/// `OWNER_MAY_RESUME_GUARD_SQL` (src/gobby/storage/tasks/_owner_shield.py:27-77) and its stamp
+/// conditions (src/gobby/storage/sessions/_operator_claim_hold.py:32-44), predicates verbatim:
+/// a fresh compaction handoff, the revival window of a contested end and an operator hold on
+/// the session that owns `tasks`. It names the table `tasks` without an alias. The arguments are
+/// the placeholders of [`ResumeBinds::params`], in order. The closed, escalated, `live-session`
+/// label and live-session tests stay written out in each statement that uses it.
+macro_rules! owner_may_resume {
+    ($compact_from:literal, $compact_to:literal, $causes:literal, $pattern:literal,
+     $earliest:literal, $latest:literal) => {
+        concat!(
+            "
        AND NOT EXISTS (
            SELECT 1 FROM session_variables sv
            WHERE sv.session_id = tasks.claimed_by_session_id
              AND jsonb_typeof(sv.variables -> 'handoff_compact_continue_pending') = 'object'
              AND jsonb_typeof(sv.variables -> 'handoff_compact_continue_pending' -> 'created_at') = 'string'
-             AND sv.variables -> 'handoff_compact_continue_pending' ->> 'created_at' >= $5
-             AND sv.variables -> 'handoff_compact_continue_pending' ->> 'created_at' <= $6)
+             AND sv.variables -> 'handoff_compact_continue_pending' ->> 'created_at' >= ",
+            $compact_from,
+            "
+             AND sv.variables -> 'handoff_compact_continue_pending' ->> 'created_at' <= ",
+            $compact_to,
+            ")
        AND NOT EXISTS (
            SELECT 1 FROM sessions s JOIN session_variables sv ON sv.session_id = s.id
            WHERE s.id = tasks.claimed_by_session_id
              AND s.session_type = 'terminal' AND s.status = 'expired'
              AND jsonb_typeof(sv.variables -> 'contested_terminal_expiry') = 'object'
-             AND sv.variables -> 'contested_terminal_expiry' ->> 'cause' = ANY($7)
-             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' ~ $8
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'cause' = ANY(",
+            $causes,
+            ")
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' ~ ",
+            $pattern,
+            "
              AND pg_input_is_valid(sv.variables -> 'contested_terminal_expiry' ->> 'created_at', 'timestamptz')
-             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' >= $9
-             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' <= $10)
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' >= ",
+            $earliest,
+            "
+             AND sv.variables -> 'contested_terminal_expiry' ->> 'created_at' <= ",
+            $latest,
+            ")
        AND NOT EXISTS (
            SELECT 1 FROM session_variables sv
            WHERE sv.session_id = tasks.claimed_by_session_id
@@ -83,10 +97,71 @@ const RELEASE: &str = "UPDATE tasks SET claimed_by_session_id = NULL, updated_at
              AND sv.variables -> 'operator_claim_hold' ->> 'actor_session_id' <> ''
              AND jsonb_typeof(sv.variables -> 'operator_claim_hold' -> 'reason') = 'string'
              AND sv.variables -> 'operator_claim_hold' ->> 'reason' <> ''
-             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' ~ $8
+             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' ~ ",
+            $pattern,
+            "
              AND pg_input_is_valid(sv.variables -> 'operator_claim_hold' ->> 'created_at', 'timestamptz')
-             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' >= $9
-             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' <= $10)";
+             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' >= ",
+            $earliest,
+            "
+             AND sv.variables -> 'operator_claim_hold' ->> 'created_at' <= ",
+            $latest,
+            ")"
+        )
+    };
+}
+pub(super) use owner_may_resume;
+
+/// `release_task_claim` (_automation.py:59-75) with [`owner_may_resume`]. Run recovery releases
+/// a successful run's claim with this same statement.
+pub(super) const RELEASE: &str = concat!(
+    "UPDATE tasks SET claimed_by_session_id = NULL, updated_at = $1
+     WHERE id = $2 AND claimed_by_session_id = $3
+       AND closed_at IS NULL AND escalated_at IS NULL
+       AND COALESCE(is_escalated, FALSE) IS FALSE
+       AND NOT COALESCE((tasks.labels @> '[\"live-session\"]'::jsonb), FALSE)
+       AND NOT EXISTS (SELECT 1 FROM sessions s
+                       WHERE s.id = tasks.claimed_by_session_id AND s.status = ANY($4))",
+    owner_may_resume!("$5", "$6", "$7", "$8", "$9", "$10")
+);
+
+/// The bind values of [`owner_may_resume`], all computed from one `now`.
+pub(super) struct ResumeBinds {
+    compact_from: String,
+    compact_to: String,
+    earliest: String,
+    latest: String,
+}
+
+impl ResumeBinds {
+    /// `now` at Python's microsecond precision, as [`python_now`] gives it.
+    pub(super) fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            compact_from: isoformat(now - Duration::seconds(COMPACT_FRESH_SECONDS)),
+            compact_to: isoformat(now),
+            earliest: stamp(now - Duration::hours(REVIVAL_HORIZON_HOURS)),
+            latest: stamp(now),
+        }
+    }
+
+    /// The values for [`owner_may_resume`]'s placeholders, in its argument order.
+    pub(super) fn params(&self) -> [&(dyn ToSql + Sync); 6] {
+        [
+            &self.compact_from,
+            &self.compact_to,
+            &CONTESTED_CAUSES,
+            &STAMP_PATTERN,
+            &self.earliest,
+            &self.latest,
+        ]
+    }
+}
+
+/// `now` at Python's microsecond precision; isoformat drops a zero fraction.
+pub(super) fn python_now(now: DateTime<Utc>) -> DateTime<Utc> {
+    now.with_nanosecond(now.timestamp_subsec_micros() * 1_000)
+        .unwrap_or(now)
+}
 
 /// How long after its session stopped being live a claim the guard keeps is warned about.
 const HELD_WARNING_HOURS: i64 = 1;
@@ -178,10 +253,7 @@ pub async fn sweep_stale_claims(
     now: DateTime<Utc>,
     guard: RunSessionGuard,
 ) -> Result<SweepOutcome, WriteError> {
-    // Python's clock has microsecond precision; isoformat drops a zero fraction.
-    let now = now
-        .with_nanosecond(now.timestamp_subsec_micros() * 1_000)
-        .unwrap_or(now);
+    let now = python_now(now);
     let guarded = guard == RunSessionGuard::On;
     let (candidates_sql, release_sql) = if guarded {
         let clause = format!(
@@ -238,10 +310,7 @@ pub async fn sweep_stale_claims(
             Ok::<_, WriteError>((candidates, held))
         })
         .await?;
-    let compact_from = isoformat(now - Duration::seconds(COMPACT_FRESH_SECONDS));
-    let compact_to = isoformat(now);
-    let earliest = stamp(now - Duration::hours(REVIVAL_HORIZON_HOURS));
-    let latest = stamp(now);
+    let binds = ResumeBinds::new(now);
     let local = guarded.then_some(READ_COMMITTED);
     let mut released = 0;
     for (task_id, owner, status) in candidates {
@@ -253,24 +322,10 @@ pub async fn sweep_stale_claims(
                 if guarded && tx.query(LOCK_TASK, &[&task_id, &owner]).await?.is_empty() {
                     return Ok(0);
                 }
-                Ok::<_, WriteError>(
-                    tx.execute(
-                        &release_sql,
-                        &[
-                            &now,
-                            &task_id,
-                            &owner,
-                            &LIVE_STATUSES,
-                            &compact_from,
-                            &compact_to,
-                            &CONTESTED_CAUSES,
-                            &STAMP_PATTERN,
-                            &earliest,
-                            &latest,
-                        ],
-                    )
-                    .await?,
-                )
+                let mut params: Vec<&(dyn ToSql + Sync)> =
+                    vec![&now, &task_id, &owner, &LIVE_STATUSES];
+                params.extend(binds.params());
+                Ok::<_, WriteError>(tx.execute(&release_sql, &params).await?)
             })
             .await?;
         if updated != 1 {

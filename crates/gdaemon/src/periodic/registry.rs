@@ -17,7 +17,12 @@ pub use gobby_core::periodic::{
 /// Native steps that, once bound, carry their own error rule instead of the Python step's:
 /// `(group, step, skip_rest_on_error, error_scope)`. Keys use the same constants that
 /// [`super::natives::NATIVE_STEPS`] registers, so a rename fails to compile.
-pub(crate) const OWN_SCOPES: &[(&str, &str, bool, &str)] = &[];
+pub(crate) const OWN_SCOPES: &[(&str, &str, bool, &str)] = &[(
+    super::agent_monitor::GROUP,
+    super::run_recovery::RUN_RECOVERY_STEP,
+    false,
+    super::run_recovery::RUN_RECOVERY_SCOPE,
+)];
 
 /// A group's cadence when the driver times it itself: a native-only group, or the fallback
 /// for an op group whose iteration ended with no Python result.
