@@ -11,9 +11,25 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::voice::AttachedVoice;
 use gobby_voice::VoiceService;
 use gobby_voice::attached::{AttachedSpeech, ReplySpeech};
+use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerWire};
 use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription};
 use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWs, VoiceWsHost};
 use serde_json::{Map, Value, json};
+
+/// A listener transport that accepts every pair.
+struct NoWire;
+
+impl ListenerWire for NoWire {
+    fn send_audio(
+        &mut self,
+        _receipt: FrameReceipt,
+        _frames: [WsFrame; 2],
+    ) -> Result<(), WsSendRefused> {
+        Ok(())
+    }
+
+    fn finish(&mut self, _listener: Listener, _reply_id: &str, _outcome: ListenerOutcome) {}
+}
 
 #[derive(Default)]
 struct Socket(Mutex<Vec<Value>>);
@@ -61,7 +77,7 @@ impl VoiceWsHost for Host {
     ) -> BoxFut<'a, Option<VoiceTarget>> {
         Box::pin(async move {
             self.events.lock().unwrap().push("resolve");
-            (connection.id == WsConnectionId::new(1)
+            (matches!(connection.id.get(), 1 | 2)
                 && matches!(conversation_id, None | Some("conversation" | "attached")))
             .then(|| VoiceTarget {
                 conversation_id: conversation_id.unwrap_or("conversation").into(),
@@ -131,10 +147,6 @@ impl VoiceWsHost for Host {
         })
     }
 
-    fn detaching_session(&self, connection: &WsConnection) -> Option<String> {
-        (connection.id == WsConnectionId::new(1)).then(|| "session".into())
-    }
-
     fn unload_if_idle(&self) {
         self.events.lock().unwrap().push("unload");
     }
@@ -161,8 +173,18 @@ fn connection(caller: Caller, sender: Arc<Socket>) -> WsConnection {
     }
 }
 
+fn browser(id: u64, sender: Arc<Socket>) -> WsConnection {
+    WsConnection {
+        id: WsConnectionId::new(id),
+        caller: Caller::Browser {
+            user_id: "user".into(),
+        },
+        sender,
+    }
+}
+
 fn fixture() -> (VoiceWs, Arc<AttachedSpeech>, Arc<Host>, Arc<Socket>) {
-    let attached = Arc::new(AttachedSpeech::new(|_, _| None));
+    let attached = Arc::new(AttachedSpeech::new(|_, _, _| None, NoWire));
     let host = Arc::new(Host::default());
     let socket = Arc::new(Socket::default());
     (
@@ -174,7 +196,7 @@ fn fixture() -> (VoiceWs, Arc<AttachedSpeech>, Arc<Host>, Arc<Socket>) {
 }
 
 #[tokio::test]
-async fn five_voice_claims_replay_python() {
+async fn six_voice_claims_replay_python() {
     let (voice, _, host, socket) = fixture();
     let connection = connection(
         Caller::Browser {
@@ -183,7 +205,7 @@ async fn five_voice_claims_replay_python() {
         socket.clone(),
     );
     let claims = voice.claims();
-    assert_eq!(claims.len(), 5);
+    assert_eq!(claims.len(), 6);
     for (kind, data) in [
         (
             "voice_status_request",
@@ -195,6 +217,7 @@ async fn five_voice_claims_replay_python() {
         ),
         ("voice_mode_toggle", json!({"enabled": false})),
         ("tts_stop", json!({})),
+        ("tts_pin", json!({"pinned": true})),
         (
             "voice_audio",
             json!({"request_id": "two", "target_session_id": "attached"}),
@@ -217,6 +240,8 @@ async fn five_voice_claims_replay_python() {
         [
             json!({"type":"voice_status", "conversation_id":"conversation", "status":"snapshot", "request_id":"one", "want_stt":null, "want_tts":false}),
             json!({"type":"voice_status", "conversation_id":"conversation", "status":"preparing", "want_stt":false, "want_tts":true}),
+            // Speech off is this connection's alone, so only it hears idle (named difference).
+            json!({"type":"tts_status", "conversation_id":"conversation", "status":"idle"}),
             json!({"type":"voice_status", "conversation_id":"conversation", "status":"voice_mode_off", "want_stt":false, "want_tts":false}),
             json!({"type":"voice_status", "conversation_id":"conversation", "status":"error", "request_id":"two", "error":"No audio data provided"}),
         ]
@@ -230,24 +255,85 @@ async fn five_voice_claims_replay_python() {
             "prepare",
             "status",
             "resolve",
-            "broadcast",
             "status",
             "resolve",
             "broadcast",
             "resolve",
+            "resolve",
             "broadcast",
         ]
     );
-    // Python cancels speech and tells the whole conversation it is idle first.
+    // Python cancels the session's speech and tells the whole conversation it is idle first.
     let idle = json!({"type": "tts_status", "conversation_id": "conversation", "status": "idle"});
     assert_eq!(
         *host.broadcasts.lock().unwrap(),
         [
             ("conversation".to_owned(), idle.clone()),
-            ("conversation".to_owned(), idle.clone()),
             ("conversation".to_owned(), idle),
         ]
     );
+}
+
+#[tokio::test]
+async fn speech_on_off_and_pin_belong_to_each_connection() {
+    let (voice, attached, host, first_socket) = fixture();
+    let second_socket = Arc::new(Socket::default());
+    let first = browser(1, first_socket.clone());
+    let second = browser(2, second_socket.clone());
+    let frame = |enabled: bool| json!({"conversation_id": "conversation", "enabled": enabled});
+    assert!(!attached.is_voice_mode("session"), "speech starts off");
+
+    voice
+        .handle(&first, "voice_mode_toggle", frame(true))
+        .await
+        .unwrap();
+    assert!(attached.is_voice_mode("session"));
+    voice
+        .handle(
+            &second,
+            "voice_prepare",
+            json!({"conversation_id": "conversation", "tts_enabled": true}),
+        )
+        .await
+        .unwrap();
+    voice
+        .handle(&first, "voice_mode_toggle", frame(false))
+        .await
+        .unwrap();
+    assert!(
+        attached.is_voice_mode("session"),
+        "the second still listens"
+    );
+    let idle = json!({"type": "tts_status", "conversation_id": "conversation", "status": "idle"});
+    assert!(first_socket.0.lock().unwrap().contains(&idle));
+    assert!(!second_socket.0.lock().unwrap().contains(&idle));
+    assert!(host.broadcasts.lock().unwrap().is_empty());
+
+    voice
+        .handle(
+            &second,
+            "tts_pin",
+            json!({"conversation_id": "conversation", "pinned": true}),
+        )
+        .await
+        .unwrap();
+    attached.focus(second.id, Some("elsewhere"));
+    assert!(
+        attached.is_voice_mode("session"),
+        "the pin holds the session"
+    );
+    assert!(!attached.is_voice_mode("elsewhere"));
+    voice
+        .handle(
+            &second,
+            "tts_pin",
+            json!({"conversation_id": "conversation", "pinned": false}),
+        )
+        .await
+        .unwrap();
+    attached.focus(second.id, Some("elsewhere"));
+    assert!(attached.is_voice_mode("elsewhere"));
+    assert!(!attached.is_voice_mode("session"));
 }
 
 #[tokio::test]
@@ -264,7 +350,7 @@ async fn confined_voice_frames_never_reach_handler() {
         socket.clone(),
     );
     let claims = voice.claims();
-    assert_eq!(claims.len(), 5);
+    assert_eq!(claims.len(), 6);
     for claim in claims {
         let frame = json!({"conversation_id":"conversation", "enabled":true, "audio_data":"YQ=="});
         assert!(
@@ -339,7 +425,7 @@ impl SttEngine for Transcriber {
 async fn attached_target_follows_admitted_chat_ingress() {
     let host = Arc::new(Host::default());
     let transcriber = Arc::new(Transcriber::default());
-    let attached = Arc::new(AttachedSpeech::new(|_, _| None));
+    let attached = Arc::new(AttachedSpeech::new(|_, _, _| None, NoWire));
     let voice = VoiceWs::new(
         host.clone(),
         attached,
@@ -454,23 +540,27 @@ async fn audio_respects_transport_bound_and_deadline() {
 #[tokio::test]
 async fn voice_idle_checks_run_after_owner_events() {
     let (voice, attached, host, socket) = fixture();
-    let connection = connection(
-        Caller::Browser {
-            user_id: "user".into(),
-        },
-        socket,
-    );
-    attached.set_mode("session", true);
-    attached.set_mode("another", true);
+    let first = browser(1, socket.clone());
+    let second = browser(2, socket);
+    let on = json!({"conversation_id": "conversation", "enabled": true});
     voice
-        .disconnected(&connection, WsDisconnectReason::SocketClose)
+        .handle(&first, "voice_mode_toggle", on.clone())
         .await
         .unwrap();
-    assert!(!attached.is_voice_mode("session"));
+    voice
+        .handle(&second, "voice_mode_toggle", on)
+        .await
+        .unwrap();
+    attached.focus(second.id, Some("another"));
+    host.events.lock().unwrap().clear();
+    voice
+        .disconnected(&first, WsDisconnectReason::SocketClose)
+        .await
+        .unwrap();
+    assert!(!attached.is_voice_mode("session"), "only its listener left");
     assert!(attached.is_voice_mode("another"));
     assert_eq!(*host.events.lock().unwrap(), ["unload"]);
     voice.drain();
-    assert!(!attached.is_voice_mode("another"));
     assert_eq!(*host.events.lock().unwrap(), ["unload", "unload"]);
 }
 
@@ -504,30 +594,42 @@ async fn released_session_speech_is_retired_before_release_returns() {
     // An owner clear, delete or detach must not leave a reply speaking.
     let flushing = Arc::new(AtomicBool::new(false));
     let retired = Arc::new(AtomicBool::new(false));
-    let attached = Arc::new(AttachedSpeech::new({
-        let flushing = Arc::clone(&flushing);
-        let retired = Arc::clone(&retired);
-        move |_, _| {
-            Some(Box::new(HeldFlush {
-                flushing: Arc::clone(&flushing),
-                retired: Arc::clone(&retired),
-            }))
-        }
-    }));
+    let attached = Arc::new(AttachedSpeech::new(
+        {
+            let flushing = Arc::clone(&flushing);
+            let retired = Arc::clone(&retired);
+            move |_, _, _| {
+                Some(Box::new(HeldFlush {
+                    flushing: Arc::clone(&flushing),
+                    retired: Arc::clone(&retired),
+                }))
+            }
+        },
+        NoWire,
+    ));
     let ws = VoiceWs::new(Arc::new(Host::default()), attached.clone(), None);
-    attached.set_mode("session", true);
-    let reply = json!({"id": "reply", "role": "assistant", "content": "Spoken."});
+    ws.handle(
+        &browser(1, Arc::new(Socket::default())),
+        "voice_mode_toggle",
+        json!({"conversation_id": "conversation", "enabled": true}),
+    )
+    .await
+    .unwrap();
     let speaking = tokio::spawn({
         let attached = Arc::clone(&attached);
         async move {
             attached
-                .feed_attached_session("session", reply.as_object().unwrap(), true)
+                .speak_final_reply("session", "reply", "Spoken.")
                 .await
         }
     });
-    while !flushing.load(Ordering::SeqCst) {
-        tokio::task::yield_now().await;
-    }
+    let started = tokio::time::timeout(Duration::from_secs(8), async {
+        while !flushing.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(started.is_ok(), "the final reply must start speaking");
     ws.release_session("session").await;
     assert!(
         retired.load(Ordering::SeqCst),
