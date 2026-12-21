@@ -1,13 +1,15 @@
 //! Dormant guarded effects for a node's spawn identity, an unlaunched node exit, a terminal
-//! absent from the node's report and the settled-terminal sweep, as `_record_spawn_identity`,
-//! `_settle_exit`, `_settle_absent` and `_sweep_runs` apply them in
-//! `src/gobby/hub/remote_reconcile.py`.
+//! absent from the node's report, the settled-terminal sweep and a clean exit's completion,
+//! as `_record_spawn_identity`, `_settle_exit`, `_settle_absent` and `_sweep_runs` apply them
+//! in `src/gobby/hub/remote_reconcile.py` and `_dead_terminal_reason` completes a run in
+//! `src/gobby/agents/agent_health.py`.
 //!
 //! Each effect rechecks its rows under lock in one fenced transaction, run before terminal,
 //! then applies the decision `remote_reconcile` selects. A failed run ends with the given
 //! error; nothing is stopped and nothing is sent. Nothing calls these yet, and nothing may
 //! until the caller hands each run failed here to the completion deliverer after the commit
-//! (see [`crate::completion_delivery`]), which also revokes the run's credentials.
+//! (see [`crate::completion_delivery`]), which also revokes the run's credentials. A clean
+//! exit's settle hands its own completion to the deliverer it is given.
 
 use std::fmt;
 
@@ -15,8 +17,12 @@ use gobby_agents::effects::EffectFailure;
 use gobby_agents::runs::RunReadError;
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::runs::store::record_runtime_in;
-use gobby_agents::session_end_decision::{SessionEndDecision, SessionEndFacts};
-use gobby_agents::termination::{EndedRunOutcome, SandboxViolations, fail_run_in};
+use gobby_agents::session_end_decision::{
+    SessionEndAction, SessionEndDecision, SessionEndFacts, decide_session_end,
+};
+use gobby_agents::termination::{
+    EndedRunAction, EndedRunOutcome, RunAttempt, SandboxViolations, fail_run_in,
+};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::repository::{
@@ -31,7 +37,9 @@ use super::remote_reconcile::{
     ExitSettlement, ExitTerminal, ExitTerminalState, ExitTransition, SWEEP_CLEANUP_REASON,
     fence_proves_stop, select_dead_cleanup, select_dead_terminal_reason, select_unlaunched_exit,
 };
-use crate::hook_session_end::SessionEndReleases;
+use crate::hook_session_end::{
+    RowEndedRun, SessionEndReleases, SessionEndTermination, terminate_session_end_run,
+};
 use crate::node_commands::{ExitReason, ReplyResult, ReportAgent, ReportExit};
 
 /// What a spawn identity changed on the reported run.
@@ -326,8 +334,8 @@ pub struct CleanExitFacts<'a> {
 /// [`admit_clean_exit`] builds one, so its run and session are the locked rows.
 #[derive(Debug)]
 pub struct CleanExitAdmission<'a> {
-    run_id: Uuid,
-    session_id: Uuid,
+    /// The locked run, its bound child session and its attempt, as `RowEndedRun` names them.
+    run: RowEndedRun,
     decision: SessionEndDecision,
     sandbox_violations: Option<SandboxViolations>,
     held_terminals: &'a [Uuid],
@@ -345,7 +353,8 @@ pub struct CleanExit {
 /// Admit a clean exit that `row.machine_id`, the authenticated node, left out of its report,
 /// in one fenced transaction that writes nothing: lock the run, its terminal and its bound
 /// child session; refuse rows the snapshot does not name, a recovery-protected run, a run
-/// that is not pending or running and an exit that is no longer clean; then decide with the
+/// that is not pending or running, a recorded termination owner and an exit that is no
+/// longer clean; then decide with the
 /// caller's facts and the locked attested turns. Returns `None` when refused.
 pub async fn admit_clean_exit<'a>(
     pool: &Pool,
@@ -353,12 +362,33 @@ pub async fn admit_clean_exit<'a>(
     attempt_generation: i32,
     end: CleanExitFacts<'a>,
 ) -> Result<Option<CleanExitAdmission<'a>>, RunReadError> {
-    let _ = (pool, row, attempt_generation, end);
-    Ok(None)
+    let admitted = pool
+        .fenced_transaction(None, async |tx| {
+            lock_clean_exit(tx, row, attempt_generation, &end.dead).await
+        })
+        .await?;
+    let Some((run, attested_turns)) = admitted else {
+        tracing::debug!(run_id = %row.run_id, "clean exit refused");
+        return Ok(None);
+    };
+    // A run on the hub attests no turns (`complete_agent_run`'s default of 0).
+    let facts = SessionEndFacts {
+        attested_turns: attested_turns.unwrap_or(0),
+        ..end.facts
+    };
+    Ok(Some(CleanExitAdmission {
+        run,
+        decision: decide_session_end(&facts),
+        sandbox_violations: end.sandbox_violations,
+        held_terminals: end.held_terminals,
+    }))
 }
 
-/// Settle an admitted clean exit through `terminate_session_end` with the admission's own
-/// run and session, then attempt the SessionEnd releases its outcome selects.
+/// Settle an admitted clean exit through `terminate_session_end_run` with the admission's
+/// own locked run, child session and attempt, never caller input (HOOK-3 condition
+/// d969c510). That settle hands the completion to `delivery`, which revokes the run's
+/// credentials, and attempts the SessionEnd releases only for a run it settled: a run that
+/// another owner settled, or that changed attempt or session, is left to that owner.
 pub async fn settle_clean_exit(
     pool: &Pool,
     delivery: &dyn CompletionDelivery,
@@ -366,18 +396,31 @@ pub async fn settle_clean_exit(
     releases: &dyn SessionEndReleases,
     admission: CleanExitAdmission<'_>,
 ) -> Result<CleanExit, RunReadError> {
-    let _ = (pool, delivery, sessions, releases);
-    let _ = (
-        admission.run_id,
-        admission.session_id,
-        admission.decision,
-        admission.sandbox_violations,
-        admission.held_terminals,
-    );
-    Ok(CleanExit {
-        outcome: EndedRunOutcome::NotFound,
-        unsettled: false,
-    })
+    let CleanExitAdmission {
+        run,
+        decision,
+        sandbox_violations,
+        held_terminals,
+    } = admission;
+    let action = match &decision.action {
+        SessionEndAction::Complete => EndedRunAction::Complete,
+        SessionEndAction::Fail { reason } => EndedRunAction::Fail { reason },
+    };
+    let termination = SessionEndTermination {
+        action,
+        result: Some(&decision.result),
+        tool_calls_count: decision.tool_calls_count,
+        turns_used: decision.turns_used,
+        sandbox_violations,
+        held_terminals,
+    };
+    let outcome =
+        terminate_session_end_run(pool, delivery, sessions, run, termination, releases).await?;
+    let unsettled = pool
+        .transaction(None, async |tx| completion_unsettled(tx, run.run_id).await)
+        .await?;
+    tracing::debug!(run_id = %run.run_id, "clean exit settled");
+    Ok(CleanExit { outcome, unsettled })
 }
 
 /// Complete a run whose terminal exited cleanly, as `_dead_terminal_reason` calls
@@ -392,16 +435,91 @@ pub async fn apply_clean_exit(
     attempt_generation: i32,
     end: CleanExitFacts<'_>,
 ) -> Result<Option<CleanExit>, RunReadError> {
-    let _ = (
-        pool,
-        delivery,
-        sessions,
-        releases,
-        row,
-        attempt_generation,
-        end,
-    );
-    Ok(None)
+    let Some(admission) = admit_clean_exit(pool, row, attempt_generation, end).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        settle_clean_exit(pool, delivery, sessions, releases, admission).await?,
+    ))
+}
+
+/// Lock the run, its terminal and its bound child session in that order, as termination
+/// does, and name them for the settle when the exit is still clean; `None` refuses it. The
+/// second value is the turns the clean exit attests.
+async fn lock_clean_exit(
+    tx: &Transaction<'_>,
+    row: AbsentTerminal,
+    attempt_generation: i32,
+    dead: &DeadReasonInputs,
+) -> Result<Option<(RowEndedRun, Option<u32>)>, RunReadError> {
+    let Some(run) = lock_run(tx, row.run_id).await? else {
+        return Ok(None);
+    };
+    if run.recovery_protected || !run.active {
+        return Ok(None);
+    }
+    let Some(terminal) = get_for_update(tx, row.terminal_id).await? else {
+        return Ok(None);
+    };
+    if terminal.machine_id != row.machine_id
+        || terminal.agent_run_id != Some(row.run_id)
+        || terminal.attempt_generation != attempt_generation
+    {
+        return Ok(None);
+    }
+    let DeadTerminalReason::CompleteRun { attested_turns } =
+        select_dead_terminal_reason(&dead_terminal_run(tx, row.run_id, dead).await?)
+    else {
+        return Ok(None);
+    };
+    let ids = tx
+        .query_one(
+            "SELECT child_session_id, terminal_id, started_at, pending_terminal_action IS NOT NULL
+             FROM agent_runs WHERE id = $1",
+            &[&row.run_id],
+        )
+        .await?;
+    // A recorded termination owner owns the run (session_coordinator.py:514-519).
+    if ids.get::<_, bool>(3) {
+        return Ok(None);
+    }
+    let Some(session_id) = ids.get::<_, Option<Uuid>>(0) else {
+        return Ok(None);
+    };
+    let bound = tx
+        .query_opt(
+            "SELECT 1 FROM sessions WHERE id = $1 AND agent_run_id = $2 FOR UPDATE",
+            &[&session_id, &row.run_id],
+        )
+        .await?;
+    if bound.is_none() {
+        return Ok(None);
+    }
+    let attempt = RunAttempt {
+        terminal_id: ids.get(1),
+        started_at: ids.get(2),
+    };
+    Ok(Some((
+        RowEndedRun {
+            run_id: row.run_id,
+            session_id,
+            attempt,
+        },
+        attested_turns,
+    )))
+}
+
+/// The run is still pending or running with no termination owner, as `_dead_terminal_reason`
+/// re-reads it after `complete_agent_run`.
+async fn completion_unsettled(tx: &Transaction<'_>, run_id: Uuid) -> Result<bool, RunReadError> {
+    Ok(tx
+        .query_one(
+            "SELECT status IN ('pending', 'running') AND pending_terminal_action IS NULL
+             FROM agent_runs WHERE id = $1",
+            &[&run_id],
+        )
+        .await?
+        .get(0))
 }
 
 /// Lock the run, then the terminal; refuse rows the snapshot does not name; apply
