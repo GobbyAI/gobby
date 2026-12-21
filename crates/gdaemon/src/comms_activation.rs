@@ -1,7 +1,10 @@
 //! Dormant daemon composition for the native communications owner.
 
 mod inbound_store;
+mod operator_io;
 pub mod telegram;
+
+pub use operator_io::{OperatorIo, OperatorIoInputs};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -86,6 +89,22 @@ impl CommsActivation {
         inputs: NativeCommsInputs,
     ) -> Result<Option<Self>, SinkError> {
         Self::compose_inner(native_owner, files_home, config, inputs, None, None)
+    }
+
+    /// Accepts the optional dependencies of the operator port.
+    pub fn compose_with_operator_io(
+        native_owner: bool,
+        files_home: &Path,
+        config: watch::Receiver<ConfigEpoch>,
+        inputs: NativeCommsInputs,
+        _operator: OperatorIoInputs,
+    ) -> Result<Option<Self>, SinkError> {
+        Self::compose(native_owner, files_home, config, inputs)
+    }
+
+    /// Returns the operator port when it is available in the native composition.
+    pub fn operator_io(&self) -> Option<&dyn OperatorIo> {
+        None
     }
 
     fn compose_inner(

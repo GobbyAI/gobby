@@ -1,0 +1,1757 @@
+#![cfg(unix)]
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use gobby_comms::adapter::{
+    AdapterCall, ChannelAdapter, FetchedAttachment, InboundAttachment, InboundDelivery,
+    InboundMessage, OutboundAttachment, OutboundMessage, PlatformIdentity, SecretLookup,
+};
+use gobby_comms::inbound::files::StoredInboundAttachment;
+use gobby_comms::inbound::{
+    AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
+    OperatorQuestionFeedback, QuestionRoute,
+};
+use gobby_comms::model::{ChannelConfig, CommsMessage};
+use gobby_comms::polling::InboundSink;
+use gobby_comms::runtime::{ActiveChannels, AdapterFactory};
+use gobby_comms::store::{self, StoreError};
+use gobby_comms::telegram_actions::{ActionSession, OperatorConversation};
+use gobby_comms::telegram_adapter::{
+    CallbackAdmission, CallbackCandidate, CallbackGrant, ChannelConfigWriter, TelegramAdapter,
+};
+use gobby_comms::webhook_ingress::BASE_URL_KEY;
+use gobby_core::admission::{Caller, Confinement};
+use gobby_core::family::{ConfigEpoch, config_channel};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::comms_activation::{
+    CommsActivation, NativeCommsInputs, OperatorIo, OperatorIoInputs,
+};
+use gobby_runtime::secrets::SecretStore;
+use gobby_test_support::database::RunDatabase;
+use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription, TranscriptionTask};
+use serde_json::{Map, Value, json};
+use tokio::task::JoinHandle;
+use tracing::instrument::WithSubscriber;
+use uuid::Uuid;
+
+const CHAT: &str = "4200";
+const WAIT: Duration = Duration::from_secs(5);
+const TOKEN: &str = "4215:a3-loopback-fixture";
+const WEBHOOK_SECRET: &str = "a3-loopback-webhook";
+const FIRST_AUDIO: &[u8] = b"first admitted";
+
+struct Rig {
+    activation: CommsActivation,
+    actions: Arc<Actions>,
+    pool: Arc<Pool>,
+    machine: Uuid,
+    owner: Uuid,
+    home: tempfile::TempDir,
+    _database: RunDatabase,
+}
+
+impl Rig {
+    async fn new(
+        adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
+        engine: Option<Arc<dyn SttEngine>>,
+        config: Map<String, Value>,
+    ) -> Result<Self> {
+        Self::with_operator_inputs(
+            adapters,
+            config,
+            OperatorIoInputs {
+                stt_engine: engine,
+                transcript_roots: Vec::new(),
+                telegram_adapter: None,
+            },
+        )
+        .await
+    }
+
+    async fn with_operator_inputs(
+        adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
+        config: Map<String, Value>,
+        mut operator: OperatorIoInputs,
+    ) -> Result<Self> {
+        let database = crate::fixture_database::ready_database().context("isolated A3 hub")?;
+        let pool = Arc::new(Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 4,
+                application_name: "gobby-gdaemon-comms-operator-test".into(),
+                acquire_timeout: WAIT,
+            },
+        )?);
+        let home = tempfile::tempdir()?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(home.path().join("comms_attachments"))?;
+        let root = home.path().canonicalize()?;
+        operator.transcript_roots.push(root.clone());
+        let owner = Uuid::new_v4();
+        let machine = Uuid::new_v4();
+        let connection = pool.get().await?;
+        connection
+            .execute(
+                "INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'Fixture', 'x')",
+                &[&owner, &format!("{owner}@fixture.test")],
+            )
+            .await?;
+        connection
+            .execute(
+                "INSERT INTO machines (id, hostname, owner_user_id) VALUES ($1, $2, $3)",
+                &[&machine, &machine.to_string(), &owner],
+            )
+            .await?;
+        drop(connection);
+        let actions = Arc::new(Actions::new(pool.clone()));
+        let adapters = Arc::new(Adapters(Mutex::new(adapters.into_iter().collect())));
+        let mut active_values =
+            Map::from_iter([("communications.auto_create_sessions".into(), json!(false))]);
+        active_values.extend(config);
+        let (_, receiver) = config_channel(ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(active_values),
+        });
+        let activation = CommsActivation::compose_with_operator_io(
+            true,
+            &root,
+            receiver,
+            NativeCommsInputs {
+                pool: pool.clone(),
+                machine_id: machine,
+                actions: actions.clone(),
+                adapters,
+                secrets: Arc::new(SecretStore::new(pool.clone(), root.clone())),
+            },
+            operator,
+        )
+        .map_err(|error| anyhow::anyhow!("compose operator owner: {error}"))?
+        .context("native owner enabled")?;
+        Ok(Self {
+            activation,
+            actions,
+            pool,
+            machine,
+            owner,
+            home,
+            _database: database,
+        })
+    }
+
+    async fn seed_channel(&self, channel: &ChannelConfig) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO comms_channels (id, channel_type, name, enabled, config_json, webhook_secret) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &channel.id,
+                    &channel.channel_type,
+                    &channel.name,
+                    &channel.enabled,
+                    &Value::Object(channel.config_json.clone()),
+                    &channel.webhook_secret,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn project(&self) -> Result<Uuid> {
+        let project = Uuid::new_v4();
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, $2)",
+                &[&project, &project.to_string()],
+            )
+            .await?;
+        Ok(project)
+    }
+
+    async fn session(
+        &self,
+        project: Uuid,
+        status: &str,
+        source: &str,
+        transcript: Option<&Path>,
+    ) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        self.pool.get().await?.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, transcript_path) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &id,
+                &id.to_string(),
+                &self.machine,
+                &source,
+                &project,
+                &status,
+                &transcript.map(|path| path.to_str().expect("fixture path is UTF-8")),
+            ],
+        ).await?;
+        Ok(id)
+    }
+
+    async fn message(&self, channel: &ChannelConfig, id: &str) -> Result<Option<CommsMessage>> {
+        Ok(store::message_by_platform_id(
+            &self.pool,
+            &channel.name,
+            id,
+            Some(CHAT),
+            Some(gobby_comms::model::Direction::Inbound),
+        )
+        .await?)
+    }
+
+    async fn set_status(&self, session: Uuid, status: &str) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET status = $2 WHERE id = $1",
+                &[&session, &status],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn set_transcript(&self, session: Uuid, path: &Path) -> Result<()> {
+        let path = path.to_str().expect("fixture path is UTF-8");
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET transcript_path = $2 WHERE id = $1",
+                &[&session, &path],
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn caller(&self, project: Uuid, session: Uuid) -> Caller {
+        Caller::BrowserConfined(Confinement {
+            user_id: self.owner.to_string(),
+            project_id: project.to_string(),
+            session_id: Some(session.to_string()),
+            run_id: None,
+            expires_at: i64::MAX,
+        })
+    }
+
+    async fn config(&self, channel: &ChannelConfig) -> Result<Value> {
+        Ok(self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT config_json FROM comms_channels WHERE id = $1",
+                &[&channel.id],
+            )
+            .await?
+            .get(0))
+    }
+
+    async fn queue_reply(
+        &self,
+        channel: &ChannelConfig,
+        session: Uuid,
+        name: &str,
+        text: &str,
+    ) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        let metadata = json!({
+            "operator_pending": true,
+            "session_route": "reply",
+            "chat_id": CHAT,
+            "platform_destination": CHAT,
+        });
+        self.pool.get().await?.execute(
+            "INSERT INTO comms_messages \
+             (id, channel_id, direction, content, content_type, platform_message_id, session_id, status, metadata_json) \
+             VALUES ($1, $2, 'inbound', $3, 'text', $4, $5, 'received', $6)",
+            &[&id, &channel.id, &text, &name, &session, &metadata],
+        ).await?;
+        Ok(id)
+    }
+
+    async fn pending(&self, channel: &ChannelConfig) -> Result<Vec<Uuid>> {
+        Ok(store::recover_operator_messages(&self.pool, channel.id)
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect())
+    }
+}
+
+struct Adapters(Mutex<VecDeque<Arc<dyn ChannelAdapter>>>);
+
+impl AdapterFactory for Adapters {
+    fn adapter(&self, _: &str) -> Option<Arc<dyn ChannelAdapter>> {
+        self.0.lock().unwrap().pop_front()
+    }
+}
+
+fn channel(name: &str) -> ChannelConfig {
+    ChannelConfig {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        channel_type: "telegram".into(),
+        enabled: true,
+        config_json: Map::from_iter([("allow_from".into(), json!([CHAT]))]),
+        webhook_secret: None,
+    }
+}
+
+fn operator_channel(name: &str, project: Uuid) -> ChannelConfig {
+    let mut channel = channel(name);
+    channel.config_json.extend([
+        ("operator_project_id".into(), json!(project)),
+        ("telegram_agent_targets".into(), json!({})),
+        ("fixture_setting".into(), json!("preserve this setting")),
+    ]);
+    channel
+}
+
+fn memory_adapters<const N: usize>() -> [Arc<dyn ChannelAdapter>; N] {
+    std::array::from_fn(|_| Arc::new(MemoryAdapter::default()) as Arc<dyn ChannelAdapter>)
+}
+
+fn envelope(id: &str, sender: &str) -> InboundMessage {
+    InboundMessage {
+        content: "fixture caption".into(),
+        content_type: "text".into(),
+        platform_message_id: Some(id.into()),
+        platform_thread_id: None,
+        platform_destination: CHAT.into(),
+        sender: Some(PlatformIdentity {
+            platform_user_id: sender.into(),
+            display_name: None,
+        }),
+        attachments: Vec::new(),
+        metadata: Map::from_iter([
+            ("chat_id".into(), json!(CHAT)),
+            ("conversation_type".into(), json!("private")),
+        ]),
+    }
+}
+
+#[derive(Default)]
+struct MemoryAdapter {
+    files: Mutex<HashMap<String, (&'static [u8], &'static str)>>,
+    masked_snapshot: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl ChannelAdapter for MemoryAdapter {
+    fn supports_webhooks(&self) -> bool {
+        false
+    }
+
+    fn supports_polling(&self) -> bool {
+        false
+    }
+
+    fn connect<'a>(&'a self, _: &'a ChannelConfig, _: &'a dyn SecretLookup) -> AdapterCall<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn disconnect(&self) -> AdapterCall<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn inbound<'a>(&'a self, _: InboundDelivery<'a>) -> AdapterCall<'a, Vec<InboundMessage>> {
+        panic!("this adapter is never polled")
+    }
+
+    fn acknowledge<'a>(&'a self, _: &'a [InboundMessage]) -> AdapterCall<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn outbound<'a>(&'a self, _: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn send_attachment<'a>(
+        &'a self,
+        _: &'a OutboundMessage,
+        _: &'a OutboundAttachment,
+        _: &'a Path,
+    ) -> AdapterCall<'a, Option<String>> {
+        panic!("the fixture does not send files")
+    }
+
+    fn fetch_attachment<'a>(
+        &'a self,
+        attachment: &'a InboundAttachment,
+        into: &'a Path,
+        max_bytes: u64,
+    ) -> AdapterCall<'a, FetchedAttachment> {
+        Box::pin(async move {
+            let (bytes, content_type) = self.files.lock().unwrap()[&attachment.platform_file_id];
+            let size_bytes = bytes.len() as u64;
+            assert!(size_bytes <= max_bytes);
+            if attachment.platform_file_id == "second.ogg" {
+                // The first audio has already been admitted. Give a later pathname read
+                // different bytes, then restore the fixture before inspecting stored rows.
+                let directory = into.parent().expect("fixture staging directory");
+                let snapshot = std::fs::read_dir(directory)
+                    .expect("read fixture staging")
+                    .map(|entry| entry.expect("read snapshot entry").path())
+                    .find(|path| std::fs::read(path).is_ok_and(|bytes| bytes == FIRST_AUDIO))
+                    .expect("first admitted audio has been published");
+                std::fs::write(&snapshot, b"other contents").expect("mask the fixture snapshot");
+                *self.masked_snapshot.lock().unwrap() = Some(snapshot);
+            }
+            std::fs::write(into, bytes).expect("write the fixture transport response");
+            Ok(FetchedAttachment {
+                filename: attachment.filename.clone().expect("fixture filename"),
+                content_type: content_type.into(),
+                size_bytes,
+                platform_path: attachment.platform_file_id.clone(),
+            })
+        })
+    }
+}
+
+struct Actions {
+    pool: Arc<Pool>,
+    forwards: Mutex<Vec<(Uuid, Uuid)>>,
+    feedback: Mutex<Vec<OperatorQuestionFeedback>>,
+    events: Mutex<Vec<Uuid>>,
+}
+
+impl Actions {
+    fn new(pool: Arc<Pool>) -> Self {
+        Self {
+            pool,
+            forwards: Mutex::default(),
+            feedback: Mutex::default(),
+            events: Mutex::default(),
+        }
+    }
+}
+
+impl InboundComms for Actions {
+    fn channel<'a>(&'a self, _: &'a str) -> InboundCall<'a, Option<ChannelConfig>> {
+        unreachable!("the composed store owns channel reads")
+    }
+
+    fn bind_first_sender<'a>(&'a self, _: Uuid, _: &'a str) -> InboundCall<'a, ()> {
+        unreachable!("the composed store owns enrollment")
+    }
+
+    fn message_by_key<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a str,
+        _: &'a str,
+    ) -> InboundCall<'a, Option<CommsMessage>> {
+        unreachable!("the composed store owns deduplication")
+    }
+
+    fn outbound_reply<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> InboundCall<'a, Option<CommsMessage>> {
+        unreachable!("the composed store owns outbound lookup")
+    }
+
+    fn identity<'a>(&'a self, _: Uuid, _: &'a str) -> InboundCall<'a, Option<InboundIdentity>> {
+        unreachable!("the composed store owns identity reads")
+    }
+
+    fn upsert_identity(&self, _: InboundIdentity, _: bool) -> InboundCall<'_, Uuid> {
+        unreachable!("the composed store owns identity writes")
+    }
+
+    fn session(&self, _: Uuid) -> InboundCall<'_, Option<ActionSession>> {
+        unreachable!("the composed store owns session reads")
+    }
+
+    fn register_session<'a>(&'a self, _: &'a str) -> InboundCall<'a, Uuid> {
+        panic!("ordinary fixture input cannot create sessions")
+    }
+
+    fn attached_session<'a>(&'a self, _: Uuid, _: &'a str) -> InboundCall<'a, Option<Uuid>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn track_thread<'a>(&'a self, _: Uuid, _: Uuid, _: &'a str) -> InboundCall<'a, ()> {
+        unreachable!("the composed store owns thread tracking")
+    }
+
+    fn insert<'a>(
+        &'a self,
+        _: &'a CommsMessage,
+        _: &'a [StoredInboundAttachment],
+    ) -> BoxFut<'a, Result<Option<CommsMessage>, StoreError>> {
+        unreachable!("the composed store owns message writes")
+    }
+
+    fn settle_callback<'a>(
+        &'a self,
+        _: &'a ChannelConfig,
+        _: &'a mut CommsMessage,
+    ) -> InboundCall<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn accept_callback<'a>(
+        &'a self,
+        _: &'a ChannelConfig,
+        _: &'a mut CommsMessage,
+    ) -> InboundCall<'a, Option<CommsMessage>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn handle_session_action<'a>(
+        &'a self,
+        _: &'a ChannelConfig,
+        _: &'a CommsMessage,
+    ) -> InboundCall<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn emit_message_received<'a>(&'a self, message: &'a CommsMessage) -> InboundCall<'a, ()> {
+        Box::pin(async {
+            self.events.lock().unwrap().push(message.id);
+            Ok(())
+        })
+    }
+
+    fn operator_conversation<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<OperatorConversation>, StoreError>> {
+        Box::pin(async {
+            Ok(Some(OperatorConversation {
+                conversation_id: format!("dm:{CHAT}"),
+                session_id: None,
+                identity_id: None,
+            }))
+        })
+    }
+
+    fn reconcile_operator_target<'a>(
+        &'a self,
+        _: &'a ChannelConfig,
+        _: &'a str,
+    ) -> InboundCall<'a, Option<Uuid>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn recover_operator_messages(&self, _: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {
+        unreachable!("the composed store owns queue recovery")
+    }
+
+    fn get_message(&self, _: Uuid) -> InboundCall<'_, Option<CommsMessage>> {
+        unreachable!("the composed store owns message reads")
+    }
+
+    fn handle_operator_action<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        message: &'a CommsMessage,
+    ) -> InboundCall<'a, bool> {
+        Box::pin(async move {
+            let session = message.session_id.expect("drain selected a session");
+            store::complete_operator_message(&self.pool, message.id, session)
+                .await
+                .expect("complete the fixture delivery");
+            self.forwards.lock().unwrap().push((channel.id, message.id));
+            Ok(true)
+        })
+    }
+
+    fn classify_operator_question<'a>(
+        &'a self,
+        _: &'a ChannelConfig,
+        message: &'a CommsMessage,
+    ) -> InboundCall<'a, QuestionRoute> {
+        Box::pin(async {
+            Ok(if message.content == "answered question" {
+                QuestionRoute::Terminal(OperatorQuestionFeedback::AlreadyResolved)
+            } else {
+                QuestionRoute::NoMatch
+            })
+        })
+    }
+
+    fn claim_operator_question<'a>(
+        &'a self,
+        _: &'a OperatorQuestionClaim,
+    ) -> InboundCall<'a, bool> {
+        unreachable!("the composed store owns durable claims")
+    }
+
+    fn apply_operator_question<'a>(
+        &'a self,
+        _: &'a ChannelConfig,
+        _: &'a CommsMessage,
+        _: &'a OperatorQuestionClaim,
+    ) -> InboundCall<'a, AppliedQuestion> {
+        panic!("a terminal answer must not be applied")
+    }
+
+    fn complete_operator_message(&self, _: Uuid, _: Uuid) -> InboundCall<'_, ()> {
+        unreachable!("the composed store owns queue completion")
+    }
+
+    fn operator_question_feedback<'a>(
+        &'a self,
+        _: &'a ChannelConfig,
+        _: &'a str,
+        _: Option<&'a str>,
+        feedback: OperatorQuestionFeedback,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.feedback.lock().unwrap().push(feedback) })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EngineResult {
+    Text,
+    Error,
+    Pending,
+    Unavailable,
+}
+
+struct SpeechRequest {
+    audio: Vec<u8>,
+    mime: String,
+    task: TranscriptionTask,
+    language: Option<String>,
+    prompt: Option<String>,
+    deadline: Instant,
+}
+
+struct RecordingStt {
+    result: EngineResult,
+    requests: Mutex<Vec<SpeechRequest>>,
+}
+
+impl SttEngine for RecordingStt {
+    fn is_available(&self) -> bool {
+        !matches!(self.result, EngineResult::Unavailable)
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        request: TranscribeRequest<'a>,
+    ) -> BoxFut<'a, Result<Transcription, SttError>> {
+        self.requests.lock().unwrap().push(SpeechRequest {
+            audio: request.audio.to_vec(),
+            mime: request.mime_type.into(),
+            task: request.task,
+            language: request.language.map(str::to_owned),
+            prompt: request.prompt.map(str::to_owned),
+            deadline: request.deadline,
+        });
+        Box::pin(async move {
+            match self.result {
+                EngineResult::Text => Ok(Transcription {
+                    text: "fixture transcript".into(),
+                    segments: Vec::new(),
+                    language: None,
+                    task: request.task,
+                }),
+                EngineResult::Error => Err(SttError::Failed),
+                EngineResult::Pending => std::future::pending().await,
+                EngineResult::Unavailable => panic!("unavailable engine must not be called"),
+            }
+        })
+    }
+}
+
+struct VoiceRig {
+    rig: Rig,
+    engine: Arc<RecordingStt>,
+    channel: ChannelConfig,
+    masked_snapshot: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl VoiceRig {
+    async fn new(enabled: bool, result: EngineResult, seconds: f64) -> Result<Self> {
+        let engine = Arc::new(RecordingStt {
+            result,
+            requests: Mutex::default(),
+        });
+        let masked_snapshot = Arc::new(Mutex::new(None));
+        let adapter: Arc<dyn ChannelAdapter> = Arc::new(MemoryAdapter {
+            files: Mutex::new(HashMap::from([
+                ("text.txt".into(), (b"non-audio".as_slice(), "text/plain")),
+                ("first.ogg".into(), (FIRST_AUDIO, "Audio/OGG")),
+                (
+                    "second.ogg".into(),
+                    (b"second audio".as_slice(), "audio/ogg"),
+                ),
+            ])),
+            masked_snapshot: masked_snapshot.clone(),
+        });
+        let config = Map::from_iter([
+            ("voice.enabled".into(), json!(true)),
+            ("voice.stt_enabled".into(), json!(enabled)),
+            ("voice.transcription_timeout_seconds".into(), json!(seconds)),
+            (
+                gobby_comms::attachment_send::ATTACHMENT_CAP_KEY.into(),
+                json!(1024),
+            ),
+        ]);
+        let rig = Rig::new([adapter], Some(engine.clone()), config).await?;
+        let channel = channel("a3-voice");
+        rig.seed_channel(&channel).await?;
+        rig.activation.runtime().activate(&channel).await?;
+        Ok(Self {
+            rig,
+            engine,
+            channel,
+            masked_snapshot,
+        })
+    }
+
+    async fn send(&self, id: &str, sender: &str, files: &[&str]) -> Result<Option<CommsMessage>> {
+        let mut message = envelope(id, sender);
+        message.metadata.insert("voice_note".into(), json!(true));
+        message.attachments = files
+            .iter()
+            .map(|name| InboundAttachment {
+                platform_file_id: (*name).into(),
+                filename: Some((*name).into()),
+                content_type: None,
+                media_type: None,
+            })
+            .collect();
+        let result = self
+            .rig
+            .activation
+            .inbound()
+            .handle_verified_inbound(&self.channel.name, self.channel.id, vec![message])
+            .await;
+        if let Some(path) = self.masked_snapshot.lock().unwrap().take() {
+            std::fs::write(path, FIRST_AUDIO)?;
+        }
+        result.map_err(|error| anyhow::anyhow!("deliver voice fixture: {error}"))?;
+        self.rig.message(&self.channel, id).await
+    }
+}
+
+#[tokio::test]
+async fn voice_uses_the_selected_stt_and_admitted_bytes() -> Result<()> {
+    let deadline = Duration::from_secs(7);
+    let fixture = VoiceRig::new(true, EngineResult::Text, deadline.as_secs_f64()).await?;
+    let before = Instant::now();
+    let row = fixture
+        .send("voice", CHAT, &["text.txt", "first.ogg", "second.ogg"])
+        .await?
+        .context("admitted voice stored")?;
+    let after = Instant::now();
+    assert_eq!(row.metadata_json["voice_transcription_status"], "completed");
+    assert_eq!(row.metadata_json["voice_note_caption"], "fixture caption");
+    assert_eq!(row.content, "fixture transcript");
+    {
+        let requests = fixture.engine.requests.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("exactly one transcription request for two admitted audio files");
+        };
+        assert_eq!(request.audio, FIRST_AUDIO);
+        assert_eq!(request.mime, "Audio/OGG");
+        assert_eq!(request.task, TranscriptionTask::Transcribe);
+        assert_eq!(request.language, None);
+        assert_eq!(request.prompt, None);
+        assert!((before + deadline..=after + deadline).contains(&request.deadline));
+    }
+    let missing = fixture
+        .send("missing", CHAT, &["text.txt"])
+        .await?
+        .context("missing-audio envelope stored")?;
+    assert_eq!(
+        missing.metadata_json["voice_transcription_status"],
+        "failed"
+    );
+    assert_eq!(missing.content, "fixture caption");
+    assert!(
+        fixture
+            .send("refused", "7900", &["first.ogg"])
+            .await?
+            .is_none()
+    );
+    assert_eq!(fixture.engine.requests.lock().unwrap().len(), 1);
+
+    for (enabled, result, status, calls) in [
+        (false, EngineResult::Text, "unavailable", 0),
+        (true, EngineResult::Unavailable, "unavailable", 0),
+        (true, EngineResult::Error, "failed", 1),
+        (true, EngineResult::Pending, "failed", 1),
+    ] {
+        let fixture = VoiceRig::new(enabled, result, 0.01).await?;
+        let row = fixture
+            .send("voice-variant", CHAT, &["first.ogg"])
+            .await?
+            .context("voice variant stored")?;
+        assert_eq!(row.metadata_json["voice_transcription_status"], status);
+        assert_eq!(row.content, "fixture caption");
+        assert!(row.error.is_none());
+        assert_eq!(fixture.engine.requests.lock().unwrap().len(), calls);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn drain_uses_channel_start_and_session_transition() -> Result<()> {
+    let rig = Rig::new(memory_adapters::<3>(), None, Map::new()).await?;
+    let project = rig.project().await?;
+    let other_project = rig.project().await?;
+    let session = rig.session(project, "active", "codex", None).await?;
+    let other_session = rig.session(other_project, "active", "codex", None).await?;
+    let selected = operator_channel("a3-drain-selected", project);
+    let other = operator_channel("a3-drain-other", other_project);
+    rig.seed_channel(&selected).await?;
+    rig.seed_channel(&other).await?;
+    rig.activation.runtime().activate(&other).await?;
+    let startup = rig
+        .queue_reply(&selected, session, "startup", "startup delivery")
+        .await?;
+    let unrelated = rig
+        .queue_reply(&other, other_session, "unrelated", "other delivery")
+        .await?;
+
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator drain port is composed");
+    operator
+        .start_channel(&selected)
+        .await
+        .map_err(sink_failure)?;
+    assert_eq!(
+        *rig.actions.forwards.lock().unwrap(),
+        [(selected.id, startup)]
+    );
+    assert!(rig.pending(&selected).await?.is_empty());
+    assert_eq!(rig.pending(&other).await?, [unrelated]);
+    let startup_row = store::get_message(&rig.pool, startup)
+        .await?
+        .context("startup row remains")?;
+    assert_eq!(startup_row.session_id, Some(session));
+
+    rig.set_status(session, "ended").await?;
+    let terminal = rig
+        .queue_reply(&selected, session, "terminal", "answered question")
+        .await?;
+    assert_eq!(rig.pending(&selected).await?, [terminal]);
+    rig.set_status(session, "active").await?;
+    operator
+        .session_status_changed(session)
+        .await
+        .map_err(sink_failure)?;
+    let row = store::get_message(&rig.pool, terminal)
+        .await?
+        .context("answer remains")?;
+    assert_eq!(row.session_id, Some(session));
+    assert!(row.metadata_json.get("operator_pending").is_none());
+    assert_eq!(
+        *rig.actions.feedback.lock().unwrap(),
+        [OperatorQuestionFeedback::AlreadyResolved]
+    );
+    assert_eq!(
+        *rig.actions.forwards.lock().unwrap(),
+        [(selected.id, startup)]
+    );
+    let forwarded: i64 = rig
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM inter_session_messages WHERE id = $1",
+            &[&terminal],
+        )
+        .await?
+        .get(0);
+    assert_eq!(forwarded, 0);
+    assert_eq!(rig.pending(&other).await?, [unrelated]);
+
+    operator
+        .session_status_changed(session)
+        .await
+        .map_err(sink_failure)?;
+    operator
+        .start_channel(&selected)
+        .await
+        .map_err(sink_failure)?;
+    assert_eq!(
+        *rig.actions.feedback.lock().unwrap(),
+        [OperatorQuestionFeedback::AlreadyResolved]
+    );
+    assert_eq!(
+        *rig.actions.forwards.lock().unwrap(),
+        [(selected.id, startup)]
+    );
+    assert!(rig.pending(&selected).await?.is_empty());
+    assert_eq!(rig.pending(&other).await?, [unrelated]);
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+fn sink_failure(error: gobby_comms::polling::SinkError) -> anyhow::Error {
+    anyhow::anyhow!("{error}")
+}
+
+// Reuse the exposed owner server so the test exercises its actual tool dispatch.
+struct OwnedToolServer(Mutex<Option<ToolServer>>);
+
+impl ToolFamily for OwnedToolServer {
+    fn server(&self) -> ToolServer {
+        self.0.lock().unwrap().take().expect("one registration")
+    }
+}
+
+fn binding_registry(operator: &dyn OperatorIo) -> Result<ToolRegistry> {
+    Ok(ToolRegistry::new(vec![Box::new(OwnedToolServer(
+        Mutex::new(Some(operator.attachment_tools().server())),
+    ))])?)
+}
+
+fn binding_context(rig: &Rig, project: Uuid, session: Uuid) -> ToolContext {
+    ToolContext {
+        session_id: Some(session.to_string()),
+        project_id: Some(project.to_string()),
+        caller: Some(ToolCaller::Session {
+            session_id: session.to_string(),
+            user_id: Some(rig.owner.to_string()),
+            project_id: project.to_string(),
+        }),
+        ..ToolContext::default()
+    }
+}
+
+async fn bind_session(
+    tools: &ToolRegistry,
+    context: ToolContext,
+    channel: &ChannelConfig,
+    session: Uuid,
+) -> Result<()> {
+    let result = tools
+        .call(
+            "gobby-communications",
+            "attach_conversation",
+            context,
+            json!({"channel": channel.name, "conversation_id": format!("dm:{CHAT}")}),
+        )
+        .await?;
+    assert_eq!(result["session_id"], json!(session), "{result}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mirror_opens_only_the_owned_transcript() -> Result<()> {
+    let rig = Rig::new(memory_adapters::<1>(), None, Map::new()).await?;
+    let directory = rig.home.path().canonicalize()?.join("transcripts");
+    std::fs::create_dir(&directory)?;
+    let transcript = directory.join("owned.jsonl");
+    let alternate = directory.join("alternate.jsonl");
+    let final_link = directory.join("final-link.jsonl");
+    let parent_link = directory.with_file_name("linked-transcripts");
+    std::fs::write(&transcript, b"prefix\n")?;
+    std::fs::write(&alternate, b"alternate\n")?;
+    symlink(&transcript, &final_link)?;
+    symlink(&directory, &parent_link)?;
+
+    let project = rig.project().await?;
+    let session = rig
+        .session(project, "active", "codex", Some(&transcript))
+        .await?;
+    let foreign_project = rig.project().await?;
+    let foreign_session = rig
+        .session(foreign_project, "active", "codex", None)
+        .await?;
+    let channel = operator_channel("a3-mirror", project);
+    rig.seed_channel(&channel).await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator mirror port is composed");
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    let tools = binding_registry(operator)?;
+    bind_session(
+        &tools,
+        binding_context(&rig, project, session),
+        &channel,
+        session,
+    )
+    .await?;
+
+    let complete = b"prefix\nnew replay record\n";
+    std::fs::write(&transcript, complete)?;
+    let caller = rig.caller(project, session);
+    let (mut file, offset) = operator
+        .open_mirror(&caller, session, &transcript)
+        .await?
+        .context("authorized regular transcript")?;
+    assert_eq!(offset, b"prefix\n".len() as u64);
+    assert!(file.metadata()?.is_file());
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    assert!(bytes.ends_with(b"new replay record\n"));
+    assert!(
+        operator
+            .open_mirror(
+                &rig.caller(foreign_project, foreign_session),
+                session,
+                &transcript
+            )
+            .await?
+            .is_none()
+    );
+    assert!(
+        operator
+            .open_mirror(&caller, session, &alternate)
+            .await?
+            .is_none()
+    );
+
+    for path in [final_link, parent_link.join("owned.jsonl"), directory] {
+        rig.set_transcript(session, &path).await?;
+        assert!(
+            operator
+                .open_mirror(&caller, session, &path)
+                .await?
+                .is_none(),
+            "refuse the persisted non-confined or non-regular source {path:?}",
+        );
+    }
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fallback_uses_scoped_reads_and_real_attach_admission() -> Result<()> {
+    let rig = Rig::new(memory_adapters::<1>(), None, Map::new()).await?;
+    let project = rig.project().await?;
+    let foreign_project = rig.project().await?;
+    let holder = rig.session(project, "active", "codex", None).await?;
+    let successor = rig.session(project, "active", "codex", None).await?;
+    let stale = rig.session(project, "ended", "codex", None).await?;
+    let ineligible = rig.session(project, "active", "comms", None).await?;
+    let foreign = rig
+        .session(foreign_project, "active", "codex", None)
+        .await?;
+    let channel = operator_channel("a3-fallback", project);
+    rig.seed_channel(&channel).await?;
+
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator fallback port is composed");
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    let tools = binding_registry(operator)?;
+    bind_session(
+        &tools,
+        binding_context(&rig, project, holder),
+        &channel,
+        holder,
+    )
+    .await?;
+    rig.set_status(holder, "ended").await?;
+    operator
+        .session_status_changed(holder)
+        .await
+        .map_err(sink_failure)?;
+    let config = rig.config(&channel).await?;
+    let key = format!("dm:{CHAT}");
+    assert_eq!(config["telegram_agent_targets"][&key], json!(successor));
+    for refused in [holder, stale, ineligible, foreign] {
+        assert_ne!(config["telegram_agent_targets"][&key], json!(refused));
+    }
+    let visible = tools
+        .call(
+            "gobby-communications",
+            "list_conversation_attachments",
+            binding_context(&rig, project, successor),
+            json!({}),
+        )
+        .await?;
+    assert_eq!(visible["attachments"][0]["session_id"], json!(successor));
+    assert_eq!(
+        visible["attachments"]
+            .as_array()
+            .context("attachment array")?
+            .len(),
+        1
+    );
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[derive(Default)]
+struct TelegramRequests {
+    calls: Vec<(String, Value)>,
+    updates: VecDeque<Value>,
+    rate_limit_next_send: bool,
+}
+
+struct TelegramLoopback {
+    root: String,
+    requests: Arc<Mutex<TelegramRequests>>,
+    server: JoinHandle<std::io::Result<()>>,
+}
+
+impl TelegramLoopback {
+    async fn new() -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let root = format!("http://{}", listener.local_addr()?);
+        let requests = Arc::new(Mutex::new(TelegramRequests::default()));
+        let router = axum::Router::new()
+            .fallback(telegram_request)
+            .with_state(requests.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        Ok(Self {
+            root,
+            requests,
+            server,
+        })
+    }
+
+    fn config(&self) -> Map<String, Value> {
+        Map::from_iter([(BASE_URL_KEY.into(), json!(self.root))])
+    }
+
+    fn calls(&self, operation: &str) -> Vec<Value> {
+        self.requests
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(name, _)| name == operation)
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+}
+
+impl Drop for TelegramLoopback {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn telegram_request(
+    axum::extract::State(requests): axum::extract::State<Arc<Mutex<TelegramRequests>>>,
+    uri: axum::http::Uri,
+    bytes: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let name = uri.path().rsplit('/').next().unwrap_or_default();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let mut requests = requests.lock().unwrap();
+    requests.calls.push((name.into(), body));
+    let result = match name {
+        "getMe" => json!({"id": 42, "username": "fixture_bot"}),
+        "getUpdates" => json!(requests.updates.drain(..).collect::<Vec<_>>()),
+        "sendMessage" if std::mem::take(&mut requests.rate_limit_next_send) => {
+            return (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(json!({
+                    "ok": false,
+                    "description": TOKEN,
+                    "parameters": {"retry_after": 0},
+                })),
+            )
+                .into_response();
+        }
+        "sendMessage" => json!({"message_id": 5000 + requests.calls.len()}),
+        _ => json!(true),
+    };
+    axum::Json(json!({"ok": true, "result": result})).into_response()
+}
+
+fn telegram_channel(name: &str, project: Uuid) -> ChannelConfig {
+    let mut channel = operator_channel(name, project);
+    channel.config_json.insert("bot_token".into(), json!(TOKEN));
+    channel.config_json.insert("poll_offset".into(), json!(0));
+    channel.webhook_secret = Some(WEBHOOK_SECRET.into());
+    channel
+}
+
+fn outbound(text: &str) -> OutboundMessage {
+    OutboundMessage {
+        platform_destination: CHAT.into(),
+        content: text.into(),
+        content_type: "text".into(),
+        platform_thread_id: None,
+        id: None,
+        session_id: None,
+        metadata: Map::new(),
+    }
+}
+
+struct BuilderAdmission;
+
+impl CallbackAdmission for BuilderAdmission {
+    fn admit<'a>(&'a self, _: &'a CallbackCandidate) -> BoxFut<'a, Option<CallbackGrant>> {
+        panic!("the owner must replace the builder's admission policy");
+    }
+
+    fn is_current(&self, _: &CallbackGrant) -> bool {
+        panic!("the owner must replace the builder's admission policy");
+    }
+}
+
+async fn press_agent_menu(
+    rig: &Rig,
+    channel: &ChannelConfig,
+    loopback: &TelegramLoopback,
+    source_action: Option<&str>,
+    payload: Value,
+) -> Result<()> {
+    let active = rig
+        .activation
+        .runtime()
+        .active_channel(&channel.name)
+        .context("active Telegram")?;
+    let source = Uuid::new_v4();
+    let mut message = outbound("Fixture agent menu");
+    message.id = Some(source.to_string());
+    message.metadata = Map::from_iter([
+        ("callback_action".into(), json!("agent_target")),
+        (
+            "inline_keyboard".into(),
+            json!([[{"text": "Select", "value": payload.to_string()}]]),
+        ),
+        ("agent_channel_id".into(), json!(channel.id)),
+        (
+            "callback_project_id".into(),
+            channel.config_json["operator_project_id"].clone(),
+        ),
+    ]);
+    let platform_id = active
+        .adapter
+        .outbound(&message)
+        .await?
+        .context("menu delivered")?;
+    if let Some(action) = source_action {
+        let metadata = json!({
+            "platform_destination": CHAT,
+            "chat_id": CHAT,
+            "callback_action": action,
+            "agent_channel_id": channel.id,
+        });
+        rig.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO comms_messages \
+             (id, channel_id, direction, content, platform_message_id, status, metadata_json) \
+             VALUES ($1, $2, 'outbound', 'fixture agent menu', $3, 'sent', $4)",
+                &[&source, &channel.id, &platform_id, &metadata],
+            )
+            .await?;
+    }
+    let calls = loopback.calls("sendMessage");
+    let token = calls
+        .last()
+        .and_then(|body| body["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str())
+        .context("recorded agent menu token")?;
+    let menu_id: i64 = platform_id.parse()?;
+    let update = json!({
+        "update_id": menu_id + 10_000,
+        "callback_query": {
+            "id": format!("agent-menu-{menu_id}"),
+            "from": {"id": 4200},
+            "message": {"message_id": menu_id, "chat": {"id": 4200, "type": "private"}},
+            "data": token,
+        },
+    });
+    deliver_telegram_update(rig, channel, &update).await
+}
+
+async fn deliver_telegram_update(rig: &Rig, channel: &ChannelConfig, update: &Value) -> Result<()> {
+    let selected = rig
+        .activation
+        .runtime()
+        .active_channel(&channel.name)
+        .context("selected adapter")?;
+    let bytes = serde_json::to_vec(update)?;
+    let headers = [(
+        "x-telegram-bot-api-secret-token".to_owned(),
+        WEBHOOK_SECRET.to_owned(),
+    )];
+    let messages = selected
+        .adapter
+        .inbound(InboundDelivery::Pushed {
+            payload: &bytes,
+            headers: &headers,
+        })
+        .await?;
+    let handled = rig
+        .activation
+        .inbound()
+        .handle_verified_inbound(&channel.name, channel.id, messages)
+        .await
+        .map_err(sink_failure)?;
+    selected.adapter.acknowledge(&handled).await?;
+    Ok(())
+}
+
+async fn assert_displaced_config_write(
+    rig: &Rig,
+    operator: &dyn OperatorIo,
+    channel: &ChannelConfig,
+) -> Result<()> {
+    let mut locker = rig.pool.get().await?;
+    let parent_pid: i32 = locker
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let tx = locker.transaction().await?;
+    tx.query_one(
+        "SELECT id FROM comms_channels WHERE id = $1 FOR UPDATE",
+        &[&channel.id],
+    )
+    .await?;
+    let writer = operator.channel_config_writer();
+    let old = channel.id;
+    let write = tokio::spawn(async move {
+        writer
+            .update(old, Map::from_iter([("poll_offset".into(), json!(98))]))
+            .await
+    });
+    let observer = rig.pool.get().await?;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let blocked: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&parent_pid],
+                )
+                .await?
+                .get(0);
+            if blocked {
+                return Ok::<(), tokio_postgres::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("writer waiting for the selected row")??;
+    let mut replacement = channel.clone();
+    replacement.id = Uuid::new_v4();
+    replacement
+        .config_json
+        .insert("poll_offset".into(), json!(12));
+    replacement
+        .config_json
+        .insert("fixture_setting".into(), json!("replacement only"));
+    let replacement_config = Value::Object(replacement.config_json.clone());
+    tx.execute(
+        "UPDATE comms_channels SET name = $2 WHERE id = $1",
+        &[&old, &format!("retired-{old}")],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO comms_channels (id, channel_type, name, enabled, config_json, webhook_secret) \
+         VALUES ($1, 'telegram', $2, true, $3, $4)",
+        &[
+            &replacement.id,
+            &replacement.name,
+            &replacement_config,
+            &replacement.webhook_secret,
+        ],
+    )
+    .await?;
+    let previous = rig
+        .activation
+        .runtime()
+        .active_channel(&channel.name)
+        .context("old adapter selected")?;
+    rig.activation.runtime().activate(&replacement).await?;
+    let displaced = rig
+        .activation
+        .runtime()
+        .active_channel(&channel.name)
+        .context("replacement active")?;
+    assert_eq!(displaced.config.id, replacement.id);
+    assert!(!Arc::ptr_eq(&displaced.adapter, &previous.adapter));
+    tx.commit().await?;
+    tokio::time::timeout(WAIT, write)
+        .await
+        .context("finish stale write")???;
+    let active = rig
+        .activation
+        .runtime()
+        .active_channel(&channel.name)
+        .context("replacement survives")?;
+    assert!(Arc::ptr_eq(&active.adapter, &displaced.adapter));
+    assert_eq!(active.config.config_json, displaced.config.config_json);
+    assert_eq!(rig.config(&replacement).await?, replacement_config);
+    assert_eq!(rig.config(channel).await?["poll_offset"], json!(98));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
+    let loopback = TelegramLoopback::new().await?;
+    let root = loopback.root.clone();
+    let rig = Rig::with_operator_inputs(
+        [],
+        loopback.config(),
+        OperatorIoInputs {
+            stt_engine: None,
+            transcript_roots: Vec::new(),
+            telegram_adapter: Some(Arc::new(move |writer| {
+                TelegramAdapter::with_api_root(&root, writer)
+                    .with_callback_admission(Arc::new(BuilderAdmission))
+            })),
+        },
+    )
+    .await?;
+    let project = rig.project().await?;
+    let foreign_project = rig.project().await?;
+    let transcript = rig.home.path().canonicalize()?.join("binding.jsonl");
+    std::fs::write(&transcript, b"existing transcript\n")?;
+    let holder = rig
+        .session(project, "active", "codex", Some(&transcript))
+        .await?;
+    let successor = rig.session(project, "active", "codex", None).await?;
+    let untrusted_seat = rig.session(project, "active", "codex", None).await?;
+    rig.pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET agent_depth = 1 WHERE id = $1",
+            &[&untrusted_seat],
+        )
+        .await?;
+    let foreign = rig
+        .session(foreign_project, "active", "codex", None)
+        .await?;
+    let channel = telegram_channel("a3-bindings", project);
+    rig.seed_channel(&channel).await?;
+
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator binding tools are composed");
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    let tools = binding_registry(operator)?;
+    bind_session(
+        &tools,
+        binding_context(&rig, project, holder),
+        &channel,
+        holder,
+    )
+    .await?;
+    for (project, session, expected) in [
+        (project, holder, vec![json!(holder)]),
+        (foreign_project, foreign, Vec::new()),
+    ] {
+        let listed = tools
+            .call(
+                "gobby-communications",
+                "list_conversation_attachments",
+                binding_context(&rig, project, session),
+                json!({}),
+            )
+            .await?;
+        let holders: Vec<_> = listed["attachments"]
+            .as_array()
+            .context("scoped list")?
+            .iter()
+            .map(|item| item["session_id"].clone())
+            .collect();
+        assert_eq!(holders, expected);
+    }
+    let original = rig.config(&channel).await?;
+    let selection = |channel: Uuid, session: Value| json!({"op": "set", "channel_id": channel, "session_id": session});
+    let valid_payload = selection(channel.id, json!(successor));
+    deliver_telegram_update(
+        &rig,
+        &channel,
+        &json!({
+            "update_id": 901,
+            "message": {"message_id": 901, "chat": {"id": 4200, "type": "private"},
+                "from": {"id": 4200}, "text": format!("/agent {successor}")},
+        }),
+    )
+    .await?;
+    assert_eq!(rig.config(&channel).await?, original);
+    for (source, payload, feedback) in [
+        (None, valid_payload.clone(), "This agent menu is invalid."),
+        (
+            Some("other"),
+            valid_payload.clone(),
+            "This agent menu is invalid.",
+        ),
+        (
+            Some("agent_target"),
+            selection(Uuid::new_v4(), json!(successor)),
+            "This agent choice is invalid.",
+        ),
+        (
+            Some("agent_target"),
+            selection(channel.id, json!("invalid-id")),
+            "This agent choice is invalid.",
+        ),
+        (
+            Some("agent_target"),
+            selection(channel.id, json!(untrusted_seat)),
+            "This agent is no longer running.",
+        ),
+    ] {
+        let before = loopback.requests.lock().unwrap().calls.len();
+        press_agent_menu(&rig, &channel, &loopback, source, payload).await?;
+        assert_eq!(rig.config(&channel).await?, original);
+        assert!(
+            loopback.requests.lock().unwrap().calls[before..]
+                .iter()
+                .any(|(_, body)| body["text"] == feedback),
+            "expected refusal feedback: {feedback}",
+        );
+    }
+
+    let caller = rig.caller(project, holder);
+    let (_, offset) = operator
+        .open_mirror(&caller, holder, &transcript)
+        .await?
+        .context("holder offset before refused commit")?;
+    let active = || {
+        rig.activation
+            .runtime()
+            .active_channel(&channel.name)
+            .expect("channel active")
+    };
+    let before_failure = active();
+    rig.pool.get().await?.batch_execute(&format!(
+        "ALTER TABLE comms_channels ADD CONSTRAINT a3_refuse_target CHECK \
+         (id <> '{}'::uuid OR config_json #>> '{{telegram_agent_targets,dm:{CHAT}}}' IS DISTINCT FROM '{successor}')",
+        channel.id,
+    )).await?;
+    press_agent_menu(
+        &rig,
+        &channel,
+        &loopback,
+        Some("agent_target"),
+        valid_payload.clone(),
+    )
+    .await?;
+    assert_eq!(rig.config(&channel).await?, original);
+    let after_failure = active();
+    assert_eq!(
+        after_failure.config.config_json,
+        before_failure.config.config_json
+    );
+    assert!(Arc::ptr_eq(&after_failure.adapter, &before_failure.adapter));
+    let (_, failed_offset) = operator
+        .open_mirror(&caller, holder, &transcript)
+        .await?
+        .context("failed write leaves holder offset available")?;
+    assert_eq!(failed_offset, offset);
+    rig.pool
+        .get()
+        .await?
+        .batch_execute("ALTER TABLE comms_channels DROP CONSTRAINT a3_refuse_target")
+        .await?;
+
+    press_agent_menu(
+        &rig,
+        &channel,
+        &loopback,
+        Some("agent_target"),
+        valid_payload,
+    )
+    .await?;
+    let target = format!("dm:{CHAT}");
+    let mut expected = original;
+    expected["telegram_agent_targets"][&target] = json!(successor);
+    assert_eq!(rig.config(&channel).await?, expected);
+    let successful = active();
+    assert_eq!(
+        successful.config.config_json["telegram_agent_targets"][&target],
+        json!(successor)
+    );
+    assert!(Arc::ptr_eq(&successful.adapter, &before_failure.adapter));
+    let mut expected_active = before_failure.config.config_json;
+    expected_active["telegram_agent_targets"] = expected["telegram_agent_targets"].clone();
+    assert_eq!(successful.config.config_json, expected_active);
+    assert_displaced_config_write(&rig, operator, &channel).await?;
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+struct TraceBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for TraceBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn telegram_config_writeback_and_rate_limit_reach_live_owner() -> Result<()> {
+    let loopback = TelegramLoopback::new().await?;
+    let supplied = Arc::new(Mutex::new(None::<Arc<dyn ChannelConfigWriter>>));
+    let factory_writer = supplied.clone();
+    let root = loopback.root.clone();
+    let rig = Rig::with_operator_inputs(
+        [],
+        loopback.config(),
+        OperatorIoInputs {
+            stt_engine: None,
+            transcript_roots: Vec::new(),
+            telegram_adapter: Some(Arc::new(move |writer| {
+                *factory_writer.lock().unwrap() = Some(writer.clone());
+                TelegramAdapter::with_api_root(&root, writer)
+            })),
+        },
+    )
+    .await?;
+    let project = rig.project().await?;
+    let channel = telegram_channel("a3-telegram-writer", project);
+    rig.seed_channel(&channel).await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator writer port is composed");
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    assert!(Arc::ptr_eq(
+        supplied
+            .lock()
+            .unwrap()
+            .as_ref()
+            .context("factory received the writer")?,
+        &operator.channel_config_writer(),
+    ));
+    let selected = rig
+        .activation
+        .runtime()
+        .active_channel(&channel.name)
+        .context("loopback adapter is active")?;
+    assert_eq!(selected.config.id, channel.id);
+    assert_eq!(selected.config.config_json["poll_offset"], json!(0));
+
+    loopback.requests.lock().unwrap().updates.push_back(json!({
+        "update_id": 70,
+        "message_reaction": {
+            "message_id": 620,
+            "chat": {"id": 4200, "type": "private"},
+            "user": {"id": 4200},
+            "old_reaction": [],
+            "new_reaction": [{"type": "emoji", "emoji": "👍"}],
+        },
+    }));
+    let observed = selected.adapter.inbound(InboundDelivery::Poll).await?;
+    let [reaction] = observed.as_slice() else {
+        panic!("one ordinary reaction must come from the active adapter");
+    };
+    assert_eq!(reaction.content_type, "reaction");
+    for _ in 0..2 {
+        let stored = rig
+            .activation
+            .inbound()
+            .handle_verified_inbound(&channel.name, channel.id, observed.clone())
+            .await
+            .map_err(sink_failure)?;
+        selected.adapter.acknowledge(&stored).await?;
+    }
+    let row = rig
+        .message(
+            &channel,
+            reaction
+                .platform_message_id
+                .as_deref()
+                .context("reaction id")?,
+        )
+        .await?
+        .context("durable reaction")?;
+    assert_eq!(row.content_type, "reaction");
+    assert_eq!(row.metadata_json["reaction_target_message_id"], "620");
+    assert!(row.metadata_json.get("callback_decision_id").is_none());
+    assert_eq!(*rig.actions.events.lock().unwrap(), [row.id]);
+    assert!(rig.actions.forwards.lock().unwrap().is_empty());
+    assert!(loopback.calls("answerCallbackQuery").is_empty());
+    assert_eq!(rig.config(&channel).await?["poll_offset"], json!(71));
+    let live = rig
+        .activation
+        .runtime()
+        .active_channel(&channel.name)
+        .context("same live adapter")?;
+    assert!(Arc::ptr_eq(&live.adapter, &selected.adapter));
+    assert_eq!(live.config.config_json["poll_offset"], json!(71));
+    assert_eq!(
+        live.config.config_json["fixture_setting"],
+        "preserve this setting"
+    );
+
+    loopback.requests.lock().unwrap().rate_limit_next_send = true;
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    let capture = traces.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || TraceBuffer(capture.clone()))
+        .finish();
+    let message = outbound("fixture rate-limit request");
+    assert!(
+        selected
+            .adapter
+            .outbound(&message)
+            .with_subscriber(subscriber)
+            .await?
+            .is_some()
+    );
+    assert_eq!(
+        loopback.calls("sendMessage").len(),
+        2,
+        "one 429 and one retry"
+    );
+    let traces = String::from_utf8(traces.lock().unwrap().clone())?;
+    let events: Vec<_> = traces
+        .lines()
+        .filter(|line| line.contains("Telegram rate limited a call"))
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].contains("wait_seconds"));
+    for private in [
+        TOKEN,
+        WEBHOOK_SECRET,
+        "bot_token",
+        "fixture_setting",
+        "preserve this setting",
+    ] {
+        assert!(
+            !traces.contains(private),
+            "rate-limit logs contain credential or settings data"
+        );
+    }
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
