@@ -19,8 +19,12 @@ use gobby_ingress::sessions::claim_hook::{ClaimHookInput, ClaimPorts, claim_hook
 use gobby_ingress::sessions::cli_claim::{
     ClaimDecision, ClaimRefusal, Claimant, ProvenCli, SessionRevival, StartupPin,
 };
+use gobby_ingress::sessions::coordinator::StartupKey;
 use gobby_ingress::sessions::credential_settlement::{
-    is_session_end_hook, is_session_start_hook, settle_claim,
+    is_session_end_hook, is_session_start_hook, settle_claim, settle_shared_host,
+};
+use gobby_ingress::sessions::shared_host_claim::{
+    SharedHostDecision, SharedHostInput, SharedHostPorts, WorkerHost, decide_shared_host,
 };
 use gobby_sessions::hook_rows::HookRows;
 use gobby_workflows::event::SessionSource;
@@ -51,13 +55,21 @@ pub(super) struct HookCaller<'a> {
     pub peer: Option<&'a VerifiedSocketPeer>,
 }
 
-/// A proven CLI's claim, settled once its hook has run.
+/// A proven claim, settled once its hook has run.
 pub(super) struct ProvenClaim {
     machine: String,
     source: String,
     hook_type: String,
     external_id: String,
-    owner: ProvenCli,
+    owner: Owner,
+}
+
+/// Who a proven claim settles for.
+enum Owner {
+    Cli(ProvenCli),
+    /// A shared worker whose start registered the thread; its settlement may mint only for
+    /// the worker the registry still names.
+    Worker(VerifiedSocketPeer),
 }
 
 /// No revival is bound: an expired row stays expired.
@@ -70,7 +82,7 @@ impl SessionRevival for UnboundRevival {
 }
 
 /// The kernel-proven claimant. No socket proof crosses machines, so a node's hook has none, and
-/// neither has a shared app-server host, whose thread registration is not bound.
+/// neither has a shared app-server host here: its thread registration decides it instead.
 fn claimant(caller: &HookCaller<'_>) -> Option<Claimant> {
     let peer = caller.peer.filter(|_| caller.scope == EpochScope::Local)?;
     if peer.pid() == std::process::id() {
@@ -86,20 +98,115 @@ fn claimant(caller: &HookCaller<'_>) -> Option<Claimant> {
     }
 }
 
-/// Whether a hub hook comes from a shared app-server worker that no registration ties to the
-/// session it names, by conversation or by header. Python lets one without an API key through;
-/// here it is refused with or without one. A verified run is owned by its run, and the Git guard
-/// is no CLI.
-fn unregistered_worker(caller: &HookCaller<'_>, git: bool, conversation: Option<&str>) -> bool {
-    let shared = caller
+/// The local shared app-server worker a hub hook comes from, unless a verified run owns the
+/// hook or it is the Git guard, which is no CLI.
+fn shared_worker<'a>(caller: &HookCaller<'a>, git: bool) -> Option<&'a VerifiedSocketPeer> {
+    caller
         .peer
-        .and_then(VerifiedSocketPeer::claimant)
-        .is_some_and(|claimant| matches!(claimant, PeerClaimant::SharedHost { .. }));
-    shared
-        && caller.scope == EpochScope::Local
-        && !caller.verified_run
-        && !git
-        && (conversation.is_some() || caller.names_session)
+        .filter(|peer| matches!(peer.claimant(), Some(PeerClaimant::SharedHost { .. })))
+        .filter(|_| caller.scope == EpochScope::Local && !caller.verified_run && !git)
+}
+
+/// Whether a shared worker's hook is refused before its thread is decided: it names a session
+/// but no thread to register, or it names a thread without the API key that says which hub
+/// machine holds it, or with an unverified agent-run header. Python lets one without an API key
+/// through; here it is refused.
+fn unregistered_worker(caller: &HookCaller<'_>, git: bool, conversation: Option<&str>) -> bool {
+    shared_worker(caller, git).is_some()
+        && match conversation {
+            None => caller.names_session,
+            Some(_) => caller.key_machine.is_none() || caller.agent_run,
+        }
+}
+
+/// The 403 a claim refusal answers with.
+fn forbidden(refusal: ClaimRefusal) -> AdapterExecutionError {
+    AdapterExecutionError::Forbidden {
+        code: match refusal {
+            ClaimRefusal::ClaimantUnverified => "claimant_unverified",
+            ClaimRefusal::ClaimantMismatch => "session_claimant_mismatch",
+            ClaimRefusal::StartupUnpinned => "session_startup_unpinned",
+        },
+    }
+}
+
+/// Names `pid` as the body's owner process (routes/mcp/session_claim.py:79-87).
+fn stamp_owner(input: &mut Value, pid: u32) {
+    let Some(body) = input.as_object_mut() else {
+        return;
+    };
+    let context = body
+        .entry("terminal_context")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !context.is_object() {
+        *context = Value::Object(Map::new());
+    }
+    if let Value::Object(context) = context {
+        context.insert("parent_pid".into(), pid.into());
+    }
+}
+
+/// The thread of a shared worker's hook as it was sent.
+struct WorkerHook<'a> {
+    machine: &'a str,
+    source: String,
+    hook_type: String,
+    external_id: String,
+    peer: &'a VerifiedSocketPeer,
+}
+
+/// Decides a shared worker's hook for its thread (session_claimant.py:411-516). The host is the
+/// verified peer's parent, never anything the body names, and the body's owner becomes that
+/// worker. Only a start that registered the thread settles.
+async fn claim_for_worker(
+    pool: &Pool,
+    hook: WorkerHook<'_>,
+    input: &mut Value,
+) -> Result<Option<ProvenClaim>, AdapterExecutionError> {
+    let (Some(PeerClaimant::SharedHost { parent_pid, start }), Some(source)) =
+        (hook.peer.claimant(), SessionSource::from_wire(&hook.source))
+    else {
+        return Err(forbidden(ClaimRefusal::ClaimantUnverified));
+    };
+    let key = StartupKey {
+        machine_id: hook.machine,
+        source,
+        external_id: &hook.external_id,
+    };
+    let host = WorkerHost {
+        pid: *parent_pid,
+        create_time: start.legacy_seconds(),
+    };
+    let decision = decide_shared_host(
+        SharedHostInput {
+            key,
+            start: is_session_start_hook(&hook.source, &hook.hook_type),
+            host: Some(host),
+        },
+        SharedHostPorts {
+            store: &HookCliClaimStore::new(pool),
+            liveness: &SystemLiveness,
+            registry: &ThreadHosts::new(pool, hook.machine),
+        },
+    )
+    .await
+    .map_err(|_| unavailable("the session claim could not be read"))?;
+    let registered = match decision {
+        SharedHostDecision::Refused(refusal) => return Err(forbidden(refusal)),
+        SharedHostDecision::Host(host) => {
+            stamp_owner(input, host.pid);
+            return Ok(None);
+        }
+        SharedHostDecision::Registered(host) => host,
+    };
+    stamp_owner(input, registered.pid);
+    Ok(Some(ProvenClaim {
+        machine: hook.machine.to_owned(),
+        source: hook.source,
+        hook_type: hook.hook_type,
+        external_id: hook.external_id,
+        owner: Owner::Worker(hook.peer.clone()),
+    }))
 }
 
 /// Decides the claim of one delivery and puts the proven owner, or none, into its body. A
@@ -124,9 +231,21 @@ pub(super) async fn claim(
     let (source, hook_type) = (envelope.source.clone(), envelope.hook_type.clone());
     let git = source == SessionSource::Git.as_str();
     if unregistered_worker(caller, git, external_id.as_deref()) {
-        return Err(AdapterExecutionError::Forbidden {
-            code: "claimant_unverified",
-        });
+        return Err(forbidden(ClaimRefusal::ClaimantUnverified));
+    }
+    if let (Some(peer), Some(machine), Some(external_id)) = (
+        shared_worker(caller, git),
+        caller.key_machine,
+        external_id.clone(),
+    ) {
+        let hook = WorkerHook {
+            machine,
+            source,
+            hook_type,
+            external_id,
+            peer,
+        };
+        return claim_for_worker(pool, hook, &mut envelope.input_data).await;
     }
     let start = is_session_start_hook(&source, &hook_type);
     let store = HookCliClaimStore::new(pool);
@@ -152,15 +271,7 @@ pub(super) async fn claim(
     .map_err(|_| unavailable("the session claim could not be read"))?;
     let owner = match decision {
         Some(ClaimDecision::Proven(owner)) => owner,
-        Some(ClaimDecision::Refused(refusal)) => {
-            return Err(AdapterExecutionError::Forbidden {
-                code: match refusal {
-                    ClaimRefusal::ClaimantUnverified => "claimant_unverified",
-                    ClaimRefusal::ClaimantMismatch => "session_claimant_mismatch",
-                    ClaimRefusal::StartupUnpinned => "session_startup_unpinned",
-                },
-            });
-        }
+        Some(ClaimDecision::Refused(refusal)) => return Err(forbidden(refusal)),
         Some(ClaimDecision::Unproven) | None => return Ok(None),
     };
     let (Some(machine), Some(external_id)) = (caller.key_machine, external_id) else {
@@ -186,7 +297,7 @@ pub(super) async fn claim(
         source,
         hook_type,
         external_id,
-        owner,
+        owner: Owner::Cli(owner),
     }))
 }
 
@@ -198,7 +309,8 @@ pub(super) fn settles(live: bool, evaluated: bool, response: &Map<String, Value>
 
 impl ProvenClaim {
     /// Pins the owner and mints its session's credential. A missing signing key skips only the
-    /// credential, and a failure costs the hook nothing else.
+    /// credential, and a failure costs the hook nothing else. A worker's start mints only for
+    /// the worker the registry names at mint time (session_credential.py).
     pub(super) async fn settle(&self, pool: &Pool, home: &Path) -> Option<SessionCredential> {
         let home = home.to_owned();
         let key = tokio::task::spawn_blocking(move || read_capability_signing_key(&home).ok())
@@ -206,15 +318,21 @@ impl ProvenClaim {
             .ok()
             .flatten();
         let store = SessionCredentialStore::new(pool, &self.machine, key.as_ref());
-        let decision = ClaimDecision::Proven(self.owner);
-        let settled = settle_claim(
-            &store,
-            &self.source,
-            &self.hook_type,
-            &self.external_id,
-            &decision,
-        );
-        settled.await.unwrap_or_else(|_| {
+        let settled = match &self.owner {
+            Owner::Cli(owner) => {
+                let decision = ClaimDecision::Proven(*owner);
+                settle_claim(
+                    &store,
+                    &self.source,
+                    &self.hook_type,
+                    &self.external_id,
+                    &decision,
+                )
+                .await
+            }
+            Owner::Worker(peer) => settle_shared_host(&store, &self.external_id, peer).await,
+        };
+        settled.unwrap_or_else(|_| {
             tracing::warn!(target: "gobby.hooks", "the session claim could not be settled");
             None
         })

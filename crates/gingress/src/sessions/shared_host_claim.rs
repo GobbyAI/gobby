@@ -9,8 +9,9 @@
 //! comes from the verified peer, never from the hook's payload.
 
 use gobby_core::route_family::BoxFut;
+use gobby_workflows::event::SessionSource;
 
-use super::cli_claim::{ClaimRefusal, CliClaimStore, ProcessLiveness};
+use super::cli_claim::{ClaimRefusal, CliClaimStore, ProcessLiveness, create_time_matches};
 use super::coordinator::StartupKey;
 use crate::pipeline::DispatchError;
 
@@ -87,8 +88,90 @@ pub fn decide_shared_host<'a>(
     input: SharedHostInput<'a>,
     ports: SharedHostPorts<'a>,
 ) -> BoxFut<'a, Result<SharedHostDecision, DispatchError>> {
-    let _ = (input, ports);
-    todo!("GREEN 5152: decide_shared_host")
+    Box::pin(async move {
+        let SharedHostInput { key, start, host } = input;
+        let Some(mut host) = host.filter(|_| key.source == SessionSource::Codex) else {
+            return Ok(SharedHostDecision::Refused(
+                ClaimRefusal::ClaimantUnverified,
+            ));
+        };
+        if live_pin(ports, key).await? {
+            return Ok(refuse("a live CLI pinned it", key));
+        }
+        let stored = ports.registry.thread_host(key).await?;
+        if let Some(stored) = stored
+            && stored.pid == host.pid
+            && create_time_matches(stored.create_time, host.create_time)
+        {
+            // The registered worker itself, its start time stored at the precision it was read.
+            host = stored;
+        }
+        let mut displaced = None;
+        match stored {
+            None => {
+                if ports.store.live_terminal(key).await?.is_some() {
+                    return Ok(refuse("its live row was never registered to a worker", key));
+                }
+            }
+            Some(stored) if stored != host => {
+                if !ports.liveness.is_dead(stored.pid, Some(stored.create_time)) {
+                    return Ok(refuse("another live worker or CLI holds it", key));
+                }
+                displaced = Some(stored);
+            }
+            Some(_) => {}
+        }
+        if !start {
+            return Ok(SharedHostDecision::Host(host));
+        }
+        register(ports, key, host, displaced, stored.is_none()).await
+    })
+}
+
+/// Register a start's thread before its handler runs, then check again what it wrote
+/// (session_claimant.py:474-516). A CLI may have pinned the thread, or pinned it and created
+/// its row, since the reads above: the write is then withdrawn and the start refused.
+async fn register(
+    ports: SharedHostPorts<'_>,
+    key: StartupKey<'_>,
+    host: WorkerHost,
+    displaced: Option<WorkerHost>,
+    new: bool,
+) -> Result<SharedHostDecision, DispatchError> {
+    let registered = if new || displaced.is_some() {
+        ports.registry.register(key, host, displaced).await?
+    } else {
+        ports.registry.refresh(key, host).await?
+    };
+    if !registered {
+        return Ok(refuse("another worker registered it first", key));
+    }
+    let seat_pinned = live_pin(ports, key).await?;
+    let seat_row = new && ports.store.live_terminal(key).await?.is_some();
+    if seat_pinned || seat_row {
+        ports.registry.unregister(key, host).await?;
+        return Ok(refuse("a CLI took the thread meanwhile", key));
+    }
+    Ok(SharedHostDecision::Registered(host))
+}
+
+/// Whether the thread's startup mark pins a CLI that is not proven dead.
+async fn live_pin(ports: SharedHostPorts<'_>, key: StartupKey<'_>) -> Result<bool, DispatchError> {
+    Ok(ports.store.startup_pin(key).await?.is_some_and(|pin| {
+        !ports
+            .liveness
+            .is_dead(pin.cli_pid, Some(pin.cli_create_time))
+    }))
+}
+
+fn refuse(reason: &str, key: StartupKey<'_>) -> SharedHostDecision {
+    tracing::warn!(
+        source = key.source.as_str(),
+        external_id = key.external_id,
+        reason,
+        "Machine hook refused"
+    );
+    SharedHostDecision::Refused(ClaimRefusal::ClaimantMismatch)
 }
 
 #[cfg(test)]
