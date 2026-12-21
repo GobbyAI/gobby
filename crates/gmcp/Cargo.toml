@@ -1,6 +1,6 @@
 [package]
 name = "gobby-mcp"
-version = "0.1.70"
+version = "0.1.71"
 edition.workspace = true
 rust-version.workspace = true
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
