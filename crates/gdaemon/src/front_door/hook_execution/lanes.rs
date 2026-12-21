@@ -96,6 +96,14 @@ pub(super) use project_reads::resolve_project;
 pub use prompt::catalog::installed_catalog;
 pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "dormant until GREEN 5140 wires the unhealthy sweep"
+    )
+)]
+pub(crate) use session_end::complete_dead_run;
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 #[cfg(test)]

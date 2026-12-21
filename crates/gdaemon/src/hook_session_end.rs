@@ -7,8 +7,8 @@ use gobby_agents::release::{
 use gobby_agents::runs::{RunReadError, completion::CompletionDelivery};
 use gobby_agents::step_instances::delete_step_instances;
 use gobby_agents::termination::{
-    EndedRunAction, EndedRunOutcome, EndedSessionRun, SandboxViolations,
-    terminate_ended_session_run,
+    EndedRunAction, EndedRunOutcome, EndedSessionRun, RunAttempt, SandboxViolations,
+    terminate_ended_session_attempt, terminate_ended_session_run,
 };
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
@@ -210,6 +210,23 @@ impl<'a> OwnerSessionEndReleases<'a> {
         }
     }
 
+    /// The release owners for run `run_id` and its child session `session_id`, both read from
+    /// the run's own row, under the preconditions of [`terminate_session_end_run`].
+    #[expect(
+        dead_code,
+        reason = "RED 5139 stub: the GREEN 5140 completion builds it"
+    )]
+    pub(crate) fn for_run(
+        pool: &'a Pool,
+        scope: SessionEndScope,
+        run_id: Uuid,
+        session_id: Uuid,
+        sandbox: &'a dyn SessionEndSandboxReaping,
+    ) -> Self {
+        let _ = (pool, scope, run_id, session_id, sandbox);
+        unimplemented!("GREEN 5140")
+    }
+
     async fn lock_admitted_run(
         &self,
         tx: &Transaction<'_>,
@@ -390,7 +407,8 @@ pub async fn terminate_admitted_session_end(
         EndedRunOutcome::AlreadyTerminal { .. } => already_terminal.as_slice(),
         EndedRunOutcome::OwnedByTerminator
         | EndedRunOutcome::SessionNotBound
-        | EndedRunOutcome::NotFound => return Ok(outcome),
+        | EndedRunOutcome::NotFound
+        | EndedRunOutcome::AttemptChanged => return Ok(outcome),
     };
     for &release in requests {
         if let Err(error) = releases.release(release).await {
@@ -398,4 +416,61 @@ pub async fn terminate_admitted_session_end(
         }
     }
     Ok(outcome)
+}
+
+/// A run that one ending settles with no admission, as its caller read it from the run's own
+/// row in one pass. The attempt is never a token: it only names the attempt that was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant until GREEN 5140 wires the unhealthy sweep"
+    )
+)]
+pub(crate) struct RowEndedRun {
+    pub(crate) run_id: Uuid,
+    /// The run's child session.
+    pub(crate) session_id: Uuid,
+    pub(crate) attempt: RunAttempt,
+}
+
+/// Settle `run` and attempt its post-commit releases in order, as
+/// [`terminate_admitted_session_end`] does for an admitted run. It takes no admission, so its
+/// caller owns these preconditions (sec-23402-5140-item3-c, with sec-23402-5140-C3-rows):
+///
+/// - every field of `run` comes from the run's own row, read in the same pass;
+/// - the caller has applied Python's four guards (`_dead_terminal_reason`,
+///   `agent_health.py:250-310`) to that row;
+/// - `releases` addresses this run and session only.
+///
+/// The termination re-checks the run under its row lock and settles it only while it is
+/// pending or running at `run.attempt` with `run.session_id` bound to it. Any other run is
+/// left as it is, with no release step: unlike the admitted end, a run another owner already
+/// settled gets none either.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "dormant until GREEN 5140 wires the unhealthy sweep"
+    )
+)]
+pub(crate) async fn terminate_session_end_run(
+    pool: &Pool,
+    delivery: &dyn CompletionDelivery,
+    sessions: StatusSink,
+    run: RowEndedRun,
+    termination: SessionEndTermination<'_>,
+    releases: &dyn SessionEndReleases,
+) -> Result<EndedRunOutcome, RunReadError> {
+    let _ = (
+        pool,
+        delivery,
+        sessions,
+        run,
+        termination,
+        releases,
+        terminate_ended_session_attempt,
+    );
+    unimplemented!("GREEN 5140")
 }

@@ -24,6 +24,112 @@ fn a_run_with_a_dead_terminal_ends_as_an_error() {
     });
 }
 
+/// A held terminal's spawn is still in doubt, so its death proves nothing yet: the run is left
+/// for a later pass, while a run whose terminal is not held still ends.
+#[test]
+fn a_run_whose_dead_terminal_is_held_gets_no_dead_terminal_end() {
+    fixture(async |world| {
+        let control = world.control().await;
+        let run = world.run(1, healthy()).await;
+        world.terminal(run, Pane::new(Presence::Gone)).await;
+
+        let pass = world
+            .pass_holding(&mut UnhealthySweep::default(), &[terminal_of(run)])
+            .await;
+
+        assert_eq!(pass.ended, vec![control]);
+        let stored = world.stored(run).await;
+        assert_eq!(
+            (stored.status.as_str(), stored.error, stored.action),
+            ("running", None, None)
+        );
+        assert_eq!(world.terminal_state(run).await, "live");
+    });
+}
+
+/// F1 (sec-23402-5140): the daemon asks about its terminals before the pass reads its runs, so
+/// a run whose dead terminal came after that read was never asked about. Its spawn may still
+/// be in doubt, so it is left that pass, as a held one is. The next pass, which asked about
+/// it and holds nothing, ends it.
+#[test]
+fn a_run_whose_dead_terminal_the_pass_never_asked_about_is_left() {
+    fixture(async |world| {
+        let control = world.control().await;
+        let asked = world.active_terminals().await;
+        let run = world.run(1, healthy()).await;
+        world.terminal(run, Pane::new(Presence::Gone)).await;
+        let mut sweep = UnhealthySweep::default();
+
+        let pass = world.pass_checking(&mut sweep, &[], &asked).await;
+
+        assert_eq!(pass.ended, vec![control], "only the asked terminal ends");
+        let stored = world.stored(run).await;
+        assert_eq!(
+            (stored.status.as_str(), stored.error, stored.action),
+            ("running", None, None)
+        );
+        assert_eq!(world.terminal_state(run).await, "live");
+
+        let pass = world.pass(&mut sweep).await;
+
+        assert_eq!(pass.ended, vec![run], "asked and not held, it ends");
+        let stored = world.stored(run).await;
+        assert_eq!(
+            (stored.status.as_str(), stored.error),
+            ("error", ended_for(DIED))
+        );
+        assert_eq!(world.terminal_state(run).await, "exited");
+    });
+}
+
+/// R1 (sec-23402-5140-R1): a terminal the pass never asked about may belong to a spawn still in
+/// doubt, so it is held on every path, not only the dead-terminal one. A run on such a
+/// terminal still ends on its own verdict (its process exited, or its timeout passed), but
+/// that terminal's row is never exited. The control, the same run on a terminal the pass
+/// asked about, has its row exited.
+#[test]
+fn a_run_that_ends_on_a_terminal_the_pass_never_asked_about_leaves_its_row_live() {
+    fixture(async |world| {
+        let with_pid = |pid| Seed {
+            pid: Some(pid),
+            ..healthy()
+        };
+        let unasked_exited = world.run(1, with_pid(4_101)).await;
+        let unasked_expired = world.run(2, expired()).await;
+        let asked_exited = world.run(3, with_pid(4_103)).await;
+        for run in [unasked_exited, unasked_expired, asked_exited] {
+            world.terminal(run, Pane::new(Presence::Here)).await;
+        }
+
+        let pass = world
+            .pass_checking(
+                &mut UnhealthySweep::default(),
+                &[],
+                &[terminal_of(asked_exited)],
+            )
+            .await;
+
+        assert_eq!(
+            pass.ended,
+            vec![unasked_exited, unasked_expired, asked_exited]
+        );
+        for (run, status, reason) in [
+            (unasked_exited, "error", "PID 4101 exited unexpectedly"),
+            (unasked_expired, "timeout", TIMED_OUT),
+            (asked_exited, "error", "PID 4103 exited unexpectedly"),
+        ] {
+            let stored = world.stored(run).await;
+            assert_eq!(
+                (stored.status.as_str(), stored.error),
+                (status, ended_for(reason))
+            );
+        }
+        assert_eq!(world.terminal_state(unasked_exited).await, "live");
+        assert_eq!(world.terminal_state(unasked_expired).await, "live");
+        assert_eq!(world.terminal_state(asked_exited).await, "exited");
+    });
+}
+
 #[test]
 fn a_run_past_its_own_timeout_is_stopped_and_times_out() {
     fixture(async |world| {

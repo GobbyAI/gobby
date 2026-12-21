@@ -4,9 +4,9 @@ use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_terminals::{SpawnOwners, Uncertain};
 use uuid::Uuid;
 
-pub(super) struct CoexistingOwners<P> {
-    pub(super) python: P,
-    pub(super) native: Arc<SpawnOccupancy>,
+pub(crate) struct CoexistingOwners<P> {
+    pub(crate) python: P,
+    pub(crate) native: Arc<SpawnOccupancy>,
 }
 
 impl<P: SpawnOwners> SpawnOwners for CoexistingOwners<P> {

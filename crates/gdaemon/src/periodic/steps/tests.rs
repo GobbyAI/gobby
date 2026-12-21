@@ -12,12 +12,9 @@ use crate::periodic::registry::{GroupSpec, SegmentSpec};
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
 
 /// The steps, by group and name, that are registered and held back: each predicate refuses its
-/// own cut. `unhealthy-agents` waits for the conditions A1 to A5 of #26965, and
-/// `terminal-run-sessions` for a production host terminal. Whoever activates one removes it.
-const HELD_BACK: &[(&str, &str)] = &[
-    ("agent-monitor", "unhealthy-agents"),
-    ("agent-monitor", "terminal-run-sessions"),
-];
+/// own cut. `terminal-run-sessions` waits for a production host terminal. Whoever activates one
+/// removes it.
+const HELD_BACK: &[(&str, &str)] = &[("agent-monitor", "terminal-run-sessions")];
 
 fn slots(value: &Value) -> Vec<String> {
     value
@@ -211,4 +208,29 @@ fn native_cuts_match_the_loop_list() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// RED 5139 item 4: the sweep's loop-list entry carries the remote reconcile as the worker op
+/// the native step calls after each pass, and the embedded NODEHUB entry is gone (#26965 A1).
+#[test]
+fn the_sweep_entry_names_the_remote_reconcile_op() {
+    let list: Value = serde_json::from_str(LOOP_LIST).expect("the loop list parses");
+    let matching: Vec<_> = list["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|group| group["group"] == "agent-monitor")
+        .flat_map(|group| group["segments"].as_array().into_iter().flatten())
+        .flat_map(|segment| segment["steps"].as_array().into_iter().flatten())
+        .filter(|step| step["step"] == crate::periodic::unhealthy_agents::STEP)
+        .collect();
+    let [entry] = matching.as_slice() else {
+        panic!("expected one sweep entry, found {}", matching.len());
+    };
+
+    assert!(entry.get("embedded").is_none(), "no embedded entry remains");
+    assert_eq!(
+        entry["worker_op"].as_str(),
+        Some(crate::periodic::unhealthy_agents::RECONCILE_OP)
+    );
 }

@@ -6,7 +6,9 @@
 //! Nothing may bind it until the run's credentials are revoked after commit and a queued
 //! run's eligibility matches Python's.
 //! The caller must pass the run id admitted for the hook that ended the session, never one
-//! looked up from the session afterwards.
+//! looked up from the session afterwards. The one caller without an admission, the unhealthy
+//! sweep, reads the ids and the run's attempt from the run's own row and ends it through
+//! [`terminate_ended_session_attempt`], which settles only that attempt.
 
 use std::time::SystemTime;
 
@@ -70,6 +72,17 @@ pub enum EndedRunOutcome {
     /// The session is not the run's current session, so neither row nor waiter is touched.
     SessionNotBound,
     NotFound,
+    /// The run is no longer the attempt its caller read, so neither row nor waiter is touched.
+    /// Only [`terminate_ended_session_attempt`] answers it.
+    AttemptChanged,
+}
+
+/// The run row's own attempt identity, as a caller with no admission read it: a run reset to
+/// pending or running under a new attempt has another terminal or start time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunAttempt {
+    pub terminal_id: Option<Uuid>,
+    pub started_at: Option<SystemTime>,
 }
 
 /// Settle the run under its row lock, then hand its completion off once after commit.
@@ -94,7 +107,8 @@ pub async fn terminate_ended_session_run(
         }
         EndedRunOutcome::OwnedByTerminator
         | EndedRunOutcome::SessionNotBound
-        | EndedRunOutcome::NotFound => return Ok(outcome),
+        | EndedRunOutcome::NotFound
+        | EndedRunOutcome::AttemptChanged => return Ok(outcome),
     };
     let run_id = request.run_id;
     // The run is already settled, so a refusal while the daemon stops changes nothing here.
@@ -115,6 +129,22 @@ pub async fn terminate_ended_session_run(
         })
         .await;
     Ok(outcome)
+}
+
+/// As [`terminate_ended_session_run`], for a caller that holds no admission for the hook that
+/// ended the session and read `request`'s ids and `attempt` from the run's own row. Under the
+/// run's row lock it settles the run only while the run is pending or running at `attempt`; a
+/// run at another attempt answers [`EndedRunOutcome::AttemptChanged`], with no write and no
+/// hand-off.
+pub async fn terminate_ended_session_attempt(
+    pool: &Pool,
+    delivery: &dyn CompletionDelivery,
+    sessions: StatusSink,
+    request: &EndedSessionRun<'_>,
+    attempt: RunAttempt,
+) -> Result<EndedRunOutcome, RunReadError> {
+    let _ = (pool, delivery, sessions, request, attempt);
+    unimplemented!("GREEN 5140")
 }
 
 async fn settle(
