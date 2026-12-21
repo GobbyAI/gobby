@@ -19,6 +19,15 @@ fn retired_init_activity_grace_key_is_unregistered() {
 }
 
 #[test]
+fn pool_recycle_timeout_is_a_restart_contract_key() {
+    use crate::config::{Activation, activation_of, exact_key_default};
+
+    let key = "database_concurrency.pool_recycle_timeout_ms";
+    assert_eq!(exact_key_default(key), Some(&serde_json::json!(1000)));
+    assert_eq!(activation_of(key), Some(Activation::RestartRequired));
+}
+
+#[test]
 fn secret_bearing_keys_are_not_machine_exportable() {
     assert!(!is_machine_config_key("ai.embeddings.api_key"));
     assert!(!is_machine_config_key("databases.falkordb.password"));
