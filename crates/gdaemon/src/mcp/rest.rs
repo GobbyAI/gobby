@@ -582,6 +582,10 @@ async fn resolve_context(
     }
     match reply {
         Ok(reply) => Ok(reply),
+        // The admission gate refused before any route ran: the gateway answers its own copy.
+        Err(error) if error.is_shutdown_refusal() => Err(NoContext::Refused(Box::new(
+            rest_shapes::shutdown_in_progress(),
+        ))),
         Err(CompatError::Status(status, refusal)) if status < 500 => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             Err(NoContext::Refused(Box::new(rest_shapes::answer(
@@ -897,6 +901,7 @@ async fn dispatch_call(
             return Outcome::Answer(super::request_budget::tag_reply(&answer.result));
         }
         RestForm::InternalError => return Outcome::Answer(rest_shapes::internal_error()),
+        RestForm::ShutdownRefusal => return Outcome::Answer(rest_shapes::shutdown_in_progress()),
         RestForm::DeadlineElapsed => {
             return Outcome::Answer(super::request_budget::tag_deadline(&answer.result));
         }
