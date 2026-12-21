@@ -18,6 +18,8 @@ mod web_chat;
 
 pub use web_chat::NativeWebChatWake;
 
+const TARGET: &str = "gobby.wake";
+
 #[cfg(test)]
 #[path = "wake_host/tests.rs"]
 mod tests;

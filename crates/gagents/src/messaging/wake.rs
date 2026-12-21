@@ -70,7 +70,7 @@ async fn dispatch_live_wake(
         let method = match state.route {
             WakeRoute::LocalTerminal(_) | WakeRoute::NodeTerminal { .. } => WakeMethod::Terminal,
             WakeRoute::WebChat => WakeMethod::WebChat,
-            WakeRoute::Sdk => WakeMethod::Sdk,
+            WakeRoute::Sdk => WakeMethod::LiveWake,
             WakeRoute::Unavailable => return Ok(LiveWake::Failed(None, "no_live_wake_channel")),
         };
         return Ok(LiveWake::Deferred(Some(method), "debounced"));
@@ -113,7 +113,8 @@ async fn settle_wake(
         WakeEffect::Refused(reason) => LiveWake::Deferred(Some(method), reason),
         WakeEffect::Failed(reason) => LiveWake::Failed(Some(method), reason),
         WakeEffect::Indeterminate => LiveWake::Indeterminate(method),
-        WakeEffect::Unavailable => LiveWake::Failed(Some(method), "no_live_wake_channel"),
+        // Python's resumer-less SDK wake fails with no method (wake_sdk.py:24-26).
+        WakeEffect::Unavailable => LiveWake::Failed(None, "no_live_wake_channel"),
     }
 }
 

@@ -30,6 +30,7 @@ use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
+use crate::wake_host::NativeAttentionHost;
 use crate::websocket::broker::BroadcastBroker;
 
 const TARGET: &str = "gobby.hooks";
@@ -82,7 +83,10 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
         return;
     };
     let handles = lane_handles(ctx, parts, &inputs);
+    // Dormant until a lane dispatches through it; readers take it as a ctx extension.
+    let wake_host = NativeAttentionHost::new(Arc::clone(&inputs.pool), inputs.hub);
     let door = hook_extensions(inputs, &mut parts.extensions).await;
+    parts.extensions.insert(wake_host);
     let drain = recovery_steps(ctx, parts);
     let hold_open_interactions = interactions(ctx, parts).await;
     if let Some(handles) = handles {
