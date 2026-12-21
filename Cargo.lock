@@ -3126,6 +3126,7 @@ dependencies = [
  "gobby-terminals",
  "gobby-test-support",
  "gobby-workflows",
+ "rustix",
  "serde_json",
  "sha2 0.11.0",
  "tempfile",

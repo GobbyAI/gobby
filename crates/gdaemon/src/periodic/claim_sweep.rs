@@ -15,8 +15,10 @@ use gobby_tasks::write::sweep::{
 };
 use serde_json::Value;
 
-use super::natives::NativeContext;
+use super::agent_monitor;
+use super::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
 use super::registry::AttemptContext;
+use super::run_recovery::RUN_RECOVERY_STEP;
 use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop};
 
 /// The loop-list step this replaces.
@@ -148,10 +150,24 @@ async fn sweep(
         .map_err(|error| error.to_string())
 }
 
-/// Builds the step from the lease's context. Run recovery is not registered yet, so its cut
-/// is inactive.
+/// Builds the step from the lease's context, with its guard following run recovery's
+/// registered cut.
 pub fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
-    Ok(Arc::new(build(context, false)))
+    Ok(Arc::new(build(
+        context,
+        recovery_cut_active(context, NATIVE_STEPS),
+    )))
+}
+
+/// Whether run recovery's cut is active: the predicate of the agent-monitor group's
+/// `terminal-run-sessions` entry in `entries`, asked for [`RUN_RECOVERY_CUT`]. No entry, or one
+/// without that cut, is inactive. It follows the cut, never whether recovery bound.
+pub fn recovery_cut_active(context: &NativeContext<'_>, entries: &[NativeEntry]) -> bool {
+    entries
+        .iter()
+        .find(|entry| entry.group == agent_monitor::GROUP && entry.step == RUN_RECOVERY_STEP)
+        .and_then(|entry| entry.cut)
+        .is_some_and(|cut| cut.id == RUN_RECOVERY_CUT && (cut.active)(RUN_RECOVERY_CUT, context))
 }
 
 /// The step built from `context`, with its run-session guard computed once from whether run
