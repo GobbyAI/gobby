@@ -129,7 +129,7 @@ mod lanes {
 }
 
 pub(crate) const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
-const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
+pub(crate) const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
 pub(crate) const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
 pub(crate) const PROJECT: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
 pub(crate) const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
@@ -3922,6 +3922,11 @@ mod agy {
         let denied = json!({"decision": "deny", "reason": DENY_REASON});
         let continued = json!({"decision": "continue", "reason": DENY_REASON});
         let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        // A start's own answer also carries its session banner (agy.py:189-200, :243-244).
+        let started = json!({"injectSteps": [
+            {"ephemeralMessage": "Turn context."},
+            {"userMessage": format!("\nGobby Session ID: {SESSION}")},
+        ]});
         let (allow, deny, context): (Reply, Reply, Reply) = (allow, deny, turn_context);
 
         let mut wrong = Vec::new();
@@ -3989,7 +3994,7 @@ mod agy {
                 local,
                 bound,
                 context,
-                &shown,
+                &started,
             ),
         ] {
             let mut delivery = agy(&hub, hook_type, read_call());
@@ -4256,8 +4261,12 @@ mod agy {
             let receipts = Receipts::new(prepared);
             let delivery = agy(&hub, "PreInvocation", fields);
             let observed = run_passes(&hub, &delivery, (start, original), Some(receipts.clone()))?;
+            // The start's session banner rides the answer (agy.py:189-200, :243-244).
             let merged = json!({
-                "injectSteps": [{"ephemeralMessage": "Start context.\n\nTurn context."}],
+                "injectSteps": [
+                    {"ephemeralMessage": "Start context.\n\nTurn context."},
+                    {"userMessage": format!("\nGobby Session ID: {SESSION}")},
+                ],
             });
             let passes = vec![
                 bound_pass(HookEventType::SessionStart, true)?,
@@ -4318,7 +4327,11 @@ mod agy {
             bound_pass(HookEventType::SessionStart, true)?,
             bound_pass(HookEventType::BeforeAgent, false)?,
         ];
-        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        // The start's session banner rides the answer (agy.py:189-200, :243-244).
+        let shown = json!({"injectSteps": [
+            {"ephemeralMessage": "Turn context."},
+            {"userMessage": format!("\nGobby Session ID: {SESSION}")},
+        ]});
         let effects = json!({"session_variables": {"_help_deferred_activation": false}});
         assert_eq!(
             (observed, receipts.seen()),
@@ -4352,7 +4365,12 @@ mod agy {
         );
 
         let delivery = agy(&hub, "PreInvocation", json!({}));
-        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        // A failed start pass keeps the start's answer, banner included (rule_evaluator.py:184-202,
+        // agy.py:189-200).
+        let shown = json!({"injectSteps": [
+            {"ephemeralMessage": "Turn context."},
+            {"userMessage": format!("\nGobby Session ID: {SESSION}")},
+        ]});
         assert_eq!(
             run_passes(&hub, &delivery, (broken, turn_context), None)?,
             (

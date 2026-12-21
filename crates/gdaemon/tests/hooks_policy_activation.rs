@@ -550,7 +550,7 @@ fn session_start_transcript_fixture(under_codex_root: bool, expect_repair: bool)
         "SessionStart",
         EpochScope::Local,
         json!({"session_id": thread, "source": "startup", "cwd": hub.project_dir,
-            "project_id": PROJECT, "transcript_path": transcript}),
+            "machine_id": HUB, "project_id": PROJECT, "transcript_path": transcript}),
     )
     .source("codex")
     .header(SESSION);

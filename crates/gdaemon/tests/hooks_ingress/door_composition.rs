@@ -470,8 +470,27 @@ fn a_rule_refused_tool_call_writes_no_progress_row() {
             .await;
             let mut refused = refused;
             refused["body"] = scrub_session(refused["body"].take());
+            // The first work hook of a fresh door carries the session banner and later ones do
+            // not, as measured on Python for this exact sequence (PROBE-23392, #26898).
+            let mut want = denial.clone();
+            if attempt == 0 {
+                want["body"]["systemMessage"] =
+                    json!("\nGobby Session ID: synthetic-app#1 (<session>)");
+            } else {
+                // Python collapses a repeated refusal's reason within a turn
+                // (evaluation.py:141-152); that parity gap is the rules-engine chunk's, so a
+                // repeat pins only the rule's header.
+                let reason = &mut refused["body"]["hookSpecificOutput"]["permissionDecisionReason"];
+                assert!(
+                    reason.as_str().is_some_and(|reason| reason.starts_with(
+                        "Rule enforced by Gobby: [synthetic-ingress-deny-recursive-remove]"
+                    )),
+                    "attempt {attempt} names the refusing rule: {reason}"
+                );
+                *reason = want["body"]["hookSpecificOutput"]["permissionDecisionReason"].clone();
+            }
             assert_eq!(
-                refused, denial,
+                refused, want,
                 "attempt {attempt} is answered with the rule's refusal"
             );
         }
