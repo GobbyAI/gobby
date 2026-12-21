@@ -2,7 +2,7 @@
 //!
 //! The front door and the Python backend listen on a pair (`port` and `port + 100`), and the
 //! WebSocket listener uses the same layout. Ports the shared stack owns, the live hub (60891) and
-//! the six isolated test hubs (60892 through 60897) are never handed out.
+//! the nine isolated test hubs (60892 through 60900) are never handed out.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::TcpListener;
@@ -21,7 +21,9 @@ const LAUNCH_PORTS: Range<u16> = 20_000..32_000;
 const SLICE_PORTS: u16 = 300;
 
 /// The live hub's and all test hubs' ports, which no launch may use.
-pub const HUB_PORTS: [u16; 7] = [60891, 60892, 60893, 60894, 60895, 60896, 60897];
+pub const HUB_PORTS: [u16; 10] = [
+    60891, 60892, 60893, 60894, 60895, 60896, 60897, 60898, 60899, 60900,
+];
 
 /// The offset between a public port and its backend port (tests/e2e/conftest.py:1106-1117).
 pub const BACKEND_OFFSET: u16 = 100;
@@ -128,7 +130,9 @@ mod tests {
     /// The live hub and all isolated test hubs are never handed out.
     #[test]
     fn every_hub_port_is_excluded() {
-        for port in [60891, 60892, 60893, 60894, 60895, 60896, 60897] {
+        for port in [
+            60891, 60892, 60893, 60894, 60895, 60896, 60897, 60898, 60899, 60900,
+        ] {
             assert!(is_excluded(port), "hub port {port} can be handed out");
         }
     }

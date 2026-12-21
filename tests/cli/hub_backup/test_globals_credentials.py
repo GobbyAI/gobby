@@ -28,7 +28,7 @@ from gobby.storage.managed_credential_types import AUTH_SCHEMA
 pytestmark = pytest.mark.integration
 
 _SMOKE_ENV = "GOBBY_HUB_BACKUP_PG_SMOKE"
-_PROTECTED_PORTS = frozenset({60891, 60892, 60893, 60894, 60895, 60896, 60897})
+_PROTECTED_PORTS = frozenset({60891, 60892, 60893, 60894, 60895, 60896, 60897, 60898, 60899, 60900})
 _READY_TIMEOUT_SECONDS = 120
 _DOCKER_TIMEOUT_SECONDS = 120
 
