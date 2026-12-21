@@ -50,8 +50,8 @@ const TURN_OPEN: &str = "transcript-turn-open";
 /// A change the pane makes to the world at one point of a wake.
 #[derive(Clone, Copy)]
 enum Interrupt {
-    /// A viewer focuses the terminal.
-    Focus(Uuid),
+    /// The next turn read waits for `turn_resumed` after signalling `turn_held`.
+    HoldTurn,
     /// The agent CLI exits to its shell.
     BareShell,
     /// The pane is replaced: a new attempt of the same terminal.
@@ -160,7 +160,7 @@ impl Pane {
 
     async fn fire(&self, interrupt: Interrupt) {
         match interrupt {
-            Interrupt::Focus(terminal) => self.focus(terminal, true).await,
+            Interrupt::HoldTurn => self.hold_turn.store(true, Ordering::SeqCst),
             Interrupt::BareShell => *self.foreground.lock().unwrap() = ForegroundProcess::BareShell,
             Interrupt::ReplacePane(terminal) => {
                 self.execute(
@@ -273,7 +273,9 @@ impl Runtime for Pane {
                 Kind::Key => {
                     assert_eq!(step.payload, "enter");
                     *self.frame.lock().unwrap() = None;
-                    self.ledger.lock().await.record_submit(&id, true);
+                    let mut ledger = self.ledger.lock().await;
+                    ledger.observe_write(&id, Origin::Daemon, step, true, 0.0);
+                    ledger.record_submit(&id, true);
                 }
                 other => panic!("unexpected wake write {other:?}"),
             }
@@ -805,13 +807,13 @@ async fn an_idle_seat_takes_the_prompt_and_its_enter() -> Result<()> {
 async fn a_stranded_wake_is_finished_by_enter_alone() -> Result<()> {
     let rig = Rig::new().await?;
     let (session, terminal) = rig.seat(70).await?;
-    Pane::arm(&rig.pane.after_paste, Interrupt::Focus(terminal));
+    Pane::arm(&rig.pane.after_paste, Interrupt::BareShell);
     assert_eq!(
         rig.dispatch(session).await?,
         LiveWake::Indeterminate(WakeMethod::Terminal)
     );
     assert_eq!(rig.ledger(terminal).await, held_wake());
-    rig.pane.focus(terminal, false).await;
+    *rig.pane.foreground.lock().unwrap() = ForegroundProcess::AgentCli;
     assert_eq!(rig.dispatch(session).await?, delivered());
     assert_eq!(
         rig.pane.writes(),
@@ -869,13 +871,12 @@ async fn a_partial_write_is_indeterminate() -> Result<()> {
 #[tokio::test]
 async fn a_change_between_text_and_enter_withholds_the_enter() -> Result<()> {
     let rig = Rig::new().await?;
-    for (n, case) in [100_u128, 110, 120, 130, 140].into_iter().zip(0..) {
+    for (n, case) in [110_u128, 120, 130, 140].into_iter().zip(0..) {
         let (session, terminal) = rig.seat(n).await?;
         let interrupt = match case {
-            0 => Interrupt::Focus(terminal),
-            1 => Interrupt::BareShell,
-            2 => Interrupt::ReplacePane(terminal),
-            3 => Interrupt::MailboxRead(session),
+            0 => Interrupt::BareShell,
+            1 => Interrupt::ReplacePane(terminal),
+            2 => Interrupt::MailboxRead(session),
             _ => Interrupt::Status(session, "paused"),
         };
         *rig.pane.foreground.lock().unwrap() = ForegroundProcess::AgentCli;
@@ -889,6 +890,35 @@ async fn a_change_between_text_and_enter_withholds_the_enter() -> Result<()> {
         assert_eq!(rig.pane.kinds(), [Kind::Text], "case {case}");
         assert_eq!(rig.ledger(terminal).await, held_wake(), "case {case}");
     }
+    Ok(())
+}
+
+/// T9: a viewer's focus report issued between the text and its Enter waits for the wake's
+/// lease, so the Enter lands on the focus read before the report and the report lands after.
+#[tokio::test]
+async fn a_focus_report_between_text_and_enter_waits_for_the_wake() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, terminal) = rig.seat(100).await?;
+    rig.pane.focus(terminal, false).await;
+    Pane::arm(&rig.pane.after_paste, Interrupt::HoldTurn);
+    let mut wake = pin!(unconstrained(rig.dispatch(session)));
+    until(
+        "the wake pauses between its text and Enter",
+        &rig.pane.turn_held,
+        &mut wake,
+    )
+    .await?;
+    assert_eq!(rig.pane.kinds(), [Kind::Text]);
+    let mut report = pin!(unconstrained(rig.pane.focus(terminal, true)));
+    assert!(
+        pending(&mut report).await,
+        "the focus report waits for the wake's lease"
+    );
+    rig.pane.turn_resumed.notify_one();
+    assert_eq!(stage("the wake ends", wake).await??, delivered());
+    stage("the focus report lands after the wake", report).await?;
+    assert!(rig.pane.leases.focus_held(terminal).await);
+    assert_eq!(rig.pane.kinds(), [Kind::Text, Kind::Key]);
     Ok(())
 }
 
@@ -942,9 +972,9 @@ async fn enter_alone_needs_the_same_session_and_pane() -> Result<()> {
 
     // The pane was replaced after the text: the held wake belongs to the old pane.
     let (session, terminal) = rig.seat(160).await?;
-    Pane::arm(&rig.pane.after_paste, Interrupt::Focus(terminal));
+    Pane::arm(&rig.pane.after_paste, Interrupt::BareShell);
     rig.dispatch(session).await?;
-    rig.pane.focus(terminal, false).await;
+    *rig.pane.foreground.lock().unwrap() = ForegroundProcess::AgentCli;
     rig.pane.fire(Interrupt::ReplacePane(terminal)).await;
     assert_eq!(
         rig.dispatch(session).await?,
@@ -955,9 +985,9 @@ async fn enter_alone_needs_the_same_session_and_pane() -> Result<()> {
     // The terminal now serves another session: its held text is not that session's wake.
     let (first, shared) = rig.seat(170).await?;
     rig.pane.writes.lock().unwrap().clear();
-    Pane::arm(&rig.pane.after_paste, Interrupt::Focus(shared));
+    Pane::arm(&rig.pane.after_paste, Interrupt::BareShell);
     rig.dispatch(first).await?;
-    rig.pane.focus(shared, false).await;
+    *rig.pane.foreground.lock().unwrap() = ForegroundProcess::AgentCli;
     let second = id(172);
     rig.hub
         .session(
@@ -997,19 +1027,19 @@ async fn every_write_passes_the_guard() -> Result<()> {
         "the dispatcher's read, then one per text and Enter"
     );
 
-    let (refused, terminal) = rig.seat(182).await?;
+    let (refused, _) = rig.seat(182).await?;
     rig.pane.writes.lock().unwrap().clear();
     rig.pane.foreground_reads.store(0, Ordering::SeqCst);
-    Pane::arm(&rig.pane.on_foreground, Interrupt::Focus(terminal));
-    assert!(matches!(
+    Pane::arm(&rig.pane.on_foreground, Interrupt::MailboxRead(refused));
+    assert_eq!(
         rig.dispatch(refused).await?,
-        LiveWake::Deferred(Some(WakeMethod::Terminal), _)
-    ));
+        LiveWake::Deferred(Some(WakeMethod::Terminal), "mailbox_read")
+    );
     assert!(rig.pane.writes().is_empty());
     assert_eq!(
         rig.pane.foreground_reads.load(Ordering::SeqCst),
         1,
-        "the guard refused on focus before its own foreground read"
+        "the guard refused at final admission before its own foreground read"
     );
     Ok(())
 }
