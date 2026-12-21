@@ -30,7 +30,7 @@ use super::{
     project::{ProjectReads, ProjectResolution, ProjectSource, pin_project, resolve_project},
     receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest, prepare_delivery_receipt},
     response::complete_response,
-    rules::{HookDiscovery, capture_first_turn_discovery},
+    rules::{HookDiscovery, capture_first_turn_discovery, first_turn_listing},
 };
 use crate::{
     adapters::agy::{FORCE_CONTINUE_BUDGET, execution_num_from_fields},
@@ -620,7 +620,8 @@ async fn route_unsettled(
     {
         let context =
             capture_first_turn_discovery(&rule, project.project, ports.discovery, deadline).await?;
-        if !context.is_empty() {
+        // Queuing the listing marks the session, with or without a proxy to answer it.
+        if first_turn_listing(&rule).is_some() {
             staged_effects = staged_effects.merge(&StagedEffects {
                 session_id: Some(json!(session_id)),
                 session_variables: Some(json!({"servers_listed": true})),

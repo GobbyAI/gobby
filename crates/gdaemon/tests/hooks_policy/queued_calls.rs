@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow};
 use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::mcp::{
@@ -1167,26 +1167,6 @@ fn the_first_turn_lists_the_servers_once() -> Result<()> {
         return Err(anyhow!("one receipt, got {staged:?}"));
     };
     assert_eq!(staged.get("servers_listed"), Some(&json!(true)));
-    Ok(())
-}
-
-/// PASS at RED, where nothing is listed: a guard for GREEN. Without a list, the next turn has to
-/// ask again.
-#[test]
-fn a_turn_that_lists_no_servers_does_not_claim_it_did() -> Result<()> {
-    let hub = claude_hub()?;
-    let door = Door::build(&hub, json!({}), false)?;
-
-    let answer = door.deliver(&prompt(&hub).envelope(ENVELOPE))?;
-
-    ensure!(
-        !answer.text.contains("**Available MCP Servers:**"),
-        "{}",
-        answer.text
-    );
-    for staged in staged_variables(&hub)? {
-        assert_eq!(staged.get("servers_listed"), None, "{staged}");
-    }
     Ok(())
 }
 

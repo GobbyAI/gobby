@@ -186,8 +186,9 @@ fn prompt(
     })
 }
 
-/// R1 (RED at 5230: the door passes no registry, chain.rs mcp_registry: None). With serve's
-/// tools in the slot, the first prompt's discovery reads the served registry: the answer carries
+/// R1 (guard: the door's queued `_proxy` call reads the served registry, GREEN 5122; it failed on
+/// the 5230 r3 tip through D-5161, fixed in GREEN 5231). With serve's tools in the slot, the
+/// first prompt's discovery reads the served registry: the answer carries
 /// the synthetic server's inventory line, and the delivery's receipt stages servers_listed.
 /// Nothing settles at the door, so the stored variables do not hold it yet
 /// (recorded_corpus.rs:1211-1212).
@@ -212,7 +213,7 @@ fn the_door_lends_the_served_registry_to_first_turn_discovery() -> Result<()> {
     Ok(())
 }
 
-/// R2 (RED at 5230). Discovery's mark rides the same receipt as the pass's own effects: the
+/// R2 (guard, like R1; failed on the 5230 r3 tip through D-5161). Discovery's mark rides the same receipt as the pass's own effects: the
 /// delivery keeps one receipt, whose staged variables hold both (lead ruling 11b108cb: one
 /// receipt step per delivery, no second settle path).
 #[test]
@@ -263,8 +264,8 @@ fn a_listed_session_gets_no_discovery() -> Result<()> {
     Ok(())
 }
 
-/// R6 (RED at 5230: Rust stages the mark only when discovery returned context,
-/// ordering.rs:583-589). Python marks the first prompt even without a proxy
+/// R6 (RED at 5230: Rust staged the mark only when discovery returned context; GREEN 5231
+/// marks on queueing, ordering.rs). Python marks the first prompt even without a proxy
 /// (core.py:470-479), so with no served tools the delivery's one receipt still stages
 /// servers_listed, and no inventory reaches the agent.
 #[test]
