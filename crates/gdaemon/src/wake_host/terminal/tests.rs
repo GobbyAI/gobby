@@ -3,8 +3,11 @@
 //! every physical write (Python's events/wake.py terminal path, wake.py:235-245 for release).
 
 use std::collections::{HashMap, HashSet};
+use std::future::poll_fn;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -31,6 +34,7 @@ use gobby_terminals::write::{
 use serde_json::{Value, json};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::{Mutex, Notify};
+use tokio::task::unconstrained;
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
@@ -1386,6 +1390,197 @@ async fn an_opened_turn_withholds_the_enter() -> Result<()> {
 #[tokio::test]
 async fn an_unreadable_turn_withholds_the_enter() -> Result<()> {
     a_turn_change_before_the_enter_withholds_it(None).await
+}
+
+/// How long one stage of an overlap may take before the test names it as stalled.
+const STAGE: Duration = Duration::from_secs(10);
+
+/// Polls `fut` once and reports whether it is still waiting. Wrapped in `unconstrained`, an
+/// uncontended lock in it cannot yield for budget, so one poll runs it to its first contended
+/// wait: a release drains its holds and queues at the dispatcher's session lock, and a focus
+/// report queues at the terminal lock.
+async fn pending<F: Future + Unpin>(fut: &mut F) -> bool {
+    poll_fn(|cx| Poll::Ready(Pin::new(&mut *fut).poll(cx).is_pending())).await
+}
+
+/// Drives `fut` to its end within one bounded stage named `stage`.
+async fn stage<F: Future + Unpin>(stage: &str, fut: F) -> Result<F::Output> {
+    tokio::time::timeout(STAGE, fut)
+        .await
+        .with_context(|| format!("stalled: {stage}"))
+}
+
+/// Drives `fut` until `signal` fires, within one bounded stage named `stage`; `fut` ending
+/// first fails the stage.
+async fn until<F>(stage: &str, signal: &Notify, fut: &mut F) -> Result<()>
+where
+    F: Future + Unpin,
+    F::Output: std::fmt::Debug,
+{
+    let reached = async {
+        tokio::select! {
+            biased;
+            () = signal.notified() => Ok(()),
+            out = fut => Err(anyhow::anyhow!("{stage}: ended first with {out:?}")),
+        }
+    };
+    tokio::time::timeout(STAGE, reached)
+        .await
+        .with_context(|| format!("stalled: {stage}"))?
+}
+
+/// Withholds a wake of `session` from its focused `terminal`.
+async fn withhold(rig: &Rig, dispatcher: &LiveWakeDispatcher, session: Uuid) -> Result<()> {
+    assert_eq!(
+        rig.dispatch_with(dispatcher, session, None).await?,
+        skipped("pane_focused"),
+        "the focused pane withholds the wake"
+    );
+    Ok(())
+}
+
+/// T19: a replay withheld again keeps the pane its wake was first withheld from. A control seat
+/// shows the replay is held again: with its pane unchanged, the next release delivers once.
+/// Once the pane is replaced, the next release writes nothing; an ordinary wake then reaches
+/// the new pane.
+#[tokio::test]
+async fn a_replay_held_again_keeps_its_original_pane() -> Result<()> {
+    let rig = Rig::new().await?;
+    let dispatcher = LiveWakeDispatcher::default();
+
+    let (control, control_terminal) = rig.seat(502).await?;
+    rig.pane.focus(control_terminal, true).await;
+    withhold(&rig, &dispatcher, control).await?;
+    rig.release(&dispatcher, control_terminal).await;
+    rig.pane.focus(control_terminal, false).await;
+    rig.release(&dispatcher, control_terminal).await;
+    assert_eq!(rig.pane.writes(), wake_typed(), "control");
+    rig.pane.writes.lock().unwrap().clear();
+
+    let (session, terminal) = rig.seat(500).await?;
+    rig.pane.focus(terminal, true).await;
+    withhold(&rig, &dispatcher, session).await?;
+    // Released while the viewer still focuses the pane: the replay is withheld again.
+    rig.release(&dispatcher, terminal).await;
+    rig.pane.fire(Interrupt::ReplacePane(terminal)).await;
+    rig.pane.focus(terminal, false).await;
+    rig.release(&dispatcher, terminal).await;
+    assert!(rig.pane.writes().is_empty(), "{:?}", rig.pane.writes());
+
+    assert_eq!(
+        rig.dispatch_with(&dispatcher, session, None).await?,
+        delivered(),
+        "an ordinary wake reaches the new pane"
+    );
+    Ok(())
+}
+
+/// T20: an ordinary wake held while a release is queued keeps its own pane. A wake withheld
+/// from the old pane is released while an ordinary wake to the replaced pane holds the session
+/// lock, paused at its turn read; that wake is then withheld too. Once focus is lost, the
+/// release replays the ordinary wake into its own pane exactly once.
+#[tokio::test]
+async fn an_ordinary_wake_held_during_a_release_keeps_its_own_pane() -> Result<()> {
+    let rig = Rig::new().await?;
+    let dispatcher = LiveWakeDispatcher::default();
+    let (session, terminal) = rig.seat(510).await?;
+    rig.pane.focus(terminal, true).await;
+    withhold(&rig, &dispatcher, session).await?;
+    rig.pane.fire(Interrupt::ReplacePane(terminal)).await;
+
+    rig.pane.hold_turn.store(true, Ordering::SeqCst);
+    let mut ordinary = pin!(unconstrained(rig.dispatch_with(&dispatcher, session, None)));
+    until(
+        "the ordinary wake pauses at its turn read",
+        &rig.pane.turn_held,
+        &mut ordinary,
+    )
+    .await?;
+    let mut release = pin!(unconstrained(rig.release(&dispatcher, terminal)));
+    anyhow::ensure!(
+        pending(&mut release).await,
+        "the release drains the withheld wake and queues behind the ordinary wake"
+    );
+    rig.pane.turn_resumed.notify_one();
+    let ordinary = stage("the ordinary wake ends", &mut ordinary).await?;
+    assert_eq!(ordinary?, skipped("pane_focused"), "the ordinary wake");
+    stage("the release ends", &mut release).await?;
+    assert!(rig.pane.writes().is_empty(), "{:?}", rig.pane.writes());
+
+    rig.pane.focus(terminal, false).await;
+    rig.release(&dispatcher, terminal).await;
+    assert_eq!(
+        rig.pane.writes(),
+        wake_typed(),
+        "the ordinary wake replays into its own pane"
+    );
+    Ok(())
+}
+
+/// T21: a second release for the same terminal and session keeps its own withheld pane. An
+/// ordinary wake, paused at its turn read, is withheld again after a first release drains the
+/// original hold and queues behind it; focus loss queues behind the same terminal lock. The
+/// first replay then holds the session lock, paused at its turn read, while a second release
+/// drains the wake withheld again and queues behind it, and the pane is replaced. Neither
+/// replay writes into the new pane, as the end of the first replay leaves the second its own
+/// identity; an ordinary wake then reaches the new pane.
+#[tokio::test]
+async fn a_second_release_keeps_its_own_withheld_pane() -> Result<()> {
+    let rig = Rig::new().await?;
+    let dispatcher = LiveWakeDispatcher::default();
+    let (session, terminal) = rig.seat(520).await?;
+    rig.pane.focus(terminal, true).await;
+    withhold(&rig, &dispatcher, session).await?;
+
+    rig.pane.hold_turn.store(true, Ordering::SeqCst);
+    let mut ordinary = pin!(unconstrained(rig.dispatch_with(&dispatcher, session, None)));
+    until(
+        "the ordinary wake pauses at its turn read",
+        &rig.pane.turn_held,
+        &mut ordinary,
+    )
+    .await?;
+    // The next turn read is the first replay's.
+    rig.pane.hold_turn.store(true, Ordering::SeqCst);
+    let mut first = pin!(unconstrained(rig.release(&dispatcher, terminal)));
+    anyhow::ensure!(
+        pending(&mut first).await,
+        "the first release drains the withheld wake and queues behind the ordinary wake"
+    );
+    // A focus report takes the terminal lock the paused wake holds, so it is applied only
+    // after that wake has been withheld again.
+    let mut unfocus = pin!(unconstrained(rig.pane.focus(terminal, false)));
+    anyhow::ensure!(
+        pending(&mut unfocus).await,
+        "focus loss queues behind the ordinary wake's terminal lock"
+    );
+    rig.pane.turn_resumed.notify_one();
+    let ordinary = stage("the ordinary wake ends", &mut ordinary).await?;
+    assert_eq!(ordinary?, skipped("pane_focused"), "the ordinary wake");
+    stage("focus is lost", &mut unfocus).await?;
+    until(
+        "the first replay pauses at its turn read",
+        &rig.pane.turn_held,
+        &mut first,
+    )
+    .await?;
+    let mut second = pin!(unconstrained(rig.release(&dispatcher, terminal)));
+    anyhow::ensure!(
+        pending(&mut second).await,
+        "the second release drains the wake withheld again and queues behind the first replay"
+    );
+    rig.pane.fire(Interrupt::ReplacePane(terminal)).await;
+    rig.pane.turn_resumed.notify_one();
+    stage("the first release ends", &mut first).await?;
+    stage("the second release ends", &mut second).await?;
+    assert!(rig.pane.writes().is_empty(), "{:?}", rig.pane.writes());
+
+    assert_eq!(
+        rig.dispatch_with(&dispatcher, session, None).await?,
+        delivered(),
+        "an ordinary wake reaches the new pane"
+    );
+    Ok(())
 }
 
 /// When the restart left a session active: an hour before the test's horizon.
