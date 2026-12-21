@@ -1,4 +1,10 @@
 //! Dormant listener-side delivery for attached speech.
+//!
+//! Each verified connection holds one subscription: the session it hears, whether
+//! speech is on (off until the listener turns it on), and whether it is pinned.
+//! Focus moves an unpinned listener. A move asked for during a reply waits for
+//! that reply's terminal outcome; meanwhile the newest reply of the target
+//! session is held and becomes due once the move applies. Nothing older is kept.
 
 use std::collections::HashMap;
 
@@ -70,11 +76,18 @@ pub struct ReplyListeners {
     reply_id: String,
     listeners: Vec<Listener>,
     chunk_index: u64,
+    /// The speaker that owns this reply; replies it makes due inherit it.
+    origin: u64,
 }
 
-// RED 4805 stub: accessors only.
 impl ReplyListeners {
-    /// Whether no listener takes this reply.
+    /// Mark the speaker that owns this reply and any reply it makes due.
+    pub(crate) fn with_origin(mut self, origin: u64) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    /// Whether no listener takes this reply, so it needs no synthesis.
     pub fn is_empty(&self) -> bool {
         self.listeners.is_empty()
     }
@@ -95,7 +108,7 @@ impl ReplyListeners {
     }
 }
 
-/// RED 4805 stub: never produced.
+/// A held reply whose listener has finished moving to its session.
 pub struct DueReply {
     /// The moved listener alone.
     pub listeners: ReplyListeners,
@@ -103,58 +116,109 @@ pub struct DueReply {
     pub text: String,
 }
 
+struct Held {
+    conversation_id: String,
+    reply_id: String,
+    text: String,
+}
+
 struct Subscription {
     listener: Listener,
     session_id: String,
     pending: Option<FrameReceipt>,
+    enabled: bool,
+    pinned: bool,
+    speaking: bool,
+    moving_to: Option<String>,
+    held: Option<Held>,
 }
 
 /// Listener generations and outstanding frame receipts.
 #[derive(Default)]
 pub struct ListenerStreams {
     subscriptions: HashMap<WsConnectionId, Subscription>,
+    due: Vec<DueReply>,
     last_sequence: u64,
 }
 
 impl ListenerStreams {
-    /// Bind a verified connection to the session resolved by the admission owner.
-    /// Passing no admitted session does not create or replace a subscription.
+    /// Focus a verified connection on the session resolved by the admission owner.
+    /// Passing no admitted session changes nothing. A new subscription starts with
+    /// speech off. A pinned listener ignores focus; a speaking one moves once its
+    /// reply ends. Returns the connection's current listener.
     pub fn bind(
         &mut self,
         connection: WsConnectionId,
         admitted_session: Option<&str>,
     ) -> Option<Listener> {
         let session_id = admitted_session.filter(|id| !id.trim().is_empty())?;
-        let listener = Listener {
-            connection,
-            generation: self.next_sequence()?,
-        };
-        self.subscriptions.insert(
-            connection,
-            Subscription {
-                listener,
-                session_id: session_id.into(),
-                pending: None,
-            },
-        );
-        Some(listener)
-    }
-
-    /// Retire this generation on stop, focus loss, or disconnect.
-    pub fn retire(&mut self, listener: Listener) {
-        if self.is_current(listener) {
-            self.subscriptions.remove(&listener.connection);
+        if let Some(subscription) = self.subscriptions.get_mut(&connection) {
+            if subscription.pinned {
+                return Some(subscription.listener);
+            }
+            if subscription.speaking {
+                // A second focus change drops whatever the first one held.
+                subscription.held = None;
+                subscription.moving_to =
+                    (subscription.session_id != session_id).then(|| session_id.to_owned());
+                return Some(subscription.listener);
+            }
+            if subscription.session_id == session_id {
+                return Some(subscription.listener);
+            }
         }
+        let generation = self.next_sequence()?;
+        let subscription = self
+            .subscriptions
+            .entry(connection)
+            .or_insert_with(|| Subscription {
+                listener: Listener {
+                    connection,
+                    generation,
+                },
+                session_id: String::new(),
+                pending: None,
+                enabled: false,
+                pinned: false,
+                speaking: false,
+                moving_to: None,
+                held: None,
+            });
+        subscription.listener.generation = generation;
+        subscription.session_id = session_id.into();
+        subscription.pending = None;
+        Some(subscription.listener)
     }
 
-    /// RED 4805 stub: speech is always on; nothing changes.
-    pub fn set_enabled(&mut self, connection: WsConnectionId, _enabled: bool) -> bool {
-        self.subscriptions.contains_key(&connection)
+    /// Turn the connection's speech on or off. Off leaves any current reply at
+    /// once, applies a pending move and drops a held reply. Returns whether the
+    /// connection has a subscription.
+    pub fn set_enabled(&mut self, connection: WsConnectionId, enabled: bool) -> bool {
+        let Some(subscription) = self.subscriptions.get_mut(&connection) else {
+            return false;
+        };
+        subscription.enabled = enabled;
+        if !enabled {
+            subscription.held = None;
+            if subscription.speaking {
+                self.end(connection, true, 0);
+            }
+        }
+        true
     }
 
-    /// RED 4805 stub: pins are ignored.
-    pub fn set_pinned(&mut self, connection: WsConnectionId, _pinned: bool) -> bool {
-        self.subscriptions.contains_key(&connection)
+    /// Pin or unpin the connection to its current session. A pin drops a pending
+    /// move and its held reply. Returns whether the connection has a subscription.
+    pub fn set_pinned(&mut self, connection: WsConnectionId, pinned: bool) -> bool {
+        let Some(subscription) = self.subscriptions.get_mut(&connection) else {
+            return false;
+        };
+        subscription.pinned = pinned;
+        if pinned {
+            subscription.moving_to = None;
+            subscription.held = None;
+        }
+        true
     }
 
     /// The connection's current listener.
@@ -171,49 +235,57 @@ impl ListenerStreams {
             .map(|subscription| subscription.session_id.as_str())
     }
 
-    /// RED 4805 stub: any bound listener hears its session.
+    /// Whether a listener with speech on hears `session_id` or is moving to it.
     pub fn is_spoken(&self, session_id: &str) -> bool {
-        self.subscriptions
-            .values()
-            .any(|subscription| subscription.session_id == session_id)
+        self.subscriptions.values().any(|subscription| {
+            subscription.enabled
+                && (subscription.session_id == session_id
+                    || subscription.moving_to.as_deref() == Some(session_id))
+        })
     }
 
-    /// RED 4805 stub: ends nothing.
-    pub fn abandon(&mut self, reply: &mut ReplyListeners) {
-        reply.listeners.clear();
+    /// Retire this generation on disconnect.
+    pub fn retire(&mut self, listener: Listener) {
+        if self.is_current(listener) {
+            self.subscriptions.remove(&listener.connection);
+        }
     }
 
-    /// RED 4805 stub: nothing is held.
-    pub fn stop_session(&mut self, _session_id: &str) {}
-
-    /// RED 4805 stub: nothing is held.
-    pub fn stop_all(&mut self) {}
-
-    /// RED 4805 stub: nothing becomes due.
-    pub fn take_due(&mut self) -> Vec<DueReply> {
-        Vec::new()
-    }
-
-    /// Capture the listener set once for a reply in the admitted session.
+    /// Capture the listener set once for a reply in the admitted session. A listener
+    /// already speaking is left out. A listener moving to this session holds the
+    /// reply, replacing any older one, until its move applies.
     pub fn begin_reply(
         &mut self,
         session_id: &str,
         conversation_id: &str,
         reply_id: &str,
-        _text: &str,
+        text: &str,
     ) -> ReplyListeners {
-        let listeners = self
-            .subscriptions
-            .values()
-            .filter(|subscription| subscription.session_id == session_id)
-            .map(|subscription| subscription.listener)
-            .collect();
+        let mut listeners = Vec::new();
+        for subscription in self.subscriptions.values_mut() {
+            if !subscription.enabled {
+                continue;
+            }
+            if subscription.speaking {
+                if subscription.moving_to.as_deref() == Some(session_id) {
+                    subscription.held = Some(Held {
+                        conversation_id: conversation_id.into(),
+                        reply_id: reply_id.into(),
+                        text: text.into(),
+                    });
+                }
+            } else if subscription.session_id == session_id {
+                subscription.speaking = true;
+                listeners.push(subscription.listener);
+            }
+        }
         ReplyListeners {
             session_id: session_id.into(),
             conversation_id: conversation_id.into(),
             reply_id: reply_id.into(),
             listeners,
             chunk_index: 0,
+            origin: 0,
         }
     }
 
@@ -223,7 +295,7 @@ impl ListenerStreams {
         reply: &mut ReplyListeners,
         sample_rate: u32,
         pcm: &[u8],
-        wire: &mut impl ListenerWire,
+        wire: &mut (impl ListenerWire + ?Sized),
     ) {
         if reply.listeners.is_empty() {
             return;
@@ -232,6 +304,7 @@ impl ListenerStreams {
             self.finish(reply, ListenerOutcome::Failed, wire);
             return;
         };
+        let mut left = Vec::new();
         reply.listeners.retain(|&listener| {
             let Some(subscription) = self.subscriptions.get_mut(&listener.connection) else {
                 return false;
@@ -263,10 +336,15 @@ impl ListenerStreams {
                 }
                 ListenerOutcome::Failed
             };
-            self.retire(listener);
-            wire.finish(listener, &reply.reply_id, outcome);
+            left.push((listener, outcome));
             false
         });
+        for (listener, outcome) in left {
+            // The listener leaves this reply only; a new generation rejects late
+            // receipts and keeps its speech, pin and pending move.
+            self.end(listener.connection, true, reply.origin);
+            wire.finish(listener, &reply.reply_id, outcome);
+        }
         reply.chunk_index += 1;
     }
 
@@ -286,17 +364,115 @@ impl ListenerStreams {
         }
     }
 
-    /// End the reply once for each remaining listener.
+    /// End the reply once for each remaining listener and apply pending moves.
     pub fn finish(
         &mut self,
         reply: &mut ReplyListeners,
         outcome: ListenerOutcome,
-        wire: &mut impl ListenerWire,
+        wire: &mut (impl ListenerWire + ?Sized),
     ) {
-        for listener in reply.listeners.drain(..) {
+        for listener in std::mem::take(&mut reply.listeners) {
             if self.is_current(listener) {
                 wire.finish(listener, &reply.reply_id, outcome);
+                self.end(listener.connection, false, reply.origin);
             }
+        }
+    }
+
+    /// End a reply whose speech was dropped, without a terminal frame.
+    pub fn abandon(&mut self, reply: &mut ReplyListeners) {
+        for listener in std::mem::take(&mut reply.listeners) {
+            if self.is_current(listener) {
+                self.end(listener.connection, false, reply.origin);
+            }
+        }
+    }
+
+    /// Drop every reply held or due for a session whose speech was stopped or
+    /// released. Its listeners leave the dropped replies and keep their settings.
+    pub fn stop_session(&mut self, session_id: &str) {
+        self.drop_held(Some(session_id));
+    }
+
+    /// Drop every held and due reply, as when Voice deactivates.
+    pub fn stop_all(&mut self) {
+        self.drop_held(None);
+    }
+
+    fn drop_held(&mut self, session_id: Option<&str>) {
+        let dropped = |target: &str| session_id.is_none_or(|session_id| session_id == target);
+        for subscription in self.subscriptions.values_mut() {
+            if subscription.moving_to.as_deref().is_some_and(dropped) {
+                subscription.held = None;
+            }
+        }
+        let (mut gone, kept) = std::mem::take(&mut self.due)
+            .into_iter()
+            .partition::<Vec<_>, _>(|due| dropped(&due.listeners.session_id));
+        self.due = kept;
+        for due in &mut gone {
+            self.abandon(&mut due.listeners);
+        }
+    }
+
+    /// Hand out held replies whose listeners finished moving, each once.
+    pub fn take_due(&mut self) -> Vec<DueReply> {
+        self.take_due_where(|_| true)
+    }
+
+    /// Hand out, each once, the due replies made by one speaker's replies.
+    pub(crate) fn take_due_from(&mut self, origin: u64) -> Vec<DueReply> {
+        self.take_due_where(|due| due.listeners.origin == origin)
+    }
+
+    fn take_due_where(&mut self, mine: impl Fn(&DueReply) -> bool) -> Vec<DueReply> {
+        let (mut taken, kept) = std::mem::take(&mut self.due)
+            .into_iter()
+            .partition::<Vec<_>, _>(|due| mine(due));
+        self.due = kept;
+        taken.retain(|due| due.listeners.listeners.iter().any(|&l| self.is_current(l)));
+        taken
+    }
+
+    /// The listener leaves its reply. A move or `renew` takes a new generation,
+    /// which retires any pair still in flight; a held reply then becomes due,
+    /// owned by the reply's speaker (`origin`).
+    fn end(&mut self, connection: WsConnectionId, renew: bool, origin: u64) {
+        let renew = renew
+            || self
+                .subscriptions
+                .get(&connection)
+                .is_some_and(|subscription| subscription.moving_to.is_some());
+        let generation = if renew { self.next_sequence() } else { None };
+        let Some(subscription) = self.subscriptions.get_mut(&connection) else {
+            return;
+        };
+        subscription.speaking = false;
+        if renew {
+            let Some(generation) = generation else {
+                self.subscriptions.remove(&connection);
+                return;
+            };
+            subscription.listener.generation = generation;
+            subscription.pending = None;
+        }
+        let Some(session_id) = subscription.moving_to.take() else {
+            return;
+        };
+        subscription.session_id.clone_from(&session_id);
+        if let Some(held) = subscription.held.take() {
+            subscription.speaking = true;
+            self.due.push(DueReply {
+                listeners: ReplyListeners {
+                    session_id,
+                    conversation_id: held.conversation_id,
+                    reply_id: held.reply_id,
+                    listeners: vec![subscription.listener],
+                    chunk_index: 0,
+                    origin,
+                },
+                text: held.text,
+            });
         }
     }
 

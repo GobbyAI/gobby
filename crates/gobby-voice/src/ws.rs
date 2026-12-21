@@ -23,12 +23,14 @@ const NO_AUDIO: &str = "No audio data provided";
 const STT_FAILED: &str = "Speech-to-text failed";
 const STT_TIMED_OUT: &str = "Speech-to-text timed out";
 
-static CLAIMS: [WsClaim; 5] = [
+static CLAIMS: [WsClaim; 6] = [
     claim("voice_audio"),
     claim("voice_mode_toggle"),
     claim("voice_status_request"),
     claim("voice_prepare"),
     claim("tts_stop"),
+    // Not in Python: pins this connection's speech to the session it hears.
+    claim("tts_pin"),
 ];
 
 const fn claim(message_type: &'static str) -> WsClaim {
@@ -202,22 +204,40 @@ impl VoiceWs {
                 let want_stt = frame.get("stt_enabled").and_then(Value::as_bool);
                 let want_tts = frame.get("tts_enabled").and_then(Value::as_bool);
                 if want_tts == Some(true) {
-                    self.attached.set_mode(&target.session_id, true);
+                    self.attached
+                        .set_speech(connection.id, &target.session_id, true)
+                        .await;
                 }
                 self.host.prepare(want_stt, want_tts);
                 ("preparing", want_stt, want_tts)
+            }
+            "tts_pin" => {
+                let pinned = frame
+                    .get("pinned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.attached.set_pinned(connection.id, pinned);
+                return Ok(());
             }
             "voice_mode_toggle" => {
                 let enabled = frame
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                self.attached
+                    .set_speech(connection.id, &target.session_id, enabled)
+                    .await;
                 if enabled {
-                    self.attached.set_mode(&target.session_id, true);
                     self.host.prepare(Some(false), Some(true));
                 } else {
-                    self.attached.disable(&target.session_id).await;
-                    self.speech_idle(&target).await;
+                    // Speech off is this connection's alone; the others keep
+                    // listening, so only it hears idle (named difference).
+                    let idle = json!({
+                        "type": "tts_status",
+                        "conversation_id": target.conversation_id,
+                        "status": "idle",
+                    });
+                    send(connection, idle).await?;
                 }
                 let status = if enabled {
                     "voice_mode_on"
@@ -398,11 +418,12 @@ impl WsLifecyclePort for VoiceWs {
         _reason: WsDisconnectReason,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
+            // Only this connection's listener leaves; a session that lost its last
+            // listener has its speech retired first.
             if !matches!(connection.caller, Caller::BrowserConfined(_))
-                // RED 4805 stub: the base release, keyed by the new disconnect.
-                && let Some(session) = self.attached.disconnect(connection.id).await
+                && self.attached.disconnect(connection.id).await.is_some()
             {
-                self.release_session(&session).await;
+                self.host.unload_if_idle();
             }
             Ok(())
         })
