@@ -199,3 +199,105 @@ fn thread_exchange_returns_the_client_contract_only_for_the_verified_worker() ->
             Ok(())
         })
 }
+
+/// A pool over `database` for one exchange row.
+fn pool_over(database: &RunDatabase) -> anyhow::Result<Pool> {
+    Ok(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-codex-thread-door-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?)
+}
+
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
+/// A body over the exchange's bound that records whether anything polled it.
+fn watched_body(polled: &Arc<std::sync::atomic::AtomicBool>) -> Body {
+    let polled = Arc::clone(polled);
+    Body::from_stream(futures_util::stream::once(async move {
+        polled.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok::<_, std::convert::Infallible>(bytes::Bytes::from(vec![
+            b' ';
+            crate::auth_family::body::AUTH_JSON_BODY_LIMIT
+                + 1
+        ]))
+    }))
+}
+
+#[test]
+fn the_door_returns_the_contract_for_the_verified_worker() -> anyhow::Result<()> {
+    let database = database()?;
+    let home = tempfile::tempdir()?;
+    write_capability_signing_key(home.path(), &[42; 32])?;
+    let key = read_capability_signing_key(home.path())?;
+    let pool = Arc::new(pool_over(&database)?);
+    let port = ThreadCredentialDoor::new(pool, HUB.into(), home.path().to_path_buf()).port();
+    runtime()?.block_on(async {
+        assert_unbound(port.exchange(request(None)?).await).await?;
+        let response = port.exchange(request(Some(WORKER_START))?).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the bound door mints for the verified worker"
+        );
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4_096).await?)?;
+        assert_eq!(body["success"], true);
+        assert_eq!(body["session_id"], SESSION);
+        assert_eq!(body["project_id"], PROJECT);
+        let token = body["token"].as_str().context("token missing")?;
+        let claims = classify_agent_token(token, Some(&key), chrono::Utc::now().timestamp())
+            .map_err(|_| anyhow::anyhow!("session credential failed verification"))?;
+        assert_eq!(claims.kind.as_deref(), Some(SESSION_TOKEN_KIND));
+        assert_eq!(claims.session_id, SESSION);
+        assert_eq!(claims.project_id, PROJECT);
+        assert_eq!(claims.machine_id, HUB);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_oversized_body_is_refused_before_minting() -> anyhow::Result<()> {
+    let database = database()?;
+    let home = tempfile::tempdir()?;
+    write_capability_signing_key(home.path(), &[42; 32])?;
+    let key = read_capability_signing_key(home.path())?;
+    let pool = pool_over(&database)?;
+    let limit = crate::auth_family::body::AUTH_JSON_BODY_LIMIT;
+    runtime()?.block_on(async {
+        let mut oversized = request(Some(WORKER_START))?;
+        let padded = json!({"thread_id": THREAD, "padding": "x".repeat(limit)});
+        *oversized.body_mut() = Body::from(padded.to_string());
+        assert_unbound(exchange(&pool, HUB, Some(&key), oversized).await).await?;
+
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut selected = request(Some(WORKER_START))?;
+        selected
+            .headers_mut()
+            .insert("x-gobby-session-id", SESSION.parse()?);
+        *selected.body_mut() = watched_body(&polled);
+        assert_unbound(exchange(&pool, HUB, Some(&key), selected).await).await?;
+
+        let unadmitted = Request::builder()
+            .method(Method::POST)
+            .uri(CODEX_THREAD_CREDENTIAL_PATH)
+            .body(watched_body(&polled))?;
+        assert_unbound(exchange(&pool, HUB, Some(&key), unadmitted).await).await?;
+
+        let mut keyless = request(Some(WORKER_START))?;
+        *keyless.body_mut() = watched_body(&polled);
+        assert_unbound(exchange(&pool, HUB, None, keyless).await).await?;
+
+        assert!(
+            !polled.load(std::sync::atomic::Ordering::SeqCst),
+            "header, admission and key refusals run before any body read"
+        );
+        Ok(())
+    })
+}

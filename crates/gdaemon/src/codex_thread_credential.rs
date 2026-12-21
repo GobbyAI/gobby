@@ -1,5 +1,7 @@
 //! Dormant credential settlement and exchange for a kernel-attested hook owner.
 
+use std::{path::PathBuf, sync::Arc};
+
 use axum::{
     Json,
     body::{Body, to_bytes},
@@ -26,6 +28,7 @@ use gobby_ingress::sessions::{
     coordinator::StartupKey,
     credential_settlement::CredentialSettlement,
 };
+use gobby_ingress::{ExchangeThreadCredential, ThreadCredentialExchange};
 use gobby_workflows::event::SessionSource;
 use hmac::{Hmac, Mac as _};
 use serde::Serialize;
@@ -64,6 +67,34 @@ pub async fn exchange(
         "project_id": credential.project_id,
     }))
     .into_response()
+}
+
+/// The daemon's exchange, bound into the hooks family's context as its
+/// [`ThreadCredentialExchange`] port.
+pub struct ThreadCredentialDoor {
+    pool: Arc<Pool>,
+    hub: String,
+    home: PathBuf,
+}
+
+impl ThreadCredentialDoor {
+    /// The exchange over `pool` for hub `hub`, reading the signing key under `home`.
+    pub fn new(pool: Arc<Pool>, hub: String, home: PathBuf) -> Self {
+        Self { pool, hub, home }
+    }
+
+    /// This door as the hooks family's port.
+    pub fn port(self) -> ThreadCredentialExchange {
+        ThreadCredentialExchange::new(Arc::new(self))
+    }
+}
+
+impl ExchangeThreadCredential for ThreadCredentialDoor {
+    fn exchange(&self, request: Request<Body>) -> BoxFut<'_, Response> {
+        // RED 5371 stub: no signing key is read from `home` yet, so every request is refused.
+        let _ = &self.home;
+        Box::pin(exchange(&self.pool, &self.hub, None, request))
+    }
 }
 
 async fn exchange_bound(
