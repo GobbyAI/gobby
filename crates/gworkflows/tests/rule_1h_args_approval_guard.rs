@@ -11,6 +11,7 @@ const HELPER: &str = "approval_command_word_expansion";
 const CASES: &str = include_str!("fixtures/rule_1h_approval_guard.json");
 const STANDING: &str = include_str!("fixtures/rule_1h_approval_guard_exported.json");
 const KNOWN_BAD: &str = include_str!("../../../tests/contracts/rules_known_bad.json");
+const ENV_ASSIGNMENTS: &str = include_str!("fixtures/approval_env_assignments.json");
 
 #[derive(Deserialize)]
 struct Case {
@@ -67,7 +68,8 @@ fn condition() -> Condition {
         .expect("registered helper prepares")
 }
 
-async fn assert_answers(fixture: &str) {
+/// The cases of `fixture` the helper answers wrongly, each described.
+async fn wrong_answers(fixture: &str) -> Vec<String> {
     let cases: Vec<Case> = serde_json::from_str(fixture).expect("guard cases parse");
     assert!(!cases.is_empty());
     let condition = condition();
@@ -82,20 +84,21 @@ async fn assert_answers(fixture: &str) {
             ));
         }
     }
-    let (failed, total) = (failures.len(), cases.len());
-    assert!(failures.is_empty(), "{failed} of {total}: {failures:#?}");
+    failures
 }
 
 #[tokio::test]
 async fn approval_guard_answers_as_python_does() {
-    assert_answers(CASES).await;
+    let failures = wrong_answers(CASES).await;
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// A setting that an earlier command leaves standing gets the answer Python gives the same
 /// setting written before the Git command.
 #[tokio::test]
 async fn approval_guard_reads_standing_git_settings() {
-    assert_answers(STANDING).await;
+    let failures = wrong_answers(STANDING).await;
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// Python reads these word forms and answers false for each. Rust does not read them, so it
@@ -141,6 +144,32 @@ async fn approval_guard_reads_data_flow_scripts() {
     ] {
         assert_eq!(answer(&condition, command).await, Ok(refused), "{command}");
     }
+}
+
+#[derive(Deserialize)]
+struct Row {
+    source: String,
+    command: String,
+    refused: bool,
+}
+
+/// An env operand with a literal `NAME=` prefix is an assignment that env never runs, so
+/// only the commands env goes on to run can refuse. The Python guard answers each row the
+/// same way (`tests/workflows/test_approval_brace_guard.py`).
+#[tokio::test]
+async fn approval_guard_reads_env_assignments_as_values() {
+    let rows: Vec<Row> = serde_json::from_str(ENV_ASSIGNMENTS).expect("env rows parse");
+    assert!(!rows.is_empty());
+    let condition = condition();
+    let mut failures = Vec::new();
+    for row in &rows {
+        let actual = answer(&condition, &row.command).await;
+        if actual != Ok(row.refused) {
+            let (source, expected) = (&row.source, row.refused);
+            failures.push(format!("{source}: expected {expected}, got {actual:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]
