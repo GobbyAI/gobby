@@ -57,7 +57,7 @@ fn no_fingerprint(_pid: u32) -> Option<u64> {
 }
 
 struct Hub {
-    _database: RunDatabase,
+    database: RunDatabase,
     _home: tempfile::TempDir,
     pool: Arc<Pool>,
     home: std::path::PathBuf,
@@ -117,7 +117,7 @@ async fn hub() -> Result<Hub> {
     let hub = Hub {
         home: home.path().to_path_buf(),
         _home: home,
-        _database: database,
+        database,
         pool,
     };
     lifecycle(
@@ -146,8 +146,14 @@ async fn lifecycle(hub: &Hub, turn_lifecycle: serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+/// Runs a case's statements as the run database's owner. A pool connection takes the daemon's
+/// runtime role, which owns no table, so a case's DDL would be refused there.
 async fn sql(hub: &Hub, statements: &str) -> Result<()> {
-    Ok(hub.pool.get().await?.batch_execute(statements).await?)
+    let (url, statements) = (hub.database.url().to_owned(), statements.to_owned());
+    tokio::task::spawn_blocking(move || {
+        Ok(connect_readwrite_without_grant(&url)?.batch_execute(&statements)?)
+    })
+    .await?
 }
 
 /// What the completion fake was asked to complete. The scope is kept as its machine and
