@@ -306,6 +306,43 @@ fn stage_gates_match_python_in_order() -> Result<()> {
 }
 
 #[test]
+fn agy_compact_requires_native_interactive_support() -> Result<()> {
+    with_session("active", async |pool| {
+        let hosted = Hosts::default();
+        let without_terminal = Hosts {
+            target_missing: true,
+            ..Hosts::default()
+        };
+        let without_observer = Hosts {
+            interrupt_error: true,
+            ..Hosts::default()
+        };
+
+        for (session_type, host) in [
+            ("terminal", &without_terminal),
+            ("terminal", &without_observer),
+            ("headless", &hosted),
+        ] {
+            shape(&pool, session_type, "active", "agy").await?;
+            let before = snapshot(&pool).await?;
+            let result = stage(&pool, Some(SESSION), payload(), host).await;
+            assert_eq!(result["compacted"], false, "{session_type}: {result}");
+            assert_eq!(snapshot(&pool).await?, before);
+        }
+
+        shape(&pool, "terminal", "active", "agy").await?;
+        let staged = stage(&pool, Some(SESSION), payload(), &hosted).await;
+        assert_eq!(staged["command"], "/compact", "{staged}");
+        assert_eq!(staged["delivery_pending"], true);
+        assert_eq!(staged["cli"], "agy");
+        let retry = stage(&pool, Some(SESSION), payload(), &hosted).await;
+        assert_eq!(retry["reused_attempt"], true);
+        assert_eq!(retry["attempt_id"], staged["attempt_id"]);
+        Ok(())
+    })
+}
+
+#[test]
 fn staging_refuses_during_both_stop_guards() -> Result<()> {
     with_session("active", async |pool| {
         let before = snapshot(&pool).await?;
