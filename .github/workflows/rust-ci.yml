@@ -235,8 +235,12 @@ jobs:
     name: PostgreSQL-backed Rust tests
     runs-on: ubuntu-latest
     env:
+      # Every database-backed gcore and gcode test reads DATABASE_URL through the
+      # gtest-support hub guard (gobby_test user and database), and gcode's
+      # build.rs compiles its gcode_postgres_tests modules only when it is set.
+      # The service container below creates that identity before any test step.
+      DATABASE_URL: postgresql://gobby_test:gobby_test@127.0.0.1:15432/gobby_test
       GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:15432/gobby
-      # gcode reads only this DSN; the fixture creates a version + root-hash cohort in the gobby_gcode_test namespace.
       GCODE_POSTGRES_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:15432/gobby_gcode_test
     steps:
       - name: Set isolated Gobby home
@@ -331,11 +335,8 @@ jobs:
           cargo test -p gobby-core --features postgres --lib schema:: -- --test-threads=1
           cargo test -p gobby-core --features postgres --test schema_contract -- --test-threads=1
 
-      # The freshness test reads only DATABASE_URL, through the hub guard, and
-      # never skips: it needs the isolated test-hub identity created above.
+      # The freshness test never skips: it needs the job's DATABASE_URL.
       - name: Test gcore catalog freshness
-        env:
-          DATABASE_URL: postgresql://gobby_test:gobby_test@127.0.0.1:15432/gobby_test
         run: cargo test -p gobby-core --features postgres --test catalog_manifest_freshness -- --test-threads=1
 
       # Runs after the schema tests, whose baseline apply creates the
@@ -346,7 +347,7 @@ jobs:
           GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:15432/gobby_pool_test
         run: cargo nextest run --profile ci -p gobby-core --features postgres-pool -E 'test(postgres_pool)'
 
-      # The DSN enables every gcode_postgres_tests module at build time.
+      # The job's DATABASE_URL enables every gcode_postgres_tests module at build time.
       # Run all tests so new DB modules need no name-based CI allowlist, and
       # serialize nextest processes because they share one test database.
       - name: Test all gcode suites with PostgreSQL

@@ -2,8 +2,7 @@
 //! resolves to Native, the admitted dispatcher its hook envelopes run through, and the
 //! shutdown order of the rule passes' allow audit and the drain.
 //!
-//! Dormant: nothing constructs it, registers the drain for `RecoverySlot::HookInboxDrain` or
-//! binds the dispatcher to the hook dispatch composition until the flip.
+//! The hooks switch owns startup recovery registration.
 
 use crate::{
     front_door::hook_runtime::{allow_audit::AllowAuditCounts, policy::RulePasses},
@@ -23,7 +22,7 @@ use uuid::Uuid;
 /// both down: the allow audit drains before the drain stops.
 pub struct HookFlipLifecycle {
     passes: RulePasses,
-    drain: Option<HubInboxDrain>,
+    drain: Option<Arc<HubInboxDrain>>,
 }
 
 impl HookFlipLifecycle {
@@ -34,7 +33,7 @@ impl HookFlipLifecycle {
         passes: RulePasses,
         drain: impl FnOnce() -> HubInboxDrain,
     ) -> Self {
-        let drain = (backend == RouteBackend::Native).then(drain);
+        let drain = (backend == RouteBackend::Native).then(|| Arc::new(drain()));
         Self { passes, drain }
     }
 
@@ -43,7 +42,11 @@ impl HookFlipLifecycle {
     }
 
     pub fn drain(&self) -> Option<&HubInboxDrain> {
-        self.drain.as_ref()
+        self.drain.as_deref()
+    }
+
+    pub(crate) fn shared_drain(&self) -> Option<Arc<HubInboxDrain>> {
+        self.drain.clone()
     }
 
     /// Drains the allow audit within its own deadline, then stops the drain within `timeout`:

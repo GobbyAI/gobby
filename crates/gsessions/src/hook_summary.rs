@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::family::SessionServices;
 use crate::hook_rows::HookMutationScope;
-use crate::summaries::{SESSION_CHANGED, SummaryDeps};
+use crate::summaries::{SESSION_CHANGED, SummaryDeps, run_core};
 use crate::transcript_store::literal_row;
 
 /// What a hook's summary request did.
@@ -42,6 +42,24 @@ impl SessionServices {
         session_id: Uuid,
         scope: HookMutationScope,
     ) -> HookSummaryOutcome {
+        self.hook_summary(session_id, scope, false).await
+    }
+
+    /// Generate a hook summary within the caller's future, without starting a shared flight.
+    pub async fn generate_owned_hook_summary(
+        &self,
+        session_id: Uuid,
+        scope: HookMutationScope,
+    ) -> HookSummaryOutcome {
+        self.hook_summary(session_id, scope, true).await
+    }
+
+    async fn hook_summary(
+        &self,
+        session_id: Uuid,
+        scope: HookMutationScope,
+        owned: bool,
+    ) -> HookSummaryOutcome {
         let session = match literal_row(self.pool(), session_id).await {
             Ok(Some(session)) => session,
             Ok(None) => return HookSummaryOutcome::Refused,
@@ -61,12 +79,15 @@ impl SessionServices {
             sink: self.sink(),
             persist: true,
         };
-        let join = self.summary_join();
-        let Ok(core) = self
-            .summary_flights()
-            .generate(deps, session, join.as_deref())
-            .await
-        else {
+        let generated = if owned {
+            run_core(&deps, &session).await
+        } else {
+            let join = self.summary_join();
+            self.summary_flights()
+                .generate(deps, session, join.as_deref())
+                .await
+        };
+        let Ok(core) = generated else {
             return HookSummaryOutcome::Failed;
         };
         let changed = core.result.get("generation_error").and_then(Value::as_str);

@@ -81,10 +81,15 @@ impl AgentHostServices for HubAgentHost {
         &'a self,
         binding: WakeBinding<'a>,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
-        let answer = self.summaries.schedule(CompactionTarget {
+        let target = CompactionTarget {
             id: binding.session,
             scope: binding.scope,
-        });
-        Box::pin(async { answer })
+        };
+        if crate::front_door::hook_execution::replay::detached_replay() {
+            self.summaries.generate_owned(target)
+        } else {
+            let answer = self.summaries.schedule(target);
+            Box::pin(async { answer })
+        }
     }
 }

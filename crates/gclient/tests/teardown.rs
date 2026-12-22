@@ -18,6 +18,7 @@ use gobby_client::teardown::{
 };
 #[cfg(unix)]
 use gobby_client::ui::Chrome;
+#[cfg(unix)]
 use gobby_client::Workspace;
 #[cfg(unix)]
 use gobby_terminal::input::TerminalKey;
@@ -34,8 +35,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use tokio::sync::mpsc;
 #[cfg(unix)]
-use tokio::time::timeout_at;
-use tokio::time::{timeout, Duration, Instant};
+use tokio::time::{timeout, timeout_at};
+use tokio::time::{Duration, Instant};
 #[cfg(unix)]
 use tracing::instrument::WithSubscriber;
 #[cfg(unix)]
