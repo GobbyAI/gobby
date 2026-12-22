@@ -26,9 +26,10 @@ use gobby_client::daemon::{
     SourceStatus, SpawnOutcome, SpawnRequest, SubscribeSnapshot, TerminalRow, WorkspaceOp,
     WorktreeRow, WsMessage, WsReply, BROADCAST_CAPACITY, REQUEST_DEADLINE,
 };
+#[cfg(unix)]
+use gobby_client::frame_source::{AttachLocator, UnixSocketFrameSource};
 use gobby_client::frame_source::{
-    AttachLocator, FrameDelivery, FrameError, PaneFrameSource, ScriptedFrameSource, Transport,
-    UnixSocketFrameSource,
+    FrameDelivery, FrameError, PaneFrameSource, ScriptedFrameSource, Transport,
 };
 use gobby_client::key_input::KeyInput;
 use gobby_client::prefs::{prefs_path, save_prefs};
@@ -51,16 +52,20 @@ use gobby_client::ui::status::{Toast, ToastKind};
 use gobby_client::ui::{render_workspace, Chrome, WorkspaceView};
 use gobby_client::Workspace;
 use gobby_terminal::input::TerminalKey;
+#[cfg(unix)]
+use gobby_terminal::protocol::{read_message_async, write_message_async, MAX_FRAME_SIZE};
 use gobby_terminal::protocol::{
-    read_message_async, write_message, write_message_async, CellData, ClientMessage, FrameData,
-    PaneModes, ServerMessage, MAX_FRAME_SIZE,
+    write_message, CellData, ClientMessage, FrameData, PaneModes, ServerMessage,
 };
 use gobby_terminal::raw_input::{parse_raw_input_bytes, RawInputEvent};
-use mock_daemon::{live_workspace_on_direct_host, DirectHost, MockDaemon};
+use mock_daemon::MockDaemon;
+#[cfg(unix)]
+use mock_daemon::{live_workspace_on_direct_host, DirectHost};
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
 use serde_json::{json, Value};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{timeout, Instant};
@@ -991,6 +996,12 @@ async fn input_encoder_covers_named_keys() {
     );
     assert_eq!(kitty.as_deref(), Some(b"\x1b[15;5~".as_slice()));
 
+    #[cfg(unix)]
+    assert_live_named_key_encoding().await;
+}
+
+#[cfg(unix)]
+async fn assert_live_named_key_encoding() {
     let mock = MockDaemon::start("local-token").await;
     let host = mock_daemon::DirectHost::start("epoch-1").await;
     mock.seed_workspace("project-1", &[(&["terminal-input"], "terminal-input")]);
@@ -1490,6 +1501,7 @@ async fn a_project_less_explicit_shell_uses_the_launch_directory() {
     mock.shutdown().await;
 }
 
+#[cfg(unix)]
 fn native_input_texts(host: &mock_daemon::DirectHost) -> Vec<String> {
     host.drain()
         .into_iter()
@@ -1506,6 +1518,7 @@ fn native_input_texts(host: &mock_daemon::DirectHost) -> Vec<String> {
 /// Keys and a paste typed into a native pane are written in the order they were
 /// typed. Nothing is dropped, and nothing announces a control-acquiring mode:
 /// the pane is writable from the moment it is attached (#22573).
+#[cfg(unix)]
 #[tokio::test]
 async fn keys_and_a_paste_flush_in_typed_order() {
     let mock = MockDaemon::start("local-token").await;
@@ -2083,6 +2096,7 @@ async fn fallback_recovery_clears_its_flight_after_the_detach_deadline() {
     mock.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_late_detach_reply_retries_direct_without_reconnecting() {
     let mock = MockDaemon::start("local-token").await;
@@ -2164,6 +2178,7 @@ async fn a_late_detach_reply_retries_direct_without_reconnecting() {
 
 #[tokio::test]
 async fn live_resize_propagates_geometry_by_policy() {
+    #[cfg(unix)]
     {
         let mock = MockDaemon::start("local-token").await;
         mock.use_unique_attachment_ids();
@@ -2436,6 +2451,7 @@ async fn live_resize_propagates_geometry_by_policy() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn direct_pane_keys_reach_the_host_not_the_daemon() {
     let mock = MockDaemon::start("local-token").await;
@@ -3531,6 +3547,7 @@ async fn detach_reply_errors_retry_panes_without_reconnecting() {
     mock.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn daemon_loss_keeps_a_native_pane_writable_until_recovery() {
     let mock = MockDaemon::start("local-token").await;
@@ -4375,6 +4392,7 @@ async fn bare_navigation_keys_reach_a_focused_terminal() {
 /// right-click passes through with the configured modifier held, hidden from
 /// the app, or with the pane's own flag, and stays gclient's otherwise; a
 /// shifted press selects instead of reporting.
+#[cfg(unix)]
 #[tokio::test]
 async fn mouse_forwarding_follows_pane_modes_and_passthrough() {
     let mock = MockDaemon::start("local-token").await;
@@ -5957,6 +5975,7 @@ async fn moving_pane_to_new_tab_keeps_its_process_and_closes_placeholder() {
     mock.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn keyboard_tab_reorder_persists_and_stops_at_edges() {
     async fn wait_for_order(frames: &mut watch::Receiver<String>, first: &str, second: &str) {
@@ -6618,6 +6637,7 @@ async fn settings_toggle_switches_mouse_capture_and_saves_prefs() {
 /// 5.1.2: right-clicks open the pane, tab and empty-chrome menus; hover and
 /// keys move the selection; enter and a left click activate; a press outside
 /// closes the menu without reaching what it landed on.
+#[cfg(unix)]
 #[tokio::test]
 async fn context_menu_dispatches_items_and_closes_outside() {
     const SPAWNED: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -12934,6 +12954,7 @@ async fn a_relist_older_than_a_pane_opened_here_does_not_reap_it() {
 /// R6 F2: a re-attach without a reconnect retires the pane's writer. Keys
 /// still queued for the old attachment are reported unsent and never go out
 /// under it; the next key goes out under the new one.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_host_recovery_never_replays_typed_writes() {
     let mock = MockDaemon::start("local-token").await;
@@ -12997,6 +13018,7 @@ async fn native_host_recovery_never_replays_typed_writes() {
 /// A key typed while a lag re-attach still waits on its attach reply is the
 /// pane's ask for control: it lands under the new attachment once that is
 /// installed, after a takeover take, instead of being dropped (#23559).
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_and_paste_typed_while_the_native_host_recovers_arrive_once_in_order() {
     let mock = MockDaemon::start("local-token").await;

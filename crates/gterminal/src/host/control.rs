@@ -15,7 +15,7 @@ use super::events::EventReceiver;
 use super::ledger::{fingerprint_json, LedgerDecision, OperationLedger};
 use super::state::HostState;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub(super) use crate::protocol::CONTROL_PROTOCOL_VERSION as PROTOCOL_VERSION;
 /// Additive features a client may use only when the hello lists them.
 /// `terminal_theme`: frame streams accept `ClientMessage::SetTerminalTheme`,
 /// and `spawn` accepts a `terminal_theme` field.

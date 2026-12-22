@@ -18,12 +18,15 @@ use super::mock_daemon;
 #[path = "loop_liveness/lifecycle.rs"]
 mod lifecycle;
 
+#[cfg(unix)]
 #[path = "loop_liveness/projects.rs"]
 mod projects;
 
+#[cfg(unix)]
 #[path = "loop_liveness/writer_leases.rs"]
 mod writer_leases;
 
+#[cfg(unix)]
 #[path = "loop_liveness/scheduling.rs"]
 mod scheduling;
 
@@ -35,6 +38,7 @@ use super::draw;
 use draw::DrawRecorder;
 
 use std::io;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,12 +56,15 @@ use gobby_client::ui::hit::{hit_test, Hit};
 use gobby_client::ui::Chrome;
 use gobby_client::Workspace;
 use gobby_terminal::input::TerminalKey;
+#[cfg(unix)]
 use gobby_terminal::protocol::{
-    read_message_async, write_message, write_message_async, CellData, ClientMessage, FrameData,
-    PaneModes, ServerMessage, MAX_FRAME_SIZE,
+    read_message_async, write_message_async, ClientMessage, MAX_FRAME_SIZE,
 };
+use gobby_terminal::protocol::{write_message, CellData, FrameData, PaneModes, ServerMessage};
 use gobby_terminal::raw_input::RawInputEvent;
-use mock_daemon::{live_workspace_on_direct_host, DirectHost, MockDaemon};
+use mock_daemon::MockDaemon;
+#[cfg(unix)]
+use mock_daemon::{live_workspace_on_direct_host, DirectHost};
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
@@ -152,11 +159,15 @@ fn written(mock: &MockDaemon, terminal_id: &str) -> Vec<String> {
         .collect()
 }
 
-fn input_receipts(
-    hosts: &std::collections::HashMap<String, Arc<mock_daemon::DirectHost>>,
-    mock: &MockDaemon,
-    terminal_id: &str,
-) -> Vec<String> {
+#[cfg(unix)]
+type NativeHosts = std::collections::HashMap<String, Arc<DirectHost>>;
+#[cfg(windows)]
+type NativeHosts = std::collections::HashMap<String, std::convert::Infallible>;
+
+fn input_receipts(hosts: &NativeHosts, mock: &MockDaemon, terminal_id: &str) -> Vec<String> {
+    #[cfg(windows)]
+    let _ = hosts;
+    #[cfg(unix)]
     if let Some(host) = hosts.get(terminal_id) {
         return host
             .drain()
@@ -213,7 +224,7 @@ fn attachment_for(mock: &MockDaemon, terminal_id: &str) -> String {
 /// returns, a test checks the counters themselves against `batches`.
 struct LivenessProbe<'a> {
     mock: &'a MockDaemon,
-    hosts: std::collections::HashMap<String, Arc<mock_daemon::DirectHost>>,
+    hosts: NativeHosts,
     input: &'a mpsc::Sender<RawInputEvent>,
     draws: Arc<AtomicUsize>,
     frames: Arc<Mutex<Vec<String>>>,
@@ -431,12 +442,14 @@ fn for_terminal(terminal_id: &'static str) -> impl Fn(&Value) -> bool + Send + '
 }
 
 /// The host epoch a [`StallingHost`] answers with.
+#[cfg(unix)]
 const HOST_EPOCH: &str = "stalling-host-epoch";
 
 /// A terminal host on a real frame socket, the way gterm serves one: it
 /// answers one direct attach, hands on what the client sends, and stops
 /// reading once `stall` is notified, so the client's bounded writer fills
 /// behind it while the socket stays open. `resume` drains it again.
+#[cfg(unix)]
 struct StallingHost {
     _socket_dir: tempfile::TempDir,
     socket_path: PathBuf,
@@ -448,6 +461,10 @@ struct StallingHost {
     task: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(windows)]
+type StallingHost = std::convert::Infallible;
+
+#[cfg(unix)]
 impl StallingHost {
     async fn start() -> Self {
         Self::start_gated(None).await
@@ -569,6 +586,7 @@ impl StallingHost {
     }
 }
 
+#[cfg(unix)]
 impl Drop for StallingHost {
     fn drop(&mut self) {
         self.task.abort();
@@ -581,7 +599,7 @@ impl Drop for StallingHost {
 /// home alive for the loop's lifetime.
 struct NativeFixture {
     _home: tempfile::TempDir,
-    hosts: std::collections::HashMap<String, Arc<mock_daemon::DirectHost>>,
+    hosts: NativeHosts,
 }
 
 impl NativeFixture {
@@ -590,6 +608,7 @@ impl NativeFixture {
     }
 }
 
+#[cfg(unix)]
 impl Drop for NativeFixture {
     fn drop(&mut self) {
         for host in self.hosts.values() {
@@ -618,9 +637,17 @@ async fn pane_workspace(
 ) -> (Workspace<LiveDaemon>, NativeFixture) {
     mock.use_unique_attachment_ids();
     let mut items = Vec::new();
-    let mut hosts = std::collections::HashMap::new();
+    #[cfg(unix)]
+    let mut hosts = NativeHosts::new();
+    #[cfg(windows)]
+    let hosts = NativeHosts::new();
+    #[cfg(windows)]
+    let _ = (direct_b, native_on_proxy);
     for terminal_id in terminals {
-        let mut item = json!({"terminal_id": terminal_id, "backend": "native", "state": "live"});
+        let item = json!({"terminal_id": terminal_id, "backend": "native", "state": "live"});
+        #[cfg(unix)]
+        let mut item = item;
+        #[cfg(unix)]
         if let (Some(host), "terminal-b") = (direct_b, *terminal_id) {
             item["attach"] = host.roster_attach(terminal_id);
             mock.serve_direct_attach(host.attach_locator(terminal_id));
@@ -699,6 +726,7 @@ const KEY_BOUND: Duration = Duration::from_millis(1500);
 // A future daemon/lease/activity await on the native typing path must fail
 // this named guard, rather than being hidden by a longer typing timeout.
 #[tokio::test]
+#[cfg(unix)]
 async fn keystroke_latency_is_the_same_whether_the_daemon_is_healthy_slowed_or_absent() {
     for reply in [
         DaemonReply::Healthy,
@@ -792,6 +820,7 @@ const LATENCY_ROWS: u16 = 60;
 /// One tab of native panes, each on its own direct host stream, the first one
 /// focused. Like `pane_workspace`, but every pane carries its attach block and
 /// has its locator served, so no pane is proxied.
+#[cfg(unix)]
 async fn direct_panes_workspace(
     mock: &MockDaemon,
     panes: &[(&str, &StallingHost)],
@@ -842,6 +871,7 @@ const ATTACH_DEADLINE: Duration = Duration::from_secs(10);
 /// `Attached`, the reply the client waits on before its pane goes live (#23076).
 /// The loop attaches panes one after another, so the budget covers the whole
 /// set, not each pane. Returns how long the set took.
+#[cfg(unix)]
 async fn wait_for_all_attached(mock: &MockDaemon, hosts: &[StallingHost]) -> Duration {
     let started = std::time::Instant::now();
     for (index, host) in hosts.iter().enumerate() {
@@ -863,6 +893,7 @@ async fn wait_for_all_attached(mock: &MockDaemon, hosts: &[StallingHost]) -> Dur
 
 /// How many panes the loop sized: each laid-out pane gets a `terminal_resize`
 /// naming its terminal, so this counts the distinct terminals resized.
+#[cfg(unix)]
 fn resized_terminals(mock: &MockDaemon) -> usize {
     websocket_requests(mock, "terminal_resize")
         .iter()
@@ -873,6 +904,7 @@ fn resized_terminals(mock: &MockDaemon) -> usize {
 
 /// The nearest-rank `percent` of `sorted` (ascending, non-empty): the sample at
 /// rank `ceil(percent / 100 * len)`, counted from one.
+#[cfg(unix)]
 fn nearest_rank(sorted: &[Duration], percent: usize) -> Duration {
     let rank = (percent * sorted.len()).div_ceil(100).max(1);
     sorted[rank - 1]
@@ -896,6 +928,7 @@ struct LatencyRow {
 /// the loop's per-key work plus one host hop, with no daemon round trip on the
 /// path (memory b59e4ce9). Prints one row per pane count, then the table.
 #[tokio::test]
+#[cfg(unix)]
 async fn keystroke_latency_by_pane_count() {
     // 100 extra panes hold more than launchd's default soft limit of 256 descriptors.
     gobby_terminal::platform::raise_server_nofile_limit();
@@ -2509,6 +2542,7 @@ const QUEUE_FILL_KEYS: usize = 300;
 const VIEWPORT_DEFERRED: &str = "resize deferred";
 
 #[tokio::test]
+#[cfg(unix)]
 async fn direct_set_viewport_backpressure_is_visible_and_never_stalls_the_loop() {
     let mock = MockDaemon::start("local-token").await;
     let mut host = StallingHost::start().await;
@@ -2890,6 +2924,7 @@ fn attention_roster() -> serde_json::Value {
 }
 
 /// Stall b's frame socket under a paste the host never reads.
+#[cfg(unix)]
 async fn stall_direct_b(probe: &LivenessProbe<'_>, host: &mut StallingHost) {
     probe.key(KeyCode::Char('x'), KeyModifiers::NONE).await;
     host.wait_for_input(b"x").await;
@@ -2903,6 +2938,7 @@ async fn stall_direct_b(probe: &LivenessProbe<'_>, host: &mut StallingHost) {
 /// R6 F3: a direct pane's close waits for its typed bytes to reach the frame
 /// socket before the kill goes out, as its release does.
 #[tokio::test]
+#[cfg(unix)]
 async fn closing_a_direct_pane_kills_after_its_typed_bytes_flush() {
     let mock = MockDaemon::start("local-token").await;
     let mut host = StallingHost::start().await;
@@ -3096,6 +3132,7 @@ async fn a_held_attach_on_one_pane_keeps_the_other_pane_rendering() {
 /// finish once the new connection has rolled the generation forward. Once
 /// the loop logs dropping that result, the new connection comes up and
 /// terminal-b attaches again. Returns the attachment the stale attach won.
+#[cfg(unix)]
 async fn finish_a_direct_attach_after_a_reconnect(
     mock: &MockDaemon,
     logs: &Arc<Mutex<Vec<u8>>>,
@@ -3166,6 +3203,17 @@ async fn finish_a_direct_attach_after_a_reconnect(
 /// holds a live attachment, so that one is detached exactly once.
 #[tokio::test]
 async fn an_attach_outcome_from_a_previous_generation_is_dropped() {
+    #[cfg(unix)]
+    assert_old_direct_attach_dropped().await;
+
+    let mock = MockDaemon::start("local-token").await;
+    let superseded = supersede_an_attach_on_the_current_connection(&mock).await;
+    assert_eq!(detaches_of(&mock, &superseded), 1, "detached exactly once");
+    mock.shutdown().await;
+}
+
+#[cfg(unix)]
+async fn assert_old_direct_attach_dropped() {
     let (_guard, logs) = capture_logs();
     let mock = MockDaemon::start("local-token").await;
     let (workspace, stale) = finish_a_direct_attach_after_a_reconnect(&mock, &logs).await;
@@ -3182,11 +3230,6 @@ async fn an_attach_outcome_from_a_previous_generation_is_dropped() {
         2,
         "terminal-b attaches afresh: {attaches:?}"
     );
-    mock.shutdown().await;
-
-    let mock = MockDaemon::start("local-token").await;
-    let superseded = supersede_an_attach_on_the_current_connection(&mock).await;
-    assert_eq!(detaches_of(&mock, &superseded), 1, "detached exactly once");
     mock.shutdown().await;
 }
 
@@ -3372,7 +3415,7 @@ async fn recover_a_failed_pane(
 /// naming the pane, so `gclient.log` closes each attempt.
 #[tokio::test]
 async fn frame_errors_and_recovery_giveups_are_logged_with_pane_context() {
-    let (guard, logs) = capture_logs();
+    let (_guard, logs) = capture_logs();
 
     // A lagged source starts a recovery that lands on a fresh proxy attach.
     recover_a_failed_pane(FrameError::Lag, |_| {}, &logs, "frame_recovery_completed").await;
@@ -3415,17 +3458,23 @@ async fn frame_errors_and_recovery_giveups_are_logged_with_pane_context() {
     assert_eq!(gave_up.len(), 2, "{gave_up:?}");
     assert_recovery_context(&gave_up[1], "terminal-a", "proxy_attach", "terminal_gone");
 
+    #[cfg(unix)]
+    assert_direct_recovery_logs(&logs).await;
+}
+
+#[cfg(unix)]
+async fn assert_direct_recovery_logs(logs: &Arc<Mutex<Vec<u8>>>) {
     // A stale attach result is discarded without a replacement.
     let mock = MockDaemon::start("local-token").await;
-    let _ = finish_a_direct_attach_after_a_reconnect(&mock, &logs).await;
+    let _ = finish_a_direct_attach_after_a_reconnect(&mock, logs).await;
     mock.shutdown().await;
-    let stale: Vec<String> = records(&logs, "frame_recovery_gave_up")
+    let stale: Vec<String> = records(logs, "frame_recovery_gave_up")
         .into_iter()
         .filter(|line| line.contains("terminal_id=terminal-b"))
         .collect();
     assert_eq!(stale.len(), 1, "{stale:?}");
     assert_recovery_context(&stale[0], "terminal-b", "direct_attach", "stale");
-    let completed_before = records(&logs, "frame_recovery_completed").len();
+    let completed_before = records(logs, "frame_recovery_completed").len();
 
     // A direct handshake the host never answers times out, and the pane
     // closes the attempt on the proxy.
@@ -3437,7 +3486,7 @@ async fn frame_errors_and_recovery_giveups_are_logged_with_pane_context() {
     let (input_tx, input_rx) = mpsc::channel(1);
     let driver = async {
         wait_within(Duration::from_secs(15), "the proxy fallback", || {
-            records(&logs, "frame_recovery_completed")[completed_before..]
+            records(logs, "frame_recovery_completed")[completed_before..]
                 .iter()
                 .any(|line| {
                     line.contains("terminal_id=terminal-b") && line.contains("transport=\"proxy\"")
@@ -3479,7 +3528,7 @@ async fn frame_errors_and_recovery_giveups_are_logged_with_pane_context() {
     })
     .await;
     let of_d = |name: &str| -> Vec<String> {
-        records(&logs, name)
+        records(logs, name)
             .into_iter()
             .filter(|line| line.contains("terminal_id=terminal-d"))
             .collect()
@@ -3531,8 +3580,7 @@ async fn frame_errors_and_recovery_giveups_are_logged_with_pane_context() {
         "the lagged pane reconnected to its host"
     );
 
-    drop(guard);
-    let timed_out = records(&logs, "direct_attach_timed_out");
+    let timed_out = records(logs, "direct_attach_timed_out");
     assert_eq!(timed_out.len(), 1, "{timed_out:?}");
     assert_recovery_context(&timed_out[0], "terminal-b", "direct_attach", "timeout");
 }
@@ -3540,6 +3588,7 @@ async fn frame_errors_and_recovery_giveups_are_logged_with_pane_context() {
 /// A3.7: a new terminal whose attach the daemon holds for three seconds
 /// never stops frames, ticks or keys on a pane streaming from its host.
 #[tokio::test]
+#[cfg(unix)]
 async fn a_slow_new_terminal_attach_never_stalls_streaming_direct_panes() {
     let mock = MockDaemon::start("local-token").await;
     mock.use_unique_attachment_ids();
@@ -3639,6 +3688,7 @@ async fn a_slow_new_terminal_attach_never_stalls_streaming_direct_panes() {
 
 /// One frame socket for a host terminal that takes a direct client per
 /// connection, so two gclient clients can attach the same terminal (#25653).
+#[cfg(unix)]
 struct SharedHost {
     _socket_dir: tempfile::TempDir,
     socket_path: PathBuf,
@@ -3647,6 +3697,7 @@ struct SharedHost {
     inputs: Vec<Vec<u8>>,
 }
 
+#[cfg(unix)]
 impl SharedHost {
     async fn start(clients: usize) -> Self {
         let socket_dir = tempfile::tempdir().expect("direct socket dir");
@@ -3752,6 +3803,7 @@ impl SharedHost {
 }
 
 /// A workspace whose one pane is the native terminal `terminal-b` on `host`.
+#[cfg(unix)]
 async fn direct_terminal_workspace(
     mock: &MockDaemon,
     host: &SharedHost,
@@ -3791,6 +3843,7 @@ async fn direct_terminal_workspace(
 /// Two gclient clients attached to one host terminal both type: each key reaches
 /// the host, and neither client raises a toast or ends up read-only (#25653).
 #[tokio::test]
+#[cfg(unix)]
 async fn two_clients_attached_to_one_terminal_both_type_without_a_toast() {
     let mock = MockDaemon::start("local-token").await;
     let mut host = SharedHost::start(2).await;
