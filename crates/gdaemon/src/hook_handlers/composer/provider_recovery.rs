@@ -61,11 +61,24 @@ pub(super) async fn still_admitted(pool: &Pool, binding: WakeBinding<'_>) -> any
 }
 
 /// Owns delayed recovery work and closes admission before cancelling it.
-pub struct RecoveryJobs(Mutex<Option<JoinSet<()>>>);
+pub struct RecoveryJobs {
+    jobs: Mutex<Option<JoinSet<()>>>,
+    #[cfg(test)]
+    scheduled: std::sync::atomic::AtomicUsize,
+}
 
 impl RecoveryJobs {
     pub fn new() -> Self {
-        Self(Mutex::new(Some(JoinSet::new())))
+        Self {
+            jobs: Mutex::new(Some(JoinSet::new())),
+            #[cfg(test)]
+            scheduled: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scheduled_jobs(&self) -> usize {
+        self.scheduled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn schedule(
@@ -74,7 +87,7 @@ impl RecoveryJobs {
         job: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
         let mut owner = self
-            .0
+            .jobs
             .lock()
             .map_err(|_| anyhow::anyhow!("provider recovery owner failed"))?;
         let tasks = owner
@@ -90,12 +103,15 @@ impl RecoveryJobs {
             tokio::time::sleep_until(deadline).await;
             job.await;
         });
+        #[cfg(test)]
+        self.scheduled
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
     pub async fn shutdown(&self) {
         let tasks = self
-            .0
+            .jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();

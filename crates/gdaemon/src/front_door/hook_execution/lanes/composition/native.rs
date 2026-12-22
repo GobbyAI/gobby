@@ -595,3 +595,6 @@ fn only_checkout(cwd: &Path, rows: &[CheckoutRow], project: Uuid) -> Option<Path
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod after_agent_tests;
