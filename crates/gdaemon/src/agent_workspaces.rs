@@ -132,13 +132,7 @@ async fn project_name(
         .ok_or_else(unavailable)?
         .try_get(0)
         .map_err(|_| unavailable())?;
-    let mut uuid_digits = name.bytes().filter(|byte| *byte != b'-');
-    if !valid_component(&name, true)
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("git"))
-        || (uuid_digits.clone().count() == 32 && uuid_digits.all(|byte| byte.is_ascii_hexdigit()))
-    {
+    if !valid_project_name(&name) {
         return Err(unavailable());
     }
     let collision = tx
@@ -154,7 +148,16 @@ async fn project_name(
     Ok(name)
 }
 
-fn valid_component(name: &str, allow_initial_underscore: bool) -> bool {
+pub(crate) fn valid_project_name(name: &str) -> bool {
+    let mut uuid_digits = name.bytes().filter(|byte| *byte != b'-');
+    valid_component(name, true)
+        && !name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("git"))
+        && !(uuid_digits.clone().count() == 32 && uuid_digits.all(|byte| byte.is_ascii_hexdigit()))
+}
+
+pub(crate) fn valid_component(name: &str, allow_initial_underscore: bool) -> bool {
     let mut bytes = name.bytes();
     bytes.next().is_some_and(|byte| {
         byte.is_ascii_alphanumeric() || (allow_initial_underscore && byte == b'_')

@@ -2,14 +2,15 @@
 
 use super::{
     pid_file::PidFileClaim,
-    shutdown_intent::ExitReadHold,
     stop::control::{StopControl, StopRequests},
-    worker_handshake::{GenerationSource, RunnerMode},
+    worker_handshake::RunnerMode,
 };
+#[cfg(unix)]
+use super::{shutdown_intent::ExitReadHold, worker_handshake::GenerationSource};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
 use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot, OwnerTableError};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
-use crate::lifecycle::services::{
+use crate::lifecycle::service_inventory::{
     LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
 };
 use crate::startup::gate::StartGate;
@@ -30,23 +31,28 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
+#[cfg(unix)]
 mod child;
+#[cfg(unix)]
 mod group_exit;
 #[cfg(unix)]
 mod handshake;
 mod lifetime;
 mod monitor;
 mod periodic;
+mod portable;
+#[cfg(unix)]
 mod spawn;
 mod stop;
 mod teardown;
+#[cfg(unix)]
 mod worker_unix;
 
+#[cfg(unix)]
 pub(crate) use child::BackendChild;
-use child::lock_reporting;
-use monitor::Pulse;
+use portable::lock_reporting;
 // The unit tests reach this through `use super::*`; the moved child code imports its own.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::io;
 
 pub use gobby_core::family::BackendStatus;
@@ -111,9 +117,15 @@ impl BackendConfig {
             !argv.is_empty() && !argv[0].is_empty() && argv.iter().all(|s| !s.contains('\0')),
             "GOBBY_BACKEND_COMMAND requires a nonempty executable and no NUL bytes"
         );
-        Ok(Self {
+        let mut config = Self::native(home);
+        config.command = argv.into_iter().map(OsString::from).collect();
+        Ok(config)
+    }
+
+    pub(crate) fn native(home: &Path) -> Self {
+        Self {
             home: home.into(),
-            command: argv.into_iter().map(OsString::from).collect(),
+            command: Vec::new(),
             environment: BTreeMap::new(),
             front_door_secret: None,
             // Python runner_lifecycle_shutdown's overall settlement budget.
@@ -124,10 +136,11 @@ impl BackendConfig {
             report_interval: Duration::from_secs(60),
             lease_lock_limit: Duration::from_secs(120),
             reporter: Arc::new(|line: &str| crate::logging::raw_stderr(line)),
-        })
+        }
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone)]
 pub(crate) enum BackNotices {
     Worker,
@@ -153,8 +166,10 @@ pub struct BackendSupervisor {
     /// Which runner the spawned workers serve. Only Rust mode runs the handshake.
     mode: RunnerMode,
     /// Assigns the generation of each worker session this supervisor spawns.
+    #[cfg(unix)]
     generations: GenerationSource,
     /// A test's hold on the marker read after each exit; production sets none.
+    #[cfg(unix)]
     exit_read_hold: Option<ExitReadHold>,
     /// False when the lifetime holds the lease and runs its services with no backend child.
     spawns: bool,
@@ -184,18 +199,19 @@ pub struct BackendSupervisor {
     marker_publish: Arc<dyn MarkerPublish>,
     /// The admin ports' notices, through which a restart with no worker sends HOLD.
     notices: Option<Arc<dyn crate::admin_lifecycle::ports::NoticePort>>,
+    #[cfg(unix)]
     back_notices: BackNotices,
     /// A test's injected W2 SIGTERM failure, as this errno; production sets none.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     sigterm_error: Option<i32>,
     /// The result of W2 and W3 for process timing tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     last_drain: watch::Sender<Option<stop::DrainOutcome>>,
     /// Holds the spawn await at its return point so a request can arrive while it is pending.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     spawn_hold: Option<ExitReadHold>,
     /// The first handshake's injected deadline for deterministic boundary tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     test_readiness_deadline: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Instant>>>,
 }
 
@@ -232,7 +248,9 @@ impl BackendSupervisor {
             state,
             wait,
             mode,
+            #[cfg(unix)]
             generations: GenerationSource::default(),
+            #[cfg(unix)]
             exit_read_hold: None,
             spawns: true,
             gate: None,
@@ -249,19 +267,20 @@ impl BackendSupervisor {
             stop_requests: tokio::sync::Mutex::new(stop_requests),
             marker_publish: Arc::new(stop::FsMarkerPublish),
             notices: None,
+            #[cfg(unix)]
             back_notices: BackNotices::Worker,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             sigterm_error: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             last_drain: watch::channel(None).0,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             spawn_hold: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             test_readiness_deadline: std::sync::Mutex::new(None),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_test_readiness_deadline(
         mut self,
         deadline: tokio::sync::oneshot::Receiver<Instant>,
@@ -277,6 +296,7 @@ impl BackendSupervisor {
         self
     }
 
+    #[cfg(unix)]
     pub(crate) fn with_back_notices(mut self, notices: BackNotices) -> Self {
         self.back_notices = notices;
         self
@@ -372,7 +392,7 @@ impl BackendSupervisor {
     }
 
     /// The number of generations this supervisor has drawn for its workers.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn issued_generations(&self) -> u64 {
         self.generations.issued()
     }
@@ -415,25 +435,6 @@ impl BackendSupervisor {
         outcome
     }
 
-    async fn supervise(
-        &self,
-        shutdown: &mut watch::Receiver<bool>,
-        pulse: &mut Pulse<'_>,
-    ) -> Result<SupervisorExit> {
-        ensure!(
-            !self.config.heartbeat_interval.is_zero(),
-            "heartbeat interval must be positive"
-        );
-        ensure!(
-            !self.config.report_interval.is_zero(),
-            "report interval must be positive"
-        );
-        if !self.spawns {
-            return self.hold_without_child(shutdown, pulse).await;
-        }
-        self.supervise_worker(shutdown, pulse).await
-    }
-
     /// Adds a progress record to the startup timings file that the readiness bootstrap opened.
     /// Production has no such file, so nothing is written there outside that harness.
     fn record_progress(&self, pid: u32, stage: &str, started_at: Instant) {
@@ -474,17 +475,17 @@ async fn shutdown_signal(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "backend/tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "backend/ownership_tests.rs"]
 mod ownership_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "backend/drain_tests.rs"]
 mod drain_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "backend/group_exit_tests.rs"]
 mod group_exit_tests;

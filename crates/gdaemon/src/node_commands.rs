@@ -57,6 +57,7 @@ mod checkout_read;
 mod frame_dispatch;
 pub mod skills;
 mod workspace;
+pub mod workspace_bind;
 
 pub use workspace::{
     MergeCommand, MergeOutcome, MergePayload, MergeResult, RemoveCommand, RemoveOutcome,
@@ -64,6 +65,7 @@ pub use workspace::{
 };
 
 use skills::{SkillsCancelCommand, SkillsCancelResult, SkillsLocalCommand, SkillsLocalResult};
+use workspace_bind::{WorkspaceBindCommand, WorkspaceBindResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrueFlag;
@@ -439,6 +441,7 @@ pub enum CommandFrame {
     Read(CheckoutReadCommand),
     SkillsLocal(SkillsLocalCommand),
     SkillsCancel(SkillsCancelCommand),
+    WorkspaceBind(WorkspaceBindCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +472,7 @@ pub enum ReplyResult {
     CheckoutRead(CheckoutReadResult),
     SkillsLocal(SkillsLocalResult),
     SkillsCancel(SkillsCancelResult),
+    WorkspaceBind(WorkspaceBindResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

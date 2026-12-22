@@ -1152,7 +1152,7 @@ async fn switch_if_held_refuses_a_changed_or_resumed_holder() {
     harness.add(live_session(CANDIDATE, PROJECT_ID));
     let replaced = harness
         .bindings
-        .switch_conversation(CHANNEL, DM, OTHER)
+        .switch_conversation(CHANNEL, CHANNEL_ID, DM, OTHER)
         .await;
     assert!(replaced.is_ok(), "{replaced:?}");
     harness.clear_calls();

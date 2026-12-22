@@ -1,6 +1,6 @@
 //! Terminal authority and retention exist only while the native runtime is active.
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod after_admission_tests;
 pub(crate) mod terminal_effects;
 mod terminal_ws;
@@ -307,7 +307,7 @@ pub(crate) fn report_terminal_host_failure(ctx: &FamilyContext, error: &str) -> 
     format!("gdaemon terminal host: {error}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use gobby_core::bootstrap::RouteBackend;

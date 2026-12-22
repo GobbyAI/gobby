@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::conversation::conversation_key;
 use super::files::{ATTACHMENT_SHA256_KEY, AttachmentError, CapturedAttachments};
-use super::{HubInboundSink, STORAGE_UNAVAILABLE};
+use super::{HubInboundSink, InboundComms, STORAGE_UNAVAILABLE};
 use crate::adapter::InboundMessage;
 use crate::attachment_send::ATTACHMENT_CAP_KEY;
 use crate::inbound_access::is_operator_dm;
@@ -19,6 +19,21 @@ enum Outcome {
     Stored(CommsMessage),
     Duplicate(CommsMessage),
     Refused,
+}
+
+/// The callbacks a batch settled, each released when the batch ends however it ends: by its
+/// commit in `dispatch_stored`, by an abandoned insert, or by the batch being dropped.
+struct Settled<'a> {
+    comms: &'a dyn InboundComms,
+    rows: Vec<Uuid>,
+}
+
+impl Drop for Settled<'_> {
+    fn drop(&mut self) {
+        for id in self.rows.drain(..) {
+            self.comms.release_callback(id);
+        }
+    }
 }
 
 impl HubInboundSink {
@@ -40,8 +55,15 @@ impl HubInboundSink {
         let mut handled = Vec::with_capacity(messages.len());
         let mut stored = Vec::new();
         let mut failed = false;
+        let mut settled = Settled {
+            comms: self.comms.as_ref(),
+            rows: Vec::new(),
+        };
         for mut message in messages {
-            match self.process(&mut channel, &mut message).await {
+            match self
+                .process(&mut channel, &mut message, &mut settled.rows)
+                .await
+            {
                 Ok(Outcome::Stored(row)) => {
                     apply_stored(&mut message, &row);
                     stored.push(row);
@@ -70,6 +92,7 @@ impl HubInboundSink {
         &self,
         channel: &mut ChannelConfig,
         message: &mut InboundMessage,
+        settled: &mut Vec<Uuid>,
     ) -> Result<Outcome, SinkError> {
         canonicalize(channel, message);
         let lock = match &message.platform_message_id {
@@ -104,8 +127,12 @@ impl HubInboundSink {
             metadata_json: Value::Object(message.metadata.clone()),
         };
         let callback = row.content_type == "callback";
-        if callback && !self.comms.settle_callback(channel, &mut row).await? {
-            return Ok(Outcome::Refused);
+        if callback {
+            // Recorded first, so a settle cut off midway is released too.
+            settled.push(row.id);
+            if !self.comms.settle_callback(channel, &mut row).await? {
+                return Ok(Outcome::Refused);
+            }
         }
         let operator_dm = is_operator_dm(channel, message);
         let conversation = match conversation_key(&row.metadata_json) {

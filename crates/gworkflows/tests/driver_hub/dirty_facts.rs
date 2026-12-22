@@ -348,6 +348,20 @@ async fn target_dirty_fact_follows_the_selected_task() {
     assert_eq!(seen(&outcome), (Some("dirty"), None));
 }
 
+/// #27055 follow-up R6: an empty `tool_input` is no input, so the target task comes from a
+/// sibling `arguments` object, as Python's `tool_input or arguments or {}` does
+/// (event_utils.py:61-63).
+#[tokio::test]
+async fn target_dirty_fact_reads_arguments_beside_an_empty_tool_input() {
+    let call = json!({
+        "tool_name": "mcp__gobby-tasks__get_task",
+        "tool_input": {},
+        "arguments": {"task_id": DIRTY_TASK.to_string()},
+    });
+    let outcome = witnessed(HookEventType::BeforeTool, call, dirty_ledger(), ADMITTED).await;
+    assert_eq!(seen(&outcome), (Some("dirty"), Some("dirty")));
+}
+
 /// hooks.py:517-521: close_task verifies its own paths, so its before-tool pass sees both facts
 /// false whatever the ledger holds.
 #[tokio::test]

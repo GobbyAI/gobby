@@ -32,7 +32,7 @@ use gobby_voice::VOICE;
 use gobby_workflows::RULES;
 use gobby_workflows::condition::regex_specs::cap_patterns;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::surfaces::{LeaseAdminFamily, TerminalWriteFamily};
 use super::surfaces::{
     MachinesFamily, NodeChannelFamily, NodeInternalFamily, RuntimeChallengeFamily, WsBridgeFamily,
@@ -94,9 +94,8 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
 ];
 
 /// The native surfaces the front door claims, in alphabetical order. The routing table
-/// appends them, pinned to `Native`, and only their claim rows reach them. Off unix the
-/// two surfaces that need the runtime are absent.
-#[cfg(unix)]
+/// appends them, pinned to `Native`, and only their claim rows reach them.
+#[cfg(any(unix, windows))]
 pub fn surfaces() -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
     vec![
         &LeaseAdminFamily,
@@ -110,8 +109,8 @@ pub fn surfaces() -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
     ]
 }
 
-/// The native surfaces the front door claims, in alphabetical order (non-unix build).
-#[cfg(not(unix))]
+/// The native surfaces available on targets without the runtime owner.
+#[cfg(not(any(unix, windows)))]
 pub fn surfaces() -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
     vec![
         &MachinesFamily,

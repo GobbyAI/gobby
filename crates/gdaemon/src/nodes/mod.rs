@@ -17,7 +17,7 @@ pub mod remote_reconcile;
 pub mod remote_reconcile_effects;
 pub mod report_inbox;
 pub mod reported_panes;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod skills;
 pub mod terminate_run;
 pub mod terminate_verdict;

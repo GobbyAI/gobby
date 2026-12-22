@@ -118,6 +118,7 @@ mod cli_contract;
 #[cfg(unix)]
 mod comms_activation_lifecycle;
 mod comms_activation_logging;
+mod comms_activation_operator;
 #[cfg(unix)]
 mod comms_activation_telegram;
 #[cfg(unix)]
@@ -569,6 +570,9 @@ mod startup_identity;
 #[path = "startup_no_worker.rs"]
 #[cfg(unix)]
 mod startup_no_worker;
+
+#[cfg(windows)]
+mod windows_native_start;
 
 #[path = "startup_progress_row.rs"]
 #[cfg(unix)]

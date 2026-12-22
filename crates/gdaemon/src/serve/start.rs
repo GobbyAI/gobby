@@ -49,11 +49,9 @@ use std::{
 };
 
 // The native owner can be enabled once every bundled kind, including skills, is ready.
-#[cfg(unix)]
 const NATIVE_BUNDLED_CONTENT: bool = false;
 
 /// How often the configuration poller reads the active configuration.
-#[cfg(unix)]
 const CONFIG_POLL: Duration = Duration::from_secs(5);
 
 /// Soft `RLIMIT_NOFILE` target, matching the Python runner's `_raise_fd_limit`.
@@ -91,8 +89,7 @@ pub(super) fn raise_nofile_limit(
 
 /// The serve body. `inherited` is the handoff tuple `main` captured; it is adopted before any
 /// startup effect, and a refusal ends the start before anything is written. `native_tools`
-/// are compiled Native ([`run_form_with_native_tools`](super::run_form_with_native_tools)).
-#[cfg(unix)]
+/// are compiled Native.
 pub(super) fn run_adopting<P, F>(
     form: StartForm,
     runner: RunnerMode,
@@ -106,6 +103,11 @@ where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
 {
+    #[cfg(windows)]
+    anyhow::ensure!(
+        form == StartForm::NoWorker,
+        "worker startup is unsupported on Windows"
+    );
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
     crate::startup::progress::shared();
@@ -119,6 +121,7 @@ where
         .join("gobby.pid");
     let adopted = adopt_inherited_claim(&pid_file, inherited)?;
     let bootstrap = load_enabled_bootstrap(&path)?;
+    #[cfg(unix)]
     match raise_nofile_limit(NOFILE_TARGET) {
         Ok((before, after)) => {
             tracing::warn!(target: TARGET, "gdaemon serve: fd soft limit {before} -> {after}");
@@ -177,6 +180,7 @@ where
             // A node has no configuration epoch and no backend worker: compiled defaults,
             // and gdaemon rotates its own files.
             crate::logging::activate(crate::logging::LogSettings::for_home(home), None)?;
+            #[cfg(unix)]
             let terminal_host = match gobby_core::machine::read_machine_id_from_home(home) {
                 Ok(machine_id) => {
                     use crate::nodes::agents::host::{NodeEpochAuthority, node_host_options};
@@ -221,10 +225,13 @@ where
                 crate::nodes::channel::ChannelTiming::default(),
             ));
             let reporter = tokio::spawn(crate::nodes::agents::reports::report_loop(node.clone()));
-            let agents = node.agents.clone();
-            let exit_watch = tokio::spawn(async move {
-                crate::nodes::agents::launch::watch_exits(&agents).await
-            });
+            #[cfg(unix)]
+            let exit_watch = {
+                let agents = node.agents.clone();
+                tokio::spawn(async move {
+                    crate::nodes::agents::launch::watch_exits(&agents).await
+                })
+            };
             let result = serve_doors(
                 doors,
                 tls.map(|loaded| loaded.config),
@@ -236,9 +243,13 @@ where
             let _ = channel.await;
             reporter.abort();
             let _ = reporter.await;
-            exit_watch.abort();
-            let _ = exit_watch.await;
+            #[cfg(unix)]
+            {
+                exit_watch.abort();
+                let _ = exit_watch.await;
+            }
             // Stop supervision only; live terminal processes survive a daemon restart.
+            #[cfg(unix)]
             drop(terminal_host);
             drop(claim);
             return result.map(|()| ServeExit::Exit);
@@ -651,10 +662,8 @@ where
     result
 }
 
-#[cfg(unix)]
 struct McpBindHost(String, GatewayMount);
 
-#[cfg(unix)]
 pub(crate) async fn install_mcp_runtime(
     mut parts: gobby_core::family::ContextParts,
 ) -> gobby_core::family::ContextParts {
