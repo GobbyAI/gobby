@@ -104,25 +104,37 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
     });
     let door = hook_extensions(inputs, &mut parts.extensions).await;
     parts.extensions.insert_shared(wake_host);
-    let drain = recovery_steps(ctx, parts);
     let hold_open_interactions = interactions(ctx, parts).await;
-    if let Some(handles) = handles {
-        parts.extensions.insert(LaneHandles {
-            drain: drain.clone(),
-            hold_open_interactions,
-            ..handles
-        });
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        crate::unhealthy_ports::install(&mut parts.extensions);
-    }
-    lifecycle_feeds(ctx, parts, &door);
+    let served = bind_drain_consumers(ctx, parts, door, |parts, door, drain| {
+        if let Some(handles) = handles {
+            parts.extensions.insert(LaneHandles {
+                drain,
+                hold_open_interactions,
+                ..handles
+            });
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            crate::unhealthy_ports::install(&mut parts.extensions);
+        }
+        lifecycle_feeds(ctx, parts, door);
+    });
     parts
         .extensions
-        .insert(HookDoorHandoff(Mutex::new(Some(ServedDoor {
-            door: Some(door),
-            drain,
-            dropped: false,
-        }))));
+        .insert(HookDoorHandoff(Mutex::new(Some(served))));
+}
+
+fn bind_drain_consumers(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    door: HookDoor,
+    publish_lane: impl FnOnce(&mut ContextParts, &HookDoor, Option<Arc<HubInboxDrain>>),
+) -> ServedDoor {
+    let drain = recovery_steps(ctx, parts);
+    publish_lane(parts, &door, drain.clone());
+    ServedDoor {
+        door: Some(door),
+        drain,
+        dropped: false,
+    }
 }
 
 /// The composition's inputs from serve's handles, or None when one is missing.

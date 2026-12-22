@@ -76,6 +76,11 @@ impl HookDoor {
         Arc::new(AdapterExecutionSlot(Arc::clone(&self.slot)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn inbox_drain(&self) -> Option<&crate::hook_inbox_drain::HubInboxDrain> {
+        self.lifecycle.drain()
+    }
+
     /// Fills the adapter execution port from the final family context. The first fill stays.
     pub fn bind(&self, context: &FamilyContext) {
         let bound = self
@@ -147,6 +152,15 @@ pub async fn hook_extensions_with_watchdog(
     inputs: HookExtensionInputs,
     extensions: &mut Extensions,
     watchdog: Option<PathBuf>,
+) -> HookDoor {
+    hook_extensions_for_backend(inputs, extensions, watchdog, RouteBackend::Proxy).await
+}
+
+pub(crate) async fn hook_extensions_for_backend(
+    inputs: HookExtensionInputs,
+    extensions: &mut Extensions,
+    watchdog: Option<PathBuf>,
+    backend: RouteBackend,
 ) -> HookDoor {
     let HookExtensionInputs {
         pool,
@@ -224,7 +238,7 @@ pub async fn hook_extensions_with_watchdog(
         bound: OnceLock::new(),
         // The hooks family resolves Proxy until activation, so no inbox drain is built: only
         // the allow audit is drained at shutdown.
-        lifecycle: HookFlipLifecycle::new(RouteBackend::Proxy, passes, || {
+        lifecycle: HookFlipLifecycle::new(backend, passes, || {
             unreachable!("a Proxy hooks backend builds no inbox drain")
         }),
     }
