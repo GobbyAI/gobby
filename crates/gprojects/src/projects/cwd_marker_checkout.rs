@@ -492,6 +492,41 @@ fn refresh_marker_expected_id(
     Err(io::ErrorKind::Unsupported.into())
 }
 
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_windows_refuses_without_rewriting_marker() {
+        let fixture = tempfile::tempdir().unwrap();
+        let checkout = ValidatedCheckout {
+            root: fixture.path().canonicalize().unwrap(),
+        };
+        let id = Uuid::new_v4().to_string();
+        let foreign_id = Uuid::new_v4().to_string();
+        let path = marker_path(&checkout.root);
+        let original = serde_json::to_vec(&serde_json::json!({
+            "id": &id,
+            "name": "Original",
+        }))
+        .unwrap();
+        fs::create_dir_all(checkout.root.join(".gobby")).unwrap();
+        fs::write(&path, &original).unwrap();
+
+        assert!(matches!(
+            refresh_marker_expected_id(&checkout, &foreign_id, "Updated"),
+            Err(Refresh::Mismatch)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        assert!(matches!(
+            refresh_marker_expected_id(&checkout, &id, "Updated"),
+            Err(Refresh::Io(error)) if error.kind() == io::ErrorKind::Unsupported
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
