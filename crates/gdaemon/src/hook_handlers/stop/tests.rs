@@ -13,7 +13,6 @@ const RESUME_PROMPT: &str = "The previous turn stopped because of a temporary pr
 
 #[derive(Debug, PartialEq)]
 enum Call {
-    MirrorTargets,
     Complete(Option<String>),
     SuppressStatus,
     End(TurnDisposition, TurnEvidence),
@@ -46,7 +45,6 @@ struct RecordingPorts {
     session: Option<Uuid>,
     lifecycle: bool,
     shutdown: bool,
-    targets: MirrorTargets,
     queued_at: Option<DateTime<Utc>>,
     debug_echo: bool,
     failure: Option<FailedOperation>,
@@ -62,7 +60,6 @@ impl Default for RecordingPorts {
             session: Some(SESSION),
             lifecycle: true,
             shutdown: false,
-            targets: MirrorTargets::default(),
             queued_at: None,
             debug_echo: false,
             failure: None,
@@ -111,12 +108,6 @@ impl StopPorts for RecordingPorts {
         self.check_session(session);
         self.record(Call::SuppressStatus);
         self.shutdown
-    }
-
-    fn mirror_targets(&self, session: Uuid) -> MirrorTargets {
-        self.check_session(session);
-        self.record(Call::MirrorTargets);
-        self.targets
     }
 
     fn apply_stop_debug_echo(&self, response: &mut HookResponse) {

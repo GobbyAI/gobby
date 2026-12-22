@@ -49,7 +49,7 @@ use crate::hook_handlers::session_start::response::native::{
 use crate::hook_handlers::session_start::response::reported_model::resolve_reported_model;
 use crate::hook_handlers::session_start::response::startup_claim::ClaimOwner;
 use crate::hook_handlers::session_start::response::{StartEffect, StartupClaim};
-use crate::hook_handlers::stop::{self, MirrorTargets};
+use crate::hook_handlers::stop;
 use crate::hook_handlers::worktree::native::Owner;
 use crate::hook_handlers::worktree::{worktree_create_recovering, worktree_remove};
 
@@ -94,12 +94,7 @@ impl Lanes {
                 }
             }),
             jobs: Arc::downgrade(&self.handles.recovery),
-            // No listener read is bound, so every completed turn counts as listened to, as a
-            // failed read does (hook_mirror_targets.rs): its final text is never dropped.
-            mirror_targets: MirrorTargets {
-                telegram: true,
-                voice: false,
-            },
+            comms_mirror_read: self.handles.comms_mirror_read.clone(),
             // Python writes no session status while the daemon stops (_base.py:292-306).
             suppress_status: shutting_down,
             debug_echo: self

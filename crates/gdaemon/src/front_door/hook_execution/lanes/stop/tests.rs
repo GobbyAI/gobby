@@ -450,7 +450,7 @@ fn ports(runtime: Arc<StopRuntime>, external_id: &str) -> NativeStop {
             external_id: external_id.into(),
         }),
         jobs: Weak::new(),
-        mirror_targets: Default::default(),
+        comms_mirror_read: None,
         suppress_status: false,
         debug_echo: false,
         now: DateTime::UNIX_EPOCH,

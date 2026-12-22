@@ -174,16 +174,17 @@ impl StopPorts for Ports {
     fn suppress_stop_status(&self, _: Uuid) -> bool {
         true
     }
-    fn mirror_targets(&self, _: Uuid) -> MirrorTargets {
-        self.targets
-    }
     fn apply_stop_debug_echo(&self, _: &mut HookResponse) {}
     fn complete_turn<'a>(
         &'a self,
         session: Uuid,
         expected: Option<&'a str>,
     ) -> BoxFut<'a, anyhow::Result<()>> {
-        self.done(format!("complete {session} {expected:?}"))
+        if self.targets.telegram || self.targets.voice {
+            self.done(format!("complete {session} {expected:?}"))
+        } else {
+            Box::pin(async { Ok(()) })
+        }
     }
     fn end_turn(
         &self,
