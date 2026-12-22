@@ -3,7 +3,9 @@
 #[cfg(unix)]
 use super::mock_daemon;
 
+#[cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
+#[cfg(unix)]
 use base64::Engine;
 use gobby_client::app::ViewerState;
 #[cfg(unix)]
@@ -35,8 +37,10 @@ use std::path::PathBuf;
 use tokio::net::UnixStream;
 #[cfg(unix)]
 use tokio::time::timeout;
+#[cfg(unix)]
 use tokio::time::Duration;
 
+#[cfg(unix)]
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn semantic_frame(symbol: &str) -> ServerMessage {
@@ -58,6 +62,7 @@ fn semantic_frame(symbol: &str) -> ServerMessage {
     })
 }
 
+#[cfg(unix)]
 fn proxy_event(terminal_id: &str, attachment_id: &str, frame: &ServerMessage) -> serde_json::Value {
     let mut framed = Vec::new();
     write_message(&mut framed, frame).expect("encode proxy frame");

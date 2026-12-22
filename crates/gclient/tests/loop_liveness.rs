@@ -309,12 +309,14 @@ impl<'a> LivenessProbe<'a> {
     }
 
     /// Toggle zoom on the focused pane (`prefix` then `z`).
+    #[cfg(unix)]
     async fn zoom(&self) {
         self.key(KeyCode::Char('b'), KeyModifiers::CONTROL).await;
         self.key(KeyCode::Char('z'), KeyModifiers::NONE).await;
     }
 
     /// Paste `text` into the focused pane as one bracketed paste.
+    #[cfg(unix)]
     async fn paste(&self, text: String) {
         timeout(
             LIVENESS_DEADLINE,
@@ -426,6 +428,7 @@ impl<'a> LivenessProbe<'a> {
 
     /// The latest drawn status line, the frame's bottom row, comes to show
     /// `text` (`shown`) or to drop it.
+    #[cfg(unix)]
     async fn status_line(&self, text: &str, shown: bool) {
         let what = format!(
             "the status line to {} {text:?}",
@@ -716,6 +719,7 @@ const PROXY_NATIVE_SCREEN: &str = "this terminal's input runs";
 /// How the daemon answers the `terminal_input` requests a keypress could queue
 /// behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(unix)]
 enum DaemonReply {
     /// The daemon answers at once.
     Healthy,
@@ -730,6 +734,7 @@ enum DaemonReply {
 /// a bound of 0.5s flaked on. A key that waited on the daemon could not arrive
 /// before the held reply, and the slowed daemon releases that reply only after
 /// the first key is already on the host.
+#[cfg(unix)]
 const KEY_BOUND: Duration = Duration::from_millis(1500);
 
 /// Keystroke latency on a native direct pane with the daemon healthy, slowed
@@ -828,13 +833,18 @@ async fn keystroke_latency_is_the_same_whether_the_daemon_is_healthy_slowed_or_a
 
 /// Extra native panes beside the probed one, one entry per pane count the
 /// keystroke-latency table covers.
+#[cfg(unix)]
 const LATENCY_PANE_COUNTS: [usize; 4] = [0, 10, 50, 100];
 /// Keys typed before measuring starts.
+#[cfg(unix)]
 const LATENCY_WARMUP_KEYS: usize = 20;
 /// Keys measured per pane count.
+#[cfg(unix)]
 const LATENCY_SAMPLE_KEYS: usize = 200;
 /// The terminal the latency table draws into, the same size for every count.
+#[cfg(unix)]
 const LATENCY_COLS: u16 = 240;
+#[cfg(unix)]
 const LATENCY_ROWS: u16 = 60;
 
 /// One tab of native panes, each on its own direct host stream, the first one
@@ -885,6 +895,7 @@ async fn direct_panes_workspace(
 
 /// The budget for every pane's direct attach to complete. Setup only: no key
 /// sample is taken while it runs.
+#[cfg(unix)]
 const ATTACH_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Wait until every pane's direct attach completes, each host having written
@@ -931,6 +942,7 @@ fn nearest_rank(sorted: &[Duration], percent: usize) -> Duration {
 }
 
 /// One row of the keystroke-latency table; durations print in microseconds.
+#[cfg(unix)]
 struct LatencyRow {
     panes: usize,
     attached: usize,
@@ -2572,13 +2584,16 @@ async fn resize_burst_sends_at_most_one_resize_per_pane_in_flight() {
 
 /// A paste larger than both socket buffers, so the direct writer blocks on
 /// it, and under the client's paste limit.
+#[cfg(unix)]
 const STALL_PASTE_BYTES: usize = 900 * 1024;
 
 /// Keys typed behind the blocked paste: more than the direct writer's
 /// bounded queue holds.
+#[cfg(unix)]
 const QUEUE_FILL_KEYS: usize = 300;
 
 /// The status-line words for a viewport the direct writer refused.
+#[cfg(unix)]
 const VIEWPORT_DEFERRED: &str = "resize deferred";
 
 #[tokio::test]
@@ -2917,6 +2932,7 @@ async fn a_stale_attention_response_is_never_retried_and_leaves_the_prompt_answe
 
 /// Input, kill and close requests in the order the mock read them, as
 /// `"<verb> <terminal> [data]"`.
+#[cfg(unix)]
 fn control_wire(mock: &MockDaemon) -> Vec<String> {
     mock.requests()
         .iter()
