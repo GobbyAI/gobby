@@ -56,6 +56,7 @@ impl SessionActivation for ActivationRecorder {
         session_id: Uuid,
         project: Option<Uuid>,
         scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             self.calls.lock().unwrap().push(ActivationCall {

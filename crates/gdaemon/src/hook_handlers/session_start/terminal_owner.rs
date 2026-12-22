@@ -6,11 +6,11 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::admission::{StartRow, StartRowKind};
-use super::materialize::LifecycleRow;
 use super::materialize::native::{
     StartTerminalEffects, TerminalBindAttempt as LifecycleAttempt,
     TerminalBindOutcome as LifecycleOutcome,
 };
+use super::materialize::{LifecycleRow, RowAdmission};
 
 pub mod native;
 
@@ -93,7 +93,7 @@ impl<S: TerminalStore> StartTerminalEffects for TerminalOwner<S> {
             LifecycleAttempt::RetryAfterExpiry => TerminalBindAttempt::RetryAfterExpiry,
         };
         Box::pin(async move {
-            self.bind(&row.identity, current, attempt)
+            self.bind_as(&row.identity, current, attempt, row.admission)
                 .await
                 .map(Into::into)
         })
@@ -131,6 +131,18 @@ pub trait TerminalStore: Send + Sync {
         terminal: Uuid,
         proof: &'a LocalCliProof,
     ) -> BoxFut<'a, Result<TerminalBindOutcome, HandlerError>>;
+
+    /// [`Self::bind_verified`] for the start's own row that materialize accepted already
+    /// expired: the store rechecks `expired` under the row lock and keeps every other check.
+    /// A store without that recheck refuses.
+    fn bind_verified_expired<'a>(
+        &'a self,
+        _row: &'a StartRow,
+        _terminal: Uuid,
+        _proof: &'a LocalCliProof,
+    ) -> BoxFut<'a, Result<TerminalBindOutcome, HandlerError>> {
+        Box::pin(async { Ok(TerminalBindOutcome::NoCandidate) })
+    }
 
     fn clear_refused<'a>(
         &'a self,
@@ -170,7 +182,17 @@ impl<S: TerminalStore> TerminalOwner<S> {
         &'a self,
         row: &'a StartRow,
         current: Option<&'a Map<String, Value>>,
+        attempt: TerminalBindAttempt,
+    ) -> BoxFut<'a, Result<TerminalBindOutcome, HandlerError>> {
+        self.bind_as(row, current, attempt, RowAdmission::Live)
+    }
+
+    fn bind_as<'a>(
+        &'a self,
+        row: &'a StartRow,
+        current: Option<&'a Map<String, Value>>,
         _attempt: TerminalBindAttempt,
+        admission: RowAdmission,
     ) -> BoxFut<'a, Result<TerminalBindOutcome, HandlerError>> {
         Box::pin(async move {
             let Some(current) = current.filter(|_| row.kind == StartRowKind::Terminal) else {
@@ -184,7 +206,14 @@ impl<S: TerminalStore> TerminalOwner<S> {
                 && let Some(proof) = self.live_proof()
                 && current.get("parent_pid").and_then(Value::as_u64) == Some(u64::from(proof.pid))
             {
-                self.store.bind_verified(row, terminal, proof).await?
+                match admission {
+                    RowAdmission::Live => self.store.bind_verified(row, terminal, proof).await?,
+                    RowAdmission::OwnExpired => {
+                        self.store
+                            .bind_verified_expired(row, terminal, proof)
+                            .await?
+                    }
+                }
             } else {
                 TerminalBindOutcome::NoCandidate
             };
