@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -12,14 +13,14 @@ use gobby_comms::adapter::{InboundMessage, OutboundMessage, PlatformIdentity};
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::InboundSink;
 use gobby_comms::runtime::ActiveChannels;
-use gobby_daemon::comms_activation::providers::LoopbackEndpoints;
+use gobby_daemon::comms_activation::providers::{LiveTeamsKeys, LoopbackEndpoints};
 use ring::hmac;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 use tower_service::Service;
 
-use super::fixtures::{Rig, RigOptions, WAIT, channel, set_clock};
+use super::fixtures::{Recorder, Rig, RigOptions, WAIT, channel, set_clock};
 use super::sms::{FakeHttp, post};
 
 const BOT_NAME: &str = "A6_SLACK_BOT";
@@ -493,5 +494,109 @@ async fn ingress_credentials_and_admission_bind_to_the_captured_generation() -> 
     );
     assert!(!gate.draining(), "nothing is left to drain");
     assert!(runtime.is_active("slack-two"), "channel 2 is untouched");
+    Ok(())
+}
+
+/// Amendment 19: a webhook write admitted before its request is dropped keeps its admission
+/// across the store and ack, so the retirement drains it before it disconnects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_webhook_request_still_drains_its_admitted_write() -> Result<()> {
+    set_clock(UNIX_EPOCH + Duration::from_secs(NOW));
+    let api = FakeHttp::start(slack_answer).await?;
+    let rig = Rig::compose(slack_rig_options(&api))?;
+    rig.seed_secret(BOT_NAME, BOT).await?;
+    rig.seed_secret(SIGNING_NAME, SIGNING).await?;
+    let runtime = rig.activation.runtime().clone();
+    let held = slack(
+        "slack-held",
+        "T0000ONE",
+        "A0000ONE",
+        &reference(SIGNING_NAME),
+    );
+    rig.seed_channel(&held).await?;
+    let activated = runtime.activate(&held).await;
+    assert!(
+        activated.is_ok(),
+        "Slack activates for the held-store witness: {activated:?}"
+    );
+    let (admitted, gate) = runtime
+        .admitting_channel("slack-held")
+        .expect("published channel");
+
+    // The ingress composition over an in-memory sink that holds the store once entered.
+    let recorder = Arc::new(Recorder::default());
+    recorder.held.store(true, Ordering::SeqCst);
+    let router = rig.router_with_sink(Arc::new(LiveTeamsKeys::new()), recorder.clone());
+    let ts = "1800000000.006100";
+    let body = event("T0000ONE", "A0000ONE", ts, "held store");
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/comms/webhooks/slack-held");
+    for (header, value) in signed(SIGNING, NOW, &body) {
+        request = request.header(header, value);
+    }
+    let request = request.body(Body::from(body))?;
+    let entered = recorder.entered.notified();
+    let mut service = router;
+    let call = tokio::spawn(async move {
+        std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(&mut service, cx))
+            .await
+            .expect("router ready");
+        service.call(request).await
+    });
+    timeout(WAIT, entered)
+        .await
+        .context("the admitted request entered the held store")?;
+
+    // The client goes away mid-write: the request future is dropped.
+    call.abort();
+    let dropped = call.await;
+    assert!(
+        dropped.is_err_and(|error| error.is_cancelled()),
+        "the request future was dropped mid-write"
+    );
+    let retiring = runtime.clone();
+    let deactivation = tokio::spawn(async move {
+        retiring.deactivate("slack-held", None).await;
+    });
+    until_inactive(&rig, "slack-held").await?;
+    assert!(
+        gate.draining(),
+        "the dropped request's admitted write still holds the drain"
+    );
+    assert!(
+        !deactivation.is_finished(),
+        "deactivate waits for the admitted write"
+    );
+    assert!(recorder.ids().is_empty(), "the held store has not written");
+    let probe = OutboundMessage {
+        platform_destination: "C0000SYNTH".into(),
+        content: "probe".into(),
+        content_type: "text".into(),
+        platform_thread_id: None,
+        id: None,
+        session_id: None,
+        metadata: Map::new(),
+    };
+    admitted
+        .adapter
+        .outbound(&probe)
+        .await
+        .expect("the draining generation has not disconnected");
+
+    recorder.release.notify_one();
+    timeout(WAIT, deactivation)
+        .await
+        .context("deactivate returns once the admitted write ends")??;
+    assert_eq!(
+        recorder.ids(),
+        vec![Some(ts.to_owned())],
+        "the admitted write is stored exactly once, before the drain ends"
+    );
+    assert!(!gate.draining(), "nothing is left to drain");
+    assert!(
+        admitted.adapter.outbound(&probe).await.is_err(),
+        "the drained generation is disconnected"
+    );
     Ok(())
 }
