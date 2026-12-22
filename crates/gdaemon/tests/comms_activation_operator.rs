@@ -1242,6 +1242,18 @@ async fn press_agent_menu(
     source_action: Option<&str>,
     payload: Value,
 ) -> Result<()> {
+    let update = agent_menu_press(rig, channel, loopback, source_action, payload).await?;
+    deliver_telegram_update(rig, channel, &update).await
+}
+
+/// Sends an agent menu and returns the Telegram update that presses it, undelivered.
+async fn agent_menu_press(
+    rig: &Rig,
+    channel: &ChannelConfig,
+    loopback: &TelegramLoopback,
+    source_action: Option<&str>,
+    payload: Value,
+) -> Result<Value> {
     let active = rig
         .activation
         .runtime()
@@ -1291,7 +1303,7 @@ async fn press_agent_menu(
         .and_then(|body| body["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str())
         .context("recorded agent menu token")?;
     let menu_id: i64 = platform_id.parse()?;
-    let update = json!({
+    Ok(json!({
         "update_id": menu_id + 10_000,
         "callback_query": {
             "id": format!("agent-menu-{menu_id}"),
@@ -1299,8 +1311,7 @@ async fn press_agent_menu(
             "message": {"message_id": menu_id, "chat": {"id": 4200, "type": "private"}},
             "data": token,
         },
-    });
-    deliver_telegram_update(rig, channel, &update).await
+    }))
 }
 
 async fn deliver_telegram_update(rig: &Rig, channel: &ChannelConfig, update: &Value) -> Result<()> {
@@ -2756,6 +2767,236 @@ async fn reconnect_after_approval_refuses_the_old_press() -> Result<()> {
         .await?;
     assert_eq!(listed["attachments"], json!([]), "{listed}");
     runtime.stop().await;
+    Ok(())
+}
+
+/// A press approved at settle whose channel reconnects under the same id while its inbound
+/// row is still being inserted: the commit keeps the settle-time selection, so the press is
+/// refused and nothing is written, as when the reconnect follows the insert.
+#[tokio::test]
+async fn reconnect_during_the_insert_refuses_the_settled_press() -> Result<()> {
+    const INSERT_GATE: i64 = 5402;
+    let loopback = TelegramLoopback::new().await?;
+    let root = loopback.root.clone();
+    let rig = Rig::with_operator_inputs(
+        [],
+        loopback.config(),
+        OperatorIoInputs {
+            stt_engine: None,
+            transcript_roots: Vec::new(),
+            telegram_adapter: Some(Arc::new(move |writer| {
+                TelegramAdapter::with_api_root(&root, writer)
+            })),
+        },
+    )
+    .await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator menu reconnect port is composed");
+    let runtime = rig.activation.runtime();
+    let project = rig.project().await?;
+    let successor = rig.session(project, "active", "codex", None).await?;
+    let channel = telegram_channel("a3-menu-reconnected-mid-insert", project);
+    rig.seed_channel(&channel).await?;
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    let tools = binding_registry(operator)?;
+    let displaced = Arc::downgrade(
+        &runtime
+            .active_channel(&channel.name)
+            .context("first adapter active")?
+            .adapter,
+    );
+
+    // The press settles, then waits inside its inbound insert while the channel reconnects.
+    fixture_schema_change(
+        &rig,
+        format!(
+            "CREATE FUNCTION a3_hold_inbound() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock({INSERT_GATE}); RETURN NULL; END $$; \
+             CREATE TRIGGER a3_hold_inbound AFTER INSERT ON comms_messages \
+             FOR EACH ROW WHEN (NEW.direction = 'inbound') EXECUTE FUNCTION a3_hold_inbound()"
+        ),
+    )
+    .await?;
+    let gate = rig.pool.get().await?;
+    let gate_pid = backend_pid(&gate).await?;
+    gate.execute("SELECT pg_advisory_lock($1)", &[&INSERT_GATE])
+        .await?;
+
+    let payload = json!({"op": "set", "channel_id": channel.id, "session_id": successor});
+    let press = press_agent_menu(&rig, &channel, &loopback, Some("agent_target"), payload);
+    tokio::pin!(press);
+    let reconnect = async {
+        wait_until_blocks(&rig, gate_pid).await?;
+        tokio::time::timeout(WAIT, runtime.activate(&channel))
+            .await
+            .context("reconnect the same channel")??;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        reconnected = reconnect => reconnected?,
+        pressed = &mut press => {
+            panic!("the menu press finished before the reconnect: {pressed:?}")
+        }
+    }
+    gate.execute("SELECT pg_advisory_unlock($1)", &[&INSERT_GATE])
+        .await?;
+    drop(
+        tokio::time::timeout(WAIT, press)
+            .await
+            .context("finish the displaced press")?,
+    );
+
+    assert_eq!(
+        rig.config(&channel).await?,
+        Value::Object(channel.config_json.clone()),
+        "the reconnected channel must not receive the settled press's selection"
+    );
+    let active = runtime
+        .active_channel(&channel.name)
+        .context("reconnected channel active")?;
+    assert_eq!(active.config.id, channel.id);
+    assert!(
+        !std::ptr::addr_eq(displaced.as_ptr(), Arc::as_ptr(&active.adapter)),
+        "the reconnect must publish a new adapter"
+    );
+    assert_eq!(
+        active.config.config_json["telegram_agent_targets"],
+        json!({})
+    );
+    drop(active);
+    let listed = tools
+        .call(
+            "gobby-communications",
+            "list_conversation_attachments",
+            binding_context(&rig, project, successor),
+            json!({}),
+        )
+        .await?;
+    assert_eq!(listed["attachments"], json!([]), "{listed}");
+    runtime.stop().await;
+    Ok(())
+}
+
+/// Guard: one inbound batch settles every press before it commits any, so no bound on the
+/// settled presses may drop one of them. Each press switches the conversation to the other
+/// target, and every durable switch is recorded in order.
+#[tokio::test]
+async fn one_batch_of_forty_presses_commits_every_switch() -> Result<()> {
+    const PRESSES: usize = 40;
+    let loopback = TelegramLoopback::new().await?;
+    let root = loopback.root.clone();
+    let rig = Rig::with_operator_inputs(
+        [],
+        loopback.config(),
+        OperatorIoInputs {
+            stt_engine: None,
+            transcript_roots: Vec::new(),
+            telegram_adapter: Some(Arc::new(move |writer| {
+                TelegramAdapter::with_api_root(&root, writer)
+            })),
+        },
+    )
+    .await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator menu batch port is composed");
+    let project = rig.project().await?;
+    let first = rig.session(project, "active", "codex", None).await?;
+    let second = rig.session(project, "active", "codex", None).await?;
+    let channel = telegram_channel("a3-menu-batch-of-forty", project);
+    rig.seed_channel(&channel).await?;
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    fixture_schema_change(
+        &rig,
+        format!(
+            "CREATE TABLE a3_switches (seq bigserial PRIMARY KEY, target text); \
+             CREATE FUNCTION a3_record_switch() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN INSERT INTO a3_switches (target) \
+             VALUES (NEW.config_json #>> '{{telegram_agent_targets,dm:{CHAT}}}'); \
+             RETURN NULL; END $$; \
+             CREATE TRIGGER a3_record_switch AFTER UPDATE ON comms_channels FOR EACH ROW \
+             WHEN (NEW.id = '{}'::uuid AND \
+             OLD.config_json #> '{{telegram_agent_targets,dm:{CHAT}}}' IS DISTINCT FROM \
+             NEW.config_json #> '{{telegram_agent_targets,dm:{CHAT}}}') \
+             EXECUTE FUNCTION a3_record_switch()",
+            channel.id,
+        ),
+    )
+    .await?;
+
+    let targets = (0..PRESSES)
+        .map(|press| if press % 2 == 0 { first } else { second })
+        .collect::<Vec<_>>();
+    let mut updates = Vec::with_capacity(PRESSES);
+    for &target in &targets {
+        let payload = json!({"op": "set", "channel_id": channel.id, "session_id": target});
+        updates.push(
+            agent_menu_press(&rig, &channel, &loopback, Some("agent_target"), payload).await?,
+        );
+    }
+    let selected = rig
+        .activation
+        .runtime()
+        .active_channel(&channel.name)
+        .context("selected adapter")?;
+    let headers = [(
+        "x-telegram-bot-api-secret-token".to_owned(),
+        WEBHOOK_SECRET.to_owned(),
+    )];
+    let mut batch = Vec::with_capacity(PRESSES);
+    for update in &updates {
+        let bytes = serde_json::to_vec(update)?;
+        batch.extend(
+            selected
+                .adapter
+                .inbound(InboundDelivery::Pushed {
+                    payload: &bytes,
+                    headers: &headers,
+                })
+                .await?,
+        );
+    }
+    assert_eq!(batch.len(), PRESSES, "every press parses to one message");
+    let handled = rig
+        .activation
+        .inbound()
+        .handle_verified_inbound(&channel.name, channel.id, batch)
+        .await
+        .map_err(sink_failure)?;
+    selected.adapter.acknowledge(&handled).await?;
+    drop(selected);
+
+    let switches = rig
+        .pool
+        .get()
+        .await?
+        .query("SELECT target FROM a3_switches ORDER BY seq", &[])
+        .await?
+        .iter()
+        .map(|row| row.get::<_, Option<String>>(0))
+        .collect::<Vec<_>>();
+    let expected = targets
+        .iter()
+        .map(|target| Some(target.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        switches, expected,
+        "every press in the batch must commit its own switch, in order"
+    );
+    assert_eq!(
+        rig.config(&channel).await?["telegram_agent_targets"][format!("dm:{CHAT}")],
+        json!(second)
+    );
+    rig.activation.runtime().stop().await;
     Ok(())
 }
 

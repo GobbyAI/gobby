@@ -1409,6 +1409,51 @@ async fn dropped_attach_during_its_cancel_still_publishes() {
     drop_at_gate_then_check(&harness, &gate).await;
 }
 
+/// A clear dropped while its durable write is still pending, then a restore from the row
+/// read before that clear: the restore waits until the clear resolves and installs nothing,
+/// so memory and the stored target agree that the conversation is free.
+#[tokio::test]
+async fn restore_during_a_dropped_clear_installs_no_cleared_holder() {
+    let harness = Harness::new(telegram_channel());
+    harness.add_session(session(HOLDER, PROJECT_ID));
+    harness.attach("dm:42", HOLDER).await;
+    let before_clear = harness.stored_channel();
+    let gate = Arc::new(Gate::default());
+    harness.world().target_gate = Some(Arc::clone(&gate));
+
+    let clear = harness
+        .bindings
+        .clear_conversation_target(CHANNEL, "dm:42", HOLDER);
+    tokio::select! {
+        biased;
+        result = clear => panic!("the clear finished past its gate: {result:?}"),
+        () = gate.entered.notified() => {}
+    }
+    let mut restore = std::pin::pin!(harness.bindings.restore_telegram_targets(&before_clear));
+    let early = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(restore.as_mut(), cx))
+    })
+    .await;
+    assert!(
+        early.is_pending(),
+        "the restore ran while the dropped clear was unresolved: {early:?}"
+    );
+    gate.release.notify_one();
+    let restored = tokio::time::timeout(WAIT, restore).await;
+
+    assert!(
+        restored.is_ok(),
+        "the restore did not finish once the clear resolved"
+    );
+    assert_eq!(harness.stored_targets(), json!({}));
+    assert_eq!(
+        harness.bindings.raw_holder(CHANNEL_ID, "dm:42"),
+        None,
+        "the clear committed, so the restore must not reinstall its holder"
+    );
+    assert!(harness.bindings.raw_bindings().is_empty());
+}
+
 #[tokio::test]
 async fn new_holder_records_mirror_offset_and_cancels_once() {
     let harness = Harness::new(telegram_channel());
