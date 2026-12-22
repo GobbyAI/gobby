@@ -518,6 +518,8 @@ fn chmod_no_follow(path: &Path, mode: u32) {
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return;
     };
+    // Linux mode_t is already u32. Narrower mode types still need the checked conversion.
+    #[cfg(not(target_os = "linux"))]
     let Ok(mode) = libc::mode_t::try_from(mode) else {
         return;
     };
