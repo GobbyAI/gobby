@@ -631,3 +631,91 @@ fn windows_reload_refuses_new_nearer_git_marker() {
         assert_eq!(live_pipelines(db), ["seeded-pipeline"]);
     });
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_reload_rechecks_checkout_between_retirements() {
+    let main = Scratch::new();
+    let child = main.0.join("registered-child");
+    let home = main.0.join("home");
+    fs::create_dir(&child).unwrap();
+    fs::create_dir(&home).unwrap();
+    init_checkout(&main.0);
+    let workflows = child.join(".gobby/workflows");
+    for (path, body) in FILES {
+        write(&workflows, path, body);
+    }
+
+    with_database(|db, pool, runtime| {
+        let pool = Arc::new(pool);
+        register(db, LOCAL, PROJECT, &child);
+        assert_eq!(reload_project(&home, &pool, runtime).synced, 4);
+        for (path, _) in FILES {
+            fs::remove_file(workflows.join(path)).unwrap();
+        }
+        let checkouts = runtime
+            .block_on(registered_checkouts(&pool, LOCAL, Some(PROJECT)))
+            .unwrap();
+        let plan = plan_reload(&home, &checkouts);
+        let store = PipelineStore::from_shared_pool(pool);
+
+        let report = std::thread::scope(|threads| {
+            let mut barrier = db.transaction().unwrap();
+            barrier
+                .batch_execute("LOCK TABLE agent_definitions IN ACCESS EXCLUSIVE MODE")
+                .unwrap();
+            let applying = threads.spawn(|| runtime.block_on(apply_reload(&store, &plan)));
+            // Wait for the first retirement to reach PostgreSQL with its checkout
+            // check already complete, then add the nearer marker before it finishes.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let waiting: bool = barrier
+                    .query_one(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM pg_locks
+                             WHERE locktype = 'relation' AND NOT granted
+                               AND relation = 'agent_definitions'::regclass
+                               AND database = (SELECT oid FROM pg_database
+                                               WHERE datname = current_database())
+                         )",
+                        &[],
+                    )
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "agent retirement never reached the lock"
+                );
+            }
+            fs::create_dir(child.join(".git")).unwrap();
+            barrier.commit().unwrap();
+            applying.join().unwrap().unwrap()
+        });
+        assert_eq!(report.synced, 0);
+        assert_eq!(report.orphaned, 1);
+        assert!(report.errors.is_empty());
+        let live_names: Vec<String> = db
+            .query(
+                "SELECT name FROM agent_definitions WHERE project_id = $1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT name FROM pipeline_definitions WHERE project_id = $1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT name FROM rule_definitions WHERE project_id = $1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT name FROM session_variable_defaults WHERE project_id = $1 AND deleted_at IS NULL
+                 ORDER BY name",
+                &[&PROJECT],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            live_names,
+            ["reload-pipeline", "reload-rule", "reload-variable"]
+        );
+    });
+}
