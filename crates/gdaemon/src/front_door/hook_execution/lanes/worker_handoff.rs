@@ -1,37 +1,16 @@
-//! The worker handoff adapters. Unbound: nothing staged, as the door does today.
+//! The worker handoff lane. Each staged handoff a hook triggers, T17 (after a tool), A22
+//! (stop), M8 (compact boundary) and A27 (Codex compact watch), hops into Python through the
+//! D75 `handoff_delivery` worker op, which owns the claim and the pane delivery until TERM-HOST
+//! moves at CP-WAVE5-CUT.
 
 use std::sync::Arc;
 
-use gobby_core::route_family::BoxFut;
-use gobby_workflows::event::HookEvent;
-
 use super::{LaneHandles, WorkerHandoff};
-use crate::hook_handlers::composer::provider_recovery::WakeBinding;
+use crate::hook_handlers::composer::worker_handoff::OwnedWorkerHandoff;
+use crate::lifecycle::worker_ops::WorkerOps;
 
-pub(super) fn worker_handoff(_handles: &LaneHandles) -> Arc<dyn WorkerHandoff> {
-    Arc::new(UnboundWorkerHandoff)
-}
-
-struct UnboundWorkerHandoff;
-
-impl WorkerHandoff for UnboundWorkerHandoff {
-    fn after_tool<'a>(
-        &'a self,
-        _binding: WakeBinding<'a>,
-        _event: &'a HookEvent,
-    ) -> BoxFut<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn stop<'a>(&'a self, _binding: WakeBinding<'a>) -> BoxFut<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn compact_boundary<'a>(&'a self, _binding: WakeBinding<'a>) -> BoxFut<'a, ()> {
-        Box::pin(async {})
-    }
-
-    fn codex_compact_watch<'a>(&'a self, _binding: WakeBinding<'a>) -> BoxFut<'a, ()> {
-        Box::pin(async {})
-    }
+pub(super) fn worker_handoff(handles: &LaneHandles) -> Arc<dyn WorkerHandoff> {
+    Arc::new(OwnedWorkerHandoff {
+        worker: WorkerOps::clone(&handles.worker_ops),
+    })
 }
