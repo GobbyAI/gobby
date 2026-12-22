@@ -4,7 +4,7 @@ mod worktree_create;
 
 pub(crate) use worktree_create::registered_checkout;
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Instant};
 
 use gobby_agents::runs::store::HubRuns;
 use gobby_core::{
@@ -449,6 +449,7 @@ impl SessionActivation for ActivationRuleDriver<'_> {
         session_id: Uuid,
         project: Option<Uuid>,
         scope: Option<EpochScope>,
+        deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             let (Some(project), Some(scope)) = (project, scope) else {
@@ -466,7 +467,7 @@ impl SessionActivation for ActivationRuleDriver<'_> {
                     && row.source == event.source.as_str()
             }) {
                 self.owner
-                    .reconcile(event, session_id, Some(project), Some(scope))
+                    .reconcile(event, session_id, Some(project), Some(scope), deadline)
                     .await?;
             }
             Ok(())

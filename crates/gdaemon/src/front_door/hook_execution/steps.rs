@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use super::replay_evidence::DeliveryCaller;
 use super::{CodexObservationsPort, UnboundCheckoutBackend, failed};
 use crate::nodes::hooks::codex_observations::{CodexObservationLimits, ReadWindow, read_held};
 
@@ -176,6 +177,7 @@ pub(super) struct Translator {
     pub(super) hub: Uuid,
     /// The delivery's checked session row, when it has one.
     pub(super) row: Option<SessionRow>,
+    pub(super) caller: DeliveryCaller,
 }
 
 impl Translator {

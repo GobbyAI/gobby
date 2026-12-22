@@ -370,6 +370,61 @@ fn start_index_availability_uses_local_project_stats_and_latches_true() -> Resul
     })
 }
 
+/// Marks the project indexed on this machine, with `total` symbols.
+async fn indexed(pool: &Pool, total: i32) -> Result<()> {
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            "INSERT INTO code_indexed_projects (id) VALUES ($1) ON CONFLICT DO NOTHING",
+            &[&PROJECT],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO code_indexed_project_states
+                 (machine_id, project_id, root_path, total_symbols)
+             VALUES ($1, $2, '/fixture/project', $3)",
+            &[&MACHINE, &PROJECT, &total],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// N1 (RED 5376, PASS guard). The ordinary `settle_start_fact` stays active-only: on an expired
+/// row it writes nothing, though the fact it settles holds. Only the separate entry point for a
+/// row the start accepted may settle an expired one (plan 5376/5377, K3). The active control
+/// latches the same fact.
+#[test]
+fn start_fact_on_an_expired_row_writes_nothing() -> Result<()> {
+    with_session("expired", async |pool| {
+        set_up_terminal(&pool).await?;
+        indexed(&pool, 4).await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+        let before = snapshot(&pool).await?;
+        prepare_index(&rows).await?;
+        assert_eq!(snapshot(&pool).await?, before);
+
+        pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.execute(
+                "UPDATE sessions SET status = 'active' WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        prepare_index(&rows).await?;
+        assert_eq!(
+            snapshot(&pool).await?["variables"]["code_index_available"],
+            true,
+            "the active control settles the fact"
+        );
+        Ok(())
+    })
+}
+
 const ARM: &str = "_found_work_gate_armed_at";
 const EARLIEST: &str = "2026-01-02T03:04:05+00:00";
 const OLDER: &str = "2026-01-01T03:04:05+00:00";

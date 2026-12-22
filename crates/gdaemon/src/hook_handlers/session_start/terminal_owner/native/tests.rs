@@ -379,6 +379,178 @@ fn unavailable_locked_proof_preserves_matching_binding_and_context() -> anyhow::
     )
 }
 
+/// A live CLI with its own session and controlling terminal, as a pane's shell runs.
+struct PaneCli {
+    child: std::process::Child,
+    _controller: std::os::fd::OwnedFd,
+    host_stamp: f64,
+}
+
+impl PaneCli {
+    fn spawn() -> anyhow::Result<Self> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: the descriptors are output parameters and the optional pointers may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if opened < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: openpty succeeded and both file descriptors are newly owned.
+        let (controller, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let mut command = std::process::Command::new("/bin/sleep");
+        command.arg("120").stdin(std::process::Stdio::from(slave));
+        // SAFETY: the child only sets its session and controlling terminal; neither call
+        // touches the parent's memory or locks.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0
+                    || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        let host_stamp = chrono::Utc::now().timestamp_micros() as f64 / 1_000_000.0;
+        Ok(Self {
+            child,
+            _controller: controller,
+            host_stamp,
+        })
+    }
+
+    fn proof(&self) -> anyhow::Result<LocalCliProof> {
+        let pid = self.child.id();
+        let birth = process_birth_identity(pid)
+            .ok_or_else(|| anyhow::anyhow!("the pane CLI has no process birth"))?;
+        Ok(LocalCliProof { pid, birth })
+    }
+}
+
+impl Drop for PaneCli {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn set_status(store: &NativeTerminalStore, status: &str) -> anyhow::Result<()> {
+    store
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET status = $2 WHERE id = $1",
+            &[&SESSION, &status],
+        )
+        .await?;
+    Ok(())
+}
+
+/// `row`, as a start selected it over its expired row.
+fn expired(row: &StartRow) -> StartRow {
+    StartRow {
+        status: Some("expired".into()),
+        ..row.clone()
+    }
+}
+
+/// N3 (RED 5376, PASS guard), valid proof. The ordinary `bind_verified` stays active-only: a CLI
+/// whose pane verifies binds nothing to an expired row it was not told to accept, and writes
+/// nothing. Only the separate entry point for a row the start accepted may bind it (plan
+/// 5376/5377, K3). The active control binds the same pane.
+#[test]
+fn verified_pane_binds_nothing_to_an_unaccepted_expired_row() -> anyhow::Result<()> {
+    with_binding(State::Pending, None, false, async |store, row, _| {
+        let cli = PaneCli::spawn()?;
+        let proof = cli.proof()?;
+        let process = json!({"pgid": proof.pid, "start_time": cli.host_stamp});
+        store
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE terminals SET process = $2 WHERE id = $1",
+                &[&TERMINAL, &process],
+            )
+            .await?;
+        let context = json!({
+            "parent_pid": proof.pid,
+            "parent_create_time": proof.birth.created_at,
+            "gobby_terminal_id": TERMINAL,
+        });
+        set_context(&store, &context).await?;
+        set_status(&store, "expired").await?;
+        let outcome = store
+            .bind_verified(&expired(&row), TERMINAL, &proof)
+            .await
+            .expect("expired row");
+        assert_eq!(outcome, TerminalBindOutcome::NoCandidate);
+        assert_eq!(binding_snapshot(&store).await?, (None, context.clone()));
+
+        set_status(&store, "active").await?;
+        let outcome = store
+            .bind_verified(&row, TERMINAL, &proof)
+            .await
+            .expect("active control");
+        assert_eq!(
+            outcome,
+            TerminalBindOutcome::Bound,
+            "the active control binds"
+        );
+        Ok(())
+    })
+}
+
+/// N3 (RED 5376, PASS guard), refused proof. The pane has exited while this live CLI names it, so
+/// its proof is refused; on an unaccepted expired row the ordinary `bind_verified` neither
+/// releases the pane nor clears the row's stored terminal id. The active control releases and
+/// clears both, as `evaluated_refusal_releases_binding_and_clears_context` pins.
+#[test]
+fn refused_pane_leaves_an_unaccepted_expired_row_unchanged() -> anyhow::Result<()> {
+    with_binding(
+        State::Exited,
+        Some(SESSION),
+        false,
+        async |store, row, proof| {
+            set_status(&store, "expired").await?;
+            let outcome = store
+                .bind_verified(&expired(&row), TERMINAL, &proof)
+                .await
+                .expect("expired row");
+            assert_eq!(outcome, TerminalBindOutcome::NoCandidate);
+            assert_eq!(
+                binding_snapshot(&store).await?,
+                (Some(SESSION), stored_context())
+            );
+
+            set_status(&store, "active").await?;
+            store
+                .bind_verified(&row, TERMINAL, &proof)
+                .await
+                .expect("active control");
+            assert_eq!(
+                binding_snapshot(&store).await?,
+                (None, cleared_context()),
+                "the active control releases the pane"
+            );
+            Ok(())
+        },
+    )
+}
+
 #[test]
 fn host_shell_stamp_allows_post_spawn_delay_but_rejects_pid_reuse() {
     let kernel_birth = 1_700_000_000.237_109;

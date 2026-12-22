@@ -284,6 +284,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "remaining_preparation",
         "rule_bypass",
         "server_names",
+        "session_start",
         "skill_hints",
         "startup_claim_commit",
         "stop_runtime",

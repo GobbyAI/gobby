@@ -130,12 +130,28 @@ impl GatewayPolicy {
             .unwrap_or_else(|| Instant::now() + PREFLIGHT_TIMEOUT);
         // The repair writes, so it runs only for a stored session within its own project.
         if let Some(row) = row.as_ref().filter(|row| project == Some(row.project_id)) {
+            // The repair writes under the stored row's machine, so only the caller's verified
+            // agent authority for this very row scopes it (Local on the hub, else the row's
+            // node); any other caller, a nil machine or a nil hub scopes nothing and the
+            // reconcile refuses it (origin.rs:20-26, hook_deferred_activation.rs:333-337).
+            let scope = ctx
+                .effect_authority
+                .as_ref()
+                .filter(|authority| authority.binds(row.id, row.project_id, row.machine_id))
+                .filter(|_| !row.machine_id.is_nil() && !self.hub.is_nil())
+                .map(|_| {
+                    if row.machine_id == self.hub {
+                        EpochScope::Local
+                    } else {
+                        EpochScope::Remote(row.machine_id)
+                    }
+                });
             reconcile_ahead(
                 self.activation.as_ref(),
                 &event,
                 row.id,
                 Some(row.project_id),
-                None,
+                scope,
                 deadline,
             )
             .await;

@@ -77,7 +77,7 @@ impl StartLifecyclePorts for TerminalWitness<'_> {
         _: &'a LifecycleScope,
         _: SessionStartWrite<'a>,
         _: Option<&'a str>,
-    ) -> BoxFut<'a, Result<Option<Uuid>, HandlerError>> {
+    ) -> BoxFut<'a, Result<StartWrite, HandlerError>> {
         panic!("the terminal witness has an already settled row")
     }
 
@@ -150,6 +150,7 @@ fn materialized() -> LifecycleRow {
         terminal_context: json!({"gobby_terminal_id": "previous-terminal", "tty": "/dev/previous"})
             .as_object()
             .cloned(),
+        admission: RowAdmission::Live,
     }
 }
 

@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
 use gobby_agents::activation::ActivationError;
@@ -73,6 +73,11 @@ fn runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .expect("a runtime")
+}
+
+/// A reconcile deadline no fixture here reaches: these rows drive the body, not its budget.
+fn ample() -> Instant {
+    Instant::now() + Duration::from_secs(60)
 }
 
 /// An isolated run database with the machines, the project and the synthetic rules. Fields
@@ -384,6 +389,7 @@ impl SessionActivation for Recorder {
         _session_id: Uuid,
         _project: Option<Uuid>,
         _hook_scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             self.record("first".into());
@@ -437,6 +443,7 @@ impl DefaultAgentActivation for Recorder {
     fn activate(
         &self,
         start: VerifiedSessionStart,
+        _deadline: tokio::time::Instant,
     ) -> BoxFut<'_, Result<SessionStartActivation, ActivationError>> {
         Box::pin(async move {
             let during = self.during_activation.get(&start.session_id).copied();
@@ -495,6 +502,7 @@ fn body_in(
             uuid(session),
             Some(uuid(project)),
             scope,
+            ample(),
         ))
         .map_err(|error| anyhow!("the reconcile body failed: {error:?}"))
 }
@@ -1080,12 +1088,14 @@ fn a_hook_without_machine_scope_or_project_is_refused_before_any_seam_or_write()
         uuid(SESSION),
         Some(uuid(PROJECT)),
         None,
+        ample(),
     ));
     let projectless = runtime().block_on(reconcile.reconcile_body(
         &start,
         uuid(SESSION),
         None,
         Some(EpochScope::Local),
+        ample(),
     ));
 
     assert_eq!(unscoped, Ok(refusal(ReconcileReason::ScopeUnavailable)));
@@ -1310,6 +1320,7 @@ fn the_composite_runs_the_transcript_activation_first_then_the_body_even_after_i
         uuid(SESSION),
         Some(uuid(PROJECT)),
         Some(EpochScope::Local),
+        ample(),
     ));
 
     assert_eq!(answer, Err(DriverError::SeamUnavailable));
@@ -1348,6 +1359,7 @@ fn the_final_write_waits_for_the_session_step_lock() -> Result<()> {
             uuid(SESSION),
             Some(uuid(PROJECT)),
             Some(EpochScope::Local),
+            ample(),
         ));
         let held = pending.as_mut();
         let waited = hub

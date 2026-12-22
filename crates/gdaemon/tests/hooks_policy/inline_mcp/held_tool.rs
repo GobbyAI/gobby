@@ -101,6 +101,9 @@ async fn composed(
             native_failures: Default::default(),
         },
         tools,
+        coordinator: std::sync::Arc::new(
+            gobby_ingress::sessions::coordinator::SessionCoordinator::default(),
+        ),
     };
     let owner = hook_extensions(inputs, &mut extensions).await;
     extensions.insert(lane_handles(

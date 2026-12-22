@@ -70,13 +70,16 @@ pub trait RegisteredTools: ToolRegistrations {
 /// error is logged and the pass runs as if it had not been called.
 pub trait SessionActivation: Send + Sync {
     /// Reconcile session `session_id` in `project` for `event`.
-    /// `hook_scope` is available only for a verified hook delivery.
+    /// `hook_scope` is available only for a verified hook delivery. A lock wait the reconcile
+    /// starts under a step lock ends by `deadline`, and such a transaction dropped before it
+    /// settles closes its connection, so an overrun leaves no backend queued on the lock.
     fn reconcile<'a>(
         &'a self,
         event: &'a HookEvent,
         session_id: Uuid,
         project: Option<Uuid>,
         hook_scope: Option<EpochScope>,
+        deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>>;
 }
 
@@ -90,6 +93,7 @@ impl SessionActivation for UnboundActivation {
         _session_id: Uuid,
         _project: Option<Uuid>,
         _hook_scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async { Ok(()) })
     }
@@ -170,9 +174,10 @@ pub(crate) async fn reconcile_ahead(
     if budget.is_zero() {
         return;
     }
+    let until = Instant::now() + budget;
     match tokio::time::timeout(
         budget,
-        activation.reconcile(event, session_id, project, hook_scope),
+        activation.reconcile(event, session_id, project, hook_scope, until),
     )
     .await
     {

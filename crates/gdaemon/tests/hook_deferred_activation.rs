@@ -205,6 +205,7 @@ impl MaterializedActivation for Steps {
         _event: &'a mut HookEvent,
         session: &'a SessionRow,
         transcript_path: Option<&'a str>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<Vec<ContextPart>, HandlerError>> {
         self.0.push(format!(
             "body {} {}",
