@@ -31,6 +31,7 @@ pub fn delegate_after_tool_handoff<'a>(
     }
 }
 
+pub mod agy;
 pub mod boundary;
 pub mod command;
 mod owner;
