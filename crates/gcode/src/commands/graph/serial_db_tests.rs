@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use super::clear_project_graph;
 use crate::commands::graph::projects::read_graph_project_ids;
@@ -280,8 +281,34 @@ fn orphan_graph_reap_removes_only_the_retired_overlay() -> anyhow::Result<()> {
         ])
     );
 
-    let (result, _) =
-        observe_holds(|| super::clear_with_mode(&context, crate::output::Format::Json, true));
+    let now = Instant::now();
+    let (result, events) = observe_holds(|| {
+        super::clear_orphan_with_deadline(
+            &context,
+            crate::output::Format::Json,
+            super::OrphanGraphDeadlines {
+                work: now,
+                cleanup: now + Duration::from_secs(15),
+            },
+        )
+    });
+    result?;
+    assert!(events.is_empty());
+    assert_eq!(
+        namespace_node_count(&mut client.0, &project_id.to_string())?,
+        2
+    );
+
+    let (result, _) = observe_holds(|| {
+        super::clear_orphan_with_deadline(
+            &context,
+            crate::output::Format::Json,
+            super::OrphanGraphDeadlines {
+                work: now + Duration::from_secs(15),
+                cleanup: now + Duration::from_secs(30),
+            },
+        )
+    });
     result?;
 
     let after: BTreeSet<_> = read_graph_project_ids(&mut client.0)?.into_iter().collect();

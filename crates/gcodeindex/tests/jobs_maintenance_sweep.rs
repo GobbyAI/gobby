@@ -248,7 +248,13 @@ struct FakeCommands {
 }
 
 impl SweepCommands for FakeCommands {
-    fn graph_clear_orphan(&self, project_id: &str, env: &ProviderEnvironment) -> ClearOutcome {
+    fn graph_clear_orphan(
+        &self,
+        project_id: &str,
+        env: &ProviderEnvironment,
+        _cutoff: SystemTime,
+        _cleanup_cutoff: SystemTime,
+    ) -> ClearOutcome {
         appended(
             &self.log,
             format!("graph_clear {project_id} grant={}", grant(env)),
@@ -1044,6 +1050,7 @@ fn orphan_graph_deadline_retains_authority_and_retries() {
     dir="${0%/*}"
     if [ ! -f "$dir/first-deadline" ]; then
         printf '%s\n' "$GOBBY_GCODE_ORPHAN_GRAPH_DEADLINE_MS" > "$dir/first-deadline"
+        printf '%s\n' "$GOBBY_GCODE_ORPHAN_GRAPH_CLEANUP_DEADLINE_MS" > "$dir/cleanup-deadline"
         printf '%s\n' '{"success":false,"code":"code_graph_cleanup_deferred"}'
         exit 0
     fi
@@ -1079,6 +1086,7 @@ printf '%s\n' '{"success":true}'"#,
         "an expired cooperative slice must be retryable rather than a command failure"
     );
     assert!(first.sweep.purged.is_empty());
+    assert!(first.sweep.deferred.contains(O1));
     assert_eq!(harness.count(&format!("purge {O1}")), 0);
     assert!(!harness.dir.path().join("vector-cleared").exists());
     let deadline: u128 = fs::read_to_string(harness.dir.path().join("first-deadline"))
@@ -1088,11 +1096,25 @@ printf '%s\n' '{"success":true}'"#,
         .expect("the graph child must receive an absolute cutoff in milliseconds");
     assert!(deadline > started.as_millis());
     assert!(deadline <= (finished + settings.index_timeout / 2).as_millis());
+    let cleanup: u128 = fs::read_to_string(harness.dir.path().join("cleanup-deadline"))
+        .expect("the graph child recorded its cleanup cutoff")
+        .trim()
+        .parse()
+        .expect("the graph child must receive its own cleanup cutoff");
+    assert_eq!(cleanup - deadline, (settings.index_timeout / 2).as_millis());
 
     let second = job.pass(&ctx(), &settings).expect("retry pass");
     assert_eq!(second.sweep.purged, [O1]);
     assert!(harness.dir.path().join("vector-cleared").exists());
     assert_eq!(harness.count(&format!("purge {O1}")), 1);
+}
+
+fn synthetic_graph_clear(
+    commands: &GcodeCliSweepCommands,
+    env: &ProviderEnvironment,
+) -> ClearOutcome {
+    let now = SystemTime::now();
+    commands.graph_clear_orphan(O1, env, now + GRAPH_TIMEOUT / 2, now + GRAPH_TIMEOUT)
 }
 
 /// A fake `gcode` that records its argv and the launch's marker, then runs `then`.
@@ -1141,7 +1163,7 @@ fn the_graph_clear_is_orphan_only_with_its_value_in_flag_form() {
     let dir = TempDir::new().unwrap();
     let (commands, env) = recording(dir.path(), CLEARED);
 
-    let outcome = commands.graph_clear_orphan(O1, &env);
+    let outcome = synthetic_graph_clear(&commands, &env);
 
     assert_eq!(outcome, ClearOutcome::Cleared);
     assert_eq!(
@@ -1229,7 +1251,7 @@ fn a_clear_reporting_failure_on_success_exit_is_a_failure() {
     );
 
     for outcome in [
-        commands.graph_clear_orphan(O1, &env),
+        synthetic_graph_clear(&commands, &env),
         commands.vector_clear_orphan(O1, &env),
     ] {
         assert!(matches!(outcome, ClearOutcome::Failed(_)), "{outcome:?}");
@@ -1248,7 +1270,7 @@ exit 1"#
     );
 
     assert_eq!(
-        commands.graph_clear_orphan(O1, &env),
+        synthetic_graph_clear(&commands, &env),
         ClearOutcome::NoLongerOrphaned
     );
     assert_eq!(
@@ -1269,7 +1291,7 @@ exit 1"#
         ),
     );
 
-    let outcome = commands.graph_clear_orphan(O1, &env);
+    let outcome = synthetic_graph_clear(&commands, &env);
 
     let ClearOutcome::Failed(failure) = outcome else {
         panic!("expected a failure, got {outcome:?}");
@@ -1302,7 +1324,7 @@ fn a_missing_binary_is_an_unavailable_failure() {
     let commands = GcodeCliSweepCommands::new(dir.path().join("absent-gcode"));
     let env = ProviderEnvironment::new();
 
-    let ClearOutcome::Failed(failure) = commands.graph_clear_orphan(O1, &env) else {
+    let ClearOutcome::Failed(failure) = synthetic_graph_clear(&commands, &env) else {
         panic!("expected a failure");
     };
     assert_eq!(failure.kind, FailureKind::Unavailable);

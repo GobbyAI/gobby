@@ -354,7 +354,13 @@ impl SweepStore for Orphans {
 struct Clears(ClearOutcome);
 
 impl SweepCommands for Clears {
-    fn graph_clear_orphan(&self, _project_id: &str, _env: &ProviderEnvironment) -> ClearOutcome {
+    fn graph_clear_orphan(
+        &self,
+        _project_id: &str,
+        _env: &ProviderEnvironment,
+        _cutoff: std::time::SystemTime,
+        _cleanup_cutoff: std::time::SystemTime,
+    ) -> ClearOutcome {
         self.0.clone()
     }
 

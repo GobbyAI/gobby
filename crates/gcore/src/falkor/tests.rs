@@ -636,6 +636,91 @@ mod falkor_store {
             "release deletes the holder key"
         );
     }
+
+    #[test]
+    #[serial_test::serial(falkor_snapshot_suspension)]
+    fn bounded_snapshot_schedule_mutation_aborts_after_cleanup_deletes_holder() -> anyhow::Result<()>
+    {
+        use crate::falkor::suspension::{
+            BEFORE_HOLDER_EXEC, SnapshotWaitDeferred, mutate_while_held,
+        };
+        use std::time::{Duration, Instant};
+
+        let Some((config, graph_name)) = live_falkor_fixture()? else {
+            eprintln!(
+                "skipping bounded snapshot interleaving: GOBBY_TEST_FALKOR_PASSWORD is unset"
+            );
+            return Ok(());
+        };
+        let mut conn = raw_connection(&config);
+        let found_save = config_get_save(&mut conn);
+        let saved_key_existed = exists(&mut conn, SAVED_KEY);
+        assert!(
+            !saved_key_existed,
+            "the isolated store has no pending restore"
+        );
+        let mut restore = RestoreStore {
+            conn,
+            found_save,
+            saved_key_existed,
+        };
+        config_set_save(&mut restore.conn, SCHEDULE)?;
+
+        let now = Instant::now();
+        let work = now + Duration::from_secs(5);
+        let suspension =
+            SnapshotSuspension::acquire_bounded(&config, work, now + Duration::from_secs(10))?;
+        let holder = suspension.holder_key().to_owned();
+        assert_eq!(
+            config_get_save(&mut restore.conn),
+            "",
+            "CONFIG SET executes under MULTI"
+        );
+
+        let mut writer = GraphClient::from_config(&config, &graph_name)?;
+        let mut cleanup = GraphClient::from_config(&config, &graph_name)?;
+        let released = holder.clone();
+        BEFORE_HOLDER_EXEC.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                cleanup
+                    .delete_holder(&released)
+                    .expect("delete the watched holder");
+                heal(&mut cleanup).expect("restore before the pending EXEC");
+            })));
+        });
+        let result = mutate_while_held(
+            writer.redis(),
+            &holder,
+            work,
+            redis::pipe()
+                .atomic()
+                .cmd("CONFIG")
+                .arg("SET")
+                .arg("save")
+                .arg(""),
+        );
+        let error = result.expect_err("EXEC must abort after the watched holder is deleted");
+        assert!(
+            SnapshotWaitDeferred::is_in(&error),
+            "aborted EXEC is a deferral"
+        );
+        assert_eq!(
+            error.to_string(),
+            "snapshot suspension holder changed before EXEC",
+            "the deferral came from the store aborting EXEC"
+        );
+        assert!(
+            !exists(&mut restore.conn, &holder),
+            "late work leaves the holder absent"
+        );
+        assert_eq!(
+            config_get_save(&mut restore.conn),
+            SCHEDULE,
+            "late work leaves saves restored"
+        );
+        eprintln!("observed snapshot suspension abort: {error}");
+        Ok(())
+    }
 }
 
 #[test]
@@ -726,6 +811,21 @@ fn query_timeout_floors_subsecond_socket_budget() {
         query_timeout_from_socket(Duration::from_millis(150)),
         Duration::from_millis(1)
     );
+}
+
+#[test]
+fn bounded_query_caps_the_server_timeout_and_rejects_an_expired_budget() -> anyhow::Result<()> {
+    let configured = Duration::from_secs(30);
+    let late_budget = Duration::from_millis(375);
+    let timeout = bounded_query_timeout(configured, late_budget)?;
+    assert!(timeout > Duration::ZERO && timeout <= late_budget);
+    assert_eq!(
+        bounded_query_timeout(Duration::from_secs(1), Duration::from_secs(5))?,
+        Duration::from_secs(1),
+    );
+    assert!(bounded_query_timeout(configured, Duration::ZERO).is_err());
+    assert!(bounded_query_timeout(configured, Duration::from_nanos(1)).is_err());
+    Ok(())
 }
 
 #[test]

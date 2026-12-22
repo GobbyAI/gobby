@@ -163,7 +163,13 @@ struct Commands {
 }
 
 impl SweepCommands for Commands {
-    fn graph_clear_orphan(&self, project_id: &str, _env: &ProviderEnvironment) -> ClearOutcome {
+    fn graph_clear_orphan(
+        &self,
+        project_id: &str,
+        _env: &ProviderEnvironment,
+        _cutoff: std::time::SystemTime,
+        _cleanup_cutoff: std::time::SystemTime,
+    ) -> ClearOutcome {
         push(&self.log, format!("graph-clear {project_id}"));
         self.clear.clone()
     }

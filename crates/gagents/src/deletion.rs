@@ -323,6 +323,34 @@ async fn remove(
             })),
         });
     }
+    let index_root = if matches!(kind, Kind::Worktree) {
+        let root = Path::new(&path);
+        if remote {
+            root.is_absolute().then(|| root.to_path_buf())
+        } else {
+            match tokio::fs::canonicalize(root).await {
+                Ok(canonical)
+                    if root.is_absolute() && canonical.as_os_str() == root.as_os_str() =>
+                {
+                    Some(canonical)
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        target: "gobby",
+                        worktree_id = %id,
+                        "Skipping code index selector retirement because the canonical path differs from the registered path"
+                    );
+                    None
+                }
+                Err(error) if recovery && error.kind() == std::io::ErrorKind::NotFound => {
+                    root.is_absolute().then(|| root.to_path_buf())
+                }
+                Err(_) => None,
+            }
+        }
+    } else {
+        None
+    };
     let reservation: String = tx
         .query_one(
             &format!("UPDATE {table} SET status='deleting', updated_at=now() WHERE id=$1 RETURNING xmin::text"),
@@ -445,6 +473,19 @@ async fn remove(
         })));
     }
     let artifact_id = format!("{}_id", kind.name());
+    if let Some(root) = index_root.as_deref().and_then(Path::to_str) {
+        let overlay: Uuid = gobby_core::project::code_index_id_for_canonical_root(Path::new(root))
+            .parse()
+            .map_err(DomainError::internal)?;
+        tx.execute(
+            "DELETE FROM code_indexed_project_states s
+             WHERE s.machine_id=$1 AND s.project_id=$2 AND s.root_path=$3 AND s.project_id<>$4
+             AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=s.project_id)",
+            &[&machine, &overlay, &root, &row_project],
+        )
+        .await
+        .map_err(DomainError::internal)?;
+    }
     let artifacts = tx.execute(&format!("UPDATE task_artifacts SET {artifact_id}=NULL, {path_column}=NULL WHERE {artifact_id}=$1"), &[&id]).await.map_err(DomainError::internal)?;
     tx.execute("UPDATE sessions SET workspace_path=NULL, workspace_generation=workspace_generation+1 WHERE project_id=$1 AND machine_id=$2 AND workspace_path=$3", &[&row_project, &machine, &path]).await.map_err(DomainError::internal)?;
     tx.execute(

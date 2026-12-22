@@ -110,6 +110,16 @@ impl SuspensionStore for FakeStore {
         Ok(())
     }
 
+    fn suspend_save_before(&mut self, holder: &str, _deadline: Instant) -> anyhow::Result<()> {
+        anyhow::ensure!(self.check()?.live(holder).is_some(), "missing fake holder");
+        let save = self.config_get_save()?;
+        if !save.is_empty() {
+            self.set_nx(SAVED_KEY, &save)?;
+            self.config_set_save("")?;
+        }
+        Ok(())
+    }
+
     fn publish_holder(&mut self, key: &str, ms: u64) -> anyhow::Result<()> {
         let mut state = self.check()?;
         let expiry = state.now_ms + ms;
@@ -184,6 +194,48 @@ fn timing() -> SuspensionTiming {
         bgsave_poll: Duration::from_millis(1),
         bgsave_max_wait: Duration::from_secs(5),
     }
+}
+
+#[test]
+fn bounded_suspension_refuses_a_window_that_reaches_the_holder_ttl() {
+    let now = Instant::now();
+    let ttl = Duration::from_secs(2);
+    let result = require_bounded_window(now, now + Duration::from_secs(1), now + ttl, ttl);
+    assert!(result.is_err(), "the holder must outlive work and cleanup");
+}
+
+#[test]
+fn bounded_suspension_publishes_once_and_releases_using_the_idle_connection() -> anyhow::Result<()>
+{
+    let store = FakeStore::with_save(SCHEDULE);
+    let work = store.handle();
+    let timing = SuspensionTiming {
+        heartbeat_interval: Duration::ZERO,
+        ..timing()
+    };
+    let now = Instant::now();
+    let mut suspension = SnapshotSuspension::acquire_without_refresh(
+        work,
+        store.handle(),
+        timing,
+        now + Duration::from_millis(500),
+        now + Duration::from_millis(900),
+    )?;
+    assert!(
+        suspension.heartbeat.is_none(),
+        "bounded work has no heartbeat"
+    );
+    assert_eq!(store.save(), "", "bounded work suspends saving");
+    suspension.ensure(None)?;
+    assert_eq!(
+        store.lock().holder_refreshes,
+        1,
+        "only the initial publication"
+    );
+    drop(suspension);
+    assert!(store.holders().is_empty(), "cleanup deletes the holder");
+    assert_eq!(store.save(), SCHEDULE, "cleanup restores the schedule");
+    Ok(())
 }
 
 fn acquire(store: &FakeStore, timing: SuspensionTiming) -> SnapshotSuspension<FakeStore> {

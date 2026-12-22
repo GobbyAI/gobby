@@ -426,6 +426,49 @@ async fn confirmed_worktree_removal_retires_only_its_proved_index_selector() -> 
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn confirmed_worktree_removal_preserves_selectors_when_its_path_is_a_symlink() -> Result<()> {
+    // Let the removal effect report success to exercise finalization independently of Git's
+    // own path checks.
+    let effects = RemoteEffects::new(RemoveOutcome::Removed, false);
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let target = fixture.checkout.with_file_name("live-overlay");
+    std::fs::rename(&fixture.checkout, &target)?;
+    std::os::unix::fs::symlink(&target, &fixture.checkout)?;
+    let recorded_id =
+        gobby_core::project::code_index_id_for_canonical_root(&fixture.checkout).parse::<Uuid>()?;
+    let target_id =
+        gobby_core::project::code_index_id_for_canonical_root(&target).parse::<Uuid>()?;
+    seed_index_selector(&fixture, fixture.machine, recorded_id, &fixture.checkout).await?;
+    seed_index_selector(&fixture, fixture.machine, target_id, &target).await?;
+
+    let (status, _) = fixture.http_delete().await?;
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        fixture.row_status().await?,
+        None,
+        "confirmed deletion still finalizes"
+    );
+    assert!(selector_exists(&fixture, fixture.machine, recorded_id).await?);
+    assert!(selector_exists(&fixture, fixture.machine, target_id).await?);
+    let connection = fixture.pool.get().await?;
+    let retained: i64 = connection
+        .query_one(
+            "SELECT COUNT(*) FROM code_indexed_projects WHERE id=ANY($1)",
+            &[&[recorded_id, target_id].as_slice()],
+        )
+        .await?
+        .get(0);
+    assert_eq!(retained, 2);
+    assert_eq!(
+        std::fs::read_to_string(target.join("tracked.txt"))?,
+        "fixture\n"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn recorded_http_clone_deletes_row_and_local_tree() -> Result<()> {
     assert_http_delete(Kind::Clone, CLONE_HTTP).await
