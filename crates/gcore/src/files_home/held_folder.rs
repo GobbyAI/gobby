@@ -87,6 +87,28 @@ impl HeldFolder {
         self.0.rename_new_into(from, &folder.0, to)
     }
 
+    /// Moves a child directory to an unused name in another held directory.
+    /// The source must be a directory and cannot be a symlink or reparse point.
+    pub fn rename_folder_new_into(
+        &self,
+        from: &OsStr,
+        folder: &Self,
+        to: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        self.0.rename_folder_new_into(from, &folder.0, to)
+    }
+
+    /// Publishes the complete bytes atomically at a regular file or unused name.
+    /// Symlinks and non-regular targets are refused.
+    pub fn replace_file(&self, name: &OsStr, content: &[u8]) -> Result<(), FilesHomeError> {
+        self.0.replace_file(name, content)
+    }
+
+    /// Flushes directory metadata through the held descriptor.
+    pub fn sync(&self) -> Result<(), FilesHomeError> {
+        self.0.sync()
+    }
+
     /// Removes the file `name` from this folder.
     pub fn remove(&self, name: &OsStr) -> Result<(), FilesHomeError> {
         self.0.remove(name)
@@ -158,6 +180,34 @@ impl Folder {
 
     fn remove_private_folder(&self, _name: &OsStr, _folder: &Self) -> Result<bool, FilesHomeError> {
         Err(FilesHomeError::Unsupported)
+    }
+
+    fn rename_folder_new_into(
+        &self,
+        _from: &OsStr,
+        _folder: &Self,
+        _to: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn replace_file(&self, _name: &OsStr, _content: &[u8]) -> Result<(), FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn sync(&self) -> Result<(), FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+}
+
+#[cfg(any(unix, windows))]
+pub(super) fn admit_replace_target(
+    result: Result<File, FilesHomeError>,
+) -> Result<(), FilesHomeError> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(FilesHomeError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 

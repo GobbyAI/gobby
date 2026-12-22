@@ -25,6 +25,7 @@ pub mod state_store;
 #[cfg(unix)]
 pub mod trust;
 pub mod workspace;
+mod workspace_bind;
 
 use anyhow::Result;
 use state::AgentState;
