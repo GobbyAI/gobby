@@ -24,7 +24,7 @@ use serde_json::Value;
 use tokio_postgres::NoTls;
 use uuid::Uuid;
 
-use super::common::{TestDb, database_case, pool};
+use super::common::{TestDb, database_case, pool, unix_now};
 use super::handshake_managed::{Seat, bindings, direct, seat};
 
 const DEADLINE: Duration = Duration::from_secs(90);
@@ -354,6 +354,61 @@ async fn errors_and_debug_carry_no_hub_material() -> Result<()> {
             .ok_or_else(|| anyhow!("an unpublished deployment issues nothing"))?;
         assert_eq!(unsigned, MaintenanceGrantError::SigningUnavailable);
         assert_no_hub_material(db, &format!("{unsigned} {unsigned:?}"));
+        Ok(())
+    })
+    .await
+}
+
+/// R3 (#27038 5341): the maintenance launch credential, and the grant the child reads, follow
+/// `runtime_grant_lifetime_seconds`.
+#[tokio::test]
+async fn launch_grant_follows_the_configured_lifetime() -> Result<()> {
+    hub_case(async |db| {
+        let seat = seat(db).await?;
+        db.set_active_value(
+            &deployment_token(seat.home.path()),
+            "runtime_grant_lifetime_seconds",
+            &serde_json::json!(900),
+        )
+        .await?;
+        let project = Uuid::new_v4();
+        indexed(db, project).await?;
+        let issuer = issuer(db, &seat)?;
+        let before = unix_now();
+        let issued = issuer
+            .open(&project.to_string(), DEADLINE)
+            .await
+            .map_err(|error| anyhow!("issued: {error}"))?;
+        let after = unix_now();
+        let mut envelope: Value = serde_json::from_str(&fs::read_to_string(issued.grant_path())?)?;
+        if let Some(members) = envelope.as_object_mut() {
+            members.remove("managed_api_token");
+        }
+        let grant: GrantBundle = serde_json::from_value(envelope)?;
+        let valid_until = direct(&grant)?.valid_until;
+        issuer
+            .revoke(issued)
+            .await
+            .map_err(|error| anyhow!("revoke: {error}"))?;
+        assert!(
+            (before + 900..=after + 900).contains(&valid_until),
+            "the launch credential lives the configured lifetime, got + {} s",
+            valid_until - grant.issued_at
+        );
+        assert!(
+            grant.expires_at <= valid_until,
+            "the launch grant never outlives its credential: expires_at {}, issued_at {}, valid_until {valid_until}",
+            grant.expires_at,
+            grant.issued_at
+        );
+        // The grant is clamped to its credential, which was dated before the issue ran.
+        assert_eq!(
+            grant.expires_at,
+            valid_until.min(grant.issued_at + 900),
+            "the launch grant lives the configured lifetime: expires_at {}, issued_at {}, valid_until {valid_until}",
+            grant.expires_at,
+            grant.issued_at
+        );
         Ok(())
     })
     .await
