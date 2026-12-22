@@ -1,33 +1,49 @@
 //! One-shot `codex exec` calls against a Responses endpoint: a port of
 //! `gobby.ai.codex_endpoint` and of the Codex CLI text-generation adapter.
 
-use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::fs::File;
-use std::io::{Read, Seek, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
-use std::time::Duration;
+#[cfg(unix)]
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs::File,
+    io::{Read, Seek, Write},
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+    path::{Path, PathBuf},
+    process::ExitStatus,
+    time::Duration,
+};
 
-use nix::sys::signal::{Signal, kill, killpg};
-use nix::unistd::Pid;
-use tokio::process::{Child, Command};
-use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+#[cfg(unix)]
+use nix::{
+    sys::signal::{Signal, kill, killpg},
+    unistd::Pid,
+};
+#[cfg(unix)]
+use tokio::{
+    process::{Child, Command},
+    runtime::Handle,
+    sync::oneshot,
+};
 
-use super::{Cleanup, Failure, Host, ProbeEndpoint, TEXT_PROMPT, TEXT_TOKEN, string};
+#[cfg(unix)]
+use super::{Cleanup, Failure, Host, TEXT_PROMPT, TEXT_TOKEN};
+use super::{ProbeEndpoint, string};
+#[cfg(unix)]
 use crate::classifier::shlex;
 use crate::json::{self, Json};
+#[cfg(unix)]
 use crate::pystr;
 
 /// The child-only environment variable that carries a Responses endpoint's key to Codex.
 pub const KEY_VARIABLE: &str = "GOBBY_CODEX_ENDPOINT_API_KEY";
+#[cfg(unix)]
 const EXEC_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(unix)]
 const EXEC_GRACE: Duration = Duration::from_secs(2);
 /// How long a killed child may take to be reaped.
+#[cfg(unix)]
 const KILL_GRACE: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const ONE_SHOT_DIRECTIVE: &str = "Non-interactive one-shot request: answer directly from the \
      information in this prompt. Do not use tools, run commands, read or write files, or \
      explore the workspace; any tool request will be denied. Do not narrate plans or actions. \
@@ -91,6 +107,7 @@ fn display_name(endpoint_name: &str) -> String {
 }
 
 /// The Codex programs of one Responses endpoint.
+#[cfg(unix)]
 pub(super) struct Codex<'a> {
     host: &'a Host,
     endpoint: &'a ProbeEndpoint,
@@ -98,6 +115,7 @@ pub(super) struct Codex<'a> {
     cleanup: Cleanup,
 }
 
+#[cfg(unix)]
 impl<'a> Codex<'a> {
     pub(super) fn new(
         host: &'a Host,
@@ -282,10 +300,12 @@ impl<'a> Codex<'a> {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn io_text(error: std::io::Error) -> Failure {
     error.to_string()
 }
 
+#[cfg(unix)]
 fn output(mut file: File) -> Result<String, Failure> {
     let mut bytes = Vec::new();
     file.rewind().map_err(io_text)?;
@@ -294,6 +314,7 @@ fn output(mut file: File) -> Result<String, Failure> {
 }
 
 /// Python's return code, which is the negative number of a signal that ended the child.
+#[cfg(unix)]
 fn exit_code(status: ExitStatus) -> i32 {
     status
         .code()
@@ -302,6 +323,7 @@ fn exit_code(status: ExitStatus) -> i32 {
 
 /// A child that does not outlive its probe. Dropping it, as the chain's deadline does, ends
 /// it on a task of its own.
+#[cfg(unix)]
 pub(super) struct OwnedChild {
     child: Option<Child>,
     group: bool,
@@ -309,6 +331,7 @@ pub(super) struct OwnedChild {
     cleanup: Cleanup,
 }
 
+#[cfg(unix)]
 impl OwnedChild {
     /// The leader of a process group, all of which is ended.
     fn group(child: Child, cleanup: Cleanup) -> Self {
@@ -391,12 +414,14 @@ impl OwnedChild {
     }
 }
 
+#[cfg(unix)]
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         self.end(None);
     }
 }
 
+#[cfg(unix)]
 async fn end(mut child: Child, group: bool, grace: Duration) {
     signal(&child, group, Signal::SIGTERM);
     if tokio::time::timeout(grace, child.wait()).await.is_ok() {
@@ -412,6 +437,7 @@ async fn end(mut child: Child, group: bool, grace: Duration) {
 }
 
 /// Signals a child that was not reaped yet, so its pid still names it.
+#[cfg(unix)]
 fn signal(child: &Child, group: bool, signal: Signal) {
     let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) else {
         return;

@@ -88,7 +88,7 @@ impl ChannelAdapter for Adapter {
         &'a self,
         _: &'a OutboundMessage,
         _: &'a OutboundAttachment,
-        _: &'a Path,
+        _: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }

@@ -4,9 +4,8 @@
 //! `communications.attachment_max_bytes`.
 //!
 //! Errno values and messages were taken from Python 3.14 on macOS (`[Errno 2]`, `[Errno 20]`,
-//! `[Errno 62]`). The public OSError text names only a prefix of the caller's own text
-//! (named divergence D9): never a resolved, cwd-joined or symlink-target path. For an
-//! absolute caller path without symlinks it is Python's text.
+//! `[Errno 62]`). The public OSError text is `[Errno N] <strerror>` and names no path at all
+//! (L11): not the caller's own text, nor a resolved, cwd-joined or symlink-target path.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +13,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use gobby_comms::attachment_send::{
     ATTACHMENT_CAP_KEY, PathRefusal, ResolveFailure, WORKSPACE_STORE_UNAVAILABLE, attachment_cap,
-    caller_failure_text, expand_requested, guess_content_type, resolve_strict, within,
+    expand_requested, failure_text, guess_content_type, resolve_strict, within,
 };
 use gobby_core::family::ConfigEpoch;
 use serde_json::{Value, json};
@@ -201,70 +200,25 @@ fn a_symlink_loop_carries_eloop() -> Result<()> {
     Ok(())
 }
 
-/// D9: the public OSError text names the caller's own normalized text cut after the failing
-/// caller component, or the whole text when the failure lies in the base (cwd or home).
-/// Python's `repr` quoting: single quotes, double quotes when the text holds `'` and no `"`,
-/// and single quotes with `\'` when it holds both.
+/// L11: the public OSError text is the errno and its message only, whatever the depth at
+/// which resolution failed.
 #[test]
-fn failure_texts_name_only_the_callers_own_text() {
-    let missing = |depth| ResolveFailure {
-        errno: 2,
-        strerror: "No such file or directory".to_owned(),
-        depth,
-    };
+fn failure_texts_carry_only_the_errno() {
     let cases = [
-        (
-            "/corpus-missing/corpus-attachment.txt",
-            "/corpus-missing/corpus-attachment.txt",
-            missing(1),
-            "[Errno 2] No such file or directory: '/corpus-missing'",
-        ),
-        (
-            "corpus-missing-rel/x.txt",
-            "/corpus/cwd/corpus-missing-rel/x.txt",
-            missing(3),
-            "[Errno 2] No such file or directory: 'corpus-missing-rel'",
-        ),
-        (
-            "~/docs/missing/x",
-            "/corpus/home/docs/missing/x",
-            missing(4),
-            "[Errno 2] No such file or directory: '~/docs/missing'",
-        ),
-        (
-            "//a/./it's/x",
-            "//a/it's/x",
-            missing(2),
-            "[Errno 2] No such file or directory: \"//a/it's\"",
-        ),
-        (
-            "x/y",
-            "/corpus/cwd/x/y",
-            missing(1),
-            "[Errno 2] No such file or directory: 'x/y'",
-        ),
-        (
-            "/a'b\"c/x",
-            "/a'b\"c/x",
-            missing(1),
-            "[Errno 2] No such file or directory: '/a\\'b\"c'",
-        ),
-        (
-            "/corpus/file.txt/child",
-            "/corpus/file.txt/child",
-            ResolveFailure {
-                errno: 20,
-                strerror: "Not a directory".to_owned(),
-                depth: 2,
-            },
-            "[Errno 20] Not a directory: '/corpus/file.txt'",
-        ),
+        (2, "No such file or directory", 1),
+        (2, "No such file or directory", 4),
+        (20, "Not a directory", 2),
     ];
-    for (file_path, requested, failure, expected) in cases {
+    for (errno, strerror, depth) in cases {
+        let failure = ResolveFailure {
+            errno,
+            strerror: strerror.to_owned(),
+            depth,
+        };
         assert_eq!(
-            caller_failure_text(file_path, Path::new(requested), &failure),
-            expected,
-            "{file_path}"
+            failure_text(&failure),
+            format!("[Errno {errno}] {strerror}"),
+            "depth {depth}"
         );
     }
 }
@@ -291,32 +245,31 @@ fn containment_resolves_the_root_strictly() -> Result<()> {
     Ok(())
 }
 
-/// Each refusal answers Python's text, echoing only the caller's own `file_path`; a failed
-/// root lookup answers fixed text.
+/// Each refusal answers a fixed text that echoes no path (L11); a file over the cap answers
+/// the route's 413 text, naming the cap only; a failed root lookup answers fixed text.
 #[test]
-fn path_refusal_texts_match_python() {
-    let path = "/corpus/report.txt";
+fn path_refusal_texts_echo_no_path() {
     assert_eq!(
-        PathRefusal::Invalid("[Errno 2] No such file or directory: '/corpus'".into())
-            .error_text(path),
-        "Invalid attachment path: [Errno 2] No such file or directory: '/corpus'"
+        PathRefusal::Invalid("[Errno 2] No such file or directory".into()).error_text(),
+        "Invalid attachment path: [Errno 2] No such file or directory"
     );
     assert_eq!(
-        PathRefusal::NotAFile.error_text(path),
-        "Attachment path is not a file: /corpus/report.txt"
+        PathRefusal::NotAFile.error_text(),
+        "Attachment path is not a file"
     );
     assert_eq!(
-        PathRefusal::WorkspaceUnavailable.error_text(path),
+        PathRefusal::TooLarge(64).error_text(),
+        "content exceeds 64 bytes"
+    );
+    assert_eq!(
+        PathRefusal::WorkspaceUnavailable.error_text(),
         "Attachment workspace is unavailable"
     );
     assert_eq!(
-        PathRefusal::OutsideWorkspace.error_text(path),
-        "Attachment path is outside the workspace: /corpus/report.txt"
+        PathRefusal::OutsideWorkspace.error_text(),
+        "Attachment path is outside the workspace"
     );
-    assert_eq!(
-        PathRefusal::Store.error_text(path),
-        WORKSPACE_STORE_UNAVAILABLE
-    );
+    assert_eq!(PathRefusal::Store.error_text(), WORKSPACE_STORE_UNAVAILABLE);
     assert_eq!(
         WORKSPACE_STORE_UNAVAILABLE,
         "Attachment workspace storage is unavailable"

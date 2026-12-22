@@ -222,10 +222,10 @@ fn ci_workflow_pins_core_actions_by_sha() {
         workflow
             .matches(&format!("actions/checkout@{ACTIONS_CHECKOUT_SHA}"))
             .count(),
-        3
+        4
     );
     assert_eq!(workflow.matches("actions/checkout@v4").count(), 0);
-    assert_eq!(workflow.matches("persist-credentials: false").count(), 3);
+    assert_eq!(workflow.matches("persist-credentials: false").count(), 4);
 
     assert_eq!(
         workflow
@@ -233,16 +233,16 @@ fn ci_workflow_pins_core_actions_by_sha() {
                 "dtolnay/rust-toolchain@{DTOLNAY_RUST_TOOLCHAIN_SHA}"
             ))
             .count(),
-        3
+        4
     );
     assert_eq!(workflow.matches("dtolnay/rust-toolchain@stable").count(), 0);
-    assert_eq!(workflow.matches("toolchain: stable").count(), 3);
+    assert_eq!(workflow.matches("toolchain: stable").count(), 4);
 
     assert_eq!(
         workflow
             .matches(&format!("actions/cache@{ACTIONS_CACHE_SHA}"))
             .count(),
-        3
+        4
     );
     assert_eq!(workflow.matches("actions/cache@v4").count(), 0);
 

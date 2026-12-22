@@ -117,6 +117,8 @@ mod child_watchdog;
 mod cli_contract;
 
 #[cfg(unix)]
+mod comms_activation_attachments;
+#[cfg(unix)]
 mod comms_activation_lifecycle;
 mod comms_activation_logging;
 mod comms_activation_operator;

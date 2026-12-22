@@ -8,8 +8,9 @@ repository.workspace = true
 publish = false
 description = "Workspace-private gdaemon route family for /api/code-index"
 
-[lints]
-workspace = true
+[lints.rust]
+# Keep the Windows file stamp's two native queries in one private function (review 01888195).
+unsafe_code = "deny"
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
@@ -21,6 +22,9 @@ serde = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 gobby-test-support = { path = "../gtest-support" }

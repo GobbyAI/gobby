@@ -5,8 +5,9 @@
 //!
 //! Python's communications manager owns every adapter connection, the outbound rows, the
 //! per-platform size limits, the rate limiter and the `comms.attachment_sent` event until
-//! COMMS-2 activates, so the send itself goes through [`AttachmentSend`], a seam nothing
-//! implements yet. The tools ([`tools::SendAttachmentTools`]) and the route
+//! COMMS-2 activates, so the send itself goes through [`AttachmentSend`], a seam the daemon's
+//! native delivery implements, over admitted bytes only. The tools
+//! ([`tools::SendAttachmentTools`]) and the route
 //! ([`http::attachment_router`]) are dormant: no registry builds the tools and the family does
 //! not mount the route.
 //!
@@ -31,10 +32,9 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_ref::{SessionRefError, resolve_reference};
 use serde_json::{Map, Value, json};
-use std::path::PathBuf;
 
 pub use crate::send::SendError;
-pub use paths::{ResolveFailure, caller_failure_text, expand_requested, resolve_strict, within};
+pub use paths::{ResolveFailure, expand_requested, failure_text, resolve_strict, within};
 
 /// The config key the route's content cap is read from. Its default comes from the runtime
 /// config contract (`CommunicationsConfig.attachment_max_bytes`), never from a Rust literal.
@@ -60,12 +60,21 @@ pub const WORKSPACE_STORE_UNAVAILABLE: &str = "Attachment workspace storage is u
 /// The answer to a session reference whose lookup failed. Fixed text, for the same reason.
 pub const SESSION_STORE_UNAVAILABLE: &str = "Session reference storage is unavailable";
 
+/// The public refusal for an attachment that is not delivered, and the tools' answer when the
+/// send owner reports no cap ([`AttachmentSend::max_bytes`]). Fixed text, so no path, digest
+/// or provider detail reaches the caller.
+pub const ATTACHMENT_UNAVAILABLE: &str = "Attachment is unavailable";
+
 /// One attachment send, as Python's `CommunicationsManager.send_attachment` takes it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttachmentSendRequest {
     pub channel_name: String,
-    /// The admitted file: fully resolved, inside a confinement root.
-    pub file: PathBuf,
+    /// The admitted file's bytes, read once through a held handle within the cap. Nothing
+    /// downstream reopens the caller's path.
+    pub bytes: Vec<u8>,
+    /// The admitted file's own name, which Python's manager sends when `filename` is none
+    /// (`filename or file_path.name`).
+    pub source_name: String,
     pub filename: Option<String>,
     pub content_type: String,
     /// The message text sent with the file (Python's `content=caption`).
@@ -100,25 +109,29 @@ pub enum AttachmentOutcome {
 /// An attachment send call.
 pub type AttachmentCall<'a> = BoxFut<'a, Result<AttachmentOutcome, SendError>>;
 
-/// The owner of attachment sends. Nothing implements it yet.
-///
-/// BLOCKING 4w ACTIVATION CONDITION: before any native registration or mount, the
-/// AttachmentSend implementer binds the final read to the admitted regular file under the
-/// authorized root and consumes a held handle or private snapshot; it never reopens the raw
-/// path for delivery. The 4w RED witness shows that a source identity change fails closed,
-/// with no send and no durable attachment.
+/// The owner of attachment sends. The request carries the admitted bytes, read through a held
+/// handle ([`roots::open_admitted`]), so no implementer reopens a caller's path.
 pub trait AttachmentSend: Send + Sync {
     fn send_attachment<'a>(&'a self, request: &'a AttachmentSendRequest) -> AttachmentCall<'a>;
+
+    /// The most bytes one attachment may carry, read before any send; `None` when the owner
+    /// has no cap, which refuses every send with [`ATTACHMENT_UNAVAILABLE`] (L14).
+    fn max_bytes(&self) -> Option<u64>;
 }
 
-/// Why a caller-named path is not admitted, in Python's check order.
+/// Why a caller-named path is not admitted, in Python's check order. No refusal's text names
+/// any of the caller's path (L11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathRefusal {
-    /// Resolution failed: the [`caller_failure_text`], e.g.
-    /// `[Errno 2] No such file or directory: '/corpus-missing'`.
+    /// Resolution failed: the [`failure_text`], e.g. `[Errno 2] No such file or directory`.
     Invalid(String),
-    /// The resolved path is not a regular file.
+    /// The resolved path is not a regular file, the request names a `..` component, or the
+    /// held no-follow walk of its components refused it (a symlink, a special file).
     NotAFile,
+    /// The file holds more than the cap (L14); the route's own 413 text.
+    TooLarge(u64),
+    /// The read could not run or failed with no errno; [`ATTACHMENT_UNAVAILABLE`].
+    Unavailable,
     /// The call's project has no checkout on this machine.
     WorkspaceUnavailable,
     /// The resolved path lies under no confinement root.
@@ -128,24 +141,30 @@ pub enum PathRefusal {
 }
 
 impl PathRefusal {
-    /// The tool's error text for this refusal of `file_path`, the caller's own argument.
-    pub fn error_text(&self, file_path: &str) -> String {
+    /// The tool's error text for this refusal. It echoes none of the caller's path.
+    pub fn error_text(&self) -> String {
         match self {
             Self::Invalid(oserror) => format!("Invalid attachment path: {oserror}"),
-            Self::NotAFile => format!("Attachment path is not a file: {file_path}"),
+            Self::NotAFile => "Attachment path is not a file".to_owned(),
+            Self::TooLarge(cap) => over_cap_text(*cap),
+            Self::Unavailable => ATTACHMENT_UNAVAILABLE.to_owned(),
             Self::WorkspaceUnavailable => "Attachment workspace is unavailable".to_owned(),
-            Self::OutsideWorkspace => {
-                format!("Attachment path is outside the workspace: {file_path}")
-            }
+            Self::OutsideWorkspace => "Attachment path is outside the workspace".to_owned(),
             Self::Store => WORKSPACE_STORE_UNAVAILABLE.to_owned(),
         }
     }
 }
 
-/// The route's content cap in UTF-8 bytes: the active value of [`ATTACHMENT_CAP_KEY`], else
-/// the contract default. `None` when neither is a positive integer.
+/// The attachment cap: the active value of [`ATTACHMENT_CAP_KEY`], else the contract default.
+/// `None` when neither is a positive integer.
 pub fn attachment_cap(epoch: &ConfigEpoch) -> Option<u64> {
     positive_setting(epoch, ATTACHMENT_CAP_KEY)
+}
+
+/// Python's 413 detail for content over `cap`, shared by the route and the tools: the
+/// configured cap only, never the content's size.
+pub fn over_cap_text(cap: u64) -> String {
+    format!("content exceeds {cap} bytes")
 }
 
 /// The active value of `key`, else its contract default. `None` when neither is a positive

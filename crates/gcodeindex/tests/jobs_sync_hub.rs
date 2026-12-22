@@ -2,19 +2,24 @@
 //! (gcode_errors.py:223-293, sync_worker.py:85-102, :756-766), redaction, root expansion,
 //! and the `gcode` child run against fake binaries. No hub, no daemon.
 
+#[cfg(unix)]
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use gobby_code::node::hub::job_sync::SyncHub;
 use gobby_codeindex::jobs::sync::{
     FailureKind, ProjectionFailure, Projector, StoreError, SyncStore,
 };
 use gobby_codeindex::jobs::sync_hub::{
-    GcodeCliProjector, HubSyncStore, STDERR_CAP, STDOUT_CAP, check_success, classify, expand_root,
-    redact,
+    GcodeCliProjector, HubSyncStore, check_success, classify, expand_root, redact,
 };
+#[cfg(unix)]
+use gobby_codeindex::jobs::sync_hub::{STDERR_CAP, STDOUT_CAP};
 use gobby_core::child::ProviderEnvironment;
 use gobby_core::installed_set::{native_bin_dir, native_bin_name};
 
@@ -378,6 +383,7 @@ fn a_degraded_result_detail_is_redacted() {
 
     let failure = check_success("vector", &stdout).expect_err("degraded");
 
+    assert!(failure.detail.contains("qdrant at"));
     assert_no_secret(&failure.detail);
 }
 
@@ -418,6 +424,8 @@ fn expand_root_replaces_only_a_leading_tilde_component() {
 
 // The child run.
 
+// These fixtures execute a chmod'd POSIX shell script as gcode.
+#[cfg(unix)]
 fn fake_gcode(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("gcode");
     std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake gcode");
@@ -426,6 +434,7 @@ fn fake_gcode(dir: &Path, body: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn overlay(dir: &Path) -> ProviderEnvironment {
     ProviderEnvironment::from([
         (
@@ -436,10 +445,12 @@ fn overlay(dir: &Path) -> ProviderEnvironment {
     ])
 }
 
+#[cfg(unix)]
 const RECORDING_OK: &str = r#"printf '%s\n' "$@" > "$SYNC_HUB_RECORD"
 printf 'marker=%s\n' "$SYNC_HUB_MARKER" >> "$SYNC_HUB_RECORD"
 echo '{"success":true,"status":"ok"}'"#;
 
+#[cfg(unix)]
 fn record(dir: &Path) -> Vec<String> {
     std::fs::read_to_string(dir.join("record"))
         .expect("fake gcode record")
@@ -460,6 +471,7 @@ fn installed_projector_runs_the_managed_gcode() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn vector_sync_runs_python_argv_with_the_overlay_environment() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -487,6 +499,7 @@ fn vector_sync_runs_python_argv_with_the_overlay_environment() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn graph_sync_runs_python_argv() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -520,8 +533,12 @@ fn graph_sync_runs_python_argv() {
 fn an_absolute_or_parent_escaping_file_path_is_refused_before_any_child_runs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = tempfile::tempdir().expect("root");
+    #[cfg(unix)]
     let projector =
         GcodeCliProjector::new(fake_gcode(dir.path(), RECORDING_OK), overlay(dir.path()));
+    #[cfg(not(unix))]
+    let projector =
+        GcodeCliProjector::new(dir.path().join("absent-gcode"), ProviderEnvironment::new());
 
     for file_path in [
         "/etc/passwd",
@@ -545,6 +562,7 @@ fn an_absolute_or_parent_escaping_file_path_is_refused_before_any_child_runs() {
             let failure = outcome.expect_err(file_path);
 
             assert_eq!(kind(&failure), command(), "{store} {file_path}");
+            #[cfg(unix)]
             assert!(
                 !dir.path().join("record").exists(),
                 "{store} {file_path} ran the child"
@@ -553,6 +571,7 @@ fn an_absolute_or_parent_escaping_file_path_is_refused_before_any_child_runs() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_child_is_classified_from_its_exit_stdout_and_stderr() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -570,6 +589,7 @@ exit 3"#;
     assert_eq!(failure.kind, FailureKind::Busy);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_childs_credentials_stay_out_of_the_detail() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -586,6 +606,7 @@ fn a_failed_childs_credentials_stay_out_of_the_detail() {
     assert_no_secret(&failure.detail);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_degraded_zero_exit_child_is_a_command_failure() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -605,6 +626,7 @@ fn a_degraded_zero_exit_child_is_a_command_failure() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_child_past_its_timeout_is_stopped_as_a_timeout() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -627,6 +649,7 @@ fn a_child_past_its_timeout_is_stopped_as_a_timeout() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_timed_out_childs_tree_is_stopped_with_a_grandchild_holding_its_output() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -653,15 +676,28 @@ fn a_timed_out_childs_tree_is_stopped_with_a_grandchild_holding_its_output() {
 fn a_dotted_file_name_is_not_a_parent_segment() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = tempfile::tempdir().expect("root");
+    #[cfg(unix)]
     let projector =
         GcodeCliProjector::new(fake_gcode(dir.path(), RECORDING_OK), overlay(dir.path()));
+    #[cfg(not(unix))]
+    let projector =
+        GcodeCliProjector::new(dir.path().join("absent-gcode"), ProviderEnvironment::new());
 
     let outcome = projector.sync_vector(root.path(), "a..b.rs", Duration::from_secs(10));
 
-    assert_eq!(outcome, Ok(()));
-    assert_eq!(record(dir.path())[2], "--file=a..b.rs");
+    #[cfg(unix)]
+    {
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(record(dir.path())[2], "--file=a..b.rs");
+    }
+    #[cfg(not(unix))]
+    assert_eq!(
+        outcome.expect_err("absent gcode").kind,
+        FailureKind::Unavailable
+    );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_zero_exit_past_the_stdout_cap_is_a_command_failure() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -678,6 +714,7 @@ fn a_zero_exit_past_the_stdout_cap_is_a_command_failure() {
     assert!(failure.detail.len() < 200, "{}", failure.detail);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_childs_stderr_is_kept_only_to_its_cap() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -702,6 +739,7 @@ fn a_failed_childs_stderr_is_kept_only_to_its_cap() {
 }
 
 /// Python's `returncode` is negative for a signal death; the classification keeps it.
+#[cfg(unix)]
 #[test]
 fn a_signal_killed_child_is_classified_with_its_negative_signal() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -785,7 +823,9 @@ fn a_non_string_error_detail_reads_as_python_renders_it() {
 #[test]
 fn expand_root_follows_python_expanduser_for_a_bare_home_and_a_named_user() {
     let home = Path::new("/home/me");
-    let root_home = if cfg!(target_os = "macos") {
+    let root_home = if cfg!(not(unix)) {
+        "~root/etc"
+    } else if cfg!(target_os = "macos") {
         "/var/root/etc"
     } else {
         "/root/etc"

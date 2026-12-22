@@ -9,6 +9,7 @@
 mod common;
 
 #[path = "activation.rs"]
+#[cfg(unix)]
 mod activation;
 
 #[path = "active_credentials.rs"]
@@ -40,6 +41,7 @@ mod config_write;
 mod embedding_switch_journal;
 
 #[path = "endpoint_probe.rs"]
+#[cfg(unix)]
 mod endpoint_probe;
 
 mod export;
@@ -87,7 +89,9 @@ mod renewal;
 #[path = "secret_routes.rs"]
 mod secret_routes;
 
+// The proxied-save cases initialize a file-backed key in the shared hub fixture.
 #[path = "secret_save.rs"]
+#[cfg(unix)]
 mod secret_save;
 
 #[path = "secret_scope.rs"]

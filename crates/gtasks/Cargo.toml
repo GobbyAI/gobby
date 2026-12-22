@@ -131,3 +131,7 @@ path = "tests/landing_freeze_tool.rs"
 [[test]]
 name = "plan_file_route"
 path = "tests/plan_file_route.rs"
+
+[[test]]
+name = "plan_file_platform"
+path = "tests/plan_file_platform.rs"

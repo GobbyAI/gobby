@@ -220,7 +220,7 @@ impl ChannelAdapter for DiscordAdapter {
         &'a self,
         message: &'a OutboundMessage,
         attachment: &'a OutboundAttachment,
-        file: &'a Path,
+        bytes: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async move {
             let connection = self.connected()?;
@@ -238,14 +238,8 @@ impl ChannelAdapter for DiscordAdapter {
                 ));
             }
 
-            // Activation requires shared admission to bind this read to an admitted
-            // regular file and enforce its installed size cap on that object.
-            let bytes = Bytes::from(tokio::fs::read(file).await.map_err(|error| {
-                AdapterError::Platform(format!(
-                    "could not read Discord attachment: {}",
-                    error.kind()
-                ))
-            })?);
+            // The admitted bytes, read once by shared admission within the cap.
+            let bytes = Bytes::from(bytes.to_vec());
             let mut payload = json!({"allowed_mentions": disabled_mentions()});
             if !message.content.is_empty() {
                 payload["content"] = json!(message.content);

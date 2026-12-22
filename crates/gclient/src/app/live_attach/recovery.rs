@@ -62,6 +62,7 @@ impl Workspace<LiveDaemon> {
                     actual: actual.clone(),
                 })
             }
+            FrameError::DirectUnavailable => Err(FrameError::DirectUnavailable),
             FrameError::Other(detail) => Err(FrameError::Other(detail.clone())),
         }
     }
@@ -630,12 +631,13 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 /// A short, stable name for what went wrong, for the records above.
 /// Timeouts reach a frame source as text: the frame socket's connect and
-/// handshake steps say "... timed out" (`frame_source.rs`), and a daemon
+/// handshake steps say "... timed out" (`frame_source/direct.rs`), and a daemon
 /// request that missed its deadline says "... in time." (`DaemonError::Timeout`).
 fn error_class(error: &FrameError) -> &'static str {
     match error {
         FrameError::Io(detail) if detail.ends_with("timed out") => "timeout",
         FrameError::Daemon(detail) if detail.ends_with("in time.") => "timeout",
+        FrameError::DirectUnavailable => "direct_unavailable",
         FrameError::HostEpochChanged { .. } => "host_epoch_changed",
         FrameError::Eof => "eof",
         FrameError::Lag => "lag",

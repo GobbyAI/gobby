@@ -53,6 +53,9 @@ pub enum MaintenanceGrantError {
     /// The signed grant could not be written for the child.
     #[error("maintenance grant could not be materialized")]
     Launch,
+    /// Private managed launch files require platform support.
+    #[error("maintenance grant materialization is unsupported on this platform")]
+    UnsupportedPlatform,
     /// The maintenance principal could not be revoked.
     #[error("maintenance credential revocation failed")]
     Revocation,
@@ -137,6 +140,9 @@ impl MaintenanceGrantIssuer {
         project_id: &str,
         deadline: Duration,
     ) -> Result<IssuedMaintenance, MaintenanceGrantError> {
+        if !cfg!(unix) {
+            return Err(MaintenanceGrantError::UnsupportedPlatform);
+        }
         let project = self.admitted(project_id).await?;
         let signing_key = read_capability_signing_key(&self.home)
             .map_err(|_| MaintenanceGrantError::SigningUnavailable)?;
@@ -315,7 +321,7 @@ fn grant_dir() -> Result<tempfile::TempDir, MaintenanceGrantError> {
 
 #[cfg(not(unix))]
 fn grant_dir() -> Result<tempfile::TempDir, MaintenanceGrantError> {
-    Err(MaintenanceGrantError::Launch)
+    Err(MaintenanceGrantError::UnsupportedPlatform)
 }
 
 /// `_issue`'s grant (handshake.py:213-230) over the issued credential, signed with the fence's

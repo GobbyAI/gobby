@@ -526,7 +526,7 @@ impl ChannelAdapter for EmailAdapter {
         &'a self,
         message: &'a OutboundMessage,
         attachment: &'a OutboundAttachment,
-        file: &'a Path,
+        bytes: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async move {
             let (generation, connection) = self.connection()?;
@@ -538,7 +538,7 @@ impl ChannelAdapter for EmailAdapter {
             let cap = attachment_cap(&self.config.borrow()).ok_or_else(|| {
                 AdapterError::Config("email attachment byte limit is unavailable".into())
             })?;
-            let bytes = mime::read_attachment(file, cap).await?;
+            let bytes = mime::bounded_attachment(bytes, cap)?;
             let message = mime::with_attachment(builder, message, attachment, content_type, bytes)?;
             self.submit(generation, &connection, id, message).await
         })

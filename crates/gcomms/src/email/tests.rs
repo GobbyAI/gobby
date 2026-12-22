@@ -605,9 +605,7 @@ async fn attachment_mime_and_missing_file() {
         .connect_loopback_oauth(&oauth_channel(&smtp, &http), &Secrets::default())
         .await
         .expect("OAuth and SMTP probe");
-    let directory = tempfile::tempdir().expect("owned fixture directory");
-    let path = directory.path().join("admitted.bin");
-    std::fs::write(&path, b"em1\x00\xff\n").expect("at-cap fixture");
+    let at_cap: &[u8] = b"em1\x00\xff\n";
     let mut outgoing = message("Body stays plain");
     outgoing.content_type = "html".to_owned();
     outgoing.platform_thread_id = Some("<thread@example.test>".to_owned());
@@ -624,24 +622,16 @@ async fn attachment_mime_and_missing_file() {
     ] {
         attachment.content_type = content_type.to_owned();
         let id = email
-            .send_attachment(&outgoing, &attachment, &path)
+            .send_attachment(&outgoing, &attachment, at_cap)
             .await
             .expect("attachment at installed cap")
             .expect("message ID");
         captured.push((name, id));
     }
     email.expire_test_token().await;
-    std::fs::write(&path, b"em1\x00\xff\nX").expect("cap-plus-one fixture");
     assert!(
         email
-            .send_attachment(&outgoing, &attachment, &path)
-            .await
-            .is_err()
-    );
-    std::fs::remove_file(&path).expect("remove owned fixture");
-    assert!(
-        email
-            .send_attachment(&outgoing, &attachment, &path)
+            .send_attachment(&outgoing, &attachment, b"em1\x00\xff\nX")
             .await
             .is_err()
     );
@@ -650,6 +640,10 @@ async fn attachment_mime_and_missing_file() {
     assert_eq!(sessions.len(), 4);
     for (session, (name, id)) in sessions[1..].iter().zip(captured) {
         assert_projection(session, &id, name);
+        // EM1 (L8): the attachment part carries exactly the slice passed in.
+        let data = String::from_utf8(session.data.clone().expect("SMTP DATA was sent"))
+            .expect("UTF-8 fixture DATA");
+        assert!(data.contains(&STANDARD.encode(at_cap)), "{name}");
     }
 }
 

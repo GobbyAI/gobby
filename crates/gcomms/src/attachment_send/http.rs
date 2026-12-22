@@ -9,9 +9,9 @@
 //! 403, as the message list admits); the body (FastAPI's 422); no send owner, 503
 //! [`super::MANAGER_UNAVAILABLE`]; a filename that is not bare, 400 [`BAD_FILENAME`]; content
 //! over the cap ([`super::attachment_cap`], measured in UTF-8 bytes, so exactly the cap
-//! passes), 413 `content exceeds <cap> bytes`; then the content is written to
-//! `<private temp dir named gobby-comms-*>/<filename>`, sent as `text/plain` with the caption
-//! and no session or metadata, and the temp dir is removed on every path. A
+//! passes), 413 `content exceeds <cap> bytes` ([`super::over_cap_text`]); then the content's
+//! UTF-8 bytes travel in the request itself, sent as `text/plain` with the caption and no
+//! session or metadata. No file is written (L6). A
 //! `ChannelNotFoundError` answers 404 with its text, another `ValueError` 400 with its text, a
 //! stored send whose status is not `sent` 502 with the message's error (or
 //! [`DELIVERY_FAILED`] when it has none), and a send answers 200 with the full message and
@@ -24,8 +24,6 @@
 //! answers another defect with its own status.
 
 use std::future::poll_fn;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 
@@ -43,11 +41,10 @@ use http_body::Body as _;
 use regex::Regex;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use uuid::Uuid;
 
 use super::{
     AttachmentOutcome, AttachmentSend, AttachmentSendRequest, MANAGER_UNAVAILABLE, SendError,
-    attachment_cap,
+    attachment_cap, over_cap_text,
 };
 use crate::http::admit;
 
@@ -59,9 +56,6 @@ pub const BAD_FILENAME: &str = "filename must be a bare .txt or .log name";
 
 /// Python's 502 detail for a failed send whose message records no error.
 pub const DELIVERY_FAILED: &str = "Attachment delivery failed";
-
-/// The prefix of the private temp dir the content is written under.
-pub const TEMP_DIR_PREFIX: &str = "gobby-comms-";
 
 /// The most body bytes one byte of content takes: JSON may write it as `\u0001`.
 const ESCAPED_BYTE: u64 = 6;
@@ -185,26 +179,17 @@ async fn send_attachment(route: &AttachmentRoute, request: Request) -> Response<
     if size > cap {
         return over_cap(cap);
     }
-
-    // Removed when dropped: after the answer, on an error, or if the request is cancelled.
-    let Ok(dir) = PrivateDir::create() else {
-        return internal("communications.attachment_temp_dir");
-    };
-    let Ok(file) = dir.write(&body.filename, body.content.as_bytes()) else {
-        return internal("communications.attachment_temp_file");
-    };
     let request = AttachmentSendRequest {
         channel_name: body.channel_name,
-        file,
+        bytes: body.content.into_bytes(),
+        source_name: body.filename.clone(),
         filename: Some(body.filename),
         content_type: "text/plain".to_owned(),
         caption: body.caption,
         session_id: None,
         metadata: None,
     };
-    let outcome = send.send_attachment(&request).await;
-    drop(dir);
-    answer(outcome)
+    answer(send.send_attachment(&request).await)
 }
 
 /// The route's answer to a send the owner answered.
@@ -311,44 +296,6 @@ fn read_body(bytes: &[u8], json: bool) -> Result<AttachmentBody, (StatusCode, Va
     }
 }
 
-/// A private temp dir, `0700`, named `gobby-comms-<random>`, removed with everything in it
-/// when dropped.
-struct PrivateDir {
-    path: PathBuf,
-}
-
-impl PrivateDir {
-    fn create() -> std::io::Result<Self> {
-        let path =
-            std::env::temp_dir().join(format!("{TEMP_DIR_PREFIX}{}", Uuid::new_v4().simple()));
-        let mut builder = std::fs::DirBuilder::new();
-        // Owner-only whatever the umask; creating never follows or reuses an existing entry.
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path)?;
-        Ok(Self { path })
-    }
-
-    /// Writes `content` to a new owner-only file `name` in the dir.
-    fn write(&self, name: &str, content: &[u8]) -> std::io::Result<PathBuf> {
-        let path = self.path.join(Path::new(name));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&path)?;
-        file.write_all(content)?;
-        Ok(path)
-    }
-}
-
-impl Drop for PrivateDir {
-    fn drop(&mut self) {
-        // A failure is not logged: the error would name the temp root.
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 fn internal(operation: &'static str) -> Response<Body> {
     let (status, body) =
         python::internal_500(&DomainError::new(DomainErrorClass::Internal, operation));
@@ -357,10 +304,7 @@ fn internal(operation: &'static str) -> Response<Body> {
 
 /// Python's 413 for content over the cap.
 fn over_cap(cap: u64) -> Response<Body> {
-    detail(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        &format!("content exceeds {cap} bytes"),
-    )
+    detail(StatusCode::PAYLOAD_TOO_LARGE, &over_cap_text(cap))
 }
 
 pub(crate) fn detail(status: StatusCode, detail: &str) -> Response<Body> {

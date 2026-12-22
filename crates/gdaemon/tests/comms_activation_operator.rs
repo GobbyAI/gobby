@@ -386,7 +386,7 @@ impl ChannelAdapter for MemoryAdapter {
         &'a self,
         _: &'a OutboundMessage,
         _: &'a OutboundAttachment,
-        _: &'a Path,
+        _: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         panic!("the fixture does not send files")
     }
@@ -2200,7 +2200,7 @@ impl ChannelAdapter for PollProbe {
         &'a self,
         _: &'a OutboundMessage,
         _: &'a OutboundAttachment,
-        _: &'a Path,
+        _: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         panic!("the fixture does not send files")
     }
@@ -2369,7 +2369,7 @@ impl ChannelAdapter for LifecycleProbe {
         &'a self,
         _: &'a OutboundMessage,
         _: &'a OutboundAttachment,
-        _: &'a Path,
+        _: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         panic!("the fixture does not send files")
     }
@@ -2579,7 +2579,7 @@ impl ChannelAdapter for TransientConnect {
         &'a self,
         _: &'a OutboundMessage,
         _: &'a OutboundAttachment,
-        _: &'a Path,
+        _: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         panic!("a refused connect sends nothing")
     }

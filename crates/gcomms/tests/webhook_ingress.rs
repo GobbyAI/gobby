@@ -133,7 +133,7 @@ impl ChannelAdapter for FakeAdapter {
         &'a self,
         _message: &'a OutboundMessage,
         _attachment: &'a OutboundAttachment,
-        _file: &'a std::path::Path,
+        _bytes: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
