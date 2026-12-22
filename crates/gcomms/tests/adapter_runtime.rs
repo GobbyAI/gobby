@@ -879,6 +879,8 @@ struct Journal {
     disconnects: Mutex<HashMap<usize, VecDeque<Step>>>,
     /// Holds for successive `published` hooks; an empty queue does not hold.
     published: Mutex<VecDeque<Arc<Notify>>>,
+    /// The adapter number whose runner hook panics after connect; 0 for none.
+    panic_runner: AtomicUsize,
 }
 
 impl Journal {
@@ -1088,6 +1090,9 @@ impl AdapterFactory for GenerationFactory {
     ) -> Option<BoxFut<'static, ()>> {
         let id = self.number(adapter)?;
         self.journal.record(format!("runner {id}"));
+        if self.journal.panic_runner.load(Ordering::SeqCst) == id {
+            panic!("synthetic runner hook panic after connect {id}");
+        }
         let journal = Arc::clone(&self.journal);
         let end = JobEnd {
             id,
@@ -1190,6 +1195,33 @@ impl Rig {
         let runtime = self.runtime.clone();
         let channel = channel.clone();
         tokio::spawn(async move { runtime.activate(&channel).await })
+    }
+
+    /// Spawns `channel`'s activation and counts each poll of it that returns once the journal
+    /// already holds `after`: an explicit signal that the activation ran after that event,
+    /// which a JoinHandle that merely stays pending does not give.
+    fn spawn_counted(
+        &self,
+        channel: &ChannelConfig,
+        after: &'static str,
+    ) -> (JoinHandle<Result<(), ActivationError>>, Arc<AtomicUsize>) {
+        let runtime = self.runtime.clone();
+        let channel = channel.clone();
+        let journal = Arc::clone(&self.journal);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&polls);
+        let task = tokio::spawn(async move {
+            let mut activation = std::pin::pin!(runtime.activate(&channel));
+            std::future::poll_fn(|context| {
+                let polled = activation.as_mut().poll(context);
+                if journal.saw(after) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                polled
+            })
+            .await
+        });
+        (task, polls)
     }
 
     fn spawn_deactivate(&self, name: &str) -> JoinHandle<()> {
@@ -1610,7 +1642,7 @@ async fn retirement_registered_after_the_wait_is_seen_at_insertion() -> Result<(
     let late = rig.spawn_activate(&concurrent);
     rig.until("connect 2", "the concurrent activation to start connecting")
         .await?;
-    let mut replacing = rig.spawn_activate(&alerts);
+    let (mut replacing, polls) = rig.spawn_counted(&alerts, "disconnect 1 end");
     rig.until(
         "disconnect 1 start",
         "the replacement to wait on the first generation's teardown",
@@ -1626,8 +1658,14 @@ async fn retirement_registered_after_the_wait_is_seen_at_insertion() -> Result<(
         "the first generation's teardown to complete",
     )
     .await?;
-    // The successor gets an observed chance to run past the first barrier while the late
-    // one is held: it is polled for a bounded window and must still be pending.
+    // Amendment 12 (A18 H5): the successor runs past the first barrier while the late one is
+    // held, an explicit poll that returned after "disconnect 1 end". Only then is it polled
+    // for a bounded window, and it must still be pending.
+    eventually(
+        "the replacement to run again after the first barrier completed",
+        || polls.load(Ordering::SeqCst) > 0,
+    )
+    .await?;
     ensure!(
         tokio::time::timeout(SUCCESSOR_WINDOW, &mut replacing)
             .await
@@ -1658,6 +1696,66 @@ async fn retirement_registered_after_the_wait_is_seen_at_insertion() -> Result<(
     ensure!(
         rig.before("disconnect 1 end", "job 3 start"),
         "the first barrier completed before the replacement's job started"
+    );
+    Ok(())
+}
+
+/// RT.8 (A18 H3): a runner hook that panics after connect still retires the connected
+/// generation, because the guard is armed before the hook runs. Its held disconnect is a
+/// barrier: a successor requested meanwhile connects and runs, but starts no job and is not
+/// published until that disconnect completes. No job ever starts for the panicked generation.
+#[tokio::test]
+async fn a_runner_hook_panic_after_connect_still_retires_the_generation() -> Result<()> {
+    let rig = Rig::open().await?;
+    let alerts = rig.channel("alerts").await?;
+    rig.journal.panic_runner.store(1, Ordering::SeqCst);
+    let release_first = rig.hold_disconnect(1);
+
+    let ended = tokio::time::timeout(WAIT, rig.spawn_activate(&alerts)).await?;
+    ensure!(
+        ended.is_err_and(|error| error.is_panic()),
+        "the runner hook's panic after connect unwound the activation"
+    );
+    ensure!(
+        rig.before("connect 1 done", "runner 1"),
+        "the runner hook ran after the connect succeeded"
+    );
+    rig.until(
+        "disconnect 1 start",
+        "the panicked activation's connected adapter to start disconnecting",
+    )
+    .await?;
+
+    rig.journal.panic_runner.store(0, Ordering::SeqCst);
+    let mut successor = rig.spawn_activate(&alerts);
+    rig.until("connect 2 done", "the successor to run and connect")
+        .await?;
+    ensure!(
+        tokio::time::timeout(SUCCESSOR_WINDOW, &mut successor)
+            .await
+            .is_err(),
+        "the successor finished while the panicked generation's disconnect was held"
+    );
+    ensure!(
+        !rig.saw("job 2 start"),
+        "no successor job while the panicked generation's disconnect is held"
+    );
+    ensure!(
+        !rig.runtime.is_active("alerts"),
+        "nothing is published while the panicked generation's disconnect is held"
+    );
+
+    release_first.notify_one();
+    tokio::time::timeout(WAIT, successor).await???;
+    rig.until("job 2 start", "the successor's job to start")
+        .await?;
+    ensure!(
+        rig.before("disconnect 1 end", "job 2 start"),
+        "the panicked generation disconnected before the successor's job started"
+    );
+    ensure!(
+        !rig.saw("job 1 start"),
+        "no job ever started for the panicked generation"
     );
     Ok(())
 }

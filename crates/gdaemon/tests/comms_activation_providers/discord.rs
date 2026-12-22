@@ -19,10 +19,10 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
-use gobby_comms::adapter::{ChannelAdapter, OutboundMessage, SecretLookup};
+use gobby_comms::adapter::{AdapterError, ChannelAdapter, OutboundMessage, SecretLookup};
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::platform_http::MAX_RETRY_WAIT;
-use gobby_comms::runtime::{ActiveChannels, AdapterFactory, Gate};
+use gobby_comms::runtime::{ActivationError, ActiveChannels, AdapterFactory, Gate};
 use gobby_daemon::comms_activation::providers::{
     DiscordLoopback, LoopbackEndpoints, ProviderAdapters,
 };
@@ -50,6 +50,9 @@ const CLOSE_REASON: &str = "a6-synthetic-close-reason";
 const DISCOVERY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const RESUME_URL: &str = "wss://gateway-us-east1-b.discord.gg/resume?encoding=json";
 const DESTINATION: &str = "a6-discord-destination";
+/// Amendment 18 H1: the fixed refusal of an empty value at each refusing site.
+const EMPTY_PROVIDED: &str = "a referenced communications credential is empty";
+const EMPTY_STORED: &str = "a stored communications credential is empty";
 
 type Socket = WebSocketStream<TcpStream>;
 
@@ -1227,5 +1230,85 @@ async fn discord_runner_admitted_write_outlives_the_gateway_deadline() -> Result
         "the bound sink never takes the unverified path"
     );
     assert_eq!(gateway.untaken().await?, 0, "no redial after the closure");
+    Ok(())
+}
+
+/// Amendment 18 H1, provider site: `ProviderAdapters::connect` refuses a present reference
+/// that resolves to an empty value with one fixed `Config` text, before any Discord call,
+/// for the credential and for `webhook_secret` alike.
+#[tokio::test]
+async fn provider_connect_refuses_an_empty_resolved_credential() -> Result<()> {
+    let rest = Rest::start().await?;
+    let gateway = Gateway::start().await?;
+    let providers = loopback_providers(&rest, &gateway)?;
+    let channel = discord_channel(NAME);
+    let key = hex(&[0x5a; 32]);
+    for (empty, token, public_key) in [
+        ("bot_token", "", key.as_str()),
+        ("webhook_secret", TOKEN, ""),
+    ] {
+        let refused = match providers.adapter("discord") {
+            Some(adapter) => {
+                let lookup = StoreSecrets(HashMap::from([
+                    (TOKEN_NAME.to_owned(), token.to_owned()),
+                    (KEY_NAME.to_owned(), public_key.to_owned()),
+                ]));
+                AdapterFactory::connect(&providers, &*adapter, &channel, &lookup)
+                    .await
+                    .err()
+            }
+            None => None,
+        };
+        assert!(
+            matches!(&refused, Some(AdapterError::Config(text)) if text == EMPTY_PROVIDED),
+            "A6 amendment 18 H1: an empty {empty} is refused at ProviderAdapters::connect: \
+             {refused:?}"
+        );
+    }
+    assert_eq!(
+        (rest.discoveries(), rest.sends().len()),
+        (0, 0),
+        "no Discord call before either refusal"
+    );
+    Ok(())
+}
+
+/// Amendment 18 H1, store site: the composed store factory refuses a present `$secret:`
+/// reference whose stored value is empty, with one fixed `Config` text, before any Discord
+/// call and with nothing published, for the credential and for `webhook_secret` alike.
+#[tokio::test]
+async fn store_factory_refuses_an_empty_stored_credential() -> Result<()> {
+    let rest = Rest::start().await?;
+    let gateway = Gateway::start().await?;
+    let rig = rig(&rest, &gateway)?;
+    let channel = discord_channel(NAME);
+    rig.seed_channel(&channel).await?;
+    let runtime = rig.activation.runtime();
+    let key = hex(&[0x5a; 32]);
+    for (empty, token, public_key) in [
+        ("bot_token", "", key.as_str()),
+        ("webhook_secret", TOKEN, ""),
+    ] {
+        rig.seed_secret(TOKEN_NAME, token).await?;
+        rig.seed_secret(KEY_NAME, public_key).await?;
+        let refused = runtime.activate(&channel).await.err();
+        assert!(
+            matches!(
+                &refused,
+                Some(ActivationError::Adapter(AdapterError::Config(text))) if text == EMPTY_STORED
+            ),
+            "A6 amendment 18 H1: an empty stored {empty} is refused by the store factory: \
+             {refused:?}"
+        );
+        assert!(
+            !runtime.is_active(NAME),
+            "an empty stored {empty} publishes nothing"
+        );
+    }
+    assert_eq!(
+        (rest.discoveries(), rest.sends().len()),
+        (0, 0),
+        "no Discord call before either refusal"
+    );
     Ok(())
 }
