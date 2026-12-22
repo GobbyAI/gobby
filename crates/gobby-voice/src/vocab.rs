@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use gobby_core::config::exact_key_default;
@@ -11,6 +11,7 @@ use gobby_runtime::config::active_state;
 use gobby_runtime::config_write::{
     ConfigWrite, ConfigWriteError, Snapshot, commit_in, locked_snapshot,
 };
+use gobby_runtime::invalid_value_body;
 use gobby_runtime::pystr::{lower, strip};
 use gobby_runtime::secrets::SecretStore;
 use gobby_runtime::validation::candidate::ConfigPatch;
@@ -277,8 +278,8 @@ fn write_error(error: ConfigWriteError) -> Value {
                 "path": ["expected_revision"], "retryable": false,
             }});
         }
-        ConfigWriteError::Invalid { .. } => {
-            ("validation_error", "Configuration values are invalid")
+        ConfigWriteError::Invalid { message, key } => {
+            return invalid_value_body(&BTreeMap::new(), &message, key.as_deref());
         }
         ConfigWriteError::Blocked(_) => (
             "config_write_blocked",
