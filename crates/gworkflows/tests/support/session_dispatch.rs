@@ -709,3 +709,137 @@ async fn a_block_reason_over_an_unavailable_tool_input_still_blocks() {
         vec![("marked", Outcome::Block), ("non-object", Outcome::Block)]
     );
 }
+
+/// A before_tool event for the gobby-sessions tool `tool` named `tool_name`, carrying `fields`.
+fn sessions_event(tool_name: &str, tool: &str, fields: Value) -> Map<String, Value> {
+    let mut data = Map::from_iter([
+        ("tool_name".to_owned(), json!(tool_name)),
+        ("mcp_server".to_owned(), json!("gobby-sessions")),
+        ("mcp_tool".to_owned(), json!(tool)),
+    ]);
+    if let Value::Object(fields) = fields {
+        data.extend(fields);
+    }
+    data
+}
+
+/// The scope guard's outcome over a send_keys event named `tool_name` carrying `fields`, with
+/// whether the helper read a session.
+async fn send_keys_guard(tool_name: &str, fields: Value) -> (Outcome, bool) {
+    let mut queries = Queries::default();
+    let data = sessions_event(tool_name, "send_keys", fields);
+    let pass = pass_over(data, vec![scope_rule()], &mut queries).await;
+    (pass.outcome, queries.reads.contains(&"session"))
+}
+
+/// #27055 follow-up R1: an empty `tool_input` is no input, so conditions read a sibling
+/// `arguments` object, as Python's `tool_input or arguments or {}` does (templating.py:222-224).
+/// The guard sees the outside target and blocks.
+#[tokio::test]
+async fn a_scope_rule_reads_arguments_beside_an_empty_direct_tool_input() {
+    let fields = json!({"tool_input": {}, "arguments": {"session_id": OUTSIDE}});
+    assert_eq!(
+        send_keys_guard("mcp__gobby-sessions__send_keys", fields).await,
+        (Outcome::Block, true)
+    );
+}
+
+/// #27055 follow-up R2: the same reading through the proxy. The `arguments` wrapper is the
+/// call's input, so the guard reads its inner session and blocks.
+#[tokio::test]
+async fn a_scope_rule_reads_a_proxied_wrapper_in_arguments_beside_an_empty_tool_input() {
+    let fields = json!({
+        "tool_input": {},
+        "arguments": {
+            "server_name": "gobby-sessions",
+            "tool_name": "send_keys",
+            "arguments": {"session_id": OUTSIDE},
+        },
+    });
+    assert_eq!(
+        send_keys_guard("mcp__gobby__call_tool", fields).await,
+        (Outcome::Block, true)
+    );
+}
+
+/// #27055 follow-up G1 (guard): a `tool_input` that carries anything wins over `arguments`.
+#[tokio::test]
+async fn a_scope_rule_reads_tool_input_over_a_sibling_arguments() {
+    let fields = json!({
+        "tool_input": {"session_id": TARGET},
+        "arguments": {"session_id": OUTSIDE},
+    });
+    assert_eq!(
+        send_keys_guard("mcp__gobby-sessions__send_keys", fields).await,
+        (Outcome::ZeroMatch, true)
+    );
+}
+
+/// #27055 follow-up R3 (guard): normalization decodes a string `tool_input` before any rule
+/// reads it, so conditions read the decoded input and never swap in a sibling `arguments`.
+/// The decoded case shows the string is read, so the unset case is no evaluation failure.
+#[tokio::test]
+async fn a_rule_reads_a_decoded_string_tool_input_over_a_sibling_arguments() {
+    let rule = skill_rule(
+        2,
+        Some(&format!("tool_input.get('session_id') == '{OUTSIDE}'")),
+        json!([{"type": "set_variable", "variable": CONTROL, "value": true}]),
+    );
+    let mut outcomes = Vec::new();
+    for (case, tool_input) in [
+        ("other keys", json!("{\"keys\":\"fixture\"}")),
+        (
+            "session",
+            json!(format!("{{\"session_id\":\"{OUTSIDE}\"}}")),
+        ),
+    ] {
+        let fields = json!({"tool_input": tool_input, "arguments": {"session_id": OUTSIDE}});
+        let data = sessions_event("mcp__gobby-sessions__send_keys", "send_keys", fields);
+        let pass = pass_over(data, vec![rule.clone()], &mut Queries::default()).await;
+        outcomes.push((case, pass.eager_changes.get(CONTROL).cloned()));
+    }
+    assert_eq!(
+        outcomes,
+        vec![("other keys", None), ("session", Some(json!(true)))]
+    );
+}
+
+/// A Bash event with no `tool_input` and no `command`, whose `arguments` are `arguments`.
+fn bash_arguments_event(arguments: Value) -> Map<String, Value> {
+    Map::from_iter([
+        ("tool_name".to_owned(), json!("Bash")),
+        ("arguments".to_owned(), arguments),
+    ])
+}
+
+/// #27055 follow-up R4: the command selector reads the event's own `tool_input`, else
+/// `command`, never `arguments` (effects.py:384-389). With no command it selects
+/// (effects.py:427-428), so the block applies whatever `arguments` carries.
+#[tokio::test]
+async fn a_command_pattern_block_ignores_an_arguments_command() {
+    let rule = skill_rule(
+        1,
+        None,
+        json!([{"type": "block", "command_pattern": "^git push",
+            "reason": "Command fixture"}]),
+    );
+    let data = bash_arguments_event(json!({"command": "ls"}));
+    let pass = pass_over(data, vec![rule], &mut Queries::default()).await;
+    assert_eq!(pass.outcome, Outcome::Block);
+}
+
+/// #27055 follow-up R5: an input rewrite builds on `_raw_tool_input`, else `tool_input`, when
+/// either is an object; otherwise it returns the updates alone (evaluation.py:202-206).
+/// `arguments` is never the base, so no provider alias (`cmd`) is applied to the updates.
+#[tokio::test]
+async fn an_input_rewrite_never_builds_on_arguments() {
+    let rule = skill_rule(
+        1,
+        None,
+        json!([{"type": "rewrite_input", "input_updates": {"command": "fixture-rewrite"}}]),
+    );
+    let data = bash_arguments_event(json!({"cmd": "fixture-original"}));
+    let pass = pass_over(data, vec![rule], &mut Queries::default()).await;
+    let expected = Map::from_iter([("command".to_owned(), json!("fixture-rewrite"))]);
+    assert_eq!(pass.response.modified_input, Some(expected));
+}
