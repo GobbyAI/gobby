@@ -1,5 +1,6 @@
 //! Dormant daemon composition for the native communications owner.
 
+pub mod attachment_delivery;
 mod inbound_store;
 mod operator_io;
 pub mod telegram;

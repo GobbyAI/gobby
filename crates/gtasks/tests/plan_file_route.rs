@@ -18,6 +18,7 @@
 //! working directory). Row 160: the structural no-phase diagnostic cites the plan-coverage
 //! contract where Python cites a bundled skill reference; the replay maps that one text at the
 //! recordings' `skill_reference_pointer` fields only.
+#![cfg(unix)]
 mod support;
 
 use std::fmt::Write as _;

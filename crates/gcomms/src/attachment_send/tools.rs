@@ -6,8 +6,10 @@
 //! [`crate::mcp::CommsTools`], so these tools are not served until the wiring item adds this
 //! family there and binds an [`AttachmentSend`] and an [`OperatorDirectory`].
 //!
-//! `send_attachment` admits the path ([`super::roots`]), guesses the content type, binds the
-//! send to the calling session ([`super::outbound_session`]) and hands the send to the seam.
+//! `send_attachment` admits the path ([`super::roots`]), reads its bytes through the held walk
+//! within the seam's cap ([`AttachmentSend::max_bytes`], L14), guesses the content type, binds
+//! the send to the calling session ([`super::outbound_session`]) and hands the bytes to the
+//! seam. No refusal echoes the caller's path (L11).
 //! A success is the payload without `success`, which the gateway adds; a stored send whose
 //! status is not `sent` keeps `success: false` with the payload. Its own `ValueError` answers
 //! carry `error_type`.
@@ -27,10 +29,10 @@ use serde_json::{Map, Value, json};
 
 use super::operator::{DAEMON_RUN_REFUSED, OperatorDirectory, operator_destination};
 use super::paths::path_text;
-use super::roots::{AttachmentScope, admit_attachment_path};
+use super::roots::{AttachmentScope, admit_attachment_path, open_admitted};
 use super::{
-    AttachmentOutcome, AttachmentSend, AttachmentSendRequest, MANAGER_UNAVAILABLE, OUTCOME_UNKNOWN,
-    SendError, guess_content_type, outbound_session,
+    ATTACHMENT_UNAVAILABLE, AttachmentOutcome, AttachmentSend, AttachmentSendRequest,
+    MANAGER_UNAVAILABLE, OUTCOME_UNKNOWN, SendError, guess_content_type, outbound_session,
 };
 use crate::mcp::{CommsTools, SERVER_DESCRIPTION};
 
@@ -155,30 +157,41 @@ async fn send_attachment(
         project_id: context.project_id.as_deref(),
         caller: context.session_id.as_deref(),
     };
-    let file = match admit_attachment_path(&shared.pool, &scope, &file_path).await {
-        Ok(file) => file,
-        Err(refusal) => return failure(&refusal.error_text(&file_path)),
+    let admitted = match admit_attachment_path(&shared.pool, &scope, &file_path).await {
+        Ok(admitted) => admitted,
+        Err(refusal) => return failure(&refusal.error_text()),
     };
+    let Some(cap) = shared.send.max_bytes() else {
+        return failure(ATTACHMENT_UNAVAILABLE);
+    };
+    // No link is admitted, so the caller's leaf is the resolved file's name.
+    let source_name = admitted
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let content_type = match content_type.filter(|chosen| !chosen.is_empty()) {
         Some(chosen) => chosen,
         None => {
-            let named = match filename.as_deref().filter(|name| !name.is_empty()) {
-                Some(name) => name.to_owned(),
-                None => file
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            };
-            guess_content_type(&named).to_owned()
+            let named = filename
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&source_name);
+            guess_content_type(named).to_owned()
         }
     };
     let session_id = match outbound_session(&shared.pool, context, session_id.as_deref()).await {
         Ok(session_id) => session_id,
         Err(refusal) => return refusal,
     };
+    // Only a call whose session is admitted opens and reads the payload.
+    let bytes = match open_admitted(admitted, cap).await {
+        Ok(bytes) => bytes,
+        Err(refusal) => return failure(&refusal.error_text()),
+    };
     let request = AttachmentSendRequest {
         channel_name: channel,
-        file,
+        bytes,
+        source_name,
         filename,
         content_type,
         caption,
@@ -214,7 +227,8 @@ async fn send_operator_attachment(
     metadata.insert("thread_id".to_owned(), Value::Null);
     let inner = SendAttachmentArgs {
         channel,
-        // Python hands the inner send `str(Path(file_path))`, which its refusals echo.
+        // Python hands the inner send `str(Path(file_path))`; it is resolved as Python resolves
+        // it, and no refusal echoes it (L11).
         file_path: path_text(&file_path),
         caption,
         session_id: None,

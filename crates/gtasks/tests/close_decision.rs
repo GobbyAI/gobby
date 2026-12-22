@@ -24,6 +24,7 @@ mod fence;
 mod vacated_parent;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -722,6 +723,7 @@ fn unreadable_protection_policy_refuses_before_evaluation_without_candidate() ->
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn pending_recovery_in_an_ancestors_project_refuses_a_close_without_candidate() -> Result<()> {
     with_close_database(async |client, pool| {
