@@ -1,0 +1,414 @@
+//! Dispatches detached inbox envelopes through the hook door's admission and execution.
+
+use std::path::PathBuf;
+use std::sync::{
+    Arc, OnceLock, Weak,
+    atomic::{AtomicBool, Ordering},
+};
+
+use gobby_core::{
+    hook_ledger::{EpochScope, Ledger},
+    postgres_pool::Pool,
+    route_family::BoxFut,
+};
+use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome, AdmittedDelivery};
+use gobby_ingress::pipeline::DispatchError;
+use gobby_ingress::pipeline::receipt::{
+    PreparedReceipt, ReceiptPreparation, ReceiptRequest, prepare_delivery_receipt,
+};
+use gobby_ingress::{Door, Replay, ReplayOutcome, SessionAdmission};
+use gobby_sessions::{
+    hook_rows::{HookMutationScope, HookRows},
+    model::SessionRow,
+};
+use gobby_workflows::event::HookEvent;
+use gobby_workflows::{
+    engine::driver::{AdmissionRelease, DriverError},
+    event::HookEventType,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::binding_reads::{bound_session, proven_row, refuse_missing_claude_node_session};
+use super::lanes::{DoorPass, resolve_project};
+use super::session_claim::settles;
+use super::{HookExecution, PassBinding, Passed, SweepMode, failed_pass, unavailable};
+use crate::hook_inbox_drain::{BARRIER_BUDGET, DispatchOutcome, ReplayBinding, ReplayDispatch};
+
+pub(crate) type ExecutionSlot = Arc<OnceLock<Weak<HookExecution>>>;
+
+const BINDING_CHANGED: &str = "hook_replay_binding_changed";
+
+tokio::task_local! {
+    static DETACHED_REPLAY: ReplayContext;
+}
+
+struct ReplayContext {
+    deadline: std::time::Instant,
+    binding: Option<(Uuid, HookMutationScope)>,
+    changed: Arc<AtomicBool>,
+}
+
+pub(crate) fn replay_binding_changed() {
+    let _ = DETACHED_REPLAY.try_with(|context| context.changed.store(true, Ordering::Relaxed));
+}
+
+/// A lane running inside the adapter's owned detached callback must await its effects.
+pub(crate) fn detached_replay() -> bool {
+    replay_deadline().is_some()
+}
+
+pub(crate) fn replay_deadline() -> Option<std::time::Instant> {
+    DETACHED_REPLAY.try_with(|replay| replay.deadline).ok()
+}
+
+pub(crate) fn replay_binding() -> Option<(Uuid, HookMutationScope)> {
+    DETACHED_REPLAY
+        .try_with(|replay| replay.binding)
+        .ok()
+        .flatten()
+}
+
+pub(crate) struct InboxReplay {
+    door: Door,
+    ledger: Ledger,
+    pool: Arc<Pool>,
+    execution: ExecutionSlot,
+}
+
+impl InboxReplay {
+    pub(crate) fn new(
+        pool: Arc<Pool>,
+        admission: Arc<SessionAdmission>,
+        inbox: PathBuf,
+        execution: ExecutionSlot,
+    ) -> Self {
+        Self {
+            door: Door::new(admission),
+            ledger: Ledger::new(inbox),
+            pool,
+            execution,
+        }
+    }
+
+    pub(crate) async fn replay_with(
+        &self,
+        envelope_id: &str,
+        envelope: &Value,
+        binding: ReplayBinding,
+        execute: impl FnOnce(
+            AdmittedDelivery,
+            ReplayBinding,
+        ) -> BoxFut<'static, Result<AdapterOutcome, AdapterExecutionError>>
+        + Send
+        + 'static,
+    ) -> DispatchOutcome {
+        let changed = Arc::new(AtomicBool::new(false));
+        let report = Arc::clone(&changed);
+        let outcome = self
+            .pool
+            .capture_fence()
+            .scope(self.door.replay(
+                Replay {
+                    ledger: &self.ledger,
+                    envelope_id,
+                    envelope,
+                    hub: binding.hub_machine,
+                    session: binding.session.map(|session| session.id),
+                    timeout: BARRIER_BUDGET,
+                },
+                move |delivery| {
+                    Box::pin(async move {
+                        let context = ReplayContext {
+                            deadline: delivery.deadline,
+                            binding: binding.mutation_scope(),
+                            changed: Arc::clone(&report),
+                        };
+                        let result = DETACHED_REPLAY
+                            .scope(context, execute(delivery, binding))
+                            .await;
+                        if matches!(
+                            &result,
+                            Err(AdapterExecutionError::Forbidden {
+                                code: BINDING_CHANGED
+                            })
+                        ) {
+                            report.store(true, Ordering::Relaxed);
+                        }
+                        if report.load(Ordering::Relaxed) {
+                            Err(AdapterExecutionError::Forbidden {
+                                code: BINDING_CHANGED,
+                            })
+                        } else {
+                            result
+                        }
+                    })
+                },
+            ))
+            .await;
+        match outcome {
+            ReplayOutcome::Settled => DispatchOutcome::Settled,
+            ReplayOutcome::Duplicate => DispatchOutcome::Duplicate,
+            ReplayOutcome::AdapterTimeout => DispatchOutcome::AdapterTimeout,
+            ReplayOutcome::MachineMismatch => DispatchOutcome::MachineMismatch,
+            ReplayOutcome::Failed if changed.load(Ordering::Relaxed) => {
+                DispatchOutcome::BindingChanged
+            }
+            ReplayOutcome::Failed => DispatchOutcome::Failed,
+        }
+    }
+}
+
+impl ReplayDispatch for InboxReplay {
+    fn dispatch<'a>(
+        &'a self,
+        envelope_id: &'a str,
+        envelope: &'a Value,
+        binding: ReplayBinding,
+    ) -> BoxFut<'a, DispatchOutcome> {
+        Box::pin(async move {
+            let Some(execution) = self.execution.get().and_then(Weak::upgrade) else {
+                return DispatchOutcome::Failed;
+            };
+            self.replay_with(envelope_id, envelope, binding, move |delivery, binding| {
+                Box::pin(async move {
+                    execution
+                        .adapt(delivery, SweepMode::Replay, &mut None, Some(binding))
+                        .await
+                })
+            })
+            .await
+        })
+    }
+}
+
+pub(super) async fn scoped_row(
+    rows: &HookRows<'_>,
+    (id, scope): (Uuid, HookMutationScope),
+) -> Result<SessionRow, AdapterExecutionError> {
+    rows.get(id)
+        .await
+        .map_err(|error| unavailable(error.to_string()))?
+        .filter(|row| row.machine_id == scope.machine_id && row.project_id == scope.project_id)
+        .ok_or(AdapterExecutionError::Forbidden {
+            code: BINDING_CHANGED,
+        })
+}
+
+pub(super) async fn event_row(
+    rows: &HookRows<'_>,
+    scope: (Uuid, HookMutationScope),
+    event: &HookEvent,
+) -> Result<SessionRow, AdapterExecutionError> {
+    let row = scoped_row(rows, scope).await?;
+    if row.external_id == event.session_id && row.source == event.source.as_str() {
+        Ok(row)
+    } else {
+        Err(AdapterExecutionError::Forbidden {
+            code: BINDING_CHANGED,
+        })
+    }
+}
+
+pub(super) async fn prepare_receipt(
+    port: &dyn ReceiptPreparation,
+    request: Option<ReceiptRequest<'_>>,
+    scope: Option<(Uuid, HookMutationScope)>,
+) -> Result<Option<PreparedReceipt>, AdapterExecutionError> {
+    if let (Some(request), Some(scope)) = (request, scope) {
+        return port
+            .prepare_replay(request, scope)
+            .await
+            .map_err(|error| match error {
+                DispatchError::CallerScopeRefused => AdapterExecutionError::Forbidden {
+                    code: BINDING_CHANGED,
+                },
+                error => unavailable(error.to_string()),
+            });
+    }
+    Ok(prepare_delivery_receipt(port, request).await)
+}
+
+impl HookExecution {
+    /// One rule pass over `event`: its project, its bound session and the driver's answer,
+    /// as the decision, its staged effects and its session. A hook that names no project
+    /// answers an allow with no session; a failed pass answers as `failed_pass` does.
+    pub(super) async fn pass(
+        &self,
+        binding: &PassBinding<'_>,
+        event: &mut HookEvent,
+        admission: &mut dyn AdmissionRelease,
+    ) -> Result<Passed, AdapterExecutionError> {
+        let replay_scope = binding.delivery.mutation_scope;
+        let project = if let Some((_, scope)) = replay_scope {
+            scope.project_id
+        } else if let Some(project) = resolve_project(
+            &self.context,
+            binding.rows,
+            binding.pool,
+            binding.hub,
+            binding.scope,
+            event,
+        )
+        .await?
+        {
+            project
+        } else {
+            return Ok(Passed::default());
+        };
+        let adapter = binding.adapter;
+        let row = if let Some(scope) = replay_scope {
+            Some(event_row(binding.rows, scope, event).await?)
+        } else if adapter.codex.is_some() {
+            adapter.row.clone()
+        } else {
+            bound_session(
+                binding.rows,
+                binding.header,
+                binding.admitted_machine,
+                &event.session_id,
+                event.source,
+            )
+            .await
+        };
+        let row = match row {
+            None if binding.proven_header => {
+                proven_row(binding.rows, binding.header, binding.admitted_machine).await
+            }
+            bound => bound,
+        };
+        // The header's row, proven on its id and the admitted machine, carries its own project
+        // (session_lookup.py:284-317, :152-154). A node's explicit project is already dropped.
+        let project = match &row {
+            Some(row)
+                if binding.scope == EpochScope::Local
+                    && row.machine_id == binding.admitted_machine
+                    && binding.header.and_then(|id| Uuid::parse_str(id).ok()) == Some(row.id) =>
+            {
+                event.project_id = Some(row.project_id.to_string());
+                event
+                    .data
+                    .insert("project_id".into(), json!(row.project_id));
+                row.project_id
+            }
+            _ => project,
+        };
+        let picked = OnceLock::new();
+        let session_id = row.as_ref().map(|row| row.id);
+        if session_id.is_none() {
+            refuse_missing_claude_node_session(binding, event, project).await?;
+        }
+        let door = self
+            .door()
+            .ok_or_else(|| unavailable("no hook lanes are bound"))?;
+        let skipped_begin = OnceLock::new();
+        let dispatched = door
+            .lanes
+            .dispatch(
+                DoorPass {
+                    delivery: binding.delivery,
+                    skipped_begin: &skipped_begin,
+                    manager: &door.manager,
+                    pass: binding.pass,
+                    rows: binding.rows,
+                    project,
+                    row: row.as_ref(),
+                    adopts: row.is_none()
+                        && binding.header.is_none()
+                        && binding.scope == EpochScope::Local,
+                    picked: &picked,
+                    agent: binding.agent,
+                    matches_no_row: binding.matches_no_row,
+                    scope: binding.scope,
+                    deadline: binding.deadline,
+                },
+                event,
+                admission,
+            )
+            .await;
+        if DETACHED_REPLAY
+            .try_with(|context| context.changed.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            return Err(AdapterExecutionError::Forbidden {
+                code: BINDING_CHANGED,
+            });
+        }
+        if dispatched.is_err()
+            && let Some(scope) = replay_scope
+        {
+            scoped_row(binding.rows, scope).await?;
+        }
+        let row = row.or_else(|| picked.into_inner());
+        let session_id = row.as_ref().map(|row| row.id);
+        match dispatched {
+            Ok(pass) => Ok(Passed {
+                response: pass.response,
+                staged: pass.staged,
+                session: pass.session,
+                verdict: pass.verdict,
+                skipped_begin: skipped_begin.get().is_some(),
+                row,
+                exported: pass.exported,
+            }),
+            Err(DispatchError::Rule(error)) => Ok(Passed {
+                response: failed_pass(binding.pool, event, session_id, error).await?,
+                skipped_begin: skipped_begin.get().is_some(),
+                session: session_id,
+                verdict: session_id,
+                row,
+                ..Passed::default()
+            }),
+            Err(DispatchError::ManagedRunRetryable { reason }) => {
+                Err(AdapterExecutionError::AgentRunIdentityPending { reason })
+            }
+            // Python blocks a tool call whose evaluation failed; no receipt carries the block.
+            Err(error)
+                if matches!(
+                    event.event_type,
+                    HookEventType::BeforeTool | HookEventType::PermissionRequest
+                ) =>
+            {
+                tracing::warn!(target: "gobby.hooks", %error, "hook dispatch failed");
+                let blocked = failed_pass(
+                    binding.pool,
+                    event,
+                    session_id,
+                    DriverError::SeamUnavailable,
+                );
+                Ok(Passed {
+                    response: blocked.await?,
+                    row,
+                    ..Passed::default()
+                })
+            }
+            Err(error) => Err(unavailable(error.to_string())),
+        }
+    }
+
+    /// Runs one delivery the inbox replays, which no caller waits for.
+    pub async fn replay(
+        &self,
+        delivery: AdmittedDelivery,
+    ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        self.run(delivery, SweepMode::Replay).await
+    }
+
+    /// Runs one delivery, then settles the claim its caller proved. A failed hook settles none.
+    pub(super) async fn run(
+        &self,
+        delivery: AdmittedDelivery,
+        mode: SweepMode,
+    ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        let live = delivery.live_decision_id.is_some();
+        let mut proven = None;
+        let mut outcome = self.adapt(delivery, mode, &mut proven, None).await?;
+        if let Some(claim) = proven
+            && settles(live, outcome.evaluated, &outcome.response)
+            && let Some((pool, door)) = self.context.serve_pool().zip(self.door())
+        {
+            outcome.credential = claim.settle(&pool, &door.lanes.handles().home).await;
+        }
+        Ok(outcome)
+    }
+}

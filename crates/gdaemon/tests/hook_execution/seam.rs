@@ -489,12 +489,12 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
     for step in [
         "inputs(ctx,parts)",
         "lane_handles(ctx,parts,&inputs)",
-        "hook_extensions(inputs,&mutparts.extensions).await",
-        "recovery_steps(ctx,parts)",
+        "hook_extensions_with_backend(inputs,&mutparts.extensions,backend).await",
+        "bind_drain_consumers(ctx,parts,door,",
         "lethold_open_interactions=interactions(ctx,parts).await;",
-        "parts.extensions.insert(LaneHandles{drain:drain.clone(),hold_open_interactions,..handles})",
-        "lifecycle_feeds(ctx,parts,&door)",
-        "HookDoorHandoff(Mutex::new(Some(ServedDoor{",
+        "parts.extensions.insert(LaneHandles{drain:lane_drain,hold_open_interactions,..handles})",
+        "lifecycle_feeds(ctx,parts,door)",
+        "HookDoorHandoff(Mutex::new(Some(served)))",
     ] {
         let at = install
             .find(step)
@@ -503,6 +503,15 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
         last = at;
     }
 
+    let consumers = squeezed(body(&door, "fn bind_drain_consumers(")?);
+    let recovery = consumers
+        .find("recovery_steps(ctx,parts,&door)")
+        .context("the lane and shutdown receive the recovery drain")?;
+    let publish = consumers
+        .find("publish_lane(")
+        .context("the lane receives the shared drain")?;
+    assert!(recovery < publish, "recovery precedes lane publication");
+
     let handles = body(&door, "fn lane_handles(")?;
     for io in [".await", "fs::", "env::", "read_", "spawn"] {
         assert!(!handles.contains(io), "the lane handles do no `{io}`");
@@ -510,7 +519,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
 
     let shutdown = body(&door, "pub(super) async fn shutdown(")?;
     let drained = shutdown
-        .find("door.shutdown(AUDIT_DRAIN_BOUND).await")
+        .find("door.shutdown_audit(AUDIT_DRAIN_BOUND).await")
         .context("shutdown drains the audit")?;
     let stopped = shutdown
         .find("stop_recovery(drain).await")
@@ -519,10 +528,10 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
 
     let flat = squeezed(&door);
     for signature in [
-        "fnrecovery_steps(_ctx:&FamilyContext,_parts:&mutContextParts)->Option<Arc<HubInboxDrain>>{None}",
+        "fnrecovery_steps(_ctx:&FamilyContext,_parts:&mutContextParts,door:&HookDoor)->Option<Arc<HubInboxDrain>>{door.shared_drain()}",
         "fnlifecycle_feeds(ctx:&FamilyContext,parts:&mutContextParts,door:&HookDoor){",
         "asyncfninteractions(_ctx:&FamilyContext,_parts:&mutContextParts)->Option<Arc<dynInteractions>>{None}",
-        "asyncfnstop_recovery(_drain:Option<Arc<HubInboxDrain>>){}",
+        "asyncfnstop_recovery(drain:Option<Arc<HubInboxDrain>>)",
         "pub(super)fnbind(ctx:&FamilyContext)->Option<ServedDoor>",
         "pub(super)asyncfnshutdown(served:Option<ServedDoor>)",
     ] {
@@ -581,8 +590,8 @@ fn one_function_resolves_a_hooks_project() -> Result<()> {
         .filter_map(|(path, _)| Some(path.strip_prefix(&root).ok()?.display().to_string()))
         .collect();
     assert_eq!(sites, ["hook_execution/lanes/project_reads.rs"]);
-    let execution = source("src/front_door/hook_execution.rs")?;
-    assert!(body(&execution, "async fn pass(")?.contains("resolve_project("));
+    let replay = source("src/front_door/hook_execution/replay.rs")?;
+    assert!(body(&replay, "async fn pass(")?.contains("resolve_project("));
     Ok(())
 }
 

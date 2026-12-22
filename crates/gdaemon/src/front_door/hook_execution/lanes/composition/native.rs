@@ -378,7 +378,9 @@ impl DoorHandlers<'_> {
             workspace: parts.workspace(),
             processor,
         };
-        start.handle(event, inputs).await
+        start
+            .handle_with_binding(event, inputs, self.delivery.mutation_scope)
+            .await
     }
 
     /// The repository a local worktree hook acts in: the project's registered checkout the hook
@@ -462,6 +464,31 @@ impl DoorHandlers<'_> {
             machine: self.lanes.handles.hub,
             session: self.row().map(|row| row.id),
         };
+        if let Some((session, scope)) = self.delivery.mutation_scope {
+            let changed = || {
+                crate::front_door::hook_execution::replay::replay_binding_changed();
+                unbound("the replayed session's worktree scope")
+            };
+            if owner.session != Some(session)
+                || owner.project != scope.project_id
+                || owner.machine != scope.machine_id
+            {
+                return Err(changed());
+            }
+            let admitted = self.lanes.handles.pool
+                .transaction::<_, anyhow::Error, _>(None, async |tx| {
+                    let row = tx.query_opt(
+                        "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3",
+                        &[&session, &scope.machine_id, &scope.project_id],
+                    ).await?;
+                    Ok(row.is_some())
+                })
+                .await
+                .map_err(|_| changed())?;
+            if !admitted {
+                return Err(changed());
+            }
+        }
         let admitted = repository.as_deref().map(|root: &Path| (owner, root));
         if self.local && admitted.is_none() {
             tracing::warn!(target: "gobby.hooks", "worktree hook names no registered checkout");

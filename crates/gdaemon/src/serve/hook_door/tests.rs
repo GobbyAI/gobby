@@ -5,7 +5,11 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use uuid::Uuid;
 
 use super::*;
-use crate::front_door::hook_runtime::hook_extensions::hook_extensions_for_backend;
+use crate::front_door::hook_runtime::hook_extensions::{
+    hook_extensions, hook_extensions_for_backend,
+};
+
+mod replay;
 
 /// Composition inputs over a lazy pool with no reachable database.
 fn test_inputs(home: &Path) -> HookExtensionInputs {
@@ -121,5 +125,5 @@ fn a_door_dropped_on_a_stopped_runtime_spawns_one_shutdown() {
     drop(runtime);
 
     let _entered = stopped.enter();
-    drop(door);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(door))).is_ok());
 }

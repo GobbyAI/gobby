@@ -473,13 +473,12 @@ fn processed_residue_is_unlinked_without_dispatch() {
 /// The replay fence admits a session it finds on another machine, so the drain refuses it
 /// itself, before the seam and before any marker write.
 #[test]
-fn known_session_on_another_machine_is_retained_before_the_seam() {
+fn known_session_on_another_machine_is_quarantined_before_the_seam() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
     let inbox = Inbox::new();
     let id = residue_id("away");
     let path = inbox.put(&id, &hook(AWAY));
-    let before = inode(&path);
     let pass = pass(
         &runtime,
         hub.pool.clone(),
@@ -491,9 +490,13 @@ fn known_session_on_another_machine_is_retained_before_the_seam() {
         pass.dispatched.is_empty(),
         "no dispatch for another machine's session"
     );
-    assert_eq!(inode(&path), before, "the envelope is retained in place");
+    assert!(
+        !path.exists(),
+        "the conflicting envelope is removed from the inbox"
+    );
+    assert_eq!(inbox.quarantined(), vec!["replay_auth_rejected"]);
     assert_eq!(marker(&runtime, &inbox, &id), None, "no marker is written");
-    assert_eq!(pass.fields, fields(0, 1, 0, 0));
+    assert_eq!(pass.fields, fields(1, 0, 0, 0));
 }
 
 /// Authorized absence is distinct from a foreign identity: the ordinary decisions apply.
@@ -699,7 +702,7 @@ fn session_leaving_the_hub_after_its_match_is_retained_before_the_seam() {
     }
     moved.recv().expect("the move is held");
     let finished = Finished(done);
-    let pass = pass(
+    let first_pass = pass(
         &runtime,
         hub.pool.clone(),
         &inbox,
@@ -709,15 +712,34 @@ fn session_leaving_the_hub_after_its_match_is_retained_before_the_seam() {
     drop(finished);
     let waited = holder.join().expect("the mover");
     assert_eq!(
-        pass.dispatched,
+        first_pass.dispatched,
         vec![control],
         "only the session that stayed is dispatched"
     );
     assert!(!control_path.exists(), "the settled control is unlinked");
     assert!(waited, "the pass rechecked the session under its row lock");
     assert_eq!(inode(&path), before, "the envelope is retained in place");
+    assert!(inbox.quarantined().is_empty());
     assert_eq!(marker(&runtime, &inbox, &id), None, "no marker is written");
-    assert_eq!(pass.fields, fields(1, 1, 0, 0));
+    assert_eq!(first_pass.fields, fields(1, 1, 0, 0));
+
+    connect_readwrite_without_grant(hub._run.url())
+        .expect("connect the mover")
+        .execute(
+            "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+            &[&uuid(HUB), &uuid(LOCAL)],
+        )
+        .expect("return the original session to the hub");
+    let fresh_pass = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert_eq!(fresh_pass.dispatched, vec![id]);
+    assert!(!path.exists());
+    assert_eq!(fresh_pass.fields, fields(1, 0, 0, 0));
 }
 
 /// Moves the bound session off the hub after the drain's recheck, then admits through the
@@ -1167,7 +1189,25 @@ fn grok_carrier_decisions() {
     assert_eq!(pass_missing.dispatched, vec![CARRIER.to_owned()]);
     assert!(!path.exists());
     assert_eq!(pass_missing.fields, fields(1, 0, 0, 0));
-    // Past the retention window the carrier is requeued: the file and its marker go.
+    // A conflicting project cannot requeue this carrier, even past the retention window.
+    let inbox = Inbox::new();
+    let mut foreign = grok(GROK);
+    foreign["headers"]["X-Gobby-Project-Id"] = json!(uuid(FOREIGN));
+    let path = inbox.put(CARRIER, &foreign);
+    age(&path, 7_200);
+    let rejected = pass(
+        &runtime,
+        hub.pool.clone(),
+        &inbox,
+        Dispatches::default(),
+        no_acks(),
+    );
+    assert!(rejected.dispatched.is_empty());
+    assert!(!path.exists());
+    assert_eq!(inbox.quarantined(), vec!["replay_auth_rejected"]);
+    assert_eq!(marker(&runtime, &inbox, CARRIER), None);
+
+    // Past the retention window the admitted carrier is requeued: the file and its marker go.
     let inbox = Inbox::new();
     let path = inbox.put(CARRIER, &grok(GROK));
     age(&path, 7_200);
@@ -1487,7 +1527,9 @@ fn remaining_files_are_classified_once() {
     );
     let dispatched: HashSet<String> = pass.dispatched.into_iter().collect();
     assert_eq!(dispatched, HashSet::from([residue_id("settled")]));
-    assert_eq!(pass.fields, fields(1, 1, 1, 1));
+    // A row owned by another machine is terminal: the away file is quarantined, not residue.
+    assert_eq!(inbox.quarantined(), vec!["replay_auth_rejected"]);
+    assert_eq!(pass.fields, fields(2, 0, 1, 1));
 }
 
 /// A capable hook that names its session only by its provider id.
@@ -1499,7 +1541,7 @@ fn hook_by_provider_id(external_id: &str) -> Value {
 }
 
 /// RED: a newer row of another machine, in another project, hides the hub's own session, so its
-/// envelope is retained as foreign.
+/// envelope is rejected as foreign.
 #[test]
 fn provider_id_binds_the_hubs_session_behind_a_newer_foreign_row() {
     let hub = hub().expect("DATABASE_URL names the isolated test hub");
@@ -1547,15 +1589,14 @@ fn provider_id_binds_the_hubs_session_behind_a_newer_foreign_row() {
 }
 
 /// Control: the hub's machine is a preference in the provider-id lookup. With only another
-/// machine's row, the envelope is still retained as foreign and never replayed unbound.
+/// machine's row, the envelope is quarantined and never replayed unbound.
 #[test]
-fn provider_id_of_another_machines_session_is_retained_before_the_seam() {
+fn provider_id_of_another_machines_session_is_quarantined_before_the_seam() {
     let hub = hub().expect("DATABASE_URL names the isolated test hub");
     let runtime = runtime();
     let inbox = Inbox::new();
     let id = residue_id("away-provider-id");
     let path = inbox.put(&id, &hook_by_provider_id("ext-away"));
-    let before = inode(&path);
     let pass = pass(
         &runtime,
         hub.pool.clone(),
@@ -1564,9 +1605,13 @@ fn provider_id_of_another_machines_session_is_retained_before_the_seam() {
         no_acks(),
     );
     assert!(pass.dispatched.is_empty());
-    assert_eq!(inode(&path), before, "the envelope is retained in place");
+    assert!(
+        !path.exists(),
+        "the conflicting envelope is removed from the inbox"
+    );
+    assert_eq!(inbox.quarantined(), vec!["replay_auth_rejected"]);
     assert_eq!(marker(&runtime, &inbox, &id), None, "no marker is written");
-    assert_eq!(pass.fields, fields(0, 1, 0, 0));
+    assert_eq!(pass.fields, fields(1, 0, 0, 0));
 }
 
 #[path = "hook_inbox_drain_barrier.rs"]
