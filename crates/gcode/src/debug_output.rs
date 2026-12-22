@@ -1,7 +1,10 @@
 //! Explicit, caller-local diagnostics. Failures never change a persisted result.
 
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::time::{Duration, SystemTime};
 
 pub(crate) fn write_debug(kind: &str, result: &serde_json::Value) {
@@ -11,6 +14,13 @@ pub(crate) fn write_debug(kind: &str, result: &serde_json::Value) {
     }
 }
 
+/// A bundle is written only where it can be made owner-only; elsewhere it is refused.
+#[cfg(not(unix))]
+fn write_bundle(_kind: &str, _result: &serde_json::Value) -> anyhow::Result<std::path::PathBuf> {
+    anyhow::bail!("diagnostic bundles require Unix owner-only permissions; none was written")
+}
+
+#[cfg(unix)]
 fn write_bundle(kind: &str, result: &serde_json::Value) -> anyhow::Result<std::path::PathBuf> {
     let root = gobby_core::gobby_home()?.join("gcode-evidence-debug");
     std::fs::DirBuilder::new()
