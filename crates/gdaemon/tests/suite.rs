@@ -118,6 +118,7 @@ mod cli_contract;
 #[cfg(unix)]
 mod comms_activation_lifecycle;
 mod comms_activation_logging;
+mod comms_activation_operator;
 #[cfg(unix)]
 mod comms_activation_telegram;
 #[cfg(unix)]

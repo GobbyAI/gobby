@@ -1,7 +1,9 @@
 use super::{
     CLONE_ENV_ALLOW, GitChildError, GitExit, GitHubRepository, clone_github, github_clone_command,
-    is_git_variable, run_git, run_git_in_c_locale, run_git_with_protocols,
+    is_git_variable, run_git,
 };
+#[cfg(unix)]
+use super::{run_git_in_c_locale, run_git_with_protocols};
 use crate::child::{EnvPolicy, ProviderEnvironment, compose_env};
 use std::ffi::{OsStr, OsString};
 use std::fs;

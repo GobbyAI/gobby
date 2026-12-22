@@ -227,7 +227,7 @@ async fn a_retry_snapshot_cannot_replace_a_newer_selection() -> anyhow::Result<(
             observed.notify_one();
             release.notified().await;
             runtime
-                .activate_at(&snapshot, generation, Some(retry_id))
+                .activate_at(&snapshot, generation, Some((retry_id, &Notify::new())))
                 .await
         },
         async {
