@@ -448,18 +448,30 @@ mod tests {
         headers: String,
         sender: std::sync::mpsc::Sender<&'static str>,
     ) -> String {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a listener");
         let url = format!("http://{}", listener.local_addr().expect("local addr"));
         let response =
             format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n");
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept a request");
-            BufReader::new(&stream)
+            let mut request = BufReader::new(&mut stream);
+            let mut content_length = 0;
+            for line in (&mut request)
                 .lines()
                 .map(|line| line.expect("read a header line"))
                 .take_while(|line| !line.is_empty())
-                .for_each(drop);
+            {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().expect("parse request content length");
+                }
+            }
+            // Closing with unread request bytes can reset the connection before the reply arrives.
+            request
+                .read_exact(&mut vec![0; content_length])
+                .expect("drain request body");
             sender.send(name).expect("record the request");
             stream
                 .write_all(response.as_bytes())
