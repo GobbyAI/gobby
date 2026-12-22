@@ -21,6 +21,9 @@ use super::{LocalCliProof, ProcessObservation, StartRow, TerminalBindOutcome, Te
 use crate::front_door::hook_execution::lanes::TurnComposer;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 
+mod proven_pane;
+pub use proven_pane::ProvenPane;
+
 /// Database and composer services for the dormant, local SessionStart owner.
 #[derive(Clone)]
 pub struct NativeTerminalStore {

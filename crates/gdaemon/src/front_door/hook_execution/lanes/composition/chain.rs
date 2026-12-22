@@ -18,6 +18,7 @@ use gobby_ingress::seams::{HandlerError, HookHandlers};
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
+use gobby_sessions::status_sink_from;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
@@ -45,6 +46,7 @@ use crate::front_door::hook_runtime::policy::{SessionActivation, reconcile_ahead
 use crate::hook_deferred_activation::StartupAdmission;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_dispatch_composition::LaneHookOwners;
+use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 
 /// The help routing of a delivery that carries no prompt: the deferred start consults routing
@@ -586,12 +588,25 @@ impl Lanes {
             } else {
                 Arc::new(NotAPrompt)
             };
-        // Only a local delivery's peer can prove the terminal a deferred start settles.
+        // Only a local delivery's peer can prove the terminal a deferred start settles, or the
+        // pane a live hook binds.
         let peer = delivery
             .caller()
             .peer
             .clone()
             .filter(|_| matches!(scope, EpochScope::Local));
+        let handles = &self.handles;
+        let status = status_sink_from(
+            Arc::clone(&handles.publisher),
+            Some(Arc::clone(&handles.status)),
+            Some(Arc::clone(&handles.activity)),
+        );
+        let pane = ProvenPane::new(
+            self.session_start()
+                .terminal_store(status, self.turns_arc()),
+            peer.clone(),
+            delivery.caller().revived,
+        );
         let startup = deferred_startup(
             &self.handles,
             self.session_start(),
@@ -639,6 +654,7 @@ impl Lanes {
             activity_pulse: &self.handles.activity,
             transcript_folders: &folders,
             automatic_terminal_repair: Some(self.terminal_repair.get()),
+            proven_pane: Some(&pane),
         };
         let mut carried = StagedEffects::default();
         let response = composition

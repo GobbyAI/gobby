@@ -189,7 +189,7 @@ impl StartLane {
 
     /// The store a start's terminal binds and expiries write through, announcing this lane's
     /// cleared pane labels.
-    fn terminal_store(
+    pub(in crate::front_door::hook_execution) fn terminal_store(
         &self,
         status: StatusSink,
         turns: Arc<dyn TurnComposer>,

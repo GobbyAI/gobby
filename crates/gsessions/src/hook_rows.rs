@@ -606,11 +606,26 @@ impl<'a> HookRows<'a> {
         session_id: Uuid,
         scope: HookMutationScope,
     ) -> Row {
+        Ok(self
+            .revive_expired_terminal_session_reporting(session_id, Some(scope), false)
+            .await?
+            .map(|(row, _)| row))
+    }
+
+    /// Revive a terminal row and report whether this call brought it back. A hook of the row's
+    /// own session revives within the activity horizon while no other live row records its CLI;
+    /// the CLI the row records (`for_owner`) reclaims it past both.
+    pub async fn revive_expired_terminal_session_reporting(
+        &self,
+        session_id: Uuid,
+        scope: Option<HookMutationScope>,
+        for_owner: bool,
+    ) -> Result<Option<(SessionRow, bool)>, DomainError> {
         revive_terminal_row(
             self.pool,
             session_id,
-            Some(scope),
-            true,
+            scope,
+            !for_owner,
             self.terminal,
             self.status,
         )
