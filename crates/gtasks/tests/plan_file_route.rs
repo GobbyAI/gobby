@@ -25,7 +25,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -525,6 +527,133 @@ fn a_valid_plan_answers_python_success_shape_from_the_primary_checkout() -> Resu
         );
         Ok(())
     })
+}
+
+#[test]
+fn oversize_returns_before_validation() -> Result<()> {
+    run(async |world| {
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        world.plan_with_index(MODULE).await?;
+        let path = world.root.join(PLAN_FILE);
+        let mut exact = PLAN.as_bytes().to_vec();
+        exact.resize(MAX_BYTES, b' ');
+        fs::write(&path, exact)?;
+        let answer = world.caller(PLAN_FILE).await?;
+        assert_eq!(answer["valid"], json!(true), "exact limit: {answer}");
+
+        // An invalid oversized document must return the byte refusal before parsing it.
+        fs::write(&path, vec![b' '; MAX_BYTES + 1])?;
+        let index_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&index_calls);
+        let connect = connector(UNREACHABLE);
+        let registry = registry(
+            Arc::clone(&world.pool),
+            Arc::new(move || {
+                observed_calls.fetch_add(1, Ordering::Relaxed);
+                connect()
+            }),
+        )?;
+        let answer = call(&registry, session_context(CALLER, PROJECT), PLAN_FILE).await?;
+        assert_eq!(
+            answer,
+            refused("Plan file exceeds the configured byte limit")
+        );
+        assert_eq!(index_calls.load(Ordering::Relaxed), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn completion_requires_registered_common_directory_owner() -> Result<()> {
+    run(async |world| {
+        world.plan_with_index(MODULE).await?;
+        // The landed section can use its bare target even when the file is indexed.
+        let plan = PLAN.replace("src/synthetic/module.py::synthetic_function", MODULE_FILE);
+        write(&world.root, PLAN_FILE, &plan)?;
+        git(&world.root, &["init", "--quiet"])?;
+        git(&world.root, &["add", "."])?;
+        git(
+            &world.root,
+            &["commit", "--quiet", "-m", "fixture evidence"],
+        )?;
+        let commit = git(&world.root, &["rev-parse", "HEAD"])?;
+        world.client.execute(
+            "INSERT INTO tasks (id, project_id, title, validation_criteria, labels, commits, seq_num)
+             VALUES (gen_random_uuid(), $1::text::uuid, 'Fixture owner', 'Criteria',
+                     '[\"covers:task-1-synthetic:1.1:1.1.1\"]'::jsonb, $2::text::jsonb, 200)",
+            &[&PROJECT, &json!([commit]).to_string()],
+        ).await?;
+
+        let matched = world.caller(PLAN_FILE).await?;
+        assert_eq!(matched["valid"], json!(true), "owned: {matched}");
+
+        // Keep the registered spelling and reachable commit. Give the new checkout a
+        // Git common directory that belongs to a different checkout.
+        let former = world.temp.0.join("former-primary");
+        let other = world.temp.0.join("other-primary");
+        fs::rename(&world.root, &former)?;
+        git(
+            &world.temp.0,
+            &[
+                "clone",
+                "--quiet",
+                "--no-local",
+                &text(&former)?,
+                &text(&other)?,
+            ],
+        )?;
+        git(
+            &other,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &text(&world.root)?,
+            ],
+        )?;
+        let distinct = world.caller(PLAN_FILE).await?;
+        assert_eq!(
+            distinct["valid"],
+            json!(false),
+            "different owner: {distinct}"
+        );
+        assert_eq!(distinct["symbol_validation"]["status"], json!("failed"));
+
+        fs::remove_file(world.root.join(".git"))?;
+        assert_eq!(world.caller(PLAN_FILE).await?, distinct);
+        Ok(())
+    })
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").context("fixture Git path")?,
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(root)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args(args)
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 /// F6, F7 and a missing file, each with no read of the file and Python's failure shape.
