@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -842,6 +842,34 @@ async fn refused_adds_with_secrets_print_the_status_alone() {
     assert_eq!(written.stderr, "");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_terminal_secret_is_refused_before_prompt_read_or_submission() {
+    struct Unreadable;
+
+    impl std::io::Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("refusing a hidden prompt must leave terminal input unread");
+        }
+    }
+
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let arguments = ["channels", "add", "slack", "team"].map(str::to_owned);
+    let mut console = Console::terminal(std::io::BufReader::new(Unreadable));
+    let output = run(&arguments, &client, &mut console).await;
+
+    assert_eq!(output.exit, 1);
+    assert_eq!(
+        output.stderr,
+        "Hidden terminal input is unavailable on Windows.\n"
+    );
+    assert!(output.stdout.is_empty());
+    assert_eq!(console.shown(), "Configuring slack channel: team\n");
+    assert!(daemon.requests().is_empty());
+    daemon.shutdown().await;
+}
+
 /// A new pseudo-terminal: its controlling side, where the test types, and the terminal side.
 fn open_pty() -> (File, File) {
     let (mut controller, mut terminal) = (-1, -1);
@@ -909,11 +937,10 @@ fn hidden_terminal_answers_are_not_echoed_and_the_settings_come_back() {
             (answer, console.shown().to_owned())
         });
         // Type only once echo is off, as a person answering the prompt would.
-        let mut waits = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
         while settings(&terminal).1 & libc::ECHO != 0 {
-            waits += 1;
-            assert!(waits < 1000, "echo never went off");
-            std::thread::sleep(Duration::from_millis(5));
+            assert!(Instant::now() < deadline, "echo never went off");
+            std::thread::yield_now();
         }
         controller.write_all(typed).expect("type the answer");
         let (answer, shown) = asking.join().expect("prompt thread");

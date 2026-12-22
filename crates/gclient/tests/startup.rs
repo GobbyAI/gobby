@@ -5,6 +5,7 @@ use super::mock_daemon;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use gobby_client::app::run_live_loop;
 use gobby_client::daemon::LiveDaemon;
+use gobby_client::frame_source::Transport;
 use gobby_client::prefs::{load_prefs, prefs_path, save_prefs, PrefsError};
 use gobby_client::startup::{
     initial_project, parse_args, prepare_at, resolve_probe_env_at, resolve_project_at,
@@ -218,6 +219,7 @@ fn frame_delivery_parses_both_spellings_and_defaults_to_auto() {
 
     for (value, expected) in [
         ("auto", FrameDelivery::Auto),
+        #[cfg(unix)]
         ("direct", FrameDelivery::Direct),
         ("proxy", FrameDelivery::Proxy),
     ] {
@@ -232,6 +234,23 @@ fn frame_delivery_parses_both_spellings_and_defaults_to_auto() {
                 .expect("parse joined value")
                 .frame_delivery,
             expected
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn direct_frame_delivery_is_refused_during_argument_parsing() {
+    assert_eq!(FrameDelivery::parse("direct"), Some(FrameDelivery::Direct));
+    for argv in [
+        &["gclient", "--frame-delivery", "direct"][..],
+        &["gclient", "--frame-delivery=direct"],
+    ] {
+        let error = parse_args(argv).expect_err("Windows must refuse direct frame delivery");
+        assert_eq!(
+            error.to_string(),
+            "Direct frame delivery is unavailable on Windows.",
+            "arguments: {argv:?}"
         );
     }
 }
@@ -490,6 +509,54 @@ async fn standalone_launch_opens_no_terminal_of_its_own() {
     );
     assert!(chrome.tabs().tabs.is_empty());
     mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxy_delivery_ignores_an_advertised_direct_locator() {
+    let (requests, transport) = attach_with_advertised_direct_locator(FrameDelivery::Proxy).await;
+    assert_eq!(requests.len(), 1, "attach requests: {requests:?}");
+    assert_eq!(requests[0]["frame_delivery"], "proxy");
+    assert_eq!(transport, Some(Transport::Proxy));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_auto_delivery_ignores_an_advertised_direct_locator() {
+    let (requests, transport) = attach_with_advertised_direct_locator(FrameDelivery::Auto).await;
+    assert_eq!(requests.len(), 1, "attach requests: {requests:?}");
+    assert_eq!(requests[0]["frame_delivery"], "proxy");
+    assert_eq!(transport, Some(Transport::Proxy));
+}
+
+async fn attach_with_advertised_direct_locator(
+    delivery: FrameDelivery,
+) -> (Vec<Value>, Option<Transport>) {
+    let mock = MockDaemon::start("local-token").await;
+    let terminal_id = "terminal-with-direct-locator";
+    let mut page = terminal_page(&[terminal_id]);
+    page["items"][0]["attach"] = json!({
+        "backend": "native",
+        "frame_host_epoch": "epoch-1",
+        "host_socket": "/unused/frame.sock",
+        "host_terminal_id": terminal_id,
+    });
+    mock.enqueue("GET", "/api/terminals?", 200, page);
+    let daemon = LiveDaemon::connect(mock.url(), "local-token")
+        .await
+        .expect("connect live daemon");
+    let mut workspace = Workspace::live(daemon);
+    workspace.select_project("project-1");
+    workspace.set_frame_delivery(delivery);
+    workspace
+        .reconcile_subscribe_first()
+        .await
+        .expect("attach the roster's pane");
+
+    let requests = websocket_requests(&mock, "terminal_attach");
+    let pane_id = workspace.pane_for_terminal(terminal_id).expect("pane");
+    let transport = workspace.pane(pane_id).transport();
+    mock.shutdown().await;
+    (requests, transport)
 }
 
 fn project_rows() -> Value {
@@ -998,9 +1065,15 @@ fn test_reports_degraded_host_state() {
         ),
     ];
     for (name, body, observed_version) in unavailable {
-        for remote in [false, true] {
+        for (remote, delivery) in [
+            (false, FrameDelivery::Auto),
+            (true, FrameDelivery::Auto),
+            (false, FrameDelivery::Proxy),
+            (true, FrameDelivery::Proxy),
+        ] {
             let (url, server) = serve_health_json(&body);
-            let args = host_args(&url, remote);
+            let mut args = host_args(&url, remote);
+            args.frame_delivery = delivery;
             let fallback = if remote {
                 "http://bootstrap.invalid"
             } else {
@@ -1010,10 +1083,14 @@ fn test_reports_degraded_host_state() {
             let (backend, enters) = CountingBackend::new();
             let error = match start_session(args, env, &HttpHealthClient::new(), backend) {
                 Err(error) => error,
-                Ok(_) => panic!("{name} host succeeded on remote={remote}"),
+                Ok(_) => panic!("{name} host succeeded on remote={remote}, delivery={delivery:?}"),
             };
             server.join().expect("join health server");
-            assert_eq!(enters.load(Ordering::SeqCst), 0, "{name} remote={remote}");
+            assert_eq!(
+                enters.load(Ordering::SeqCst),
+                0,
+                "{name} remote={remote}, delivery={delivery:?}"
+            );
             let message = error.to_string();
             assert!(message.contains(observed_version), "{name}: {message}");
             assert!(
