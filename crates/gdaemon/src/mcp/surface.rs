@@ -47,6 +47,7 @@ use serde_json::{Value, json};
 use super::cancel::{Registry, Scope};
 use super::confined_lists::GatewayScope;
 use super::intercept::{Interception, intercept};
+use super::registry::template_list;
 use super::rest;
 use super::runtime::NativeRuntime;
 use super::session::{
@@ -140,13 +141,14 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
     fn default_backend(&self) -> RouteBackend {
         RouteBackend::Native
     }
-    /// The `/mcp` and cancel rows, then the REST rows.
+    /// The `/mcp` and cancel rows, the REST rows, then the templates rows.
     fn route_claims(&self) -> &'static [RouteClaim] {
         static CLAIMS: OnceLock<Vec<RouteClaim>> = OnceLock::new();
         CLAIMS.get_or_init(|| {
             GATEWAY_CLAIMS
                 .iter()
                 .chain(rest::REST_CLAIMS)
+                .chain(template_list::CLAIMS)
                 .cloned()
                 .collect()
         })
@@ -185,6 +187,9 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
 async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
     if request_path::of(&request) == CANCEL_PATH {
         return cancel(state, request).await;
+    }
+    if template_list::claims(&request) {
+        return template_list::serve(state, request).await;
     }
     if rest::claims(&request) {
         return rest::serve(state, request).await;

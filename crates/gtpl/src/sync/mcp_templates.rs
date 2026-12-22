@@ -18,7 +18,8 @@ use crate::{rule_digest::compute_definition_hash, yaml};
 
 use model::Template;
 pub use model::{
-    Config as McpTemplateConfig, LaunchConfig, LaunchConfigSource, runtime_launch_config,
+    Config as McpTemplateConfig, LaunchConfig, LaunchConfigSource, ParamView, TemplateView,
+    runtime_launch_config, template_view,
 };
 
 /// Detect credential-shaped MCP config fields that cannot be copied as stored.

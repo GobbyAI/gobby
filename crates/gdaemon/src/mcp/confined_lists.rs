@@ -328,11 +328,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_scope_serves_get_on_the_two_lists_and_nothing_else() {
+    fn the_scope_serves_get_on_the_two_lists_and_the_template_list_and_nothing_else() {
         let served = Some(ObjectScope::Object { kind: OBJECT_KIND });
+        let selected = Some(ObjectScope::ProjectSelector);
         let cases = [
             (Method::GET, "/api/mcp/tools", served),
             (Method::GET, "/api/mcp/fixture/tools", served),
+            (Method::GET, "/api/mcp/templates", selected),
+            (Method::HEAD, "/api/mcp/templates", None),
+            (Method::POST, "/api/mcp/templates", None),
+            (Method::GET, "/api/mcp/templates/", None),
+            (Method::GET, "/api/mcp/templates/fixture", None),
             (Method::HEAD, "/api/mcp/tools", None),
             (Method::HEAD, "/api/mcp/fixture/tools", None),
             (Method::GET, "/api/mcp//tools", None),
