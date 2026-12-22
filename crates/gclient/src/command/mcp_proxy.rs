@@ -286,7 +286,7 @@ async fn dispatch(
     };
     let verb = match word.as_str() {
         "--help" => return Ok(printed(format!("{GROUP_USAGE}{GROUP_HELP}"))),
-        option if option.starts_with('-') => {
+        option if option.starts_with('-') && option != "-" => {
             let name = if option.starts_with("--") {
                 option.split_once('=').map_or(option, |(name, _)| name)
             } else {

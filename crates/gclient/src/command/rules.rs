@@ -149,7 +149,7 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
             Ok(words) => toggle(&words.name, false, cwd, client).await,
             Err(output) => Ok(output),
         },
-        option if option.starts_with('-') => Ok(match split_option(option) {
+        option if option.starts_with('-') && option != "-" => Ok(match split_option(option) {
             ("--help", Some(_)) => {
                 refused("Error: Option '--help' does not take a value.\n".into())
             }
