@@ -582,17 +582,8 @@ fn parallel_raw_starts_find_the_migration_roles_in_place() {
 /// The assets hash and schema version this checkout pins; a template named for that hash must
 /// hold that version.
 fn pinned_schema() -> (String, i64) {
-    let identity: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../src/gobby/storage/schema_expected_identity.json"
-    ))
-    .expect("the pinned schema identity is JSON");
-    let hash = identity["assets_root_hash"]
-        .as_str()
-        .expect("the pinned assets hash");
-    let version = identity["latest_version"]
-        .as_i64()
-        .expect("the pinned schema version");
-    (hash.to_owned(), version)
+    let identity = gobby_core::schema::schema_identity();
+    (identity.root_hash, i64::from(identity.latest_asset.version))
 }
 
 /// One integer from a query on the hub, or `None` when the query finds no row.
