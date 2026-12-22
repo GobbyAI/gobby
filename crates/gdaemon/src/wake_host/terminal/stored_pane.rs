@@ -97,16 +97,17 @@ async fn bind(rig: &Rig, pane: Uuid, session: Uuid, previous: Option<Uuid>) -> R
 async fn hold(rig: &Rig, pane: Uuid, holder: Option<Uuid>) -> Result<()> {
     rig.hub
         .pool
-        .get()
-        .await?
-        .execute(
-            "UPDATE terminals SET session_id = $2,
+        .transaction(None, async |tx| -> anyhow::Result<()> {
+            tx.execute(
+                "UPDATE terminals SET session_id = $2,
                  last_bound_session_id = COALESCE($2, last_bound_session_id)
              WHERE id = $1",
-            &[&pane, &holder],
-        )
-        .await?;
-    Ok(())
+                &[&pane, &holder],
+            )
+            .await?;
+            Ok(())
+        })
+        .await
 }
 
 /// The session that holds `pane`.
@@ -176,12 +177,14 @@ async fn a_held_pane_takes_the_wake_only_after_the_retry_binds_it() -> Result<()
     routes_as_unbound(&rig, named, plain).await?;
     rig.hub
         .pool
-        .get()
-        .await?
-        .execute(
-            "UPDATE sessions SET status = 'expired' WHERE id = $1",
-            &[&other],
-        )
+        .transaction(None, async |tx| -> anyhow::Result<()> {
+            tx.execute(
+                "UPDATE sessions SET status = 'expired' WHERE id = $1",
+                &[&other],
+            )
+            .await?;
+            Ok(())
+        })
         .await?;
     routes_as_unbound(&rig, named, plain).await?;
     assert!(matches!(
