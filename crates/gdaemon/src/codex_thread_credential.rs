@@ -1,5 +1,7 @@
 //! Dormant credential settlement and exchange for a kernel-attested hook owner.
 
+use std::{path::PathBuf, sync::Arc};
+
 use axum::{
     Json,
     body::{Body, to_bytes},
@@ -12,7 +14,7 @@ use gobby_core::{
         self, Admission, Caller, PeerClaimant, VerifiedCredentialIssuer, VerifiedSocketPeer,
         verified_credential_issuer, verified_socket_peer,
     },
-    capability_signing_key::CapabilitySigningKey,
+    capability_signing_key::{CapabilitySigningKey, read_capability_signing_key},
     capability_token::{AGENT_TOKEN_VERSION, SESSION_TOKEN_KIND},
     postgres_pool::Pool,
     process_identity::recorded_process_is_alive,
@@ -26,6 +28,10 @@ use gobby_ingress::sessions::{
     coordinator::StartupKey,
     credential_settlement::CredentialSettlement,
 };
+use gobby_ingress::{
+    ExchangeThreadCredential, ThreadCredentialExchange,
+    thread_credential::THREAD_CREDENTIAL_PATH as CODEX_THREAD_CREDENTIAL_PATH,
+};
 use gobby_workflows::event::SessionSource;
 use hmac::{Hmac, Mac as _};
 use serde::Serialize;
@@ -34,15 +40,16 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::{
+    auth_family::body::AUTH_JSON_BODY_LIMIT,
     codex_thread_hosts::{ThreadHost, ThreadHosts},
     front_door::admission::agent::{AGENT_RUN_HEADER, LIVE_SESSION_STATUSES},
     hook_cli_claim_store::HookCliClaimStore,
 };
 
-pub const CODEX_THREAD_CREDENTIAL_PATH: &str = "/api/hooks/codex-thread-credential";
 const TOKEN_LIFETIME_SECONDS: i64 = 24 * 60 * 60;
 
-/// Handle the exchange after front-door admission. No router mounts this handler.
+/// Handle the exchange after front-door admission. The hooks family mounts it through
+/// [`ThreadCredentialDoor`].
 pub async fn exchange(
     pool: &Pool,
     hub_machine: &str,
@@ -64,6 +71,40 @@ pub async fn exchange(
         "project_id": credential.project_id,
     }))
     .into_response()
+}
+
+/// The daemon's exchange, bound into the hooks family's context as its
+/// [`ThreadCredentialExchange`] port.
+pub struct ThreadCredentialDoor {
+    pool: Arc<Pool>,
+    hub: String,
+    home: PathBuf,
+}
+
+impl ThreadCredentialDoor {
+    /// The exchange over `pool` for hub `hub`, reading the signing key under `home`.
+    pub fn new(pool: Arc<Pool>, hub: String, home: PathBuf) -> Self {
+        Self { pool, hub, home }
+    }
+
+    /// This door as the hooks family's port.
+    pub fn port(self) -> ThreadCredentialExchange {
+        ThreadCredentialExchange::new(Arc::new(self))
+    }
+}
+
+impl ExchangeThreadCredential for ThreadCredentialDoor {
+    fn exchange(&self, request: Request<Body>) -> BoxFut<'_, Response> {
+        Box::pin(async move {
+            // Read per request, so a rotated key takes effect without a restart.
+            let home = self.home.clone();
+            let key = tokio::task::spawn_blocking(move || read_capability_signing_key(&home).ok())
+                .await
+                .ok()
+                .flatten();
+            exchange(&self.pool, &self.hub, key.as_ref(), request).await
+        })
+    }
 }
 
 async fn exchange_bound(
@@ -95,7 +136,7 @@ async fn exchange_bound(
     {
         return Ok(None);
     }
-    let body: Value = serde_json::from_slice(&to_bytes(body, usize::MAX).await?)?;
+    let body: Value = serde_json::from_slice(&to_bytes(body, AUTH_JSON_BODY_LIMIT).await?)?;
     let Some(thread_id) = body
         .get("thread_id")
         .and_then(Value::as_str)
