@@ -8,6 +8,7 @@ use gobby_sessions::variables::{StepInstanceMutation, full_layered_variables};
 use gobby_templates::{FencedReadError, read_enabled_agent_definition_fenced};
 use gobby_workflows::event::SessionSource;
 use serde_json::{Map, Value};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::activation::{
@@ -34,7 +35,20 @@ pub async fn reconcile_session_start_activation<B: DefinitionWorkspaceBinding>(
     binding: &B,
     input: VerifiedSessionStartActivation,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
-    reconcile(pool, binding, input, None).await
+    reconcile(pool, binding, input, None, None).await
+}
+
+/// [`reconcile_session_start_activation`] bounded by `deadline`: its step-lock transaction is
+/// [`Pool::transaction_until`], so its lock and statement waits end by `deadline` on the server
+/// and, dropped before it settles, it closes its connection instead of returning one still
+/// queued on the lock.
+pub async fn reconcile_session_start_activation_until<B: DefinitionWorkspaceBinding>(
+    pool: &Pool,
+    binding: &B,
+    input: VerifiedSessionStartActivation,
+    deadline: Instant,
+) -> Result<Option<ActivationOutcome>, ActivationError> {
+    reconcile(pool, binding, input, None, Some(deadline)).await
 }
 
 /// Reconcile after lifecycle settlement only while the bound terminal or chat row still matches.
@@ -45,148 +59,196 @@ pub async fn reconcile_bound_session_start_activation<B: DefinitionWorkspaceBind
     external_id: &str,
     session_type: &str,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
-    reconcile(pool, binding, input, Some((external_id, session_type))).await
+    let settled = SettledIdentity {
+        external_id,
+        session_type,
+        status: "active",
+    };
+    reconcile(pool, binding, input, Some(settled), None).await
+}
+
+/// [`reconcile_bound_session_start_activation`] for the start's own row that SessionStart
+/// materialization accepted already expired. The locked row must still be `expired`, and the
+/// activation writes no status, as Python's `activate_materialized_session` does not.
+pub async fn reconcile_expired_session_start_activation<B: DefinitionWorkspaceBinding>(
+    pool: &Pool,
+    binding: &B,
+    input: VerifiedSessionStartActivation,
+    external_id: &str,
+    session_type: &str,
+) -> Result<Option<ActivationOutcome>, ActivationError> {
+    let settled = SettledIdentity {
+        external_id,
+        session_type,
+        status: "expired",
+    };
+    reconcile(pool, binding, input, Some(settled), None).await
+}
+
+/// The settled row a bound activation must still find under the step lock.
+#[derive(Clone, Copy)]
+struct SettledIdentity<'a> {
+    external_id: &'a str,
+    session_type: &'a str,
+    status: &'static str,
 }
 
 async fn reconcile<B: DefinitionWorkspaceBinding>(
     pool: &Pool,
     binding: &B,
     input: VerifiedSessionStartActivation,
-    settled_identity: Option<(&str, &str)>,
+    settled_identity: Option<SettledIdentity<'_>>,
+    deadline: Option<Instant>,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
     let mut receipt = None;
-    let result = pool
-        .transaction(
-            Some(&StepInstanceMutation::new(input.session_id)),
-            async |tx| {
-                // Project defaults and workspace routing depend on this locked row.
-                let session = lock_activation_session(tx, input.session_id).await?;
-                let Some(session) = session.filter(|session| {
-                    session.project_id == input.project_id
-                        && session.machine_id == input.machine_id
-                        && session.source == input.source.as_str()
-                }) else {
-                    return Ok(Some(held("session_context_mismatch", None)));
-                };
-                if let Some((external_id, session_type)) = settled_identity {
-                    let matches: bool = tx.query_one(
-                        "SELECT EXISTS(SELECT 1 FROM sessions
-                         WHERE id = $1 AND external_id = $2 AND session_type = $3 AND status = 'active')",
-                        &[&input.session_id, &external_id, &session_type],
-                    ).await?.get(0);
-                    if !matches {
-                        return Ok(Some(held("session_context_mismatch", None)));
-                    }
-                }
-                let current = full_layered_variables(tx, input.session_id).await?;
-                let current_agent = current.get("_agent_type").and_then(Value::as_str);
-                let spawned =
-                    session.spawned || current.get("is_spawned_agent") == Some(&Value::Bool(true));
-                let agent = if spawned {
-                    let Some(run_id) = session.agent_run_id else {
-                        return Ok(Some(held("spawned_identity_unavailable", current_agent)));
-                    };
-                    let Some(agent) = spawned_identity(tx, &input, run_id).await? else {
-                        return Ok(Some(held("spawned_identity_unavailable", current_agent)));
-                    };
-                    agent
-                } else if current.get("_clear_identity_reset") == Some(&Value::Bool(true)) {
-                    "default".to_owned()
-                } else if let Some(name) =
-                    current_agent.filter(|name| !name.is_empty() && *name != "default")
-                {
-                    name.to_owned()
-                } else {
-                    let default = configured_default(tx).await?;
-                    if default == "none" {
-                        if settled_identity.is_some()
-                            && current_agent.is_none_or(str::is_empty)
-                            && let Some((project, seq_num)) = session.workspace_location()
-                        {
-                            bind_default_workspace_only(tx, binding, input.session_id, project, seq_num).await?;
-                        }
-                        return Ok(None);
-                    }
-                    default
-                };
-
-                let definition = match read_enabled_agent_definition_fenced(
-                    tx,
-                    &agent,
-                    session.project_id,
-                )
-                .await
-                {
-                    Ok(Some(definition))
-                        if !definition.hydrated.contains_key("terminal_backend") =>
-                    {
-                        definition
-                    }
-                    Ok(_) | Err(FencedReadError::Invalid) => {
-                        if settled_identity.is_some() {
-                            tracing::warn!(session_id = %input.session_id, "SessionStart definition unavailable for workspace binding");
-                        }
-                        return Ok(Some(held("definition_unavailable", Some(&agent))));
-                    }
-                    Err(error) => return Err(ActivationError::Definition(error)),
-                };
-                let Ok(definition_id) = Uuid::parse_str(&definition.identity.id) else {
-                    return Ok(Some(held("definition_unavailable", Some(&agent))));
-                };
-                let body = resolved_body(definition.body.normalized(), Some(&session.source));
-                let rows = read_activation_rows(tx, input.session_id)
-                    .await
-                    .map_err(ActivationError::Rows)?;
-                let changes = build_definition_changes(&DefinitionInputs {
-                    body: &body,
-                    rules: &rows.rules(),
-                    skills: &rows.skills(),
-                    variables: &rows.variables(),
-                    defaults: &rows.defaults,
-                    spawned,
-                })
-                .map_err(ActivationError::Changes)?;
-                let definition = read_pin(tx, definition.identity, changes.definition_hash).await?;
-                let definition_variable_names = body["workflows"]["variables"]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|variables| variables.keys().cloned())
-                    .collect();
-                let commit = ActivationCommit {
-                    session_id: input.session_id,
-                    definition: &definition,
-                    changes: &changes.changes,
-                    definition_variable_names: &definition_variable_names,
-                    overlays: &Map::new(),
-                    expected_agent_type: current_agent,
-                    policy: ActivationPolicy {
-                        configured_base: None,
-                        relaunch: false,
-                        same_pin_noop: false,
-                    },
-                    workspace: Some(WorkspaceChange {
-                        binding,
-                        persistent: body["persistent_workspace"] == true,
-                        preserve_injection_on_same_directory: settled_identity.is_some(),
-                    }),
-                    reset_pane_label: false,
-                };
-                let transition = commit.transition(&current, spawned);
-                write_activation(
-                    tx,
-                    &commit,
-                    &current,
-                    Some(&session),
-                    transition,
-                    Some((session.project_id, definition_id)),
-                    &mut receipt,
-                )
-                .await
-                .map(Some)
-            },
-        )
-        .await;
+    let lock = StepInstanceMutation::new(input.session_id);
+    let result = match deadline {
+        None => {
+            pool.transaction(Some(&lock), async |tx| {
+                activate_in(tx, binding, input, settled_identity, &mut receipt).await
+            })
+            .await
+        }
+        Some(deadline) => {
+            pool.transaction_until(deadline, Some(&lock), async |tx| {
+                activate_in(tx, binding, input, settled_identity, &mut receipt).await
+            })
+            .await
+        }
+    };
     finish_workspace(result, Some(binding), receipt).await
+}
+
+/// The activation itself, in the transaction that holds the session's step lock.
+async fn activate_in<B: DefinitionWorkspaceBinding>(
+    tx: &Transaction<'_>,
+    binding: &B,
+    input: VerifiedSessionStartActivation,
+    settled_identity: Option<SettledIdentity<'_>>,
+    receipt: &mut Option<B::Receipt>,
+) -> Result<Option<ActivationOutcome>, ActivationError> {
+    // Project defaults and workspace routing depend on this locked row.
+    let session = lock_activation_session(tx, input.session_id).await?;
+    let Some(session) = session.filter(|session| {
+        session.project_id == input.project_id
+            && session.machine_id == input.machine_id
+            && session.source == input.source.as_str()
+    }) else {
+        return Ok(Some(held("session_context_mismatch", None)));
+    };
+    if let Some(settled) = settled_identity {
+        let matches: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM sessions
+                         WHERE id = $1 AND external_id = $2 AND session_type = $3 AND status = $4)",
+                &[
+                    &input.session_id,
+                    &settled.external_id,
+                    &settled.session_type,
+                    &settled.status,
+                ],
+            )
+            .await?
+            .get(0);
+        if !matches {
+            return Ok(Some(held("session_context_mismatch", None)));
+        }
+    }
+    let current = full_layered_variables(tx, input.session_id).await?;
+    let current_agent = current.get("_agent_type").and_then(Value::as_str);
+    let spawned = session.spawned || current.get("is_spawned_agent") == Some(&Value::Bool(true));
+    let agent = if spawned {
+        let Some(run_id) = session.agent_run_id else {
+            return Ok(Some(held("spawned_identity_unavailable", current_agent)));
+        };
+        let Some(agent) = spawned_identity(tx, &input, run_id).await? else {
+            return Ok(Some(held("spawned_identity_unavailable", current_agent)));
+        };
+        agent
+    } else if current.get("_clear_identity_reset") == Some(&Value::Bool(true)) {
+        "default".to_owned()
+    } else if let Some(name) = current_agent.filter(|name| !name.is_empty() && *name != "default") {
+        name.to_owned()
+    } else {
+        let default = configured_default(tx).await?;
+        if default == "none" {
+            if settled_identity.is_some()
+                && current_agent.is_none_or(str::is_empty)
+                && let Some((project, seq_num)) = session.workspace_location()
+            {
+                bind_default_workspace_only(tx, binding, input.session_id, project, seq_num)
+                    .await?;
+            }
+            return Ok(None);
+        }
+        default
+    };
+
+    let definition = match read_enabled_agent_definition_fenced(tx, &agent, session.project_id)
+        .await
+    {
+        Ok(Some(definition)) if !definition.hydrated.contains_key("terminal_backend") => definition,
+        Ok(_) | Err(FencedReadError::Invalid) => {
+            if settled_identity.is_some() {
+                tracing::warn!(session_id = %input.session_id, "SessionStart definition unavailable for workspace binding");
+            }
+            return Ok(Some(held("definition_unavailable", Some(&agent))));
+        }
+        Err(error) => return Err(ActivationError::Definition(error)),
+    };
+    let Ok(definition_id) = Uuid::parse_str(&definition.identity.id) else {
+        return Ok(Some(held("definition_unavailable", Some(&agent))));
+    };
+    let body = resolved_body(definition.body.normalized(), Some(&session.source));
+    let rows = read_activation_rows(tx, input.session_id)
+        .await
+        .map_err(ActivationError::Rows)?;
+    let changes = build_definition_changes(&DefinitionInputs {
+        body: &body,
+        rules: &rows.rules(),
+        skills: &rows.skills(),
+        variables: &rows.variables(),
+        defaults: &rows.defaults,
+        spawned,
+    })
+    .map_err(ActivationError::Changes)?;
+    let definition = read_pin(tx, definition.identity, changes.definition_hash).await?;
+    let definition_variable_names = body["workflows"]["variables"]
+        .as_object()
+        .into_iter()
+        .flat_map(|variables| variables.keys().cloned())
+        .collect();
+    let commit = ActivationCommit {
+        session_id: input.session_id,
+        definition: &definition,
+        changes: &changes.changes,
+        definition_variable_names: &definition_variable_names,
+        overlays: &Map::new(),
+        expected_agent_type: current_agent,
+        policy: ActivationPolicy {
+            configured_base: None,
+            relaunch: false,
+            same_pin_noop: false,
+        },
+        workspace: Some(WorkspaceChange {
+            binding,
+            persistent: body["persistent_workspace"] == true,
+            preserve_injection_on_same_directory: settled_identity.is_some(),
+        }),
+        reset_pane_label: false,
+    };
+    let transition = commit.transition(&current, spawned);
+    write_activation(
+        tx,
+        &commit,
+        &current,
+        Some(&session),
+        transition,
+        Some((session.project_id, definition_id)),
+        receipt,
+    )
+    .await
+    .map(Some)
 }
 
 async fn bind_default_workspace_only<B: DefinitionWorkspaceBinding>(

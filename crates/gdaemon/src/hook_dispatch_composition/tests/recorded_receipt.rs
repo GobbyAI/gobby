@@ -209,6 +209,7 @@ impl MaterializedActivation for DeferredStartupFailure {
         _: &'a mut HookEvent,
         _: &'a SessionRow,
         _: Option<&'a str>,
+        _: Instant,
     ) -> BoxFut<'a, Result<Vec<ContextPart>, HandlerError>> {
         Box::pin(async { Ok(Vec::new()) })
     }

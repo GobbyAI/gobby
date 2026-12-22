@@ -165,11 +165,13 @@ fn inputs(ctx: &FamilyContext, parts: &ContextParts) -> Option<HookExtensionInpu
             native_failures: Default::default(),
         },
         tools: NativeToolsSlot::clone(&tools),
+        coordinator: Arc::new(SessionCoordinator::default()),
     })
 }
 
 /// The lanes' shared handles from values already in hand: no I/O and no await. The daemon's
-/// one wake dispatcher, recovery owner and session coordinator are built here. None when serve
+/// one wake dispatcher and recovery owner are built here; the session coordinator is the one
+/// the hook extensions' activation shares. None when serve
 /// published no worker operations, activity pulse, transcript host, native tools slot, status
 /// worker, broadcast broker or lifecycle ports, which only Rust mode has; each missing handle is
 /// warned by type name.
@@ -225,7 +227,7 @@ fn lane_handles(
         recovery: Arc::new(RecoveryJobs::new()),
         stop: lifecycle?.stop.clone(),
         drain: None,
-        coordinator: Arc::new(SessionCoordinator::default()),
+        coordinator: Arc::clone(&inputs.coordinator),
         hold_open_interactions: None,
         broker: BroadcastBroker::clone(&*broker?),
         attention: Arc::new(AttentionStore::with_frame_publisher(

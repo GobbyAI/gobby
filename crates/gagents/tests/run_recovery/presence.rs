@@ -103,50 +103,53 @@ fn r4_an_uncertain_or_cancelled_stop_a_failing_host_and_another_attempt_keep_the
 #[test]
 fn r14_terminals_that_do_not_answer_end_the_pass_by_budget_and_the_next_pass_moves_on() {
     fixture(async |world| {
-        // Lingering terminals of runs with nothing claimed, so only close asks about them.
-        let slow = Term {
-            presence: Presence::Slow(Duration::from_millis(400)),
+        // Lingering terminals of runs with nothing claimed, so only close asks about them. Their
+        // host never answers within a pass: each question lasts until the budget runs out, so a
+        // budget-bound pass asks exactly one of them, however long the hub takes.
+        let never = Presence::Slow(Duration::from_secs(30));
+        let silent = Term {
+            presence: never,
             ..gone()
         };
         let mut runs = Vec::new();
+        let mut panes = Vec::new();
         for n in 1..=3 {
             let run = world
                 .run(
                     n,
                     Seed {
-                        terminal: Some(slow),
+                        terminal: Some(silent),
                         claimed: false,
                         ..ended()
                     },
                 )
                 .await;
-            world.pane(
-                run,
-                Pane::new(Presence::Slow(Duration::from_millis(400))).stopping(Stop::Cancelled),
-            );
+            panes.push(world.pane(run, Pane::new(never).stopping(Stop::Cancelled)));
             runs.push(run);
         }
         let control = world.control().await;
         let mut recovery = RunRecovery::default();
-        world.pass(&mut recovery).await;
+        world.pass_within(&mut recovery, BUDGET_ROW_BUDGET).await;
         let first = world.asked();
-        assert!(
-            first.contains(&terminal_of(runs[0])),
-            "the first pass asks the first terminal"
+        assert_eq!(
+            first,
+            vec![terminal_of(runs[0])],
+            "the budget ends the first pass after the first terminal"
         );
-        assert!(
-            !first.contains(&terminal_of(runs[2])),
-            "the budget ends the first pass: {first:?}"
-        );
-        world.pass(&mut recovery).await;
+        world.pass_within(&mut recovery, BUDGET_ROW_BUDGET).await;
         let second = world.asked()[first.len()..].to_vec();
         assert_eq!(
-            second.first(),
-            Some(&terminal_of(runs[2])),
+            second,
+            vec![terminal_of(runs[1])],
             "the next pass starts after the terminals already asked"
         );
+        // The host answers again, so a pass with room left recovers the control.
+        for pane in &panes {
+            *pane.presence.lock().expect("presence") = Presence::Gone;
+        }
+        world.pass(&mut recovery).await;
         world
-            .assert_recovered(control, "control in the next pass")
+            .assert_recovered(control, "control in a later pass")
             .await;
     });
 }

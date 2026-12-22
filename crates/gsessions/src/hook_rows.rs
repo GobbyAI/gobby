@@ -582,17 +582,50 @@ impl<'a> HookRows<'a> {
         Ok(status_succeeded(session_id, "expired", result))
     }
 
+    /// Expires the parent a start registered under (flow.py:418-425), only when it is a row of
+    /// the admitted machine and project; `Ok(false)` for any other.
+    pub async fn expire_registered_parent(
+        &self,
+        parent: Uuid,
+        scope: HookMutationScope,
+    ) -> Result<bool, DomainError> {
+        if !self
+            .get(parent)
+            .await?
+            .is_some_and(|row| scope.matches(&row))
+        {
+            return Ok(false);
+        }
+        self.mark_session_expired(parent, ContestedExpiryCause::ParentRegistration)
+            .await
+    }
+
     /// Revive a terminal row only if its ownership still matches the admitted scope.
     pub async fn revive_expired_terminal_session_in_scope(
         &self,
         session_id: Uuid,
         scope: HookMutationScope,
     ) -> Row {
+        Ok(self
+            .revive_expired_terminal_session_reporting(session_id, Some(scope), false)
+            .await?
+            .map(|(row, _)| row))
+    }
+
+    /// Revive a terminal row and report whether this call brought it back. A hook of the row's
+    /// own session revives within the activity horizon while no other live row records its CLI;
+    /// the CLI the row records (`for_owner`) reclaims it past both.
+    pub async fn revive_expired_terminal_session_reporting(
+        &self,
+        session_id: Uuid,
+        scope: Option<HookMutationScope>,
+        for_owner: bool,
+    ) -> Result<Option<(SessionRow, bool)>, DomainError> {
         revive_terminal_row(
             self.pool,
             session_id,
-            Some(scope),
-            true,
+            scope,
+            !for_owner,
             self.terminal,
             self.status,
         )

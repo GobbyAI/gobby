@@ -2,6 +2,8 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use gobby_agents::activation::ActivationOutcome;
 use gobby_agents::session_start_activation::{
@@ -44,6 +46,7 @@ use uuid::Uuid;
 
 use crate::agent_workspaces::AgentWorkspaceBinding;
 use crate::front_door::hook_runtime::policy::SessionActivation;
+use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
 use crate::hook_preparation_reads::read_preparation_selection;
 use crate::hook_receipt_settlement::settle_session_receipts;
 use crate::hook_startup_registration::HookStartupRegistration;
@@ -72,6 +75,7 @@ impl SessionActivation for SessionStartDefinitionActivation {
         session_id: Uuid,
         project: Option<Uuid>,
         hook_scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             if (event.event_type, hook_scope)
@@ -136,6 +140,7 @@ impl SessionActivation for SessionStartTranscriptActivation {
         session_id: Uuid,
         project: Option<Uuid>,
         hook_scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             let (HookEventType::SessionStart, Some(EpochScope::Local), Some(project_id)) =
@@ -179,6 +184,8 @@ pub struct HookPreparationOwner<'a> {
     project: PassProject,
     processor: Option<&'a Processor>,
     transcript_folders: Option<&'a TranscriptFolders>,
+    /// This delivery's preparation brought its expired session back.
+    revived: AtomicBool,
 }
 
 impl<'a> HookPreparationOwner<'a> {
@@ -198,6 +205,7 @@ impl<'a> HookPreparationOwner<'a> {
             project,
             processor: None,
             transcript_folders: None,
+            revived: AtomicBool::new(false),
         }
     }
 
@@ -348,10 +356,14 @@ impl<'a> HookPreparationOwner<'a> {
             .map_err(storage_unavailable)
     }
 
-    pub(crate) async fn repair_codex_seat(
+    /// Repairs a Codex terminal's saved native seat, then binds the pane the row stores when
+    /// the delivery's peer is proven to sit in it.
+    pub(crate) async fn repair_terminal_seat(
         &self,
+        event: HookEventType,
         session: &BoundSession,
-        repair: &dyn AutomaticTerminalRepair,
+        repair: Option<&dyn AutomaticTerminalRepair>,
+        pane: Option<&ProvenPane>,
     ) -> Result<(), DispatchError> {
         let PassProject::Project(project_id) = self.project else {
             return Err(DispatchError::CallerScopeRefused);
@@ -365,8 +377,15 @@ impl<'a> HookPreparationOwner<'a> {
             .map_err(storage_unavailable)?
             .filter(|row| row.machine_id == self.hub_machine && row.project_id == project_id)
             .ok_or(DispatchError::CallerScopeRefused)?;
-        if row.source == SessionSource::Codex.as_str() && row.session_type == "terminal" {
+        if let Some(repair) = repair
+            && row.source == SessionSource::Codex.as_str()
+            && row.session_type == "terminal"
+        {
             repair.repair(&row).await.map_err(storage_unavailable)?;
+        }
+        if let Some(pane) = pane {
+            let revived = self.revived.load(Ordering::Relaxed);
+            pane.attempt(event, &row, revived).await;
         }
         Ok(())
     }
@@ -617,9 +636,14 @@ impl PreparationOwner for HookPreparationOwner<'_> {
                     .backfill_terminal_context_in_scope(id, mutation_scope, context)
                     .await
             } else {
-                self.rows
-                    .revive_expired_terminal_session_in_scope(id, mutation_scope)
-                    .await
+                let revived = self
+                    .rows
+                    .revive_expired_terminal_session_reporting(id, Some(mutation_scope), false)
+                    .await;
+                if let Ok(Some((_, true))) = revived {
+                    self.revived.store(true, Ordering::Relaxed);
+                }
+                revived.map(|revived| revived.map(|(row, _)| row))
             }
             .map_err(storage_unavailable)?
             .ok_or(DispatchError::CallerScopeRefused)?;

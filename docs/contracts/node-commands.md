@@ -78,6 +78,9 @@ A node produces these.
 | `prompt_changed` | `"none"` |
 | `no_project_root` | `"none"` |
 | `outside` | `"none"` |
+| `workspace_conflict` | `"none"` when the binding conflicts before any effect |
+| `workspace_stale` | `"none"` |
+| `workspace_unavailable` | `"none"` before any effect or `"partial"` if folder work may have changed state |
 
 `not_found` for `agent.cancel` also proves that nothing runs for that
 `run_id` now or later. `{stopped:false}` means the agent may still run.
@@ -369,6 +372,30 @@ The git result has the fields `exit_code`, `timed_out`, `stdout`, `stderr`, and
 Errors, each with `stage` `"none"`: `invalid_payload`, `no_project_root`, and
 `outside`. Node duties below say when each applies.
 
+## v5 commands
+
+### `workspace.bind`
+
+Binds an agent session workspace on the node. The command names no run.
+Every payload field is required, in this order:
+
+| Field | JSON |
+| --- | --- |
+| `project_id` | UUID string |
+| `project_name` | Registered project name, validated as one workspace component |
+| `definition` | Definition name, validated as one workspace component |
+| `session_id` | UUID string |
+| `session_seq` | Positive integer |
+| `persistent` | Boolean, with `true` allowed for definitions other than `default` |
+| `fence` | Positive integer for a persistent workspace or `null` for a session workspace |
+
+The result is `{"path":"<absolute path>"}`. Errors use `invalid_payload` for
+invalid components or payload fields, `workspace_conflict` for an inconsistent
+project marker or a nonempty unowned `current`, `workspace_stale` for a fence
+below the stored fence or equal to it from a different session, and
+`workspace_unavailable` for filesystem or containment refusals. An older node
+answers `unknown_command`, which the hub treats as a refused bind.
+
 ## Node bodies
 
 Each goes to the hub's front door with the node's API key. None carries a
@@ -574,6 +601,16 @@ Commands that name the same `run_id` run one at a time in arrival order.
   `{stopped:true}`, and reports an exit with `launched` false and reason
   `cancelled`.
 - A cancel for a run with nothing accepted or live answers `not_found`.
+
+`workspace.bind`:
+
+- The node validates the version, command and payload outside the per-run queues.
+- It builds the path from the validated names under its own `agents_workspaces`
+  root. It refuses symlinked or non-directory components, checks the canonical
+  result against that root, and returns only the bound path.
+- It reuses the same session folder on repeat. For persistent workspaces it
+  records the owner's fence, refuses stale requests before rotation, and reuses
+  `current` when the owner repeats with the same fence.
 
 `workspace.merge` and `workspace.remove`:
 

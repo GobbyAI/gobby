@@ -308,22 +308,42 @@ async fn a_read_only_tool_declared_not_nested_callable_is_refused_when_nested() 
     assert_eq!(answers, refused);
 }
 
-/// The nested refusal changes no top-level path: both tools still classify read-only for
-/// the rule pass (the step gate admits them as Python does), and a top-level workspace read
-/// reaches its handler, which answers for the uncomposed service.
+/// The step gate admits what the slot calls read-only past a step's MCP list. A read-only tool
+/// that declares an effect gets no such pass, so the step must list it; Python admits both
+/// tools. An ordinary read keeps the pass.
 #[tokio::test]
-async fn a_tool_not_nested_callable_still_runs_and_classifies_read_only_at_top_level() {
+async fn the_step_gate_exempts_no_read_only_tool_that_declares_an_effect() {
     let tools = effectful_tools();
     let slot = NativeToolsSlot::default();
     slot.fill(&tools);
 
+    let mut exempt = Vec::new();
+    for (server, tool) in [
+        (WORKSPACES, GET_WORKSPACE),
+        (DecisionsFamily::SERVER, DecisionsFamily::EVALUATE),
+        (WORKSPACES, "list_workspaces"),
+    ] {
+        exempt.push((tool, slot.is_read_only(server, tool).await));
+    }
+    assert_eq!(
+        exempt,
+        [
+            (GET_WORKSPACE, Ok(false)),
+            (DecisionsFamily::EVALUATE, Ok(false)),
+            ("list_workspaces", Ok(true)),
+        ]
+    );
+}
+
+/// A declared effect limits who may start the tool, not the tool: both registrations stay
+/// read-only, as Python declares them, and a top-level workspace read reaches its handler,
+/// which answers for the uncomposed service.
+#[tokio::test]
+async fn a_tool_not_nested_callable_stays_read_only_and_runs_at_top_level() {
+    let tools = effectful_tools();
     for (server, tool, _) in effectful_reads() {
-        assert!(
-            slot.is_read_only(server, tool)
-                .await
-                .expect("the registration query"),
-            "{server}/{tool} classifies read-only"
-        );
+        let registration = tools.registry().tool(server, tool).expect("registered");
+        assert!(registration.read_only(), "{server}/{tool} is read-only");
     }
     let context = ToolContext {
         session_id: Some(SESSION.into()),

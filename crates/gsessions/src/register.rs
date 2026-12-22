@@ -549,11 +549,14 @@ fn storage(error: tokio_postgres::Error) -> TransactionError {
 /// registration from another session, or from none, leaves it expired.
 ///
 /// Returns the row as it stands afterwards, still expired when ownership refuses it.
+///
+/// Revival binds no pane. The stored context's pane id is not proof the session still runs
+/// there (Python binds it, _terminal_revival.py:197-201); the next attested hook binds the pane
+/// it proves.
 pub(crate) async fn revive_registered(
     pool: &Pool,
     session: SessionRow,
     caller_session_id: Option<Uuid>,
-    terminals: &dyn TerminalBinding,
     sink: StatusSink,
 ) -> Result<SessionRow, TransactionError> {
     if session.session_type != TERMINAL
@@ -562,7 +565,7 @@ pub(crate) async fn revive_registered(
     {
         return Ok(session);
     }
-    revive_terminal(pool, session, false, Some(terminals), &sink).await
+    revive_terminal(pool, session, false, None, &sink).await
 }
 
 pub(crate) fn past_revival_horizon(session: &SessionRow, now: DateTime<Utc>) -> bool {
@@ -584,10 +587,11 @@ pub(crate) async fn revive_terminal(
     Ok(
         revive_terminal_row(pool, session.id, None, from_activity, terminals, sink)
             .await?
-            .unwrap_or(session),
+            .map_or(session, |(row, _)| row),
     )
 }
 
+/// Returns the row as it stands afterwards, and whether this call brought it back.
 pub(crate) async fn revive_terminal_row(
     pool: &Pool,
     id: Uuid,
@@ -595,7 +599,7 @@ pub(crate) async fn revive_terminal_row(
     from_activity: bool,
     terminals: Option<&dyn TerminalBinding>,
     sink: &StatusSink,
-) -> Result<Option<SessionRow>, TransactionError> {
+) -> Result<Option<(SessionRow, bool)>, TransactionError> {
     let now = Utc::now();
     let lock = SessionVariableMutation { session_id: id };
     let revived = pool
@@ -660,7 +664,7 @@ pub(crate) async fn revive_terminal_row(
             transition: Some(status_transition(&row, "active", now)),
         });
     }
-    Ok(Some(row))
+    Ok(Some((row, changed)))
 }
 
 async fn live_cli_holder(

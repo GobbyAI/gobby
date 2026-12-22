@@ -34,7 +34,7 @@ use crate::front_door::hook_runtime::policy::RegisteredTools;
 
 pub mod agent_instructions;
 mod body;
-pub use body::HubMaterializedActivation;
+pub use body::{CallerTerminal, HubMaterializedActivation};
 pub use gobby_ingress::pipeline::ordering::STARTUP_STAGED_EFFECTS;
 
 /// The session variable that holds a help-deferred startup (session_materialize.py:19).
@@ -50,12 +50,14 @@ const CONTEXT_MODE: &str = "_session_start_context_mode";
 /// The session-start activation body of a materialized session
 /// (`activate_materialized_session`, event_handlers/_session_start/materialize.py:178).
 pub trait MaterializedActivation: Send + Sync {
-    /// Activate `session` for `event` and return the startup context it contributes.
+    /// Activate `session` for `event` and return the startup context it contributes, within
+    /// the delivery's `deadline`.
     fn activate<'a>(
         &'a self,
         event: &'a mut HookEvent,
         session: &'a SessionRow,
         transcript_path: Option<&'a str>,
+        deadline: Instant,
     ) -> BoxFut<'a, Result<Vec<ContextPart>, HandlerError>>;
 }
 
@@ -188,6 +190,7 @@ impl MaterializedActivation for UnboundStep {
         _event: &'a mut HookEvent,
         _session: &'a SessionRow,
         _transcript_path: Option<&'a str>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<Vec<ContextPart>, HandlerError>> {
         Box::pin(async { unbound("materialized session activation") })
     }
@@ -320,7 +323,7 @@ impl HubDeferredMaterialization {
         let transcript_path = self.transcript.rederive(event, &session).await?;
         let mut context = self
             .body
-            .activate(event, &session, transcript_path.as_deref())
+            .activate(event, &session, transcript_path.as_deref(), deadline)
             .await?;
         let full_context = matches!(
             event.metadata.remove(CONTEXT_MODE),

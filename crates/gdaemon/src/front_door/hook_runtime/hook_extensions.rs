@@ -15,6 +15,7 @@ use gobby_ingress::Door;
 use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
 };
+use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_workflows::engine::native_driver::RuleHelpers;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use uuid::Uuid;
@@ -27,10 +28,12 @@ use super::command_effects::command_host;
 use super::gateway_slot::GatewaySlot;
 use super::observer_host::ObserverHost;
 use super::policy::{
-    PolicySeams, UnboundActivation, UnboundPendingContexts, UnboundRunTermination,
-    adapter_execution, rule_pass_with_commands,
+    PolicySeams, UnboundPendingContexts, UnboundRunTermination, adapter_execution,
+    rule_pass_with_commands,
 };
 use super::proxy_hooks::native_proxy_hooks;
+use crate::codex_thread_credential::ThreadCredentialDoor;
+use crate::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
 use crate::hook_flip_lifecycle::HookFlipLifecycle;
 use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
@@ -51,6 +54,8 @@ pub struct HookExtensionInputs {
     pub observer: ObserverHost,
     /// The serve-filled native tools, passed through as the pass's tool registrations.
     pub tools: NativeToolsSlot,
+    /// The daemon's one session coordinator, which the lanes share.
+    pub coordinator: Arc<SessionCoordinator>,
 }
 
 /// What the composition keeps after inserting the door's extensions: the adapter port's slot
@@ -151,6 +156,7 @@ pub async fn hook_extensions_with_watchdog(
         environment,
         observer,
         tools,
+        coordinator,
     } = inputs;
     let user_home = user_home.as_deref();
     extensions.insert(receipt_store(Arc::clone(&pool)));
@@ -158,6 +164,17 @@ pub async fn hook_extensions_with_watchdog(
     extensions.insert(session_codex_observations(user_home));
     extensions.insert(claude_projects_root(user_home));
     extensions.insert(crate::cwd_marker_checkouts::extension(Arc::clone(&pool), &home).await);
+    extensions
+        .insert(ThreadCredentialDoor::new(Arc::clone(&pool), hub.to_string(), home.clone()).port());
+    // The hook door and the gateway share one activation (result_handling.py:139-149).
+    let activation = hub_session_activation(HubActivationInputs {
+        pool: Arc::clone(&pool),
+        hub,
+        coordinator,
+        user_home: observer.user_home.clone(),
+        config: observer.config.clone(),
+        home: home.clone(),
+    });
     let commands = watchdog.map(|watchdog| {
         command_host(
             Arc::clone(&pool),
@@ -183,7 +200,7 @@ pub async fn hook_extensions_with_watchdog(
             helpers: Arc::new(RuleHelpers::new()),
             runs: Arc::new(UnboundRunTermination::default()),
             pending_tool_contexts: Arc::new(UnboundPendingContexts),
-            activation: Arc::new(UnboundActivation),
+            activation,
         },
         commands,
     );

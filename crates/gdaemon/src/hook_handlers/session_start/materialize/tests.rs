@@ -122,7 +122,7 @@ impl StartLifecyclePorts for Script {
         _: &'a LifecycleScope,
         write: SessionStartWrite<'a>,
         transcript: Option<&'a str>,
-    ) -> BoxFut<'a, Result<Option<Uuid>, HandlerError>> {
+    ) -> BoxFut<'a, Result<StartWrite, HandlerError>> {
         Box::pin(async move {
             let call = match write {
                 SessionStartWrite::Refresh(row) => Call::Refresh(row.id),
@@ -141,7 +141,9 @@ impl StartLifecyclePorts for Script {
             };
             self.observe(call);
             assert_eq!(transcript, self.transcript.as_deref());
-            self.write.clone()
+            self.write
+                .clone()
+                .map(|id| id.map_or(StartWrite::Unavailable, StartWrite::Row))
         })
     }
 
@@ -207,6 +209,7 @@ fn materialized(external: &str, source: SessionSource) -> LifecycleRow {
         agent_run_id: None,
         transcript_path: Some(TRANSCRIPT.into()),
         terminal_context: None,
+        admission: RowAdmission::Live,
     }
 }
 
@@ -805,6 +808,41 @@ async fn row_changed_after_registration_cannot_authorize_activation() {
     )
     .await;
     assert!(matches!(result, Ok(MaterializedStart::Refuse(_))));
+    script.assert_exhausted();
+}
+
+/// C1 (RED 5376, PASS guard). A startup may keep an expired row only when that row was already
+/// expired when the start selected it. A row selected active that reads back expired changed
+/// under the start, so it is refused before any effect.
+#[tokio::test]
+async fn startup_over_an_active_row_that_reads_back_expired_is_refused() {
+    let source = SessionSource::Claude;
+    let mut row = materialized(EXTERNAL, source);
+    row.identity.status = Some("expired".into());
+    let prior = identity(SESSION, EXTERNAL, source, "active");
+    let script = Script::new(
+        vec![
+            derive(EXTERNAL, None),
+            Call::Register {
+                prior: Some(prior.id),
+                predecessor: None,
+            },
+            Call::Read(SESSION),
+        ],
+        row,
+    );
+    let mut event = start(source, EXTERNAL, "startup");
+    let result = materialize_session_start(
+        &mut event,
+        &scope(),
+        select(StartMode::Startup, Some(prior), None),
+        &script,
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(MaterializedStart::Refuse(_))),
+        "{result:?}"
+    );
     script.assert_exhausted();
 }
 

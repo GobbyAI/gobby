@@ -897,9 +897,11 @@ fn the_real_policy_and_handlers_see_the_uuid() {
             &format!("{SESSIONS}:capture_output"),
         ],
     );
-    let transcripts = tempfile::tempdir().expect("a transcript directory");
-    let denied_path = transcripts.path().join("denied.jsonl");
-    let captured_path = transcripts.path().join("captured.jsonl");
+    // The hub opens a Codex transcript only inside the Codex folder under the daemon's `HOME`.
+    let transcripts = harness.gobby_home().join(".codex/sessions");
+    std::fs::create_dir_all(&transcripts).expect("create the Codex transcript folder");
+    let denied_path = transcripts.join("denied.jsonl");
+    let captured_path = transcripts.join("captured.jsonl");
     std::fs::write(&denied_path, "denied transcript\n").expect("write a transcript");
     std::fs::write(&captured_path, format!("{TRANSCRIPT}\n")).expect("write a transcript");
     for (id, seq, path) in [
@@ -934,6 +936,17 @@ fn the_real_policy_and_handlers_see_the_uuid() {
             "effects": [{"type": "block", "reason": "Refused by the target rule"}],
         }),
     );
+    // Row 7's precondition: no sessions route is named, so the route is Proxy.
+    // The error is not printed: the bootstrap carries the database URL.
+    let Ok(bootstrap) =
+        gobby_daemon::serve::load_enabled_bootstrap(&harness.gobby_home().join("bootstrap.yaml"))
+    else {
+        panic!("read the harness bootstrap");
+    };
+    assert!(
+        !bootstrap.front_door.routes.contains_key("sessions"),
+        "the harness leaves the sessions route Proxy"
+    );
     let agent = harness.agent_session(SEED_PROJECT_ID);
     let mcp_session = harness.mcp_session();
     let mut failures = Vec::new();
@@ -950,7 +963,10 @@ fn the_real_policy_and_handlers_see_the_uuid() {
             failures.push(format!("row 4 {entry}: {denied:?}"));
         }
 
-        // Row 7: an authorized capture of `#71` answers its transcript's tail.
+        // Row 7: an authorized capture of `#71` answers its transcript's tail. The harness
+        // bootstrap names no front-door routes, so the sessions route is Proxy and the Sessions
+        // family never starts: the capture must still read the transcript through the daemon's
+        // own transcript host (D-993).
         let captured = call("capture_output", json!({"session_id": "#71"}));
         if output(&captured.1) != Some(TRANSCRIPT) {
             failures.push(format!("row 7 {entry}: {captured:?}"));

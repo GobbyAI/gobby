@@ -541,6 +541,9 @@ async fn check_mcp_output() -> Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn mcp_tool_reads_committed_output_with_project_scope() -> Result<()> {
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use gobby_cron::http_output::serve_stored_output;
     use gobby_cron::output_files::OutputFiles;
 
     let Some(mut db) = TestDb::open().await? else {
@@ -645,5 +648,30 @@ async fn mcp_tool_reads_committed_output_with_project_scope() -> Result<()> {
         .expect_err("invalid range or foreign project must refuse");
         assert_eq!(error.class(), expected);
     }
+
+    let (request, ()) = Request::get(format!("/api/cron/runs/{run}/output"))
+        .header("range", "bytes=1-3")
+        .body(())?
+        .into_parts();
+    let response = serve_stored_output(&db.client, case.project, run, &request, Some(&files)).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        to_bytes(response.into_body(), 3).await?.as_ref(),
+        &source[1..4]
+    );
+
+    let unavailable = serve_stored_output(&db.client, case.project, run, &request, None).await;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let unavailable = mcp::call_with_runtime(
+        &mut db.client,
+        case.project,
+        &Caller::BreakGlass,
+        "get_cron_run_output",
+        &json!({"run_id": run}),
+        mcp::Runtime::default(),
+    )
+    .await
+    .expect_err("stored output requires an available output store");
+    assert_eq!(unavailable.class(), DomainErrorClass::Unavailable);
     Ok(())
 }

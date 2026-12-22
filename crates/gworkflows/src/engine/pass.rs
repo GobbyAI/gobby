@@ -20,7 +20,7 @@ use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent, ToolScope};
 use crate::event::{ContextPart, HookDecision, HookEventType, HookResponse};
 use crate::matching::selectors::Selection;
-use crate::normalize::normalize_tool_fields;
+use crate::normalize::{normalize_tool_fields, rule_tool_input_error};
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use crate::templates::RenderError;
 
@@ -33,7 +33,7 @@ use super::compiled::{
 use super::mcp_injection_cache::InlineMcp;
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
-use context::{context_map, named};
+use context::{context_map, named, rule_input};
 
 #[path = "pass/config_patch.rs"]
 pub(super) mod config_patch;
@@ -103,7 +103,7 @@ impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
             return helpers::monolith_guard::projected_monolith_paths(
                 self,
                 project_path,
-                None,
+                Ok(None),
                 None,
                 &args,
             );
@@ -664,7 +664,12 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         let context = context_map(self.input, self.facts, &self.variables);
         let templates = self.rules.shared_templates();
         match templates
-            .render_rule_with_scope(source, context, &mut self.scope())
+            .render_rule_with_scope(
+                source,
+                context,
+                rule_tool_input_error(self.input.data),
+                &mut self.scope(),
+            )
             .await
         {
             Ok(text) => Ok(text),
@@ -775,7 +780,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
             let result = helpers::monolith_guard::projected_monolith_paths(
                 self.reads,
                 self.input.project_path,
-                super::selection::tool_input(self.input.data),
+                rule_input(super::selection::rule_tool_input(self.input.data).as_ref()),
                 Some(self.input.data),
                 &args,
             );
@@ -841,7 +846,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
             let result = helpers::definition_pins::rule::projected_definition_pins(
                 self.reads,
                 self.input.project_id,
-                super::selection::tool_input(self.input.data),
+                rule_input(super::selection::rule_tool_input(self.input.data).as_ref()),
                 self.input.data,
                 &args,
             );

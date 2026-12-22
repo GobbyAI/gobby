@@ -54,8 +54,8 @@ use super::saved_results::claims;
 use super::{
     Built, Checkouts, DENY_REASON, Delivery, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT,
     Parts, Recorder, SESSION, admitted, allow, binding, claude_render_for, codex_port, deny,
-    hub_registration, hub_tool_call, identity, node, run, session_counts, session_text,
-    unavailable, unverified, uuid,
+    hub_registration, hub_tool_call, node, run, session_counts, session_text, unavailable,
+    unverified, uuid,
 };
 use crate::hooks_ingress::{
     DoorParts, Home, PEER, RemoteKey, delivery, door_with, hook_post, known_key, observe,
@@ -689,10 +689,11 @@ fn r1_a_node_hook_changes_nothing_in_another_machines_session() -> Result<()> {
     refused_twice(&hub, &daemon, "claimant_unverified")
 }
 
-/// R1 (FAIL at RED). While no revival is bound, a later hook from the CLI that owns an expired
-/// row is refused as unpinned (session_claimant.py:388-400): the row stays expired and unclaimed.
+/// R1 (FAIL at RED). The CLI an expired row records has exited, so the revival refuses it and a
+/// later hook claiming that CLI is refused as unpinned (session_claimant.py:388-400,
+/// _terminal_revival.py:81-91): the row stays expired and unclaimed.
 #[test]
-fn r1_an_expired_row_stays_expired_while_no_revival_is_bound() -> Result<()> {
+fn r1_an_expired_row_of_an_exited_cli_stays_expired() -> Result<()> {
     let hub = owned_hub("expired")?;
 
     let owner = call_from(&hub, Some(hook_of(Some(OWNER_PID))));
@@ -763,14 +764,14 @@ fn c4_a_refused_hook_replays_unproven_and_settles_no_owner() -> Result<()> {
 const OWNER_FIELDS: [&str; 3] = ["parent_pid", "parent_create_time", "parent_name"];
 
 /// The `OWNER_FIELDS` one rule pass reads.
-type Owner = [Option<Value>; 3];
+pub(super) type Owner = [Option<Value>; 3];
 
 /// Records the owner each rule pass reads.
 #[derive(Default)]
-struct OwnerSeen(Mutex<Vec<Owner>>);
+pub(super) struct OwnerSeen(Mutex<Vec<Owner>>);
 
 impl OwnerSeen {
-    fn owners(&self) -> Result<Vec<Owner>> {
+    pub(super) fn owners(&self) -> Result<Vec<Owner>> {
         let seen = self
             .0
             .lock()
@@ -932,32 +933,12 @@ fn unbound_family_answers(event: &str, hook_type: &'static str, fields: Value) -
         .response;
 
     assert!(pass.seen().is_some(), "{event}: the rule pass runs");
-    // A SessionStart is the session's first context-building hook, so it also carries the
-    // identity block (event_enrichment.py:108-117, adapters/base.py:56-80).
-    let expected = match event {
-        "SessionStart" => HookResponse {
-            context: Some(identity(SESSION, EXTERNAL)),
-            ..HookResponse::default()
-        },
-        _ => HookResponse::default(),
-    };
     assert_eq!(
         Value::Object(response).to_string(),
-        Value::Object(claude_render_for(hook_type, expected)).to_string(),
+        Value::Object(claude_render_for(hook_type, HookResponse::default())).to_string(),
         "{event}"
     );
     Ok(())
-}
-
-/// Q2 (PASS guard). Holds while the lanes have no session-start owner; that lane's own rows take
-/// over once it adds one.
-#[test]
-fn q2_an_unbound_start_answers_as_today() -> Result<()> {
-    unbound_family_answers(
-        "SessionStart",
-        "session-start",
-        json!({"source": "startup"}),
-    )
 }
 
 /// D1. A start with no header whose external id another machine's live row owns registers

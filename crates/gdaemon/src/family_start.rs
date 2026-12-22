@@ -166,6 +166,8 @@ async fn prepare_from(
     #[cfg(unix)]
     let parts = crate::serve::install_mcp_runtime(parts).await;
     let ctx = FamilyContext::new(parts);
+    #[cfg(unix)]
+    bind_terminal_transcripts(&ctx);
     #[cfg(not(unix))]
     gobby_workflows::registry::bind_export_home(&ctx);
     let activation = activation_plan(&inputs.families, &inputs.routes);
@@ -218,6 +220,23 @@ pub fn replay_start_warnings(warnings: &[String]) {
     for warning in warnings {
         crate::logging::replay_warning(TARGET, module_path!(), warning);
     }
+}
+
+/// Binds the terminal tools' transcripts to the daemon's transcript host and live
+/// configuration, in every route mode: the Sessions family's own binding exists only when its
+/// route is native.
+#[cfg(unix)]
+fn bind_terminal_transcripts(ctx: &FamilyContext) {
+    let (Some(terminal), Some(host)) = (
+        ctx.extension::<crate::terminal_tools::TerminalTranscripts>(),
+        ctx.extension::<gobby_sessions::transcript_service::TranscriptHost>(),
+    ) else {
+        return;
+    };
+    let config = ctx.subscribe_config();
+    terminal.bind(Arc::new(move || {
+        host.hub_transcripts(Some(&config.borrow()))
+    }));
 }
 
 /// Reads the stored configuration epoch.

@@ -3,6 +3,7 @@
 //! (Python's `routes/mcp/session_claim.py` and `hooks.py:97-127`).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gobby_core::admission::{AgentClaims, PeerClaimant, VerifiedSocketPeer};
 use gobby_core::capability_signing_key::read_capability_signing_key;
@@ -62,6 +63,8 @@ pub(super) struct ProvenClaim {
     hook_type: String,
     external_id: String,
     owner: Owner,
+    /// The claim brought its expired session back.
+    revived: bool,
 }
 
 /// Who a proven claim settles for.
@@ -72,12 +75,30 @@ enum Owner {
     Worker(VerifiedSocketPeer),
 }
 
-/// No revival is bound: an expired row stays expired.
-struct UnboundRevival;
+/// Brings back an expired row for the CLI it records, past the activity horizon
+/// (`_terminal_revival.py:81-91`), and remembers whether it did.
+struct OwnerRevival<'a> {
+    rows: &'a HookRows<'a>,
+    revived: AtomicBool,
+}
 
-impl SessionRevival for UnboundRevival {
-    fn revive<'a>(&'a self, _session_id: &'a str) -> BoxFut<'a, Result<bool, DispatchError>> {
-        Box::pin(async { Ok(false) })
+impl SessionRevival for OwnerRevival<'_> {
+    fn revive<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Result<bool, DispatchError>> {
+        Box::pin(async move {
+            let id = Uuid::parse_str(session_id).map_err(|_| DispatchError::CallerScopeRefused)?;
+            let revived = self
+                .rows
+                .revive_expired_terminal_session_reporting(id, None, true)
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)?;
+            let Some((row, changed)) = revived else {
+                return Ok(false);
+            };
+            if changed {
+                self.revived.store(true, Ordering::Relaxed);
+            }
+            Ok(row.status.as_deref() == Some("active"))
+        })
     }
 }
 
@@ -206,6 +227,7 @@ async fn claim_for_worker(
         hook_type: hook.hook_type,
         external_id: hook.external_id,
         owner: Owner::Worker(hook.peer.clone()),
+        revived: false,
     }))
 }
 
@@ -213,6 +235,7 @@ async fn claim_for_worker(
 /// refusal is a 403 with the claim's code alone.
 pub(super) async fn claim(
     pool: &Pool,
+    rows: &HookRows<'_>,
     caller: &HookCaller<'_>,
     envelope: &mut Envelope,
 ) -> Result<Option<ProvenClaim>, AdapterExecutionError> {
@@ -249,6 +272,10 @@ pub(super) async fn claim(
     }
     let start = is_session_start_hook(&source, &hook_type);
     let store = HookCliClaimStore::new(pool);
+    let revival = OwnerRevival {
+        rows,
+        revived: AtomicBool::new(false),
+    };
     let decision = claim_hook(
         ClaimHookInput {
             agent_run: caller.agent_run,
@@ -263,7 +290,7 @@ pub(super) async fn claim(
         ClaimPorts {
             store: &store,
             liveness: &SystemLiveness,
-            revival: &UnboundRevival,
+            revival: &revival,
         },
         &mut envelope.input_data,
     )
@@ -298,6 +325,7 @@ pub(super) async fn claim(
         hook_type,
         external_id,
         owner: Owner::Cli(owner),
+        revived: revival.revived.into_inner(),
     }))
 }
 
@@ -308,6 +336,19 @@ pub(super) fn settles(live: bool, evaluated: bool, response: &Map<String, Value>
 }
 
 impl ProvenClaim {
+    /// The CLI proven to own the hook's session. A shared worker's claim proves no CLI.
+    pub(super) fn owner(&self) -> Option<ProvenCli> {
+        match &self.owner {
+            Owner::Cli(owner) => Some(*owner),
+            Owner::Worker(_) => None,
+        }
+    }
+
+    /// Whether the claim brought its expired session back.
+    pub(super) fn revived(&self) -> bool {
+        self.revived
+    }
+
     /// Pins the owner and mints its session's credential. A missing signing key skips only the
     /// credential, and a failure costs the hook nothing else. A worker's start mints only for
     /// the worker the registry names at mint time (session_credential.py).

@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:40026ab563638627ae51971ae874875deacba78e"
+    "head:4338d316d9543b6d6ff0cb472d561efe85f0f96d"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -34,6 +34,7 @@
         "daemon_health_check_interval": 10.0,
         "max_active_agents": 20,
         "mcp_allowed_hosts": [],
+        "runtime_grant_lifetime_seconds": 3600,
         "runtime_handshake_timeout_seconds": 30.0,
         "test_mode": true,
         "worktrees_dir": "~/.gobby/worktrees",
@@ -1207,6 +1208,7 @@
         "daemon_health_check_interval": 10.0,
         "max_active_agents": 20,
         "mcp_allowed_hosts": [],
+        "runtime_grant_lifetime_seconds": 3600,
         "runtime_handshake_timeout_seconds": 30.0,
         "test_mode": true,
         "worktrees_dir": "~/.gobby/worktrees",

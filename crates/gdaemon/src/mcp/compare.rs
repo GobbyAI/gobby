@@ -1,5 +1,6 @@
 //! Per-tool comparisons. The endpoint supplies the client answer and the registry
-//! supplies a shadow result for tools explicitly marked read-only.
+//! supplies a shadow result for tools explicitly marked read-only that declare no effect
+//! (`nested_callable`), so a shadow never repeats one.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -327,7 +328,7 @@ impl CompareBackend {
         if !tools
             .registry()
             .tool(&call.server, &call.tool)
-            .is_some_and(|tool| tool.read_only())
+            .is_some_and(|tool| tool.read_only() && tool.nested_callable())
         {
             return;
         }

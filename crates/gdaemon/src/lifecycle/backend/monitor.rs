@@ -3,16 +3,23 @@
 //!
 //! This lives apart from `backend.rs` to keep that file under the 1,000-line ceiling.
 
-use super::{BackendStatus, BackendSupervisor, SupervisorExit, shutdown_signal};
+use super::BackendSupervisor;
+#[cfg(unix)]
+use super::{SupervisorExit, shutdown_signal};
 use crate::lease::standby::RECOVERY_TIMEOUT;
+#[cfg(unix)]
 use crate::lifecycle::shutdown_intent::ExitReadHold;
+#[cfg(unix)]
 use crate::lifecycle::stop::control::{CommittedStop, StopRequests};
+#[cfg(unix)]
 use crate::lifecycle::worker_handshake::RunnerMode;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{future::Future, pin::Pin, pin::pin, time::Duration};
+#[cfg(unix)]
+use tokio::time::sleep_until;
 use tokio::{
     sync::watch,
-    time::{Instant, Interval, MissedTickBehavior, interval, sleep_until},
+    time::{Instant, Interval, MissedTickBehavior, interval},
 };
 
 /// Longest a supervised heartbeat waits for the lease lock. While a lifetime is open the only
@@ -25,40 +32,9 @@ pub const HEARTBEAT_LOCK_LIMIT: Duration = RECOVERY_TIMEOUT.saturating_add(Durat
 impl BackendSupervisor {
     /// Holds the intent marker's read after each backend exit while `hold.held` is true.
     #[doc(hidden)]
+    #[cfg(unix)]
     pub fn hold_exit_reads(&mut self, hold: ExitReadHold) {
         self.exit_read_hold = Some(hold);
-    }
-
-    /// The supervisor for a start that runs no backend worker.
-    pub fn without_child(mut self) -> Self {
-        self.spawns = false;
-        self
-    }
-
-    /// The lifetime of a supervisor without a child: it publishes `Stopped` once and then
-    /// only heartbeats the lease until a committed stop, a shutdown or a lost lease ends it.
-    pub(super) async fn hold_without_child(
-        &self,
-        shutdown: &mut watch::Receiver<bool>,
-        pulse: &mut Pulse<'_>,
-    ) -> Result<SupervisorExit> {
-        let mut requests = (self.stop_requests.try_lock())
-            .context("another supervise loop holds the stop requests")?;
-        self.state.send_replace(BackendStatus::Stopped);
-        loop {
-            tokio::select! { biased;
-                Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
-                    return Ok(self.end_without_worker(stop, pulse).await);
-                }
-                _ = shutdown_signal(shutdown) => return Ok(SupervisorExit::Stopped),
-                beaten = pulse.next() => {
-                    if let Err(error) = beaten {
-                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
-                        return Ok(SupervisorExit::LeaseLost);
-                    }
-                }
-            }
-        }
     }
 
     /// One supervised heartbeat. It waits for the lease lock for at most
@@ -85,6 +61,7 @@ impl BackendSupervisor {
 
 type Beat<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
+#[cfg(unix)]
 pub(super) enum BetweenWorkers<T> {
     Done(T),
     Respawn,
@@ -155,6 +132,7 @@ impl<'a> Pulse<'a> {
     }
 
     /// The result of the heartbeat in flight, or of one started at once. Cancel-safe.
+    #[cfg(unix)]
     pub(super) async fn now(&mut self) -> Result<()> {
         if self.beat.is_none() {
             self.beat = Some(Box::pin(
@@ -218,6 +196,7 @@ impl<'a> Pulse<'a> {
         }
     }
 
+    #[cfg(unix)]
     pub(super) async fn prove_before_spawn(
         &mut self,
         shutdown: &mut watch::Receiver<bool>,
@@ -237,6 +216,7 @@ impl<'a> Pulse<'a> {
         self.run_stop_without_worker(stop, requests).await
     }
 
+    #[cfg(unix)]
     pub(super) async fn between_workers<T>(
         &mut self,
         shutdown: &mut watch::Receiver<bool>,
@@ -265,6 +245,7 @@ impl<'a> Pulse<'a> {
         }
     }
 
+    #[cfg(unix)]
     async fn signal_without_worker<T>(&mut self, requests: &mut StopRequests) -> BetweenWorkers<T> {
         let supervisor = self.supervisor;
         if supervisor.mode == RunnerMode::Python {
@@ -274,6 +255,7 @@ impl<'a> Pulse<'a> {
         self.run_stop_without_worker(stop, requests).await
     }
 
+    #[cfg(unix)]
     async fn run_stop_without_worker<T>(
         &mut self,
         stop: CommittedStop,
@@ -291,6 +273,7 @@ impl<'a> Pulse<'a> {
     /// Sleeps out a crash backoff while heartbeating. Returns the exit when a committed stop, a
     /// shutdown or a lost lease ends the wait first, and None when the delay has passed or a
     /// committed restart cut it short.
+    #[cfg(unix)]
     pub(super) async fn back_off(
         &mut self,
         delay: Duration,
@@ -305,6 +288,7 @@ impl<'a> Pulse<'a> {
     }
 }
 
+#[cfg(unix)]
 fn lease_lost<T>(error: anyhow::Error) -> BetweenWorkers<T> {
     tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
     BetweenWorkers::Exit(SupervisorExit::LeaseLost)

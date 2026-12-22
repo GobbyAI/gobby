@@ -15,6 +15,7 @@ mod conninfo;
 pub mod embedding_switch;
 mod endpoint_evidence;
 mod grant;
+mod grant_lifetime;
 mod handshake;
 pub mod json;
 pub mod maintenance_grant;

@@ -15,13 +15,13 @@ use gobby_core::route_family::{
 };
 
 use super::FrontDoorState;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::auth;
 use super::challenge;
 use super::is_browser_ws;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::terminal_api;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::lease::admin_api;
 use crate::nodes::{NativeRoutes, channel, internal_api, machines_api};
 use crate::websocket::publish;
@@ -36,7 +36,7 @@ static WS_BRIDGE_CLAIMS: &[RouteClaim] = &[RouteClaim {
     kind: Kind::Any,
 }];
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static TERMINAL_WRITE_CLAIMS: &[RouteClaim] = &[RouteClaim {
     method: Some(Method::POST),
     path: PathMatch::Exact(terminal_api::PATH),
@@ -46,7 +46,7 @@ static TERMINAL_WRITE_CLAIMS: &[RouteClaim] = &[RouteClaim {
     kind: Kind::Any,
 }];
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static LEASE_ADMIN_CLAIMS: &[RouteClaim] = &[
     RouteClaim {
         method: None,
@@ -146,10 +146,10 @@ impl RouteFamily<FrontDoorState> for WsBridgeFamily {
 }
 
 /// Terminal write route, answered only while the runtime is present.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct TerminalWriteFamily;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl RouteFamily<FrontDoorState> for TerminalWriteFamily {
     fn name(&self) -> &'static str {
         "terminal_write"
@@ -183,10 +183,10 @@ impl RouteFamily<FrontDoorState> for TerminalWriteFamily {
 
 /// Lease administration routes. The rows match by path; the method is checked by the
 /// handler, so a wrong method keeps the handler's answer.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct LeaseAdminFamily;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl RouteFamily<FrontDoorState> for LeaseAdminFamily {
     fn name(&self) -> &'static str {
         "lease_admin"

@@ -15,6 +15,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::redaction::redact_and_bound;
+use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -57,6 +58,12 @@ pub trait AdapterFactory: Send + Sync {
         secrets: &'a dyn SecretLookup,
     ) -> crate::adapter::AdapterCall<'a, ()> {
         adapter.connect(channel, secrets)
+    }
+
+    /// Runs after the channel is published and before its poll starts, without the
+    /// transition lock (Python's target restore in `lifecycle.py:376-385`).
+    fn published<'a>(&'a self, _channel: &'a ChannelConfig) -> BoxFut<'a, ()> {
+        Box::pin(async {})
     }
 }
 
@@ -205,6 +212,41 @@ impl Drop for ConnectAttempt<'_> {
     }
 }
 
+/// A channel published but not yet polling. Dropped while armed (a dropped caller or a
+/// panic in the hook), it retires its own entry and disconnects the adapter.
+struct Published<'a> {
+    runtime: &'a ChannelRuntime,
+    name: &'a str,
+    adapter: Option<Arc<dyn ChannelAdapter>>,
+}
+
+impl Published<'_> {
+    /// Removes the active entry only while it is still this adapter.
+    fn retire(&self, state: &mut State) -> bool {
+        let ours = self.adapter.as_ref().is_some_and(|adapter| {
+            state
+                .active
+                .get(self.name)
+                .is_some_and(|active| Arc::ptr_eq(&active.adapter, adapter))
+        });
+        if ours {
+            state.active.remove(self.name);
+        }
+        ours
+    }
+}
+
+impl Drop for Published<'_> {
+    fn drop(&mut self) {
+        let retired = self.retire(&mut self.runtime.state());
+        if let Some(adapter) = self.adapter.take().filter(|_| retired)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move { drop(adapter.disconnect().await) });
+        }
+    }
+}
+
 impl ActiveChannels for ChannelRuntime {
     fn active_channel(&self, name: &str) -> Option<ActiveChannel> {
         self.state().active.get(name).map(|active| ActiveChannel {
@@ -257,6 +299,25 @@ impl ChannelRuntime {
         self.state().generation(channel_id)
     }
 
+    /// Mirrors committed configuration fields into the same live adapter selection.
+    pub fn apply_active_config_patch(
+        &self,
+        selected: &ActiveChannel,
+        values: &Map<String, Value>,
+    ) -> bool {
+        let mut state = self.state();
+        let Some(active) = state.active.get_mut(&selected.config.name) else {
+            return false;
+        };
+        if active.channel.id != selected.config.id
+            || !Arc::ptr_eq(&active.adapter, &selected.adapter)
+        {
+            return false;
+        }
+        active.channel.config_json.extend(values.clone());
+        true
+    }
+
     /// Activate every enabled channel, scheduling a retry for each transient failure
     /// (Python's `start`). `gobby_chat` rows stay inert.
     pub async fn start(&self) -> Result<(), StoreError> {
@@ -280,17 +341,19 @@ impl ChannelRuntime {
     /// [`Self::activate`] bound to the channel's `generation` as its caller saw it and, for a
     /// retry, to that retry still owning the channel: both are checked under the lock that
     /// publishes the adapter, so a deactivation anywhere before that point supersedes it.
+    /// A retry's `cancel`, notified only after a supersession, ends its published hook too.
     async fn activate_at(
         &self,
         channel: &ChannelConfig,
         generation: u64,
-        retry: Option<u64>,
+        retry: Option<(u64, &Notify)>,
     ) -> Result<(), ActivationError> {
         let eligible = |state: &State| {
             !state.stopping
                 && state.generation(channel.id) == generation
-                && retry
-                    .is_none_or(|id| state.retry_live(&channel.name, channel.id, generation, id))
+                && retry.is_none_or(|(id, _)| {
+                    state.retry_live(&channel.name, channel.id, generation, id)
+                })
         };
         let attempt = {
             let _transition = self.inner.transition.lock().await;
@@ -378,35 +441,60 @@ impl ChannelRuntime {
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
         let published = still_live && {
             let mut state = self.state();
-            if !live(&state) {
-                false
-            } else {
+            live(&state) && {
                 state.active.insert(
                     channel.name.clone(),
                     Active {
-                        channel: selected.into_owned(),
+                        channel: selected.clone().into_owned(),
                         adapter: Arc::clone(&adapter),
                     },
                 );
                 state.init_errors.remove(&channel.name);
-                if should_poll {
-                    self.inner.polling.start_verified_polling(
-                        &channel.name,
-                        channel.id,
-                        Arc::clone(&adapter),
-                        interval,
-                    );
-                }
                 true
             }
         };
         drop(transition);
-        if published {
-            Ok(())
-        } else {
+        if !published {
             drop(adapter.disconnect().await);
-            Err(ActivationError::Superseded)
+            return Err(ActivationError::Superseded);
         }
+        let mut guard = Published {
+            runtime: self,
+            name: &channel.name,
+            adapter: Some(Arc::clone(&adapter)),
+        };
+        let hook = self.inner.factory.published(&selected);
+        match retry {
+            Some((_, cancel)) => tokio::select! {
+                () = hook => {}
+                () = cancel.notified() => {}
+            },
+            None => hook.await,
+        }
+        let transition = self.inner.transition.lock().await;
+        let retired = {
+            let mut state = self.state();
+            let still_live = live(&state);
+            if still_live && should_poll {
+                self.inner.polling.start_verified_polling(
+                    &channel.name,
+                    channel.id,
+                    Arc::clone(&adapter),
+                    interval,
+                );
+            }
+            let retired = !still_live && guard.retire(&mut state);
+            guard.adapter = None;
+            if still_live {
+                return Ok(());
+            }
+            retired
+        };
+        drop(transition);
+        if retired {
+            drop(adapter.disconnect().await);
+        }
+        Err(ActivationError::Superseded)
     }
 
     /// Activate the channel, or record why it failed and, for a transient failure of an
@@ -480,7 +568,10 @@ impl ChannelRuntime {
                     if !self.state().retry_live(&name, channel.id, generation, id) {
                         break;
                     }
-                    match self.activate_at(&current, generation, Some(id)).await {
+                    match self
+                        .activate_at(&current, generation, Some((id, &cancel)))
+                        .await
+                    {
                         Ok(()) | Err(ActivationError::Superseded) => break,
                         Err(error) => (activation_detail(&error), activation_transient(&error)),
                     }

@@ -23,7 +23,8 @@ pub(crate) fn without_project(args: &Args) -> Result<Value, HelperError> {
 pub(crate) fn projected_definition_pins<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     project: Option<Uuid>,
-    context_tool_input: Option<&Map<String, Json>>,
+    // The rule's `tool_input`; an error when it is unavailable, raised only if read.
+    context_tool_input: Result<Option<&Map<String, Json>>, HelperError>,
     context_event_data: &Map<String, Json>,
     args: &Args,
 ) -> Result<Value, HelperError> {
@@ -36,7 +37,7 @@ pub(crate) fn projected_definition_pins<B: NodeCheckoutBackend>(
     let root = root.to_str().ok_or(HelperError::UnavailableReader)?;
 
     let tool_input = if matches!(tool_input, Value::None) {
-        let input = context_tool_input
+        let input = context_tool_input?
             .filter(|input| !input.is_empty())
             .or_else(|| {
                 context_event_data

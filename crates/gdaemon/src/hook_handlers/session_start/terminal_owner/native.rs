@@ -21,7 +21,11 @@ use super::{LocalCliProof, ProcessObservation, StartRow, TerminalBindOutcome, Te
 use crate::front_door::hook_execution::lanes::TurnComposer;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 
+mod proven_pane;
+pub use proven_pane::ProvenPane;
+
 /// Database and composer services for the dormant, local SessionStart owner.
+#[derive(Clone)]
 pub struct NativeTerminalStore {
     pool: Arc<Pool>,
     machine: Uuid,
@@ -89,82 +93,16 @@ impl TerminalStore for NativeTerminalStore {
         terminal_id: Uuid,
         proof: &'a LocalCliProof,
     ) -> BoxFut<'a, Result<TerminalBindOutcome, HandlerError>> {
-        Box::pin(async move {
-            if row.machine_id != self.machine {
-                return Ok(TerminalBindOutcome::NoCandidate);
-            }
-            self.pool
-                .transaction(None, async |tx| -> anyhow::Result<_> {
-                    let Some(stored) = lock_admitted(tx, row, false).await? else {
-                        return Ok(TerminalBindOutcome::NoCandidate);
-                    };
-                    let Some(terminal) = repository::get_for_update(tx, terminal_id)
-                        .await?
-                        .filter(|terminal| in_scope(terminal, row))
-                    else {
-                        return Ok(TerminalBindOutcome::NoCandidate);
-                    };
-                    let previous = terminal.session_id.filter(|id| *id != row.id);
-                    let held = if let Some(holder) = previous {
-                        held_by_other(tx, holder, row).await?
-                    } else {
-                        false
-                    };
-                    let stored = stored.and_then(parse_context);
-                    let verification = if bindable(&terminal, row) {
-                        verify_terminal(proof, &terminal).await
-                    } else if verify_live_cli(proof).await.is_some() {
-                        Verification::Refused
-                    } else {
-                        Verification::Unavailable
-                    };
-                    match verification {
-                        Verification::Unavailable => return Ok(TerminalBindOutcome::NoCandidate),
-                        Verification::Refused => {
-                            clear_evaluated_refusal(
-                                tx,
-                                row,
-                                &terminal,
-                                stored,
-                                proof,
-                                &self.status,
-                            )
-                            .await?;
-                            return Ok(TerminalBindOutcome::NoCandidate);
-                        }
-                        Verification::Verified => {}
-                    }
-                    if held {
-                        return Ok(TerminalBindOutcome::HeldByAnother);
-                    }
-                    let outcome = session_binding::bind_session(
-                        tx,
-                        terminal.id,
-                        row.id,
-                        row.project_id,
-                        previous,
-                    )
-                    .await?;
-                    self.announce_cleared(tx, &outcome);
-                    Ok(match outcome {
-                        session_binding::BindOutcome::Bound { .. } => TerminalBindOutcome::Bound,
-                        session_binding::BindOutcome::Refused => {
-                            clear_evaluated_refusal(
-                                tx,
-                                row,
-                                &terminal,
-                                stored,
-                                proof,
-                                &self.status,
-                            )
-                            .await?;
-                            TerminalBindOutcome::NoCandidate
-                        }
-                    })
-                })
-                .await
-                .map_err(handler_error)
-        })
+        Box::pin(self.bind_locked(row, terminal_id, proof, &TERMINAL_OWNER_STATUSES))
+    }
+
+    fn bind_verified_expired<'a>(
+        &'a self,
+        row: &'a StartRow,
+        terminal_id: Uuid,
+        proof: &'a LocalCliProof,
+    ) -> BoxFut<'a, Result<TerminalBindOutcome, HandlerError>> {
+        Box::pin(self.bind_locked(row, terminal_id, proof, OWN_EXPIRED))
     }
 
     fn clear_refused<'a>(
@@ -178,7 +116,7 @@ impl TerminalStore for NativeTerminalStore {
             }
             self.pool
                 .transaction(None, async |tx| -> anyhow::Result<()> {
-                    let Some(context) = lock_admitted(tx, row, false)
+                    let Some(context) = lock_admitted(tx, row, false, &TERMINAL_OWNER_STATUSES)
                         .await?
                         .flatten()
                         .and_then(parse_context)
@@ -242,7 +180,10 @@ impl TerminalStore for NativeTerminalStore {
                         candidate,
                         async || {
                             // Never wait on a sibling expiry or bind that already holds the caller.
-                            if lock_admitted(tx, row, true).await?.is_none() {
+                            if lock_admitted(tx, row, true, &TERMINAL_OWNER_STATUSES)
+                                .await?
+                                .is_none()
+                            {
                                 return Ok(None);
                             }
                             let terminal = if let Some(id) = terminal {
@@ -296,7 +237,10 @@ impl TerminalStore for NativeTerminalStore {
             // the binding it names is the one the recheck found.
             self.pool
                 .transaction(None, async |tx| -> anyhow::Result<()> {
-                    if lock_admitted(tx, row, false).await?.is_none() {
+                    if lock_admitted(tx, row, false, &TERMINAL_OWNER_STATUSES)
+                        .await?
+                        .is_none()
+                    {
                         return Ok(());
                     }
                     let Some(terminal) = session_binding::live_for_session(tx, row.id).await?
@@ -324,6 +268,82 @@ impl TerminalStore for NativeTerminalStore {
     }
 }
 
+/// The one status [`TerminalStore::bind_verified_expired`] admits under the row lock.
+const OWN_EXPIRED: &[&str] = &["expired"];
+
+impl NativeTerminalStore {
+    /// The verified bind under the admitted row's lock, for a row whose locked status is one
+    /// of `statuses`. Holder, scope, proof and refusal checks are the same for every status.
+    async fn bind_locked(
+        &self,
+        row: &StartRow,
+        terminal_id: Uuid,
+        proof: &LocalCliProof,
+        statuses: &[&str],
+    ) -> Result<TerminalBindOutcome, HandlerError> {
+        if row.machine_id != self.machine {
+            return Ok(TerminalBindOutcome::NoCandidate);
+        }
+        self.pool
+            .transaction(None, async |tx| -> anyhow::Result<_> {
+                let Some(stored) = lock_admitted(tx, row, false, statuses).await? else {
+                    return Ok(TerminalBindOutcome::NoCandidate);
+                };
+                let Some(terminal) = repository::get_for_update(tx, terminal_id)
+                    .await?
+                    .filter(|terminal| in_scope(terminal, row))
+                else {
+                    return Ok(TerminalBindOutcome::NoCandidate);
+                };
+                let previous = terminal.session_id.filter(|id| *id != row.id);
+                let held = if let Some(holder) = previous {
+                    held_by_other(tx, holder, row).await?
+                } else {
+                    false
+                };
+                let stored = stored.and_then(parse_context);
+                let verification = if bindable(&terminal, row) {
+                    verify_terminal(proof, &terminal).await
+                } else if verify_live_cli(proof).await.is_some() {
+                    Verification::Refused
+                } else {
+                    Verification::Unavailable
+                };
+                match verification {
+                    Verification::Unavailable => return Ok(TerminalBindOutcome::NoCandidate),
+                    Verification::Refused => {
+                        clear_evaluated_refusal(tx, row, &terminal, stored, proof, &self.status)
+                            .await?;
+                        return Ok(TerminalBindOutcome::NoCandidate);
+                    }
+                    Verification::Verified => {}
+                }
+                if held {
+                    return Ok(TerminalBindOutcome::HeldByAnother);
+                }
+                let outcome = session_binding::bind_session(
+                    tx,
+                    terminal.id,
+                    row.id,
+                    row.project_id,
+                    previous,
+                )
+                .await?;
+                self.announce_cleared(tx, &outcome);
+                Ok(match outcome {
+                    session_binding::BindOutcome::Bound { .. } => TerminalBindOutcome::Bound,
+                    session_binding::BindOutcome::Refused => {
+                        clear_evaluated_refusal(tx, row, &terminal, stored, proof, &self.status)
+                            .await?;
+                        TerminalBindOutcome::NoCandidate
+                    }
+                })
+            })
+            .await
+            .map_err(handler_error)
+    }
+}
+
 fn handler_error(error: anyhow::Error) -> HandlerError {
     HandlerError::Handler {
         message: format!("SessionStart terminal effects: {error}"),
@@ -342,6 +362,7 @@ async fn lock_admitted(
     tx: &Transaction<'_>,
     row: &StartRow,
     skip_locked: bool,
+    statuses: &[&str],
 ) -> Result<Option<Option<Value>>, DomainError> {
     let lock = if skip_locked {
         "FOR SHARE SKIP LOCKED"
@@ -361,7 +382,7 @@ async fn lock_admitted(
             &row.machine_id,
             &row.external_id,
             &row.source.as_str(),
-            &&TERMINAL_OWNER_STATUSES[..],
+            &statuses,
         ],
     )
     .await

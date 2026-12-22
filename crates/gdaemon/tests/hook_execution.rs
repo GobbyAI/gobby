@@ -32,7 +32,8 @@ use gobby_daemon::front_door::hook_execution::{
     GrokSessionsRoot, HookExecution, ReceiptStore, RulePass, UnboundCheckoutBackend, project_error,
     receipt_store, session_codex_observations,
 };
-use gobby_daemon::front_door::hook_runtime::policy::UnboundActivation;
+use gobby_daemon::front_door::hook_runtime::policy::{SessionActivation, UnboundActivation};
+use gobby_daemon::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -56,7 +57,9 @@ use gobby_ingress::pipeline::receipt::{PreparedReceipt, ReceiptPreparation, Rece
 use gobby_ingress::project::ProjectError;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_ingress::seams::HandlerError;
+use gobby_sessions::StatusWorker;
 use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_terminals::WorkspaceRead;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::definitions::PermissionDecision;
@@ -104,6 +107,9 @@ mod live_seat;
 #[path = "hook_execution/native_repair.rs"]
 mod native_repair;
 
+#[path = "hook_execution/proven_pane.rs"]
+mod proven_pane;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {
@@ -129,7 +135,7 @@ mod lanes {
 }
 
 pub(crate) const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
-const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
+pub(crate) const NODE: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
 pub(crate) const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
 pub(crate) const PROJECT: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
 pub(crate) const NODE_PROJECT: &str = "6e1d1f5f-2a3b-4c4d-9e5f-6a7b8c9d0e1f";
@@ -547,6 +553,12 @@ struct Parts<D = Recorder> {
     broker: BroadcastBroker,
     /// The native tools serve fills; empty, as before serve fills it, unless a row fills it.
     tools: NativeToolsSlot,
+    /// The worker the lanes send session status notifications to; `None` drops them.
+    status: Option<Arc<StatusWorker>>,
+    /// Whether the rule pass runs the hub's session activation; unbound otherwise.
+    activation: bool,
+    /// The workspace reader serve inserts, which pane label announcements publish through.
+    workspaces: Option<WorkspaceRead>,
 }
 
 impl<D> Parts<D> {
@@ -567,6 +579,9 @@ impl<D> Parts<D> {
             interactions: None,
             broker: BroadcastBroker::default(),
             tools: NativeToolsSlot::default(),
+            status: None,
+            activation: false,
+            workspaces: None,
         }
     }
 }
@@ -580,11 +595,28 @@ fn with_receipts(pass: &Arc<Recorder>, receipts: &Arc<Receipts>) -> Parts {
 
 fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution {
     let mut extensions = ContextExtensions::new();
+    let (config_publisher, config) = config_channel(parts.config);
+    // Serve hands the door its lane handles only over the hub pool and the transcript host.
+    let handles = (parts.pool && parts.transcripts)
+        .then(|| seam::handles(hub).ok())
+        .flatten();
     if let Some(driver) = parts.pass {
+        let activation: Arc<dyn SessionActivation> = match (&handles, parts.activation) {
+            // The hub's activation over the lanes' one coordinator, as serve builds it.
+            (Some(handles), true) => hub_session_activation(HubActivationInputs {
+                pool: Arc::clone(&hub.pool),
+                hub: handles.hub,
+                coordinator: Arc::clone(&handles.coordinator),
+                user_home: hub.home.clone(),
+                config: config.clone(),
+                home: hub.home.clone(),
+            }),
+            _ => Arc::new(UnboundActivation),
+        };
         extensions.insert(RulePass {
             driver,
             tools: Arc::new(parts.tools.clone()),
-            activation: Arc::new(UnboundActivation),
+            activation,
         });
     }
     if let Some(port) = parts.codex {
@@ -611,13 +643,18 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     if let Some(receipts) = parts.receipts {
         extensions.insert(ReceiptStore(receipts));
     }
-    let (config_publisher, config) = config_channel(parts.config);
-    // Serve hands the door its lane handles only over the hub pool and the transcript host.
-    if parts.pool
-        && parts.transcripts
-        && let Ok(handles) = seam::handles(hub)
-    {
+    if let Some(workspaces) = parts.workspaces {
+        extensions.insert(workspaces);
+    }
+    // Serve builds the lanes' worker from the context's (serve/hook_door.rs), so the door's own
+    // session rows announce to the same one.
+    if let Some(status) = &parts.status {
+        extensions.insert_shared(Arc::clone(status));
+    }
+    if let Some(handles) = handles {
+        let status = parts.status.unwrap_or_else(|| Arc::clone(&handles.status));
         let handles = LaneHandles {
+            status,
             config: config.clone(),
             publisher: Arc::new(BroadcastBrokerPublisher::new(parts.broker.clone())),
             broker: parts.broker,
@@ -3896,6 +3933,11 @@ mod agy {
         let denied = json!({"decision": "deny", "reason": DENY_REASON});
         let continued = json!({"decision": "continue", "reason": DENY_REASON});
         let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        // A start's own answer also carries its session banner (agy.py:189-200, :243-244).
+        let started = json!({"injectSteps": [
+            {"ephemeralMessage": "Turn context."},
+            {"userMessage": format!("\nGobby Session ID: {SESSION}")},
+        ]});
         let (allow, deny, context): (Reply, Reply, Reply) = (allow, deny, turn_context);
 
         let mut wrong = Vec::new();
@@ -3963,7 +4005,7 @@ mod agy {
                 local,
                 bound,
                 context,
-                &shown,
+                &started,
             ),
         ] {
             let mut delivery = agy(&hub, hook_type, read_call());
@@ -4230,8 +4272,12 @@ mod agy {
             let receipts = Receipts::new(prepared);
             let delivery = agy(&hub, "PreInvocation", fields);
             let observed = run_passes(&hub, &delivery, (start, original), Some(receipts.clone()))?;
+            // The start's session banner rides the answer (agy.py:189-200, :243-244).
             let merged = json!({
-                "injectSteps": [{"ephemeralMessage": "Start context.\n\nTurn context."}],
+                "injectSteps": [
+                    {"ephemeralMessage": "Start context.\n\nTurn context."},
+                    {"userMessage": format!("\nGobby Session ID: {SESSION}")},
+                ],
             });
             let passes = vec![
                 bound_pass(HookEventType::SessionStart, true)?,
@@ -4292,7 +4338,11 @@ mod agy {
             bound_pass(HookEventType::SessionStart, true)?,
             bound_pass(HookEventType::BeforeAgent, false)?,
         ];
-        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        // The start's session banner rides the answer (agy.py:189-200, :243-244).
+        let shown = json!({"injectSteps": [
+            {"ephemeralMessage": "Turn context."},
+            {"userMessage": format!("\nGobby Session ID: {SESSION}")},
+        ]});
         let effects = json!({"session_variables": {"_help_deferred_activation": false}});
         assert_eq!(
             (observed, receipts.seen()),
@@ -4326,7 +4376,12 @@ mod agy {
         );
 
         let delivery = agy(&hub, "PreInvocation", json!({}));
-        let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
+        // A failed start pass keeps the start's answer, banner included (rule_evaluator.py:184-202,
+        // agy.py:189-200).
+        let shown = json!({"injectSteps": [
+            {"ephemeralMessage": "Turn context."},
+            {"userMessage": format!("\nGobby Session ID: {SESSION}")},
+        ]});
         assert_eq!(
             run_passes(&hub, &delivery, (broken, turn_context), None)?,
             (
@@ -4695,6 +4750,9 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         lanes: None,
         interactions: None,
         tools: NativeToolsSlot::default(),
+        status: None,
+        activation: false,
+        workspaces: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",

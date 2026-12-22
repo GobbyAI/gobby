@@ -167,6 +167,11 @@ pub(crate) async fn has_compact_boundary(
     deadline: DateTime<Utc>,
     transcripts: Option<&HubTranscripts>,
 ) -> bool {
+    if stored.source == "agy" {
+        // AGY has no compact notification hook. Only the terminal owner's
+        // attempt-bound observation can confirm its boundary.
+        return false;
+    }
     if notification
         .and_then(Value::as_str)
         .is_some_and(|boundary| within(boundary, since, deadline))

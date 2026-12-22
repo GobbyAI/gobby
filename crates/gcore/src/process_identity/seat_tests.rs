@@ -3,13 +3,21 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::mem::MaybeUninit;
+#[cfg(unix)]
 use std::process::{Child, Command};
 
-use super::{process_descends_from, process_descends_from_with};
+#[cfg(unix)]
+use super::process_descends_from;
+use super::process_descends_from_with;
+use crate::process_identity::ProcessInfo;
+#[cfg(unix)]
+use crate::process_identity::process_info;
+#[cfg(unix)]
 use crate::process_identity::table;
-use crate::process_identity::{ProcessInfo, process_info};
 
 const SEAT: u32 = 10;
 const MIDDLE: u32 = 20;
@@ -108,6 +116,7 @@ fn t1_the_seat_and_its_descendants_belong() {
 }
 
 /// T1, real (FAIL at RED). This test process is its own seat, and its child descends from it.
+#[cfg(unix)]
 #[test]
 fn t1_a_real_child_descends_from_this_process() -> std::io::Result<()> {
     let own = std::process::id();
@@ -163,6 +172,7 @@ fn t3_codex_with_unreadable_or_empty_arguments_is_refused() {
 /// T3, real (guard once a zombie reads; FAIL at RED on macOS, where the kernel answers ESRCH for
 /// a zombie's start time). A real child that has exited and is not reaped, presented as `codex`,
 /// is refused as its own seat.
+#[cfg(unix)]
 #[test]
 fn t3_an_unreaped_child_presented_as_codex_is_refused() -> std::io::Result<()> {
     let mut child = Command::new("true").spawn()?;
@@ -340,6 +350,7 @@ fn t16_unreadable_arguments_of_another_process_are_walked() {
 
 /// T17 (FAIL at RED: on macOS at the start-time read, elsewhere at `belongs`). A real child that
 /// has exited and is not reaped belongs to itself as its own seat, as Python's walk answers for it.
+#[cfg(unix)]
 #[test]
 fn t17_an_unreaped_child_is_its_own_seat() -> std::io::Result<()> {
     let mut child = Command::new("true").spawn()?;
@@ -355,11 +366,13 @@ fn t17_an_unreaped_child_is_its_own_seat() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn sleeper() -> std::io::Result<Child> {
     Command::new("sleep").arg("30").spawn()
 }
 
 /// Ends `child` and reaps it.
+#[cfg(unix)]
 fn reap(child: &mut Child) -> std::io::Result<()> {
     if child.try_wait()?.is_none() {
         child.kill()?;
@@ -369,6 +382,7 @@ fn reap(child: &mut Child) -> std::io::Result<()> {
 
 /// Waits for `child` to exit and leaves it unreaped. `WNOWAIT` reports the exit without reaping,
 /// so the child stays a zombie, and the proof does not rest on the process table under test.
+#[cfg(unix)]
 fn wait_for_unreaped_exit(child: &Child) -> bool {
     loop {
         let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();

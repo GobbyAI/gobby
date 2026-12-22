@@ -16,7 +16,7 @@ use super::PassError;
 use super::agent_tools::is_reserved;
 use super::compiled::{CompiledEffect, CompiledRule};
 use super::pass::{DeferredProxyHook, Run};
-use super::selection::tool_input;
+use super::selection::event_tool_input;
 use super::skill_loading::single_directive;
 
 /// `_TOOL_INPUT_FIELD_ALIASES`: provider field, canonical field.
@@ -209,18 +209,22 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
     }
 
     /// `modified_input = {**base, **provider_native_input_updates(raw, updates)}`, where the
-    /// base is the input an earlier effect already rewrote, else the event's tool input.
+    /// base is the input an earlier effect already rewrote, else the event's own tool input
+    /// (`_raw_tool_input`, else `tool_input`). With neither an object, the updates stand alone
+    /// (evaluation.py:202-206); `arguments` is never a base.
     async fn rewrite_input(&mut self, updates: &Map<String, Json>) -> Result<(), PassError> {
         let updates = self.render_map(updates).await?;
         let data = self.data();
         let raw = data
             .get("_raw_tool_input")
             .and_then(Json::as_object)
-            .or_else(|| tool_input(data))
-            .cloned()
-            .unwrap_or_default();
-        let native = provider_native_input_updates(&raw, updates);
-        let mut modified = self.response.modified_input.take().unwrap_or(raw);
+            .or_else(|| event_tool_input(data))
+            .cloned();
+        let (native, base) = match raw {
+            Some(raw) => (provider_native_input_updates(&raw, updates), raw),
+            None => (updates, Map::new()),
+        };
+        let mut modified = self.response.modified_input.take().unwrap_or(base);
         modified.extend(native);
         self.response.modified_input = Some(modified);
         Ok(())

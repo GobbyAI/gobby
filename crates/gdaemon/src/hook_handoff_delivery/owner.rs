@@ -19,7 +19,7 @@ use tokio::{sync::watch, time::sleep};
 use uuid::Uuid;
 
 use super::{
-    Owner,
+    Owner, agy,
     boundary::{BoundaryBinding, BoundaryRegistry},
     command::{CompactComposer, Submission, command_for_source, submit_compact_command},
     watch::{
@@ -37,6 +37,7 @@ pub struct StagedDelivery<C, B, N> {
     pub site: ClaimSite,
     pub composer: C,
     pub observe_boundary: B,
+    pub agy_observer: Option<agy::Observer>,
     pub codex_readiness: Option<CodexReadiness>,
     pub continuation_owner: Arc<ContinuationOwner>,
     pub continuation_target: N,
@@ -227,12 +228,17 @@ where
         site,
         composer,
         observe_boundary,
+        agy_observer,
         codex_readiness,
         continuation_owner,
         continuation_target,
         transcripts,
     } = delivery;
     let is_codex = binding.source == "codex";
+    let is_agy = binding.source == "agy";
+    if is_agy && (!agy::is_bound(&binding) || agy_observer.is_none()) {
+        return Ok(());
+    }
     let Some(command) = command_for_source(&binding.source) else {
         return Ok(());
     };
@@ -262,7 +268,7 @@ where
                 settle_failure(&pool, &claim, true, transcripts.as_ref(), &mut shutdown).await?;
                 return Ok(());
             }
-            let Some(mut receipt) = boundary.register(binding, claim.clone()).await else {
+            let Some(mut receipt) = boundary.register(binding.clone(), claim.clone()).await else {
                 fail_staged_compact(
                     &pool,
                     &claim,
@@ -279,24 +285,47 @@ where
                 submit(&pool, &boundary, &claim, command, composer, &mut shutdown).await
             };
             let mut continuation = None;
+            let mut rejected = None;
             let observation = async {
-                if !AssertUnwindSafe(observe_boundary)
-                    .catch_unwind()
-                    .await
-                    .unwrap_or(false)
-                {
-                    std::future::pending::<()>().await;
+                let outcome = AssertUnwindSafe(async {
+                    if is_agy {
+                        if let Some(observer) = agy_observer {
+                            return observer.observe(&binding, &attempt_id).await;
+                        }
+                    } else if observe_boundary.await {
+                        return agy::Outcome::Boundary;
+                    }
+                    agy::Outcome::MissingBoundary
+                })
+                .catch_unwind()
+                .await
+                .unwrap_or(agy::Outcome::MissingBoundary);
+                if outcome == agy::Outcome::MissingBoundary {
+                    std::future::pending().await
+                } else {
+                    outcome
                 }
             };
             if submission != Submission::Refused {
                 tokio::select! {
                     result = &mut receipt => continuation = result.ok(),
-                    () = observation => {
-                        if let Err(error) = boundary.confirm_observed(&claim, |claim, continuation| {
-                            let pool = &pool;
-                            async move { receipt_staged_compact(pool, &claim, continuation).await }
-                        }).await {
-                            tracing::warn!(%error, "observed compact receipt could not be committed");
+                    outcome = observation => {
+                        match outcome {
+                            agy::Outcome::Boundary => {
+                                if let Err(error) = boundary.confirm_observed(&claim, |claim, continuation| {
+                                    let pool = &pool;
+                                    async move { receipt_staged_compact(pool, &claim, continuation).await }
+                                }).await {
+                                    tracing::warn!(%error, "observed compact receipt could not be committed");
+                                }
+                            }
+                            agy::Outcome::EmptyConversation => rejected = Some((
+                                "compact_empty_conversation", "AGY had no conversation to compact",
+                            )),
+                            agy::Outcome::Cancelled => rejected = Some((
+                                "compact_cancelled", "AGY cancelled the compact command",
+                            )),
+                            agy::Outcome::MissingBoundary => {},
                         }
                     },
                     () = async { drop(shutdown.wait_for(|stopped| *stopped).await) } => {},
@@ -304,6 +333,10 @@ where
                 }
             }
             boundary.unregister(&claim).await;
+            if let Some((code, reason)) = rejected {
+                fail_staged_compact(&pool, &claim, code, reason).await?;
+                return Ok(());
+            }
             let continuation = continuation.or_else(|| receipt.try_recv().ok());
             if continuation.is_none() {
                 settle_failure(
@@ -338,6 +371,11 @@ where
         }
         if let Some(ContinuationTarget { target, proof }) = continuation_target(session_id).await
             && target.session_id == session_id
+            && (!is_agy
+                || (target.source.as_str() == "agy"
+                    && target.external_id == binding.external_id
+                    && target.scope.machine_id == binding.machine_id
+                    && Some(target.scope.project_id) == binding.project_id))
             && let Err(error) = continuation_owner
                 .schedule_for_attempt(&target, proof.as_deref(), Utc::now(), &attempt_id)
                 .await

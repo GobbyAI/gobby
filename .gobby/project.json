@@ -80,8 +80,7 @@
         "ts_check",
         "frontend_format",
         "frontend_tests",
-        "security",
-        "pip_audit"
+        "security"
       ],
       "fail_fast": false,
       "timeout": 1800

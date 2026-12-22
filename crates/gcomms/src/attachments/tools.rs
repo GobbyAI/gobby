@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -79,10 +79,10 @@ impl ToolFamily for AttachmentTools {
         let list = ToolDefinition::new(
             LIST_TOOL,
             LIST_DESCRIPTION,
-            move |_context: ToolContext, _args: ListArgs| {
+            move |context: ToolContext, _args: ListArgs| {
                 let bindings = Arc::clone(&list_bindings);
                 async move {
-                    Ok::<Value, ToolError>(list_conversation_attachments(&bindings).await)
+                    Ok::<Value, ToolError>(list_conversation_attachments(&bindings, &context).await)
                 }
             },
         )
@@ -118,8 +118,14 @@ impl ToolFamily for AttachmentTools {
 }
 
 /// Python's `list_conversation_attachments`: `{"attachments": [...]}`.
-async fn list_conversation_attachments(bindings: &ConversationBindings) -> Value {
-    match bindings.list_conversation_attachments().await {
+async fn list_conversation_attachments(
+    bindings: &ConversationBindings,
+    context: &ToolContext,
+) -> Value {
+    let Some((_, project)) = session_scope(context) else {
+        return json!({"attachments": []});
+    };
+    match bindings.list_for_project(project).await {
         Ok(attachments) => json!({"attachments": attachments}),
         Err(error) => binding_failure(LIST_TOOL, &error),
     }
@@ -135,9 +141,14 @@ async fn attach_conversation(
     let Some(raw_session_id) = context.session_id.as_deref() else {
         return failure(SESSION_CONTEXT_REQUIRED.to_owned());
     };
-    let Ok(session_id) = Uuid::parse_str(raw_session_id) else {
+    let Some((session_id, project)) = session_scope(context) else {
         return refused(Refusal::LiveSessionRequired);
     };
+    if let Err(error) =
+        check_project(bindings, session_id, project, Refusal::LiveSessionRequired).await
+    {
+        return binding_failure(ATTACH_TOOL, &error);
+    }
     match bindings
         .attach_conversation(&args.channel, &args.conversation_id, session_id)
         .await
@@ -156,12 +167,17 @@ async fn detach_conversation(
     context: &ToolContext,
     args: ConversationArgs,
 ) -> Value {
-    let Some(raw_session_id) = context.session_id.as_deref() else {
+    if context.session_id.is_none() {
         return failure(SESSION_CONTEXT_REQUIRED.to_owned());
-    };
-    let Ok(session_id) = Uuid::parse_str(raw_session_id) else {
+    }
+    let Some((session_id, project)) = session_scope(context) else {
         return refused(Refusal::NotAttachedToSession);
     };
+    if let Err(error) =
+        check_project(bindings, session_id, project, Refusal::NotAttachedToSession).await
+    {
+        return binding_failure(DETACH_TOOL, &error);
+    }
     match bindings
         .detach_conversation(&args.channel, &args.conversation_id, session_id)
         .await
@@ -173,6 +189,43 @@ async fn detach_conversation(
 
 /// A refusal answers Python's text; a store failure answers [`STORE_UNAVAILABLE`] and logs
 /// only the tool and the failure's kind.
+fn session_scope(context: &ToolContext) -> Option<(Uuid, Uuid)> {
+    let (session, project) = match context.caller.as_ref()? {
+        ToolCaller::Session {
+            session_id,
+            project_id,
+            ..
+        }
+        | ToolCaller::Agent {
+            session_id,
+            project_id,
+            ..
+        } => (session_id, project_id),
+        _ => return None,
+    };
+    if context.session_id.as_ref() != Some(session) {
+        return None;
+    }
+    Some((
+        Uuid::parse_str(session).ok()?,
+        Uuid::parse_str(project).ok()?,
+    ))
+}
+
+async fn check_project(
+    bindings: &ConversationBindings,
+    session: Uuid,
+    project: Uuid,
+    refusal: Refusal,
+) -> Result<(), BindingError> {
+    let row = bindings.comms.session(session).await?;
+    if row.is_some_and(|row| row.project_id == Some(project)) {
+        Ok(())
+    } else {
+        Err(refusal.into())
+    }
+}
+
 fn binding_failure(tool: &'static str, error: &BindingError) -> Value {
     match error {
         BindingError::Refused(refusal) => refused(*refusal),

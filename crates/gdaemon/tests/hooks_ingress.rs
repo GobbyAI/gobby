@@ -240,6 +240,9 @@ async fn compose_with_inputs(
                 native_failures: Default::default(),
             },
             tools: NativeToolsSlot::default(),
+            coordinator: Arc::new(
+                gobby_ingress::sessions::coordinator::SessionCoordinator::default(),
+            ),
         },
         &mut extensions,
         Some(PathBuf::from(env!("CARGO_BIN_EXE_gdaemon"))),
@@ -865,13 +868,11 @@ fn five_cli_decisions_and_git_exit_codes() {
             ),
         )
         .await;
-        let mut codex_expected = expected(&rules["codex_denial"]);
-        // OWED: L2a #26898 (C3 slot, HubDeferredMaterialization binds hook_deferred_activation.rs) restores this systemMessage comparison in its RED; closes before flip A.
-        codex_expected["body"]
-            .as_object_mut()
-            .expect("the recorded denial body")
-            .remove("systemMessage");
-        rows.check("codex_denial", codex_expected, codex_denial);
+        rows.check(
+            "codex_denial",
+            expected(&rules["codex_denial"]),
+            codex_denial,
+        );
         let report = rows.report();
         assert!(report.is_empty(), "{report}");
     });

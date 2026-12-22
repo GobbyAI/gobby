@@ -20,7 +20,8 @@ use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 pub(crate) fn projected_monolith_paths<B: NodeCheckoutBackend>(
     checkout: &mut CheckoutReads<'_, B>,
     root: Option<&str>,
-    context_tool: Option<&Map<String, Json>>,
+    // The rule's `tool_input`; an error when it is unavailable, raised only if read.
+    context_tool: Result<Option<&Map<String, Json>>, HelperError>,
     context_event: Option<&Map<String, Json>>,
     args: &Args,
 ) -> Result<Value, HelperError> {
@@ -29,7 +30,7 @@ pub(crate) fn projected_monolith_paths<B: NodeCheckoutBackend>(
         return Ok(Value::List(Vec::new()));
     };
     let payload = match tool_input {
-        Value::None => context_fields(context_tool)?,
+        Value::None => context_fields(context_tool?)?,
         Value::Dict(payload) => payload,
         _ => Dict::new(),
     };

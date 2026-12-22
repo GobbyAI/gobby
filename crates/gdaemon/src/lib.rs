@@ -87,9 +87,9 @@ pub mod sessions_jobs;
 pub mod sessions_ports;
 pub mod sessions_windows;
 pub mod startup;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod state;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod state_services;
 #[cfg(unix)]
 pub mod task_candidates;
