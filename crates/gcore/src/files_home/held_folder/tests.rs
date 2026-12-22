@@ -17,6 +17,137 @@ fn hold(path: &Path) -> HeldFolder {
     HeldFolder::hold(path).expect("hold the folder")
 }
 
+#[cfg(unix)]
+#[test]
+fn held_directory_move_never_overwrites_or_follows_links() {
+    use std::os::unix::fs::symlink;
+
+    let (_temp, base) = scratch();
+    let root = hold(&base);
+    let source = root
+        .create_folder(OsStr::new("source"))
+        .expect("source folder");
+    create(&source, "note", "held");
+    let destination = root
+        .create_folder(OsStr::new("destination"))
+        .expect("destination folder");
+    destination
+        .create_folder(OsStr::new("taken"))
+        .expect("occupied destination");
+    symlink(base.join("source"), base.join("source-link")).expect("source link");
+    symlink(base.join("source"), base.join("destination/link")).expect("destination link");
+
+    assert!(
+        root.rename_folder_new_into(
+            OsStr::new("source-link"),
+            &destination,
+            OsStr::new("unused")
+        )
+        .is_err()
+    );
+    for name in ["taken", "link"] {
+        assert!(
+            root.rename_folder_new_into(OsStr::new("source"), &destination, OsStr::new(name))
+                .is_err()
+        );
+    }
+    assert!(!base.join("destination/unused").exists());
+    assert_eq!(text(&source, "note").as_deref(), Ok("held"));
+    root.rename_folder_new_into(OsStr::new("source"), &destination, OsStr::new("moved"))
+        .expect("move directory");
+    assert!(!base.join("source").exists());
+    let moved = destination
+        .folder(OsStr::new("moved"))
+        .expect("reopen moved folder");
+    assert_eq!(text(&moved, "note").as_deref(), Ok("held"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_held_directory_move() {
+    let (_temp, base) = scratch();
+    let root = hold(&base);
+    root.create_folder(OsStr::new("source"))
+        .expect("source folder");
+    let destination = root
+        .create_folder(OsStr::new("destination"))
+        .expect("destination folder");
+    destination
+        .create_folder(OsStr::new("taken"))
+        .expect("occupied destination");
+    assert!(
+        root.rename_folder_new_into(OsStr::new("source"), &destination, OsStr::new("taken"))
+            .is_err()
+    );
+    root.rename_folder_new_into(OsStr::new("source"), &destination, OsStr::new("moved"))
+        .expect("move directory");
+    assert!(!base.join("source").exists());
+    assert!(destination.folder(OsStr::new("moved")).is_ok());
+}
+
+#[test]
+fn held_file_replace_publishes_complete_bytes() {
+    let (_temp, base) = scratch();
+    let root = hold(&base);
+    let name = OsStr::new("owner.json");
+    root.replace_file(name, b"old bytes")
+        .expect("initial publish");
+    let mut old = root.open(name).expect("hold original file");
+    root.replace_file(name, b"complete new bytes")
+        .expect("atomic replace");
+    assert_eq!(
+        text(&root, "owner.json").as_deref(),
+        Ok("complete new bytes")
+    );
+    let mut old_bytes = Vec::new();
+    old.read_to_end(&mut old_bytes).expect("read original");
+    assert_eq!(old_bytes, b"old bytes");
+    assert_eq!(
+        root.names().expect("list after replacement"),
+        vec![OsString::from(name)]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn held_file_replace_refuses_link_and_directory() {
+    use std::os::unix::fs::symlink;
+
+    let (_temp, base) = scratch();
+    let root = hold(&base);
+    create(&root, "original", "unchanged");
+    symlink(base.join("original"), base.join("link")).expect("target link");
+    root.create_folder(OsStr::new("directory"))
+        .expect("directory target");
+    let mut original_names = root.names().expect("list before refusal");
+    original_names.sort();
+    for name in ["link", "directory"] {
+        assert!(root.replace_file(OsStr::new(name), b"replacement").is_err());
+    }
+    let mut names = root.names().expect("list after refusal");
+    names.sort();
+    assert_eq!(names, original_names);
+    assert_eq!(text(&root, "original").as_deref(), Ok("unchanged"));
+    assert!(
+        fs::symlink_metadata(base.join("link"))
+            .expect("target metadata")
+            .is_symlink()
+    );
+}
+
+#[test]
+fn held_directory_sync_survives_rename() {
+    let (_temp, base) = scratch();
+    let root = hold(&base);
+    let original = root
+        .create_folder(OsStr::new("original"))
+        .expect("create directory");
+    root.rename_folder_new_into(OsStr::new("original"), &root, OsStr::new("moved"))
+        .expect("rename directory");
+    original.sync().expect("sync held directory");
+    assert!(root.folder(OsStr::new("moved")).is_ok());
+}
+
 /// The text of `name` in `folder`, or the refusal as text.
 fn text(folder: &HeldFolder, name: &str) -> Result<String, String> {
     let mut file = folder

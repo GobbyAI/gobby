@@ -17,6 +17,7 @@ use super::{
     state::{RunPhase, RunRecord},
     workspace::{self, plan_workspace},
 };
+use crate::node_commands::workspace_bind::WorkspaceBindCommand;
 use crate::node_commands::{
     CONTRACT_VERSION, CancelCommand, CancelPayload, SpawnCommand, SpawnPayload, Stage,
     WriteCommand, WritePayload,
@@ -300,6 +301,23 @@ pub async fn admit(
         "terminal.write" => match serde_json::from_value::<WriteCommand>(frame) {
             Ok(command) => write(agents, request_id, command.payload).await,
             Err(error) => answered(invalid_payload(&request_id, &error)),
+        },
+        "workspace.bind" => match serde_json::from_value::<WorkspaceBindCommand>(frame) {
+            Ok(command) => {
+                match super::workspace_bind::bind(context.home.clone(), command.payload).await {
+                    Ok(result) => answered(reply_ok(&request_id, json!(result))),
+                    Err(refusal) => {
+                        let (code, message, stage) = super::workspace_bind::refusal_reply(refusal);
+                        answered(reply_err(&request_id, code, message, stage))
+                    }
+                }
+            }
+            Err(_) => answered(reply_err(
+                &request_id,
+                "invalid_payload",
+                "invalid workspace binding payload",
+                Stage::None,
+            )),
         },
         _ => answered(reply_err(
             &request_id,

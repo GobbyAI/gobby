@@ -266,3 +266,126 @@ async fn refuses_an_older_fence_without_rotating() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn refuses_an_overlong_workspace_component_before_writing() -> Result<()> {
+    let case = Fixture::new()?;
+    let definition = "d".repeat(4_096);
+    let refusal = case
+        .bind("fixture", &definition, Uuid::new_v4(), 12, Some(101))
+        .await;
+    assert_eq!(
+        refusal["error"]["code"], "workspace_unavailable",
+        "{refusal}"
+    );
+    assert_eq!(refusal["error"]["stage"], "none", "{refusal}");
+    assert!(!case.root.join("fixture").exists());
+    assert!(!case.root.join("fixture.git").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_a_stale_fence_during_pending_rotation() -> Result<()> {
+    let case = Fixture::new()?;
+    let owner = Uuid::new_v4();
+    let reply = case.bind("fixture", "builder", owner, 11, Some(101)).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let definition = case.root.join("fixture/builder");
+    let note = definition.join("current/note");
+    fs::write(&note, b"unrotated")?;
+    let journal = serde_json::to_vec(&json!({
+        "owner": owner,
+        "seq": 11,
+        "fence": 101,
+        "pending": {
+            "archive": "session-11",
+            "owner": Uuid::new_v4(),
+            "seq": 12,
+            "fence": 103,
+        }
+    }))?;
+    fs::write(case.owner_file(), &journal)?;
+
+    let reply = case
+        .bind("fixture", "builder", Uuid::new_v4(), 13, Some(102))
+        .await;
+    assert_eq!(reply["error"]["code"], "workspace_stale", "{reply}");
+    assert_eq!(reply["error"]["stage"], "none", "{reply}");
+    assert_eq!(fs::read(note)?, b"unrotated");
+    assert!(!definition.join("history").exists());
+    assert_eq!(fs::read(case.owner_file())?, journal);
+    Ok(())
+}
+
+#[tokio::test]
+async fn binds_over_fenceless_current_and_pending_owners() -> Result<()> {
+    for pending in [false, true] {
+        let case = Fixture::new()?;
+        let old_owner = Uuid::new_v4();
+        let next_owner = Uuid::new_v4();
+        let reply = case
+            .bind("fixture", "builder", old_owner, 11, Some(101))
+            .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let definition = case.root.join("fixture/builder");
+        fs::write(definition.join("current/note"), b"legacy workspace")?;
+        let mut legacy = json!({"owner": old_owner, "seq": 11});
+        if pending {
+            legacy["pending"] = json!({"archive": "session-11", "owner": next_owner, "seq": 12});
+        }
+        fs::write(case.owner_file(), serde_json::to_vec(&legacy)?)?;
+
+        let reply = case
+            .bind("fixture", "builder", next_owner, 12, Some(1))
+            .await;
+        assert_eq!(reply["ok"], true, "pending={pending}: {reply}");
+        let record: Value = serde_json::from_slice(&fs::read(case.owner_file())?)?;
+        assert_eq!(record["owner"], next_owner.to_string());
+        assert_eq!(record["fence"], 1);
+        assert!(record.get("pending").is_none());
+        assert_eq!(
+            fs::read(definition.join("history/session-11/note"))?,
+            b"legacy workspace"
+        );
+        assert!(definition.join("current").is_dir());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_equal_fences_rotate_once() -> Result<()> {
+    let case = Fixture::new()?;
+    let reply = case
+        .bind("fixture", "builder", Uuid::new_v4(), 11, Some(101))
+        .await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let definition = case.root.join("fixture/builder");
+    fs::write(definition.join("current/note"), b"archive once")?;
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+
+    let (first_reply, second_reply) = tokio::join!(
+        case.bind("fixture", "builder", first, 12, Some(102)),
+        case.bind("fixture", "builder", second, 13, Some(102)),
+    );
+    let (winner, losing_reply) = match (first_reply["ok"].as_bool(), second_reply["ok"].as_bool()) {
+        (Some(true), Some(false)) => (first, second_reply),
+        (Some(false), Some(true)) => (second, first_reply),
+        _ => panic!("expected one owner: {first_reply}, {second_reply}"),
+    };
+    assert_eq!(
+        losing_reply["error"]["code"], "workspace_stale",
+        "{losing_reply}"
+    );
+    assert_eq!(losing_reply["error"]["stage"], "none", "{losing_reply}");
+    let record: Value = serde_json::from_slice(&fs::read(case.owner_file())?)?;
+    assert_eq!(record["owner"], winner.to_string());
+    assert_eq!(record["fence"], 102);
+    assert_eq!(
+        fs::read(definition.join("history/session-11/note"))?,
+        b"archive once"
+    );
+    assert_eq!(fs::read_dir(definition.join("history"))?.count(), 1);
+    assert!(!definition.join("current/note").exists());
+    Ok(())
+}
