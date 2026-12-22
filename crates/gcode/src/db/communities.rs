@@ -133,7 +133,10 @@ fn read_rows(
         .collect()
 }
 
-fn stored_community_from_row(row: &Row, offset: usize) -> anyhow::Result<StoredCommunity> {
+pub(crate) fn stored_community_from_row(
+    row: &Row,
+    offset: usize,
+) -> anyhow::Result<StoredCommunity> {
     let label_source_value: String = row.get(offset + 12);
     let label_source = LabelSource::parse(&label_source_value)
         .ok_or_else(|| anyhow!("invalid stored community label source {label_source_value:?}"))?;
