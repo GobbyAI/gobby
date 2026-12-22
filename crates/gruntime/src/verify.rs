@@ -25,15 +25,18 @@ use crate::capabilities::capabilities_from_snapshot;
 use crate::challenge::answer_managed;
 use crate::config::active_state;
 use crate::grant::{read_fence, unix_now};
-use crate::handshake::{
-    GRANT_TTL_SECONDS, HandshakeRequest, ManagedIdentity, active_secrets, managed_identity,
-};
+use crate::handshake::{HandshakeRequest, ManagedIdentity, active_secrets, managed_identity};
 use crate::managed::{CurrentBinding, current_binding};
 use crate::secrets::SecretStore;
 use crate::{HANDSHAKE_PATH, RuntimeState, claims_managed_challenge};
 use crate::{preview, prompts, secret_routes};
 
 const GENERATION: &str = "/grant/capabilities/postgres/credential_generation";
+
+/// The lifetime of a grant Python's proxied handshake signs (`GRANT_TTL_SECONDS`,
+/// src/gobby/runtime_grants/handshake.py:28). The response being checked is Python's, so its
+/// expiry is bounded by Python's issuer, never by `runtime_grant_lifetime_seconds` (#27038).
+const PYTHON_GRANT_TTL_SECONDS: i64 = 3600;
 
 #[derive(Deserialize)]
 struct HandshakeResponse {
@@ -238,7 +241,7 @@ async fn verify(
     if reply.fencing_epoch != grant.deployment.fencing_epoch {
         return Err("/fencing_epoch");
     }
-    let mut expires_by = grant.issued_at.checked_add(GRANT_TTL_SECONDS);
+    let mut expires_by = grant.issued_at.checked_add(PYTHON_GRANT_TTL_SECONDS);
     let (expected, generation) = match subject {
         Subject::Interactive => (interactive_principal(parts, request)?, None),
         Subject::Managed {

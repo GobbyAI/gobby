@@ -386,7 +386,6 @@ async fn launch_grant_follows_the_configured_lifetime() -> Result<()> {
         }
         let grant: GrantBundle = serde_json::from_value(envelope)?;
         let valid_until = direct(&grant)?.valid_until;
-        let ttl = grant.expires_at - grant.issued_at;
         issuer
             .revoke(issued)
             .await
@@ -397,8 +396,18 @@ async fn launch_grant_follows_the_configured_lifetime() -> Result<()> {
             valid_until - grant.issued_at
         );
         assert!(
-            (899..=900).contains(&ttl),
-            "the launch grant lives the configured lifetime, got {ttl} s"
+            grant.expires_at <= valid_until,
+            "the launch grant never outlives its credential: expires_at {}, issued_at {}, valid_until {valid_until}",
+            grant.expires_at,
+            grant.issued_at
+        );
+        // The grant is clamped to its credential, which was dated before the issue ran.
+        assert_eq!(
+            grant.expires_at,
+            valid_until.min(grant.issued_at + 900),
+            "the launch grant lives the configured lifetime: expires_at {}, issued_at {}, valid_until {valid_until}",
+            grant.expires_at,
+            grant.issued_at
         );
         Ok(())
     })

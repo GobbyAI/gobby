@@ -969,10 +969,21 @@ async fn managed_grant_follows_the_configured_lifetime() -> Result<()> {
             "the managed credential lives the configured lifetime, got + {} s",
             credential.valid_until - issued.issued_at
         );
-        let ttl = issued.expires_at - issued.issued_at;
         assert!(
-            (899..=900).contains(&ttl),
-            "the grant lives the configured lifetime, got {ttl} s"
+            issued.expires_at <= credential.valid_until,
+            "the grant never outlives its credential: expires_at {}, issued_at {}, valid_until {}",
+            issued.expires_at,
+            issued.issued_at,
+            credential.valid_until
+        );
+        // The grant is clamped to its credential, which was dated before the issue ran.
+        assert_eq!(
+            issued.expires_at,
+            credential.valid_until.min(issued.issued_at + 900),
+            "the grant lives the configured lifetime: expires_at {}, issued_at {}, valid_until {}",
+            issued.expires_at,
+            issued.issued_at,
+            credential.valid_until
         );
         Ok(())
     })

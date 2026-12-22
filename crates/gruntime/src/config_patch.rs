@@ -9,7 +9,7 @@ use axum::extract::{Extension, FromRequest, Request as HttpRequest, State};
 use axum::http::{Response, StatusCode, header::CONTENT_TYPE};
 use axum::response::IntoResponse;
 use gobby_core::admission::{Admission, Caller, json_media_type};
-use gobby_core::config::{ValuePolicy, decode_dynamic_segment, public_policy};
+use gobby_core::config::{ValuePolicy, decode_dynamic_segment, export_policy, public_policy};
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http};
 use gobby_core::family::{ConfigEpoch, ConfigEpochPublisher, FamilyContext};
 use gobby_core::grant::deployment_token;
@@ -308,6 +308,9 @@ async fn apply(
         Err(PatchError::Probe(refusal)) => {
             json_response(StatusCode::UNPROCESSABLE_ENTITY, refusal.body())
         }
+        Err(PatchError::Write(ConfigWriteError::Invalid { message, key })) => {
+            invalid_value(&paths, &message, key.as_deref())
+        }
         Err(PatchError::Write(error)) => write_failure(error),
     }
 }
@@ -501,21 +504,13 @@ pub(crate) async fn check_proxied(
                     ))
                 }
                 Ok(_) => Ok(ProxiedCheck::Mismatch("/status".into())),
-                Err(ConfigWriteError::Invalid { message, key }) => {
-                    let path = key.map_or_else(Vec::new, |key| {
-                        paths
-                            .get(&key)
-                            .cloned()
-                            .unwrap_or_else(|| key.split('.').map(str::to_owned).collect())
-                    });
-                    Ok(compare_refusal(
-                        status,
-                        &body,
-                        "validation_error",
-                        &message,
-                        value_path(path),
-                    ))
-                }
+                Err(ConfigWriteError::Invalid { message, key }) => Ok(compare_refusal(
+                    status,
+                    &body,
+                    "validation_error",
+                    &message,
+                    invalid_path(&paths, key.as_deref()),
+                )),
                 Err(_) => Ok(ProxiedCheck::Skipped),
             }
         })
@@ -525,6 +520,36 @@ pub(crate) async fn check_proxied(
 
 fn value_path(path: Vec<String>) -> Vec<String> {
     std::iter::once("values".into()).chain(path).collect()
+}
+
+/// Python's path for a refused value: the key as the request spelled it, else its segments.
+fn invalid_path(paths: &BTreeMap<String, Vec<String>>, key: Option<&str>) -> Vec<String> {
+    value_path(key.map_or_else(Vec::new, |key| {
+        paths
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.split('.').map(str::to_owned).collect())
+    }))
+}
+
+/// Python's 422 for a value the writer refused: its diagnostic, masked for a secret key.
+fn invalid_value(
+    paths: &BTreeMap<String, Vec<String>>,
+    message: &str,
+    key: Option<&str>,
+) -> Response<Body> {
+    let message =
+        if key.is_some_and(|key| matches!(export_policy(key), Some(ValuePolicy::Reference))) {
+            "Secret configuration value is invalid"
+        } else {
+            message
+        };
+    json_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({
+            "error": {"code": "validation_error", "message": message, "path": invalid_path(paths, key), "retryable": false}
+        }),
+    )
 }
 
 fn compare_refusal(
@@ -747,11 +772,9 @@ pub(crate) fn write_failure(error: ConfigWriteError) -> Response<Body> {
                 "error": {"code": "revision_conflict", "message": "Configuration revision is stale", "path": ["expected_revision"], "retryable": true, "expected_revision": expected, "actual_revision": actual}
             }),
         ),
-        ConfigWriteError::Invalid { .. } => failure(
-            DomainErrorClass::Validation,
-            "validation_error",
-            "Configuration values are invalid",
-        ),
+        ConfigWriteError::Invalid { message, key } => {
+            invalid_value(&BTreeMap::new(), &message, key.as_deref())
+        }
         ConfigWriteError::Blocked(_) => failure(
             DomainErrorClass::Conflict,
             "config_write_blocked",

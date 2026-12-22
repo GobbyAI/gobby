@@ -252,7 +252,7 @@ async fn schema_serves_the_public_contract_projection() -> Result<()> {
     assert_eq!(body.as_object().map(serde_json::Map::len), Some(4));
     assert_eq!(
         body["properties"].as_object().map(serde_json::Map::len),
-        Some(538)
+        Some(539)
     );
     Ok(())
 }
@@ -1648,7 +1648,8 @@ mod runtime_config {
 }
 
 /// R7 (#27038 5341): the native config PATCH accepts `runtime_grant_lifetime_seconds` within
-/// 1..=86400 and refuses each bound with its pydantic message, never as an unknown key.
+/// 1..=86400 and refuses each bound with its pydantic message, never as an unknown key. 900.5
+/// and "900" are refused as non-integers (a GREEN 5342 row, 23402 (2)).
 #[tokio::test]
 async fn grant_lifetime_patch_is_bounded() -> Result<()> {
     super::common::database_case(async |db| {
@@ -1678,9 +1679,13 @@ async fn grant_lifetime_patch_is_bounded() -> Result<()> {
             .map(|row| row.get(0));
         assert_eq!(stored.as_deref(), Some("900"));
 
+        // The bounds are the whole candidate's check; a non-integer, a JSON string of digits
+        // included, is refused by the key's own strict integer schema first.
         for (value, bound) in [
-            (0, "Input should be greater than or equal to 1"),
-            (86_401, "Input should be less than or equal to 86400"),
+            (json!(0), "Input should be greater than or equal to 1"),
+            (json!(86_401), "Input should be less than or equal to 86400"),
+            (json!(900.5), "Input should be a valid integer"),
+            (json!("900"), "Input should be a valid integer"),
         ] {
             let before = document_store(&pool).await?;
             let response = call(

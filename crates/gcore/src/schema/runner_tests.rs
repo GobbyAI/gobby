@@ -1446,6 +1446,74 @@ fn interactive_rotation_refuses_an_infinite_drain_deadline() -> anyhow::Result<(
     Ok(())
 }
 
+/// N1e (#27038, a GREEN 5342 row, 23402 (1)): an issue, a reuse and a rotation each refuse a
+/// '-infinity' and a past expiry. The `<= clock_timestamp()` check refused both before 513 too.
+#[test]
+fn interactive_expiry_refuses_negative_infinity_and_the_past() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    let (issued, _) = issued_interactive_scope(&mut client, "n1e")?;
+    let fresh = seed_interactive_scope(&mut client, "n1e-fresh")?;
+    let past = clock_plus(&mut client, -60.0)?;
+    let drain = clock_plus(&mut client, 60.0)?;
+    for expiry in ["-infinity", past.as_str()] {
+        assert_expiry_refused(
+            fresh.issue(&mut client, expiry),
+            &format!("issue with expiry {expiry}"),
+        );
+        assert_expiry_refused(
+            issued.issue(&mut client, expiry),
+            &format!("reuse with expiry {expiry}"),
+        );
+        assert_expiry_refused(
+            issued.rotate(&mut client, expiry, Some(&drain)),
+            &format!("rotate with expiry {expiry}"),
+        );
+    }
+    Ok(())
+}
+
+/// N1f (#27038, a GREEN 5342 row, lead 3d29b4c8): a rotation accepts a past drain deadline and
+/// clamps it to one second after its own clock, as `GREATEST(requested_drain_until,
+/// clock_timestamp() + INTERVAL '1 second')` has done since migration 492. Both the
+/// predecessor binding's deadline and its role's `VALID UNTIL` take the clamped value.
+#[test]
+fn interactive_rotation_clamps_a_past_drain_deadline() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    install_baseline(&mut client)?;
+    let scope = seed_interactive_scope(&mut client, "n1f")?;
+    let soon = clock_plus(&mut client, 600.0)?;
+    let predecessor: String = scope.issue(&mut client, &soon)?.get(0);
+    let past = clock_plus(&mut client, -60.0)?;
+    let started: f64 = client
+        .query_one("SELECT extract(epoch FROM clock_timestamp())::float8", &[])?
+        .get(0);
+    scope.rotate(&mut client, &soon, Some(&past))?;
+    let drained = RoleExpiry::read(&mut client, &predecessor)?;
+    let deadline = drained
+        .drain_deadline
+        .unwrap_or_else(|| panic!("the predecessor has no drain deadline"));
+    assert!(
+        deadline >= started + 1.0 && deadline < started + 10.0,
+        "a past drain deadline is clamped to the rotation's clock + 1 s, got + {} s",
+        deadline - started
+    );
+    assert!(
+        (drained.role_until - deadline).abs() < 0.001,
+        "the predecessor role's VALID UNTIL is the clamped deadline"
+    );
+    Ok(())
+}
+
 /// R8 (#27038 5341, migration 513): a reuse that asks for an earlier expiry keeps the binding's
 /// deadline already issued, so reconciliation does not revoke the generation while a grant
 /// issued against it is still valid.
