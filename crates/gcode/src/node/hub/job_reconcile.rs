@@ -176,6 +176,12 @@ fn run_attempts(
     let mut attempts: u32 = 0;
     let failure = loop {
         attempts += 1;
+        // Apply writes owner-only receipts, which only Unix can make: refuse it before any
+        // observation, repair or retry, so a refused apply has no side effect.
+        #[cfg(not(unix))]
+        if apply_enabled {
+            break Some("reconcile apply requires Unix owner-only receipt directories".to_owned());
+        }
         // One receipt per attempt: gcode refuses a receipt written for an earlier
         // inventory digest, and a retry re-observes the inventory.
         let name = format!("{run_id}-{project_id}-attempt-{attempts}.json");
@@ -311,9 +317,13 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         .create(dir)
 }
 
+/// A receipt directory is created only where it can be made owner-only; elsewhere it is refused.
 #[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)
+fn create_private_dir(_dir: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "private receipt directories require Unix owner-only permissions",
+    ))
 }
 
 fn succeeded(payload: &Value, stage: &str) -> Result<(), String> {
