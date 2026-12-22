@@ -16,7 +16,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gobby_core::child::ProviderEnvironment;
 use gobby_runtime::maintenance_grant::{
@@ -36,12 +36,17 @@ pub type Release = Box<dyn FnOnce() -> Result<(), String> + Send>;
 pub struct LaunchLease {
     env: ProviderEnvironment,
     release: Option<Release>,
+    expires_at: Option<SystemTime>,
 }
 
 impl LaunchLease {
     /// A lease with nothing to revoke.
     pub fn new(env: ProviderEnvironment) -> Self {
-        Self { env, release: None }
+        Self {
+            env,
+            release: None,
+            expires_at: None,
+        }
     }
 
     /// A lease whose grant `release` revokes.
@@ -49,12 +54,17 @@ impl LaunchLease {
         Self {
             env,
             release: Some(release),
+            expires_at: None,
         }
     }
 
     /// The child's environment. It carries grant material: pass it to the child only.
     pub fn env(&self) -> &ProviderEnvironment {
         &self.env
+    }
+
+    pub(super) fn expires_at(&self) -> Option<SystemTime> {
+        self.expires_at
     }
 
     /// Revokes the grant now. Call once the child has exited. The error names the project at
@@ -116,6 +126,10 @@ pub trait MaintenanceIssuer: Send + Sync + 'static {
     /// The child's environment for an open execution.
     fn env(issued: &Self::Issued) -> ProviderEnvironment;
 
+    fn expires_at(_issued: &Self::Issued) -> Option<SystemTime> {
+        None
+    }
+
     fn revoke(&self, issued: Self::Issued) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
@@ -137,6 +151,10 @@ impl MaintenanceIssuer for MaintenanceGrantIssuer {
             .iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value)))
             .collect()
+    }
+
+    fn expires_at(issued: &IssuedMaintenance) -> Option<SystemTime> {
+        Some(UNIX_EPOCH + Duration::from_secs(issued.expires_at().try_into().unwrap_or_default()))
     }
 
     fn revoke(
@@ -191,10 +209,11 @@ impl<I: MaintenanceIssuer> MaintenanceLaunch for ManagedMaintenanceLaunch<I> {
             }
         };
         let env = I::env(&issued);
+        let expires_at = I::expires_at(&issued);
         let runtime = self.runtime.clone();
         let issuer = Arc::clone(&self.issuer);
         let project = project_id.to_owned();
-        Ok(LaunchLease::with_release(
+        let mut lease = LaunchLease::with_release(
             env,
             Box::new(move || {
                 let (sent, received) = mpsc::sync_channel(1);
@@ -211,6 +230,8 @@ impl<I: MaintenanceIssuer> MaintenanceLaunch for ManagedMaintenanceLaunch<I> {
                     )),
                 }
             }),
-        ))
+        );
+        lease.expires_at = expires_at;
+        Ok(lease)
     }
 }

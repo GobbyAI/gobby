@@ -2,9 +2,12 @@
 //! (`gobby_test_support::falkor_store`). The snapshot hold is observed, never taken, so the
 //! store's save schedule is not touched. Skipped when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use super::clear_project_graph;
+use crate::commands::graph::projects::read_graph_project_ids;
 use crate::config::{Context, FalkorConfig, ProjectIndexScope};
 use crate::db;
 use crate::graph::code_graph::hold_observer::{HoldEvent, observe_holds};
@@ -221,6 +224,101 @@ fn orphan_clear_preserves_an_adopted_namespace_that_gained_a_registry_row() -> a
 #[serial_test::serial(serial_db)]
 fn orphan_clear_removes_a_namespace_that_stayed_orphaned() -> anyhow::Result<()> {
     exercise_orphan_clear("still_orphaned")?;
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn orphan_graph_reap_removes_only_the_retired_overlay() -> anyhow::Result<()> {
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
+        return Ok(());
+    };
+    let graph = FalkorConfig {
+        host: store.host,
+        port: store.port,
+        password: Some(store.password),
+        graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_orphan_reap"),
+    };
+    let mut client = LiveGraph(GraphClient::from_config(
+        &graph.connection_config(),
+        &graph.graph_name,
+    )?);
+    let mut overlay = projected_pin_fixture()?;
+    let project_id = db::id_param(&overlay.ctx.project_id)?;
+    let parent_id = uuid::Uuid::new_v4();
+    let live_id = uuid::Uuid::new_v4();
+    overlay.conn.execute(
+        "DELETE FROM code_indexed_project_states WHERE project_id = $1",
+        &[&project_id],
+    )?;
+    let owner_url = overlay.ctx.database_url.clone();
+    let principal =
+        MaintenancePrincipal::issue(&mut overlay.conn, &owner_url, &overlay.ctx.project_id, None)?;
+    for id in [project_id, parent_id, live_id] {
+        client.0.query(
+            &format!(
+                "CREATE (f:CodeFile {{project: '{id}', path: 'lib.rs'}})
+                        -[:DEFINES]->(:CodeSymbol {{project: '{id}', id: 'symbol'}})"
+            ),
+            None,
+        )?;
+    }
+    let context = Context {
+        database_url: principal.database_url.clone(),
+        project_root: PathBuf::new(),
+        falkordb: Some(graph),
+        index_scope: ProjectIndexScope::Single,
+        ..overlay.ctx.clone()
+    };
+    let before: BTreeSet<_> = read_graph_project_ids(&mut client.0)?.into_iter().collect();
+    assert_eq!(
+        before,
+        BTreeSet::from([
+            project_id.to_string(),
+            parent_id.to_string(),
+            live_id.to_string()
+        ])
+    );
+
+    let now = Instant::now();
+    let (result, events) = observe_holds(|| {
+        super::clear_orphan_with_deadline(
+            &context,
+            crate::output::Format::Json,
+            super::OrphanGraphDeadlines {
+                work: now,
+                cleanup: now + Duration::from_secs(15),
+            },
+        )
+    });
+    result?;
+    assert!(events.is_empty());
+    assert_eq!(
+        namespace_node_count(&mut client.0, &project_id.to_string())?,
+        2
+    );
+
+    let (result, _) = observe_holds(|| {
+        super::clear_orphan_with_deadline(
+            &context,
+            crate::output::Format::Json,
+            super::OrphanGraphDeadlines {
+                work: now + Duration::from_secs(15),
+                cleanup: now + Duration::from_secs(30),
+            },
+        )
+    });
+    result?;
+
+    let after: BTreeSet<_> = read_graph_project_ids(&mut client.0)?.into_iter().collect();
+    assert_eq!(
+        after,
+        BTreeSet::from([parent_id.to_string(), live_id.to_string()])
+    );
+    for id in [parent_id, live_id] {
+        assert_eq!(namespace_node_count(&mut client.0, &id.to_string())?, 2);
+    }
     Ok(())
 }
 

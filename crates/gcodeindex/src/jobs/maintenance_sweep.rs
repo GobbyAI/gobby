@@ -21,10 +21,11 @@
 //! A failed orphan launch, clear or purge is also recorded in the maintenance log file when
 //! one is attached ([`MaintenanceSweep::with_log`], [`super::maintenance_log`]).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gobby_code::node::hub::job_maintenance;
 pub use gobby_code::node::hub::job_maintenance::PurgeCounts;
@@ -84,6 +85,7 @@ pub trait SweepStore: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClearOutcome {
     Cleared,
+    Deferred,
     /// `code_project_no_longer_orphaned`: the project came back alive and nothing was cleared.
     NoLongerOrphaned,
     Failed(ProjectionFailure),
@@ -101,7 +103,13 @@ pub enum ListTarget<'a> {
 /// The `gcode` children the sweep runs, each under the given launch environment.
 pub trait SweepCommands: Send + Sync {
     /// `gcode graph clear --project-id=<id> --orphan-only --format json`.
-    fn graph_clear_orphan(&self, project_id: &str, env: &ProviderEnvironment) -> ClearOutcome;
+    fn graph_clear_orphan(
+        &self,
+        project_id: &str,
+        env: &ProviderEnvironment,
+        cutoff: SystemTime,
+        cleanup_cutoff: SystemTime,
+    ) -> ClearOutcome;
     /// `gcode vector clear --project-id=<id> --drop-collection --orphan-only --format json`.
     fn vector_clear_orphan(&self, project_id: &str, env: &ProviderEnvironment) -> ClearOutcome;
     /// `gcode graph projects (--project=<root> | --project-id=<id>) --format json`: the
@@ -242,6 +250,14 @@ impl GcodeCliSweepCommands {
         };
         match serde_json::from_str::<Value>(stdout.trim()) {
             Ok(Value::Object(payload))
+                if verb == "graph clear"
+                    && payload.get("success").and_then(Value::as_bool) == Some(false)
+                    && payload.get("code").and_then(Value::as_str)
+                        == Some("code_graph_cleanup_deferred") =>
+            {
+                ClearOutcome::Deferred
+            }
+            Ok(Value::Object(payload))
                 if payload.get("success").and_then(Value::as_bool) != Some(false) =>
             {
                 ClearOutcome::Cleared
@@ -265,14 +281,40 @@ impl GcodeCliSweepCommands {
 }
 
 impl SweepCommands for GcodeCliSweepCommands {
-    fn graph_clear_orphan(&self, project_id: &str, env: &ProviderEnvironment) -> ClearOutcome {
+    fn graph_clear_orphan(
+        &self,
+        project_id: &str,
+        env: &ProviderEnvironment,
+        cutoff: SystemTime,
+        cleanup_cutoff: SystemTime,
+    ) -> ClearOutcome {
+        let (Ok(epoch_cutoff), Ok(epoch_cleanup_cutoff)) = (
+            cutoff.duration_since(UNIX_EPOCH),
+            cleanup_cutoff.duration_since(UNIX_EPOCH),
+        ) else {
+            return ClearOutcome::Deferred;
+        };
+        if cutoff <= SystemTime::now()
+            || epoch_cutoff.as_millis() >= epoch_cleanup_cutoff.as_millis()
+        {
+            return ClearOutcome::Deferred;
+        }
+        let mut env = env.clone();
+        env.insert(
+            "GOBBY_GCODE_ORPHAN_GRAPH_DEADLINE_MS".into(),
+            epoch_cutoff.as_millis().to_string().into(),
+        );
+        env.insert(
+            "GOBBY_GCODE_ORPHAN_GRAPH_CLEANUP_DEADLINE_MS".into(),
+            epoch_cleanup_cutoff.as_millis().to_string().into(),
+        );
         let args = vec![
             "graph".into(),
             "clear".into(),
             format!("--project-id={project_id}").into(),
             "--orphan-only".into(),
         ];
-        self.clear("graph clear", args, env, GRAPH_TIMEOUT)
+        self.clear("graph clear", args, &env, GRAPH_TIMEOUT)
     }
 
     fn vector_clear_orphan(&self, project_id: &str, env: &ProviderEnvironment) -> ClearOutcome {
@@ -380,6 +422,8 @@ pub struct SweepReport {
     pub revived: Vec<String>,
     /// Orphans cleared while a projection store is disabled: kept for a later pass.
     pub kept: Vec<String>,
+    /// Orphans whose cooperative graph budget ran out this pass.
+    pub deferred: BTreeSet<String>,
     /// Orphans whose launch, clear or purge failed: kept for a later pass.
     pub failed: Vec<String>,
     pub adopted: Vec<String>,
@@ -436,6 +480,7 @@ impl MaintenanceSweep {
         &self,
         ctx: &JobCtx,
         launch: Option<&dyn MaintenanceLaunch>,
+        index_timeout: Duration,
         report: &mut SweepReport,
     ) -> Result<SweepPass, MaintenanceError> {
         let (Some(launch), Some(commands)) = (launch, self.commands.as_deref()) else {
@@ -443,11 +488,12 @@ impl MaintenanceSweep {
             return Ok(SweepPass::default());
         };
         let stores = (self.stores)();
-        self.sweep_orphans(ctx, stores, launch, commands, report)?;
+        self.sweep_orphans(ctx, stores, launch, commands, index_timeout, report)?;
         Ok(SweepPass {
             stores,
             listing_pending: stores.graph,
             listed: Vec::new(),
+            index_timeout,
         })
     }
 
@@ -462,6 +508,7 @@ impl MaintenanceSweep {
         stores: ProjectionStores,
         launch: &dyn MaintenanceLaunch,
         commands: &dyn SweepCommands,
+        index_timeout: Duration,
         report: &mut SweepReport,
     ) -> Result<(), MaintenanceError> {
         if !stores.graph && !stores.embedding {
@@ -471,6 +518,9 @@ impl MaintenanceSweep {
         let (mut purged, mut failed) = (0_usize, 0_usize);
         for project_id in self.store.orphans()? {
             ctx.checkpoint().map_err(MaintenanceError::Interrupted)?;
+            if report.deferred.contains(&project_id) {
+                continue;
+            }
             let lease = match launch.open(&project_id, LAUNCH_TIMEOUT) {
                 Ok(lease) => lease,
                 Err(error) => {
@@ -491,7 +541,17 @@ impl MaintenanceSweep {
             };
             let mut outcome = ClearOutcome::Cleared;
             if stores.graph {
-                outcome = commands.graph_clear_orphan(&project_id, lease.env());
+                let now = SystemTime::now();
+                let available = index_timeout.min(GRAPH_TIMEOUT);
+                let available = lease.expires_at().map_or(available, |expires| {
+                    available.min(expires.duration_since(now).unwrap_or_default())
+                });
+                outcome = commands.graph_clear_orphan(
+                    &project_id,
+                    lease.env(),
+                    now + available / 2,
+                    now + available,
+                );
             }
             if stores.embedding && outcome == ClearOutcome::Cleared {
                 outcome = commands.vector_clear_orphan(&project_id, lease.env());
@@ -501,6 +561,13 @@ impl MaintenanceSweep {
             }
             match outcome {
                 ClearOutcome::Cleared => {}
+                ClearOutcome::Deferred => {
+                    log::debug!(
+                        "Orphaned code-index project {project_id} graph clear deferred for retry"
+                    );
+                    report.deferred.insert(project_id);
+                    continue;
+                }
                 ClearOutcome::NoLongerOrphaned => {
                     log::info!(
                         "Orphaned code-index project {project_id} came back alive; clear refused"
@@ -588,9 +655,14 @@ impl MaintenanceSweep {
         report: &mut SweepReport,
     ) -> Result<(), MaintenanceError> {
         match (launch, self.commands.as_deref()) {
-            (Some(launch), Some(commands)) => {
-                self.sweep_orphans(ctx, pass.stores, launch, commands, report)
-            }
+            (Some(launch), Some(commands)) => self.sweep_orphans(
+                ctx,
+                pass.stores,
+                launch,
+                commands,
+                pass.index_timeout,
+                report,
+            ),
             _ => Ok(()),
         }
     }
@@ -649,7 +721,14 @@ impl MaintenanceSweep {
             adopted.len()
         );
         report.adopted.extend(adopted);
-        self.sweep_orphans(ctx, pass.stores, launch, commands, report)
+        self.sweep_orphans(
+            ctx,
+            pass.stores,
+            launch,
+            commands,
+            pass.index_timeout,
+            report,
+        )
     }
 
     /// `_list_graph_projects_without_root` (maintenance.py:254-292): the first target whose
@@ -719,6 +798,7 @@ impl MaintenanceSweep {
 /// One pass's sweep state.
 #[derive(Debug, Default)]
 pub(super) struct SweepPass {
+    index_timeout: Duration,
     stores: ProjectionStores,
     /// The graph is still to be listed this pass.
     pub(super) listing_pending: bool,

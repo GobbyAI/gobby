@@ -3946,6 +3946,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "gobby-core",
  "hmac 0.13.0",
  "nix 0.29.0",
  "rand 0.8.6",

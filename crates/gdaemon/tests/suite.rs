@@ -415,6 +415,10 @@ mod native_ws_transport;
 #[path = "node_agents.rs"]
 mod node_agents;
 
+#[cfg(windows)]
+#[path = "node_support/launch_tests.rs"]
+mod windows_node_launch;
+
 #[path = "node_checkouts.rs"]
 mod node_checkouts;
 

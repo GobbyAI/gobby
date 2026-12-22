@@ -73,12 +73,18 @@ pub struct MaintenanceGrantIssuer {
 /// in. The directory goes when the value drops. Not `Debug`, so nothing prints the grant path
 /// alongside anything else by accident.
 pub struct IssuedMaintenance {
+    expires_at: i64,
     execution: Uuid,
     launch: ManagedLaunch,
     _dir: Option<tempfile::TempDir>,
 }
 
 impl IssuedMaintenance {
+    /// Expiry of the materialized grant, in Unix seconds.
+    pub fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
+
     /// The managed execution the principal is bound to.
     pub fn execution_id(&self) -> Uuid {
         self.execution
@@ -164,7 +170,8 @@ impl MaintenanceGrantIssuer {
             deadline,
         };
         match materialize(&request, issued) {
-            Ok(launch) => Ok(IssuedMaintenance {
+            Ok((launch, expires_at)) => Ok(IssuedMaintenance {
+                expires_at,
                 execution,
                 launch,
                 _dir: Some(dir),
@@ -317,7 +324,7 @@ fn grant_dir() -> Result<tempfile::TempDir, MaintenanceGrantError> {
 fn materialize(
     request: &LaunchSigning<'_>,
     issued: MaintenanceCredential,
-) -> Result<ManagedLaunch, MaintenanceGrantError> {
+) -> Result<(ManagedLaunch, i64), MaintenanceGrantError> {
     let valid_until = issued
         .credential
         .expires_at
@@ -374,6 +381,7 @@ fn materialize(
         home: &home,
         gobby_home: request.home,
     })
+    .map(|launch| (launch, grant.expires_at))
     .map_err(|_| MaintenanceGrantError::Launch)
 }
 
