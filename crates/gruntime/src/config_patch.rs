@@ -9,7 +9,9 @@ use axum::extract::{Extension, FromRequest, Request as HttpRequest, State};
 use axum::http::{Response, StatusCode, header::CONTENT_TYPE};
 use axum::response::IntoResponse;
 use gobby_core::admission::{Admission, Caller, json_media_type};
-use gobby_core::config::{ValuePolicy, decode_dynamic_segment, export_policy, public_policy};
+use gobby_core::config::{
+    ValuePolicy, decode_dynamic_segment, is_secret_reference_key, public_policy,
+};
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http};
 use gobby_core::family::{ConfigEpoch, ConfigEpochPublisher, FamilyContext};
 use gobby_core::grant::deployment_token;
@@ -538,18 +540,28 @@ fn invalid_value(
     message: &str,
     key: Option<&str>,
 ) -> Response<Body> {
-    let message =
-        if key.is_some_and(|key| matches!(export_policy(key), Some(ValuePolicy::Reference))) {
-            "Secret configuration value is invalid"
-        } else {
-            message
-        };
     json_response(
         StatusCode::UNPROCESSABLE_ENTITY,
-        json!({
-            "error": {"code": "validation_error", "message": message, "path": invalid_path(paths, key), "retryable": false}
-        }),
+        invalid_value_body(paths, message, key),
     )
+}
+
+/// Build the public config write validation error with reference diagnostics redacted.
+/// `paths` maps flat keys to their original request segments. Other keys are split on dots.
+pub fn invalid_value_body(
+    paths: &BTreeMap<String, Vec<String>>,
+    message: &str,
+    key: Option<&str>,
+) -> Value {
+    let key = key.filter(|key| !key.is_empty());
+    let message = if key.is_some_and(is_secret_reference_key) {
+        "Secret configuration value is invalid"
+    } else {
+        message
+    };
+    json!({
+        "error": {"code": "validation_error", "message": message, "path": invalid_path(paths, key), "retryable": false}
+    })
 }
 
 fn compare_refusal(
@@ -803,4 +815,35 @@ fn failure(class: DomainErrorClass, code: &str, message: &str) -> Response<Body>
         })
     });
     json_response(status, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use axum::{body::to_bytes, http::StatusCode};
+    use serde_json::{Value, json};
+
+    use super::invalid_value;
+
+    #[tokio::test]
+    async fn invalid_value_treats_empty_key_as_unspecified() {
+        let response = invalid_value(&BTreeMap::new(), "m", Some(""));
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("config validation response body");
+        let body: Value = serde_json::from_slice(&body).expect("config validation response JSON");
+        // The Python values service treats an empty error key as unspecified.
+        assert_eq!(
+            body,
+            json!({"error": {
+                "code": "validation_error",
+                "message": "m",
+                "path": ["values"],
+                "retryable": false,
+            }}),
+        );
+    }
 }
