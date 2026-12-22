@@ -147,10 +147,9 @@ fn refusal(error: &str) -> Value {
     json!({"success": false, "error": error})
 }
 
-fn outside(file_path: &str) -> Value {
-    refusal(&format!(
-        "Attachment path is outside the workspace: {file_path}"
-    ))
+/// The fixed refusal for a path outside every root: it echoes nothing of the caller's path.
+fn outside() -> Value {
+    refusal("Attachment path is outside the workspace")
 }
 
 /// A directory that answers nothing and records every lookup.
@@ -580,9 +579,9 @@ fn descriptors_match_python() -> Result<()> {
     Ok(())
 }
 
-/// The recorded missing path: the OSError text naming the caller's path cut at its first
-/// missing component (Python's own text for this absolute, symlink-free path),
-/// before any workspace lookup.
+/// The recorded missing path is refused before any workspace lookup with the OSError text
+/// alone. Python's recorded reply also names the caller's path cut at its first missing
+/// component; the native reply drops that echo (L11).
 #[tokio::test]
 async fn recorded_missing_path_answers_python_oserror() -> Result<()> {
     let recorded = case(MISSING_RECORDED)?;
@@ -594,16 +593,22 @@ async fn recorded_missing_path_answers_python_oserror() -> Result<()> {
             recorded["invocation"]["arguments"].clone(),
         )
         .await?;
-    assert_eq!(answer, recorded["response"]);
+    let fixed = "Invalid attachment path: [Errno 2] No such file or directory";
+    assert_eq!(answer, refusal(fixed));
+    assert!(
+        recorded["response"]["error"]
+            .as_str()
+            .is_some_and(|text| text.starts_with(fixed)),
+        "the recorded Python reply carries the same OSError text"
+    );
     assert!(offline.send.seen().is_empty());
     Ok(())
 }
 
 /// A path that is not a file, a missing one, a relative missing one (resolved against the
 /// working directory) and one through a dangling symlink are refused before any workspace
-/// lookup; no project answers the workspace refusal. Each OSError text names only the
-/// caller's own text cut at the failing component (D9): never the temp dir's real path, the
-/// working directory or a symlink's target.
+/// lookup; no project answers the workspace refusal. No refusal text echoes any path: not
+/// the caller's, the temp dir's real path, the working directory or a symlink's target.
 #[cfg(unix)]
 #[tokio::test]
 async fn paths_are_checked_before_the_workspace() -> Result<()> {
@@ -623,7 +628,7 @@ async fn paths_are_checked_before_the_workspace() -> Result<()> {
                 json!({"channel": "corpus-slack", "file_path": folder})
             )
             .await?,
-        refusal(&format!("Attachment path is not a file: {folder}"))
+        refusal("Attachment path is not a file")
     );
     let missing = text(&dir.path().join("missing/x.txt"));
     assert_eq!(
@@ -634,10 +639,7 @@ async fn paths_are_checked_before_the_workspace() -> Result<()> {
                 json!({"channel": "corpus-slack", "file_path": missing})
             )
             .await?,
-        refusal(&format!(
-            "Invalid attachment path: [Errno 2] No such file or directory: '{}/missing'",
-            text(dir.path())
-        ))
+        refusal("Invalid attachment path: [Errno 2] No such file or directory")
     );
     let relative = offline
         .call(
@@ -648,9 +650,7 @@ async fn paths_are_checked_before_the_workspace() -> Result<()> {
         .await?;
     assert_eq!(
         relative,
-        refusal(
-            "Invalid attachment path: [Errno 2] No such file or directory: 'corpus-missing-rel'"
-        )
+        refusal("Invalid attachment path: [Errno 2] No such file or directory")
     );
     let cwd = std::env::current_dir()?;
     let rendered = relative.to_string();
@@ -667,10 +667,7 @@ async fn paths_are_checked_before_the_workspace() -> Result<()> {
         .await?;
     assert_eq!(
         answer,
-        refusal(&format!(
-            "Invalid attachment path: [Errno 2] No such file or directory: '{}/dangling'",
-            text(dir.path())
-        ))
+        refusal("Invalid attachment path: [Errno 2] No such file or directory")
     );
     assert!(
         !answer.to_string().contains("synthetic-absent-target"),
@@ -958,15 +955,14 @@ async fn operator_refusals_and_inner_answers_match_python() -> Result<()> {
             json!({"channel": "corpus-telegram", "file_path": secret}),
         )
         .await?,
-        outside(&secret)
+        outside()
     );
-    // The operator tool names the path as Python's `str(Path(file_path))` spells it; the plain
-    // tool echoes it as given.
+    // However the caller spells the path, both tools answer the same fixed text.
     let folder = env.path("outside");
     let spelled = format!("{folder}//./secret.txt");
-    for (tool, session, channel, shown) in [
-        (OPERATOR, OPERATOR_SEAT, "corpus-telegram", &secret),
-        (SEND, SEAT, "corpus-slack", &spelled),
+    for (tool, session, channel) in [
+        (OPERATOR, OPERATOR_SEAT, "corpus-telegram"),
+        (SEND, SEAT, "corpus-slack"),
     ] {
         assert_eq!(
             env.call(
@@ -975,7 +971,7 @@ async fn operator_refusals_and_inner_answers_match_python() -> Result<()> {
                 json!({"channel": channel, "file_path": spelled}),
             )
             .await?,
-            outside(shown),
+            outside(),
             "{tool}"
         );
     }
@@ -986,7 +982,7 @@ async fn operator_refusals_and_inner_answers_match_python() -> Result<()> {
             json!({"channel": "corpus-telegram", "file_path": format!("{folder}/./")}),
         )
         .await?,
-        refusal(&format!("Attachment path is not a file: {folder}"))
+        refusal("Attachment path is not a file")
     );
     assert!(env.send.seen().is_empty());
     // The inner manager's ValueError keeps its error_type.
@@ -1078,7 +1074,7 @@ async fn registered_worktrees_are_roots() -> Result<()> {
                 json!({"channel": "corpus-slack", "file_path": file_path})
             )
             .await?,
-            outside(&file_path),
+            outside(),
             "{name}"
         );
     }
@@ -1101,7 +1097,7 @@ async fn registered_worktrees_are_roots() -> Result<()> {
             json!({"channel": "corpus-slack", "file_path": by_real})
         )
         .await?,
-        outside(&by_real)
+        outside()
     );
     assert_eq!(env.send.seen().len(), 3);
     Ok(())
@@ -1132,7 +1128,7 @@ async fn the_callers_agent_workspace_is_a_root() -> Result<()> {
             json!({"channel": "corpus-slack", "file_path": foreign})
         )
         .await?,
-        outside(&foreign)
+        outside()
     );
     let answer = env
         .call(
@@ -1150,7 +1146,7 @@ async fn the_callers_agent_workspace_is_a_root() -> Result<()> {
             json!({"channel": "corpus-slack", "file_path": workspace})
         )
         .await?,
-        outside(&workspace)
+        outside()
     );
     assert_eq!(
         env.call(
@@ -1159,16 +1155,16 @@ async fn the_callers_agent_workspace_is_a_root() -> Result<()> {
             json!({"channel": "corpus-slack", "file_path": workspace})
         )
         .await?,
-        outside(&workspace)
+        outside()
     );
     assert_eq!(env.send.seen().len(), 3);
     Ok(())
 }
 
-/// A file outside every root is refused, echoing only the caller's path; a symlink inside
-/// the checkout that escapes it is refused; a symlink outside that points into the checkout
-/// is admitted, sent as its target. A project with no checkout here answers the workspace
-/// refusal.
+/// A file outside every root is refused with a fixed text that echoes no path; a symlink
+/// inside the checkout that escapes it is refused; a symlink outside that points into the
+/// checkout is refused too, because admission follows no link. A project with no checkout
+/// here answers the workspace refusal.
 #[cfg(unix)]
 #[tokio::test]
 async fn containment_is_decided_on_the_resolved_path() -> Result<()> {
@@ -1181,7 +1177,7 @@ async fn containment_is_decided_on_the_resolved_path() -> Result<()> {
             json!({"channel": "corpus-slack", "file_path": secret}),
         )
         .await?;
-    assert_eq!(answer, outside(&secret));
+    assert_eq!(answer, outside());
     assert!(!answer.to_string().contains("checkout"), "{answer}");
 
     std::os::unix::fs::symlink(
@@ -1196,7 +1192,7 @@ async fn containment_is_decided_on_the_resolved_path() -> Result<()> {
             json!({"channel": "corpus-slack", "file_path": escape})
         )
         .await?,
-        outside(&escape)
+        outside()
     );
     assert!(env.send.seen().is_empty());
 
@@ -1204,18 +1200,16 @@ async fn containment_is_decided_on_the_resolved_path() -> Result<()> {
         env.base.join("checkout/.gobby/project.json"),
         env.base.join("outside/marker.json"),
     )?;
-    let answer = env
-        .call(
+    assert_eq!(
+        env.call(
             SEND,
             session_context(SEAT),
             json!({"channel": "corpus-slack", "file_path": env.path("outside/marker.json")}),
         )
-        .await?;
-    assert!(answer.get("success").is_none(), "{answer}");
-    assert_eq!(
-        env.send.only().map(|seen| seen.request.file),
-        Some(env.real("checkout/.gobby/project.json")?)
+        .await?,
+        outside()
     );
+    assert!(env.send.seen().is_empty());
 
     let elsewhere = ToolContext {
         project_id: Some(OTHER_PROJECT.to_owned()),
@@ -1233,10 +1227,10 @@ async fn containment_is_decided_on_the_resolved_path() -> Result<()> {
     Ok(())
 }
 
-/// A relative path resolves against the process's working directory, as Python's
-/// `Path.absolute()` does in the daemon.
+/// A relative path that climbs with `..` is refused before any resolution, even when it
+/// would land inside the checkout, and echoes no path.
 #[tokio::test]
-async fn a_relative_path_resolves_against_the_working_directory() -> Result<()> {
+async fn a_relative_parent_path_is_refused() -> Result<()> {
     let env = Env::open().await?;
     let cwd = canonical(&std::env::current_dir()?)?;
     let target = env.real("checkout/.gobby/project.json")?;
@@ -1249,15 +1243,16 @@ async fn a_relative_path_resolves_against_the_working_directory() -> Result<()> 
         relative.push("..");
     }
     relative.push(target.strip_prefix("/").unwrap_or(&target));
-    let answer = env
-        .call(
+    assert_eq!(
+        env.call(
             SEND,
             session_context(SEAT),
             json!({"channel": "corpus-slack", "file_path": text(&relative)}),
         )
-        .await?;
-    assert!(answer.get("success").is_none(), "{answer}");
-    assert_eq!(env.send.only().map(|seen| seen.request.file), Some(target));
+        .await?,
+        refusal("Attachment path is not a file")
+    );
+    assert!(env.send.seen().is_empty());
     Ok(())
 }
 
