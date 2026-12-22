@@ -1,12 +1,10 @@
-//! The backend child process: its spawn, stderr capture and process-group signalling, and the
-//! supervisor's reporting wait on the lease lock.
+//! The backend child process: spawn, stderr capture and process-group signalling.
 
 use super::{
     BackendConfig,
     group_exit::{self, GROUP_EXIT_WAIT, end_group_blocking, end_group_then_reap},
     spawn::{SPAWN_DEADLINE, seal_inherited_descriptors, seal_plan, spawn_bounded},
 };
-use crate::lease::{NamedGuard, NamedLock};
 use crate::lifecycle::{
     worker_channel::{
         WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_FENCING_EPOCH_ENV,
@@ -14,7 +12,7 @@ use crate::lifecycle::{
     },
     worker_handshake::{GenerationSource, WorkerSession},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use gobby_terminals::write_api::TokenLease;
@@ -616,34 +614,4 @@ fn forward_line(line: &mut Vec<u8>) {
         crate::logging::raw_stderr(&text);
     }
     line.clear();
-}
-
-/// Takes `lock` for the supervisor. While another task holds it, reports through `reporter` at
-/// each `interval`, and gives up once `limit` has passed, naming the holder.
-pub(super) async fn lock_reporting<'a, T>(
-    lock: &'a NamedLock<T>,
-    interval: Duration,
-    limit: Duration,
-    reporter: &(dyn Fn(&str) + Send + Sync),
-) -> Result<NamedGuard<'a, T>> {
-    let started = Instant::now();
-    loop {
-        let remaining = limit.saturating_sub(started.elapsed());
-        if let Ok(guard) =
-            timeout(interval.min(remaining), lock.lock_as("backend supervisor")).await
-        {
-            return Ok(guard);
-        }
-        // The attempt that ran out the remaining budget is the last one.
-        if remaining <= interval {
-            bail!(
-                "backend supervisor gave up after {limit:?} waiting on the lease lock, held by {}",
-                lock.holder()
-            );
-        }
-        reporter(&format!(
-            "backend supervisor waiting on the lease lock held by {}",
-            lock.holder()
-        ));
-    }
 }

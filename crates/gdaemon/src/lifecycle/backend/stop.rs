@@ -15,11 +15,9 @@
 //! is busy. It runs W2 and W3 from SIGTERM, releases after the reap, and leaves W5 to the
 //! supervise loop's exit path.
 
-use std::future::Future;
-use std::os::unix::process::ExitStatusExt as _;
-use std::pin::Pin;
-use std::process::ExitStatus;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::{future::Future, os::unix::process::ExitStatusExt as _, pin::Pin, process::ExitStatus};
 use std::{io, path::Path, sync::Arc};
 
 use anyhow::Result;
@@ -27,7 +25,10 @@ use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::{BackendChild, BackendStatus, BackendSupervisor, Pulse, SupervisorExit};
+#[cfg(unix)]
+use super::{BackendChild, BackendStatus};
+use super::{BackendSupervisor, SupervisorExit, monitor::Pulse};
+#[cfg(unix)]
 use crate::admin_lifecycle::handlers::RestartTicket;
 use crate::admin_lifecycle::ports::{HandoffGuard, Notice, NoticePort};
 use crate::lifecycle::shutdown_intent::{
@@ -38,7 +39,9 @@ use crate::lifecycle::stop::budget::{MARKER_IO, NOTICE, StopBudget, T3_GUARD};
 use crate::lifecycle::stop::control::{
     CommittedStop, MarkerSpec, StopIntent, StopRequest, StopRequests,
 };
+#[cfg(unix)]
 use crate::lifecycle::stop::phase;
+#[cfg(unix)]
 use crate::lifecycle::worker_exchange::ExchangeDriver;
 use crate::startup::progress::shared;
 
@@ -79,6 +82,7 @@ impl MarkerPublish for FsMarkerPublish {
 }
 
 /// How a committed stop ends the attached generation.
+#[cfg(unix)]
 pub(super) enum StopEnd {
     /// The supervisor exits.
     Exit(SupervisorExit),
@@ -87,6 +91,7 @@ pub(super) enum StopEnd {
 }
 
 /// How a current Retire ends the attached generation.
+#[cfg(unix)]
 pub(super) enum RetireEnd {
     /// The Retire's drain reaped the worker; the exit path reads the marker as after any exit,
     /// and warns when the one it applies was written after the SIGTERM at `sigterm_wall`.
@@ -122,7 +127,7 @@ impl BackendSupervisor {
     }
 
     /// The supervisor whose W2 SIGTERM fails with `errno`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_failing_sigterm(mut self, errno: i32) -> Self {
         self.sigterm_error = Some(errno);
         self
@@ -131,7 +136,7 @@ impl BackendSupervisor {
     /// The supervisor whose stops wait `wait` for the worker after SIGTERM, in place of
     /// `budget::WORKER_WAIT`, so a test can run the deadline in real time. It replaces the stop
     /// control, so it comes before any `stop_control` call.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_worker_wait(mut self, wait: Duration) -> Self {
         let (stop, requests) = crate::lifecycle::stop::control::StopControl::waiting(wait);
         self.stop = stop;
@@ -140,6 +145,7 @@ impl BackendSupervisor {
     }
 
     /// Runs the committed `stop` against the attached worker, W0 to W5.
+    #[cfg(unix)]
     pub(super) async fn stop_worker(
         &self,
         stop: CommittedStop,
@@ -362,6 +368,7 @@ impl BackendSupervisor {
     }
 
     /// W2's SIGTERM to the worker's group, or a test's injected failure.
+    #[cfg(unix)]
     fn sigterm(&self, backend: &mut BackendChild) -> io::Result<bool> {
         #[cfg(test)]
         if let Some(errno) = self.sigterm_error {
@@ -370,6 +377,7 @@ impl BackendSupervisor {
         backend.signal_owned_group(libc::SIGTERM)
     }
 
+    #[cfg(unix)]
     pub(super) async fn drain_after_lease_loss(
         &self,
         backend: &mut BackendChild,
@@ -386,6 +394,7 @@ impl BackendSupervisor {
     }
 
     /// A lost lease or aborted start has no stop request or marker to apply.
+    #[cfg(unix)]
     pub(super) async fn drain_uncommitted_worker(
         &self,
         backend: &mut BackendChild,
@@ -412,12 +421,14 @@ impl BackendSupervisor {
     }
 
     /// Closes admission for the exited worker and returns its recovery row to pending.
+    #[cfg(unix)]
     fn close_admission_at_exit(&self) {
         if let Some(driver) = self.recovery_driver() {
             driver.note_child_exited(&**shared());
         }
     }
 
+    #[cfg(unix)]
     fn report_drain(&self, outcome: DrainOutcome) {
         tracing::debug!(target: "gobby.daemon", in_flight = ?outcome.in_flight, "worker stop drain complete");
         #[cfg(test)]
@@ -447,6 +458,7 @@ impl BackendSupervisor {
     /// A current Retire's drain through the stop reservation (P9.3): SIGTERM at once, the kill
     /// at the worker deadline, and the release after the reap. A stop that holds the
     /// reservation ends the worker through its own driver instead.
+    #[cfg(unix)]
     pub(super) async fn retire_worker(
         &self,
         requests: &mut StopRequests,
@@ -589,15 +601,18 @@ fn wall_seconds() -> Result<f64> {
 }
 
 /// A startup exchange retains its transport while the supervisor drains the worker.
+#[cfg(unix)]
 pub(super) type InFlight<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(unix)]
 pub(super) enum FlightDisposition {
     Moved,
     None,
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(unix)]
 pub(super) struct DrainOutcome {
     pub(super) status: ExitStatus,
     pub(super) in_flight: FlightDisposition,
@@ -606,6 +621,7 @@ pub(super) struct DrainOutcome {
 
 /// W2's SIGTERM: whether it reached the worker's group, and when it was sent.
 #[derive(Clone, Copy)]
+#[cfg(unix)]
 struct Sigterm {
     signalled: bool,
     at: Instant,
@@ -614,6 +630,7 @@ struct Sigterm {
 /// Keep the fenced transport open through the leader's shutdown and reap. An attached exchange
 /// driver runs throughout and joins by `reap_end`. Startup polling ends when the drain reaps it.
 /// `on_exit` runs as [`end_worker`] says.
+#[cfg(unix)]
 async fn drain_from_sigterm(
     backend: &mut BackendChild,
     exchange: Option<ExchangeDriver>,
@@ -669,6 +686,7 @@ async fn drain_from_sigterm(
 /// alive at the deadline is killed with its group at once. `terminated` is sent once the wait
 /// ends. `on_exit` runs at a leader's observed exit, before the group wait, or after the reap of
 /// a leader killed at the deadline.
+#[cfg(unix)]
 pub(super) async fn end_worker(
     backend: &mut BackendChild,
     signalled: bool,
@@ -699,6 +717,7 @@ pub(super) async fn end_worker(
 /// W5's outcome. An HTTP stop follows its committed intent; a signal stop follows the marker
 /// read at exit, where a restart marker stops too (J13a). A restart finishes its generation, so
 /// admission reopens for the next one.
+#[cfg(unix)]
 fn stop_end(
     request: &StopRequest,
     read: Option<Intent>,

@@ -568,6 +568,9 @@ mod startup_identity;
 #[cfg(unix)]
 mod startup_no_worker;
 
+#[cfg(windows)]
+mod windows_native_start;
+
 #[path = "startup_progress_row.rs"]
 #[cfg(unix)]
 mod startup_progress_row;

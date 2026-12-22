@@ -22,7 +22,7 @@ pub mod request_path;
 pub mod routes;
 pub mod sessions;
 pub mod surfaces;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod terminal_api;
 pub mod tls;
 pub mod waivers;
@@ -40,7 +40,7 @@ use axum::body::Body;
 use axum::http::header::{CONNECTION, HeaderName, HeaderValue, ORIGIN, UPGRADE};
 use axum::http::{HeaderMap, Request, Response, StatusCode};
 use gobby_core::family::FamilyContext;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use gobby_projects::files_owner::AttachmentRoute;
 
 use health::BackendState;
@@ -54,7 +54,7 @@ use crate::websocket::transport::NativeWs;
 #[derive(Clone)]
 pub struct FrontDoorState {
     pub native: crate::nodes::NativeRoutes,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub runtime: Option<Arc<crate::state::RuntimeState>>,
     pub admission: Option<worker_admission::AdmissionHandle>,
     pub target: SocketAddr,
@@ -92,7 +92,7 @@ impl FrontDoorState {
     ) -> Self {
         Self {
             native: crate::nodes::NativeRoutes::default(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             runtime: None,
             admission: None,
             target,
@@ -177,13 +177,13 @@ impl FrontDoorState {
     /// The supervisor's current wait reason for the backend, reported beside its state when
     /// the supervisor is waiting. Read from the runtime so the listener state stays small.
     pub fn backend_wait(&self) -> Option<String> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.runtime
                 .as_ref()
                 .and_then(|runtime| runtime.backend_wait.borrow().clone())
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             None
         }
@@ -215,7 +215,7 @@ enum Door {
         state: Arc<FrontDoorState>,
         table: Arc<RouteTable>,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Node {
         node: Arc<crate::state::NodeServices>,
         ws_listener: bool,
@@ -232,7 +232,7 @@ impl FrontDoor {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn node(node: Arc<crate::state::NodeServices>, ws_listener: bool) -> Self {
         Self {
             door: Door::Node { node, ws_listener },
@@ -255,7 +255,7 @@ impl FrontDoor {
         }
         let (backend_state, table) = match &self.door {
             Door::Backend { state, table } => (&**state, table),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Door::Node { node, ws_listener } => {
                 // The node's own arms read the decoded path; the relay keeps the raw one.
                 let decoded = request_path::DecodedPath::decode(request.uri().path());

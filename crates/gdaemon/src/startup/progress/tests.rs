@@ -347,6 +347,7 @@ fn public_step_names_are_the_hub_step_init_phases_recovery_records_then_reported
         ],
         "a name enters the public set only by a reviewed edit of this list"
     );
+    #[cfg(unix)]
     assert!(
         crate::lifecycle::services::REPORTED_SUBSYSTEMS
             .iter()
