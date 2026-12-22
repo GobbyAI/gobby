@@ -458,6 +458,9 @@ mod node_terminate_run;
 #[path = "node_terminate_verdict.rs"]
 mod node_terminate_verdict;
 
+#[path = "node_workspace_bind.rs"]
+mod node_workspace_bind;
+
 #[path = "nodes.rs"]
 mod nodes;
 
