@@ -273,7 +273,7 @@ jobs:
         run: |
           docker run --detach \
             --name gobby-postgres-ci \
-            --publish 15432:5432 \
+            --publish 127.0.0.1:15432:5432 \
             --env POSTGRES_DB=gobby \
             --env POSTGRES_USER=gobby \
             --env POSTGRES_PASSWORD=gobby_dev \
@@ -308,14 +308,27 @@ jobs:
           docker exec gobby-postgres-ci psql -U gobby -d gobby_gcode_test \
             -c "CREATE EXTENSION IF NOT EXISTS pg_search"
           docker exec gobby-postgres-ci psql -U gobby -d gobby -c "CREATE DATABASE gobby_pool_test"
+          # The isolated test-hub identity the gobby-test-support hub guard requires
+          # (user and database gobby_test). Mirrors docker-compose.test.yml, where
+          # gobby_test is the bootstrap superuser.
+          docker exec gobby-postgres-ci psql -U gobby -d gobby \
+            -c "CREATE ROLE gobby_test LOGIN SUPERUSER PASSWORD 'gobby_test'"
+          docker exec gobby-postgres-ci psql -U gobby -d gobby \
+            -c "CREATE DATABASE gobby_test OWNER gobby_test"
           mkdir -p "$GOBBY_HOME"
           uuidgen | tr '[:upper:]' '[:lower:]' > "$GOBBY_HOME/machine_id"
 
-      - name: Test gcore schema authority and catalog freshness
+      - name: Test gcore schema authority
         run: |
           cargo test -p gobby-core --features postgres --lib schema:: -- --test-threads=1
           cargo test -p gobby-core --features postgres --test schema_contract -- --test-threads=1
-          cargo test -p gobby-core --features postgres --test catalog_manifest_freshness -- --test-threads=1
+
+      # The freshness test reads only DATABASE_URL, through the hub guard, and
+      # never skips: it needs the isolated test-hub identity created above.
+      - name: Test gcore catalog freshness
+        env:
+          DATABASE_URL: postgresql://gobby_test:gobby_test@127.0.0.1:15432/gobby_test
+        run: cargo test -p gobby-core --features postgres --test catalog_manifest_freshness -- --test-threads=1
 
       # Runs after the schema tests, whose baseline apply creates the
       # cluster-wide gobby_daemon_runtime role; the pool tests refuse a
