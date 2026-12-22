@@ -9957,6 +9957,22 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
   - (b) Named difference, CLI start over its own expired row: "Python expires an earlier live session on the same pane, tty or CLI process (`expire_stale_terminal_sessions_for_context`) and then takes the pane on the retry. Native expires no such session; while that session's CLI runs it keeps the pane, and the new start stays unbound. When the terminal proof is refused, native clears the row's stored terminal id and releases its pane only if the pane is bound to the row and the row's stored pid and birth are the starting CLI's own. For a new CLI process, a pane not bound to the row, or no usable proof, native leaves both as they are. Python removes the stored id in each case and releases the pane if the row still holds it. The start is not blocked and its rules run."
   - (c) Limit, the same as Python's: the start writes no `sessions.updated_at`, `message_count` or `transcript_path` on the accepted row. The one exception is that the refused-proof branch's `clear_context` sets `updated_at`. So `prune_empty` (gsessions `jobs.rs:286`) can delete the row while its CLI lives. That needs more than 1 h since the row's last update, nothing referencing the row, and no transcript or messages recorded. The effect is an unbind (`terminals_session_id_fkey` ON DELETE SET NULL); nothing is killed or typed. Python's `prune_empty_sessions` (`storage/session_lifecycle.py:526`) uses the same criteria on the same untouched row. Tf, confirmed by 23402 `f32e5091`: nothing that acts on a live pane bound to an expired row kills it or types into it.
 
+- **HOOK-3: the W1 marker write flushes with plain fsync and skips Python's unsupported directory-flush errnos (#27075, pair RED 5441 `45759b114ec829fbd751c7e922b76eb183853508` / GREEN 5442; lead rulings ec859b9b, 72e5a7ee and 57ec4181).**
+  - **Change.** `publish_intent` (`crates/gdaemon/src/lifecycle/shutdown_intent.rs`) used to flush each staged marker file and the home directory with std `File::sync_all`. On macOS that call is `F_FULLFSYNC`, a full drive-cache flush, which made three of them inside the 400 ms `MARKER_IO`. It now uses `rustix::fs::fsync`, the plain `fsync(2)` that Python's `os.fsync` calls (`src/gobby/shutdown_intent.py:177`, `:214`).
+    - The home's flush after both renames moved into `sync_home`.
+    - `sync_home` skips Python's `unsupported_errors` (EACCES, EBADF, EINVAL, ENOTSUP, EPERM; `shutdown_intent.py:198-204`) from either the directory open or the flush, through the private `dir_sync_unsupported`. Any other errno still propagates.
+    - A staged-file flush error is never skipped.
+  - **Unchanged:** the order (file flushes before the renames, the directory flush after them), the slot and claim protocol, the 0600 mode, `MARKER_IO` and every downstream deadline.
+  - **Accepted durability trade.** A macOS power loss can now leave a marker empty, zero-filled or truncated, the same as Python's writer. A damaged marker confers nothing beyond an absent one:
+    - Rust `IntentMarker::fresh` returns `None` for it (`shutdown_intent.rs:170-176`). Non-UTF-8 bytes give `None` with no error and no log.
+    - Python's `read_shutdown_intent` returns its no-marker default (`shutdown_intent.py:222-282`).
+  - **Difference, the flush count:** Python flushes the directory after each marker's replace. Rust flushes it once, after both renames, and that one flush covers both entries.
+  - **Named limit (lead 57ec4181).** Python's `write_shutdown_intent` (`shutdown_intent.py:113-143`) has no deadline, and every caller runs it synchronously. Native bounds the same write with `MARKER_IO`, its own stop budget. If the home's flush after the renames outlasts that bound, `write_marker` logs "stop marker not written: the write missed its 400ms bound" although both markers are already visible (`crates/gdaemon/src/lifecycle/backend/stop.rs:555-561`). There is nothing to port.
+  - **Tests** (`shutdown_intent/publish_tests.rs`):
+    - `marker_writer_flushes_with_plain_fsync`, a source pin bounded by exact anchors
+    - `home_the_sync_cannot_open_still_publishes`, which uses a 0o300 home and runs as non-root only
+    - `home_flush_skips_exactly_pythons_unsupported_errnos`
+
 <!-- gport:end found:HOOK-3 -->
 
 ### PIPE-1

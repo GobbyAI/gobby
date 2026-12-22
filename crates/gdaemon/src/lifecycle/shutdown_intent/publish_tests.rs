@@ -333,3 +333,29 @@ fn home_the_sync_cannot_open_still_publishes() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// The home's flush skips exactly Python's unsupported errnos
+/// (src/gobby/shutdown_intent.py:198-204) and propagates any other.
+#[cfg(unix)]
+#[test]
+fn home_flush_skips_exactly_pythons_unsupported_errnos() {
+    use rustix::io::Errno;
+    for errno in [
+        Errno::ACCESS,
+        Errno::BADF,
+        Errno::INVAL,
+        Errno::NOTSUP,
+        Errno::PERM,
+    ] {
+        assert!(
+            dir_sync_unsupported(&io::Error::from(errno)),
+            "{errno:?} skips the home's flush, as in Python"
+        );
+    }
+    for errno in [Errno::IO, Errno::NOSPC] {
+        assert!(
+            !dir_sync_unsupported(&io::Error::from(errno)),
+            "{errno:?} propagates"
+        );
+    }
+}

@@ -371,7 +371,8 @@ const ACTIVE_MARKER: &str = "shutdown_intent_active.json";
 const SOURCE_MARKER: &str = "shutdown_source.json";
 
 /// One staged `.<name>.<uuid>.tmp` sibling. Dropped, it removes the temp; after its rename the
-/// removal finds nothing.
+/// removal finds nothing. Its bytes are flushed with plain fsync, as Python's `os.fsync` does
+/// (src/gobby/shutdown_intent.py:177), not with a full drive-cache flush.
 struct Staged(PathBuf);
 
 impl Staged {
@@ -387,7 +388,7 @@ impl Staged {
         #[cfg(unix)]
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        rustix::fs::fsync(&file)?;
         Ok(staged)
     }
 }
@@ -469,8 +470,45 @@ pub fn publish_intent(
     }
     drop(staged);
     #[cfg(unix)]
-    std::fs::File::open(home)?.sync_all()?;
+    sync_home(home)?;
     Ok(Published::Renamed)
+}
+
+/// Flushes the home after both renames with plain fsync, as Python's `_fsync_parent_directory`
+/// does (src/gobby/shutdown_intent.py:194-218). An errno it counts as unsupported, from the open
+/// or from the flush, skips the flush: both markers are already in place.
+#[cfg(unix)]
+fn sync_home(home: &Path) -> io::Result<()> {
+    let tolerate = |error: io::Error| {
+        if dir_sync_unsupported(&error) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    };
+    let dir = match std::fs::File::open(home) {
+        Ok(dir) => dir,
+        Err(error) => return tolerate(error),
+    };
+    rustix::fs::fsync(&dir)
+        .map_err(io::Error::from)
+        .or_else(tolerate)
+}
+
+/// Python's `unsupported_errors` for a directory flush (src/gobby/shutdown_intent.py:198-204):
+/// EACCES, EBADF, EINVAL, ENOTSUP and EPERM. Only the home's flush reads it.
+#[cfg(unix)]
+fn dir_sync_unsupported(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    [
+        Errno::ACCESS,
+        Errno::BADF,
+        Errno::INVAL,
+        Errno::NOTSUP,
+        Errno::PERM,
+    ]
+    .iter()
+    .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
 }
 
 #[cfg(test)]
