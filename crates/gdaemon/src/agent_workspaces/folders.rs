@@ -412,9 +412,49 @@ pub(crate) fn bind_node_folder(home: &Path, request: FolderBinding<'_>) -> Folde
         if !canonical.starts_with(&root) || canonical == root || !fs.directory_exists(&path)? {
             return Err(Unavailable);
         }
+        #[cfg(windows)]
+        let canonical = windows_wire_path(&canonical, &root)?;
         Ok(canonical)
     })();
     result.map_err(|error| error.after_possible_change(changed.get()))
+}
+
+#[cfg(windows)]
+fn strip_windows_wire_prefix(canonical: &Path) -> FolderResult<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+
+    let mut components = canonical.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Err(Unavailable);
+    };
+    let mut plain = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut plain = OsString::from(r"\\");
+            plain.push(server);
+            plain.push(r"\");
+            plain.push(share);
+            plain
+        }
+        _ => return Err(Unavailable),
+    };
+    if components.next() != Some(Component::RootDir) {
+        return Err(Unavailable);
+    }
+    plain.push(r"\");
+    plain.push(components.as_path().as_os_str());
+    Ok(PathBuf::from(plain))
+}
+
+#[cfg(windows)]
+fn windows_wire_path(canonical: &Path, root: &Path) -> FolderResult<PathBuf> {
+    let plain = strip_windows_wire_prefix(canonical)?;
+    let checked = plain.canonicalize().map_err(|_| Unavailable)?;
+    if checked != canonical || checked == root || !checked.starts_with(root) {
+        return Err(Unavailable);
+    }
+    Ok(plain)
 }
 
 fn refused_component(error: FilesHomeError) -> bool {
@@ -694,6 +734,44 @@ pub(super) fn within(path: &Path, parent: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::FolderRefusal;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_wire_path_prefix_mapping() {
+        use std::path::Path;
+
+        use super::{strip_windows_wire_prefix, windows_wire_path};
+
+        for (canonical, plain) in [
+            (r"\\?\C:\root\folder", r"C:\root\folder"),
+            (
+                r"\\?\UNC\server\share\root\folder",
+                r"\\server\share\root\folder",
+            ),
+        ] {
+            assert_eq!(
+                strip_windows_wire_prefix(Path::new(canonical)).unwrap(),
+                Path::new(plain)
+            );
+        }
+        for unsupported in [r"\\?\Volume{fixture}\root", r"\\.\C:\root", r"C:\root"] {
+            assert!(strip_windows_wire_prefix(Path::new(unsupported)).is_err());
+        }
+
+        let temp = tempfile::tempdir().expect("temporary workspace");
+        let root = temp
+            .path()
+            .canonicalize()
+            .expect("canonical workspace root");
+        let child = root.join("child");
+        std::fs::create_dir(&child).expect("workspace child");
+        let canonical = child.canonicalize().expect("canonical workspace child");
+        let plain = windows_wire_path(&canonical, &root).expect("verified wire path");
+        assert_eq!(plain.canonicalize().unwrap(), canonical);
+        assert!(windows_wire_path(&root, &root).is_err());
+        assert!(windows_wire_path(&canonical, &root.join("elsewhere")).is_err());
+        assert!(windows_wire_path(&root.join("missing"), &root).is_err());
+    }
 
     #[test]
     fn stale_refusal_after_possible_write_reports_partial_effect() {

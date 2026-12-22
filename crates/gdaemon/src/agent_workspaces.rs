@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::front_door::admission::agent::LIVE_SESSION_STATUSES;
 
 pub(crate) mod folders;
+pub mod routed;
 
 use folders::{
     FolderBinding, bind_folder, canonical_path, checked_absolute_path, checked_workspace_path,
@@ -68,7 +69,15 @@ impl AgentWorkspaceBinding {
         if request.persistent {
             let current = project_dir.join(definition).join("current");
             let current_text = current.to_str().ok_or_else(unavailable)?;
-            lock_persistent(tx, request, project_id, definition, current_text).await?;
+            lock_persistent(
+                tx,
+                request,
+                project_id,
+                definition,
+                Some(current_text),
+                None,
+            )
+            .await?;
         }
         // Keep the folder operation on the caller's task while its lock is held.
         bind_folder(
@@ -170,7 +179,8 @@ async fn lock_persistent(
     request: &DefinitionBindingRequest,
     project_id: Uuid,
     definition: &str,
-    current: &str,
+    current: Option<&str>,
+    machine: Option<Uuid>,
 ) -> Result<(), WorkspaceUnavailable> {
     let session_id = Uuid::parse_str(&request.session_id).map_err(|_| unavailable())?;
     let lock = format!("persistent-workspace:{project_id}:{definition}");
@@ -181,6 +191,7 @@ async fn lock_persistent(
         .query_opt(
             "SELECT 1 FROM sessions s JOIN session_variables v ON v.session_id = s.id \
              WHERE s.project_id = $1 AND s.id <> $2 AND s.status = ANY($3) \
+             AND ($6::uuid IS NULL OR s.machine_id = $6) \
              AND v.variables ->> '_agent_workspace_dir' IS NOT NULL \
              AND (v.variables ->> '_agent_type' = $4 \
                   OR v.variables ->> '_agent_workspace_dir' = $5) LIMIT 1",
@@ -190,6 +201,7 @@ async fn lock_persistent(
                 &&LIVE_SESSION_STATUSES[..],
                 &definition,
                 &current,
+                &machine,
             ],
         )
         .await
