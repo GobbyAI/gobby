@@ -31,6 +31,7 @@ use super::policy::{
     adapter_execution, rule_pass_with_commands,
 };
 use super::proxy_hooks::native_proxy_hooks;
+use crate::codex_thread_credential::ThreadCredentialDoor;
 use crate::hook_flip_lifecycle::HookFlipLifecycle;
 use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
@@ -158,6 +159,8 @@ pub async fn hook_extensions_with_watchdog(
     extensions.insert(session_codex_observations(user_home));
     extensions.insert(claude_projects_root(user_home));
     extensions.insert(crate::cwd_marker_checkouts::extension(Arc::clone(&pool), &home).await);
+    extensions
+        .insert(ThreadCredentialDoor::new(Arc::clone(&pool), hub.to_string(), home.clone()).port());
     let commands = watchdog.map(|watchdog| {
         command_host(
             Arc::clone(&pool),

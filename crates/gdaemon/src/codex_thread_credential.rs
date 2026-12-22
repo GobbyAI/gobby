@@ -14,7 +14,7 @@ use gobby_core::{
         self, Admission, Caller, PeerClaimant, VerifiedCredentialIssuer, VerifiedSocketPeer,
         verified_credential_issuer, verified_socket_peer,
     },
-    capability_signing_key::CapabilitySigningKey,
+    capability_signing_key::{CapabilitySigningKey, read_capability_signing_key},
     capability_token::{AGENT_TOKEN_VERSION, SESSION_TOKEN_KIND},
     postgres_pool::Pool,
     process_identity::recorded_process_is_alive,
@@ -28,7 +28,10 @@ use gobby_ingress::sessions::{
     coordinator::StartupKey,
     credential_settlement::CredentialSettlement,
 };
-use gobby_ingress::{ExchangeThreadCredential, ThreadCredentialExchange};
+use gobby_ingress::{
+    ExchangeThreadCredential, ThreadCredentialExchange,
+    thread_credential::THREAD_CREDENTIAL_PATH as CODEX_THREAD_CREDENTIAL_PATH,
+};
 use gobby_workflows::event::SessionSource;
 use hmac::{Hmac, Mac as _};
 use serde::Serialize;
@@ -37,15 +40,16 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::{
+    auth_family::body::AUTH_JSON_BODY_LIMIT,
     codex_thread_hosts::{ThreadHost, ThreadHosts},
     front_door::admission::agent::{AGENT_RUN_HEADER, LIVE_SESSION_STATUSES},
     hook_cli_claim_store::HookCliClaimStore,
 };
 
-pub const CODEX_THREAD_CREDENTIAL_PATH: &str = "/api/hooks/codex-thread-credential";
 const TOKEN_LIFETIME_SECONDS: i64 = 24 * 60 * 60;
 
-/// Handle the exchange after front-door admission. No router mounts this handler.
+/// Handle the exchange after front-door admission. The hooks family mounts it through
+/// [`ThreadCredentialDoor`].
 pub async fn exchange(
     pool: &Pool,
     hub_machine: &str,
@@ -91,9 +95,15 @@ impl ThreadCredentialDoor {
 
 impl ExchangeThreadCredential for ThreadCredentialDoor {
     fn exchange(&self, request: Request<Body>) -> BoxFut<'_, Response> {
-        // RED 5371 stub: no signing key is read from `home` yet, so every request is refused.
-        let _ = &self.home;
-        Box::pin(exchange(&self.pool, &self.hub, None, request))
+        Box::pin(async move {
+            // Read per request, so a rotated key takes effect without a restart.
+            let home = self.home.clone();
+            let key = tokio::task::spawn_blocking(move || read_capability_signing_key(&home).ok())
+                .await
+                .ok()
+                .flatten();
+            exchange(&self.pool, &self.hub, key.as_ref(), request).await
+        })
     }
 }
 
@@ -126,7 +136,7 @@ async fn exchange_bound(
     {
         return Ok(None);
     }
-    let body: Value = serde_json::from_slice(&to_bytes(body, usize::MAX).await?)?;
+    let body: Value = serde_json::from_slice(&to_bytes(body, AUTH_JSON_BODY_LIMIT).await?)?;
     let Some(thread_id) = body
         .get("thread_id")
         .and_then(Value::as_str)

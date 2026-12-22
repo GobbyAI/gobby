@@ -11,6 +11,7 @@ use gobby_daemon::front_door::hook_execution::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, DroidSessionsRoot,
     GrokSessionsRoot, ReceiptStore, RulePass,
 };
+use gobby_ingress::ThreadCredentialExchange;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use serde_json::{Value, json};
 
@@ -118,6 +119,10 @@ fn composition_binds_the_door_owners_and_leaves_the_rest_absent() {
             (
                 "CwdMarkerCheckouts",
                 context.extension::<CwdMarkerCheckouts>().is_some(),
+            ),
+            (
+                "ThreadCredentialExchange",
+                context.extension::<ThreadCredentialExchange>().is_some(),
             ),
         ];
         let missing: Vec<_> = present
