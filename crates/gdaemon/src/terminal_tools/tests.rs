@@ -27,6 +27,8 @@ use crate::lifecycle::worker_ops::tests::{Answer, rig};
 use crate::mcp::caller_sessions::HubCallerSessions;
 use crate::mcp::intercept::CallerSessions;
 
+#[path = "capture_scope.rs"]
+mod capture_scope;
 #[cfg(unix)]
 #[path = "replay.rs"]
 mod replay;
