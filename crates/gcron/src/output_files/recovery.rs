@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use super::OutputFiles;
 
+#[cfg(all(test, unix))]
+#[path = "recovery/tests.rs"]
+mod tests;
+
 const ORPHAN_PAGE_LIMIT: NonZeroUsize = NonZeroUsize::new(500).expect("positive page limit");
 
 pub(crate) struct OutputReceipt {
