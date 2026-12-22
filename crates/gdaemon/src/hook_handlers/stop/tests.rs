@@ -368,15 +368,10 @@ delivery_case!(
     recorded_stop_orders_completion_and_host_effects,
     stop_event(TurnDisposition::Completed),
     RecordingPorts {
-        targets: MirrorTargets {
-            telegram: true,
-            voice: true
-        },
         queued_at: Some(TURN_TIME),
         ..Default::default()
     },
     [
-        Call::MirrorTargets,
         completion(),
         Call::SuppressStatus,
         end(TurnDisposition::Completed),
@@ -440,7 +435,7 @@ delivery_case!(
         ..Default::default()
     },
     [
-        Call::MirrorTargets,
+        completion(),
         Call::SuppressStatus,
         Call::Retire,
         handoff(),
@@ -449,11 +444,11 @@ delivery_case!(
 );
 
 delivery_case!(
-    stop_with_no_memory_target_does_not_mirror,
+    stop_with_no_queued_prompt_closes_resumed_wait,
     stop_event(TurnDisposition::Completed),
     RecordingPorts::default(),
     [
-        Call::MirrorTargets,
+        completion(),
         Call::SuppressStatus,
         end(TurnDisposition::Completed),
         Call::CloseWait(WaitResolution::Resumed),
@@ -464,28 +459,7 @@ delivery_case!(
 );
 
 delivery_case!(
-    stop_mirrors_a_telegram_attachment,
-    stop_event(TurnDisposition::Completed),
-    RecordingPorts {
-        targets: MirrorTargets {
-            telegram: true,
-            voice: false
-        },
-        shutdown: true,
-        ..Default::default()
-    },
-    [
-        Call::MirrorTargets,
-        completion(),
-        Call::SuppressStatus,
-        Call::Retire,
-        handoff(),
-        Call::Echo
-    ]
-);
-
-delivery_case!(
-    stop_mirrors_voice_without_a_text_preview,
+    stop_schedules_completion_without_a_text_preview,
     {
         let mut event = stop_event(TurnDisposition::Completed);
         event
@@ -494,15 +468,10 @@ delivery_case!(
         event
     },
     RecordingPorts {
-        targets: MirrorTargets {
-            telegram: false,
-            voice: true
-        },
         shutdown: true,
         ..Default::default()
     },
     [
-        Call::MirrorTargets,
         Call::Complete(None),
         Call::SuppressStatus,
         Call::Retire,
@@ -515,16 +484,11 @@ delivery_case!(
     stop_continues_after_mirror_failure,
     stop_event(TurnDisposition::Completed),
     RecordingPorts {
-        targets: MirrorTargets {
-            telegram: true,
-            voice: false
-        },
         shutdown: true,
         failure: Some(FailedOperation::Mirror),
         ..Default::default()
     },
     [
-        Call::MirrorTargets,
         completion(),
         Call::SuppressStatus,
         Call::Retire,
