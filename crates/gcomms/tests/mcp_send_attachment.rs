@@ -867,7 +867,8 @@ async fn recorded_send_attachment_succeeds() -> Result<()> {
     assert_eq!(answer, result);
     let seen = env.send.only().context("exactly one send")?;
     assert_eq!(seen.request.channel_name, "corpus-slack");
-    assert_eq!(seen.request.file, env.real("checkout/.gobby/project.json")?);
+    let admitted = std::fs::read(env.real("checkout/.gobby/project.json")?)?;
+    assert_eq!(seen.request.bytes, admitted);
     assert_eq!(seen.request.filename, None);
     assert_eq!(seen.request.content_type, "application/json");
     assert_eq!(seen.request.caption, "corpus project marker");
@@ -897,7 +898,8 @@ async fn recorded_send_operator_attachment_succeeds() -> Result<()> {
     assert_eq!(answer, result);
     let seen = env.send.only().context("exactly one send")?;
     assert_eq!(seen.request.channel_name, "corpus-telegram");
-    assert_eq!(seen.request.file, env.real("checkout/.gobby/project.json")?);
+    let admitted = std::fs::read(env.real("checkout/.gobby/project.json")?)?;
+    assert_eq!(seen.request.bytes, admitted);
     assert_eq!(seen.request.content_type, "application/json");
     assert_eq!(seen.request.caption, "corpus project marker");
     assert_eq!(seen.request.session_id.as_deref(), Some(OPERATOR_SEAT));
@@ -1021,7 +1023,8 @@ async fn checkout_files_are_admitted_through_a_strictly_resolved_root() -> Resul
     }
     let seen = env.send.seen();
     assert_eq!(seen.len(), 2);
-    assert!(seen.iter().all(|seen| seen.request.file == real));
+    let admitted = std::fs::read(&real)?;
+    assert!(seen.iter().all(|seen| seen.request.bytes == admitted));
     Ok(())
 }
 

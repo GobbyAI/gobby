@@ -713,11 +713,11 @@ impl ChannelAdapter for TelegramAdapter {
         &'a self,
         message: &'a OutboundMessage,
         attachment: &'a OutboundAttachment,
-        file: &'a Path,
+        bytes: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async move {
             let http = self.http()?;
-            telegram_attachments::send_attachment(&http, message, attachment, file).await
+            telegram_attachments::send_attachment(&http, message, attachment, bytes).await
         })
     }
 

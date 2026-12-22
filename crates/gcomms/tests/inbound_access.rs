@@ -63,7 +63,7 @@ impl ChannelAdapter for Modes {
         &'a self,
         _message: &'a OutboundMessage,
         _attachment: &'a OutboundAttachment,
-        _file: &'a Path,
+        _bytes: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }

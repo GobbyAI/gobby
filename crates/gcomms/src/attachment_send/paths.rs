@@ -1,12 +1,10 @@
 //! Caller paths resolved as Python resolves them: `Path(file_path).expanduser().absolute()`
 //! ([`expand_requested`]), `Path.resolve(strict=True)` ([`resolve_strict`], a port of
 //! `posixpath.realpath(strict=True)`), `_is_within` ([`within`]) and the public OSError text
-//! a failed resolution answers ([`caller_failure_text`], named divergence D9).
+//! a failed resolution answers ([`failure_text`], which names no path: L11).
 
 use std::io;
-use std::path::{Component, Path, PathBuf};
-
-use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+use std::path::{Path, PathBuf};
 
 /// `ENOTDIR`, the same on every Unix Gobby runs on.
 #[cfg(unix)]
@@ -225,106 +223,16 @@ pub fn resolve_strict(requested: &Path) -> Result<PathBuf, ResolveFailure> {
     std::fs::canonicalize(requested).map_err(|error| ResolveFailure::of_io(&error, 0))
 }
 
-/// The OSError text the tool answers for a failed resolution (named divergence D9):
-/// `[Errno N] <strerror>: <repr>`, where the path is the caller's own `file_path` normalized as
-/// `PurePosixPath` normalizes it (repeated separators and `.` dropped, `..` kept, a leading `~`
-/// and a relative path kept as written), cut after the caller component at which resolution
-/// failed. A failure in the base (the working directory or home) before any caller component
-/// names the caller's whole normalized text. It never names a resolved, cwd-joined or
-/// symlink-target path. `repr` quoting is Python's: single quotes, or double quotes when the
-/// text contains `'` and no `"`. For an absolute caller path without symlinks this is
-/// Python's own text.
-pub fn caller_failure_text(file_path: &str, requested: &Path, failure: &ResolveFailure) -> String {
-    let (root, parts) = normalize(file_path);
-    let tilde = root.is_empty() && parts.first() == Some(&"~");
-    let own: &[&str] = if tilde { &parts[1..] } else { &parts };
-    let own_normal = own.iter().filter(|part| **part != "..").count();
-    let requested_normal = requested
-        .components()
-        .filter(|component| matches!(component, Component::Normal(_)))
-        .count();
-    let base = requested_normal.saturating_sub(own_normal);
-    let shown = if failure.depth <= base {
-        render(root, &parts)
-    } else {
-        let wanted = failure.depth - base;
-        let mut end = own.len();
-        let mut counted = 0;
-        for (index, part) in own.iter().enumerate() {
-            if *part != ".." {
-                counted += 1;
-                if counted == wanted {
-                    end = index + 1;
-                    break;
-                }
-            }
-        }
-        let mut cut: Vec<&str> = Vec::with_capacity(end + 1);
-        if tilde {
-            cut.push("~");
-        }
-        cut.extend_from_slice(&own[..end]);
-        render(root, &cut)
-    };
-    format!(
-        "[Errno {}] {}: {}",
-        failure.errno,
-        failure.strerror,
-        python_repr(&shown)
-    )
+/// The OSError text the tool answers for a failed resolution: `[Errno N] <strerror>`. Python
+/// appends the path; this names none of it, neither the caller's own text nor a resolved,
+/// cwd-joined or symlink-target path (L11, superseding D9).
+pub fn failure_text(failure: &ResolveFailure) -> String {
+    format!("[Errno {}] {}", failure.errno, failure.strerror)
 }
 
-/// Python's `repr(str)`.
-fn python_repr(text: &str) -> String {
-    let quote = if text.contains('\'') && !text.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push(quote);
-    for character in text.chars() {
-        match character {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ if character == quote => {
-                out.push('\\');
-                out.push(character);
-            }
-            _ if printable(character) => out.push(character),
-            _ => {
-                let code = u32::from(character);
-                if code < 0x100 {
-                    out.push_str(&format!("\\x{code:02x}"));
-                } else if code < 0x1_0000 {
-                    out.push_str(&format!("\\u{code:04x}"));
-                } else {
-                    out.push_str(&format!("\\U{code:08x}"));
-                }
-            }
-        }
-    }
-    out.push(quote);
-    out
-}
-
-/// Python's `str.isprintable` for one character: not a control, format, surrogate,
-/// private-use, unassigned or separator character, the ASCII space excepted.
-fn printable(character: char) -> bool {
-    character == ' '
-        || !matches!(
-            character.general_category(),
-            GeneralCategory::Control
-                | GeneralCategory::Format
-                | GeneralCategory::Surrogate
-                | GeneralCategory::PrivateUse
-                | GeneralCategory::Unassigned
-                | GeneralCategory::LineSeparator
-                | GeneralCategory::ParagraphSeparator
-                | GeneralCategory::SpaceSeparator
-        )
+/// [`failure_text`] for a bare errno, such as a failed read of an admitted file.
+pub(crate) fn errno_text(errno: i32) -> String {
+    failure_text(&ResolveFailure::of_errno(errno, 0))
 }
 
 /// The process's working directory and `HOME`, as Python's daemon reads them.
@@ -367,11 +275,15 @@ pub fn within(resolved: &Path, root: &Path) -> bool {
 }
 
 pub(crate) fn within_from(base: &ProcessBase, resolved: &Path, root: &Path) -> bool {
+    strict_root(base, root).is_some_and(|(_, strict)| resolved.starts_with(strict))
+}
+
+/// `root` expanded as a request is, and its strict resolution; `None` when either fails.
+pub(crate) fn strict_root(base: &ProcessBase, root: &Path) -> Option<(PathBuf, PathBuf)> {
     let expanded = match root.to_str() {
-        Some(text) => base.expand(text),
-        None => Ok(root.to_path_buf()),
+        Some(text) => base.expand(text).ok()?,
+        None => root.to_path_buf(),
     };
-    expanded
-        .and_then(|root| resolve_strict(&root))
-        .is_ok_and(|root| resolved.starts_with(root))
+    let strict = resolve_strict(&expanded).ok()?;
+    Some((expanded, strict))
 }

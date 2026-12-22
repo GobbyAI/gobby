@@ -266,14 +266,14 @@ impl HubInboundSink {
             .channels
             .active_channel(&channel.name)
             .filter(|active| active.config.id == channel.id)
-            .ok_or(AttachmentError::Failed)?;
+            .ok_or(AttachmentError::Failed(None))?;
         let cap = self
             .config
             .borrow()
             .active_values
             .get(ATTACHMENT_CAP_KEY)
             .and_then(Value::as_u64)
-            .ok_or(AttachmentError::Failed)?;
+            .ok_or(AttachmentError::Failed(None))?;
         self.attachments
             .capture(
                 active.adapter.as_ref(),

@@ -242,9 +242,9 @@ impl ChannelAdapter for TestAdapter {
         &'a self,
         message: &'a OutboundMessage,
         attachment: &'a OutboundAttachment,
-        payload: &'a Path,
+        payload: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
-        let received = std::fs::read(payload).unwrap_or_default();
+        let received = payload.to_vec();
         let destination = message.platform_destination.clone();
         let channel = self.channel.clone();
         let record = (channel, destination, received);
