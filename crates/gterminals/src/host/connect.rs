@@ -1,19 +1,14 @@
 //! Connecting to and authenticating the gterm host's control socket.
 
-use std::time::Duration;
-
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
 use super::process::{process_is_host, process_start_fingerprint};
 use super::{
-    Adoption, HostFailure, HostInfo, HostOptions, Inner, OwnedHost, READY_DEADLINE, SpawnedHost,
-    control_failure, pre_io, spawn,
+    Adoption, CONNECT_RETRY, HostFailure, HostInfo, HostOptions, Inner, OwnedHost, READY_DEADLINE,
+    SpawnedHost, control_failure, pre_io, spawn,
 };
 use crate::control::ControlClient;
-
-/// The pause between tries at a host that is not ready yet.
-pub(crate) const CONNECT_RETRY: Duration = Duration::from_millis(25);
 
 /// Dial and authenticate a running host's control socket within `READY_DEADLINE`.
 /// It never spawns a host.

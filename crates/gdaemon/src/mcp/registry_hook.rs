@@ -156,13 +156,12 @@ fn production_families_with_broker(
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
     }
-    // One terminal owner serves the Sessions routes, through the extensions, and the tools.
+    // One terminal owner serves the Sessions routes through the extensions.
     #[cfg(unix)]
     {
         let owner = terminal_owner(deps, broker.as_ref());
-        let terminals = gobby_sessions::ports::SessionTerminalsPort(Arc::new(owner));
-        deps.services.insert(terminals.clone());
-        tools = tools.with_terminals(terminals);
+        deps.services
+            .insert(gobby_sessions::ports::SessionTerminalsPort(Arc::new(owner)));
     }
     families.push(Box::new(tools));
     // Serve binds the terminal tools' transcripts once its family context exists.

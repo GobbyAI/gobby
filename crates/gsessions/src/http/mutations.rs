@@ -26,7 +26,7 @@ use super::{
 use crate::events::StatusEffects;
 use crate::family::{SessionServices, SessionsHost};
 use crate::mutate::{bulk_move_sessions, update_status_in};
-use crate::ports::{TerminalBinding, UnboundTerminals};
+use crate::ports::UnboundTerminals;
 use crate::refs::{SessionReference, python_uuid, resolve_session_ref};
 use crate::register::{
     MissingTranscript, RegisterError, Registration, register_in, revive_registered,
@@ -379,12 +379,7 @@ async fn register_body(
                 Some(caller) => resolve(services.pool(), caller, Some(project_id)).await?,
                 None => None,
             };
-            let (bound, unbound) = (services.terminals(), UnboundTerminals::new(services.pool()));
-            let terminals: &dyn TerminalBinding = match &bound {
-                Some(port) => &*port.0,
-                None => &unbound,
-            };
-            revive_registered(services.pool(), row, caller, terminals, services.sink()).await
+            revive_registered(services.pool(), row, caller, services.sink()).await
         };
         row = match revived.await {
             Ok(row) => row,

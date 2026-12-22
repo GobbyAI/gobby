@@ -1,40 +1,62 @@
 //! The gterm host behind the terminal WebSocket family: attach locators, frame
 //! streams and scrollback.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+#[cfg(unix)]
+use std::sync::Arc;
+use std::{collections::HashMap, time::Duration};
 
+#[cfg(unix)]
 use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(unix)]
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(unix)]
 use tokio::sync::Mutex;
+#[cfg(unix)]
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-use super::{
-    AttachFailure, EffectUnavailable, FrameControl, FrameStream, HOST_UPGRADE_BUDGET, HostFrame,
-    Locator,
-};
-use crate::control::{ControlError, Snapshot};
+use super::{AttachFailure, EffectUnavailable, FrameStream, HOST_UPGRADE_BUDGET, Locator};
+#[cfg(unix)]
+use super::{FrameControl, HostFrame};
+#[cfg(unix)]
+use crate::control::ControlError;
+use crate::control::Snapshot;
+use crate::frames::RenderEncoding;
+#[cfg(unix)]
 use crate::frames::{
-    ClientMessage, FrameClient, FrameError, RenderEncoding, ServerMessage, encode_frame, recv_raw,
+    ClientMessage, FrameClient, FrameError, ServerMessage, encode_frame, recv_raw,
 };
-use crate::host::{HostOptions, READY_DEADLINE, dial_control, open_control};
-use crate::repository::{State, Terminal};
+use crate::host::HostOptions;
+#[cfg(unix)]
+use crate::host::{READY_DEADLINE, dial_control, open_control};
+#[cfg(unix)]
+use crate::repository::State;
+use crate::repository::Terminal;
+#[cfg(unix)]
 use crate::write::BoxFuture;
 
 /// `PROXY_FRAME_OPEN_SECONDS` in Python's `terminal_ws.py`.
+#[cfg(unix)]
 const FRAME_OPEN_DEADLINE: Duration = Duration::from_secs(1);
 /// Budget for starting the native frame stream, including host acknowledgement.
+#[cfg(unix)]
 const FRAME_START_DEADLINE: Duration = Duration::from_secs(1);
 /// The size a frame connection declares before its viewer reports one.
+#[cfg(unix)]
 const INITIAL_COLS: u16 = 80;
+#[cfg(unix)]
 const INITIAL_ROWS: u16 = 24;
 
 /// The default `max_bytes` of `snapshot` in Python's `host_client.py`.
+#[cfg(unix)]
 const HISTORY_BYTES: usize = 262_144;
 /// `SNAPSHOT_CAPTURE_ATTEMPTS` in Python's `native_runtime.py`.
+#[cfg(unix)]
 const CAPTURE_ATTEMPTS: usize = 5;
 /// `SNAPSHOT_CAPTURE_RETRY_SECONDS` in Python's `native_runtime.py`.
+#[cfg(unix)]
 const CAPTURE_RETRY: Duration = Duration::from_millis(50);
 
 /// Attaches viewers to the running host. It never starts or adopts one.
@@ -54,6 +76,7 @@ impl HostAttach {
     }
 
     /// Ask the host itself which incarnation is live.
+    #[cfg(unix)]
     pub async fn locate(&self, terminal: &Terminal) -> Result<Locator, AttachFailure> {
         let Some(epoch) = terminal.host_epoch.as_deref().filter(|it| !it.is_empty()) else {
             return Err(AttachFailure::HostNotReady);
@@ -92,6 +115,7 @@ impl HostAttach {
     }
 
     /// Open a frame connection and attach it to the located terminal.
+    #[cfg(unix)]
     pub async fn open(
         &self,
         locator: &Locator,
@@ -114,6 +138,7 @@ impl HostAttach {
             .map_err(|_| AttachFailure::ProxyStartTimeout)?
     }
 
+    #[cfg(unix)]
     async fn start(
         &self,
         stream: UnixStream,
@@ -177,6 +202,7 @@ impl HostAttach {
 
     /// Resolve inventory against one live host snapshot. Stored coordinates
     /// and process IDs can outlive a host generation or terminal attempt.
+    #[cfg(unix)]
     pub async fn inventory_locators(
         &self,
         rows: &[Terminal],
@@ -244,6 +270,7 @@ impl HostAttach {
 
     /// The terminal's scrollback with its escape sequences. A terminal that is already
     /// gone has none.
+    #[cfg(unix)]
     pub async fn history(
         &self,
         terminal: &Terminal,
@@ -290,11 +317,43 @@ impl HostAttach {
     }
 }
 
+#[cfg(not(unix))]
+impl HostAttach {
+    pub async fn locate(&self, _terminal: &Terminal) -> Result<Locator, AttachFailure> {
+        Err(AttachFailure::HostUnavailable)
+    }
+
+    pub async fn open(
+        &self,
+        _locator: &Locator,
+        _encoding: RenderEncoding,
+    ) -> Result<Box<dyn FrameStream>, AttachFailure> {
+        Err(AttachFailure::HostUnavailable)
+    }
+
+    pub async fn inventory_locators(
+        &self,
+        _rows: &[Terminal],
+    ) -> HashMap<Uuid, (Locator, Option<i64>)> {
+        HashMap::new()
+    }
+
+    pub async fn history(
+        &self,
+        _terminal: &Terminal,
+        _lines: usize,
+    ) -> Result<Snapshot, EffectUnavailable> {
+        Err(EffectUnavailable)
+    }
+}
+
+#[cfg(unix)]
 struct HostStream {
     reader: OwnedReadHalf,
     writer: Arc<HostWriter>,
 }
 
+#[cfg(unix)]
 impl FrameStream for HostStream {
     fn recv(&mut self) -> BoxFuture<'_, Result<HostFrame, FrameError>> {
         Box::pin(async move {
@@ -308,8 +367,10 @@ impl FrameStream for HostStream {
     }
 }
 
+#[cfg(unix)]
 struct HostWriter(Mutex<Option<OwnedWriteHalf>>);
 
+#[cfg(unix)]
 impl FrameControl for HostWriter {
     fn send<'a>(&'a self, message: &'a ClientMessage) -> BoxFuture<'a, Result<(), FrameError>> {
         Box::pin(async move {

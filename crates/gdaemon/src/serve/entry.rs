@@ -6,19 +6,23 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use super::ServeExit;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::run_adopting;
 use crate::lifecycle::pid_file::InheritedClaimInput;
 #[cfg(unix)]
-use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
-#[cfg(unix)]
+use crate::lifecycle::worker_handshake::RUNNER_DEFAULT;
+#[cfg(any(unix, windows))]
+use crate::lifecycle::worker_handshake::RunnerMode;
+#[cfg(any(unix, windows))]
 use crate::mcp::surface::GatewayMount;
+#[cfg(any(unix, windows))]
+use crate::startup::StartForm;
 #[cfg(unix)]
-use crate::startup::{StartForm, readiness::ReadinessProbes};
+use crate::startup::readiness::ReadinessProbes;
 
 /// The tools production serve compiles Native: none. A Native memory write needs the hook
 /// door's rule pass as the gateway's policy, so the hooks family resolves Native first.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const PRODUCTION_NATIVE_TOOLS: &[crate::mcp::routing::ToolKey] = &[];
 
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
@@ -105,7 +109,7 @@ where
 /// Ends the process as Python's runner ends a failed start, with `Fatal error: {message}` on
 /// stderr and exit 1 (runner_lifecycle.py:342-348), when readiness ended it. Every other error
 /// returns to the caller.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn exit_on_readiness_failure(result: &Result<ServeExit>) {
     if let Err(error) = result
         && let Some(failure) = error.downcast_ref::<crate::startup::readiness::ReadinessFailure>()
@@ -115,14 +119,28 @@ pub(super) fn exit_on_readiness_failure(result: &Result<ServeExit>) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
     if inherited.is_some() {
         return Err(crate::lifecycle::pid_file::InheritedClaimError::UnsupportedPlatform.into());
     }
-    anyhow::bail!(
-        "gdaemon serve is unsupported on Windows; launch the Python daemon with gobby start"
+    run_adopting(
+        StartForm::NoWorker,
+        RunnerMode::Rust,
+        GatewayMount::default(),
+        PRODUCTION_NATIVE_TOOLS,
+        crate::startup::readiness::ProductionProbes::new,
+        None,
+        None,
     )
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
+    if inherited.is_some() {
+        return Err(crate::lifecycle::pid_file::InheritedClaimError::UnsupportedPlatform.into());
+    }
+    anyhow::bail!("gdaemon serve is unsupported on this platform")
 }
 
 #[cfg(all(test, unix))]

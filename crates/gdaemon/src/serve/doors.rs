@@ -21,7 +21,7 @@ use tokio_rustls::rustls::ServerConfig;
 
 use super::TARGET;
 use crate::front_door::FrontDoor;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::lifecycle::stop::control::StopControl;
 #[cfg(any(unix, windows))]
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -292,7 +292,7 @@ pub(super) fn shutdown_signal(mode: RunnerMode) -> impl Future<Output = ()> {
 
 /// Resolves with `signal`. With a stop control, which only the Rust runner has here, the
 /// signal's stop is reserved and committed first, so its clock starts at the signal's arrival.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) async fn signal_stop(signal: impl Future<Output = ()>, control: Option<StopControl>) {
     signal.await;
     if let Some(control) = control {
@@ -301,14 +301,18 @@ pub(super) async fn signal_stop(signal: impl Future<Output = ()>, control: Optio
 }
 
 #[cfg(windows)]
-#[allow(dead_code, reason = "Windows serve has no configured supervisor yet")]
-pub(super) async fn shutdown_signal(_mode: RunnerMode) {
+pub(super) fn shutdown_signal(_mode: RunnerMode) -> impl Future<Output = ()> {
     use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_shutdown};
 
-    tokio::select! {
-        () = wait_signal("Ctrl-C", ctrl_c(), async |s| s.recv().await) => {}
-        () = wait_signal("CTRL_CLOSE", ctrl_close(), async |s| s.recv().await) => {}
-        () = wait_signal("CTRL_SHUTDOWN", ctrl_shutdown(), async |s| s.recv().await) => {}
+    let interrupt = ctrl_c();
+    let close = ctrl_close();
+    let shutdown = ctrl_shutdown();
+    async move {
+        tokio::select! {
+            () = wait_signal("Ctrl-C", interrupt, async |s| s.recv().await) => {}
+            () = wait_signal("CTRL_CLOSE", close, async |s| s.recv().await) => {}
+            () = wait_signal("CTRL_SHUTDOWN", shutdown, async |s| s.recv().await) => {}
+        }
     }
 }
 

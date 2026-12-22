@@ -33,8 +33,13 @@ const V4_MESSAGES: &[&str] = &[
 ];
 
 fn corpus_list(key: &str) -> Vec<serde_json::Value> {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/node_commands/corpus.json");
+    read_corpus_list("corpus.json", key)
+}
+
+fn read_corpus_list(file: &str, key: &str) -> Vec<serde_json::Value> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/node_commands")
+        .join(file);
     let text = fs::read_to_string(path).expect("corpus");
     let document: serde_json::Value = serde_json::from_str(&text).expect("corpus json");
     document[key].as_array().expect(key).clone()
@@ -42,6 +47,20 @@ fn corpus_list(key: &str) -> Vec<serde_json::Value> {
 
 fn field<'a>(message: &'a serde_json::Value, key: &str) -> &'a str {
     message[key].as_str().expect(key)
+}
+
+fn round_trip_mismatch(message: &serde_json::Value) -> Option<String> {
+    let name = field(message, "name");
+    let raw = field(message, "json");
+    let value: serde_json::Value = serde_json::from_str(raw).expect("message json");
+    if value["v"].as_u64() != Some(CONTRACT_VERSION) {
+        return Some(format!("{name} has the wrong contract version"));
+    }
+    match round_trip_json(field(message, "kind"), raw) {
+        Ok(encoded) if encoded == raw => None,
+        Ok(encoded) => Some(format!("{name} encoded as `{encoded}`, expected `{raw}`")),
+        Err(error) => Some(format!("{name} failed to decode: {error}")),
+    }
 }
 
 fn assert_round_trips(names: &[&str]) -> usize {
@@ -52,13 +71,9 @@ fn assert_round_trips(names: &[&str]) -> usize {
             .iter()
             .find(|message| field(message, "name") == name)
             .unwrap_or_else(|| panic!("corpus has no message {name}"));
-        let raw = field(message, "json");
-        let value: serde_json::Value = serde_json::from_str(raw).expect("message json");
-        assert_eq!(value["v"].as_u64(), Some(CONTRACT_VERSION), "{name}");
-        let encoded = round_trip_json(field(message, "kind"), raw).unwrap_or_else(|error| {
-            panic!("{name} failed to decode: {error}");
-        });
-        assert_eq!(encoded, raw, "{name}");
+        if let Some(mismatch) = round_trip_mismatch(message) {
+            panic!("{mismatch}");
+        }
         checked += 1;
     }
     checked
@@ -82,6 +97,26 @@ fn invalid_mismatch(message: &serde_json::Value, expect: &str) -> Option<String>
         Err(error) if error.to_string().contains(expect) => None,
         Err(error) => Some(format!("{name} error `{error}` lacks `{expect}`")),
     }
+}
+
+#[test]
+fn workspace_bind_round_trips() {
+    let messages = read_corpus_list("workspace_bind.json", "messages");
+    assert_eq!(CONTRACT_VERSION, 5);
+    assert_eq!(messages.len(), 8);
+    let mismatches: Vec<_> = messages.iter().filter_map(round_trip_mismatch).collect();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn workspace_bind_refuses_invalid_payloads() {
+    let invalid = read_corpus_list("workspace_bind.json", "invalid");
+    assert_eq!(invalid.len(), 8);
+    let mismatches: Vec<String> = invalid
+        .iter()
+        .filter_map(|message| invalid_mismatch(message, field(message, "expect")))
+        .collect();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 fn named<'a>(entries: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
@@ -121,30 +156,38 @@ fn full_report() -> serde_json::Value {
         .expect("report fixture JSON")
 }
 
-fn assert_report_fingerprint_rejected(pointer: &str) {
+fn accepted_report_fingerprints(pointer: &str) -> Vec<String> {
     let mut report = full_report();
-    for fingerprint in [
+    [
         "g".repeat(64),
         "A".repeat(64),
         "a".repeat(63),
         "a".repeat(65),
-    ] {
-        *report.pointer_mut(pointer).expect("fixture fingerprint") = fingerprint.into();
-        assert!(
-            round_trip_json("report", &report.to_string()).is_err(),
-            "accepted invalid report fingerprint at {pointer}"
-        );
-    }
+    ]
+    .into_iter()
+    .filter(|fingerprint| {
+        *report.pointer_mut(pointer).expect("fixture fingerprint") = fingerprint.clone().into();
+        round_trip_json("report", &report.to_string()).is_ok()
+    })
+    .collect()
 }
 
 #[test]
 fn report_rejects_invalid_attention_fingerprint() {
-    assert_report_fingerprint_rejected("/agents/0/pane/attention/fingerprint");
+    let accepted = accepted_report_fingerprints("/agents/0/pane/attention/fingerprint");
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid fingerprints: {accepted:?}"
+    );
 }
 
 #[test]
 fn report_rejects_invalid_attention_payload_fingerprint() {
-    assert_report_fingerprint_rejected("/agents/0/pane/attention/payload/fingerprint");
+    let accepted = accepted_report_fingerprints("/agents/0/pane/attention/payload/fingerprint");
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid fingerprints: {accepted:?}"
+    );
 }
 
 #[test]

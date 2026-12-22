@@ -1,14 +1,17 @@
 #[cfg(windows)]
 #[test]
-fn native_windows_refuses_private_output_before_open() {
+fn native_windows_refuses_private_output_before_open() -> anyhow::Result<()> {
     use gobby_core::files_home::FilesHomeError;
     use gobby_cron::output_files::OutputFiles;
-    use std::path::Path;
 
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("missing-cron-root");
     assert!(matches!(
-        OutputFiles::hold(Path::new("missing-cron-root")),
+        OutputFiles::hold(&root),
         Err(FilesHomeError::Unsupported)
     ));
+    assert!(!root.exists());
+    Ok(())
 }
 
 #[cfg(unix)]

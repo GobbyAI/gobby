@@ -19,7 +19,7 @@ use gobby_core::bootstrap::{
     HubDatabaseBootstrap, RouteBackend, TlsMode, read_hub_database_bootstrap_file,
 };
 use gobby_core::family::FamilyContext;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use gobby_core::mcp::ToolRegistry;
 use gobby_core::route_family::RouteFamily;
 use tokio::net::TcpListener;
@@ -40,16 +40,17 @@ use crate::lifecycle::stop::control::StopControl;
 #[cfg(unix)]
 use crate::lifecycle::worker_handshake::RunnerMode;
 #[cfg(unix)]
+use crate::mcp::surface::GatewayMount;
+#[cfg(any(unix, windows))]
 use crate::mcp::{
     dispatch::PreDispatch,
     routing::{Backend, BackendTable, ToolKey},
-    surface::GatewayMount,
 };
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
 #[cfg(unix)]
 use crate::startup::readiness::ReadinessProbes;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::startup::sequence::StartOutcome;
 use crate::websocket::transport::NativeWs;
 
@@ -68,9 +69,9 @@ pub use entry::{
 use owned::{Doors, Owner, serve_owned};
 #[cfg(all(test, unix))]
 use routed::{RoutedActivation, routed_backend_command};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use start::install_mcp_runtime;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use start::run_adopting;
 #[cfg(all(test, unix))]
 use start::{NOFILE_TARGET, raise_nofile_limit};
@@ -105,7 +106,7 @@ impl ServeExit {
 
 /// Serve's backend table over `registry`: every tool on Proxy except the `native` ones. A
 /// `native` key `registry` does not compose is refused.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn backend_table(
     registry: &ToolRegistry,
     native: &[ToolKey],
@@ -140,7 +141,7 @@ where
 
 /// Publishes a decided refusal on `supervisor` before any listener serves, and hands an
 /// admitted start's families on.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn publish_start_outcome(
     supervisor: &crate::lifecycle::backend::BackendSupervisor,
     outcome: StartOutcome,
@@ -241,7 +242,7 @@ pub async fn serve(
 struct ListenerShared {
     /// The worker's admission generation; `None` where no Rust-managed worker serves.
     admission: Option<crate::front_door::worker_admission::AdmissionHandle>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     runtime: Option<Arc<crate::state::RuntimeState>>,
     native: NativeRoutes,
     compare_log: Option<Arc<CompareLog>>,
@@ -282,7 +283,7 @@ async fn serve_with_runtime(
     {
         let mut state = FrontDoorState {
             admission: shared.admission.clone(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             runtime: shared.runtime.clone(),
             native: shared.native.clone(),
             compare_log: shared.compare_log.clone(),
@@ -312,24 +313,24 @@ async fn serve_with_runtime(
     serve_doors(doors, tls, crate::heartbeat::HeartbeatHost::new(), shutdown).await
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod admin_ports;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod ai;
 mod doors;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod ending;
 mod entry;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod hook_door;
 pub mod native_reload;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod native_templates;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod owned;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod routed;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod start;
 
 #[cfg(test)]

@@ -27,11 +27,11 @@ pub mod worker_ops;
 #[cfg(test)]
 pub(crate) mod test_channel;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod backend;
 #[cfg(unix)]
 pub mod services;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod start_proof;
 #[cfg(unix)]
 pub mod worker_phases;
