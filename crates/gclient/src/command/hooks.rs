@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
 
 mod project;
+mod run;
 
 #[cfg(test)]
 #[path = "../../tests/hooks_verb.rs"]
@@ -126,6 +127,7 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
             let env = |name: &str| std::env::var(name).ok();
             project::status(&rest, cwd, client, &env).await
         }
+        "run" => run::run(&rest, cwd, &run::Host::current()).await,
         "enable" => project::enable(&rest, cwd),
         "disable" => project::disable(&rest, cwd),
         other => misused(HELP, &format!("No such command '{other}'.")),
