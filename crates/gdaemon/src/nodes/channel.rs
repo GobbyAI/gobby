@@ -533,7 +533,7 @@ pub async fn serve_channel_with_skills<S>(
     .await;
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn serve_channel_inner<S>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     agents: Arc<crate::nodes::agents::NodeAgents>,
@@ -632,7 +632,7 @@ async fn serve_channel_inner<S>(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn send_skills_reply<S>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
     idle: Instant,
