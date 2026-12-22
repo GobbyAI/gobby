@@ -111,6 +111,8 @@ pub trait InboundComms: Send + Sync {
         channel: &'a ChannelConfig,
         message: &'a CommsMessage,
     ) -> InboundCall<'a, bool>;
+    /// Drops whatever `settle_callback` kept for the row `id`; called once its batch ends.
+    fn release_callback(&self, _id: Uuid) {}
     fn emit_message_received<'a>(&'a self, message: &'a CommsMessage) -> InboundCall<'a, ()>;
     /// The same enrolled conversation lookup used by the Telegram action controller.
     fn operator_conversation<'a>(
