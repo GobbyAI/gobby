@@ -3006,7 +3006,10 @@ fn call_arguments(source: &str) -> &str {
 
 #[test]
 fn no_worker_transport_gets_no_backend_token() {
-    let source = include_str!("../src/serve.rs");
+    let source = concat!(
+        include_str!("../src/serve.rs"),
+        include_str!("../src/serve/start.rs"),
+    );
     let calls: Vec<usize> = source
         .match_indices("NativeWs::new(")
         .map(|(index, _)| index)
