@@ -256,3 +256,80 @@ fn publish_replaces_an_existing_marker() -> io::Result<()> {
     assert_eq!(python["source"], "http_shutdown", "{python}");
     Ok(())
 }
+
+/// The W1 marker writer flushes with plain fsync, as Python's `os.fsync` does
+/// (src/gobby/shutdown_intent.py:177, :214). std's `sync_all` is a full drive-cache flush
+/// (`F_FULLFSYNC`) on macOS, and a writer on it pays three inside `MARKER_IO`. The window
+/// runs from the staged-file writer through `publish_intent`'s directory sync.
+#[test]
+fn marker_writer_flushes_with_plain_fsync() {
+    let source = include_str!("../shutdown_intent.rs");
+    let start = source
+        .find("struct Staged(")
+        .expect("the window's start anchor `struct Staged(` is in shutdown_intent.rs");
+    let end = source
+        .find("#[path = \"shutdown_intent/publish_tests.rs\"]")
+        .expect("the window's end anchor, the publish_tests module path, is in shutdown_intent.rs");
+    assert!(
+        start < end,
+        "the staged-file writer comes before the test module"
+    );
+    let writer = &source[start..end];
+    assert!(
+        writer.contains("pub fn publish_intent("),
+        "the window covers publish_intent"
+    );
+    assert!(
+        !writer.contains("sync_all"),
+        "the W1 marker writer calls std sync_all (F_FULLFSYNC on macOS)"
+    );
+    assert_eq!(
+        writer.matches("rustix::fs::fsync(").count(),
+        2,
+        "one plain fsync in the staged-file writer and one on the home directory"
+    );
+}
+
+/// A home the directory sync cannot open still publishes, because both markers are already
+/// renamed into place: Python's `_fsync_parent_directory` skips the sync on EACCES
+/// (src/gobby/shutdown_intent.py:194-218).
+#[cfg(unix)]
+#[test]
+fn home_the_sync_cannot_open_still_publishes() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Gives the home back its owner's read bit, so the temp dir is removed even after a panic.
+    struct Readable<'a>(&'a Path);
+    impl Drop for Readable<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    assert!(
+        !nix::unistd::geteuid().is_root(),
+        "requires non-root: root opens a 0o300 directory, so the row would pass vacuously"
+    );
+    let home = tempfile::tempdir()?;
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o300))?;
+    let readable = Readable(home.path());
+    let slot = MarkerSlot::new();
+    open_slot(&slot, 1);
+    let published = publish_intent(
+        home.path(),
+        &slot,
+        1,
+        "http_shutdown",
+        MarkerIntent::Stop,
+        None,
+    )
+    .expect("a home the sync cannot open (EACCES) still publishes, as Python's writer does");
+    drop(readable);
+    assert_eq!(published, Published::Renamed);
+    assert_eq!(
+        names(home.path()),
+        [ACTIVE, SOURCE],
+        "both markers are visible and no temp file remains"
+    );
+    Ok(())
+}
