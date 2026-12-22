@@ -950,3 +950,31 @@ async fn handshake_factory_error_answers_internal_500() -> Result<()> {
     })
     .await
 }
+
+/// R2 (#27038 5341): the managed credential an agent handshake issues, and the grant over it,
+/// follow `runtime_grant_lifetime_seconds` when the token outlives it.
+#[tokio::test]
+async fn managed_grant_follows_the_configured_lifetime() -> Result<()> {
+    database_case(async |db| {
+        let seat = seat(db).await?;
+        db.set_active_value(&seat.token, "runtime_grant_lifetime_seconds", &json!(900))
+            .await?;
+        let claims = run_claims(&seat, 7200);
+        let before = unix_now();
+        let issued = granted(&seat, &handshake(&seat.family, &claims).await)?;
+        let after = unix_now();
+        let credential = direct(&issued)?;
+        assert!(
+            (before + 900..=after + 900).contains(&credential.valid_until),
+            "the managed credential lives the configured lifetime, got + {} s",
+            credential.valid_until - issued.issued_at
+        );
+        let ttl = issued.expires_at - issued.issued_at;
+        assert!(
+            (899..=900).contains(&ttl),
+            "the grant lives the configured lifetime, got {ttl} s"
+        );
+        Ok(())
+    })
+    .await
+}

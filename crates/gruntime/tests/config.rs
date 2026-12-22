@@ -1646,3 +1646,74 @@ mod runtime_config {
         Ok(())
     }
 }
+
+/// R7 (#27038 5341): the native config PATCH accepts `runtime_grant_lifetime_seconds` within
+/// 1..=86400 and refuses each bound with its pydantic message, never as an unknown key.
+#[tokio::test]
+async fn grant_lifetime_patch_is_bounded() -> Result<()> {
+    super::common::database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let pool = config_document_write_fixture(db, home.path()).await?;
+        let family = RuntimeFamily::new(Arc::clone(&pool), home.path().to_owned());
+        let key = "runtime_grant_lifetime_seconds";
+
+        let revision = document_store(&pool).await?.0;
+        let response = call(
+            &family,
+            native_patch(
+                revision,
+                json!({"runtime_grant_lifetime_seconds": 900}),
+                json!([]),
+            )?,
+        )
+        .await;
+        let status = response.status();
+        let answer = json_body(response).await;
+        assert_eq!(status, StatusCode::OK, "900 is accepted: {answer}");
+        let stored: Option<String> = pool
+            .get()
+            .await?
+            .query_opt("SELECT value FROM config_store WHERE key = $1", &[&key])
+            .await?
+            .map(|row| row.get(0));
+        assert_eq!(stored.as_deref(), Some("900"));
+
+        for (value, bound) in [
+            (0, "Input should be greater than or equal to 1"),
+            (86_401, "Input should be less than or equal to 86400"),
+        ] {
+            let before = document_store(&pool).await?;
+            let response = call(
+                &family,
+                native_patch(
+                    before.0,
+                    json!({"runtime_grant_lifetime_seconds": value}),
+                    json!([]),
+                )?,
+            )
+            .await;
+            let status = response.status();
+            let answer = json_body(response).await;
+            let error = &answer["error"];
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{value}: {answer}"
+            );
+            assert_eq!(error["code"], "validation_error", "{value}: {answer}");
+            let message = error["message"].as_str().unwrap_or_default();
+            assert!(message.contains(bound), "{value}: {answer}");
+            assert!(
+                message.contains(key) || error["path"].to_string().contains(key),
+                "{value}: the refusal names the key: {answer}"
+            );
+            assert_eq!(
+                document_store(&pool).await?,
+                before,
+                "{value} wrote nothing"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
