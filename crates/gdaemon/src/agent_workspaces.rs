@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::front_door::admission::agent::LIVE_SESSION_STATUSES;
 
 pub(crate) mod folders;
+pub mod routed;
 
 use folders::{
     FolderBinding, bind_folder, canonical_path, checked_absolute_path, checked_workspace_path,

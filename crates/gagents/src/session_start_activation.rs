@@ -265,6 +265,7 @@ async fn bind_default_workspace_only<B: DefinitionWorkspaceBinding>(
     const INJECTED: &str = "_agent_workspace_injected";
     let request = DefinitionBindingRequest {
         session_id: session_id.to_string(),
+        machine_id: String::new(),
         project_id: project_id.to_string(),
         seq_num,
         definition: None,

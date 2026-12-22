@@ -7,7 +7,14 @@ use anyhow::{Context, Result, anyhow};
 use gobby_agents::activation::{
     ActivationCommit, ActivationError, ActivationOutcome, WorkspaceChange, commit_activation,
 };
+use gobby_agents::apply_definition::{
+    ActivationTask, ApplyDefinitionInput, apply_agent_definition,
+};
+use gobby_agents::definition_changes::{definition_pin, resolved_body};
 use gobby_agents::definitions::{ActivationPolicy, workspace_unavailable_receipt};
+use gobby_agents::session_start_activation::{
+    VerifiedSessionStartActivation, reconcile_bound_session_start_activation,
+};
 use gobby_agents::workspaces::definition_binding::{
     DefinitionBindingRequest, WorkspaceRebind, WorkspaceUnavailable,
 };
@@ -15,7 +22,11 @@ use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::TransactionError;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation};
 use gobby_sessions::mutate::update_status_in;
-use gobby_templates::{AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision};
+use gobby_templates::{
+    AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision, Definition,
+    resolve_definition,
+};
+use gobby_workflows::event::SessionSource;
 use serde_json::{Map, Value, json};
 
 #[path = "activation/apply_definition.rs"]
@@ -36,8 +47,8 @@ mod step_instances;
 mod step_recovery;
 
 use db::{
-    LIVE_PANE, OTHER, PENDING_PANE, PROJECT, SESSION, batch, labels, owner_ddl, put_variables,
-    rows_snapshot, seed_panes, seed_steps, step_sessions, stored_variables, with_db,
+    LIVE_PANE, MACHINE, OTHER, PENDING_PANE, PROJECT, SESSION, batch, labels, owner_ddl,
+    put_variables, rows_snapshot, seed_panes, seed_steps, step_sessions, stored_variables, with_db,
 };
 use definition_binding::{BindingCall, FixtureDefinitionWorkspaceBinding};
 
@@ -104,6 +115,7 @@ impl Input {
     fn rebind(&self, persistent: bool) -> BindingCall {
         BindingCall::Rebind(DefinitionBindingRequest {
             session_id: SESSION.to_string(),
+            machine_id: String::new(),
             project_id: PROJECT.to_string(),
             seq_num: 9,
             definition: Some(self.definition.clone()),
@@ -136,6 +148,105 @@ fn with_binding<'a>(
         preserve_injection_on_same_directory: false,
     });
     input
+}
+
+#[test]
+fn the_binding_request_names_the_session_machine() -> Result<()> {
+    with_db(async |pool| {
+        let machine = MACHINE.to_string();
+        let binding = FixtureDefinitionWorkspaceBinding::new([Ok(room()), Ok(room()), Ok(room())]);
+        put_variables(&pool, &json!({"_agent_type": OLD})).await?;
+        let input = Input::new(AGENT);
+        let outcome =
+            commit_activation(&pool, with_binding(input.commit(Some(OLD)), &binding)).await?;
+        assert!(matches!(outcome, ActivationOutcome::Applied { .. }));
+        let calls = binding.take_calls();
+        let [BindingCall::Rebind(request)] = calls.as_slice() else {
+            return Err(anyhow!("expected one activation rebind, got {calls:?}"));
+        };
+        assert_eq!(request.machine_id, machine, "activation rebind machine");
+
+        let body = json!({
+            "provider": "inherit",
+            "surfaces": ["persona"],
+            "prompts": {"persona": "Synthetic machine binding."}
+        });
+        let conn = pool.get().await?;
+        conn.execute(
+            "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+             VALUES (gen_random_uuid(), $1, true, $2, 'custom')",
+            &[&AGENT, &body],
+        )
+        .await?;
+        drop(conn);
+        let definition = pool
+            .transaction(None, async |tx| {
+                resolve_definition(tx, AGENT, Some(PROJECT))
+                    .await
+                    .map_err(anyhow::Error::from)
+            })
+            .await?;
+        let Definition::Found(definition) = definition else {
+            return Err(anyhow!("missing synthetic machine binding definition"));
+        };
+        let hash = definition_pin(&resolved_body(definition.body.normalized(), Some("codex")))?;
+        put_variables(
+            &pool,
+            &json!({"_agent_type": AGENT, "_agent_definition_hash": hash}),
+        )
+        .await?;
+        apply_agent_definition(
+            &pool,
+            &binding,
+            ApplyDefinitionInput {
+                session_id: SESSION,
+                agent: AGENT,
+                variables: None,
+                cli_source: None,
+                relaunch: false,
+                configured_base: None,
+                task: ActivationTask::None,
+            },
+        )
+        .await?;
+        let calls = binding.take_calls();
+        let [BindingCall::BindUnchanged(request)] = calls.as_slice() else {
+            return Err(anyhow!("expected one unchanged apply bind, got {calls:?}"));
+        };
+        assert_eq!(request.machine_id, machine, "unchanged apply machine");
+
+        put_variables(&pool, &json!({})).await?;
+        batch(
+            &pool,
+            &format!(
+                "INSERT INTO config_store (key, value) VALUES ('default_agent', '\"none\"');
+                 UPDATE sessions SET session_type = 'terminal', status = 'active' WHERE id = '{SESSION}'"
+            ),
+        )
+        .await?;
+        reconcile_bound_session_start_activation(
+            &pool,
+            &binding,
+            VerifiedSessionStartActivation {
+                session_id: SESSION,
+                project_id: Some(PROJECT),
+                machine_id: MACHINE,
+                source: SessionSource::Codex,
+            },
+            "activation",
+            "terminal",
+        )
+        .await?;
+        let calls = binding.take_calls();
+        let [BindingCall::BindUnchanged(request)] = calls.as_slice() else {
+            return Err(anyhow!(
+                "expected one default workspace bind, got {calls:?}"
+            ));
+        };
+        assert!(request.definition.is_none());
+        assert_eq!(request.machine_id, machine, "default workspace machine");
+        Ok(())
+    })
 }
 
 #[test]

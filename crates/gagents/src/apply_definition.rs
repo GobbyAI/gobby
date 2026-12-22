@@ -458,6 +458,7 @@ async fn bind_unchanged<B: DefinitionWorkspaceBinding>(
         let persistent = persistent && agent != "default";
         let request = DefinitionBindingRequest {
             session_id: session_id.to_string(),
+            machine_id: String::new(),
             project_id: project_id.to_string(),
             seq_num,
             definition: Some(definition),

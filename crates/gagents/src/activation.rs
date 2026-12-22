@@ -456,6 +456,7 @@ async fn rebind_workspace<B: DefinitionWorkspaceBinding>(
     let (dir, receipt) = if let Some((project_id, seq_num)) = location {
         let request = DefinitionBindingRequest {
             session_id: session_id.to_string(),
+            machine_id: String::new(),
             project_id: project_id.to_string(),
             seq_num,
             definition: Some(definition.clone()),
