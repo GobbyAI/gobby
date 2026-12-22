@@ -3,6 +3,7 @@
 //! Every project is a tempdir and every command a synthetic `/bin/sh` line; nothing reaches a
 //! daemon, a database or a real project. Usage errors were captured from Python's click command
 //! in-process. Durations vary, so `(Nms)` and `"duration_ms": N` are compared normalised.
+//! A row that parses normalised `--json` output first puts a number back for that `N`.
 //!
 //! Recorded differences, which these tests pin:
 //! - `undecodable_output_keeps_the_exit_status`: Python decodes output strictly, so an
@@ -11,6 +12,12 @@
 //! - `the_largest_timeout_runs_without_panicking`: for a timeout of i64::MAX, Python's
 //!   subprocess raises `OverflowError: timestamp too large to convert to C PyTime_t`, which
 //!   fails the command with that error. Here the deadline saturates to none and the command runs.
+//! - Child output: every line goes through gclient's terminal escaper, so a TAB prints as `\t`
+//!   where Python prints it raw.
+//! - Invalid stage values follow Python's repr format; characters whose printability differs
+//!   between Rust's `escape_debug` and `str.isprintable` (combining marks) are escaped here.
+//! - Unknown long options carry no "Did you mean" suggestion yet; #27082 adds it to every verb.
+//! - A spawn failure reports Rust's io error text where Python reports `[Errno N] ...`.
 
 use std::ffi::OsString;
 use std::fs;
@@ -579,7 +586,9 @@ async fn timeout_returns_promptly_while_a_grandchild_holds_the_pipes() {
         started.elapsed()
     );
     let (_, json, _) = invoke(&["pre-commit", "--json"], &tree.project, &host(&[])).await;
-    let json: Value = serde_json::from_str(&json).expect("json");
+    let json: Value =
+        serde_json::from_str(&json.replace("\"duration_ms\": N", "\"duration_ms\": 0"))
+            .expect("json");
     assert_eq!(json["results"][0]["exit_code"], Value::Null);
     assert_eq!(
         json["results"][0]["error"],
@@ -771,6 +780,72 @@ async fn undecodable_output_keeps_the_exit_status() {
         (
             0,
             "✓ bytes (Nms)\n    stdout:\n      a\u{fffd}b\n      c\n\nPassed: 1, Failed: 0, Skipped: 0\n"
+                .to_owned(),
+            String::new()
+        )
+    );
+}
+
+// Row 18. Captured from Python's click command in-process.
+#[tokio::test]
+async fn an_invalid_stage_is_named_by_its_python_repr() {
+    let tree = Tree::new();
+    let cases = [
+        ("a\u{1}b\tc", "'a\\x01b\\tc'"),
+        ("it's", "\"it's\""),
+        (
+            "\u{e9}\u{200b}\u{1f600}\u{7f}",
+            "'\u{e9}\\u200b\u{1f600}\\x7f'",
+        ),
+    ];
+    for (stage, repr) in cases {
+        let (exit, stdout, stderr) = invoke(&[stage], &tree.project, &host(&[])).await;
+        assert_eq!(
+            stderr,
+            format!(
+                "{USAGE}Invalid value for '{{pre-commit|pre-push|pre-merge}}': {repr} is not one \
+                 of 'pre-commit', 'pre-push', 'pre-merge'.\n"
+            ),
+            "{stage:?}"
+        );
+        assert_eq!((exit, stdout.as_str()), (2, ""), "{stage:?}");
+    }
+}
+
+// Row 19. Recorded difference: TAB in child output prints escaped (lead 7f136543), beside an
+// ESC control in the same lines.
+#[tokio::test]
+async fn a_tab_in_child_output_prints_escaped() {
+    let tree = Tree::with(json!({
+        "verification": {"custom": {
+            "tabs": "printf 'o\\tp\\033[0m\\n'; printf 'e\\tf\\033[0m\\n' >&2; exit 1",
+        }},
+        "hooks": {"pre-commit": stage(&["tabs"], true)},
+    }));
+    assert_eq!(
+        invoke(&["pre-commit"], &tree.project, &host(&[])).await,
+        (
+            1,
+            "✗ tabs (Nms)\n    e\\tf\\u{1b}[0m\n    stdout tail:\n      o\\tp\\u{1b}[0m\n\n\
+             Passed: 0, Failed: 1, Skipped: 0\n"
+                .to_owned(),
+            String::new()
+        )
+    );
+}
+
+// Row 20. Python's strip set includes U+001C..=U+001F (23401 N1, lead 03089a87).
+#[tokio::test]
+async fn trimming_uses_pythons_whitespace() {
+    let tree = Tree::with(json!({
+        "verification": {"custom": {"seps": "printf 'a\\034\\034'; printf '\\034 e\\n' >&2; exit 1"}},
+        "hooks": {"pre-commit": stage(&["seps"], true)},
+    }));
+    assert_eq!(
+        invoke(&["pre-commit"], &tree.project, &host(&[])).await,
+        (
+            1,
+            "✗ seps (Nms)\n    e\n    stdout tail:\n      a\n\nPassed: 0, Failed: 1, Skipped: 0\n"
                 .to_owned(),
             String::new()
         )
