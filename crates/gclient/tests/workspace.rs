@@ -8,16 +8,18 @@ use gobby_client::app::ViewerState;
 use gobby_client::daemon::{
     LayoutAxis, LayoutNode, LiveDaemon, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot,
 };
+#[cfg(unix)]
+use gobby_client::frame_source::UnixSocketFrameSource;
 use gobby_client::frame_source::{
     AttachLocator, FrameError, PaneFrameSource, ScriptedFrameSource, Transport,
-    UnixSocketFrameSource,
 };
 use gobby_client::ui::{render_workspace_with, Chrome};
 use gobby_client::Workspace;
 use gobby_terminal::layout::{self, TileLayout};
+#[cfg(unix)]
+use gobby_terminal::protocol::{read_message_async, write_message_async, MAX_FRAME_SIZE};
 use gobby_terminal::protocol::{
-    read_message_async, write_message, write_message_async, CellData, ClientMessage, FrameData,
-    PaneModes, ServerMessage, MAX_FRAME_SIZE,
+    write_message, CellData, ClientMessage, FrameData, PaneModes, ServerMessage,
 };
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Direction, Rect};
@@ -26,6 +28,7 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::time::{timeout, Duration};
 
@@ -179,6 +182,7 @@ fn frame_attach_refuses_epoch_mismatch_before_attach() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn direct_frame_eof_detaches_before_reattach() {
     let mut ws = Workspace::scripted();
     let pane = ws.open_terminal("term-a", "native", "epoch-a").unwrap();
@@ -291,6 +295,7 @@ fn roster_follows_paginated_pending_live() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn direct_and_proxy_panes_run_together() {
     let mock = mock_daemon::MockDaemon::start("local-token").await;
     mock.use_unique_attachment_ids();

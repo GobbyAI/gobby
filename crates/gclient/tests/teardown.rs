@@ -740,6 +740,7 @@ where
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(unix)]
 enum LiveShutdownStall {
     Detach,
     ReconnectJoin,
@@ -748,11 +749,13 @@ enum LiveShutdownStall {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(unix)]
 enum LiveShutdownTrigger {
     Quit,
     Sigterm,
 }
 
+#[cfg(unix)]
 impl LiveShutdownTrigger {
     fn reason(self) -> &'static str {
         match self {
@@ -762,6 +765,7 @@ impl LiveShutdownTrigger {
     }
 }
 
+#[cfg(unix)]
 impl LiveShutdownStall {
     fn close_stage(self) -> Option<&'static str> {
         match self {
@@ -818,6 +822,7 @@ async fn send_process_signal(signal: &str) {
     assert!(status.success(), "kill {signal} failed: {status}");
 }
 
+#[cfg(unix)]
 async fn assert_live_shutdown_stall(trigger: LiveShutdownTrigger, stall: LiveShutdownStall) {
     let mock = MockDaemon::start("shutdown-token").await;
     mock.use_unique_attachment_ids();
@@ -982,6 +987,7 @@ async fn assert_live_shutdown_stall(trigger: LiveShutdownTrigger, stall: LiveShu
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(unix)]
 enum LiveExitCause {
     Quit,
     Sigint,
@@ -990,6 +996,7 @@ enum LiveExitCause {
     QuitDuringDaemonLoss,
 }
 
+#[cfg(unix)]
 impl LiveExitCause {
     fn reason(self) -> &'static str {
         match self {
@@ -1000,6 +1007,7 @@ impl LiveExitCause {
     }
 }
 
+#[cfg(unix)]
 async fn assert_live_exit_trace(cause: LiveExitCause, trace: Arc<Mutex<Vec<String>>>) {
     let mock = MockDaemon::start("exit-token").await;
     mock.use_unique_attachment_ids();
@@ -1161,6 +1169,7 @@ async fn graceful_exit_releases_and_detaches_within_deadline() {
         ]
     );
 
+    #[cfg(unix)]
     for trigger in [LiveShutdownTrigger::Quit, LiveShutdownTrigger::Sigterm] {
         for stall in [
             LiveShutdownStall::Detach,
@@ -1261,6 +1270,7 @@ async fn live_daemon_expired_close_latches_before_returning() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn every_exit_cause_uses_one_shutdown_seam() {
     let _signal_test = PROCESS_SIGNAL_TEST_LOCK.lock().await;
     let trace = Arc::new(Mutex::new(Vec::new()));

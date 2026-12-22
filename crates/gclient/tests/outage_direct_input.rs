@@ -16,10 +16,13 @@ use gobby_client::teardown::TerminalGuard;
 use gobby_client::ui::Chrome;
 use gobby_client::Workspace;
 use gobby_terminal::input::TerminalKey;
+#[cfg(unix)]
 use gobby_terminal::protocol::ClientMessage;
 use gobby_terminal::raw_input::RawInputEvent;
+use mock_daemon::MockDaemon;
+#[cfg(unix)]
 use mock_daemon::{
-    live_workspace_on_direct_host, live_workspace_on_direct_host_terminals, DirectHost, MockDaemon,
+    live_workspace_on_direct_host, live_workspace_on_direct_host_terminals, DirectHost,
 };
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
@@ -30,8 +33,11 @@ use tokio::time::{sleep, timeout};
 
 const WAIT: Duration = Duration::from_secs(10);
 const TOKEN: &str = "local-token";
+#[cfg(unix)]
 const CONTROL_TOKEN: &str = "control-token";
+#[cfg(unix)]
 const PANE_A: &str = "terminal-outage-a";
+#[cfg(unix)]
 const PANE_B: &str = "terminal-outage-b";
 /// The status a key shows when a pane has no host to type into during an outage.
 const DAEMON_DOWN_INPUT: &str = "daemon is down; input not sent";
@@ -133,6 +139,7 @@ async fn send_key(input: &mpsc::Sender<RawInputEvent>, code: KeyCode) {
     .await;
 }
 
+#[cfg(unix)]
 async fn send_click(input: &mpsc::Sender<RawInputEvent>, (column, row): (u16, u16)) {
     for kind in [
         MouseEventKind::Down(MouseButton::Left),
@@ -185,18 +192,21 @@ async fn daemon_outage(mock: &MockDaemon) -> Arc<Notify> {
 }
 
 /// The terminal the loop's startup focus reported, and the other one.
+#[cfg(unix)]
 fn focused_and_other(mock: &MockDaemon) -> (String, String) {
     let focused = startup_focus(mock).expect("startup focus reported");
     let other = if focused == PANE_A { PANE_B } else { PANE_A }.to_string();
     (focused, other)
 }
 
+#[cfg(unix)]
 fn typed(seen: &[ClientMessage], key: &[u8]) -> bool {
     seen.iter()
         .any(|message| matches!(message, ClientMessage::Input { data } if data == key))
 }
 
 /// Two direct panes on one host with the daemon up.
+#[cfg(unix)]
 async fn two_direct_panes(
     mock: &MockDaemon,
     host: &DirectHost,
@@ -208,6 +218,7 @@ async fn two_direct_panes(
 /// stream with no reply asked of the daemon or of the host's control socket.
 /// No take, grant, or read-only state gates it (#25653).
 #[tokio::test]
+#[cfg(unix)]
 async fn attached_native_pane_types_without_waiting_on_a_control_reply() {
     let mock = MockDaemon::start(TOKEN).await;
     mock.use_unique_attachment_ids();
@@ -263,6 +274,7 @@ async fn attached_native_pane_types_without_waiting_on_a_control_reply() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn outage_wheel_scrolls_a_direct_pane_without_the_daemon() {
     let mock = MockDaemon::start(TOKEN).await;
     mock.use_unique_attachment_ids();
@@ -327,6 +339,7 @@ async fn outage_wheel_scrolls_a_direct_pane_without_the_daemon() {
 /// straight onto its host stream. Nothing asks the host's control socket for a
 /// grant, so no reply can hold the key (#25653).
 #[tokio::test]
+#[cfg(unix)]
 async fn outage_typing_reaches_the_host_without_a_grant_reply() {
     let mock = MockDaemon::start(TOKEN).await;
     mock.use_unique_attachment_ids();

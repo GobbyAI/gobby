@@ -21,9 +21,11 @@
 
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -165,8 +167,10 @@ fn passing_and_failing(fail_fast: bool) -> Tree {
 }
 
 /// Kills each background process whose pid a command appended, so no orphan outlives its test.
+#[cfg(unix)]
 struct Reaper(PathBuf);
 
+#[cfg(unix)]
 impl Drop for Reaper {
     fn drop(&mut self) {
         let pids = fs::read_to_string(&self.0).unwrap_or_default();
@@ -278,6 +282,7 @@ async fn disabled_and_empty_stages_skip() {
 }
 
 // Row 5.
+#[cfg(unix)]
 #[tokio::test]
 async fn project_is_found_above_the_cwd_and_commands_run_in_the_physical_cwd() {
     let tree = Tree::with(json!({
@@ -551,6 +556,7 @@ async fn json_escapes_non_ascii_and_reports_a_skipped_stage() {
 }
 
 // Row 12.
+#[cfg(unix)]
 #[tokio::test]
 async fn timeout_returns_promptly_while_a_grandchild_holds_the_pipes() {
     let tree = Tree::new();

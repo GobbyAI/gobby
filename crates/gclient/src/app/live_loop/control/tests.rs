@@ -1,13 +1,20 @@
+use gobby_terminal::protocol::ClientMessage;
+#[cfg(unix)]
 use gobby_terminal::protocol::{
-    read_message_async, write_message_async, ClientMessage, ServerMessage, MAX_FRAME_SIZE,
+    read_message_async, write_message_async, ServerMessage, MAX_FRAME_SIZE,
 };
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use super::super::jobs::LoopJobs;
-use super::{flush_attached_input, send_live_input, send_live_report, CLOSING_NATIVE_INPUT};
+#[cfg(unix)]
+use super::CLOSING_NATIVE_INPUT;
+use super::{flush_attached_input, send_live_input, send_live_report};
 use crate::app::{Backend, Pane, PaneId, Workspace};
 use crate::daemon::{Generation, LiveDaemon};
-use crate::frame_source::{AttachLocator, PaneFrameSource, Transport, UnixSocketFrameSource};
+#[cfg(unix)]
+use crate::frame_source::{AttachLocator, UnixSocketFrameSource};
+use crate::frame_source::{PaneFrameSource, Transport};
 use crate::ui::Chrome;
 
 #[tokio::test]
@@ -155,6 +162,7 @@ async fn a_missing_native_host_stream_never_falls_back_to_the_daemon_writer() {
 
 /// A direct frame source whose socket is cut after the handshake, so every
 /// host write through it fails the way a write to a departed host does.
+#[cfg(unix)]
 async fn cut_direct_source(epoch: &str) -> PaneFrameSource {
     let (client, mut host) = UnixStream::pair().expect("socket pair");
     let host_epoch = epoch.to_string();
@@ -196,6 +204,7 @@ async fn cut_direct_source(epoch: &str) -> PaneFrameSource {
 
 /// A native direct pane attached over a cut frame socket, with three keys
 /// queued for it.
+#[cfg(unix)]
 async fn cut_pane_with_keys() -> Pane {
     let mut pane = Pane::new(PaneId(1), "terminal-1", Backend::Native, "epoch-1");
     pane.install_attachment(
@@ -212,6 +221,7 @@ async fn cut_pane_with_keys() -> Pane {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_failed_flush_reports_every_key_it_could_not_write() {
     let daemon = LiveDaemon::unconnected("http://127.0.0.1:1", "test-token")
         .expect("unconnected daemon handle");
@@ -234,6 +244,7 @@ async fn a_failed_flush_reports_every_key_it_could_not_write() {
 /// A native pane whose close is in flight refuses a typed key on the spot. The
 /// key never gets a daemon write sequence or writer, and the refusal is shown.
 #[tokio::test]
+#[cfg(unix)]
 async fn a_key_typed_into_a_closing_native_pane_never_reaches_the_daemon() {
     let daemon = LiveDaemon::unconnected("http://127.0.0.1:1", "test-token")
         .expect("unconnected daemon handle");

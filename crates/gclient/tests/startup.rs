@@ -21,7 +21,7 @@ use gobby_client::ui::settings::{
 use gobby_client::ui::Chrome;
 use gobby_client::{FrameDelivery, Workspace};
 use gobby_core::project::PERSONAL_PROJECT_ID;
-use gobby_terminal::host::CONTROL_PROTOCOL_VERSION as PROTOCOL_VERSION;
+use gobby_terminal::protocol::CONTROL_PROTOCOL_VERSION as PROTOCOL_VERSION;
 use mock_daemon::MockDaemon;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -247,6 +247,7 @@ fn direct_frame_delivery_is_refused_during_argument_parsing() {
         &["gclient", "--frame-delivery=direct"],
     ] {
         let error = parse_args(argv).expect_err("Windows must refuse direct frame delivery");
+        assert!(matches!(error, StartupError::DirectDeliveryUnavailable));
         assert_eq!(
             error.to_string(),
             "Direct frame delivery is unavailable on Windows.",
@@ -839,6 +840,7 @@ impl ModeBackend for CountingBackend {
 /// launch that reaches raw mode fails there instead of taking over the
 /// terminal running the tests.
 fn detached_gclient() -> Command {
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_gclient"));
@@ -849,6 +851,7 @@ fn detached_gclient() -> Command {
     command.env_remove("GOBBY_PANE_ID");
     // SAFETY: setsid is async-signal-safe and touches nothing the parent
     // shares with the child.
+    #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
             libc::setsid();

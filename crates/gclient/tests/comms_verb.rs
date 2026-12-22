@@ -1,10 +1,15 @@
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+#[cfg(unix)]
 use super::prompt::Stop;
 use super::{run, Console};
 use crate::command::operator::cli_golden::CliGolden;
@@ -871,6 +876,7 @@ async fn windows_terminal_secret_is_refused_before_prompt_read_or_submission() {
 }
 
 /// A new pseudo-terminal: its controlling side, where the test types, and the terminal side.
+#[cfg(unix)]
 fn open_pty() -> (File, File) {
     let (mut controller, mut terminal) = (-1, -1);
     // SAFETY: the two pointers name live integers, and the optional arguments may be null.
@@ -889,6 +895,7 @@ fn open_pty() -> (File, File) {
 }
 
 /// The terminal settings a hidden read changes: input flags, local flags and control keys.
+#[cfg(unix)]
 fn settings(terminal: &File) -> (libc::tcflag_t, libc::tcflag_t, [libc::cc_t; libc::NCCS]) {
     let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: the descriptor is open, and tcgetattr fills the value when it returns 0.
@@ -900,6 +907,7 @@ fn settings(terminal: &File) -> (libc::tcflag_t, libc::tcflag_t, [libc::cc_t; li
 }
 
 /// Whatever the terminal has sent back to the controlling side, without waiting.
+#[cfg(unix)]
 fn echoed(controller: &mut File) -> Vec<u8> {
     let fd = controller.as_raw_fd();
     // SAFETY: the descriptor is open; F_GETFL and F_SETFL only read and set its status flags.
@@ -921,6 +929,7 @@ fn echoed(controller: &mut File) -> Vec<u8> {
 
 /// A hidden answer on a terminal is read with echo off, using the terminal's own erase,
 /// interrupt and end-of-file keys, and every outcome gives the settings back.
+#[cfg(unix)]
 #[test]
 fn hidden_terminal_answers_are_not_echoed_and_the_settings_come_back() {
     for (typed, expected) in [
