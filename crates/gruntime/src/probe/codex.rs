@@ -31,6 +31,7 @@ use super::{ProbeEndpoint, string};
 #[cfg(unix)]
 use crate::classifier::shlex;
 use crate::json::{self, Json};
+#[cfg(unix)]
 use crate::pystr;
 
 /// The child-only environment variable that carries a Responses endpoint's key to Codex.

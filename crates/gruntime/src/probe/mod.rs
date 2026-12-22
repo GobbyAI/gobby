@@ -420,6 +420,7 @@ fn truthy(value: &Json) -> bool {
 }
 
 /// Python's `str` of a decoded JSON value.
+#[cfg(unix)]
 fn shown(value: &Json) -> String {
     match value {
         Json::Str(text) => text.clone(),
@@ -444,7 +445,7 @@ fn redacted(value: &Json, key: &str) -> Json {
     }
 }
 
-/// [`shown`] of a value from the endpoint, which can echo `key`. A string is shown as it is,
+/// Display a value from the endpoint, which can echo `key`. A string is shown as it is,
 /// for the key's literal redaction later; anything else is hidden before its repr.
 fn shown_hiding(value: &Json, key: &str) -> String {
     match value {
@@ -453,6 +454,7 @@ fn shown_hiding(value: &Json, key: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn object<const N: usize>(members: [(&str, Json); N]) -> Json {
     Json::Object(
         members
