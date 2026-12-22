@@ -2733,6 +2733,13 @@ fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
                 ok(json!({"success": true, "result": {"relayed": true}})),
                 "form {index}"
             );
+            // In-process calls reach only read-only, nested-callable tools, so the relay
+            // nests into a read: its handler runs, and the carrier count below holds.
+            assert_eq!(
+                fixture.log.nested().get(index),
+                Some(&Ok(json!({"echo": {"a": "nested"}}))),
+                "form {index}: the relay's nested read ran under its carrier"
+            );
             let carrier = fixture
                 .log
                 .carrier(2 * index)
@@ -2741,7 +2748,7 @@ fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
                 fixture
                     .log
                     .slot
-                    .call(NATIVE, "native_tool", serde_json::Map::new(), &carrier)
+                    .call(NATIVE, "nested_read_tool", serde_json::Map::new(), &carrier)
                     .await,
                 Err(InProcessDispatchError::Unauthorized),
                 "form {index}: the carrier ends with the answer"
