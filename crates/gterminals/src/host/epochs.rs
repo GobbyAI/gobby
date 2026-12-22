@@ -2,17 +2,20 @@
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
+#[cfg(unix)]
 use super::process::process_start_fingerprint;
 use super::{EpochSnapshot, HostFailure, authority_failure};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(unix)]
 pub(super) struct ObservedHost {
     pub info: super::HostInfo,
     exited: bool,
 }
 
+#[cfg(unix)]
 impl From<super::HostInfo> for ObservedHost {
     fn from(info: super::HostInfo) -> Self {
         Self {
@@ -22,6 +25,7 @@ impl From<super::HostInfo> for ObservedHost {
     }
 }
 
+#[cfg(unix)]
 pub(super) async fn record_confirmed_exit(
     inner: &super::Inner,
     pid: u32,
@@ -45,6 +49,7 @@ pub(super) async fn record_confirmed_exit(
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) async fn observe_process_exit<H: super::OwnedHost>(
     inner: &super::Inner,
     known: &mut Option<ObservedHost>,
@@ -80,6 +85,7 @@ pub(super) async fn observe_process_exit<H: super::OwnedHost>(
 
 /// A live PID whose start fingerprint differs from the recorded one was reused. An
 /// unreadable fingerprint proves nothing, so only a readable mismatch records an exit.
+#[cfg(unix)]
 fn pid_reused(info: &super::HostInfo) -> Result<bool, HostFailure> {
     let Some(recorded) = info.start_fingerprint else {
         return Ok(false);
@@ -88,6 +94,7 @@ fn pid_reused(info: &super::HostInfo) -> Result<bool, HostFailure> {
 }
 
 /// EPERM is an existing process; only ESRCH proves absence.
+#[cfg(unix)]
 pub(super) fn process_exited(pid: u32) -> Result<bool, HostFailure> {
     let pid = rustix::process::Pid::from_raw(i32::try_from(pid).map_err(authority_failure)?)
         .ok_or_else(|| authority_failure("invalid observed host pid"))?;
