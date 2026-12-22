@@ -549,11 +549,14 @@ fn storage(error: tokio_postgres::Error) -> TransactionError {
 /// registration from another session, or from none, leaves it expired.
 ///
 /// Returns the row as it stands afterwards, still expired when ownership refuses it.
+///
+/// Revival binds no pane. The stored context's pane id is not proof the session still runs
+/// there (Python binds it, _terminal_revival.py:197-201); the next attested hook binds the pane
+/// it proves.
 pub(crate) async fn revive_registered(
     pool: &Pool,
     session: SessionRow,
     caller_session_id: Option<Uuid>,
-    terminals: &dyn TerminalBinding,
     sink: StatusSink,
 ) -> Result<SessionRow, TransactionError> {
     if session.session_type != TERMINAL
@@ -562,7 +565,7 @@ pub(crate) async fn revive_registered(
     {
         return Ok(session);
     }
-    revive_terminal(pool, session, false, Some(terminals), &sink).await
+    revive_terminal(pool, session, false, None, &sink).await
 }
 
 pub(crate) fn past_revival_horizon(session: &SessionRow, now: DateTime<Utc>) -> bool {

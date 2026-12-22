@@ -330,15 +330,27 @@ impl TaskRead for NoTaskReads {
 fn mcp_registration_revival_binds_no_terminal() -> Result<()> {
     with_session("active", async |pool| {
         park_terminal_seat(&pool).await?;
-        let (terminals, port) = bound();
+        // The pane the stored context names is live and unbound, so a revival bind would land.
+        let terminal = Uuid::parse_str(TERMINAL)?;
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                   locator, locator_key, host_epoch, rows, cols, project_id)
+                 VALUES ($1, 'native', 'gobby', 'live', 'fixture-spawn', $2,
+                   '{\"host_terminal_id\":\"fixture-host\"}', 'fixture-host',
+                   'fixture-host-epoch', 24, 80, $3)",
+                &[&terminal, &MACHINE, &PROJECT],
+            )
+            .await?;
+        let (terminals, _port) = bound();
         let pool = Arc::new(pool);
         let tools = SessionsTools::new(
             Arc::clone(&pool),
             Arc::new(NoTaskReads),
             Arc::new(NoCheckouts),
             || Ok(MACHINE.to_string()),
-        )
-        .with_terminals(port);
+        );
         let registry = ToolRegistry::new(vec![Box::new(tools)])?;
         let context = ToolContext {
             session_id: Some(SESSION.to_string()),
@@ -361,6 +373,7 @@ fn mcp_registration_revival_binds_no_terminal() -> Result<()> {
         assert_eq!(answer["session_id"], json!(SESSION));
         assert_eq!(status(&pool).await?, "active");
         assert_eq!(terminals.calls(), Vec::<String>::new());
+        assert_eq!(bound_session(&pool, terminal).await?, None);
         Ok(())
     })
 }
