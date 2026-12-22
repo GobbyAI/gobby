@@ -2,6 +2,7 @@
 //! `src/gobby/cli/sessions_dirty_paths.py`. Every session, checkout and daemon here is
 //! synthetic; nothing reaches a live daemon.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -103,7 +104,9 @@ async fn approve_dirty_paths_matches_recorded_cli() {
 async fn approve_resolves_a_relative_checkout_and_renders_every_section() {
     let cwd = tempfile::tempdir().expect("synthetic cwd");
     std::fs::create_dir(cwd.path().join("repo")).expect("synthetic checkout");
+    #[cfg(unix)]
     std::os::unix::fs::symlink("repo", cwd.path().join("link")).expect("checkout link");
+    let checkout = if cfg!(unix) { "link" } else { "repo" };
     let root = canonical(&cwd.path().join("repo"));
     let daemon = MockDaemon::start("operator").await;
     daemon.enqueue(
@@ -122,7 +125,7 @@ async fn approve_resolves_a_relative_checkout_and_renders_every_section() {
             "fixture#7",
             "b.txt",
             "--checkout",
-            "link",
+            checkout,
             "--reason",
             "Synthetic.",
             "a.txt",
@@ -240,6 +243,7 @@ async fn approve_usage_errors_match_click_and_send_nothing() {
     assert!(daemon.requests().is_empty(), "usage errors sent no request");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn approve_refuses_an_unreadable_checkout() {
     let cwd = tempfile::tempdir().expect("synthetic cwd");

@@ -16,7 +16,7 @@ mod activity;
 mod backpressure;
 mod config;
 mod control;
-pub use control::PROTOCOL_VERSION as CONTROL_PROTOCOL_VERSION;
+pub use crate::protocol::CONTROL_PROTOCOL_VERSION;
 mod edits;
 mod events;
 mod exit_tails;

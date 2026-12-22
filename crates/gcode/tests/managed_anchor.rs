@@ -102,7 +102,7 @@ mod serial_db {
             self.root.path()
         }
 
-        /// Puts a link to a replacement tree where the checkout's `src` was, after the mint.
+        /// Puts a replacement tree where the checkout's `src` was, after the mint.
         fn swap_source_for_replacement(&self) {
             let stash = self.outside.path().join("stash");
             std::fs::create_dir_all(&stash).expect("create stash");
@@ -110,11 +110,19 @@ mod serial_db {
                 .expect("move the authorized source away");
             let replacement = self.outside.path().join("replacement");
             write_anchor(&replacement, REPLACEMENT);
+            #[cfg(unix)]
             std::os::unix::fs::symlink(&replacement, self.checkout().join("src"))
                 .expect("link the replacement source in");
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_dir(&replacement, self.checkout().join("src"))
+                .expect("link the replacement source in");
+            #[cfg(not(any(unix, windows)))]
+            std::fs::rename(&replacement, self.checkout().join("src"))
+                .expect("move the replacement source in");
         }
 
         /// Replaces the indexed file with a FIFO that has no writer.
+        #[cfg(unix)]
         fn swap_file_for_fifo(&self) {
             let file = self.checkout().join("src/anchor.rs");
             std::fs::remove_file(&file).expect("remove the indexed file");
@@ -496,6 +504,7 @@ mod serial_db {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     #[cfg_attr(
         not(gcode_postgres_tests),

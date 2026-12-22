@@ -412,13 +412,14 @@ async fn restore_path_refuses_an_existing_file_before_any_download() {
     let out = tempfile::tempdir().expect("out root");
     let existing = out.path().join("existing.jsonl");
     std::fs::write(&existing, "keep\n").expect("existing file");
-    let mut targets = vec![existing.clone()];
     #[cfg(unix)]
-    {
+    let targets = {
         let linked = out.path().join("linked.jsonl");
         std::os::unix::fs::symlink(&existing, &linked).expect("symlink to a file");
-        targets.push(linked);
-    }
+        [existing.clone(), linked]
+    };
+    #[cfg(windows)]
+    let targets = [existing.clone()];
     for target in targets {
         let daemon = RawDaemon::start(vec![row(Value::Null), archived(b"new\n")]).await;
         let cwd = project_dir();
