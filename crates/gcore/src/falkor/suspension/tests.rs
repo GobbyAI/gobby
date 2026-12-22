@@ -525,6 +525,32 @@ fn bgsave_wait_reaching_the_deadline_is_a_deferral() {
 }
 
 #[test]
+fn deferred_release_uses_healthy_connection_to_restore_save_schedule() -> anyhow::Result<()> {
+    let store = FakeStore::with_save(SCHEDULE);
+    let work = store.handle();
+    let work_failed = Arc::clone(&work.fail);
+    let mut suspension = SnapshotSuspension::acquire_with(work, store.handle(), timing(), None)?;
+    assert_eq!(store.save(), "", "the hold disabled the save schedule");
+    assert_eq!(store.holders(), [suspension.holder_key().to_owned()]);
+
+    store.lock().bgsave_forever = true;
+    let deferred = suspension
+        .ensure(Some(Instant::now()))
+        .expect_err("a live BGSAVE at the cutoff must defer");
+    assert!(SnapshotWaitDeferred::is_in(&deferred));
+    work_failed.store(true, Ordering::SeqCst);
+    drop(suspension);
+
+    let failed_commands = store.lock().failed_commands;
+    assert_eq!(
+        (store.holders(), store.save(), failed_commands),
+        (Vec::new(), SCHEDULE.to_owned(), 0),
+        "deferred cleanup must remove the holder and restore the save schedule without using the poisoned work connection",
+    );
+    Ok(())
+}
+
+#[test]
 fn heartbeat_keeps_holder_alive_without_batches() {
     let store = FakeStore::with_save(SCHEDULE);
     let suspension = acquire(&store, timing());
