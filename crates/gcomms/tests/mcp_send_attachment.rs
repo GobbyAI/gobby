@@ -1227,6 +1227,34 @@ async fn containment_is_decided_on_the_resolved_path() -> Result<()> {
     Ok(())
 }
 
+/// A directory link outside every root that resolves to the checkout is refused, even one
+/// named like the checkout, and nothing is sent: a request is admitted only when it is
+/// spelled from a configured root's own spellings (L9, L17).
+#[cfg(unix)]
+#[tokio::test]
+async fn an_outside_directory_link_to_the_root_is_refused() -> Result<()> {
+    let env = Env::open().await?;
+    std::os::unix::fs::symlink(env.base.join("checkout"), env.base.join("outside/checkout"))?;
+    std::os::unix::fs::symlink(env.base.join("checkout"), env.base.join("outside/alias"))?;
+    for alias in [
+        "outside/checkout/.gobby/project.json",
+        "outside/alias/.gobby/project.json",
+    ] {
+        assert_eq!(
+            env.call(
+                SEND,
+                session_context(SEAT),
+                json!({"channel": "corpus-slack", "file_path": env.path(alias)}),
+            )
+            .await?,
+            outside(),
+            "{alias}"
+        );
+    }
+    assert!(env.send.seen().is_empty());
+    Ok(())
+}
+
 /// A relative path that climbs with `..` is refused before any resolution, even when it
 /// would land inside the checkout, and echoes no path.
 #[tokio::test]
