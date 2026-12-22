@@ -260,6 +260,7 @@ impl<'a> LivenessProbe<'a> {
         input_receipts(&self.hosts, self.mock, terminal_id)
     }
 
+    #[cfg(unix)]
     async fn ready(&self, proxy_claims: usize) {
         if self.hosts.is_empty() {
             wait_for_websocket_requests(self.mock, "terminal_set_viewport", proxy_claims).await;
@@ -268,6 +269,11 @@ impl<'a> LivenessProbe<'a> {
                 host.expect_attaches(1).await;
             }
         }
+    }
+
+    #[cfg(windows)]
+    async fn ready(&self, proxy_claims: usize) {
+        wait_for_websocket_requests(self.mock, "terminal_set_viewport", proxy_claims).await;
     }
 
     async fn key(&self, code: KeyCode, modifiers: KeyModifiers) {
@@ -325,6 +331,7 @@ impl<'a> LivenessProbe<'a> {
         self.frames_render_as(terminal_id, false).await;
     }
 
+    #[cfg(unix)]
     async fn feed_frame(&self, terminal_id: &str, message: ServerMessage) {
         if let Some(host) = self.hosts.get(terminal_id) {
             host.to_client.send(message).expect("native frame receiver");
@@ -339,6 +346,19 @@ impl<'a> LivenessProbe<'a> {
                 }))
                 .await;
         }
+    }
+
+    #[cfg(windows)]
+    async fn feed_frame(&self, terminal_id: &str, message: ServerMessage) {
+        self.mock
+            .send_event_and_wait(json!({
+                "type": "terminal_frame",
+                "terminal_id": terminal_id,
+                "attachment_id": attachment_for(self.mock, terminal_id),
+                "encoding": "bincode-b64",
+                "payload": encode_message(&message),
+            }))
+            .await;
     }
 
     /// Feeds frames for `terminal_id`; `alternate` marks the pane as on the
@@ -1450,9 +1470,12 @@ async fn roster_and_attention_job_failures_warn_with_generation_class_and_elapse
             .collect::<Vec<_>>()
     };
     let driver = async {
+        #[cfg(unix)]
         for host in _home.hosts.values() {
             host.expect_attaches(1).await;
         }
+        #[cfg(windows)]
+        wait_for_websocket_requests(&mock, "terminal_set_viewport", 2).await;
         mock.enqueue(
             "GET",
             "/api/terminals?project_id=project-1",
@@ -1558,6 +1581,7 @@ async fn assert_lagged_warning(
         .await
         .expect("daemon reader published overflow");
     // Lag repair must retain the panes the liveness probe exercises.
+    #[cfg(unix)]
     for _ in 0..2 {
         mock.enqueue(
             "GET",
@@ -1566,6 +1590,12 @@ async fn assert_lagged_warning(
             json!({"items": fixture.hosts.iter().map(|(id, host)| json!({"terminal_id": id, "backend": "native", "state": "live", "attach": host.roster_attach(id)})).collect::<Vec<_>>(), "next_cursor": null, "snapshot": {"daemon_epoch": "epoch-1", "seq": 2049}}),
         );
     }
+    #[cfg(windows)]
+    for _ in 0..2 {
+        let mut reply = roster_items_on("native", &["terminal-a", "terminal-b"]);
+        reply["snapshot"]["seq"] = json!(2049);
+        mock.enqueue("GET", "/api/terminals?", 200, reply);
+    }
     let (backend, draws, frames) = DrawRecorder::new(96, 30);
     let mut terminal = Terminal::new(backend).expect("test terminal");
     let mut chrome = Chrome::dark();
@@ -1573,9 +1603,14 @@ async fn assert_lagged_warning(
     let driver = async {
         let mut probe =
             LivenessProbe::new(mock, &input_tx, draws, frames).with_native_hosts(fixture);
+        #[cfg(unix)]
         probe.ready(0).await;
+        #[cfg(windows)]
+        probe.ready(2).await;
+        #[cfg(unix)]
         probe.key_reaches("terminal-b", 'x').await;
         probe.frames_render("terminal-a").await;
+        #[cfg(unix)]
         probe.key_reaches("terminal-b", 'z').await;
         drop(input_tx);
     };
@@ -2075,7 +2110,10 @@ async fn an_unresolved_terminal_open_failure_is_logged_with_elapsed_time() {
     let (_guard, logs) = capture_logs();
 
     let driver = async {
+        #[cfg(unix)]
         _home.hosts["terminal-a"].expect_attaches(1).await;
+        #[cfg(windows)]
+        wait_for_websocket_requests(&mock, "terminal_set_viewport", 1).await;
         // No row is served for the terminal, so its open fails.
         mock.send_event_and_wait(pane_added_event(
             &tab_id,
@@ -2448,8 +2486,10 @@ async fn failed_focus_hint_without_a_successor_is_retried() {
 }
 
 /// Zoom toggles in one resize burst: odd, so the burst ends zoomed.
+#[cfg(unix)]
 const ZOOM_TOGGLES: usize = 5;
 
+#[cfg(unix)]
 #[tokio::test]
 async fn resize_burst_sends_at_most_one_resize_per_pane_in_flight() {
     let mock = MockDaemon::start("local-token").await;
@@ -3098,15 +3138,33 @@ async fn a_held_attach_on_one_pane_keeps_the_other_pane_rendering() {
         let mut probe =
             LivenessProbe::new(&mock, &input_tx, draws, frames).with_native_hosts(&_home);
         // The focused pane's attach is not gated on the held one; wait for its claim.
-        _home.hosts["terminal-b"].expect_attaches(1).await;
-        probe.assert_live("terminal-b", "terminal-b", 'x').await;
-        probe.assert_live("terminal-b", "terminal-b", 'y').await;
+        #[cfg(unix)]
+        {
+            _home.hosts["terminal-b"].expect_attaches(1).await;
+            probe.assert_live("terminal-b", "terminal-b", 'x').await;
+            probe.assert_live("terminal-b", "terminal-b", 'y').await;
+        }
+        #[cfg(windows)]
+        {
+            wait_until("terminal-b proxy viewport", || {
+                latest_claim(&mock, "terminal-b").is_some()
+            })
+            .await;
+            probe.frames_render("terminal-b").await;
+            probe.frames_render("terminal-b").await;
+        }
         assert!(
             attach_requests(&mock, "terminal-a").len() == 1 && mock.replies("terminal_attach") == 1,
             "terminal-a's attach is still held while terminal-b streams"
         );
         release.notify_one();
+        #[cfg(unix)]
         _home.hosts["terminal-a"].expect_attaches(1).await;
+        #[cfg(windows)]
+        wait_until("terminal-a proxy viewport", || {
+            latest_claim(&mock, "terminal-a").is_some()
+        })
+        .await;
         probe.frames_render("terminal-a").await;
         drop(input_tx);
     };
@@ -3124,6 +3182,7 @@ async fn a_held_attach_on_one_pane_keeps_the_other_pane_rendering() {
     );
     result.expect("live loop exits cleanly");
     assert!(chrome.ticker > ticker_before, "the render tick advanced");
+    #[cfg(unix)]
     assert_eq!(_home.input_receipts(&mock, "terminal-b"), ["x", "y"]);
     mock.shutdown().await;
 }
