@@ -21,8 +21,11 @@ use gobby_tasks::detail::{
     get_session_tasks, get_task, get_task_sessions, get_worked_on_task,
     read_task_durable_stop_wait, task_comments,
 };
-use gobby_tasks::diff::{DiffRequest, get_task_diff, task_diff_page};
+#[cfg(unix)]
+use gobby_tasks::diff::get_task_diff;
+use gobby_tasks::diff::{DiffRequest, task_diff_page};
 use gobby_tasks::files::{find_file_overlaps, get_affected_files, get_artifacts};
+#[cfg(unix)]
 use gobby_tasks::git::{CheckoutScope, RepoPathRefusal, resolve_task_repo_path};
 use gobby_tasks::mcp::{TASKS_SERVER, compose, observed_files_candidate_fragments};
 use gobby_tasks::suggest::{SuggestOptions, suggest_next_task};
