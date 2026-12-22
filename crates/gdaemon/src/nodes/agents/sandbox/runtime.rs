@@ -5,30 +5,39 @@
 //! the shared monitor, the policy files, and the preflight. `SandboxLaunch::wrap` is
 //! the only place a provider argv gets wrapped.
 
+#[cfg(unix)]
 pub use super::verify::{verify_srt_content, verify_srt_installation};
+#[cfg(unix)]
 use super::{
     PolicyInputs, caches, cargo, compile_policy, grok_home, monitor, paths, ps_shim, settings,
 };
 use crate::node_commands::{Sandbox, SandboxBackend};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder},
     io::{self, Read, Write},
     os::fd::AsRawFd,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
     process::{ChildStderr, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 /// Managed SRT release the Rust side pins. Equals `SRT_RELEASE.version` in Python.
+#[cfg(unix)]
 pub const SRT_VERSION: &str = super::verify::SRT_RELEASE.version;
 
+#[cfg(unix)]
 pub(super) const SRT_SETTINGS_RELATIVE_PATH: &str = "assets/settings.json";
+#[cfg(unix)]
 pub(super) const SRT_VIOLATIONS_RELATIVE_PATH: &str = "logs/violations.jsonl";
+#[cfg(unix)]
 const PS_SHIM_ENV: &str = "GOBBY_PS_SHIM";
+#[cfg(unix)]
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// A refusal carrying the lockout text the Python oracle reports.
@@ -63,6 +72,7 @@ pub struct SrtInstallation {
 
 /// A launch the chokepoint prepared for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(unix)]
 pub struct SandboxLaunch {
     pub node: PathBuf,
     pub runner: PathBuf,
@@ -81,6 +91,7 @@ pub struct SandboxLaunch {
     pub deny_paths: Vec<PathBuf>,
 }
 
+#[cfg(unix)]
 impl SandboxLaunch {
     /// Wraps `argv` as `[node, runner, --settings, ..., --, <provider>, ...]`. An
     /// empty argv yields only the wrapper prefix.
@@ -118,6 +129,7 @@ pub fn require_managed_srt(sandbox: &Sandbox) -> Result<(), SandboxError> {
 }
 
 /// Verifies the managed install under `inputs.gobby_home`, then prepares the launch.
+#[cfg(unix)]
 pub fn prepare_launch(
     inputs: &PolicyInputs,
     prompt_file: &Path,
@@ -128,6 +140,7 @@ pub fn prepare_launch(
 }
 
 /// Prepares the launch against an already verified installation.
+#[cfg(unix)]
 pub fn prepare_launch_with(
     inputs: &PolicyInputs,
     prompt_file: &Path,
@@ -325,6 +338,7 @@ pub fn prepare_launch_with(
 }
 
 /// Creates the run's directories, each private to the daemon user.
+#[cfg(unix)]
 fn create_run_directories(layout: &caches::RunLayout, assets: &Path) -> Result<(), SandboxError> {
     let cargo_home = layout.cargo_home();
     let dirs = [
@@ -348,6 +362,7 @@ fn create_run_directories(layout: &caches::RunLayout, assets: &Path) -> Result<(
 }
 
 /// `_preflight_srt`: the runner's `--preflight` must exit 0 within the bound.
+#[cfg(unix)]
 fn preflight(launch: &SandboxLaunch, workspace: &Path) -> Result<(), SandboxError> {
     if !launch.node.is_absolute() {
         return Err(SandboxError::new(
@@ -361,9 +376,11 @@ fn preflight(launch: &SandboxLaunch, workspace: &Path) -> Result<(), SandboxErro
 }
 
 /// Stderr kept from a preflight run: enough for a diagnostic line, never unbounded.
+#[cfg(unix)]
 const PREFLIGHT_DETAIL_LIMIT: usize = 64 * 1024;
 
 /// Makes a child's stderr nonblocking, so a read returns at once when nothing is buffered.
+#[cfg(unix)]
 fn set_nonblocking(pipe: &ChildStderr) -> io::Result<()> {
     // SAFETY: the descriptor belongs to `pipe`, which stays alive for this call.
     // F_GETFL takes no third argument; F_SETFL keeps the existing flags.
@@ -377,6 +394,7 @@ fn set_nonblocking(pipe: &ChildStderr) -> io::Result<()> {
 
 /// Moves the bytes buffered on `stderr` into `detail`. It never blocks and never waits
 /// for EOF, so a descendant that inherited the pipe cannot hold the launch.
+#[cfg(unix)]
 fn drain_buffered(stderr: &mut Option<ChildStderr>, detail: &mut Vec<u8>) {
     let Some(pipe) = stderr.as_mut() else {
         return;
@@ -394,6 +412,7 @@ fn drain_buffered(stderr: &mut Option<ChildStderr>, detail: &mut Vec<u8>) {
 }
 
 /// Runs a preflight command within `timeout`, refusing a nonzero exit.
+#[cfg(unix)]
 fn run_preflight(
     command: &[String],
     workspace: &Path,
@@ -457,6 +476,7 @@ fn run_preflight(
 }
 
 /// `_write_private_file`: an exclusive 0600 temporary file, fsynced, then renamed.
+#[cfg(unix)]
 fn write_private_file(path: &Path, content: &[u8]) -> Result<(), SandboxError> {
     let name = path
         .file_name()
@@ -479,10 +499,20 @@ fn write_private_file(path: &Path, content: &[u8]) -> Result<(), SandboxError> {
     written.map_err(|error| SandboxError::new(format!("write {}: {error}", path.display())))
 }
 
+#[cfg(unix)]
 fn lift(error: anyhow::Error) -> SandboxError {
     SandboxError::new(format!("{error:#}"))
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "runtime/tests.rs"]
 mod tests;
+
+/// Unix SRT installations cannot be verified or used on this platform.
+#[cfg(not(unix))]
+pub fn verify_srt_installation(_gobby_home: &Path) -> Result<SrtInstallation, SandboxError> {
+    Err(SandboxError::new(
+        "managed SRT is unavailable on this platform",
+    ))
+}

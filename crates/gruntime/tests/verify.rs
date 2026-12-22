@@ -14,7 +14,9 @@ use anyhow::{Result, bail, ensure};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use gobby_core::grant::presentation::sign_grant;
-use gobby_core::grant::{GrantBundle, PrincipalKind, QdrantCapability, deployment_token};
+use gobby_core::grant::{
+    GrantBundle, PostgresCapability, PrincipalKind, QdrantCapability, deployment_token,
+};
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_runtime::RuntimeFamily;
 use serde_json::{Value, json};
@@ -302,6 +304,47 @@ async fn moved_config_revision_skips() -> Result<()> {
         db.set_revision(&exchange.token, CONFIG_REVISION + 1)
             .await?;
         assert_eq!(exchange.check_untouched().await?, ProxiedCheck::Skipped);
+        Ok(())
+    })
+    .await
+}
+
+/// R4 (#27038 5341): a proxied handshake answer is Python's, so its expiry is checked against
+/// Python's own one-hour issuance (src/gobby/runtime_grants/handshake.py:28) at the same config
+/// revision, whatever `runtime_grant_lifetime_seconds` is published: a lowered key refuses no
+/// Python grant. A guard on tip; it fails on a verifier that reads the key.
+#[tokio::test]
+async fn proxied_grant_lifetime_is_the_python_issuers() -> Result<()> {
+    database_case(async |db| {
+        let exchange = Exchange::issue(db).await?;
+        db.set_active_value(
+            &exchange.token,
+            "runtime_grant_lifetime_seconds",
+            &json!(900),
+        )
+        .await?;
+        let python_shaped = |lifetime: i64| {
+            exchange.resigned(|grant| {
+                let until = grant.issued_at + lifetime;
+                grant.expires_at = until;
+                if let PostgresCapability::Direct { valid_until, .. } =
+                    &mut grant.capabilities.postgres
+                {
+                    *valid_until = (*valid_until).max(until);
+                }
+                Ok(())
+            })
+        };
+        assert_eq!(
+            exchange.check_response(&python_shaped(3600)?).await?,
+            ProxiedCheck::Verified,
+            "Python's one-hour grant verifies under a lowered key"
+        );
+        assert_eq!(
+            exchange.check_response(&python_shaped(3601)?).await?,
+            mismatch("/grant/expires_at"),
+            "a grant past Python's hour is still refused"
+        );
         Ok(())
     })
     .await

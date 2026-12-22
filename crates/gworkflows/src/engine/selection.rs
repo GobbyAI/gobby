@@ -9,8 +9,7 @@ use crate::matching::selectors::{
 };
 use crate::matching::{CommandPatterns, command_patterns_match};
 use crate::normalize::{
-    call_tool_arguments_refusal, canonical_call_tool_input, is_non_object_tool_input,
-    is_shell_tool, tool_input_error,
+    call_tool_arguments_refusal, canonical_call_tool_input, is_shell_tool, rule_tool_input_error,
 };
 
 use super::compiled::{CompiledEffect, CompiledRule, PatternSlot};
@@ -106,9 +105,7 @@ pub(super) fn tool_input(data: &Map<String, Json>) -> Option<&Map<String, Json>>
 /// shows its target's arguments with the routing pair overlaid, or, when the proxy refuses
 /// them, the wrapper without them plus a typed `call_tool_arguments_error`.
 pub(super) fn rule_tool_input(data: &Map<String, Json>) -> Option<Map<String, Json>> {
-    if tool_input_error(data).is_some()
-        || data.get("tool_input").is_some_and(is_non_object_tool_input)
-    {
+    if rule_tool_input_error(data).is_some() {
         return None;
     }
     let raw = tool_input(data).cloned().unwrap_or_default();

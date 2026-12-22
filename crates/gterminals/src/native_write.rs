@@ -3,29 +3,40 @@
 //! mirrors `NativeTerminalRuntime._write` and `write_batch` in
 //! `src/gobby/terminals/native_runtime.py`.
 
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use serde_json::Value;
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(unix)]
 use tokio::sync::Mutex;
 
+#[cfg(unix)]
 use crate::control::{
     ControlClient, ControlError, WriteBatchOp, WriteBatchTarget, WriteKind, WriteRequest,
 };
-use crate::host::{HostFailure, HostOptions, open_control};
+#[cfg(unix)]
+use crate::host::open_control;
+use crate::host::{HostFailure, HostOptions};
 use crate::repository::Terminal;
+#[cfg(unix)]
+use crate::write::Kind;
 use crate::write::{
-    BatchResult, BatchRuntime, BatchTarget, BoxFuture, Delivery, Kind, Runtime, Stage, Step,
-    WriteFailure,
+    BatchResult, BatchRuntime, BatchTarget, BoxFuture, Delivery, Runtime, Stage, Step, WriteFailure,
 };
 
 /// `TEXT_ENTER_DELAY_SECONDS` (`src/gobby/terminals/native_runtime.py`): the
 /// pause between submitted text and its Enter.
+#[cfg(unix)]
 const ENTER_DELAY: Duration = Duration::from_secs(1);
 
 /// Ledger refusals after which `ControlClient` must be discarded.
+#[cfg(unix)]
 const DISCARDING_ERRORS: &[&str] = &["operation_expired", "operation_conflict"];
 
+#[cfg(unix)]
 struct Connection {
     client: ControlClient<UnixStream>,
     epoch: String,
@@ -33,11 +44,14 @@ struct Connection {
 
 /// Writes to Native rows through one connection, reopened after a loss.
 pub struct NativeWrite {
+    #[cfg(unix)]
     options: HostOptions,
+    #[cfg(unix)]
     connection: Mutex<Option<Connection>>,
 }
 
 impl NativeWrite {
+    #[cfg(unix)]
     pub fn new(options: HostOptions) -> Self {
         Self {
             options,
@@ -45,7 +59,13 @@ impl NativeWrite {
         }
     }
 
+    #[cfg(not(unix))]
+    pub fn new(_options: HostOptions) -> Self {
+        Self {}
+    }
+
     /// The held connection, or a newly opened one.
+    #[cfg(unix)]
     async fn open<'s>(
         &self,
         slot: &'s mut Option<Connection>,
@@ -65,6 +85,7 @@ impl NativeWrite {
 
     /// One `write` request. A refusal fails at `stage`; a lost connection
     /// is uncertain.
+    #[cfg(unix)]
     async fn send(
         &self,
         terminal: &Terminal,
@@ -100,6 +121,7 @@ impl NativeWrite {
 }
 
 impl Runtime for NativeWrite {
+    #[cfg(unix)]
     fn write<'a>(
         &'a self,
         terminal: &'a Terminal,
@@ -136,12 +158,22 @@ impl Runtime for NativeWrite {
         })
     }
 
+    #[cfg(not(unix))]
+    fn write<'a>(
+        &'a self,
+        _terminal: &'a Terminal,
+        _step: &'a Step,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async { Err(unsupported_host()) })
+    }
+
     fn batch(&self) -> Option<&dyn BatchRuntime> {
         Some(self)
     }
 }
 
 impl BatchRuntime for NativeWrite {
+    #[cfg(unix)]
     fn write_batch(
         &self,
         targets: Vec<BatchTarget>,
@@ -230,10 +262,35 @@ impl BatchRuntime for NativeWrite {
                 .collect())
         })
     }
+    #[cfg(not(unix))]
+    fn write_batch(
+        &self,
+        targets: Vec<BatchTarget>,
+    ) -> BoxFuture<'_, Result<Vec<BatchResult>, String>> {
+        Box::pin(async move {
+            Ok(targets
+                .into_iter()
+                .map(|target| BatchResult {
+                    result_id: target.result_id,
+                    outcome: Err(unsupported_host()),
+                })
+                .collect())
+        })
+    }
+}
+
+#[cfg(not(unix))]
+fn unsupported_host() -> WriteFailure {
+    refused(
+        Stage::None,
+        "host_unavailable",
+        HostFailure::UnsupportedPlatform,
+    )
 }
 
 /// Drops a held connection when a row's epoch differs from it, so the next
 /// open authenticates the host that now serves those rows.
+#[cfg(unix)]
 fn discard_stale<'a>(slot: &mut Option<Connection>, mut epochs: impl Iterator<Item = &'a str>) {
     let stale = slot
         .as_ref()
@@ -244,6 +301,7 @@ fn discard_stale<'a>(slot: &mut Option<Connection>, mut epochs: impl Iterator<It
 }
 
 /// The bytes one step writes. An unknown key name refuses before any byte.
+#[cfg(unix)]
 fn step_bytes(kind: Kind, payload: &str) -> Result<Vec<u8>, WriteFailure> {
     if kind != Kind::Key {
         return Ok(payload.as_bytes().to_vec());
@@ -256,6 +314,7 @@ fn step_bytes(kind: Kind, payload: &str) -> Result<Vec<u8>, WriteFailure> {
 /// The bytes a named key writes, as `key_bytes.encode_named_key` encodes them
 /// with the default cursor and keypad modes. `enter` stays a name: gterm maps
 /// it to the carriage return the oracle sends.
+#[cfg(unix)]
 fn key_bytes(name: &str) -> Option<&'static [u8]> {
     let bytes: &[u8] = match name {
         "enter" => b"enter",
@@ -295,6 +354,7 @@ fn key_bytes(name: &str) -> Option<&'static [u8]> {
 
 /// One target's operations with each payload encoded. A failed encoding
 /// refuses the whole target before any of it is sent.
+#[cfg(unix)]
 fn batch_operations(target: &BatchTarget) -> Result<Vec<WriteBatchOp>, WriteFailure> {
     let mut operations = Vec::with_capacity(target.operations.len());
     for operation in &target.operations {
@@ -308,6 +368,7 @@ fn batch_operations(target: &BatchTarget) -> Result<Vec<WriteBatchOp>, WriteFail
 }
 
 /// The host terminal a row's locator names.
+#[cfg(unix)]
 fn host_terminal_id(terminal: &Terminal) -> Option<&str> {
     terminal
         .locator
@@ -317,6 +378,7 @@ fn host_terminal_id(terminal: &Terminal) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+#[cfg(unix)]
 const fn write_kind(kind: Kind) -> WriteKind {
     match kind {
         Kind::Text => WriteKind::Text,
@@ -337,6 +399,7 @@ fn refused(stage: Stage, code: &str, detail: impl ToString) -> WriteFailure {
 /// A failed request: `Ok` is a refusal at `stage` that never reached the
 /// PTY, and `Err` is a lost connection, dropped so the next request reopens,
 /// whose request may have landed.
+#[cfg(unix)]
 fn settle(
     slot: &mut Option<Connection>,
     stage: Stage,
@@ -358,6 +421,7 @@ fn settle(
     }
 }
 
+#[cfg(unix)]
 fn uncertain(sent: &[WriteBatchTarget], detail: &str) -> Vec<Result<Delivery, WriteFailure>> {
     sent.iter()
         .map(|_| {
@@ -370,6 +434,7 @@ fn uncertain(sent: &[WriteBatchTarget], detail: &str) -> Vec<Result<Delivery, Wr
 
 /// The host's result for each sent target in order, or `None` when the
 /// reply does not account for them as `host_client.write_batch` checks.
+#[cfg(unix)]
 fn decode(reply: &Value, sent: &[WriteBatchTarget]) -> Option<Vec<Result<Delivery, WriteFailure>>> {
     let results = reply.get("results")?.as_array()?;
     if results.len() != sent.len() {

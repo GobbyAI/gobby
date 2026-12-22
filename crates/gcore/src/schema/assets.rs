@@ -622,6 +622,14 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
         checksum: "a629538aa592ab7665a1ddcbc1ab3a6cb9f855f6c0647c7ea77e8b6c09ce7a20",
         sql: include_str!("../../assets/schema/migrations/512_interactive_role_expiry_slack.sql"),
     },
+    EmbeddedMigration {
+        version: 513,
+        filename: "513_interactive_principal_finite_expiry.sql",
+        checksum: "e8ef44db658e7f2610961d491549b6e0cd619ecc044a1aad05f14b5dcd0837dc",
+        sql: include_str!(
+            "../../assets/schema/migrations/513_interactive_principal_finite_expiry.sql"
+        ),
+    },
 ];
 // Numbered migrations after canonical baseline@420 land here.
 const _: &str = include_str!("../../assets/schema/migrations/.gitkeep");

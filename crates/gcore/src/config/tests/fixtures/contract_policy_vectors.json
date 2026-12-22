@@ -3172,6 +3172,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "runtime_grant_lifetime_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "runtime_handshake_timeout_seconds",
       "public": "plain",
       "removed": false

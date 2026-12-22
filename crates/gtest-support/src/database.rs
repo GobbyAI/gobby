@@ -121,7 +121,7 @@ pub fn start_migrated_run_database(
     }
     // Keep the public template name and advisory lock in sync with tests/fixtures/postgres.py.
     let template = format!("gobby_tpl_p{runner_protocol}_{}", &assets_root_hash[..40]);
-    let pinned = pinned_schema_version(assets_root_hash)?;
+    let pinned = pinned_schema_version(assets_root_hash);
     let mut initialize = Some(initialize);
     let mut stale = None;
     loop {
@@ -150,18 +150,9 @@ pub fn start_migrated_run_database(
 }
 
 /// The schema version this checkout pins for `assets_root_hash`, or `None` for another hash.
-fn pinned_schema_version(assets_root_hash: &str) -> Result<Option<i64>, DatabaseError> {
-    let identity: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../src/gobby/storage/schema_expected_identity.json"
-    ))
-    .map_err(|error| DatabaseError::Template(format!("read the pinned identity: {error}")))?;
-    if identity["assets_root_hash"] != assets_root_hash {
-        return Ok(None);
-    }
-    identity["latest_version"]
-        .as_i64()
-        .map(Some)
-        .ok_or_else(|| DatabaseError::Template("the pinned identity has no version".into()))
+fn pinned_schema_version(assets_root_hash: &str) -> Option<i64> {
+    let identity = gobby_core::schema::schema_identity();
+    (identity.root_hash == assets_root_hash).then_some(i64::from(identity.latest_asset.version))
 }
 
 /// The newest version a database's public schema records, or `None` when it records none.

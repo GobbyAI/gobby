@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:40026ab563638627ae51971ae874875deacba78e"
+    "head:4338d316d9543b6d6ff0cb472d561efe85f0f96d"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -4369,6 +4369,16 @@
           "activation": "live",
           "machineExport": false,
           "default": true
+        },
+        "runtime_grant_lifetime_seconds": {
+          "type": "integer",
+          "namespace": "runtime_grant_lifetime_seconds",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 3600,
+          "description": "Seconds a native runtime grant, and the database credential it carries, stays valid after issue. The native daemon uses the default for a missing value."
         },
         "runtime_handshake_timeout_seconds": {
           "type": "number",

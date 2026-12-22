@@ -1174,15 +1174,18 @@ fn interactive_role_expiry_follows_the_grant_and_rewrites_only_when_short() -> a
         "the reuse must still advance the binding's grant expiry"
     );
 
-    // (2) Reuse whose grant would outlive the role: VALID UNTIL moves to grant + lifetime.
+    // (2) Reuse whose grant would outlive the role: VALID UNTIL moves to grant + lifetime. The
+    // request ends after step (1)'s, because a reuse never moves the binding earlier (513);
+    // R1b and R8 own a shorter request.
     database.admin.batch_execute(&format!(
         "DO $$ BEGIN EXECUTE format('ALTER ROLE %I VALID UNTIL %L', '{role}', \
              clock_timestamp() + INTERVAL '1 minute'); END $$"
     ))?;
-    let (same, reused) = issue(&mut client, LIFETIME)?;
+    let (same, reused) = issue(&mut client, 2.0 * LIFETIME)?;
     assert_eq!(same, role);
     assert!(reused);
-    RoleExpiry::read(&mut client, &role)?.assert_one_lifetime_past_grant(LIFETIME, "short reuse");
+    RoleExpiry::read(&mut client, &role)?
+        .assert_one_lifetime_past_grant(2.0 * LIFETIME, "short reuse");
 
     // (4) Rotation retires the predecessor's login at its drain deadline.
     let rotated: String = client
@@ -1232,6 +1235,362 @@ fn interactive_role_expiry_follows_the_grant_and_rewrites_only_when_short() -> a
     );
     RoleExpiry::read(&mut client, &successor)?
         .assert_one_lifetime_past_grant(LIFETIME, "issue-path rotation");
+    Ok(())
+}
+
+/// One machine, project, checkout and session that interactive principals can be issued for,
+/// and a fresh deployment token.
+fn seed_interactive_scope(client: &mut Client, label: &str) -> anyhow::Result<InteractiveScope> {
+    let scope = InteractiveScope {
+        machine: Uuid::new_v4(),
+        project: Uuid::new_v4(),
+        session: Uuid::new_v4(),
+        token: format!("ix-{label}-{}", Uuid::new_v4().simple()),
+    };
+    let owner = Uuid::new_v4();
+    client.execute(
+        "INSERT INTO users(id, email, name, password_hash) \
+         VALUES ($1, $2, 'Schema Interactive', 'test-only')",
+        &[&owner, &format!("schema-{label}@example.invalid")],
+    )?;
+    client.execute(
+        "INSERT INTO machines(id, hostname, owner_user_id) VALUES ($1, $2, $3)",
+        &[&scope.machine, &format!("schema-{label}"), &owner],
+    )?;
+    client.execute(
+        "INSERT INTO projects(id, name) VALUES ($1, $2)",
+        &[&scope.project, &label],
+    )?;
+    client.execute(
+        "INSERT INTO project_checkouts(machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+        &[
+            &scope.machine,
+            &scope.project,
+            &format!("/tmp/gobby-ix-{label}"),
+        ],
+    )?;
+    client.execute(
+        "INSERT INTO sessions(id, external_id, machine_id, source, project_id) \
+         VALUES ($1, $2, $3, 'test', $4)",
+        &[
+            &scope.session,
+            &format!("schema-{label}"),
+            &scope.machine,
+            &scope.project,
+        ],
+    )?;
+    Ok(scope)
+}
+
+struct InteractiveScope {
+    machine: Uuid,
+    project: Uuid,
+    session: Uuid,
+    token: String,
+}
+
+impl InteractiveScope {
+    /// `issue_or_reuse_interactive_principal` with the expiry given as timestamptz text.
+    fn issue(
+        &self,
+        client: &mut Client,
+        expires_at: &str,
+    ) -> Result<postgres::Row, postgres::Error> {
+        client.query_one(
+            "SELECT role_name::TEXT, reused \
+             FROM gobby_agent_auth.issue_or_reuse_interactive_principal( \
+                 $1, $2, $3, $4, $5::text::timestamptz, $6, NULL::uuid \
+             )",
+            &[
+                &self.token,
+                &self.machine,
+                &self.project,
+                &self.session,
+                &expires_at,
+                &format!("gobby-ix-{}", Uuid::new_v4().simple()),
+            ],
+        )
+    }
+
+    /// `rotate_interactive_principal` with the expiry and drain deadline as timestamptz text.
+    fn rotate(
+        &self,
+        client: &mut Client,
+        expires_at: &str,
+        drain_until: Option<&str>,
+    ) -> Result<postgres::Row, postgres::Error> {
+        client.query_one(
+            "SELECT role_name::TEXT \
+             FROM gobby_agent_auth.rotate_interactive_principal( \
+                 $1, $2, $3, $4, $5::text::timestamptz, $6, $7::text::timestamptz, NULL::uuid \
+             )",
+            &[
+                &self.token,
+                &self.machine,
+                &self.project,
+                &self.session,
+                &expires_at,
+                &format!("gobby-ix-{}", Uuid::new_v4().simple()),
+                &drain_until,
+            ],
+        )
+    }
+}
+
+/// The database's clock plus `seconds`, as timestamptz text.
+fn clock_plus(client: &mut Client, seconds: f64) -> anyhow::Result<String> {
+    Ok(client
+        .query_one(
+            "SELECT (clock_timestamp() + make_interval(secs => $1))::text",
+            &[&seconds],
+        )?
+        .get(0))
+}
+
+/// 512's refusal of an expiry or drain deadline that is not a finite future time.
+fn assert_expiry_refused(result: Result<postgres::Row, postgres::Error>, what: &str) {
+    let error = match result {
+        Ok(_) => panic!("{what}: accepted"),
+        Err(error) => error,
+    };
+    let db = error
+        .as_db_error()
+        .unwrap_or_else(|| panic!("{what}: not a database refusal: {error}"));
+    assert_eq!(db.code(), &SqlState::INVALID_PARAMETER_VALUE, "{what}");
+    assert_eq!(
+        db.message(),
+        "managed principal expiry must be in the future",
+        "{what}"
+    );
+}
+
+/// An interactive principal already issued with a finite expiry `soon`, ready to rotate.
+fn issued_interactive_scope(
+    client: &mut Client,
+    label: &str,
+) -> anyhow::Result<(InteractiveScope, String)> {
+    install_baseline(client)?;
+    let scope = seed_interactive_scope(client, label)?;
+    let soon = clock_plus(client, 600.0)?;
+    scope.issue(client, &soon)?;
+    Ok((scope, soon))
+}
+
+/// N1a (#27038 5341, migration 513): an interactive principal refuses an infinite expiry.
+#[test]
+fn interactive_issue_refuses_an_infinite_expiry() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    install_baseline(&mut client)?;
+    let scope = seed_interactive_scope(&mut client, "n1a")?;
+    assert_expiry_refused(
+        scope.issue(&mut client, "infinity"),
+        "issue with an infinite expiry",
+    );
+    Ok(())
+}
+
+/// N1b (#27038 5341, migration 513): a rotation refuses an infinite expiry.
+#[test]
+fn interactive_rotation_refuses_an_infinite_expiry() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    let (scope, _) = issued_interactive_scope(&mut client, "n1b")?;
+    let drain = clock_plus(&mut client, 60.0)?;
+    assert_expiry_refused(
+        scope.rotate(&mut client, "infinity", Some(&drain)),
+        "rotate with an infinite expiry",
+    );
+    Ok(())
+}
+
+/// N1c (#27038 5341, migration 513): a rotation refuses a missing drain deadline.
+#[test]
+fn interactive_rotation_refuses_a_missing_drain_deadline() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    let (scope, soon) = issued_interactive_scope(&mut client, "n1c")?;
+    assert_expiry_refused(
+        scope.rotate(&mut client, &soon, None),
+        "rotate with no drain deadline",
+    );
+    Ok(())
+}
+
+/// N1d (#27038 5341, migration 513): a rotation refuses an infinite drain deadline.
+#[test]
+fn interactive_rotation_refuses_an_infinite_drain_deadline() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    let (scope, soon) = issued_interactive_scope(&mut client, "n1d")?;
+    assert_expiry_refused(
+        scope.rotate(&mut client, &soon, Some("infinity")),
+        "rotate with an infinite drain deadline",
+    );
+    Ok(())
+}
+
+/// N1e (#27038, a GREEN 5342 row, 23402 (1)): an issue, a reuse and a rotation each refuse a
+/// '-infinity' and a past expiry. The `<= clock_timestamp()` check refused both before 513 too.
+#[test]
+fn interactive_expiry_refuses_negative_infinity_and_the_past() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    let (issued, _) = issued_interactive_scope(&mut client, "n1e")?;
+    let fresh = seed_interactive_scope(&mut client, "n1e-fresh")?;
+    let past = clock_plus(&mut client, -60.0)?;
+    let drain = clock_plus(&mut client, 60.0)?;
+    for expiry in ["-infinity", past.as_str()] {
+        assert_expiry_refused(
+            fresh.issue(&mut client, expiry),
+            &format!("issue with expiry {expiry}"),
+        );
+        assert_expiry_refused(
+            issued.issue(&mut client, expiry),
+            &format!("reuse with expiry {expiry}"),
+        );
+        assert_expiry_refused(
+            issued.rotate(&mut client, expiry, Some(&drain)),
+            &format!("rotate with expiry {expiry}"),
+        );
+    }
+    Ok(())
+}
+
+/// N1f (#27038, a GREEN 5342 row, lead 3d29b4c8): a rotation accepts a past drain deadline and
+/// clamps it to one second after its own clock, as `GREATEST(requested_drain_until,
+/// clock_timestamp() + INTERVAL '1 second')` has done since migration 492. Both the
+/// predecessor binding's deadline and its role's `VALID UNTIL` take the clamped value.
+#[test]
+fn interactive_rotation_clamps_a_past_drain_deadline() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    install_baseline(&mut client)?;
+    let scope = seed_interactive_scope(&mut client, "n1f")?;
+    let soon = clock_plus(&mut client, 600.0)?;
+    let predecessor: String = scope.issue(&mut client, &soon)?.get(0);
+    let past = clock_plus(&mut client, -60.0)?;
+    let started: f64 = client
+        .query_one("SELECT extract(epoch FROM clock_timestamp())::float8", &[])?
+        .get(0);
+    scope.rotate(&mut client, &soon, Some(&past))?;
+    let drained = RoleExpiry::read(&mut client, &predecessor)?;
+    let deadline = drained
+        .drain_deadline
+        .unwrap_or_else(|| panic!("the predecessor has no drain deadline"));
+    assert!(
+        deadline >= started + 1.0 && deadline < started + 10.0,
+        "a past drain deadline is clamped to the rotation's clock + 1 s, got + {} s",
+        deadline - started
+    );
+    assert!(
+        (drained.role_until - deadline).abs() < 0.001,
+        "the predecessor role's VALID UNTIL is the clamped deadline"
+    );
+    Ok(())
+}
+
+/// R8 (#27038 5341, migration 513): a reuse that asks for an earlier expiry keeps the binding's
+/// deadline already issued, so reconciliation does not revoke the generation while a grant
+/// issued against it is still valid.
+#[test]
+fn reuse_with_an_earlier_expiry_is_not_reconciled_early() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    install_baseline(&mut client)?;
+    let scope = seed_interactive_scope(&mut client, "prospective")?;
+
+    let first = clock_plus(&mut client, 60.0)?;
+    let role: String = scope.issue(&mut client, &first)?.get(0);
+    let binding_expiry = |client: &mut Client| -> anyhow::Result<String> {
+        Ok(client
+            .query_one(
+                "SELECT expires_at::text FROM gobby_agent_auth.principal_bindings \
+                 WHERE role_name::TEXT = $1",
+                &[&role],
+            )?
+            .get(0))
+    };
+    let issued = binding_expiry(&mut client)?;
+
+    let earlier = clock_plus(&mut client, 2.0)?;
+    let row = scope.issue(&mut client, &earlier)?;
+    assert!(row.get::<_, bool>(1), "the principal is reused");
+    let captured = binding_expiry(&mut client)?;
+
+    // Past the earlier request, bounded at five seconds, then reconcile.
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(5);
+    loop {
+        let passed: bool = client
+            .query_one(
+                "SELECT clock_timestamp() > $1::text::timestamptz",
+                &[&earlier],
+            )?
+            .get(0);
+        if passed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the clock passes the earlier request"
+        );
+        std::thread::sleep(StdDuration::from_millis(100));
+    }
+    client.execute(
+        "SELECT gobby_agent_auth.reconcile_daemon($1)",
+        &[&scope.machine],
+    )?;
+
+    let revoked: bool = client
+        .query_one(
+            "SELECT revoked_at IS NOT NULL FROM gobby_agent_auth.principal_bindings \
+             WHERE role_name::TEXT = $1",
+            &[&role],
+        )?
+        .get(0);
+    assert!(
+        !revoked,
+        "reconciliation must not revoke a generation whose issued grant is still valid"
+    );
+    let role_exists: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname::TEXT = $1)",
+            &[&role],
+        )?
+        .get(0);
+    assert!(role_exists, "the role still exists");
+    assert_eq!(
+        captured, issued,
+        "a reuse never moves the binding's expiry earlier than a deadline already issued"
+    );
     Ok(())
 }
 

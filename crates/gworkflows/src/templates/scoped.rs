@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
+use minijinja::{Error, ErrorKind, Value as TemplateValue};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{HelperError, RenderError, TemplateMode, Templates, sandbox};
+use super::{HelperError, RenderError, Templates, sandbox};
 use crate::condition::{Args, HelperError as ScopeError, Scope};
+use crate::normalize::ToolInputError;
 
 struct Call {
     name: Arc<str>,
@@ -19,8 +21,24 @@ impl Templates {
         self: &Arc<Self>,
         source: &str,
         context: Map<String, Value>,
+        tool_input_error: Option<ToolInputError>,
         scope: &mut dyn Scope,
     ) -> Result<String, RenderError> {
+        // The template VM raises an invalid value's error only when it looks up the name.
+        let unavailable = tool_input_error.map(|error| {
+            let detail = format!(
+                "tool input unavailable ({} in {})",
+                error.code.as_str(),
+                error.field
+            );
+            let marker = sandbox::Marker::ToolInputUnavailable(detail.clone());
+            (
+                "tool_input",
+                TemplateValue::from(
+                    Error::new(ErrorKind::InvalidOperation, detail).with_source(marker),
+                ),
+            )
+        });
         let mut names = self
             .rule
             .template_from_str(source)
@@ -30,7 +48,9 @@ impl Templates {
             .filter(|name| scope.has_function(name))
             .collect::<Vec<_>>();
         if names.is_empty() {
-            return self.render(TemplateMode::Rule, source, &context);
+            return self.render_rule(source, || {
+                sandbox::context_with_bindings(&context, unavailable)
+            });
         }
         names.sort_unstable();
 
@@ -62,7 +82,7 @@ impl Templates {
                     });
                     (name.as_str(), callable)
                 });
-                sandbox::context_with_bindings(&context, bindings)
+                sandbox::context_with_bindings(&context, bindings.chain(unavailable))
             })
         });
 

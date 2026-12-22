@@ -1,6 +1,9 @@
 //! Frozen launch goldens and isolated node/host acceptance tests for #24375.
+#[cfg(unix)]
 use super::*;
+#[cfg(unix)]
 use gobby_daemon::node_commands::{CONTRACT_VERSION, SpawnPayload};
+#[cfg(unix)]
 use gobby_daemon::nodes::agents::{
     agy_gate::ensure_agy_support_within,
     commands,
@@ -10,20 +13,25 @@ use gobby_daemon::nodes::agents::{
     sandbox::runtime::SandboxLaunch,
     trust::seed_trust,
 };
+#[cfg(unix)]
 use std::sync::Arc;
 
+#[cfg(unix)]
 #[path = "command_tests.rs"]
 mod command_tests;
 
+#[cfg(unix)]
 #[path = "codex_prompt_tests.rs"]
 mod codex_prompt_tests;
 
+#[cfg(unix)]
 fn corpus() -> Result<Value> {
     Ok(serde_json::from_str(include_str!(
         "../fixtures/node_launch/corpus.json"
     ))?)
 }
 
+#[cfg(unix)]
 struct CommandCase {
     _root: tempfile::TempDir,
     cwd: PathBuf,
@@ -34,6 +42,7 @@ struct CommandCase {
     expected: Value,
 }
 
+#[cfg(unix)]
 impl CommandCase {
     fn new(name: &str) -> Result<Self> {
         let corpus = corpus()?;
@@ -109,6 +118,7 @@ impl CommandCase {
 // Each case runs independently so a failure in one provider cannot hide another.
 macro_rules! command_case {
     ($test:ident, $name:literal) => {
+        #[cfg(unix)]
         #[test]
         fn $test() -> Result<()> {
             let case = CommandCase::new($name)?;
@@ -159,6 +169,7 @@ command_case!(
 command_case!(provider_commands_match_python_agy_fresh, "agy-fresh");
 command_case!(provider_commands_match_python_agy_resume, "agy-resume");
 
+#[cfg(unix)]
 #[test]
 fn provider_env_layers() -> Result<()> {
     for entry in corpus()?["cases"].as_array().context("corpus cases")? {
@@ -188,6 +199,7 @@ fn provider_env_layers() -> Result<()> {
 /// child the daemon environment it inherited and its spawn env is set-only, so the launch
 /// prefix must remove the Cargo wrapper and incremental keys: a blank `CARGO_INCREMENTAL`
 /// still turns incremental off.
+#[cfg(unix)]
 #[test]
 fn provider_launch_removes_inherited_cargo_keys() -> Result<()> {
     const KEYS: [&str; 4] = [
@@ -230,6 +242,7 @@ fn provider_launch_removes_inherited_cargo_keys() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn provider_launch_removes_sccache_keys_by_prefix() -> Result<()> {
     const PREFIXED: [&str; 3] = ["SCCACHE_FOO", "SCCACHE_BASEDIRS", "SCCACHE_CACHE_SIZE"];
@@ -280,6 +293,7 @@ fn provider_launch_removes_sccache_keys_by_prefix() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn codex_prompt_placement() -> Result<()> {
     for name in ["codex-fresh", "codex-resume", "codex-oss"] {
@@ -315,6 +329,7 @@ fn codex_prompt_placement() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
     for name in ["claude-fresh", "claude-resume"] {
@@ -370,6 +385,7 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn executable(path: &Path, body: &str) -> Result<()> {
     fs::write(path, format!("#!/bin/sh\n{body}\n"))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
@@ -377,10 +393,12 @@ fn executable(path: &Path, body: &str) -> Result<()> {
 }
 
 /// The gate with a probe limit that only a hang reaches, however loaded the host is.
+#[cfg(unix)]
 fn agy_support(path_env: &str, cwd: &Path) -> Result<(), String> {
     ensure_agy_support_within(path_env, cwd, Duration::from_secs(60))
 }
 
+#[cfg(unix)]
 #[test]
 fn agy_version_gate() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -416,6 +434,7 @@ fn agy_version_gate() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn trust_seeds_workspace_and_realpath() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -460,6 +479,7 @@ fn trust_seeds_workspace_and_realpath() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn codex_prunes_stale_projects_only_when_trust_is_pending() -> Result<()> {
     // Run the pending-path control first, then the already-trusted no-prune case.
@@ -513,6 +533,7 @@ fn codex_prunes_stale_projects_only_when_trust_is_pending() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Result<()> {
     let mut case = LaunchFixture::build(false).await?;
@@ -545,6 +566,7 @@ async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
 struct LaunchFixture {
     tree: SrtTree,
     context: LaunchContext,
@@ -558,6 +580,7 @@ struct LaunchFixture {
     _root: tempfile::TempDir,
 }
 
+#[cfg(unix)]
 impl LaunchFixture {
     async fn new() -> Result<Self> {
         Self::build(false).await
@@ -672,6 +695,7 @@ impl LaunchFixture {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn launch_spawns_and_commits() -> Result<()> {
     let fixture = LaunchFixture::new().await?;
@@ -740,6 +764,7 @@ async fn launch_spawns_and_commits() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn launch_removes_prompt_file() -> Result<()> {
     let fixture = LaunchFixture::new().await?;
@@ -788,6 +813,7 @@ async fn launch_removes_prompt_file() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn launch_aborts_prepared_child_on_commit_failure() -> Result<()> {
     let fixture = LaunchFixture::new().await?;
@@ -831,6 +857,7 @@ async fn launch_aborts_prepared_child_on_commit_failure() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn launch_trust_failure_only_warns() -> Result<()> {
     let fixture = LaunchFixture::new().await?;
@@ -847,6 +874,7 @@ async fn launch_trust_failure_only_warns() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn launch_seeds_provider_trust() -> Result<()> {
     for provider in ["claude", "codex"] {
@@ -873,6 +901,7 @@ async fn launch_seeds_provider_trust() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn codex_symlink_seed_is_refused_with_a_warning() -> Result<()> {
     let output = std::process::Command::new(std::env::current_exe()?)
@@ -903,6 +932,7 @@ fn codex_symlink_seed_is_refused_with_a_warning() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 // test-quality: allow UNCONDITIONAL_SKIP -- not a test: the child process that codex_symlink_seed_is_refused_with_a_warning runs with --ignored to capture the launch warning
 #[ignore = "subprocess helper for capturing the launch trust warning"]
@@ -937,6 +967,7 @@ async fn codex_symlink_warning_child() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn agy_gate_reprobes_binary_changed_during_probe() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -951,6 +982,7 @@ fn agy_gate_reprobes_binary_changed_during_probe() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn agy_gate_probes_again_after_a_timeout() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -971,6 +1003,7 @@ fn agy_gate_probes_again_after_a_timeout() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn agy_gate_probes_again_after_output_held_past_the_exit() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -993,6 +1026,7 @@ fn agy_gate_probes_again_after_output_held_past_the_exit() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn agy_refusal_is_prepare_failed() -> Result<()> {
     let mut fixture = LaunchFixture::new().await?;
@@ -1033,6 +1067,7 @@ async fn agy_refusal_is_prepare_failed() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reconcile_after_restart() -> Result<()> {
     for epoch in [fake_gterm::EPOCH, "previous-host-epoch"] {
@@ -1084,6 +1119,7 @@ async fn reconcile_after_restart() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn exit_before_commit_reply_is_settled_for_owner() -> Result<()> {
     // The second subscribe_events lands after prepare_launch: git rev-parse,
@@ -1158,6 +1194,7 @@ async fn exit_before_commit_reply_is_settled_for_owner() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn exit_events_record_exits() -> Result<()> {
     for cancelled in [false, true] {
@@ -1239,5 +1276,111 @@ async fn exit_events_record_exits() -> Result<()> {
         assert!(exit.launched);
         assert!(exit.workspace.is_some());
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_node_launch_is_unavailable_before_admission() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use gobby_daemon::node_commands::{CONTRACT_VERSION, ErrReply, Stage};
+    use gobby_daemon::nodes::agents::{
+        NodeAgents,
+        commands::{Admitted, admit},
+        launch::LaunchContext,
+        sandbox::runtime::SrtInstallation,
+    };
+    use serde_json::{Value, json};
+    use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+
+    let root = tempfile::tempdir()?;
+    let agents = Arc::new(NodeAgents::open(&root.path().join("node"))?);
+    let home = root.path().join("home");
+    let source = root.path().join("source");
+    fs::create_dir(&source)?;
+    let build = root.path().join("build");
+    let context = Arc::new(LaunchContext {
+        installation: SrtInstallation {
+            root: PathBuf::new(),
+            node: PathBuf::new(),
+            runner: PathBuf::new(),
+        },
+        front_door_url: "http://127.0.0.1:0".into(),
+        home: home.clone(),
+        path_env: String::new(),
+        ambient: Default::default(),
+        cache_env: Default::default(),
+        daemon_port: 0,
+        websocket_port: 0,
+        platform: "win32".into(),
+    });
+    let corpus: Value =
+        serde_json::from_str(include_str!("../fixtures/node_commands/corpus.json"))?;
+    let messages = corpus["messages"]
+        .as_array()
+        .context("command corpus messages")?;
+
+    // Holding the state lock makes any attempted run lookup fail the deadline.
+    let state = agents.state.lock().await;
+    let before = state.clone();
+    for command in ["agent.spawn", "agent.cancel", "terminal.write"] {
+        let name = format!("command.{command}");
+        let case = messages
+            .iter()
+            .find(|case| case["name"] == name)
+            .context("command fixture")?;
+        let mut frame: Value =
+            serde_json::from_str(case["json"].as_str().context("command JSON")?)?;
+        if command == "agent.spawn" {
+            let payload = &mut frame["payload"];
+            payload["source_root"] = json!(source);
+            payload["build_root"] = json!(build);
+            payload["sandbox"]["extra_read_paths"] = json!([]);
+            payload["sandbox"]["extra_write_paths"] = json!([]);
+            payload["sandbox"]["extra_deny_read_paths"] = json!([]);
+            payload["sandbox"]["allow_network"] = json!(false);
+        }
+        let request_id = frame["request_id"]
+            .as_str()
+            .context("fixture request ID")?
+            .to_owned();
+        let mut malformed = frame.clone();
+        malformed["payload"] = Value::Null;
+        let mut wrong_version = malformed.clone();
+        wrong_version["v"] = json!(CONTRACT_VERSION + 1);
+        let mut unknown = malformed.clone();
+        unknown["command"] = json!("node.unknown");
+
+        for (frame, code) in [
+            (frame, "unsupported_platform"),
+            (malformed, "invalid_payload"),
+            (wrong_version, "unsupported_version"),
+            (unknown, "unknown_command"),
+        ] {
+            let reply = tokio::time::timeout(Duration::from_secs(1), async {
+                let admitted = admit(&agents, &context, frame).await;
+                assert!(
+                    matches!(&admitted, Admitted::Answered(_)),
+                    "{command}: admission retained work while expecting {code}"
+                );
+                admitted.run().await.reply
+            })
+            .await
+            .with_context(|| format!("{command}: reply blocked while expecting {code}"))?;
+            let reply: ErrReply = serde_json::from_value(reply)
+                .with_context(|| format!("{command}: expected {code} error reply"))?;
+            assert_eq!(reply.v, CONTRACT_VERSION, "{command}: {code}");
+            assert_eq!(reply.request_id, request_id, "{command}: {code}");
+            assert_eq!(reply.error.code, code, "{command}");
+            assert_eq!(reply.error.stage, Some(Stage::None), "{command}: {code}");
+        }
+    }
+    assert_eq!(*state, before);
+    assert!(!home.try_exists()?, "admission created a provider home");
+    assert!(!build.try_exists()?, "admission created a build root");
+    assert!(
+        fs::read_dir(&source)?.next().is_none(),
+        "admission modified the source"
+    );
     Ok(())
 }
