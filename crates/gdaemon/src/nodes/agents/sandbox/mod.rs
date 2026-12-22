@@ -2,37 +2,56 @@
 //! spawn-time grants, run paths, `compute_sandbox_paths`, and `render_srt_settings`.
 //! Each submodule owns one step; `resolve_srt_policy` runs them in oracle order.
 
+#[cfg(unix)]
 mod caches;
+#[cfg(unix)]
 mod cargo;
 pub mod external_roots;
+#[cfg(unix)]
 mod grant_glob;
+#[cfg(unix)]
 mod grok_home;
+#[cfg(unix)]
 mod monitor;
 mod operator_account;
 mod paths;
+#[cfg(unix)]
 mod prewarm;
+#[cfg(unix)]
 mod ps_shim;
+#[cfg(unix)]
 pub mod reaper;
+#[cfg(unix)]
 pub mod runner_reap;
 pub mod runtime;
+#[cfg(unix)]
 mod settings;
+#[cfg(unix)]
 mod tables;
+#[cfg(unix)]
 mod verify;
+#[cfg(unix)]
 mod workspace_scope;
+#[cfg(unix)]
 mod zig;
+#[cfg(unix)]
 mod zig_tar;
 
-pub(crate) use caches::safe_component;
 pub use operator_account::operator_bootstrap_path;
 
-use crate::node_commands::{Sandbox, SandboxBackend};
+use crate::node_commands::Sandbox;
+#[cfg(unix)]
+use crate::node_commands::SandboxBackend;
+#[cfg(unix)]
 use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+};
+#[cfg(unix)]
+use std::{
+    io,
     process::{Child, ExitStatus},
     thread,
     time::{Duration, Instant},
@@ -104,6 +123,7 @@ pub struct SrtPolicy {
 /// Refuses a grant under a sensitive or credential root with the Python
 /// contract's message. Runs the pre-commit prewarm only when
 /// `prewarm_pre_commit_store` is set.
+#[cfg(unix)]
 pub fn resolve_srt_policy(inputs: &PolicyInputs) -> Result<SrtPolicy> {
     if !inputs.sandbox.enabled || !matches!(inputs.sandbox.backend, SandboxBackend::Srt) {
         bail!("resolve_srt_policy requires an enabled srt sandbox");
@@ -124,6 +144,7 @@ pub fn resolve_srt_policy(inputs: &PolicyInputs) -> Result<SrtPolicy> {
 }
 
 /// One run's compiled policy, before its settings are rendered.
+#[cfg(unix)]
 pub(super) struct CompiledPolicy {
     resolved: paths::ResolvedPaths,
     sandbox: Sandbox,
@@ -132,6 +153,7 @@ pub(super) struct CompiledPolicy {
 
 /// The compile step both launch paths share. `home_writes` and `home_denies` are a
 /// private provider home's grants, added before the sandbox paths are computed.
+#[cfg(unix)]
 pub(super) fn compile_policy(
     inputs: &PolicyInputs,
     home_writes: &[String],
@@ -205,8 +227,27 @@ pub(super) fn compile_policy(
     })
 }
 
-/// The cargo target component that names one checkout's sandbox target: the
-/// checkout's name plus a digest of its resolved path.
+/// `_safe_component`: replace unsafe characters, trim dashes, and cap the length.
+pub(crate) fn safe_component(value: &str, limit: usize, fallback: &str) -> String {
+    let safe: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed: String = safe.trim_matches('-').chars().take(limit).collect();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// The cargo target component for a checkout combines its name and a digest of its resolved path.
 pub fn checkout_component(checkout: &Path) -> String {
     let canonical = paths::resolve_nonstrict(checkout);
     let name = canonical
@@ -215,14 +256,18 @@ pub fn checkout_component(checkout: &Path) -> String {
         .unwrap_or_default();
     format!(
         "{}-{}",
-        caches::safe_component(&name, 64, "checkout"),
-        hash16(canonical.as_os_str().as_bytes())
+        safe_component(&name, 64, "checkout"),
+        hash16(canonical.as_os_str().as_encoded_bytes())
     )
 }
 
 /// The sixteen-hex digest that names one workspace's gcode runtime home.
 pub fn gcode_runtime_digest(workspace: &Path) -> String {
-    hash16(paths::resolve_nonstrict(workspace).as_os_str().as_bytes())
+    hash16(
+        paths::resolve_nonstrict(workspace)
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
 }
 
 /// The first sixteen lowercase hex digits of `sha256(bytes)`.
@@ -236,6 +281,7 @@ fn hash16(bytes: &[u8]) -> String {
 
 /// Waits for `child` up to `timeout`. On expiry the child is killed and reaped, and
 /// `None` comes back.
+#[cfg(unix)]
 fn wait_bounded(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
     let started = Instant::now();
     loop {

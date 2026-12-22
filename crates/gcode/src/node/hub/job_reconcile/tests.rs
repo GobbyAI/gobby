@@ -67,6 +67,7 @@ fn report(digest: &str, points: u64, symbols: u64) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn complete_apply() -> Value {
     json!({"mode": "apply", "success": true, "complete": true})
 }
@@ -231,6 +232,8 @@ fn a_report_without_success_fails_the_attempt() {
     );
 }
 
+// Apply is refused on non-Unix before any step, so apply-mode expectations are Unix-only.
+#[cfg(unix)]
 #[test]
 fn apply_uses_the_observed_digest_and_one_receipt_per_attempt() {
     let dir = private_dir();
@@ -272,6 +275,7 @@ fn apply_uses_the_observed_digest_and_one_receipt_per_attempt() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn an_incomplete_apply_fails_the_attempt_and_keeps_the_last_observation() {
     let dir = private_dir();
@@ -297,6 +301,7 @@ fn an_incomplete_apply_fails_the_attempt_and_keeps_the_last_observation() {
     assert_eq!(receipt.class_counts["points_scanned"], json!(2));
 }
 
+#[cfg(unix)]
 #[test]
 fn apply_repairs_empty_symbols_then_empty_points_before_applying() {
     let dir = private_dir();
@@ -326,6 +331,7 @@ fn apply_repairs_empty_symbols_then_empty_points_before_applying() {
     assert_eq!(receipt.digest.as_deref(), Some("sha256:e2"));
 }
 
+#[cfg(unix)]
 #[test]
 fn an_input_still_empty_after_repair_is_never_applied() {
     let dir = private_dir();
@@ -349,6 +355,7 @@ fn an_input_still_empty_after_repair_is_never_applied() {
     assert_eq!(receipt.class_counts, json!({}));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_index_or_rebuild_fails_the_attempt_with_its_stage() {
     let dir = private_dir();
@@ -380,6 +387,7 @@ fn a_failed_index_or_rebuild_fails_the_attempt_with_its_stage() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_step_hook_runs_before_every_step_and_its_error_fails_the_attempt() {
     let dir = private_dir();
@@ -433,6 +441,7 @@ fn a_step_refusal_on_every_attempt_is_the_recorded_error() {
     assert_eq!(receipt.error.as_deref(), Some("deadline passed"));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_in_process_run_fails_every_dry_run_without_a_vector_store() {
     let dir = private_dir();

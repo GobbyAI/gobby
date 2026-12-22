@@ -1,4 +1,6 @@
 //! Provider launch, exits and host reconciliation for node-local agent runs.
+use super::sandbox::runtime::SrtInstallation;
+#[cfg(unix)]
 use super::{
     NodeAgents,
     agy_gate::ensure_agy_support,
@@ -7,26 +9,35 @@ use super::{
     provider_env::{EnvInputs, build_env},
     sandbox::{
         PolicyInputs, operator_bootstrap_path,
-        runtime::{SandboxLaunch, SrtInstallation, prepare_launch_with},
+        runtime::{SandboxLaunch, prepare_launch_with},
     },
     state::{AgentState, ExitRecord, RunPhase, WorkspaceRecord},
     trust::seed_trust,
     workspace,
 };
+#[cfg(unix)]
 use crate::node_commands::{ExitReason, ReportExit, SpawnPayload};
+#[cfg(unix)]
 use gobby_terminals::control::{ControlError, EventCursor, HostEventKind, SpawnRequest};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+#[cfg(unix)]
+use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions, Permissions},
     io::{ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
+#[cfg(unix)]
 use tokio::task::JoinHandle;
 
 /// The node-level inputs a launch takes besides the payload.
@@ -52,6 +63,7 @@ pub struct LaunchContext {
 
 /// Why a launch did not start a child.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(unix)]
 pub struct LaunchFailure {
     pub reason: ExitReason,
     pub detail: String,
@@ -59,6 +71,7 @@ pub struct LaunchFailure {
     pub maybe_launched: bool,
 }
 
+#[cfg(unix)]
 impl LaunchFailure {
     pub(super) fn new(reason: ExitReason, detail: impl Into<String>) -> Self {
         Self {
@@ -70,15 +83,20 @@ impl LaunchFailure {
 }
 
 /// The commit deadline Python arms for a spawn.
+#[cfg(unix)]
 const COMMIT_DEADLINE_MS: u64 = 30_000;
 /// The initial pane size Python's frame client sets.
+#[cfg(unix)]
 const INITIAL_COLS: u16 = 80;
+#[cfg(unix)]
 const INITIAL_ROWS: u16 = 24;
 /// The exit watcher's pause before it reconnects.
+#[cfg(unix)]
 const WATCH_RETRY: Duration = Duration::from_secs(1);
 
 /// Prepares, spawns and commits one run's provider terminal and records it as launched. A
 /// failure leaves the run in `runs`; the caller settles it as the run's exit.
+#[cfg(unix)]
 pub async fn launch_with(
     agents: &Arc<NodeAgents>,
     context: &LaunchContext,
@@ -92,6 +110,7 @@ pub async fn launch_with(
     }
 }
 
+#[cfg(unix)]
 async fn launch_steps(
     agents: &Arc<NodeAgents>,
     context: &LaunchContext,
@@ -106,10 +125,12 @@ async fn launch_steps(
     start_planned(agents, payload, run_id, cwd, argv, env).await
 }
 
+#[cfg(unix)]
 type Plan = (Vec<String>, BTreeMap<String, String>);
 
 /// Starts a launch's blocking plan on the blocking pool. The caller joins the handle, so an
 /// abandoned plan finishes before its run is cleaned up.
+#[cfg(unix)]
 pub(super) fn spawn_plan(
     agents: &NodeAgents,
     context: &LaunchContext,
@@ -139,6 +160,7 @@ pub(super) fn spawn_plan(
 /// Starts the planned child and records it as launched. A cancel committed before the run is
 /// recorded as launched stops the launch: a prepared child is aborted and the run settles
 /// unlaunched.
+#[cfg(unix)]
 pub(super) async fn start_planned(
     agents: &Arc<NodeAgents>,
     payload: &SpawnPayload,
@@ -171,11 +193,13 @@ pub(super) async fn start_planned(
 }
 
 /// The failure for a run cancelled before its child started.
+#[cfg(unix)]
 pub(super) fn cancelled_failure() -> LaunchFailure {
     LaunchFailure::new(ExitReason::Cancelled, "preparation cancelled")
 }
 
 /// Aborts the child of a run a cancel stopped before launch, and reports the run cancelled.
+#[cfg(unix)]
 async fn abort_cancelled(agents: &NodeAgents, host_terminal_id: &str) -> LaunchFailure {
     let abort = abort_child(agents, host_terminal_id).await;
     LaunchFailure::new(
@@ -186,6 +210,7 @@ async fn abort_cancelled(agents: &NodeAgents, host_terminal_id: &str) -> LaunchF
 
 /// The blocking half of a launch: the agy gate, trust, the prompt file, the chokepoint, and the
 /// provider's argv and env.
+#[cfg(unix)]
 fn prepare(
     gobby_home: &Path,
     context: &LaunchContext,
@@ -226,12 +251,14 @@ fn prepare(
     Ok((argv, provider_env.env))
 }
 
+#[cfg(unix)]
 fn prepare_error(error: anyhow::Error) -> LaunchFailure {
     LaunchFailure::new(ExitReason::PrepareFailed, format!("{error:#}"))
 }
 
 /// Runs the chokepoint over the prompt file. The file leaves the node as soon as the chokepoint
 /// returns, whether it copied the prompt or refused the launch.
+#[cfg(unix)]
 fn prepare_sandbox(
     gobby_home: &Path,
     context: &LaunchContext,
@@ -247,6 +274,7 @@ fn prepare_sandbox(
 /// Launches the sandbox from the resolved policy inputs. The prompt file is removed on every path,
 /// including a failed input resolution, because it exists only for this preparation. A failed
 /// removal is appended to a preparation failure, which keeps its reason.
+#[cfg(unix)]
 fn sandbox_from_inputs(
     inputs: anyhow::Result<PolicyInputs>,
     prompt_file: &Path,
@@ -268,6 +296,7 @@ fn sandbox_from_inputs(
     }
 }
 
+#[cfg(unix)]
 fn policy_inputs(
     gobby_home: &Path,
     context: &LaunchContext,
@@ -318,6 +347,7 @@ fn policy_inputs(
 
 /// The sandbox wrapper with the native env prefix between its `--` and the provider. `wrap`
 /// replaces the provider's argv[0] with the provider executable, so the prefix goes in after.
+#[cfg(unix)]
 fn wrap_with_prefix(sandbox: &SandboxLaunch, prefix: &[String], command: &[String]) -> Vec<String> {
     let wrapped = sandbox.wrap(command);
     let (runner, provider) = wrapped.split_at(wrapped.len() - command.len());
@@ -326,6 +356,7 @@ fn wrap_with_prefix(sandbox: &SandboxLaunch, prefix: &[String], command: &[Strin
 
 /// Spawns the child and commits it, returning its host terminal id. A refused commit aborts the
 /// prepared child.
+#[cfg(unix)]
 async fn start_child(
     agents: &Arc<NodeAgents>,
     payload: &SpawnPayload,
@@ -414,6 +445,7 @@ async fn start_child(
 
 /// Kills a prepared child that will not run. The host has no separate abort, so a kill with
 /// zero grace is the abort. The result is a detail suffix, empty when the kill succeeded.
+#[cfg(unix)]
 async fn abort_child(agents: &NodeAgents, host_terminal_id: &str) -> String {
     let killed = agents
         .host
@@ -430,6 +462,7 @@ async fn abort_child(agents: &NodeAgents, host_terminal_id: &str) -> String {
 
 /// Names the host terminal of a spawned child on its run. The run stays `Preparing` until the
 /// commit succeeds.
+#[cfg(unix)]
 async fn record_host(
     agents: &NodeAgents,
     run_id: &str,
@@ -452,6 +485,7 @@ async fn record_host(
 /// Records the committed child as the run's launch even when a cancel landed meanwhile: the host
 /// already runs the child, so the run owns it. Answers `false` for such a cancel, so the caller
 /// reports the run cancelled and the cancel's own turn stops the launched child.
+#[cfg(unix)]
 async fn record_launched(
     agents: &NodeAgents,
     run_id: &str,
@@ -482,6 +516,7 @@ async fn record_launched(
 /// gone; a failed removal stays queued for `retry_removals`. A failed commit reports the
 /// unrecorded exit beside the launch failure. A run whose commit returned a child is launched:
 /// its exit settles it and keeps the tree, so nothing is rolled back here.
+#[cfg(unix)]
 pub(super) async fn record_failure(
     agents: &NodeAgents,
     run_id: &str,
@@ -553,6 +588,7 @@ pub(super) async fn record_failure(
 }
 
 /// Writes the prompt to `<gobby_home>/node/prompts/<run_id>.md`: mode 0600 in a 0700 directory.
+#[cfg(unix)]
 fn write_prompt_file(
     gobby_home: &Path,
     run_id: &str,
@@ -569,6 +605,7 @@ fn write_prompt_file(
     Ok(path)
 }
 
+#[cfg(unix)]
 fn write_private(directory: &Path, path: &Path, prompt: &str) -> std::io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -584,6 +621,7 @@ fn write_private(directory: &Path, path: &Path, prompt: &str) -> std::io::Result
     file.sync_all()
 }
 
+#[cfg(unix)]
 fn remove_prompt_file(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
@@ -594,6 +632,7 @@ fn remove_prompt_file(path: &Path) -> std::io::Result<()> {
 /// Subscribes to host events and commits an exit for each launched run that ends. Every
 /// subscription reconciles once before it reads events. A gap, an epoch change or a lost
 /// connection restarts it.
+#[cfg(unix)]
 pub async fn watch_exits(agents: &NodeAgents) -> anyhow::Result<()> {
     loop {
         if let Err(error) = watch_once(agents).await {
@@ -606,6 +645,7 @@ pub async fn watch_exits(agents: &NodeAgents) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(unix)]
 async fn watch_once(agents: &NodeAgents) -> anyhow::Result<()> {
     // A dedicated connection: the event reads block, so they cannot hold the shared host client.
     let mut events = agents.host.connect().await?;
@@ -630,6 +670,7 @@ async fn watch_once(agents: &NodeAgents) -> anyhow::Result<()> {
 /// Settles the run that owns `host_terminal_id`, if one does. A launched run settles now; a run
 /// still preparing keeps the exit until its launch records it. A cancelled run reports
 /// `cancelled`; any other run reports `exited`.
+#[cfg(unix)]
 async fn settle_exit(
     agents: &NodeAgents,
     host_terminal_id: &str,
@@ -663,6 +704,7 @@ async fn settle_exit(
 
 /// Settles each launched run whose terminal is absent from the live host's inventory. A present
 /// run stays live, including after a host epoch change, because the inventory is the live host.
+#[cfg(unix)]
 pub async fn reconcile(agents: &NodeAgents) -> anyhow::Result<()> {
     // A list can prove absence only for runs launched before the snapshot.
     // Remember the full record so a replacement under the same ID also survives.
@@ -708,6 +750,7 @@ pub async fn reconcile(agents: &NodeAgents) -> anyhow::Result<()> {
 /// Records a run's exit. A launched run stays `Exited`, keeping its workspace record, until a
 /// report carrying the exit gets 200. A run that never launched drops now and queues its
 /// workspace for removal.
+#[cfg(unix)]
 fn settle(
     state: &mut AgentState,
     run_id: &str,
@@ -750,6 +793,7 @@ pub(super) fn now_ms() -> u64 {
         })
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "launch/tests.rs"]
 mod tests;

@@ -46,6 +46,9 @@ use super::super::{
 use super::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
 use crate::state::TerminalRouteSlot;
 
+#[path = "stored_pane.rs"]
+mod stored_pane;
+
 /// A write route published once, for the life of the rig.
 struct FixedRoute(ResolvedRoute);
 
@@ -1333,17 +1336,18 @@ async fn controlled_rig(n: u128) -> Result<Rig> {
     Ok(rig)
 }
 
-/// T16, case 1: write authority is the binding itself. A terminal the session reaches only
-/// through its terminal context, with no session bound to the row, takes no write. A
-/// same-fixture bound seat takes the wake.
+/// T16, case 1: write authority is the binding itself. A terminal the session's context names,
+/// with no session bound to the row, is no route: the depth-0 wake fails as
+/// `no_live_wake_channel` (Python's no-binding branch, events/wake.py:645-650) and nothing is
+/// written. A same-fixture bound seat takes the wake.
 #[tokio::test]
-async fn a_context_routed_unbound_terminal_takes_no_write() -> Result<()> {
+async fn a_context_named_unbound_terminal_takes_no_route_or_write() -> Result<()> {
     let rig = controlled_rig(400).await?;
     let (session, terminal) = rig.seat(402).await?;
     rig.pane.fire(Interrupt::Unbind(terminal)).await;
     assert_eq!(
         rig.dispatch(session).await?,
-        skipped("send_keys_target_unconfirmed")
+        LiveWake::Failed(None, "no_live_wake_channel")
     );
     assert!(rig.pane.writes().is_empty(), "{:?}", rig.pane.writes());
     Ok(())

@@ -1,7 +1,7 @@
 use crate::config::Context;
 use crate::db;
 use crate::graph::code_graph::{
-    self, BatchGate, GraphLifecycleAction, GraphLifecycleOutput, SnapshotHold,
+    self, BatchGate, BatchOutcome, GraphLifecycleAction, GraphLifecycleOutput, SnapshotHold,
 };
 use crate::index_lock::{self, IndexLockPolicy, ProjectFileLockSet};
 use crate::output::{self, Format};
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const GRAPH_SYNC_CONTRACT_EXIT_CODE: u8 = 2;
 
@@ -114,10 +115,14 @@ pub(super) fn run_lifecycle_action_with_backend(
     backend: &impl LifecycleBackend,
 ) -> anyhow::Result<()> {
     let output = backend.run(ctx, action)?;
+    print_lifecycle_output(&output, format)
+}
+
+fn print_lifecycle_output(output: &GraphLifecycleOutput, format: Format) -> anyhow::Result<()> {
     match format {
         Format::Json => output::print_json(&output.payload),
         Format::Text => {
-            output::print_text(&format_success_text(&output))?;
+            output::print_text(&format_success_text(output))?;
             output::print_json(&output.payload)
         }
     }
@@ -368,21 +373,37 @@ fn retire_replaced_versions(
 }
 
 pub(crate) fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
+    clear_project_graph_with_deadline(ctx, None)?
+        .ok_or_else(|| anyhow::anyhow!("graph clear deferred without a deadline"))
+}
+
+fn clear_project_graph_with_deadline(
+    ctx: &Context,
+    deadlines: Option<OrphanGraphDeadlines>,
+) -> anyhow::Result<Option<GraphLifecycleOutput>> {
     code_graph::require_graph_reads(ctx)?;
-    // Held for the whole clear, so no store snapshot forks under its delete batches.
-    let mut hold = SnapshotHold::acquire(ctx, None)?;
-    let mut conn = db::connect_readwrite(&ctx.database_url)?;
-    let files_marked_pending = db::reset_graph_sync_for_project(&mut conn, &ctx.project_id)?;
-    // Only a session whose own binding claims this overlay may rewrite its pins: row-level
-    // security checks each pin's source against the session's projects. Any other session (the
-    // orphan sweep's grant for a dead overlay among them) leaves the pins alone, and the daemon
-    // deletes a purged overlay's pins with its hub row.
-    if db::session_overlay_claim(&mut conn)? == Some(db::id_param(&ctx.project_id)?) {
-        db::reset_pin_graph_projection(&mut conn, &ctx.machine_id, &ctx.project_id)?;
+    let (mut hold, files_marked_pending) = if let Some(deadlines) = deadlines {
+        // The child watchdog bounds PostgreSQL work. A slow SQL call must not hold save off.
+        let files_marked_pending = reset_graph_index(ctx)?;
+        if Instant::now() >= deadlines.work {
+            return Ok(None);
+        }
+        (
+            SnapshotHold::acquire_bounded(ctx, deadlines.work, deadlines.cleanup)?,
+            files_marked_pending,
+        )
+    } else {
+        let hold = SnapshotHold::acquire(ctx, None)?;
+        (hold, reset_graph_index(ctx)?)
+    };
+    if matches!(
+        code_graph::clear_project(ctx, &mut hold, deadlines.map(|deadlines| deadlines.work))?,
+        BatchOutcome::Deferred(_)
+    ) {
+        return Ok(None);
     }
-    code_graph::clear_project(ctx, &mut hold)?;
     let report = ProjectionSyncReport::ok(0, 0);
-    Ok(lifecycle_output(
+    Ok(Some(lifecycle_output(
         GraphLifecycleAction::Clear,
         ctx,
         json!({
@@ -398,7 +419,18 @@ pub(crate) fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycl
             "files_marked_pending": files_marked_pending,
             "summary": format!("marked {files_marked_pending} files pending and cleared graph projection"),
         }),
-    ))
+    )))
+}
+
+fn reset_graph_index(ctx: &Context) -> anyhow::Result<u64> {
+    let mut conn = db::connect_readwrite(&ctx.database_url)?;
+    let files_marked_pending = db::reset_graph_sync_for_project(&mut conn, &ctx.project_id)?;
+    // Only a session whose own binding claims this overlay may rewrite its pins. The orphan
+    // sweep's grant leaves pins alone and the daemon deletes them with the purged hub row.
+    if db::session_overlay_claim(&mut conn)? == Some(db::id_param(&ctx.project_id)?) {
+        db::reset_pin_graph_projection(&mut conn, &ctx.machine_id, &ctx.project_id)?;
+    }
+    Ok(files_marked_pending)
 }
 
 pub(crate) fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
@@ -557,6 +589,9 @@ pub(crate) fn clear_with_mode(
     format: Format,
     orphan_only: bool,
 ) -> anyhow::Result<()> {
+    if orphan_only && let Some(deadlines) = orphan_graph_deadlines()? {
+        return clear_orphan_with_deadline(ctx, format, deadlines);
+    }
     index_lock::with_exclusive_project_lock(ctx, || {
         if orphan_only {
             crate::commands::orphan::require_orphan(ctx)?;
@@ -568,6 +603,85 @@ pub(crate) fn clear_with_mode(
             &CodeGraphLifecycleBackend,
         )
     })
+}
+
+#[derive(Clone, Copy)]
+struct OrphanGraphDeadlines {
+    work: Instant,
+    cleanup: Instant,
+}
+
+fn orphan_graph_deadlines() -> anyhow::Result<Option<OrphanGraphDeadlines>> {
+    let work = std::env::var_os("GOBBY_GCODE_ORPHAN_GRAPH_DEADLINE_MS");
+    let cleanup = std::env::var_os("GOBBY_GCODE_ORPHAN_GRAPH_CLEANUP_DEADLINE_MS");
+    if work.is_none() && cleanup.is_none() {
+        return Ok(None);
+    }
+    let now = SystemTime::now();
+    let instant = Instant::now();
+    let parse = |value: Option<std::ffi::OsString>| -> anyhow::Result<Instant> {
+        let value = value
+            .ok_or_else(|| anyhow::anyhow!("orphan graph deadlines must be supplied together"))?;
+        let millis: u64 = value
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("orphan graph deadline must be UTF-8"))?
+            .parse()?;
+        let expires = UNIX_EPOCH
+            .checked_add(Duration::from_millis(millis))
+            .ok_or_else(|| anyhow::anyhow!("orphan graph deadline is out of range"))?;
+        let remaining = expires.duration_since(now).unwrap_or_default();
+        instant
+            .checked_add(remaining)
+            .ok_or_else(|| anyhow::anyhow!("orphan graph deadline is out of range"))
+    };
+    let work = parse(work)?;
+    let cleanup = parse(cleanup)?;
+    anyhow::ensure!(
+        work <= instant || cleanup > work,
+        "orphan graph cleanup deadline must follow the work deadline"
+    );
+    Ok(Some(OrphanGraphDeadlines { work, cleanup }))
+}
+
+fn clear_orphan_with_deadline(
+    ctx: &Context,
+    format: Format,
+    deadlines: OrphanGraphDeadlines,
+) -> anyhow::Result<()> {
+    use index_lock::IndexLockResult;
+    let remaining = deadlines.work.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        let result = index_lock::with_project_lock(
+            ctx,
+            IndexLockPolicy::Wait {
+                max_wait: remaining,
+            },
+            || {
+                crate::commands::orphan::require_orphan(ctx)?;
+                if Instant::now() >= deadlines.work {
+                    return Ok(None);
+                }
+                match clear_project_graph_with_deadline(ctx, Some(deadlines)) {
+                    Err(error)
+                        if gobby_core::falkor::suspension::SnapshotWaitDeferred::is_in(&error)
+                            || Instant::now() >= deadlines.work =>
+                    {
+                        Ok(None)
+                    }
+                    result => result,
+                }
+            },
+        );
+        match result {
+            Ok(IndexLockResult::Acquired(Some(output))) => {
+                return print_lifecycle_output(&output, format);
+            }
+            Ok(_) => (),
+            Err(error) if error.is::<index_lock::LockWaitTimeout>() => (),
+            Err(error) => return Err(error),
+        }
+    }
+    output::print_json(&json!({"success": false, "code": "code_graph_cleanup_deferred"}))
 }
 
 pub fn rebuild(ctx: &Context, format: Format) -> anyhow::Result<()> {

@@ -246,6 +246,27 @@ impl TestDb {
         Ok(())
     }
 
+    /// Sets one published active value in place, keeping the revision.
+    pub async fn set_active_value(&self, token: &str, key: &str, value: &Value) -> Result<()> {
+        let changed = self
+            .admin
+            .execute(
+                &format!(
+                    "UPDATE \"{}\".config_active_state \
+                     SET state = jsonb_set(state, ARRAY['active_values', $2::text], $3::text::jsonb) \
+                     WHERE deployment_token = $1",
+                    self.schema
+                ),
+                &[&token, &key, &value.to_string()],
+            )
+            .await?;
+        ensure!(
+            changed == 1,
+            "one published row for the deployment: {changed}"
+        );
+        Ok(())
+    }
+
     pub async fn unpublish(&self, token: &str) -> Result<()> {
         self.admin
             .execute(

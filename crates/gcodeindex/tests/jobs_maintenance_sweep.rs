@@ -6,11 +6,14 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+#[cfg(unix)]
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime};
 
 use gobby_code::node::hub::job_maintenance::ReconcileOutcome;
 use gobby_codeindex::jobs::breaker::{BreakerLimits, BreakerState, Monotonic, SyncCircuitBreaker};
@@ -248,7 +251,13 @@ struct FakeCommands {
 }
 
 impl SweepCommands for FakeCommands {
-    fn graph_clear_orphan(&self, project_id: &str, env: &ProviderEnvironment) -> ClearOutcome {
+    fn graph_clear_orphan(
+        &self,
+        project_id: &str,
+        env: &ProviderEnvironment,
+        _cutoff: SystemTime,
+        _cleanup_cutoff: SystemTime,
+    ) -> ClearOutcome {
         appended(
             &self.log,
             format!("graph_clear {project_id} grant={}", grant(env)),
@@ -1026,6 +1035,8 @@ fn an_adoption_error_stops_the_pass() {
 
 // --- the sweep's `gcode` children (gcode_gateway.py:313-348, :380-407) ---
 
+// These fixtures execute a chmod'd POSIX shell script as gcode.
+#[cfg(unix)]
 fn fake_gcode(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("gcode");
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake gcode");
@@ -1033,7 +1044,87 @@ fn fake_gcode(dir: &Path, body: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
+#[test]
+fn orphan_graph_deadline_retains_authority_and_retries() {
+    let harness = Harness::new();
+    harness.orphans(&[O1]);
+    let binary = fake_gcode(
+        harness.dir.path(),
+        r#"case "$1 $2" in
+'graph clear')
+    dir="${0%/*}"
+    if [ ! -f "$dir/first-deadline" ]; then
+        printf '%s\n' "$GOBBY_GCODE_ORPHAN_GRAPH_DEADLINE_MS" > "$dir/first-deadline"
+        printf '%s\n' "$GOBBY_GCODE_ORPHAN_GRAPH_CLEANUP_DEADLINE_MS" > "$dir/cleanup-deadline"
+        printf '%s\n' '{"success":false,"code":"code_graph_cleanup_deferred"}'
+        exit 0
+    fi
+    ;;
+'vector clear') touch "${0%/*}/vector-cleared" ;;
+*) exit 9 ;;
+esac
+printf '%s\n' '{"success":true}'"#,
+    );
+    let sweep = MaintenanceSweep::new(
+        Arc::clone(&harness.sweep_store) as Arc<dyn SweepStore>,
+        Some(Arc::new(GcodeCliSweepCommands::new(binary))),
+        Arc::new(|| BOTH),
+        Some(Arc::new(|| Ok(Vec::new()))),
+    );
+    let job = MaintenanceJob::new(
+        Arc::clone(&harness.store) as Arc<dyn MaintenanceStore>,
+        Some(Arc::clone(&harness.launch) as Arc<dyn MaintenanceLaunch>),
+        None,
+        Arc::clone(&harness.breaker),
+    )
+    .with_sweep(sweep);
+    let settings = MaintenanceSettings {
+        index_timeout: Duration::from_secs(8),
+        ..settings()
+    };
+    let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let first = job.pass(&ctx(), &settings).expect("deferred pass");
+    let finished = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+
+    assert!(
+        first.sweep.failed.is_empty(),
+        "an expired cooperative slice must be retryable rather than a command failure"
+    );
+    assert!(first.sweep.purged.is_empty());
+    assert!(first.sweep.deferred.contains(O1));
+    assert_eq!(harness.count(&format!("purge {O1}")), 0);
+    assert!(!harness.dir.path().join("vector-cleared").exists());
+    let deadline: u128 = fs::read_to_string(harness.dir.path().join("first-deadline"))
+        .expect("the graph child ran")
+        .trim()
+        .parse()
+        .expect("the graph child must receive an absolute cutoff in milliseconds");
+    assert!(deadline > started.as_millis());
+    assert!(deadline <= (finished + settings.index_timeout / 2).as_millis());
+    let cleanup: u128 = fs::read_to_string(harness.dir.path().join("cleanup-deadline"))
+        .expect("the graph child recorded its cleanup cutoff")
+        .trim()
+        .parse()
+        .expect("the graph child must receive its own cleanup cutoff");
+    assert_eq!(cleanup - deadline, (settings.index_timeout / 2).as_millis());
+
+    let second = job.pass(&ctx(), &settings).expect("retry pass");
+    assert_eq!(second.sweep.purged, [O1]);
+    assert!(harness.dir.path().join("vector-cleared").exists());
+    assert_eq!(harness.count(&format!("purge {O1}")), 1);
+}
+
+fn synthetic_graph_clear(
+    commands: &GcodeCliSweepCommands,
+    env: &ProviderEnvironment,
+) -> ClearOutcome {
+    let now = SystemTime::now();
+    commands.graph_clear_orphan(O1, env, now + GRAPH_TIMEOUT / 2, now + GRAPH_TIMEOUT)
+}
+
 /// A fake `gcode` that records its argv and the launch's marker, then runs `then`.
+#[cfg(unix)]
 fn recording(dir: &Path, then: &str) -> (GcodeCliSweepCommands, ProviderEnvironment) {
     let body = format!(
         r#"printf '%s\n' "$@" > "$SWEEP_RECORD"
@@ -1050,6 +1141,7 @@ printf 'marker=%s\n' "$SWEEP_MARKER" >> "$SWEEP_RECORD"
     (GcodeCliSweepCommands::new(fake_gcode(dir, &body)), env)
 }
 
+#[cfg(unix)]
 fn recorded(dir: &Path) -> Vec<String> {
     fs::read_to_string(dir.join("record"))
         .unwrap()
@@ -1058,6 +1150,7 @@ fn recorded(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 const CLEARED: &str = r#"echo '{"success":true,"action":"clear"}'"#;
 
 #[test]
@@ -1074,12 +1167,13 @@ fn installed_sweep_commands_run_the_managed_gcode() {
     assert_eq!(VECTOR_TIMEOUT, Duration::from_secs(120));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_graph_clear_is_orphan_only_with_its_value_in_flag_form() {
     let dir = TempDir::new().unwrap();
     let (commands, env) = recording(dir.path(), CLEARED);
 
-    let outcome = commands.graph_clear_orphan(O1, &env);
+    let outcome = synthetic_graph_clear(&commands, &env);
 
     assert_eq!(outcome, ClearOutcome::Cleared);
     assert_eq!(
@@ -1096,6 +1190,7 @@ fn the_graph_clear_is_orphan_only_with_its_value_in_flag_form() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_vector_clear_drops_the_collection_orphan_only_with_its_value_in_flag_form() {
     let dir = TempDir::new().unwrap();
@@ -1119,6 +1214,7 @@ fn the_vector_clear_drops_the_collection_orphan_only_with_its_value_in_flag_form
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_graph_listing_passes_its_root_or_id_as_one_flag_form_argument() {
     let dir = TempDir::new().unwrap();
@@ -1158,6 +1254,7 @@ fn a_graph_listing_passes_its_root_or_id_as_one_flag_form_argument() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_clear_reporting_failure_on_success_exit_is_a_failure() {
     let dir = TempDir::new().unwrap();
@@ -1167,13 +1264,14 @@ fn a_clear_reporting_failure_on_success_exit_is_a_failure() {
     );
 
     for outcome in [
-        commands.graph_clear_orphan(O1, &env),
+        synthetic_graph_clear(&commands, &env),
         commands.vector_clear_orphan(O1, &env),
     ] {
         assert!(matches!(outcome, ClearOutcome::Failed(_)), "{outcome:?}");
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_clear_refused_because_the_project_came_back_alive_is_no_longer_orphaned() {
     let dir = TempDir::new().unwrap();
@@ -1186,7 +1284,7 @@ exit 1"#
     );
 
     assert_eq!(
-        commands.graph_clear_orphan(O1, &env),
+        synthetic_graph_clear(&commands, &env),
         ClearOutcome::NoLongerOrphaned
     );
     assert_eq!(
@@ -1195,6 +1293,7 @@ exit 1"#
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_refused_orphan_check_is_a_failure_without_its_credentials() {
     let dir = TempDir::new().unwrap();
@@ -1207,7 +1306,7 @@ exit 1"#
         ),
     );
 
-    let outcome = commands.graph_clear_orphan(O1, &env);
+    let outcome = synthetic_graph_clear(&commands, &env);
 
     let ClearOutcome::Failed(failure) = outcome else {
         panic!("expected a failure, got {outcome:?}");
@@ -1215,6 +1314,7 @@ exit 1"#
     assert!(!failure.detail.contains("hunter2"), "{}", failure.detail);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_listing_without_a_string_list_of_project_ids_is_a_failure() {
     for then in [
@@ -1240,7 +1340,7 @@ fn a_missing_binary_is_an_unavailable_failure() {
     let commands = GcodeCliSweepCommands::new(dir.path().join("absent-gcode"));
     let env = ProviderEnvironment::new();
 
-    let ClearOutcome::Failed(failure) = commands.graph_clear_orphan(O1, &env) else {
+    let ClearOutcome::Failed(failure) = synthetic_graph_clear(&commands, &env) else {
         panic!("expected a failure");
     };
     assert_eq!(failure.kind, FailureKind::Unavailable);

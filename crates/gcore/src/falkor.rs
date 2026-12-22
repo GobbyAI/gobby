@@ -97,8 +97,17 @@ impl GraphClient {
         cypher: &str,
         params: Option<HashMap<String, String>>,
     ) -> anyhow::Result<Vec<Row>> {
+        self.query_with_timeout(cypher, params, self.query_timeout)
+    }
+
+    fn query_with_timeout(
+        &mut self,
+        cypher: &str,
+        params: Option<HashMap<String, String>>,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<Row>> {
         let query = construct_query(cypher, params.as_ref());
-        let response = graph_query_cmd(&self.graph_name, &query, self.query_timeout)
+        let response = graph_query_cmd(&self.graph_name, &query, timeout)
             .query::<RedisValue>(&mut self.connection)?;
         parse_compact_response(response)
     }
@@ -113,6 +122,19 @@ impl GraphClient {
         self.connection.set_read_timeout(Some(socket_budget))?;
         self.connection.set_write_timeout(Some(socket_budget))?;
         self.query(cypher, params)
+    }
+
+    /// Bound both the transport and the server query before sending a command.
+    pub fn query_with_budget(
+        &mut self,
+        cypher: &str,
+        params: Option<HashMap<String, String>>,
+        budget: Duration,
+    ) -> anyhow::Result<Vec<Row>> {
+        let timeout = bounded_query_timeout(self.query_timeout, budget)?;
+        self.connection.set_read_timeout(Some(budget))?;
+        self.connection.set_write_timeout(Some(budget))?;
+        self.query_with_timeout(cypher, params, timeout)
     }
 
     /// The underlying Redis connection, for store commands outside `GRAPH.QUERY`.
@@ -236,6 +258,11 @@ fn query_timeout_from_socket(socket_timeout: Duration) -> Duration {
         .checked_sub(Duration::from_secs(1))
         .filter(|timeout| *timeout > Duration::ZERO)
         .unwrap_or(Duration::from_millis(1))
+}
+
+fn bounded_query_timeout(configured: Duration, budget: Duration) -> anyhow::Result<Duration> {
+    anyhow::ensure!(budget.as_millis() > 0, "graph query budget expired");
+    Ok(configured.min(query_timeout_from_socket(budget)))
 }
 
 fn graph_query_cmd(graph_name: &str, query: &str, timeout: Duration) -> Cmd {

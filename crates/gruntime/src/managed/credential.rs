@@ -17,7 +17,8 @@ use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
 use super::bootstrap::{
-    Bootstrap, delete_bootstrap, delete_retry_record, materialize_bootstrap, write_retry_record,
+    Bootstrap, delete_bootstrap, delete_retry_record, materialize_bootstrap, require_private_files,
+    write_retry_record,
 };
 use super::launch::resolve;
 use super::rotation::{GRANT_FILE, RotationContext, rewrite_launch_grant};
@@ -340,6 +341,7 @@ impl ManagedCredentials {
         rewriter: Option<&RotationContext<'_>>,
         project: Option<Uuid>,
     ) -> Result<Result<ManagedCredential, CredentialError>, CredentialError> {
+        require_private_files()?;
         let issued_at = SystemTime::now();
         let expires_at = validate_expiry(issued_at, request.expires_at)?;
         self.heartbeat().await?;
@@ -495,6 +497,7 @@ impl ManagedCredentials {
         &self,
         request: MaintenanceRequest,
     ) -> Result<MaintenanceCredential, CredentialError> {
+        require_private_files()?;
         let issued_at = SystemTime::now();
         let expires_at = validate_expiry(issued_at, request.expires_at)?;
         self.heartbeat().await?;
@@ -628,7 +631,15 @@ impl ManagedCredentials {
                 reason,
                 failure_code,
             )
-            .map_err(|_| CredentialError::Issuance)?;
+            .map_err(|_| {
+                if cfg!(unix) {
+                    CredentialError::Issuance
+                } else {
+                    CredentialError::InvalidRequest(
+                        "managed credential revocation retry records are unsupported on this platform",
+                    )
+                }
+            })?;
             return Ok(RevocationOutcome {
                 completed: false,
                 revoked_count: 0,
@@ -878,7 +889,9 @@ fn normpath(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_path, normpath};
+    #[cfg(unix)]
+    use super::canonical_path;
+    use super::normpath;
 
     #[test]
     fn normpath_matches_python() {
@@ -899,6 +912,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn canonical_path_follows_dangling_links_as_python() {
         // os.path.realpath(os.path.normpath(path)), where `link` names a missing target.

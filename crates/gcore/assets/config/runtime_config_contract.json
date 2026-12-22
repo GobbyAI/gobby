@@ -4959,6 +4959,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 3600,
+      "description": "Seconds a native runtime grant, and the database credential it carries, stays valid after issue. The native daemon uses the default for a missing value.",
+      "key": "runtime_grant_lifetime_seconds",
+      "machineExport": false,
+      "namespace": "runtime_grant_lifetime_seconds",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 30.0,
       "description": "Seconds a managed runtime waits for the daemon's runtime handshake. Runtimes use the default for a value that is not above 0 and at most 300.",
       "key": "runtime_handshake_timeout_seconds",

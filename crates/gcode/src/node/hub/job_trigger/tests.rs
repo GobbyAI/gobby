@@ -516,6 +516,8 @@ fn index_files_applies_the_configured_excludes() {
     );
 }
 
+// The fixture is a Unix symlink.
+#[cfg(unix)]
 #[test]
 fn a_link_inside_the_root_is_indexed_as_its_target() {
     let (run, mut conn) = database();
@@ -637,7 +639,8 @@ fn index_files_indexes_named_files_and_returns_busy_ones() {
 }
 
 /// Writes `src/ok.rs` under `root`, and two ways out of it to files in `out`: the file link
-/// `src/leak.rs` and the directory link `link`, which holds `x.rs`.
+/// `src/leak.rs` and the directory link `link`, which holds `x.rs`. The links are Unix symlinks.
+#[cfg(unix)]
 fn link_outside(root: &Path, out: &Path) {
     write(root, "src/ok.rs", "pub fn inside_ok() {}\n");
     write(out, "secret.rs", "pub fn outside_secret() {}\n");
@@ -648,6 +651,8 @@ fn link_outside(root: &Path, out: &Path) {
 }
 
 /// The rows that carry the paths or the content of [`link_outside`]'s outside files.
+/// Its only callers are the Unix-only link tests.
+#[cfg(unix)]
 fn leaked(conn: &mut Client) -> i64 {
     conn.query_one(
         "SELECT (SELECT count(*) FROM code_indexed_files
@@ -663,6 +668,8 @@ fn leaked(conn: &mut Client) -> i64 {
 /// The queue is a second source of paths, and its own guard reads only a path's text. Queued
 /// work is held to the same root as the batch's files: a path that a link leads outside is
 /// never read, whether it is named alone or as a whole-tree run's filter.
+// Uses link_outside, whose fixture links are Unix symlinks.
+#[cfg(unix)]
 #[test]
 fn queued_work_never_reads_a_link_resolving_outside_the_root() {
     let (run, mut conn) = database();
@@ -705,6 +712,8 @@ fn queued_work_never_reads_a_link_resolving_outside_the_root() {
     );
 }
 
+// Uses link_outside, whose fixture links are Unix symlinks.
+#[cfg(unix)]
 #[test]
 fn index_files_never_reads_a_link_resolving_outside_the_root() {
     let (run, mut conn) = database();

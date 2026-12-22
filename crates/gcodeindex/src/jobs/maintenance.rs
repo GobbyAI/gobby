@@ -386,7 +386,9 @@ impl MaintenanceJob {
         let launch = self.launch.as_deref();
         let mut report = PassReport::default();
         let mut sweep_pass = match &self.sweep {
-            Some(sweep) => Some(sweep.begin(ctx, launch, &mut report.sweep)?),
+            Some(sweep) => {
+                Some(sweep.begin(ctx, launch, settings.index_timeout, &mut report.sweep)?)
+            }
             None => None,
         };
         let projects = self.store.list_projects()?;
