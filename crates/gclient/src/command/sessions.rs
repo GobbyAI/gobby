@@ -112,7 +112,7 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
         ),
         "--help" => return Err(stdout(format!("{GROUP_USAGE}{GROUP_HELP}"))),
         other => {
-            let message = if other.starts_with('-') {
+            let message = if other.starts_with('-') && other != "-" {
                 let (option, value) = option_parts(other);
                 if option == "--help" && value.is_some() {
                     return Err(no_value(option));

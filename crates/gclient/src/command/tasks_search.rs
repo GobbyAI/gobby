@@ -85,6 +85,36 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             only_positionals = true;
             continue;
         }
+        if !argument.starts_with("--") {
+            // Click walks a short cluster one letter at a time (click/parser.py
+            // _match_short_opt): a flag letter is set and the walk goes on; a valued letter
+            // takes the rest of the word, else the next argument, and ends the walk.
+            for (at, letter) in argument.char_indices().skip(1) {
+                let flag = match letter {
+                    'a' => {
+                        options.all_projects = true;
+                        continue;
+                    }
+                    't' => "-t",
+                    'p' => "-p",
+                    'n' => "-n",
+                    _ => return Err(usage(&no_such_option(&format!("-{letter}"), &[]))),
+                };
+                let rest = &argument[at + letter.len_utf8()..];
+                let value = Some(rest)
+                    .filter(|rest| !rest.is_empty())
+                    .or_else(|| arguments.next())
+                    .ok_or_else(|| {
+                        click_error(&format!("Option '{flag}' requires an argument."))
+                    })?;
+                match flag {
+                    "-t" => options.task_type = Some(value),
+                    _ => conversions.push((flag, value)),
+                }
+                break;
+            }
+            continue;
+        }
         let (flag, attached) = split_option(argument);
         let mut value = || {
             attached
@@ -92,17 +122,17 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
                 .ok_or_else(|| click_error(&format!("Option '{flag}' requires an argument.")))
         };
         match flag {
-            "--type" | "-t" => options.task_type = Some(value()?),
+            "--type" => options.task_type = Some(value()?),
             "--project" => options.project = Some(value()?),
-            "--priority" | "-p" | "--limit" | "-n" | "--min-score" => {
+            "--priority" | "--limit" | "--min-score" => {
                 conversions.push((flag, value()?));
             }
-            "--all-projects" | "-a" | "--json" | "--help" if attached.is_some() => {
+            "--all-projects" | "--json" | "--help" if attached.is_some() => {
                 return Err(click_error(&format!(
                     "Option '{flag}' does not take a value."
                 )));
             }
-            "--all-projects" | "-a" => options.all_projects = true,
+            "--all-projects" => options.all_projects = true,
             "--json" => options.json = true,
             "--help" => return Err(help()),
             _ => {

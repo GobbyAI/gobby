@@ -15,6 +15,68 @@ use crate::command::CommandError;
 const TASK_TOOL: &[&str] = &["api", "mcp", "gobby-tasks", "tools", "get_task"];
 const RESOLVE_PATH: &[&str] = &["api", "operator", "tasks", "resolve"];
 
+/// Every subcommand Python's tasks group registers (src/gobby/cli/tasks/main.py:46-64, 67, 92,
+/// 117, 186-190, 193, 236). Click answers "No such command" for any other word.
+const PYTHON_COMMANDS: [&str; 25] = [
+    "list",
+    "ready",
+    "blocked",
+    "stats",
+    "create",
+    "show",
+    "update",
+    "close",
+    "reopen",
+    "delete",
+    "de-escalate",
+    "validation-history",
+    "suggest",
+    "search",
+    "reindex",
+    "backup",
+    "restore",
+    "compact",
+    "dep",
+    "label",
+    "commit",
+    "diff",
+    "expand",
+    "doctor",
+    "clean",
+];
+
+/// The Python subcommands gclient does not port (map-v2 V2 owns them). Each is refused here
+/// before any request instead of falling into the show usage.
+const UNPORTED_COMMANDS: [&str; 15] = [
+    "create",
+    "update",
+    "close",
+    "reopen",
+    "delete",
+    "de-escalate",
+    "reindex",
+    "backup",
+    "restore",
+    "compact",
+    "dep",
+    "label",
+    "commit",
+    "expand",
+    "clean",
+];
+
+/// A tasks group parse error, as Click prints it: exit 2 under the group usage, nothing sent.
+fn group_usage(message: &str) -> OperatorOutput {
+    OperatorOutput {
+        exit: 2,
+        stderr: format!(
+            "Usage: gobby tasks [OPTIONS] COMMAND [ARGS]...\nTry 'gobby tasks --help' for help.\n\nError: {}\n",
+            escape_terminal_text(message)
+        ),
+        ..OperatorOutput::default()
+    }
+}
+
 #[path = "tasks_listing.rs"]
 mod listing;
 
@@ -129,6 +191,13 @@ async fn run_in_terminal(
         }
         if verb == "doctor" {
             return doctor::run(rest, client).await;
+        }
+        if UNPORTED_COMMANDS.contains(&verb.as_str()) {
+            return group_usage(&format!("Command '{verb}' is not available in gclient."));
+        }
+        // Click reads a bare '-' as a command name; any other dash word stays an option.
+        if !PYTHON_COMMANDS.contains(&verb.as_str()) && (verb == "-" || !verb.starts_with('-')) {
+            return group_usage(&format!("No such command '{verb}'."));
         }
     }
     let reference = match arguments {
