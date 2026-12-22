@@ -532,3 +532,32 @@ fn chmod_no_follow(path: &Path, mode: u32) {
         )
     };
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::chmod_no_follow;
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn chmod_no_follow_refuses_out_of_range_mode() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let directory = temp.path().join("mode-check");
+        fs::create_dir(&directory)?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+
+        chmod_no_follow(&directory, (1 << 16) | 0o750);
+        assert_eq!(
+            fs::metadata(&directory)?.permissions().mode() & 0o7777,
+            0o700
+        );
+
+        chmod_no_follow(&directory, 0o750);
+        assert_eq!(
+            fs::metadata(&directory)?.permissions().mode() & 0o7777,
+            0o750
+        );
+        Ok(())
+    }
+}
