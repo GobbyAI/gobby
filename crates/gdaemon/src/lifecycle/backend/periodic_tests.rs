@@ -1822,6 +1822,9 @@ mod stop_tests;
 #[path = "periodic_tests/construct.rs"]
 mod construct;
 
+#[path = "periodic_tests/prune_startup_marks.rs"]
+mod prune_startup_marks;
+
 // The daemon's own lease, read from the bootstrap file under its home.
 
 /// A worker port whose `periodic.schedule` builds every op group of `groups` with one Python
