@@ -21,6 +21,11 @@ pub mod family_invalidate;
 pub mod family_lifecycle;
 pub mod family_search;
 pub mod graph_views;
+#[expect(
+    dead_code,
+    reason = "Dormant until the community label job is activated"
+)]
+pub(crate) mod job_labels;
 pub mod job_maintenance;
 pub mod job_prune;
 pub mod job_reconcile;
