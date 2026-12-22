@@ -8,7 +8,8 @@ use axum::extract::{Extension, State};
 use axum::http::{Response, StatusCode};
 use gobby_core::admission::Admission;
 use gobby_core::config::{
-    ValuePolicy, decode_dynamic_segment, export_policy, structured_identity_field,
+    ValuePolicy, decode_dynamic_segment, export_policy, is_secret_reference_key,
+    structured_identity_field,
 };
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_core::route_family::ProxiedCheck;
@@ -787,10 +788,7 @@ fn document_failure(error: DocumentError) -> Response<Body> {
                 .as_deref()
                 .map(|key| key.split('.').map(str::to_owned).collect())
                 .unwrap_or_default();
-            let message = if key
-                .as_deref()
-                .is_some_and(|key| matches!(export_policy(key), Some(ValuePolicy::Reference)))
-            {
+            let message = if key.as_deref().is_some_and(is_secret_reference_key) {
                 "Secret configuration value is invalid"
             } else {
                 &message

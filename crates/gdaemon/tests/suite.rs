@@ -417,6 +417,10 @@ mod native_ws_transport;
 #[path = "node_agents.rs"]
 mod node_agents;
 
+#[cfg(windows)]
+#[path = "node_support/launch_tests.rs"]
+mod windows_node_launch;
+
 #[path = "node_checkouts.rs"]
 mod node_checkouts;
 
@@ -460,6 +464,9 @@ mod node_terminate_run;
 
 #[path = "node_terminate_verdict.rs"]
 mod node_terminate_verdict;
+
+#[path = "node_workspace_bind.rs"]
+mod node_workspace_bind;
 
 #[path = "nodes.rs"]
 mod nodes;

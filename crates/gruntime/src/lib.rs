@@ -15,6 +15,7 @@ mod conninfo;
 pub mod embedding_switch;
 mod endpoint_evidence;
 mod grant;
+mod grant_lifetime;
 mod handshake;
 pub mod json;
 pub mod maintenance_grant;
@@ -35,6 +36,8 @@ mod signed_family;
 pub mod validation;
 mod verify;
 pub mod yaml;
+
+pub use config_patch::invalid_value_body;
 
 pub use config_patch::{ConfigPatchAuthority, ConfigPatchDecision, ConfigPatcher};
 pub use grant::{Fence as GrantFence, read_fence as read_grant_fence};

@@ -20,7 +20,7 @@ use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent, ToolScope};
 use crate::event::{ContextPart, HookDecision, HookEventType, HookResponse};
 use crate::matching::selectors::Selection;
-use crate::normalize::normalize_tool_fields;
+use crate::normalize::{normalize_tool_fields, rule_tool_input_error};
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 use crate::templates::RenderError;
 
@@ -664,7 +664,12 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         let context = context_map(self.input, self.facts, &self.variables);
         let templates = self.rules.shared_templates();
         match templates
-            .render_rule_with_scope(source, context, &mut self.scope())
+            .render_rule_with_scope(
+                source,
+                context,
+                rule_tool_input_error(self.input.data),
+                &mut self.scope(),
+            )
             .await
         {
             Ok(text) => Ok(text),

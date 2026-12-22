@@ -5,7 +5,7 @@ use gobby_daemon::lifecycle::stop::control::StopIntent;
 use super::marker_oracle::{marker_pair, marker_values};
 use super::restart::{Restart, key_request, typed_unavailable};
 use super::seat::seat_bearer;
-use super::support::{Failure, Script, peer, request, write_w1_marker};
+use super::support::{Failure, Script, join_w1_writer, peer, request, write_w1_marker};
 use super::{LEASE_HANDOFF_PATH, RESTART_PATH, RESTART_SUPERVISOR, response_json};
 
 const FORCE_SHUTDOWN: &str = "/api/admin/shutdown?force=true";
@@ -128,4 +128,18 @@ async fn losing_request_writes_no_marker() {
         marker_values(fixture.home.path()).await,
         marker_pair("http_shutdown", "restart", false, Some("supervisor"))
     );
+}
+
+/// The stop budget bounds the supervisor's own W1 write, which treats a miss as handled. A
+/// marker the test writes on the blocking pool lands however long the disk takes to flush it.
+#[tokio::test]
+async fn a_w1_marker_write_slower_than_its_stop_budget_still_lands() {
+    use gobby_daemon::lifecycle::shutdown_intent::Published;
+    use gobby_daemon::lifecycle::stop::budget::MARKER_IO;
+
+    let writer = tokio::task::spawn_blocking(|| {
+        std::thread::sleep(MARKER_IO * 2);
+        Ok(Published::Renamed)
+    });
+    join_w1_writer(writer).await;
 }

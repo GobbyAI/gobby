@@ -171,7 +171,8 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
             .is_ok_and(|age| age > STAGE_SWEEP_AGE);
         if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
             && stat.st_uid == owner
-            && u32::from(stat.st_mode) & 0o777 == 0o700
+            && Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO)
+                == Mode::RWXU
             && old
         {
             stale.push(bin_dir.join(name));

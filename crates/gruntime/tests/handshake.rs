@@ -3,8 +3,8 @@
 //! Python codes. Each case runs against an isolated schema rendered from the baseline.
 
 use super::common::{
-    CONFIG_REVISION, EPOCH, HANDSHAKE_PATH, SECRET, call, claims, daemon_home, database_case,
-    family, handshake_request, json_body, pool, unix_now, vector_case,
+    CONFIG_REVISION, EPOCH, HANDSHAKE_PATH, SECRET, TestDb, call, claims, daemon_home,
+    database_case, family, handshake_request, json_body, pool, unix_now, vector_case,
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use axum::body::Body;
@@ -494,6 +494,145 @@ async fn unrenderable_hub_url_refuses_before_issuing_a_principal() -> Result<()>
             db.binding_count().await?,
             0,
             "a refused handshake issued a principal"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// The gobby-config key that sets the native grant and credential lifetime.
+const LIFETIME_KEY: &str = "runtime_grant_lifetime_seconds";
+
+/// A seeded deployment whose published values carry `lifetime` under [`LIFETIME_KEY`].
+async fn lifetime_family(
+    db: &TestDb,
+    lifetime: i64,
+) -> Result<(
+    Uuid,
+    Uuid,
+    String,
+    tempfile::TempDir,
+    gobby_runtime::RuntimeFamily,
+)> {
+    let (machine, project) = (Uuid::new_v4(), Uuid::new_v4());
+    let home = daemon_home(machine, &db.url)?;
+    let token = deployment_token(home.path());
+    db.seed_machine(machine).await?;
+    db.seed_project(project).await?;
+    db.seed_deployment(&token).await?;
+    let mut values = vector_case("loopback_direct")?["values"].clone();
+    values[LIFETIME_KEY] = json!(lifetime);
+    db.publish(&token, &values).await?;
+    let family = family(&db.url, home.path())?;
+    Ok((machine, project, token, home, family))
+}
+
+/// One interactive role's deadlines: its binding's grant expiry and its `VALID UNTIL`, each as
+/// whole epoch seconds and as the exact stored text.
+#[derive(Debug, PartialEq)]
+struct Deadlines {
+    binding: i64,
+    role: i64,
+    binding_text: String,
+    role_text: String,
+}
+
+async fn deadlines(db: &TestDb, role: &str) -> Result<Deadlines> {
+    let row = db
+        .admin()
+        .query_one(
+            &format!(
+                "SELECT floor(extract(epoch FROM pb.expires_at))::bigint, \
+                        floor(extract(epoch FROM r.rolvaliduntil))::bigint, \
+                        pb.expires_at::text, r.rolvaliduntil::text \
+                 FROM \"{}\".principal_bindings AS pb \
+                 JOIN pg_roles AS r ON r.rolname::text = pb.role_name::text \
+                 WHERE pb.role_name::text = $1",
+                db.auth
+            ),
+            &[&role],
+        )
+        .await?;
+    Ok(Deadlines {
+        binding: row.try_get(0)?,
+        role: row.try_get(1)?,
+        binding_text: row.try_get(2)?,
+        role_text: row.try_get(3)?,
+    })
+}
+
+/// R1 (#27038 5341): an interactive grant, its binding and the new role follow the configured
+/// lifetime, and the role outlives the grant by that lifetime (migration 512's slack).
+#[tokio::test]
+async fn interactive_grant_follows_the_configured_lifetime() -> Result<()> {
+    database_case(async |db| {
+        let (machine, project, _token, _home, family) = lifetime_family(db, 900).await?;
+        let before = unix_now();
+        let grant = issue(&family, machine, project).await?;
+        let after = unix_now();
+        assert_eq!(
+            grant.expires_at - grant.issued_at,
+            900,
+            "the grant lives the configured lifetime"
+        );
+        let (_, role, _) = interactive(&grant)?;
+        let deadlines = deadlines(db, &role).await?;
+        assert!(
+            (before + 900..=after + 900).contains(&deadlines.binding),
+            "the binding expires one configured lifetime after issuance: {deadlines:?}"
+        );
+        let slack = deadlines.role - deadlines.binding;
+        assert!(
+            (890..=900).contains(&slack),
+            "a new role outlives its grant by the configured lifetime, got + {slack} s"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// R1b (#27038 5341): lowering the lifetime is prospective. A reuse after the change signs the
+/// shorter grant, while the binding and the role keep the deadline already issued, so neither
+/// reconciliation nor the role's expiry ends the earlier grant's access early.
+#[tokio::test]
+async fn lowered_lifetime_keeps_the_issued_deadlines_on_reuse() -> Result<()> {
+    database_case(async |db| {
+        let (machine, project, token, _home, family) = lifetime_family(db, 3600).await?;
+        let first = issue(&family, machine, project).await?;
+        assert_eq!(first.expires_at - first.issued_at, 3600);
+        let (_, role, generation) = interactive(&first)?;
+        let issued = deadlines(db, &role).await?;
+
+        // The next whole second, so a reuse that moved the binding would show it.
+        while unix_now() <= first.issued_at {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        db.set_active_value(&token, LIFETIME_KEY, &json!(900))
+            .await?;
+        let reused = issue(&family, machine, project).await?;
+        let (_, reused_role, reused_generation) = interactive(&reused)?;
+        assert_eq!(
+            (reused_role.as_str(), reused_generation),
+            (role.as_str(), generation),
+            "the principal is reused"
+        );
+        let kept = deadlines(db, &role).await?;
+        assert_eq!(
+            kept.binding_text, issued.binding_text,
+            "a reuse never moves the binding's expiry earlier than a deadline already issued"
+        );
+        assert_eq!(
+            kept.role_text, issued.role_text,
+            "a reuse inside the role's life keeps VALID UNTIL"
+        );
+        assert!(
+            reused.expires_at <= unix_now() + 900,
+            "the grant issued after the change carries the shorter lifetime"
+        );
+        assert_eq!(
+            first.expires_at - first.issued_at,
+            3600,
+            "the earlier grant keeps its signed expiry"
         );
         Ok(())
     })

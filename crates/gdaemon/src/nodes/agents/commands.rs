@@ -3,13 +3,12 @@
 //! Admission runs in arrival order and commits each command's state effects. Every reply that
 //! names a run then waits for that run's earlier turns. A spawn starts its preparation only once
 //! its acceptance is delivered; an undelivered acceptance cancels the run.
+use super::{NodeAgents, launch::LaunchContext};
+#[cfg(unix)]
 use super::{
-    NodeAgents, Preparing,
+    Preparing,
     lanes::Turn,
-    launch::{
-        LaunchContext, LaunchFailure, cancelled_failure, now_ms, record_failure, spawn_plan,
-        start_planned,
-    },
+    launch::{LaunchFailure, cancelled_failure, now_ms, record_failure, spawn_plan, start_planned},
     repair::RepairEnv,
     sandbox::{
         external_roots::validate_external_write_roots, operator_bootstrap_path,
@@ -18,41 +17,57 @@ use super::{
     state::{RunPhase, RunRecord},
     workspace::{self, plan_workspace},
 };
+use crate::node_commands::workspace_bind::WorkspaceBindCommand;
 use crate::node_commands::{
-    CONTRACT_VERSION, CancelCommand, CancelPayload, CancelSignal, ExitReason, SpawnCommand,
-    SpawnPayload, Stage, WriteCommand, WriteKind, WritePayload,
+    CONTRACT_VERSION, CancelCommand, CancelPayload, SpawnCommand, SpawnPayload, Stage,
+    WriteCommand, WritePayload,
 };
+#[cfg(unix)]
+use crate::node_commands::{CancelSignal, ExitReason, WriteKind};
+#[cfg(unix)]
 use crate::pane_detection::pane_fingerprint;
+#[cfg(unix)]
 use gobby_terminals::control::{
     ControlError, KillSignal, WriteKind as TerminalWriteKind, WriteRequest,
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
+#[cfg(unix)]
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, PoisonError},
+    sync::PoisonError,
     time::Duration,
 };
+#[cfg(unix)]
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
 /// Accepted or live runs one node holds before it refuses a spawn.
+#[cfg(unix)]
 const LIVE_LIMIT: usize = 1_000;
 /// Preparation past this bound fails the run as `prepare_timeout`.
+#[cfg(unix)]
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(300);
 /// TERM grace before the host escalates a cancel to SIGKILL. It stays inside the host call deadline.
+#[cfg(unix)]
 const CANCEL_GRACE_MS: u64 = 1_000;
 /// Seed bound for the `uv` environment seed.
+#[cfg(unix)]
 const SEED_TIMEOUT: Duration = Duration::from_secs(180);
 /// Providers a spawn may name. Each maps to a command in `provider_command`.
+#[cfg(unix)]
 const PROVIDERS: [&str; 5] = ["claude", "codex", "grok", "droid", "agy"];
 /// The pane window a guarded attention answer is fingerprinted over, as Python's respond
 /// captures it: 15 lines within the host's default byte bound.
+#[cfg(unix)]
 const PROMPT_PANE_LINES: usize = 15;
+#[cfg(unix)]
 const PROMPT_PANE_BYTES: usize = 262_144;
 
 /// One admitted command. A reply decided at admission still waits for its run's earlier turns
 /// when it names a run; a cancel or write waits for them before it acts.
 pub enum Admitted {
     Answered(Dispatched),
+    #[cfg(unix)]
     Cancel {
         agents: Arc<NodeAgents>,
         request_id: String,
@@ -60,6 +75,7 @@ pub enum Admitted {
         signal: KillSignal,
         turn: Turn,
     },
+    #[cfg(unix)]
     Write {
         agents: Arc<NodeAgents>,
         request_id: String,
@@ -74,11 +90,13 @@ impl Admitted {
     pub async fn run(self) -> Dispatched {
         match self {
             Self::Answered(dispatched) => {
+                #[cfg(unix)]
                 if let Some(turn) = &dispatched.turn {
                     turn.wait().await;
                 }
                 dispatched
             }
+            #[cfg(unix)]
             Self::Cancel {
                 agents,
                 request_id,
@@ -90,6 +108,7 @@ impl Admitted {
                 let reply = cancel_turn(&agents, &request_id, &run_id, signal).await;
                 Dispatched::held(reply, turn)
             }
+            #[cfg(unix)]
             Self::Write {
                 agents,
                 request_id,
@@ -110,7 +129,9 @@ impl Admitted {
 /// when [`Dispatched::delivered`] reports the acceptance sent.
 pub struct Dispatched {
     pub reply: Value,
+    #[cfg(unix)]
     turn: Option<Turn>,
+    #[cfg(unix)]
     release: Release,
 }
 
@@ -118,11 +139,14 @@ impl Dispatched {
     fn answer(reply: Value) -> Self {
         Self {
             reply,
+            #[cfg(unix)]
             turn: None,
+            #[cfg(unix)]
             release: Release::default(),
         }
     }
 
+    #[cfg(unix)]
     fn held(reply: Value, turn: Turn) -> Self {
         Self {
             reply,
@@ -134,20 +158,22 @@ impl Dispatched {
     /// Records the reply as delivered: starts any preparation, then ends the turn. Dropping
     /// the reply without this call cancels a run it accepted.
     pub fn delivered(self) {
-        let Self { turn, release, .. } = self;
-        release.start();
-        drop(turn);
+        #[cfg(unix)]
+        {
+            let Self { turn, release, .. } = self;
+            release.start();
+            drop(turn);
+        }
     }
 
     /// Takes the reply for a caller that sends nothing, which counts as delivered.
     pub fn into_reply(self) -> Value {
-        let Self {
-            reply,
-            turn,
-            release,
-        } = self;
-        release.start();
-        drop(turn);
+        let reply = self.reply;
+        #[cfg(unix)]
+        {
+            self.release.start();
+            drop(self.turn);
+        }
         reply
     }
 }
@@ -155,8 +181,10 @@ impl Dispatched {
 /// A spawned run's preparation, held until its acceptance is delivered. Dropped before then, it
 /// cancels the run.
 #[derive(Default)]
+#[cfg(unix)]
 pub struct Release(Option<Box<Prepare>>);
 
+#[cfg(unix)]
 impl Release {
     fn start(mut self) {
         if let Some(prepare) = self.0.take() {
@@ -165,6 +193,7 @@ impl Release {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Release {
     fn drop(&mut self) {
         if let Some(prepare) = self.0.take() {
@@ -174,6 +203,7 @@ impl Drop for Release {
 }
 
 /// A spawned run's preparation. It holds the run's `busy` lock until the run settles.
+#[cfg(unix)]
 struct Prepare {
     agents: Arc<NodeAgents>,
     context: Arc<LaunchContext>,
@@ -182,6 +212,7 @@ struct Prepare {
     busy: OwnedMutexGuard<()>,
 }
 
+#[cfg(unix)]
 impl Prepare {
     /// Prepares and launches the run, settles it on failure, and clears its preparation entry.
     async fn run(self) {
@@ -229,6 +260,7 @@ impl Prepare {
 }
 
 /// Clears a settled run's preparation entry, then releases its `busy` lock.
+#[cfg(unix)]
 fn finish(agents: &NodeAgents, run_id: &str, busy: OwnedMutexGuard<()>) {
     agents
         .preparing
@@ -270,6 +302,23 @@ pub async fn admit(
             Ok(command) => write(agents, request_id, command.payload).await,
             Err(error) => answered(invalid_payload(&request_id, &error)),
         },
+        "workspace.bind" => match serde_json::from_value::<WorkspaceBindCommand>(frame) {
+            Ok(command) => {
+                match super::workspace_bind::bind(context.home.clone(), command.payload).await {
+                    Ok(result) => answered(reply_ok(&request_id, json!(result))),
+                    Err(refusal) => {
+                        let (code, message, stage) = super::workspace_bind::refusal_reply(refusal);
+                        answered(reply_err(&request_id, code, message, stage))
+                    }
+                }
+            }
+            Err(_) => answered(reply_err(
+                &request_id,
+                "invalid_payload",
+                "invalid workspace binding payload",
+                Stage::None,
+            )),
+        },
         _ => answered(reply_err(
             &request_id,
             "unknown_command",
@@ -293,6 +342,7 @@ fn answered(reply: Value) -> Admitted {
 }
 
 /// Accepts a spawn and commits the acceptance. Preparation starts when the reply is delivered.
+#[cfg(unix)]
 async fn spawn(
     agents: &Arc<NodeAgents>,
     context: &Arc<LaunchContext>,
@@ -426,6 +476,7 @@ async fn spawn(
 
 /// Runs a spawn's preparation and launch under one deadline. The deadline and a cancel each stop
 /// the wait. An abandoned blocking plan is joined before the failure, so its files settle first.
+#[cfg(unix)]
 async fn prelaunch(
     agents: &Arc<NodeAgents>,
     context: &Arc<LaunchContext>,
@@ -466,17 +517,20 @@ async fn prelaunch(
     Ok(())
 }
 
+#[cfg(unix)]
 fn timeout_failure() -> LaunchFailure {
     LaunchFailure::new(ExitReason::PrepareTimeout, "preparation timed out")
 }
 
 /// Resolves once a cancel is recorded. The watch guard drops here, so no select output holds it
 /// across an await; that output would make the preparation future unsendable.
+#[cfg(unix)]
 async fn cancel_recorded(cancelled: &mut watch::Receiver<bool>) {
     let _ = cancelled.wait_for(|cancel| *cancel).await;
 }
 
 /// Prepares the workspace and returns the launch cwd.
+#[cfg(unix)]
 async fn prepare(
     agents: &Arc<NodeAgents>,
     context: &LaunchContext,
@@ -525,6 +579,7 @@ async fn prepare(
 
 /// A cancel that landed during preparation reports `cancelled`; any other failure reports
 /// `prepare_failed`.
+#[cfg(unix)]
 fn prepare_failure(cancel: &watch::Receiver<bool>, error: &anyhow::Error) -> LaunchFailure {
     if *cancel.borrow() {
         LaunchFailure::new(ExitReason::Cancelled, format!("{error:#}"))
@@ -535,6 +590,7 @@ fn prepare_failure(cancel: &watch::Receiver<bool>, error: &anyhow::Error) -> Lau
 
 /// Records the cancel fence in arrival order, so a spawn after this point is refused. A cancel for
 /// a known run takes that run's turn.
+#[cfg(unix)]
 async fn cancel(agents: &Arc<NodeAgents>, request_id: String, payload: CancelPayload) -> Admitted {
     let run_id = payload.run_id;
     let signal = match payload.signal {
@@ -576,6 +632,7 @@ async fn cancel(agents: &Arc<NodeAgents>, request_id: String, payload: CancelPay
 
 /// Stops a run. A launched run is signalled. A run still preparing has its preparation stopped,
 /// and the reply reads the phase the run settled in.
+#[cfg(unix)]
 async fn cancel_turn(
     agents: &Arc<NodeAgents>,
     request_id: &str,
@@ -605,6 +662,7 @@ async fn cancel_turn(
 }
 
 /// The host terminal of a run that has launched.
+#[cfg(unix)]
 async fn launched_host(agents: &NodeAgents, run_id: &str) -> Option<String> {
     let state = agents.state.lock().await;
     state
@@ -614,6 +672,7 @@ async fn launched_host(agents: &NodeAgents, run_id: &str) -> Option<String> {
         .and_then(|run| run.host_terminal_id.clone())
 }
 
+#[cfg(unix)]
 async fn stop_launched(
     agents: &Arc<NodeAgents>,
     request_id: &str,
@@ -632,6 +691,7 @@ async fn stop_launched(
 
 /// Admits a terminal write to its run's lane. Writes to one run run in arrival order; a failed
 /// write is never replayed.
+#[cfg(unix)]
 async fn write(agents: &Arc<NodeAgents>, request_id: String, payload: WritePayload) -> Admitted {
     if let Err(message) = check_prompt_identity(&payload) {
         return answered(reply_err(
@@ -667,6 +727,7 @@ async fn write(agents: &Arc<NodeAgents>, request_id: String, payload: WritePaylo
     }
 }
 
+#[cfg(unix)]
 async fn write_turn(
     agents: &Arc<NodeAgents>,
     request_id: &str,
@@ -721,6 +782,7 @@ async fn write_turn(
 
 /// A remote attention answer names its prompt with a nonempty `attention_id` and the prompt's
 /// lowercase 64-hex pane fingerprint. Both are sent or neither is.
+#[cfg(unix)]
 fn check_prompt_identity(payload: &WritePayload) -> Result<(), &'static str> {
     match (
         payload.attention_id.as_deref(),
@@ -745,6 +807,7 @@ fn check_prompt_identity(payload: &WritePayload) -> Result<(), &'static str> {
 
 /// The pane text a guarded answer is checked against, captured with the window Python's
 /// attention respond uses (`src/gobby/servers/routes/attention.py:813`, `:838`).
+#[cfg(unix)]
 async fn capture_prompt_pane(
     agents: &NodeAgents,
     host_terminal_id: &str,
@@ -769,6 +832,7 @@ async fn capture_prompt_pane(
         .await
 }
 
+#[cfg(unix)]
 fn terminal_kind(kind: WriteKind) -> TerminalWriteKind {
     match kind {
         WriteKind::Text => TerminalWriteKind::Text,
@@ -787,6 +851,7 @@ fn invalid_payload(request_id: &str, error: &serde_json::Error) -> Value {
     )
 }
 
+#[cfg(unix)]
 fn reply_ok(request_id: &str, result: Value) -> Value {
     json!({
         "type": "reply",
@@ -805,4 +870,38 @@ fn reply_err(request_id: &str, code: &str, message: impl Into<String>, stage: St
         "ok": false,
         "error": {"code": code, "message": message.into(), "stage": stage},
     })
+}
+
+#[cfg(not(unix))]
+async fn spawn(
+    _agents: &Arc<NodeAgents>,
+    _context: &Arc<LaunchContext>,
+    request_id: &str,
+    _payload: SpawnPayload,
+) -> Dispatched {
+    Dispatched::answer(unsupported_platform(request_id))
+}
+
+#[cfg(not(unix))]
+async fn cancel(
+    _agents: &Arc<NodeAgents>,
+    request_id: String,
+    _payload: CancelPayload,
+) -> Admitted {
+    answered(unsupported_platform(&request_id))
+}
+
+#[cfg(not(unix))]
+async fn write(_agents: &Arc<NodeAgents>, request_id: String, _payload: WritePayload) -> Admitted {
+    answered(unsupported_platform(&request_id))
+}
+
+#[cfg(not(unix))]
+fn unsupported_platform(request_id: &str) -> Value {
+    reply_err(
+        request_id,
+        "unsupported_platform",
+        "node agent launch and terminal control are unavailable on this platform",
+        Stage::None,
+    )
 }

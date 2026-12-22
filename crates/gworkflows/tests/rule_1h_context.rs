@@ -214,7 +214,7 @@ fn skill_rule(id: u128, condition: Option<&str>, effects: Value) -> StoredRule {
 
 async fn skill_pass(rules: Vec<StoredRule>, variables: &Map<String, Value>) -> PassOutcome {
     let host = Recorder::default();
-    let outcome = context_pass(rules, variables, None, &host).await;
+    let outcome = context_pass(rules, variables, &Map::new(), None, &host).await;
     assert!(host.0.into_inner().unwrap().is_empty());
     outcome
 }
@@ -222,6 +222,7 @@ async fn skill_pass(rules: Vec<StoredRule>, variables: &Map<String, Value>) -> P
 async fn context_pass(
     rules: Vec<StoredRule>,
     variables: &Map<String, Value>,
+    data: &Map<String, Value>,
     project_id: Option<Uuid>,
     host: &dyn HelperHost,
 ) -> PassOutcome {
@@ -238,7 +239,7 @@ async fn context_pass(
         event_type: RuleTriggerEvent::BeforeTool.as_str(),
         project_id,
         project_path: None,
-        data: &Map::new(),
+        data,
         metadata: &Map::new(),
         variables,
         is_spawned_agent: false,
@@ -252,6 +253,85 @@ async fn context_pass(
         .evaluate(&Rows(rules), &input, &mut reads, None, None)
         .await
         .expect("rule fixture pass completes")
+}
+
+async fn assert_tool_input_block_reason(data: Value, reason: &str, expected: &str) {
+    let rule = skill_rule(1, None, json!([{"type": "block", "reason": reason}]));
+    let outcome = context_pass(
+        vec![rule],
+        &Map::new(),
+        &map(data),
+        None,
+        &Recorder::default(),
+    )
+    .await;
+    assert_eq!(outcome.outcome, Outcome::Block);
+    assert_eq!(outcome.gates.len(), 1);
+    assert_eq!(outcome.gates[0].reason, expected);
+}
+
+const INVALID_TOOL_INPUT_REASON: &str = "tool input unavailable (invalid_json in args): resend the call with its complete arguments as a JSON object.";
+
+fn marked_tool_input() -> Value {
+    json!({
+        "tool_input_error": {"field": "args", "code": "invalid_json"},
+        "args": "malformed payload that must never appear in the reason"
+    })
+}
+
+#[tokio::test]
+async fn tool_input_reason_renders_the_unavailable_marker() {
+    assert_tool_input_block_reason(
+        marked_tool_input(),
+        "Denied: {{ tool_input }}",
+        INVALID_TOOL_INPUT_REASON,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tool_input_reason_reports_the_marker_with_a_scoped_helper() {
+    assert_tool_input_block_reason(
+        marked_tool_input(),
+        "{% if is_tool_unlocked('fixture:read') %}Unlocked{% endif %}Denied: {{ tool_input['path'] }}",
+        INVALID_TOOL_INPUT_REASON,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tool_input_reason_reports_a_non_object() {
+    assert_tool_input_block_reason(
+        json!({"tool_input": 42}),
+        "Denied: {{ tool_input.path }}",
+        "tool input unavailable (non_object in tool_input): resend the call with its complete arguments as a JSON object.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tool_input_reason_reports_unavailable_length() {
+    assert_tool_input_block_reason(
+        marked_tool_input(),
+        "Denied: {{ tool_input | length }}",
+        INVALID_TOOL_INPUT_REASON,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tool_input_reason_leaves_unused_unavailable_input_lazy() {
+    assert_tool_input_block_reason(marked_tool_input(), "{{ 'Denied' }}", "Denied").await;
+}
+
+#[tokio::test]
+async fn tool_input_reason_renders_an_available_object() {
+    assert_tool_input_block_reason(
+        json!({"tool_input": {"path": "fixture.txt"}}),
+        "Denied: {{ tool_input.path }}",
+        "Denied: fixture.txt",
+    )
+    .await;
 }
 
 #[derive(serde::Deserialize)]
@@ -940,7 +1020,14 @@ async fn pending_selection_fence_calls_matches_the_rule_table() {
                 },
             ]),
         );
-        let outcome = context_pass(vec![rule], &case.variables, case.verified_project, &host).await;
+        let outcome = context_pass(
+            vec![rule],
+            &case.variables,
+            &Map::new(),
+            case.verified_project,
+            &host,
+        )
+        .await;
         // The value expression and block condition each evaluate the helper.
         let expected_reads = [
             case.native_queries.as_slice(),

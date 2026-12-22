@@ -391,8 +391,9 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         {
             return refusal;
         }
+        // Only the pane bound to the session is read; a pane its stored context names is not.
         if let Some(session) = &session
-            && let Ok(Some(terminal)) = self.terminal_for_session(session, true).await
+            && let Ok(Some(terminal)) = self.terminal_for_session(session, false).await
             && let Ok(Some(snapshot)) = self.effects.capture_terminal(terminal.id, args.lines).await
         {
             let via = match terminal.backend {
@@ -488,6 +489,17 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 Err(_) => return unconfirmed(),
             }
         }
+        // The gate and the write act only on the pane bound to the target. Python's gate falls
+        // back to the pane the stored context names (storage/terminals.py:430); native never
+        // gates, clears or types into that pane.
+        let bound = match self.terminal_for_session(&target, false).await {
+            Ok(Some(terminal)) => terminal,
+            Ok(None) => {
+                return json!({"success": false, "error_code": "send_keys_no_live_terminal",
+                    "error": NO_LIVE_TERMINAL, "recovery": null});
+            }
+            Err(_) => return unconfirmed(),
+        };
 
         let named = (!args.literal).then(|| crate::casefold::casefold(keys));
         let clear_held = named
@@ -516,11 +528,11 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             }
             Err(_) => return unconfirmed(),
         }
-        let Ok(Some(terminal)) = self.terminal_for_session(&target, true).await else {
-            return refused(
-                "terminal_target_unavailable",
-                format!("No live managed terminal for session {}", target.id),
-            );
+        // The gate awaits the worker, so the binding is read again: the write goes only to the
+        // pane that was bound when the gate ran, and only while it still is.
+        let terminal = match self.terminal_for_session(&target, false).await {
+            Ok(Some(terminal)) if terminal.id == bound.id => terminal,
+            _ => return unconfirmed(),
         };
         let (kind, payload, submit) = match named.as_deref() {
             Some(key) if named_key(key) => ("key", key, false),
@@ -793,6 +805,11 @@ fn named_key(key: &str) -> bool {
 const RECIPIENT_REFUSAL: &str = "The recipient definition does not admit this sender's \
     capabilities. Report to the report_to session named in your launch prompt, or through \
     your report route. Use gobby-agents:send_message(target='session', target_id=<report route>).";
+
+/// The gate's refusal for a target with no live terminal (_terminal_send_keys_gate.py:38,
+/// :82-83, :352).
+const NO_LIVE_TERMINAL: &str = "send_keys refused: the target has no live terminal. \
+    Use gobby-agents:send_message for cross-session communication.";
 
 fn refused(code: &'static str, error: impl Into<String>) -> Value {
     json!({"success": false, "error_code": code, "error": error.into()})

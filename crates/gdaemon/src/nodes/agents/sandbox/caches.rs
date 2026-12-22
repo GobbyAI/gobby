@@ -6,6 +6,7 @@
 use super::{
     PolicyInputs,
     paths::{dedupe, expand_user, resolve_nonstrict, text},
+    safe_component,
 };
 use crate::node_commands::{Sandbox, SandboxBackend};
 use anyhow::{Result, anyhow, bail};
@@ -83,26 +84,6 @@ fn session_of(env: &BTreeMap<String, String>) -> Result<String> {
         .ok_or_else(|| {
             anyhow!("sandboxed spawn has no {SESSION_ENV}; refusing a shared cache directory")
         })
-}
-
-/// `_safe_component`: replace unsafe characters, trim dashes, and cap the length.
-pub(crate) fn safe_component(value: &str, limit: usize, fallback: &str) -> String {
-    let safe: String = value
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed: String = safe.trim_matches('-').chars().take(limit).collect();
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed
-    }
 }
 
 /// `get_agent_session_cache_dir`: `<tmp>/gobby/<dir>/<safe session>-<digest>`. A session id with

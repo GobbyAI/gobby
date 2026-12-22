@@ -26,7 +26,8 @@ use uuid::Uuid;
 use crate::capabilities::capabilities_from_snapshot;
 use crate::config::{ActiveState, active_state};
 use crate::grant::{Fence, read_fence, unix_now};
-use crate::handshake::{GRANT_TTL_SECONDS, active_secrets, hub_conninfo, managed_runtime_root};
+use crate::grant_lifetime::{grant_lifetime, grant_lifetime_seconds};
+use crate::handshake::{active_secrets, hub_conninfo, managed_runtime_root};
 use crate::managed::{
     LaunchRequest, MaintenanceCredential, MaintenanceRequest, ManagedCredentials, ManagedLaunch,
     materialize_managed_launch,
@@ -52,6 +53,9 @@ pub enum MaintenanceGrantError {
     /// The signed grant could not be written for the child.
     #[error("maintenance grant could not be materialized")]
     Launch,
+    /// Private managed launch files require platform support.
+    #[error("maintenance grant materialization is unsupported on this platform")]
+    UnsupportedPlatform,
     /// The maintenance principal could not be revoked.
     #[error("maintenance credential revocation failed")]
     Revocation,
@@ -72,12 +76,18 @@ pub struct MaintenanceGrantIssuer {
 /// in. The directory goes when the value drops. Not `Debug`, so nothing prints the grant path
 /// alongside anything else by accident.
 pub struct IssuedMaintenance {
+    expires_at: i64,
     execution: Uuid,
     launch: ManagedLaunch,
     _dir: Option<tempfile::TempDir>,
 }
 
 impl IssuedMaintenance {
+    /// Expiry of the materialized grant, in Unix seconds.
+    pub fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
+
     /// The managed execution the principal is bound to.
     pub fn execution_id(&self) -> Uuid {
         self.execution
@@ -122,14 +132,17 @@ impl MaintenanceGrantIssuer {
     /// (maintenance.py:93-101), and the directory goes with the error.
     ///
     /// A grant that is dropped without [`revoke`](Self::revoke) loses only its directory: its
-    /// role still stops authenticating at the credential's expiry, at most an hour after
-    /// issuance: `issue_maintenance_principal` creates the role `VALID UNTIL` that expiry
-    /// (crates/gcore/assets/schema/baseline.sql:404-408).
+    /// role still stops authenticating at the credential's expiry, at most
+    /// `runtime_grant_lifetime_seconds` after issuance: `issue_maintenance_principal` creates
+    /// the role `VALID UNTIL` that expiry (crates/gcore/assets/schema/baseline.sql:404-408).
     pub async fn open(
         &self,
         project_id: &str,
         deadline: Duration,
     ) -> Result<IssuedMaintenance, MaintenanceGrantError> {
+        if !cfg!(unix) {
+            return Err(MaintenanceGrantError::UnsupportedPlatform);
+        }
         let project = self.admitted(project_id).await?;
         let signing_key = read_capability_signing_key(&self.home)
             .map_err(|_| MaintenanceGrantError::SigningUnavailable)?;
@@ -145,7 +158,7 @@ impl MaintenanceGrantIssuer {
             .issue_maintenance(MaintenanceRequest {
                 managed_execution_id: execution,
                 project_id: project,
-                expires_at: SystemTime::now() + MAINTENANCE_CREDENTIAL_LIFETIME,
+                expires_at: SystemTime::now() + grant_lifetime(&context.active),
                 code_overlay_project_id: None,
             })
             .await
@@ -163,7 +176,8 @@ impl MaintenanceGrantIssuer {
             deadline,
         };
         match materialize(&request, issued) {
-            Ok(launch) => Ok(IssuedMaintenance {
+            Ok((launch, expires_at)) => Ok(IssuedMaintenance {
+                expires_at,
                 execution,
                 launch,
                 _dir: Some(dir),
@@ -271,9 +285,6 @@ impl MaintenanceGrantIssuer {
     }
 }
 
-/// Python's `datetime.now(UTC) + timedelta(hours=1)` (servers.py:503).
-const MAINTENANCE_CREDENTIAL_LIFETIME: Duration = Duration::from_secs(60 * 60);
-
 /// The revocation reason of a maintenance execution that is over (maintenance.py:96).
 const MAINTENANCE_COMPLETE: &str = "maintenance-complete";
 
@@ -310,16 +321,16 @@ fn grant_dir() -> Result<tempfile::TempDir, MaintenanceGrantError> {
 
 #[cfg(not(unix))]
 fn grant_dir() -> Result<tempfile::TempDir, MaintenanceGrantError> {
-    Err(MaintenanceGrantError::Launch)
+    Err(MaintenanceGrantError::UnsupportedPlatform)
 }
 
 /// `_issue`'s grant (handshake.py:213-230) over the issued credential, signed with the fence's
 /// secret, then `materialize_managed_launch` into the grant directory. The grant lives at most
-/// an hour and no longer than its credential.
+/// `runtime_grant_lifetime_seconds` and no longer than its credential.
 fn materialize(
     request: &LaunchSigning<'_>,
     issued: MaintenanceCredential,
-) -> Result<ManagedLaunch, MaintenanceGrantError> {
+) -> Result<(ManagedLaunch, i64), MaintenanceGrantError> {
     let valid_until = issued
         .credential
         .expires_at
@@ -328,7 +339,7 @@ fn materialize(
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
         .ok_or(MaintenanceGrantError::Launch)?;
     let now = unix_now();
-    let ttl = GRANT_TTL_SECONDS.min((valid_until - now).max(1));
+    let ttl = grant_lifetime_seconds(&request.context.active).min((valid_until - now).max(1));
     let postgres = PostgresCapability::Direct {
         dsn: issued.dsn().to_owned(),
         role_name: issued.credential.role_name.clone(),
@@ -376,6 +387,7 @@ fn materialize(
         home: &home,
         gobby_home: request.home,
     })
+    .map(|launch| (launch, grant.expires_at))
     .map_err(|_| MaintenanceGrantError::Launch)
 }
 
