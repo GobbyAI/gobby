@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::operator::{
     escape_terminal_multiline, escape_terminal_text, status_error, OperatorClient, OperatorOutput,
 };
+use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 mod dirty_paths;
@@ -57,6 +58,17 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
     output.unwrap_or_else(OperatorOutput::from_error)
 }
 
+/// The long options Click knows for `sessions list`, for its suggestion.
+const LIST_LONG_OPTIONS: &[&str] = &[
+    "--help",
+    "--json",
+    "--limit",
+    "--machine-id",
+    "--project",
+    "--source",
+    "--status",
+];
+
 enum Command<'a> {
     List(ListOptions<'a>),
     Show { reference: &'a str, json: bool },
@@ -84,14 +96,28 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
     let Some((verb, arguments)) = arguments.split_first() else {
         return Err(usage(GROUP_USAGE, "sessions", "Missing command."));
     };
-    let (syntax, command, help) = match verb.as_str() {
-        "list" => (LIST_USAGE, "sessions list", LIST_HELP),
-        "show" => (SHOW_USAGE, "sessions show", SHOW_HELP),
-        "stats" => (STATS_USAGE, "sessions stats", STATS_HELP),
+    let (syntax, command, help, long_options) = match verb.as_str() {
+        "list" => (LIST_USAGE, "sessions list", LIST_HELP, LIST_LONG_OPTIONS),
+        "show" => (
+            SHOW_USAGE,
+            "sessions show",
+            SHOW_HELP,
+            &["--help", "--json"][..],
+        ),
+        "stats" => (
+            STATS_USAGE,
+            "sessions stats",
+            STATS_HELP,
+            &["--help", "--project"][..],
+        ),
         "--help" => return Err(stdout(format!("{GROUP_USAGE}{GROUP_HELP}"))),
         other => {
             let message = if other.starts_with('-') {
-                format!("No such option '{other}'.")
+                let (option, value) = option_parts(other);
+                if option == "--help" && value.is_some() {
+                    return Err(no_value(option));
+                }
+                no_such_option(option, &["--help"])
             } else {
                 format!("No such command '{other}'.")
             };
@@ -152,7 +178,7 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
             _ => false,
         };
         if !accepted {
-            return Err(invalid(&format!("No such option '{flag}'.")));
+            return Err(invalid(&no_such_option(flag, long_options)));
         }
         let value = attached
             .or_else(|| remaining.next())
@@ -237,18 +263,18 @@ fn parse(arguments: &[String]) -> Result<Command<'_>, OperatorOutput> {
     }
 }
 
+/// An option's name and its attached value. Click reads a short cluster's first letter as the
+/// option and the rest as its value.
 fn option_parts(option: &str) -> (&str, Option<&str>) {
     if option.starts_with("--") {
         return option
             .split_once('=')
             .map_or((option, None), |(flag, value)| (flag, Some(value)));
     }
-    for flag in ["-p", "-s", "-n"] {
-        if let Some(value) = option.strip_prefix(flag).filter(|value| !value.is_empty()) {
-            return (flag, Some(value));
-        }
+    match option.char_indices().nth(2) {
+        Some((end, _)) => (&option[..end], Some(&option[end..])),
+        None => (option, None),
     }
-    (option, None)
 }
 
 fn choice<'a>(value: &'a str, choices: &[&str], flags: &str) -> Result<&'a str, String> {

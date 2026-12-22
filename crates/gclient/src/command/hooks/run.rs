@@ -156,7 +156,7 @@ fn parse<'a>(arguments: &[&'a str]) -> Result<Options<'a>, OperatorOutput> {
                 "dry-run" => &mut options.dry_run,
                 "json" => &mut options.json,
                 "help" => &mut options.help,
-                _ => return Err(misused(HELP, &no_such_option(&format!("--{name}")))),
+                _ => return Err(misused(HELP, &no_such_option(&format!("--{name}"), &[]))),
             };
             if value.is_some() {
                 return Err(bare(&format!("Option '--{name}' does not take a value.")));
@@ -165,7 +165,7 @@ fn parse<'a>(arguments: &[&'a str]) -> Result<Options<'a>, OperatorOutput> {
         } else {
             for letter in word.chars().skip(1) {
                 if letter != 'v' {
-                    return Err(misused(HELP, &no_such_option(&format!("-{letter}"))));
+                    return Err(misused(HELP, &no_such_option(&format!("-{letter}"), &[])));
                 }
                 options.verbose = true;
             }

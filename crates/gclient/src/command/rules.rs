@@ -6,6 +6,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 #[cfg(test)]
@@ -148,7 +149,12 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
             Ok(words) => toggle(&words.name, false, cwd, client).await,
             Err(output) => Ok(output),
         },
-        option if option.starts_with('-') => Ok(misused(HELP, &no_such_option(option))),
+        option if option.starts_with('-') => Ok(match split_option(option) {
+            ("--help", Some(_)) => {
+                refused("Error: Option '--help' does not take a value.\n".into())
+            }
+            (option, _) => misused(HELP, &no_such_option(option, &["--help"])),
+        }),
         other => Ok(misused(HELP, &format!("No such command '{other}'."))),
     };
     result.unwrap_or_else(OperatorOutput::from_error)
@@ -192,7 +198,14 @@ impl Verb {
                 continue;
             }
             if option != "--help" && !self.switches.contains(&option) {
-                return Err(misused(self.help, &no_such_option(option)));
+                let long_options: Vec<&str> = self
+                    .values
+                    .iter()
+                    .map(|(_, long)| *long)
+                    .chain(self.switches.iter().copied())
+                    .chain(["--help"])
+                    .collect();
+                return Err(misused(self.help, &no_such_option(option, &long_options)));
             }
             if attached.is_some() {
                 return Err(refused(format!(
@@ -436,10 +449,6 @@ fn refused(stderr: String) -> OperatorOutput {
         stderr,
         ..OperatorOutput::default()
     }
-}
-
-fn no_such_option(option: &str) -> String {
-    format!("No such option '{option}'.")
 }
 
 /// A usage error as Click prints it, under the usage line that starts `help`.

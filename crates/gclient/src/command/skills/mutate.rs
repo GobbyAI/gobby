@@ -140,7 +140,7 @@ pub(super) async fn meta<'a>(
         match args.next() {
             Some("--help") => help = true,
             Some("--") | None => break,
-            Some(arg) => return Err(unknown_option(arg, META_USAGE, META_COMMAND)),
+            Some(arg) => return Err(unknown_option(arg, &["--help"], META_USAGE, META_COMMAND)),
         }
     }
     if help {
@@ -253,7 +253,7 @@ fn parse<'a>(
         }
         match split_option(arg) {
             ("--help", None) => help = true,
-            _ => return Err(unknown_option(arg, spec.usage, spec.command)),
+            _ => return Err(unknown_option(arg, &["--help"], spec.usage, spec.command)),
         }
     }
     if help {

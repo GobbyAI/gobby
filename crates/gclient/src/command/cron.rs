@@ -7,6 +7,7 @@ use reqwest::Method;
 use serde_json::Value;
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 #[cfg(test)]
@@ -41,6 +42,9 @@ Options:
   --json                  Output as JSON
   --help                  Show this message and exit.
 ";
+/// The long options Click knows for the group and for `list`, for its suggestion.
+const GROUP_LONG_OPTIONS: &[&str] = &["--help"];
+const LIST_LONG_OPTIONS: &[&str] = &["--disabled", "--enabled", "--help", "--json", "--project"];
 /// The fields `--json` prints, in Python's order.
 const FIELDS: &[&str] = &[
     "id",
@@ -85,7 +89,12 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
                 .unwrap_or_else(OperatorOutput::from_error),
             Err(output) => output,
         },
-        option if option.starts_with('-') => misused(HELP, &no_such_option(option)),
+        option if option.starts_with('-') => match split_option(option) {
+            ("--help", Some(_)) => {
+                refused("Error: Option '--help' does not take a value.\n".into())
+            }
+            (option, _) => misused(HELP, &no_such_option(option, GROUP_LONG_OPTIONS)),
+        },
         other => misused(HELP, &format!("No such command '{other}'.")),
     }
 }
@@ -121,7 +130,12 @@ fn parse_list(arguments: &[String]) -> Result<ListOptions, OperatorOutput> {
             "--json" => options.json = true,
             "--enabled" => options.enabled = Some(true),
             "--disabled" => options.enabled = Some(false),
-            _ => return Err(misused(LIST_HELP, &no_such_option(option))),
+            _ => {
+                return Err(misused(
+                    LIST_HELP,
+                    &no_such_option(option, LIST_LONG_OPTIONS),
+                ))
+            }
         }
         if attached.is_some() {
             return Err(refused(format!(
@@ -319,10 +333,6 @@ fn refused(stderr: String) -> OperatorOutput {
         stderr,
         ..OperatorOutput::default()
     }
-}
-
-fn no_such_option(option: &str) -> String {
-    format!("No such option '{option}'.")
 }
 
 /// A usage error as Click prints it, under the usage line that starts `help`.

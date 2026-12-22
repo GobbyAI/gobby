@@ -12,6 +12,7 @@ use super::{
     escape_terminal_multiline, escape_terminal_text, resolve_task, server_error, OperatorClient,
     OperatorOutput, Resolution,
 };
+use crate::command::option_suggestion::no_such_option;
 use crate::command::CommandError;
 
 const HISTORY_TOOL: &[&str] = &[
@@ -74,7 +75,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             only_positionals = true;
             continue;
         }
-        let (flag, attached) = split_option(argument, &[]);
+        let (flag, attached) = split_option(argument);
         match flag {
             "--json" | "--help" if attached.is_some() => {
                 return Err(click_error(&format!(
@@ -83,7 +84,10 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             }
             "--json" => json = true,
             "--help" => return Err(help()),
-            _ => return Err(usage(&format!("No such option '{flag}'."))),
+            _ => {
+                let long_options = &["--help", "--json"];
+                return Err(usage(&no_such_option(flag, long_options)));
+            }
         }
     }
     match positionals.as_slice() {

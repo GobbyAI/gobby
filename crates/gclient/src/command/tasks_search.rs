@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::listing::{click_error, split_option};
 use super::{escape_terminal_text, get_task, OperatorClient, OperatorOutput, TaskLookup};
+use crate::command::option_suggestion::no_such_option;
 use crate::command::CommandError;
 
 const SEARCH_TOOL: &[&str] = &["api", "mcp", "gobby-tasks", "tools", "search_tasks"];
@@ -84,7 +85,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             only_positionals = true;
             continue;
         }
-        let (flag, attached) = split_option(argument, &["-t", "-p", "-n"]);
+        let (flag, attached) = split_option(argument);
         let mut value = || {
             attached
                 .or_else(|| arguments.next())
@@ -104,7 +105,19 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             "--all-projects" | "-a" => options.all_projects = true,
             "--json" => options.json = true,
             "--help" => return Err(help()),
-            _ => return Err(usage(&format!("No such option '{flag}'."))),
+            _ => {
+                let long_options = &[
+                    "--all-projects",
+                    "--help",
+                    "--json",
+                    "--limit",
+                    "--min-score",
+                    "--priority",
+                    "--project",
+                    "--type",
+                ];
+                return Err(usage(&no_such_option(flag, long_options)));
+            }
         }
     }
     let mut values = values.into_iter();

@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::operator::{
     escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply,
 };
+use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 #[cfg(test)]
@@ -209,7 +210,14 @@ impl Verb {
             let (name, attached) = match (word.split_once('='), attached_short) {
                 (_, Some(value)) => ("-s", Some(value)),
                 (Some((name, value)), None) if name.starts_with("--") => (name, Some(value)),
-                _ => (word, None),
+                _ if word.starts_with("--") => (word, None),
+                // Click reports a short cluster by its first letter.
+                _ => (
+                    word.char_indices()
+                        .nth(2)
+                        .map_or(word, |(end, _)| &word[..end]),
+                    None,
+                ),
             };
             if self.server && matches!(name, "--server" | "-s") {
                 let value = attached
@@ -226,7 +234,12 @@ impl Verb {
                     call.switches.push(name);
                 }
             } else {
-                return Err(self.usage_error(&format!("No such option '{name}'.")));
+                let server = self.server.then_some("--server");
+                let long_options: Vec<&str> = std::iter::once("--help")
+                    .chain(self.switches.iter().copied())
+                    .chain(server)
+                    .collect();
+                return Err(self.usage_error(&no_such_option(name, &long_options)));
             }
         }
         if help {
@@ -274,11 +287,22 @@ async fn dispatch(
     let verb = match word.as_str() {
         "--help" => return Ok(printed(format!("{GROUP_USAGE}{GROUP_HELP}"))),
         option if option.starts_with('-') => {
+            let name = if option.starts_with("--") {
+                option.split_once('=').map_or(option, |(name, _)| name)
+            } else {
+                option
+                    .char_indices()
+                    .nth(2)
+                    .map_or(option, |(end, _)| &option[..end])
+            };
+            if name == "--help" {
+                return Err(option_value_error(name, "does not take a value"));
+            }
             return Err(usage_error(
                 GROUP_USAGE,
                 "",
-                &format!("No such option '{option}'."),
-            ))
+                &no_such_option(name, &["--help"]),
+            ));
         }
         name => VERBS
             .iter()
