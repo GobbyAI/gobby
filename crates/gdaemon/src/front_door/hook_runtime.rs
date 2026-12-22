@@ -3,6 +3,8 @@
 
 pub mod allow_audit;
 mod command_effects;
+#[cfg(test)]
+pub(crate) use command_effects::command_host as test_command_host;
 mod gateway;
 pub mod gateway_slot;
 pub mod git_operation_ownership;

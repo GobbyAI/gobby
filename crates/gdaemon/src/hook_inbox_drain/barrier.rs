@@ -206,16 +206,22 @@ impl HubInboxDrain {
     /// means every pass task ended; a blocking file step or a dispatcher lease a pass started
     /// may still be finishing. A pass that has not ended is reported, never claimed.
     pub async fn stop(&self, timeout: Duration) -> Result<(), HookError> {
-        {
+        let tasks = {
             let mut passes = locked(&self.core.passes);
             passes.stopping = true;
-            passes.tasks.retain(|task| !task.is_finished());
-            for task in &passes.tasks {
-                task.abort();
-            }
+            std::mem::take(&mut passes.tasks)
+        };
+        for task in &tasks {
+            task.abort();
         }
-        match tokio::time::timeout(timeout, self.core.pass.lock()).await {
-            Ok(_ended) => Ok(()),
+        let quiesce = async {
+            for task in tasks {
+                let _ = task.await;
+            }
+            let _pass = self.core.pass.lock().await;
+        };
+        match tokio::time::timeout(timeout, quiesce).await {
+            Ok(()) => Ok(()),
             Err(_) => Err(ordinary(format!(
                 "a hub inbox pass did not end within {timeout:?}"
             ))),

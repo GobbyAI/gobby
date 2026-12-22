@@ -293,6 +293,14 @@ pub trait CompactionDelivery: Send + Sync {
 /// caller logs it and the hook goes on (_agent.py:210-216).
 pub trait SummaryScheduler: Send + Sync {
     fn schedule(&self, target: CompactionTarget) -> Result<(), HandlerError>;
+
+    fn generate_owned(&self, _target: CompactionTarget) -> BoxFut<'_, Result<(), HandlerError>> {
+        Box::pin(async {
+            Err(HandlerError::SeamUnavailable {
+                message: "The owned summary service is not bound".into(),
+            })
+        })
+    }
 }
 
 /// Loads the help routing for one delivery. A failed read answers routing that leaves every

@@ -4,8 +4,9 @@ use crate::register::{
 };
 
 use super::{
-    DomainError, DomainErrorClass, HookExternalSession, HookRegistration, HookRows,
-    PERSONAL_PROJECT_ID, RegistrationParent, Row, StatusEffects, Uuid, dispatch_after_commit,
+    DomainError, DomainErrorClass, HookExternalSession, HookMutationScope, HookRegistration,
+    HookRows, PERSONAL_PROJECT_ID, RegistrationParent, Row, StatusEffects, Uuid,
+    dispatch_after_commit,
 };
 
 impl HookRows<'_> {
@@ -15,6 +16,31 @@ impl HookRows<'_> {
     pub async fn register_session(
         &self,
         hook: HookRegistration<'_>,
+    ) -> Result<Option<Uuid>, DomainError> {
+        self.register(hook, None).await
+    }
+
+    /// Refresh the exact terminal session previously admitted by detached replay.
+    pub async fn register_bound_session(
+        &self,
+        hook: HookRegistration<'_>,
+        (session, scope): (Uuid, HookMutationScope),
+    ) -> Result<Option<Uuid>, DomainError> {
+        self.register(
+            HookRegistration {
+                project_id: Some(scope.project_id),
+                machine_id: Some(scope.machine_id),
+                ..hook
+            },
+            Some(session),
+        )
+        .await
+    }
+
+    async fn register(
+        &self,
+        hook: HookRegistration<'_>,
+        bound_session: Option<Uuid>,
     ) -> Result<Option<Uuid>, DomainError> {
         let machine_id = self.local_machine;
         if let Some(claimed) = hook.machine_id.filter(|claimed| *claimed != machine_id) {
@@ -48,6 +74,7 @@ impl HookRows<'_> {
             sandbox_policy_hash: None,
         };
         let details = RegistrationDetails {
+            bound_session,
             reuse_any_project: hook.project_id.is_none(),
             set_parent,
             terminal_context: hook.terminal_context.filter(|context| !context.is_empty()),
@@ -75,6 +102,8 @@ impl HookRows<'_> {
             .await;
         let row = match result {
             Ok(row) => row,
+            Err(RegisterError::BindingChanged) => return Ok(None),
+            Err(error) if bound_session.is_some() => return Err(error.into()),
             Err(error @ RegisterError::MachineOwnership { .. }) => return Err(error.into()),
             Err(error) => {
                 tracing::warn!(target: "gobby.sessions", %error, "hook session registration failed");

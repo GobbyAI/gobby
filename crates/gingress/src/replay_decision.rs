@@ -65,6 +65,41 @@ pub async fn decide_replay(
     machine: Uuid,
     request: ReplayRequest<'_>,
 ) -> ReplayDecision {
+    decide(pool, hub_machine, machine, request, Scope::Node).await
+}
+
+/// Decide an inbox item using the same session scope admitted for its detached execution.
+pub async fn decide_admitted_replay(
+    pool: &Pool,
+    hub: Uuid,
+    request: ReplayRequest<'_>,
+    binding: Option<(Uuid, HookMutationScope)>,
+) -> ReplayDecision {
+    decide(pool, hub, hub, request, Scope::Inbox(binding)).await
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Node,
+    Inbox(Option<(Uuid, HookMutationScope)>),
+}
+
+impl Scope {
+    fn binding(self) -> Option<(Uuid, HookMutationScope)> {
+        match self {
+            Self::Node => None,
+            Self::Inbox(binding) => binding,
+        }
+    }
+}
+
+async fn decide(
+    pool: &Pool,
+    hub_machine: Uuid,
+    machine: Uuid,
+    request: ReplayRequest<'_>,
+    scope: Scope,
+) -> ReplayDecision {
     let envelope = request.envelope;
     let source = text(envelope.get("source"));
     let hook_type = text(envelope.get("hook_type"));
@@ -77,7 +112,7 @@ pub async fn decide_replay(
     let status: StatusSink = Arc::new(|_| {});
     let rows = HookRows::new(pool, &status, None, hub_machine);
     if capable && !request.envelope_id.is_empty() {
-        match pending_delivery(pool, &rows, machine, &request).await {
+        match pending_delivery(pool, &rows, machine, &request, scope).await {
             Pending::Inapplicable => {}
             Pending::Decided(PendingInboxDecision::Retain) => {
                 return decision("retain", "grok_pending_delivery");
@@ -100,12 +135,19 @@ pub async fn decide_replay(
         Fence::Unproven => return decision("retain", ""),
     }
     if !capable {
-        if !request.envelope_id.is_empty()
-            && terminalize_for_envelope(pool, request.envelope_id, machine)
+        if !request.envelope_id.is_empty() && !matches!(scope, Scope::Inbox(None)) {
+            match terminalize_for_envelope(pool, request.envelope_id, machine, scope.binding())
                 .await
-                .is_err()
-        {
-            tracing::warn!("failed to terminalize below-floor receipts");
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => return decision("retain", "receipt_scope_changed"),
+                Err(_) => {
+                    tracing::warn!("failed to terminalize below-floor receipts");
+                    if matches!(scope, Scope::Inbox(_)) {
+                        return decision("retain", "receipt_retirement_failed");
+                    }
+                }
+            }
         }
         return decision(
             "below_floor",
@@ -133,22 +175,29 @@ async fn pending_delivery(
     rows: &HookRows<'_>,
     machine: Uuid,
     request: &ReplayRequest<'_>,
+    admission: Scope,
 ) -> Pending {
-    let session = match pending_session(rows, machine, request.envelope).await {
-        Ok(Some(session)) => session,
-        Ok(None) => return Pending::Inapplicable,
-        Err(_) => {
-            tracing::warn!("cannot establish pending hook delivery");
-            return Pending::Failed;
-        }
-    };
-    let scope = HookMutationScope {
-        machine_id: machine,
-        project_id: session.project_id,
+    let (session, scope) = match admission {
+        Scope::Inbox(Some(binding)) => binding,
+        Scope::Inbox(None) => return Pending::Inapplicable,
+        Scope::Node => match pending_session(rows, machine, request.envelope).await {
+            Ok(Some(session)) => (
+                session.id,
+                HookMutationScope {
+                    machine_id: machine,
+                    project_id: session.project_id,
+                },
+            ),
+            Ok(None) => return Pending::Inapplicable,
+            Err(_) => {
+                tracing::warn!("cannot establish pending hook delivery");
+                return Pending::Failed;
+            }
+        },
     };
     match decide_pending_inbox_for_session_in_scope(
         pool,
-        session.id,
+        session,
         scope,
         request.envelope_id,
         request.age_seconds,
