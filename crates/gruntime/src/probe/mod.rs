@@ -3,6 +3,7 @@
 //! A port of `gobby.ai.endpoint_activation`. The text probe decides the activation. The
 //! JSON, tools and vision probes only record what the endpoint can do.
 
+#[cfg(unix)]
 mod app_server;
 mod chat;
 pub mod codex;
@@ -115,6 +116,11 @@ pub async fn probe(
     timeout_seconds: f64,
 ) -> Result<ProbeOutcome, ProbeError> {
     let responses = endpoint.wire_api == "responses";
+    if responses && !cfg!(unix) {
+        return Err(ProbeError(
+            "Codex Responses endpoint probing is unsupported on this platform".to_owned(),
+        ));
+    }
     let transport = if responses {
         // Python refuses an unusable key before its deadline starts.
         codex::api_key(endpoint).map_err(ProbeError)?;
@@ -123,7 +129,13 @@ pub async fn probe(
         "Chat-completions"
     };
     let cleanup = Cleanup::default();
-    let chain = chain(host, endpoint, transport, &cleanup);
+    let chain = chain(
+        host,
+        endpoint,
+        transport,
+        #[cfg(unix)]
+        &cleanup,
+    );
     // A limit that no `Duration` holds never expires in Python either.
     let Ok(limit) = Duration::try_from_secs_f64(timeout_seconds) else {
         return chain.await;
@@ -147,6 +159,7 @@ pub async fn probe(
 struct Cleanup(Arc<Mutex<Vec<JoinHandle<()>>>>);
 
 impl Cleanup {
+    #[cfg(unix)]
     fn register(&self, ending: JoinHandle<()>) {
         self.0
             .lock()
@@ -174,13 +187,17 @@ async fn chain(
     host: &Host,
     endpoint: &ProbeEndpoint,
     transport: &'static str,
-    cleanup: &Cleanup,
+    #[cfg(unix)] cleanup: &Cleanup,
 ) -> Result<ProbeOutcome, ProbeError> {
     let key = endpoint.api_key.as_deref().unwrap_or_default();
     // A vLLM catalog's ids reach these errors; Python shows them unredacted.
-    let client = Client::open(host, endpoint, cleanup)
-        .await
-        .map_err(|failure| ProbeError(redact(&failure, key)))?;
+    let client = Client::open(
+        endpoint,
+        #[cfg(unix)]
+        (host, cleanup),
+    )
+    .await
+    .map_err(|failure| ProbeError(redact(&failure, key)))?;
 
     retry(host, || client.text())
         .await
@@ -219,25 +236,30 @@ async fn chain(
 
 /// The transport that an endpoint's probes use.
 enum Client<'a> {
+    #[cfg(unix)]
     Codex(codex::Codex<'a>),
     Chat(chat::Adapter<'a>),
 }
 
 impl<'a> Client<'a> {
     async fn open(
-        host: &'a Host,
         endpoint: &'a ProbeEndpoint,
-        cleanup: &Cleanup,
+        #[cfg(unix)] (host, cleanup): (&'a Host, &Cleanup),
     ) -> Result<Self, Failure> {
-        Ok(if endpoint.wire_api == "responses" {
-            Self::Codex(codex::Codex::new(host, endpoint, cleanup.clone())?)
-        } else {
-            Self::Chat(chat::Adapter::open(endpoint).await?)
-        })
+        #[cfg(unix)]
+        if endpoint.wire_api == "responses" {
+            return Ok(Self::Codex(codex::Codex::new(
+                host,
+                endpoint,
+                cleanup.clone(),
+            )?));
+        }
+        Ok(Self::Chat(chat::Adapter::open(endpoint).await?))
     }
 
     fn model(&self) -> &str {
         match self {
+            #[cfg(unix)]
             Self::Codex(codex) => codex.model(),
             Self::Chat(adapter) => adapter.model(),
         }
@@ -245,6 +267,7 @@ impl<'a> Client<'a> {
 
     async fn text(&self) -> Result<(), Failure> {
         match self {
+            #[cfg(unix)]
             Self::Codex(codex) => codex.probe_text().await,
             Self::Chat(adapter) => adapter.probe_text().await,
         }
@@ -252,6 +275,7 @@ impl<'a> Client<'a> {
 
     async fn json(&self) -> Result<(), Failure> {
         match self {
+            #[cfg(unix)]
             Self::Codex(codex) => codex.probe_json().await,
             Self::Chat(adapter) => adapter.probe_json().await,
         }
@@ -259,6 +283,7 @@ impl<'a> Client<'a> {
 
     async fn tools(&self) -> Result<(), Failure> {
         match self {
+            #[cfg(unix)]
             Self::Codex(codex) => app_server::probe_tools(codex).await,
             Self::Chat(adapter) => adapter.probe_tools().await,
         }
@@ -266,6 +291,7 @@ impl<'a> Client<'a> {
 
     async fn vision(&self) -> Result<(), Failure> {
         match self {
+            #[cfg(unix)]
             Self::Codex(codex) => app_server::probe_vision(codex).await,
             Self::Chat(adapter) => adapter.probe_vision().await,
         }
