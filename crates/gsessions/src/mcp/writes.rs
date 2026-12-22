@@ -19,7 +19,6 @@ use crate::feedback;
 use crate::http::mutations::resolve;
 use crate::model::{SessionRow, session_ref};
 use crate::mutate::{StatusSink, python_error_text};
-use crate::ports::{SessionTerminalsPort, TerminalBinding, UnboundTerminals};
 use crate::refs::python_uuid;
 use crate::register::{
     MissingTranscript, RegisterError, Registration, machine_ownership_envelope, register_in,
@@ -108,18 +107,14 @@ struct FeedbackArgs {
     observations: Vec<feedback::Observation>,
 }
 
-pub(super) fn tools(
-    pool: &Arc<Pool>,
-    flusher: &Arc<TranscriptFlusher>,
-    terminals: Option<&SessionTerminalsPort>,
-) -> Vec<ToolDefinition> {
+pub(super) fn tools(pool: &Arc<Pool>, flusher: &Arc<TranscriptFlusher>) -> Vec<ToolDefinition> {
     let (hold_pool, release_pool) = (Arc::clone(pool), Arc::clone(pool));
     let feedback_pool = Arc::clone(pool);
-    let (register_pool, terminals) = (Arc::clone(pool), terminals.cloned());
+    let register_pool = Arc::clone(pool);
     let (status_pool, flusher) = (Arc::clone(pool), Arc::clone(flusher));
     vec![
         ToolDefinition::new("register_session", REGISTER_SESSION, move |ctx, args| {
-            register_session(Arc::clone(&register_pool), terminals.clone(), ctx, args)
+            register_session(Arc::clone(&register_pool), ctx, args)
         }),
         ToolDefinition::new("set_status_line", SET_STATUS_LINE, move |ctx, args| {
             set_status_line(Arc::clone(&status_pool), Arc::clone(&flusher), ctx, args)
@@ -199,7 +194,6 @@ fn register_failed(text: impl std::fmt::Display) -> Value {
 
 async fn register_session(
     pool: Arc<Pool>,
-    bound: Option<SessionTerminalsPort>,
     ctx: ToolContext,
     args: RegisterSessionArgs,
 ) -> Result<Value, ToolError> {
@@ -304,12 +298,7 @@ async fn register_session(
         event: registered.event,
         transition: None,
     });
-    let unbound = UnboundTerminals::new(&pool);
-    let terminals: &dyn TerminalBinding = match &bound {
-        Some(port) => &*port.0,
-        None => &unbound,
-    };
-    let session = match revive_registered(&pool, registered.row, caller, terminals, sink()).await {
+    let session = match revive_registered(&pool, registered.row, caller, sink()).await {
         Ok(session) => session,
         Err(error) => return Ok(register_failed(python_error_text(&error))),
     };
