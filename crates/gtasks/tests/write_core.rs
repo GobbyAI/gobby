@@ -22,10 +22,9 @@ use gobby_tasks::write::{ProtectionRefusal, WriteError, protection_refusal};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
-use support::{
-    BLOCKED, BLOCKED_CHILD, BLOCKER, CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT,
-    with_database_url,
-};
+#[cfg(unix)]
+use support::FOREIGN_PROJECT;
+use support::{BLOCKED, BLOCKED_CHILD, BLOCKER, CHILD, FOREIGN, PROJECT, ROOT, with_database_url};
 
 macro_rules! recording {
     ($name:literal) => {
