@@ -985,3 +985,45 @@ async fn native_write_refuses_oversized_request_before_any_byte() {
         "a refused request keeps the connection"
     );
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_host_writer_is_unavailable() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let runtime = NativeWrite::new(HostOptions {
+        socket_dir: temp.path().join("host"),
+        ..HostOptions::default()
+    });
+    let missing_locator = row(None, Some(EPOCH));
+    let with_locator = row(Some("ht-1"), Some(EPOCH));
+    let text = step(Kind::Text, "hello", true);
+    for terminal in [&with_locator, &missing_locator] {
+        assert_eq!(
+            refusal(runtime.write(terminal, &text).await),
+            (Stage::None, "host_unavailable".into())
+        );
+    }
+
+    let batch = runtime.batch().expect("native batch runtime");
+    let results = batch
+        .write_batch(vec![
+            target("with-locator", with_locator, &[(Kind::Text, "hello", 0)]),
+            target(
+                "without-locator",
+                missing_locator,
+                &[(Kind::Text, "hello", 0)],
+            ),
+        ])
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(results.len(), 2);
+    for (result, expected_id) in results.into_iter().zip(["with-locator", "without-locator"]) {
+        assert_eq!(result.result_id, expected_id);
+        assert_eq!(
+            refusal(result.outcome),
+            (Stage::None, "host_unavailable".into())
+        );
+    }
+    assert!(!temp.path().join("host").try_exists()?);
+    Ok(())
+}

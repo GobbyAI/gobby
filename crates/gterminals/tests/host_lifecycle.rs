@@ -958,3 +958,91 @@ async fn socket_path_preflight_checks_byte_limit_before_starting() {
     );
     assert!(message.contains("terminal_host.socket_dir"), "{message}");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unsupported_host_refuses_before_epoch_authority() -> anyhow::Result<()> {
+    use gobby_terminals::host::EpochSnapshot;
+    use uuid::Uuid;
+
+    struct UnusedAuthority;
+
+    impl EpochAuthority for UnusedAuthority {
+        fn bindings<'a>(
+            &'a self,
+            _epoch: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<EpochBinding>, HostFailure>> + Send + 'a>>
+        {
+            panic!("unsupported host read epoch bindings");
+        }
+
+        fn observe_epoch<'a>(
+            &'a self,
+            _machine: Uuid,
+            _epoch: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), HostFailure>> + Send + 'a>> {
+            panic!("unsupported host observed an epoch");
+        }
+
+        fn observe_exit<'a>(
+            &'a self,
+            _machine: Uuid,
+            _epoch: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), HostFailure>> + Send + 'a>> {
+            panic!("unsupported host recorded an epoch exit");
+        }
+
+        fn epoch_snapshot(
+            &self,
+            _machine: Uuid,
+        ) -> Pin<Box<dyn Future<Output = Result<EpochSnapshot, HostFailure>> + Send + '_>> {
+            panic!("unsupported host read an epoch snapshot");
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let options = HostOptions {
+        socket_dir: temp.path().join("host"),
+        binary_path: temp.path().join("gterm.exe"),
+        machine_id: Uuid::new_v4().to_string(),
+        ..HostOptions::default()
+    };
+    let supervisor = HostSupervisor::new(options.clone(), Arc::new(UnusedAuthority));
+    let status = supervisor.subscribe();
+    let start_error = supervisor
+        .start()
+        .await
+        .expect_err("unsupported host start");
+    assert_eq!(start_error, HostFailure::UnsupportedPlatform);
+    assert_eq!(start_error.to_string(), "unsupported_platform");
+    let unavailable = HostStatus::Unavailable(HostFailure::UnsupportedPlatform);
+    assert_eq!(*status.borrow(), unavailable);
+    assert!(!supervisor.retry_armed());
+
+    let drain = HostSupervisor::new(options, Arc::new(UnusedAuthority));
+    let status = drain.subscribe();
+    assert_eq!(drain.drain().await, Err(HostFailure::UnsupportedPlatform));
+    assert_eq!(*status.borrow(), unavailable);
+    assert!(!drain.retry_armed());
+    assert!(!temp.path().join("host").try_exists()?);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unsupported_host_attach_has_no_locator() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let attach = HostAttach::new(HostOptions {
+        socket_dir: temp.path().join("host"),
+        ..HostOptions::default()
+    });
+    assert!(matches!(
+        attach.locate(&hosted("ht-1")).await,
+        Err(AttachFailure::HostUnavailable)
+    ));
+    assert!(matches!(
+        attach.locate(&terminal()).await,
+        Err(AttachFailure::HostUnavailable)
+    ));
+    Ok(())
+}
