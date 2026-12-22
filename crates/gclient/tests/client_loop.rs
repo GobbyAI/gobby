@@ -224,6 +224,7 @@ async fn send_mouse(
         .expect("live loop mouse input");
 }
 
+#[cfg(unix)]
 async fn send_click(
     input: &mpsc::Sender<RawInputEvent>,
     (column, row): (u16, u16),
@@ -367,6 +368,7 @@ fn encoded_alternate_frame(text: &str) -> String {
 
 /// `semantic_frame` from a pane whose app tracks every motion with SGR
 /// reports.
+#[cfg(unix)]
 fn reporting_frame(text: &str) -> ServerMessage {
     let ServerMessage::Frame(mut frame) = semantic_frame(text) else {
         unreachable!("semantic_frame builds a frame");
@@ -11213,6 +11215,7 @@ fn focused_terminals(mock: &MockDaemon) -> Vec<String> {
 }
 
 /// The terminal of the first focused report: the pane focused at startup.
+#[cfg(unix)]
 fn first_focused_terminal(mock: &MockDaemon) -> String {
     websocket_requests(mock, "terminal_focus")
         .into_iter()

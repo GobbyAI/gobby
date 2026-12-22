@@ -127,11 +127,13 @@ pub fn expand_requested(file_path: &str, cwd: &Path, home: Option<&Path>) -> Pat
 
 /// One entry of the resolution stack: a name still to resolve (from the caller's path, or
 /// from a symlink's target), or the marker that the symlink at this path is resolved.
+#[cfg(unix)]
 enum Part {
     Name(Vec<u8>, bool),
     Resolved(PathBuf),
 }
 
+#[cfg(unix)]
 fn split_parts(bytes: &[u8], caller: bool) -> Vec<Part> {
     bytes
         .split(|&byte| byte == b'/')

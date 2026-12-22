@@ -4,6 +4,7 @@ use super::mock_daemon;
 
 use mock_daemon::MockDaemon;
 
+#[cfg(unix)]
 use crossterm::event::{KeyCode, KeyModifiers};
 #[cfg(unix)]
 use gobby_client::app::run_live_loop;
@@ -18,7 +19,9 @@ use gobby_client::teardown::{
 #[cfg(unix)]
 use gobby_client::ui::Chrome;
 use gobby_client::Workspace;
+#[cfg(unix)]
 use gobby_terminal::input::TerminalKey;
+#[cfg(unix)]
 use gobby_terminal::raw_input::RawInputEvent;
 #[cfg(unix)]
 use ratatui::{backend::TestBackend, Terminal};
@@ -28,16 +31,20 @@ use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use tokio::sync::mpsc;
 #[cfg(unix)]
 use tokio::time::timeout_at;
 use tokio::time::{timeout, Duration, Instant};
 #[cfg(unix)]
 use tracing::instrument::WithSubscriber;
+#[cfg(unix)]
 use tracing::{Event, Subscriber};
+#[cfg(unix)]
 use tracing_subscriber::layer::Context as LayerContext;
 #[cfg(unix)]
 use tracing_subscriber::prelude::*;
+#[cfg(unix)]
 use tracing_subscriber::Layer;
 
 static PROCESS_SIGNAL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -46,6 +53,7 @@ static PROCESS_SIGNAL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::co
 /// `project` and give the workspace a Gobby home, so the loop projects that
 /// tab instead of spawning a shell. Keep the returned home alive for the
 /// loop's lifetime.
+#[cfg(unix)]
 fn pin_tab(
     mock: &MockDaemon,
     workspace: &mut Workspace<LiveDaemon>,
@@ -711,13 +719,16 @@ impl ModeBackend for TraceModeBackend {
 }
 
 #[derive(Clone)]
+#[cfg(unix)]
 struct LifecycleLayer(Arc<Mutex<Vec<String>>>);
 
 #[derive(Default)]
+#[cfg(unix)]
 struct LifecycleVisitor {
     stage: Option<String>,
 }
 
+#[cfg(unix)]
 impl tracing::field::Visit for LifecycleVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "lifecycle_stage" {
@@ -732,6 +743,7 @@ impl tracing::field::Visit for LifecycleVisitor {
     }
 }
 
+#[cfg(unix)]
 impl<S> Layer<S> for LifecycleLayer
 where
     S: Subscriber,
@@ -783,6 +795,7 @@ impl LiveShutdownStall {
     }
 }
 
+#[cfg(unix)]
 async fn wait_for_live_readiness(mock: &MockDaemon, terminal_id: &str) {
     // Readiness is separate from the bounded input and shutdown assertions.
     mock.wait_for_request(|request| {
@@ -796,6 +809,7 @@ async fn wait_for_live_readiness(mock: &MockDaemon, terminal_id: &str) {
     .await;
 }
 
+#[cfg(unix)]
 async fn wait_for_trace_stage(trace: &Arc<Mutex<Vec<String>>>, stage: &str) {
     timeout(Duration::from_secs(1), async {
         loop {
@@ -809,6 +823,7 @@ async fn wait_for_trace_stage(trace: &Arc<Mutex<Vec<String>>>, stage: &str) {
     .unwrap_or_else(|_| panic!("timed out waiting for the {stage} trace"));
 }
 
+#[cfg(unix)]
 async fn send_key(input: &mpsc::Sender<RawInputEvent>, code: KeyCode, modifiers: KeyModifiers) {
     input
         .send(RawInputEvent::Key(TerminalKey::new(code, modifiers)))
@@ -816,6 +831,7 @@ async fn send_key(input: &mpsc::Sender<RawInputEvent>, code: KeyCode, modifiers:
         .expect("live loop input");
 }
 
+#[cfg(unix)]
 async fn send_process_signal(signal: &str) {
     // Awaited, not blocking: a synchronous wait here would park the test's
     // single-threaded runtime while the signal is delivered.

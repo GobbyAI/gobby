@@ -56,6 +56,7 @@ fn websocket_requests(mock: &MockDaemon, kind: &str) -> Vec<Value> {
 
 /// The attachment the last `terminal_focus` report for `terminal_id` names,
 /// while that report says the pane is focused.
+#[cfg(unix)]
 fn focused_attachment(mock: &MockDaemon, terminal_id: &str) -> Option<String> {
     websocket_requests(mock, "terminal_focus")
         .into_iter()
