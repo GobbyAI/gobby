@@ -46,6 +46,9 @@ use super::super::{
 use super::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
 use crate::state::TerminalRouteSlot;
 
+#[path = "stored_pane.rs"]
+mod stored_pane;
+
 /// A write route published once, for the life of the rig.
 struct FixedRoute(ResolvedRoute);
 
