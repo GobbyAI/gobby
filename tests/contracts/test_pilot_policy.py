@@ -124,7 +124,7 @@ ROUTE_COUNTS = {
 }
 TOOL_COUNTS = {
     "gobby": 4,
-    "gobby-tasks": 37,
+    "gobby-tasks": 35,
     "gobby-tasks-ops": 12,
     "gobby-tasks-unknown": 4,
     "gobby-hub": 2,

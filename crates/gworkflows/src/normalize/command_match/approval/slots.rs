@@ -4,8 +4,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::git::{after_flags, alias_stage, configured_stage, global_option_words};
+use super::git_subcommands::{runs_configured_command, word_expands};
 use super::subjects::{Setup, Subject};
-use super::words::{WordSyntax, basename_is, has_active, slot_hazard, word_syntax};
+use super::words::{WordSyntax, basename_is, has_active, single_field, slot_hazard, word_syntax};
 use super::{Guarded, MAX_DEPTH, Unreadable, unwrapped};
 use crate::normalize::command_match::uv::uv_run_argvs;
 use crate::normalize::launch::{basename, python_name, python_program, separator};
@@ -81,6 +82,49 @@ const ASSIGNMENT_HEADS: [&str; 5] = ["export", "declare", "local", "readonly", "
 const COMPOUND_PREFIXES: [&str; 9] = [
     "!", "{", "do", "else", "elif", "if", "then", "until", "while",
 ];
+
+/// How env reads an option word (`_env_option`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvOption {
+    /// `-S`: the string builds the command line.
+    Split,
+    /// The next word is the option's value.
+    Value,
+    Flag,
+}
+
+/// getopt accepts any unambiguous long prefix (`--spl`, `--uns`). In a short cluster the
+/// first value letter takes the rest, or the next word when it is last.
+fn env_option(word: &str) -> EnvOption {
+    if let Some(long) = word.strip_prefix("--") {
+        let (name, attached) = long
+            .split_once('=')
+            .map_or((long, false), |(name, _)| (name, true));
+        return if !name.is_empty() && "split-string".starts_with(name) {
+            EnvOption::Split
+        } else if !name.is_empty()
+            && !attached
+            && ("unset".starts_with(name) || "chdir".starts_with(name))
+        {
+            EnvOption::Value
+        } else {
+            EnvOption::Flag
+        };
+    }
+    for (index, letter) in word.char_indices().skip(1) {
+        if letter == 'S' {
+            return EnvOption::Split;
+        }
+        if "uCP".contains(letter) {
+            return if index + 1 == word.len() {
+                EnvOption::Value
+            } else {
+                EnvOption::Flag
+            };
+        }
+    }
+    EnvOption::Flag
+}
 
 fn git_builtin(word: &str) -> bool {
     GIT_BUILTINS.contains(&word) || GIT_READ_ONLY.contains(&word)
@@ -201,6 +245,18 @@ impl Stage<'_> {
                     if matches!(word.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
                         pending.push((argv[index + 1..].to_vec(), depth + 1));
                     }
+                }
+            }
+            if name == "git"
+                && let Some(offset) = self.tail_index(&argv)
+            {
+                // A subcommand that is not built in runs what a config file defines for it.
+                let expands = self.raw[offset..]
+                    .iter()
+                    .map(|raw| word_expands(raw))
+                    .collect::<Guarded<Vec<_>>>()?;
+                if runs_configured_command(&argv, &expands) {
+                    return Ok(true);
                 }
             }
             if name == "git"
@@ -351,22 +407,46 @@ pub(super) fn data_operands(
         let mut head: Option<&str> = None;
         let mut git_read_only = None;
         let mut git_value = false;
+        // env reads options and NAME=value operands until the command it runs.
+        let (mut env_operands, mut env_value) = (false, false);
         for index in command {
             let token = &scan.tokens[index];
             let word = token.value.as_str();
             let span = scan.spans[index];
             let raw = text.slice(span.0, span.1);
-            if head.is_none_or(|head| ASSIGNMENT_HEADS.contains(&head))
-                && let Some(offset) = value_offset(raw)
-            {
+            let assigns = head.is_none_or(|head| ASSIGNMENT_HEADS.contains(&head))
+                || (env_operands && !env_value && single_field(raw));
+            if assigns && let Some(offset) = value_offset(raw) {
                 operands.insert(span, offset);
                 continue;
+            }
+            if env_operands {
+                if env_value {
+                    // An option's value (a name, directory or search path) stays strict.
+                    env_value = false;
+                    continue;
+                }
+                let option = if raw.starts_with('-') {
+                    env_option(word)
+                } else {
+                    EnvOption::Split
+                };
+                if option == EnvOption::Value {
+                    env_value = true;
+                    continue;
+                }
+                if option == EnvOption::Flag {
+                    continue;
+                }
+                // The command env runs, a split string that builds one, or a value that splits.
+                env_operands = false;
             }
             let Some(head) = head else {
                 if token.quoted || !COMPOUND_PREFIXES.contains(&word) {
                     let literal =
                         word_syntax(raw)? == WordSyntax::Literal && !has_active(raw, "*?[")?;
                     head = Some(if literal { word } else { "" });
+                    env_operands = literal && word == "env";
                 }
                 continue;
             };

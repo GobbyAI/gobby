@@ -269,6 +269,7 @@ pub struct ToolDefinition {
     output_schema: Option<Value>,
     context_in_schema: bool,
     read_only: bool,
+    nested_callable: bool,
     relay_argument: Option<&'static str>,
     terminal_control: bool,
     handler: Handler,
@@ -307,6 +308,7 @@ impl ToolDefinition {
             output_schema: None,
             context_in_schema,
             read_only: false,
+            nested_callable: true,
             relay_argument: None,
             terminal_control: false,
             handler: Box::new(move |ctx, arguments| {
@@ -345,6 +347,15 @@ impl ToolDefinition {
 
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Whether another tool may call this one in process. A read-only tool whose read has an
+    /// effect a nested caller must not trigger declares `false`; the default is `true`. A tool
+    /// that declares `false` also gets no read-only pass past a step's MCP list, and compare mode
+    /// never shadow-runs it.
+    pub fn nested_callable(mut self, nested_callable: bool) -> Self {
+        self.nested_callable = nested_callable;
         self
     }
 
@@ -410,6 +421,10 @@ impl RegisteredTool {
     }
     pub fn read_only(&self) -> bool {
         self.definition.read_only
+    }
+    /// See [`ToolDefinition::nested_callable`].
+    pub fn nested_callable(&self) -> bool {
+        self.definition.nested_callable
     }
     /// Whether a call with `arguments` carries the argument this tool is marked to relay
     /// with ([`ToolDefinition::relay_with`]).

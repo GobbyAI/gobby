@@ -486,6 +486,31 @@ async fn retry_enter_confirms_before_any_second_paste() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn agy_defers_while_held_and_never_retries_an_ambiguous_write() {
+    let target = Target {
+        source: SessionSource::Agy,
+        ..target()
+    };
+    let host = TestHost::new(Script {
+        has_wait: true,
+        ..Script::default()
+    });
+    let delivery = ContinuationDelivery::new(&host);
+    assert_eq!(
+        delivery.submit(&target, PROMPT).await.unwrap(),
+        TypedDelivery::Deferred
+    );
+    assert!(host.script().operations.is_empty());
+
+    host.script().has_wait = false;
+    assert_eq!(
+        delivery.submit(&target, PROMPT).await.unwrap(),
+        TypedDelivery::SubmittedUnconfirmed
+    );
+    assert_eq!(host.script().operations, [Operation::Paste]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn screen_success_alone_exhausts_bounded_confirmation_windows() {
     let host = TestHost::new(Script::default());
     let delivery = ContinuationDelivery::new(&host);

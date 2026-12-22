@@ -1,0 +1,292 @@
+{
+  "about": "RED 5358 (#27050): the before_tool atomicity notice for blocks carrying a shared skill fetch directive (formatting.py:37-56, evaluation.py:409-412). Python's engine and the Rust engine both replay `rows`; `exits` pin the proxy and refusal exits, which the Rust lifecycle drives through its seams and Python checks with format_skill_block_reason.",
+  "notice": "The blocked tool call never executed. No compound-shell segment ran. After loading the required instructions, rerun the entire tool call.",
+  "rows": [
+    {
+      "id": "single-gate-notice-follows-the-header-and-survives-the-repeat",
+      "rules": [
+        {
+          "name": "synthetic-skill-gate",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue. Review the staged changes."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-skill-gate]\nThe blocked tool call never executed. No compound-shell segment ran. After loading the required instructions, rerun the entire tool call.\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue. Review the staged changes.",
+            "variables": {
+              "_block_reasons_shown": [
+                "synthetic-skill-gate:589f895b7022ff43"
+              ],
+              "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-skill-gate]\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue. Review the staged changes."
+            }
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-skill-gate] (full reason shown earlier this turn — scroll up).\nThe blocked tool call never executed. No compound-shell segment ran. After loading the required instructions, rerun the entire tool call.\nRecovery directive: Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue.",
+            "variables": {
+              "_block_reasons_shown": [
+                "synthetic-skill-gate:589f895b7022ff43"
+              ],
+              "_last_blocked_reason": "Rule enforced by Gobby: [synthetic-skill-gate]\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue. Review the staged changes."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "instruction-call-lead-keeps-the-notice-below-it",
+      "rules": [
+        {
+          "name": "synthetic-skill-gate",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "get_skill(name=\"synthetic-skill\")\nTool use waits for the listed skill.\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-skill-gate]\nget_skill(name=\"synthetic-skill\")\nThe blocked tool call never executed. No compound-shell segment ran. After loading the required instructions, rerun the entire tool call.\nTool use waits for the listed skill.\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+          }
+        }
+      ]
+    },
+    {
+      "id": "aggregate-notice-follows-the-aggregate-header",
+      "rules": [
+        {
+          "name": "synthetic-skill-gate-a",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        },
+        {
+          "name": "synthetic-skill-gate-b",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-other-skill\"}). Then continue."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [aggregated:2-gates]\nThe blocked tool call never executed. No compound-shell segment ran. After loading the required instructions, rerun the entire tool call.\nMultiple gates blocked while retrying Bash.\n1. [synthetic-skill-gate-a] Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue.\n2. [synthetic-skill-gate-b] Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-other-skill\"}). Then continue."
+          }
+        }
+      ]
+    },
+    {
+      "id": "non-skill-block-is-unchanged",
+      "rules": [
+        {
+          "name": "synthetic-plain-gate",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "Synthetic plain block."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-plain-gate]\nSynthetic plain block."
+          }
+        }
+      ]
+    },
+    {
+      "id": "non-before-tool-block-is-unchanged",
+      "rules": [
+        {
+          "name": "synthetic-prompt-gate",
+          "event": "before_agent",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_agent",
+            "data": {}
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-prompt-gate]\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+          }
+        }
+      ]
+    },
+    {
+      "id": "notice-already-present-appears-once",
+      "rules": [
+        {
+          "name": "synthetic-skill-gate",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "The blocked tool call never executed. No compound-shell segment ran. After loading the required instructions, rerun the entire tool call.\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-skill-gate]\nThe blocked tool call never executed. No compound-shell segment ran. After loading the required instructions, rerun the entire tool call.\n\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+          }
+        }
+      ]
+    },
+    {
+      "id": "retry-limit-lane-adds-the-notice",
+      "rules": [
+        {
+          "name": "synthetic-retry-gate",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'",
+          "retry_limit": true
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-retry-gate]\nThe blocked tool call never executed. No compound-shell segment ran. After loading the required instructions, rerun the entire tool call.\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+          }
+        }
+      ]
+    }
+  ],
+  "exits": [
+    {
+      "id": "proxy-block-adds-the-notice",
+      "exit": "proxy",
+      "input": "Load and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue. Retry the original command.",
+      "expect": "The blocked tool call never executed. No compound-shell segment ran. After loading the required instructions, rerun the entire tool call.\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue. Retry the original command."
+    },
+    {
+      "id": "enforcement-refusal-adds-the-notice-after-the-lead",
+      "exit": "refuse",
+      "input": "Rule enforced by Gobby: [step-enforcement:synthetic-agent/synthetic-step]\nget_skill(name=\"synthetic-skill\")\nTool 'Bash' is not allowed in the 'synthetic-step' step.\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue.",
+      "expect": "Rule enforced by Gobby: [step-enforcement:synthetic-agent/synthetic-step]\nget_skill(name=\"synthetic-skill\")\nThe blocked tool call never executed. No compound-shell segment ran. After loading the required instructions, rerun the entire tool call.\nTool 'Bash' is not allowed in the 'synthetic-step' step.\nLoad and fully read the skill in its own outer tool result: call_tool(\"gobby-skills\", \"get_skill\", {\"name\":\"synthetic-skill\"}). Then continue."
+    }
+  ]
+}

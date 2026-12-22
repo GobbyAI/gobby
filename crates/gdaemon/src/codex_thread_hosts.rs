@@ -1,6 +1,10 @@
 //! Dormant storage seam for the hub's Codex thread owners.
 
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use gobby_ingress::pipeline::DispatchError;
+use gobby_ingress::sessions::coordinator::StartupKey;
+use gobby_ingress::sessions::shared_host_claim::{ThreadHostRegistry, WorkerHost};
 use tokio_postgres::types::ToSql;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,6 +139,82 @@ impl<'a> ThreadHosts<'a> {
             .pool
             .transaction(None, async |txn| txn.execute(statement, params).await)
             .await?)
+    }
+}
+
+impl TryFrom<WorkerHost> for ThreadHost {
+    type Error = std::num::TryFromIntError;
+
+    fn try_from(host: WorkerHost) -> Result<Self, Self::Error> {
+        Ok(Self {
+            pid: i32::try_from(host.pid)?,
+            create_time: host.create_time,
+        })
+    }
+}
+
+/// The shared-worker claim's registry over the hub's rows. Each write is the single
+/// compare-and-swap statement above. A stored pid no process can have is no host.
+impl ThreadHostRegistry for ThreadHosts<'_> {
+    fn thread_host<'a>(
+        &'a self,
+        key: StartupKey<'a>,
+    ) -> BoxFut<'a, Result<Option<WorkerHost>, DispatchError>> {
+        Box::pin(async move {
+            let stored = ThreadHosts::thread_host(self, key.external_id)
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)?;
+            Ok(stored.and_then(|host| {
+                Some(WorkerHost {
+                    pid: u32::try_from(host.pid).ok()?,
+                    create_time: host.create_time,
+                })
+            }))
+        })
+    }
+
+    fn register<'a>(
+        &'a self,
+        key: StartupKey<'a>,
+        host: WorkerHost,
+        displaced: Option<WorkerHost>,
+    ) -> BoxFut<'a, Result<bool, DispatchError>> {
+        Box::pin(async move {
+            let host = ThreadHost::try_from(host).map_err(|_| DispatchError::SeamUnavailable)?;
+            let displaced = displaced
+                .map(ThreadHost::try_from)
+                .transpose()
+                .map_err(|_| DispatchError::SeamUnavailable)?;
+            ThreadHosts::register(self, key.external_id, host, displaced)
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)
+        })
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        key: StartupKey<'a>,
+        host: WorkerHost,
+    ) -> BoxFut<'a, Result<bool, DispatchError>> {
+        Box::pin(async move {
+            let host = ThreadHost::try_from(host).map_err(|_| DispatchError::SeamUnavailable)?;
+            ThreadHosts::refresh(self, key.external_id, host)
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)
+        })
+    }
+
+    fn unregister<'a>(
+        &'a self,
+        key: StartupKey<'a>,
+        host: WorkerHost,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            let host = ThreadHost::try_from(host).map_err(|_| DispatchError::SeamUnavailable)?;
+            ThreadHosts::unregister(self, key.external_id, Some(host))
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)
+        })
     }
 }
 

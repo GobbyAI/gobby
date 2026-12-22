@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.2.0"
 tags: [task-enforcement, enforcement, shared-worktree, gobby, default]
 
 rules:
@@ -13,10 +13,14 @@ rules:
         # The approval subcommand blocks only where it fills the subcommand slot
         # right after `sessions` (flags aside), whatever launcher, wrapper, global
         # option or variable names the CLI. A quoted or read-only mention, such as
-        # a search term, is not an invocation and stays allowed. A segment that
-        # names `sessions` and expands a variable or runs a substitution unquoted
-        # also blocks: the subcommand can then be assembled at run time, so the
-        # literal name never appears.
+        # a search term, is not an invocation and stays allowed. A command whose
+        # segment has a gobby (or gobby.cli) word, a `$`, a backtick or a quote
+        # followed by whitespace before `sessions` (masking blanks a quoted
+        # command word such as "$G" to spaces), and that expands a variable or
+        # runs a substitution unquoted, also blocks: the subcommand, or the CLI
+        # name itself, can then be assembled at run time, so the literal name
+        # never appears. `sessions` with none of these before it in its segment,
+        # such as a package name or an echo label, is ordinary text.
         # `gobby sessions list` is exempt when its arguments hold no command
         # substitution or separator: list takes no operator-only subcommand, so a
         # variable in its arguments cannot reach approve-dirty-paths. Quoted data
@@ -24,7 +28,7 @@ rules:
         # sendable. Managed executions are also denied the session tables at the
         # database, so this rule is not the only boundary.
         mask_quoted: true
-        command_pattern: "(?<![\\w.-])sessions(?![\\w-])(?:\\s+-[\\w-]+)*\\s+approve-dirty-paths(?![\\w-])|^(?!\\s*(?:uv\\s+run\\s+)?gobby\\s+sessions\\s+list(?![\\w-])(?:[^;&|\\n`$]|\\$(?!\\())*$)(?=[\\s\\S]*(?<![\\w./-])sessions(?![\\w-]))(?=[\\s\\S]*[$`])"
+        command_pattern: "(?<![\\w.-])sessions(?![\\w-])(?:\\s+-[\\w-]+)*\\s+approve-dirty-paths(?![\\w-])|^(?!\\s*(?:uv\\s+run\\s+)?gobby\\s+sessions\\s+list(?![\\w-])(?:[^;&|\\n`$]|\\$(?!\\())*$)(?=[\\s\\S]*(?:(?<![\\w.-])gobby(?:\\.cli)?(?![\\w./-])|[$`]|[\"']\\s)[^;&|\\n]*?(?<![\\w./-])sessions(?![\\w-]))(?=[\\s\\S]*[$`])"
         reason: |
           Approving unowned dirty paths is operator-only. Relay the exact
           `gobby sessions approve-dirty-paths ...` command from the refusal to

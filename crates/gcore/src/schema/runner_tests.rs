@@ -1058,6 +1058,183 @@ fn interactive_principal_binds_only_registered_worktree_overlays() -> anyhow::Re
     Ok(())
 }
 
+/// A role's `VALID UNTIL`, its binding's grant expiry and drain deadline, as epoch seconds.
+struct RoleExpiry {
+    role_until: f64,
+    grant_expires: f64,
+    drain_deadline: Option<f64>,
+}
+
+impl RoleExpiry {
+    fn read(client: &mut Client, role: &str) -> anyhow::Result<Self> {
+        let row = client.query_one(
+            "SELECT extract(epoch FROM r.rolvaliduntil)::float8, \
+                    extract(epoch FROM pb.expires_at)::float8, \
+                    extract(epoch FROM pb.predecessor_drain_deadline)::float8 \
+             FROM gobby_agent_auth.principal_bindings AS pb \
+             JOIN pg_roles AS r ON r.rolname::TEXT = pb.role_name::TEXT \
+             WHERE pb.role_name::TEXT = $1",
+            &[&role],
+        )?;
+        Ok(Self {
+            role_until: row.get(0),
+            grant_expires: row.get(1),
+            drain_deadline: row.get(2),
+        })
+    }
+
+    /// The role outlives its grant by one grant lifetime: the lifetime the caller requested,
+    /// less the few milliseconds the call took to start.
+    fn assert_one_lifetime_past_grant(&self, lifetime_seconds: f64, what: &str) {
+        let gap = self.role_until - self.grant_expires;
+        assert!(
+            gap > lifetime_seconds - 10.0 && gap <= lifetime_seconds,
+            "{what}: role VALID UNTIL must be grant expiry + {lifetime_seconds} s, got + {gap} s"
+        );
+    }
+}
+
+#[test]
+fn interactive_role_expiry_follows_the_grant_and_rewrites_only_when_short() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((mut database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    install_baseline(&mut client)?;
+
+    let machine_id = Uuid::new_v4();
+    let owner_user_id = Uuid::new_v4();
+    let project_id = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    let deployment_token = format!("ix-expiry-{}", Uuid::new_v4().simple());
+    client.execute(
+        "INSERT INTO users(id, email, name, password_hash) \
+         VALUES ($1, 'schema-expiry@example.invalid', 'Schema Expiry', 'test-only')",
+        &[&owner_user_id],
+    )?;
+    client.execute(
+        "INSERT INTO machines(id, hostname, owner_user_id) VALUES ($1, 'schema-expiry', $2)",
+        &[&machine_id, &owner_user_id],
+    )?;
+    client.execute(
+        "INSERT INTO projects(id, name) VALUES ($1, 'expiry')",
+        &[&project_id],
+    )?;
+    client.execute(
+        "INSERT INTO project_checkouts(machine_id, project_id, root_path) \
+         VALUES ($1, $2, '/tmp/gobby-ix-expiry')",
+        &[&machine_id, &project_id],
+    )?;
+    client.execute(
+        "INSERT INTO sessions(id, external_id, machine_id, source, project_id) \
+         VALUES ($1, 'schema-expiry', $2, 'test', $3)",
+        &[&session_id, &machine_id, &project_id],
+    )?;
+
+    const LIFETIME: f64 = 600.0;
+    const ISSUE_SQL: &str = "SELECT role_name::TEXT, reused \
+         FROM gobby_agent_auth.issue_or_reuse_interactive_principal( \
+             $1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5), $6, NULL::uuid \
+         )";
+    let issue = |client: &mut Client, lifetime: f64| -> anyhow::Result<(String, bool)> {
+        let password = format!("gobby-ix-expiry-{}", Uuid::new_v4().simple());
+        let row = client.query_one(
+            ISSUE_SQL,
+            &[
+                &deployment_token,
+                &machine_id,
+                &project_id,
+                &session_id,
+                &lifetime,
+                &password,
+            ],
+        )?;
+        Ok((row.get(0), row.get(1)))
+    };
+
+    // (3) Creation: the role lives one grant lifetime past the grant.
+    let (role, reused) = issue(&mut client, LIFETIME)?;
+    assert!(!reused);
+    let created = RoleExpiry::read(&mut client, &role)?;
+    created.assert_one_lifetime_past_grant(LIFETIME, "create");
+
+    // (1) Reuse whose grant still ends inside the role's life: no role DDL, the grant moves.
+    let (same, reused) = issue(&mut client, 1.5 * LIFETIME)?;
+    assert_eq!(same, role);
+    assert!(reused);
+    let kept = RoleExpiry::read(&mut client, &role)?;
+    assert_eq!(
+        kept.role_until, created.role_until,
+        "a reuse inside the role's life must not rewrite VALID UNTIL"
+    );
+    assert!(
+        kept.grant_expires > created.grant_expires,
+        "the reuse must still advance the binding's grant expiry"
+    );
+
+    // (2) Reuse whose grant would outlive the role: VALID UNTIL moves to grant + lifetime.
+    database.admin.batch_execute(&format!(
+        "DO $$ BEGIN EXECUTE format('ALTER ROLE %I VALID UNTIL %L', '{role}', \
+             clock_timestamp() + INTERVAL '1 minute'); END $$"
+    ))?;
+    let (same, reused) = issue(&mut client, LIFETIME)?;
+    assert_eq!(same, role);
+    assert!(reused);
+    RoleExpiry::read(&mut client, &role)?.assert_one_lifetime_past_grant(LIFETIME, "short reuse");
+
+    // (4) Rotation retires the predecessor's login at its drain deadline.
+    let rotated: String = client
+        .query_one(
+            "SELECT role_name::TEXT \
+             FROM gobby_agent_auth.rotate_interactive_principal( \
+                 $1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5), $6, \
+                 clock_timestamp() + INTERVAL '1 minute', NULL::uuid \
+             )",
+            &[
+                &deployment_token,
+                &machine_id,
+                &project_id,
+                &session_id,
+                &LIFETIME,
+                &format!("gobby-ix-rotated-{}", Uuid::new_v4().simple()),
+            ],
+        )?
+        .get(0);
+    assert_ne!(rotated, role);
+    let predecessor = RoleExpiry::read(&mut client, &role)?;
+    assert_eq!(
+        Some(predecessor.role_until),
+        predecessor.drain_deadline,
+        "a rotated-out role must expire at its drain deadline"
+    );
+    RoleExpiry::read(&mut client, &rotated)?.assert_one_lifetime_past_grant(LIFETIME, "rotate");
+
+    // (4) The issue path's own rotation, past the reuse ceiling, does the same.
+    // Both columns move together: principal_lifetime_guard refuses a binding whose
+    // expires_at is more than 24 hours after its issued_at.
+    client.execute(
+        "UPDATE gobby_agent_auth.principal_bindings \
+         SET issued_at = issued_at - INTERVAL '25 hours', \
+             expires_at = expires_at - INTERVAL '25 hours' \
+         WHERE role_name::TEXT = $1",
+        &[&rotated],
+    )?;
+    let (successor, reused) = issue(&mut client, LIFETIME)?;
+    assert!(!reused);
+    assert_ne!(successor, rotated);
+    let retired = RoleExpiry::read(&mut client, &rotated)?;
+    assert_eq!(
+        Some(retired.role_until),
+        retired.drain_deadline,
+        "an issue-path rotation must expire the predecessor at its drain deadline"
+    );
+    RoleExpiry::read(&mut client, &successor)?
+        .assert_one_lifetime_past_grant(LIFETIME, "issue-path rotation");
+    Ok(())
+}
+
 #[test]
 fn tool_chat_principal_reads_parent_and_writes_only_its_worktree_overlay() -> anyhow::Result<()> {
     let _serial = DATABASE_TEST_LOCK

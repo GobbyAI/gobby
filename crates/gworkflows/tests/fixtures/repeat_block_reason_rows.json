@@ -1,0 +1,697 @@
+{
+  "about": "RED 5356 (#27049): focused rows for collapsing a repeated identical block reason within a turn. Python's engine and the Rust engine both replay these rows.",
+  "rows": [
+    {
+      "id": "fresh-turn-renders-in-full",
+      "rules": [
+        {
+          "name": "synthetic-repeat-block",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "synthetic repeat block"
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nsynthetic repeat block"
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block] (full reason shown earlier this turn — scroll up)."
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_agent",
+            "data": {}
+          },
+          "expect": {
+            "decision": "allow"
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nsynthetic repeat block"
+          }
+        }
+      ]
+    },
+    {
+      "id": "same-rule-different-reason-renders-in-full",
+      "rules": [
+        {
+          "name": "synthetic-repeat-block",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "blocked command {{ event.data.tool_input.command }}"
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nblocked command echo a"
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo b"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nblocked command echo b"
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block] (full reason shown earlier this turn — scroll up)."
+          }
+        }
+      ]
+    },
+    {
+      "id": "instruction-call-lead-stays-under-the-header",
+      "rules": [
+        {
+          "name": "synthetic-repeat-block",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "get_skill(names=[\"synthetic-skill\"])\nLoad the listed instructions, then retry."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nget_skill(names=[\"synthetic-skill\"])\nLoad the listed instructions, then retry."
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nget_skill(names=[\"synthetic-skill\"])\n(full reason shown earlier this turn — scroll up).\nRecovery directive: get_skill(names=[\"synthetic-skill\"]) Load the listed instructions, then retry."
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent-scope-first-block-renders-in-full",
+      "rules": [
+        {
+          "name": "synthetic-repeat-block",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "synthetic repeat block"
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nsynthetic repeat block"
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block] (full reason shown earlier this turn — scroll up)."
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              },
+              "agent_id": "synthetic-agent"
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nsynthetic repeat block"
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              },
+              "agent_id": "synthetic-agent"
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block] (full reason shown earlier this turn — scroll up)."
+          }
+        }
+      ]
+    },
+    {
+      "id": "directive-backtick",
+      "rules": [
+        {
+          "name": "synthetic-directive-backtick",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "Shell reads are refused here.\nUse `synthetic-index outline <file>` first."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-directive-backtick]\nShell reads are refused here.\nUse `synthetic-index outline <file>` first."
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-directive-backtick] (full reason shown earlier this turn — scroll up).\nRecovery directive: Use `synthetic-index outline <file>` first."
+          }
+        }
+      ]
+    },
+    {
+      "id": "directive-complete-call",
+      "rules": [
+        {
+          "name": "synthetic-directive-complete-call",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "This tool is gated.\nRetry after call_tool(\"synthetic-server\", \"synthetic_tool\", {\"name\": \"x\"}) succeeds."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-directive-complete-call]\nThis tool is gated.\nRetry after call_tool(\"synthetic-server\", \"synthetic_tool\", {\"name\": \"x\"}) succeeds."
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-directive-complete-call] (full reason shown earlier this turn — scroll up).\nRecovery directive: Retry after call_tool(\"synthetic-server\", \"synthetic_tool\", {\"name\": \"x\"}) succeeds."
+          }
+        }
+      ]
+    },
+    {
+      "id": "directive-incomplete-call",
+      "rules": [
+        {
+          "name": "synthetic-directive-incomplete-call",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "This tool is gated.\nRetry after call_tool(\"synthetic-server\" succeeds"
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-directive-incomplete-call]\nThis tool is gated.\nRetry after call_tool(\"synthetic-server\" succeeds"
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-directive-incomplete-call] (full reason shown earlier this turn — scroll up)."
+          }
+        }
+      ]
+    },
+    {
+      "id": "directive-action-word",
+      "rules": [
+        {
+          "name": "synthetic-directive-action-word",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "Edits need ownership.\nClaim a task before editing files."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-directive-action-word]\nEdits need ownership.\nClaim a task before editing files."
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-directive-action-word] (full reason shown earlier this turn — scroll up).\nRecovery directive: Claim a task before editing files."
+          }
+        }
+      ]
+    },
+    {
+      "id": "directive-no-directive",
+      "rules": [
+        {
+          "name": "synthetic-directive-no-directive",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "This rule always blocks.\nNothing else applies."
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-directive-no-directive]\nThis rule always blocks.\nNothing else applies."
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-directive-no-directive] (full reason shown earlier this turn — scroll up)."
+          }
+        }
+      ]
+    },
+    {
+      "id": "turn-end-repeat-collapses",
+      "rules": [
+        {
+          "name": "synthetic-repeat-block",
+          "event": "stop",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "The turn is incomplete."
+            }
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "stop",
+            "data": {}
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nThe turn is incomplete."
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "stop",
+            "data": {}
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block] (full reason shown earlier this turn — scroll up)."
+          }
+        }
+      ]
+    },
+    {
+      "id": "other-session-first-block-renders-in-full",
+      "rules": [
+        {
+          "name": "synthetic-repeat-block",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "synthetic repeat block"
+            }
+          ],
+          "when": "event.data.get('tool_name') == 'Bash'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nsynthetic repeat block"
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block] (full reason shown earlier this turn — scroll up)."
+          }
+        },
+        {
+          "session": "y",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nsynthetic repeat block"
+          }
+        }
+      ]
+    },
+    {
+      "id": "different-rule-same-text-renders-in-full",
+      "rules": [
+        {
+          "name": "synthetic-repeat-block",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "synthetic repeat block"
+            }
+          ],
+          "when": "event.data.get('tool_input', {}).get('command') == 'echo a'"
+        },
+        {
+          "name": "synthetic-repeat-block-other",
+          "event": "before_tool",
+          "effects": [
+            {
+              "type": "block",
+              "reason": "synthetic repeat block"
+            }
+          ],
+          "when": "event.data.get('tool_input', {}).get('command') == 'echo other'"
+        }
+      ],
+      "steps": [
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo a"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block]\nsynthetic repeat block"
+          }
+        },
+        {
+          "session": "x",
+          "event": {
+            "type": "before_tool",
+            "data": {
+              "tool_name": "Bash",
+              "tool_input": {
+                "command": "echo other"
+              }
+            }
+          },
+          "expect": {
+            "decision": "block",
+            "reason": "Rule enforced by Gobby: [synthetic-repeat-block-other]\nsynthetic repeat block"
+          }
+        }
+      ]
+    }
+  ]
+}

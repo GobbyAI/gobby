@@ -14,13 +14,9 @@ pub trait AttachedVoice: Send + Sync {
 
     /// Observe a rendered session message, using the supplied session only.
     ///
-    /// Mode off, no voice service, non-assistant roles and missing message IDs
-    /// or content are successful no-ops. The owner extracts message identity
-    /// and content and tracks offsets and synchronization per session/message.
-    /// With `complete` set, feed the remaining text and flush once, including
-    /// completion-only messages. A completion feed or flush failure retires
-    /// that reply and its offsets; a partial feed failure preserves the pipeline
-    /// and its advanced offset.
+    /// Observing never starts speech, so streamed and intermediate messages are
+    /// not spoken. The owner may speak only a turn's final reply, through its
+    /// own entry, to the listeners that enabled speech for that session.
     ///
     /// Speech failures are best effort: callers preserve text, broadcast and
     /// Stop results regardless of this observer's result.

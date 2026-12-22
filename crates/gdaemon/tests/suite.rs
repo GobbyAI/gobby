@@ -223,6 +223,9 @@ mod hooks_receipts;
 #[path = "hooks_replay.rs"]
 mod hooks_replay;
 
+#[path = "hooks_thread_credential.rs"]
+mod hooks_thread_credential;
+
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
 

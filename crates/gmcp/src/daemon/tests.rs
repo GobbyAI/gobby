@@ -47,10 +47,13 @@ fn with_managed_dialer(
 #[test]
 fn tool_timeout_uses_the_exact_override_and_caches_the_inventory() -> anyhow::Result<()> {
     with_managed_dialer(
-        vec![Response::json(
-            200,
-            json!({"success": true, "tool_timeouts": {"configured": 1.25}}),
-        )],
+        vec![
+            runtime_config(json!({})),
+            Response::json(
+                200,
+                json!({"success": true, "tool_timeouts": {"configured": 1.25}}),
+            ),
+        ],
         |server, dialer| {
             assert_eq!(
                 dialer.tool_timeout("configured", None),
@@ -58,12 +61,58 @@ fn tool_timeout_uses_the_exact_override_and_caches_the_inventory() -> anyhow::Re
             );
             let cache_lookup_started = Instant::now();
             assert_eq!(dialer.tool_timeout("unconfigured", None), None);
-            server.wait_for_requests(1);
+            server.wait_for_requests(2);
             let requests = server.requests();
-            assert_eq!(requests.len(), 1);
+            assert_eq!(requests.len(), 2);
+            // The first lookup also reads the runtime config once, while the credential is valid.
             assert_eq!(requests[0].method, "GET");
-            assert_eq!(requests[0].path, "/api/mcp/bridge/tool-timeouts");
-            assert!(requests[0].received_at <= cache_lookup_started);
+            assert_eq!(requests[0].path, RUNTIME_CONFIG_PATH);
+            assert_eq!(requests[1].method, "GET");
+            assert_eq!(requests[1].path, "/api/mcp/bridge/tool-timeouts");
+            assert!(requests[1].received_at <= cache_lookup_started);
+        },
+    )
+}
+
+const RUNTIME_CONFIG_PATH: &str = "/api/runtime/config";
+
+/// The daemon's runtime config answer carrying `settings`.
+fn runtime_config(settings: serde_json::Value) -> Response {
+    Response::json(200, json!({"config_revision": 1, "settings": settings}))
+}
+
+#[cfg(unix)]
+#[test]
+fn rehandshake_waits_only_the_configured_handshake_bound() -> anyhow::Result<()> {
+    // The bound is read with the first tool lookup, while the credential still works; the
+    // re-handshake after an expiry then waits that bound, not a fixed one.
+    let mut slow_handshake = Response::json(200, json!({}));
+    slow_handshake.delay = Duration::from_secs(2);
+    with_managed_dialer(
+        vec![
+            runtime_config(json!({"runtime_handshake_timeout_seconds": "1"})),
+            Response::json(200, json!({"success": true, "tool_timeouts": {}})),
+            Response::json(401, json!({})),
+            Response::json(401, json!({"error_code": "capability_expired"})),
+            slow_handshake,
+        ],
+        |_, dialer| {
+            assert_eq!(dialer.tool_timeout("any", None), None);
+            let started = Instant::now();
+            let answer = dialer.request("GET", "/call", None, RequestOptions::default());
+            assert_eq!(
+                answer,
+                json!({
+                    "success": false,
+                    "error_code": "capability_expired",
+                    "error": "managed capability expired; re-handshake failed (ReadTimeout); \
+                              this seat cannot refresh its Gobby access",
+                })
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the re-handshake must give up at the configured 1 s"
+            );
         },
     )
 }

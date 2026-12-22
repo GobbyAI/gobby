@@ -114,7 +114,7 @@ impl Fixture {
     fn provision_secret_key(&self) {
         self.runtime
             .block_on(self.store.seal(b"fixture", b"fixture"))
-            .expect("fixture secret key provisioning failed");
+            .expect("provisioning the store's secret key failed");
     }
 
     fn root_path(&self, path: &str) -> PathBuf {

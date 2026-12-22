@@ -11,6 +11,7 @@ use gobby_daemon::front_door::hook_execution::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsPort, CwdMarkerCheckouts, DroidSessionsRoot,
     GrokSessionsRoot, ReceiptStore, RulePass,
 };
+use gobby_ingress::ThreadCredentialExchange;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use serde_json::{Value, json};
 
@@ -118,6 +119,10 @@ fn composition_binds_the_door_owners_and_leaves_the_rest_absent() {
             (
                 "CwdMarkerCheckouts",
                 context.extension::<CwdMarkerCheckouts>().is_some(),
+            ),
+            (
+                "ThreadCredentialExchange",
+                context.extension::<ThreadCredentialExchange>().is_some(),
             ),
         ];
         let missing: Vec<_> = present
@@ -433,12 +438,13 @@ fn a_local_explicit_project_is_trusted_as_python_trusts_it() {
 }
 
 /// Row 11, parts (1) and (2): a rule-refused BeforeTool is answered with the refusal and
-/// writes no `loop_progress` row. The refusal is decided by the rule pass before any tool
-/// handler runs (gingress pipeline/ordering.rs:564, :606-607), so the stagnation clock is
-/// not reset by a refusal loop. Part (3), the allowed control's TOOL_STARTED row, waits for the
-/// door's progress writer. Until that writer binds (#26890), no door path writes a
-/// `loop_progress` row at all, so the unchanged-count assertion is vacuous: it starts to
-/// discriminate only once an allowed call writes one.
+/// writes no `loop_progress` row. The first refusal of the turn carries the full reason and
+/// each identical repeat the collapsed one (evaluation.py:395-406). The refusal is decided by
+/// the rule pass before any tool handler runs (gingress pipeline/ordering.rs:564, :606-607),
+/// so the stagnation clock is not reset by a refusal loop. Part (3), the allowed control's
+/// TOOL_STARTED row, waits for the door's progress writer. Until that writer binds (#26890),
+/// no door path writes a `loop_progress` row at all, so the unchanged-count assertion is
+/// vacuous: it starts to discriminate only once an allowed call writes one.
 #[test]
 fn a_rule_refused_tool_call_writes_no_progress_row() {
     // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line
@@ -456,6 +462,21 @@ fn a_rule_refused_tool_call_writes_no_progress_row() {
             json!(200)
         );
         let denial = expected(&corpus_rows("rule_outcomes")["denial"]);
+        // Within one turn the identical refusal repeats as its header and the collapse note.
+        let mut repeat = denial.clone();
+        let reason = &mut repeat["body"]["hookSpecificOutput"]["permissionDecisionReason"];
+        let header = reason
+            .as_str()
+            .and_then(|full| full.split_once('\n'))
+            .map(|(header, _)| header.to_owned())
+            .expect("the corpus denial reason has a header line");
+        *reason = json!(format!(
+            "{header} (full reason shown earlier this turn — scroll up)."
+        ));
+        // The first work hook of a fresh door carries the session banner and later ones do
+        // not, as measured on Python for this exact sequence (PROBE-23392, #26898).
+        let mut first = denial.clone();
+        first["body"]["systemMessage"] = json!("\nGobby Session ID: synthetic-app#1 (<session>)");
         let before = loop_progress(run.url());
         for attempt in 0..3 {
             let refused = deliver(
@@ -470,8 +491,9 @@ fn a_rule_refused_tool_call_writes_no_progress_row() {
             .await;
             let mut refused = refused;
             refused["body"] = scrub_session(refused["body"].take());
+            let answer = if attempt == 0 { &first } else { &repeat };
             assert_eq!(
-                refused, denial,
+                &refused, answer,
                 "attempt {attempt} is answered with the rule's refusal"
             );
         }

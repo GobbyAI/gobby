@@ -18,10 +18,12 @@ use gobby_core::voice::AttachedVoice;
 use gobby_voice::VOICE;
 use gobby_voice::VoiceFamily;
 use gobby_voice::attached::AttachedSpeech;
+use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerWire};
 use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWsHost, VoiceWsHostPort};
 use serde_json::{Map, Value, json};
 
-const VOICE_MESSAGES: [&str; 5] = [
+const VOICE_MESSAGES: [&str; 6] = [
+    "tts_pin",
     "tts_stop",
     "voice_audio",
     "voice_mode_toggle",
@@ -35,6 +37,21 @@ impl FramePublisher for RefusingPublisher {
     fn publish_frames(&self, _: &Value, _: Vec<String>) -> Result<(), PublishRefused> {
         Err(PublishRefused)
     }
+}
+
+/// A listener transport that accepts every pair.
+struct NoWire;
+
+impl ListenerWire for NoWire {
+    fn send_audio(
+        &mut self,
+        _receipt: FrameReceipt,
+        _frames: [WsFrame; 2],
+    ) -> Result<(), WsSendRefused> {
+        Ok(())
+    }
+
+    fn finish(&mut self, _listener: Listener, _reply_id: &str, _outcome: ListenerOutcome) {}
 }
 
 #[derive(Default)]
@@ -113,10 +130,6 @@ impl VoiceWsHost for Host {
         })
     }
 
-    fn detaching_session(&self, connection: &WsConnection) -> Option<String> {
-        (connection.id == WsConnectionId::new(1)).then(|| "session".into())
-    }
-
     fn unload_if_idle(&self) {
         self.events.lock().unwrap().push("unload");
     }
@@ -165,7 +178,7 @@ fn ports(context: &Arc<FamilyContext>) -> WsFamilyPorts {
 }
 
 fn speech() -> Arc<AttachedSpeech> {
-    Arc::new(AttachedSpeech::new(|_, _| None))
+    Arc::new(AttachedSpeech::new(|_, _, _| None, NoWire))
 }
 
 fn connection(caller: Caller, socket: &Arc<Socket>) -> WsConnection {
@@ -236,8 +249,12 @@ async fn voice_ports_are_scoped_to_the_supplied_context() {
 
     let host_b = Arc::new(Host::default());
     let speech_b = speech();
-    speech_a.set_mode("session", true);
-    speech_b.set_mode("session", true);
+    speech_a
+        .set_speech(WsConnectionId::new(1), "session", true)
+        .await;
+    speech_b
+        .set_speech(WsConnectionId::new(1), "session", true)
+        .await;
     let ports_b = ports(&context(extensions(Some(&host_b), Some(&speech_b))));
     let lifecycle = ports_b.lifecycle.as_ref();
     assert!(
@@ -265,7 +282,9 @@ async fn voice_ws_shares_the_lane_attached_speech() {
     let host = Arc::new(Host::default());
     let speech = speech();
     let ports = ports(&context(extensions(Some(&host), Some(&speech))));
-    speech.set_mode("session", true);
+    speech
+        .set_speech(WsConnectionId::new(1), "session", true)
+        .await;
     let socket = Arc::new(Socket::default());
     let lifecycle = ports.lifecycle.as_ref();
     assert!(lifecycle.is_some(), "Voice registers its lifecycle port");

@@ -3,7 +3,7 @@
 //! Dormant: the hooks family resolves Proxy until activation.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -13,9 +13,10 @@ use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
-use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_sessions::{StatusWorker, status_sink};
+use gobby_terminals::write_api::Route;
 use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
@@ -30,7 +31,11 @@ use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
-use crate::wake_host::NativeAttentionHost;
+use crate::native_seat_repair::SystemProbe;
+use crate::wake_host::{
+    LedgerProbe, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
+    TerminalHandles, TranscriptTurn, focus_observer, load_ledger,
+};
 use crate::websocket::broker::BroadcastBroker;
 
 const TARGET: &str = "gobby.hooks";
@@ -83,10 +88,22 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
         return;
     };
     let handles = lane_handles(ctx, parts, &inputs);
-    // Dormant until a lane dispatches through it; readers take it as a ctx extension.
-    let wake_host = NativeAttentionHost::new(Arc::clone(&inputs.pool), inputs.hub);
+    // Dormant until a lane dispatches through it; readers take it as a ctx extension. A local
+    // terminal wake resolves serve's published write route and reads the composer ledger
+    // snapshot, which nothing feeds until the ledger feeder lands, so it answers unconfirmed.
+    let wake_host = Arc::new_cyclic(|host| {
+        let terminal = handles
+            .as_ref()
+            .and_then(|handles| terminal_handles(ctx, handles, host.clone()));
+        NativeAttentionHost::new(
+            Arc::clone(&inputs.pool),
+            inputs.hub,
+            terminal,
+            status_sink(ctx),
+        )
+    });
     let door = hook_extensions(inputs, &mut parts.extensions).await;
-    parts.extensions.insert(wake_host);
+    parts.extensions.insert_shared(wake_host);
     let drain = recovery_steps(ctx, parts);
     let hold_open_interactions = interactions(ctx, parts).await;
     if let Some(handles) = handles {
@@ -148,11 +165,13 @@ fn inputs(ctx: &FamilyContext, parts: &ContextParts) -> Option<HookExtensionInpu
             native_failures: Default::default(),
         },
         tools: NativeToolsSlot::clone(&tools),
+        coordinator: Arc::new(SessionCoordinator::default()),
     })
 }
 
 /// The lanes' shared handles from values already in hand: no I/O and no await. The daemon's
-/// one wake dispatcher, recovery owner and session coordinator are built here. None when serve
+/// one wake dispatcher and recovery owner are built here; the session coordinator is the one
+/// the hook extensions' activation shares. None when serve
 /// published no worker operations, activity pulse, transcript host, native tools slot, status
 /// worker, broadcast broker or lifecycle ports, which only Rust mode has; each missing handle is
 /// warned by type name.
@@ -208,7 +227,7 @@ fn lane_handles(
         recovery: Arc::new(RecoveryJobs::new()),
         stop: lifecycle?.stop.clone(),
         drain: None,
-        coordinator: Arc::new(SessionCoordinator::default()),
+        coordinator: Arc::clone(&inputs.coordinator),
         hold_open_interactions: None,
         broker: BroadcastBroker::clone(&*broker?),
         attention: Arc::new(AttentionStore::with_frame_publisher(
@@ -216,6 +235,38 @@ fn lane_handles(
             || (Utc::now(), Instant::now()),
             Arc::clone(&parts.publisher),
         )),
+    })
+}
+
+/// The local terminal services of the wake host over the lanes' dispatcher and attention, or
+/// None while serve publishes no route slot.
+fn terminal_handles(
+    ctx: &FamilyContext,
+    handles: &LaneHandles,
+    host: Weak<NativeAttentionHost>,
+) -> Option<TerminalHandles> {
+    let slot = present(
+        ctx.extension::<RwLock<Option<Arc<Route>>>>(),
+        LANES_UNBOUND,
+        "TerminalRouteSlot",
+    )?;
+    let observer = focus_observer(host, Arc::clone(&handles.wake), Arc::new(NativeWebChatWake));
+    let ledger = Arc::new(tokio::sync::Mutex::new(load_ledger(&handles.home)));
+    Some(TerminalHandles {
+        route: Arc::new(SlotRoute::new(slot, observer)),
+        ledger: Arc::clone(&ledger),
+        probe: Arc::new(LedgerProbe(ledger)),
+        turn: Arc::new(TranscriptTurn::new(
+            Arc::clone(&handles.pool),
+            handles.hub,
+            handles.user_home.clone(),
+            handles.config.clone(),
+        )),
+        foreground: Arc::new(SeatForeground::new(
+            Arc::clone(&handles.pool),
+            Arc::new(SystemProbe),
+        )),
+        attention: Arc::clone(&handles.attention),
     })
 }
 

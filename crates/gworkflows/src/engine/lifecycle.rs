@@ -15,6 +15,7 @@ mod current_step;
 mod dirty_facts;
 mod ledger_reconcile;
 mod recovery;
+mod repeat_reason;
 mod response;
 mod review_facts;
 mod rewrite;
@@ -364,7 +365,7 @@ impl NativeLifecycle {
                     name if name.is_empty() => "-".to_owned(),
                     name => name,
                 };
-                let (response, result) = response::assemble(
+                let (mut response, result) = response::assemble(
                     HookResponse::default(),
                     Outcome::ZeroMatch,
                     Assembly {
@@ -376,6 +377,7 @@ impl NativeLifecycle {
                         mcp_calls,
                     },
                 );
+                repeat_reason::finalize(&mut state, None, true, &mut response);
                 return Ok(outcome(response, state, result));
             }
         }
@@ -481,6 +483,7 @@ impl NativeLifecycle {
                     recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), &reason, &[]);
                     denial.reason = Some(reason);
                     response::scrub_block(&mut denial);
+                    repeat_reason::finalize(&mut state, Some(PROXY_STAGE), true, &mut denial);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
@@ -558,6 +561,9 @@ impl NativeLifecycle {
             let reason = response.reason.as_deref().unwrap_or_default();
             recovery::remember_block(&mut state, &data, None, reason, &gates);
         }
+        // evaluation.py:396-412 on every block exit, after the recovery state keeps the full
+        // reason.
+        repeat_reason::finalize(&mut state, None, before_tool, &mut response);
         if let (Some(reader), Some(session_id)) = (&self.active_step, context.session_id)
             && current_step::can_deliver_notice(&context)
         {
@@ -655,7 +661,10 @@ fn refuse(
         &denial.reason,
         &[],
     );
-    outcome(denial.into_response(), state, Outcome::Block)
+    let rule_name = denial.rule_name;
+    let mut response = denial.into_response();
+    repeat_reason::finalize(&mut state, Some(rule_name), true, &mut response);
+    outcome(response, state, Outcome::Block)
 }
 
 /// A block that answers without the first pass's context drops the record of what that context

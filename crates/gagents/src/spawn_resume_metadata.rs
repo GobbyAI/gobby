@@ -1,8 +1,43 @@
 //! Initial launch snapshot for daemon-stop resume.
 
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 const RESUME_METADATA_VERSION: u8 = 1;
+
+const RECORD_NATIVE_SESSION: &str = "
+    UPDATE agent_runs
+    SET resume_metadata_json = COALESCE(resume_metadata_json, '{}'::jsonb)
+            || jsonb_build_object('provider_native_session_id', $4::text),
+        updated_at = clock_timestamp()
+    WHERE id = $1 AND machine_id = $2 AND child_session_id = $3
+      AND (resume_metadata_json ->> 'provider_native_session_id') IS DISTINCT FROM $4::text
+";
+
+/// Records the provider's own session id on a spawned run once its start names it
+/// (flow.py:744-767). The run is keyed by its id, machine and child session; an empty id, or
+/// one already recorded, writes nothing. Only that one key of the snapshot changes.
+pub async fn record_provider_native_session(
+    pool: &Pool,
+    run: Uuid,
+    machine: Uuid,
+    child_session: Uuid,
+    external_id: &str,
+) -> Result<(), TransactionError> {
+    if external_id.is_empty() {
+        return Ok(());
+    }
+    pool.transaction(None, async |tx| {
+        tx.execute(
+            RECORD_NATIVE_SESSION,
+            &[&run, &machine, &child_session, &external_id],
+        )
+        .await?;
+        Ok::<(), TransactionError>(())
+    })
+    .await
+}
 
 /// Launch facts supplied by preparation before any launch effects run.
 pub struct ResumeLaunchFacts<'a> {

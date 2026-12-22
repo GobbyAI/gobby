@@ -1,4 +1,5 @@
-//! The Hooks route family: `POST /api/hooks/execute`, and the node routes
+//! The Hooks route family: `POST /api/hooks/execute`,
+//! `POST /api/hooks/codex-thread-credential`, and the node routes
 //! `POST /api/nodes/hooks/replay` and `POST /api/nodes/receipts` through its claim rows.
 
 use std::net::SocketAddr;
@@ -16,6 +17,7 @@ use gobby_core::route_family::{
 
 use crate::execute::{self, Door};
 use crate::node_hooks::{self, RECEIPTS_PATH, REPLAY_PATH};
+use crate::thread_credential::{self, THREAD_CREDENTIAL_PATH};
 
 const EXECUTE_PATH: &str = "/api/hooks/execute";
 
@@ -66,26 +68,33 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for HooksFamily<S> {
         let context = self.context;
         let door = Arc::new(Door::default());
         let missing = Arc::new(std::sync::Once::new());
-        Router::new().route(
-            EXECUTE_PATH,
-            post(move |State(state): State<S>, request: Request| {
-                let door = Arc::clone(&door);
-                let missing = Arc::clone(&missing);
-                async move {
-                    let context = context(&state);
-                    let door = context.extension::<Door>().unwrap_or_else(|| {
-                        // The gateway's rule pass shares no admission with this fallback.
-                        missing.call_once(|| {
-                            tracing::error!(
-                                "hook door has no composed admission; serving with its own"
-                            );
+        Router::new()
+            .route(
+                EXECUTE_PATH,
+                post(move |State(state): State<S>, request: Request| {
+                    let door = Arc::clone(&door);
+                    let missing = Arc::clone(&missing);
+                    async move {
+                        let context = context(&state);
+                        let door = context.extension::<Door>().unwrap_or_else(|| {
+                            // The gateway's rule pass shares no admission with this fallback.
+                            missing.call_once(|| {
+                                tracing::error!(
+                                    "hook door has no composed admission; serving with its own"
+                                );
+                            });
+                            door
                         });
-                        door
-                    });
-                    execute::serve(context, &door, request).await
-                }
-            }),
-        )
+                        execute::serve(context, &door, request).await
+                    }
+                }),
+            )
+            .route(
+                THREAD_CREDENTIAL_PATH,
+                post(move |State(state): State<S>, request: Request| async move {
+                    thread_credential::serve(context(&state), request).await
+                }),
+            )
     }
 
     fn route_claims(&self) -> &'static [RouteClaim] {

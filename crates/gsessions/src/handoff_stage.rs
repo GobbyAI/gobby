@@ -39,6 +39,11 @@ pub struct WebChatHandoff {
 pub trait HandoffStageHost: Send + Sync {
     fn terminal_target(&self, session_id: Uuid) -> BoxFut<'_, Result<HandoffTerminal, String>>;
 
+    /// The native owner has a qualified compact observer for this live AGY seat.
+    fn supports_agy_compact(&self, _session_id: Uuid, _terminal: &HandoffTerminal) -> bool {
+        false
+    }
+
     fn interrupt_observer_error(&self, session_id: Uuid, source: &str) -> Option<String>;
 
     /// Reconcile an expired session. A refusal is the activity error returned to the caller.
@@ -305,7 +310,7 @@ async fn stage_terminal(
         return Ok(not_compacted("session_deleted", &reason));
     }
     let command = match source {
-        "claude" | "codex" | "grok" => "/compact",
+        "agy" | "claude" | "codex" | "grok" => "/compact",
         "droid" => "/compress",
         _ => {
             let reason = format!(
@@ -340,6 +345,12 @@ async fn stage_terminal(
             terminal.backend, terminal.target
         );
         return Ok(not_compacted("terminal_target_not_live", &reason));
+    }
+    if source == "agy" && !host.supports_agy_compact(session_id, &terminal) {
+        return Ok(not_compacted(
+            "agy_compact_unavailable",
+            "No qualified native compact observer is available for this AGY terminal",
+        ));
     }
     let staged = |attempt_id: &str| {
         json!({

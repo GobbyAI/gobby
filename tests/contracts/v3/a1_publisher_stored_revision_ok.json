@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:b442c314049e4ccc46fa3b7c9c0c420b45b62c2e"
+    "head:40026ab563638627ae51971ae874875deacba78e"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -34,6 +34,7 @@
         "daemon_health_check_interval": 10.0,
         "max_active_agents": 20,
         "mcp_allowed_hosts": [],
+        "runtime_handshake_timeout_seconds": 30.0,
         "test_mode": true,
         "worktrees_dir": "~/.gobby/worktrees",
         "agent_build": {
@@ -336,7 +337,8 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
-          "pool_max_size": "auto"
+          "pool_max_size": "auto",
+          "pool_recycle_timeout_ms": 1000
         },
         "databases": {
           "published_host": null,
@@ -1205,6 +1207,7 @@
         "daemon_health_check_interval": 10.0,
         "max_active_agents": 20,
         "mcp_allowed_hosts": [],
+        "runtime_handshake_timeout_seconds": 30.0,
         "test_mode": true,
         "worktrees_dir": "~/.gobby/worktrees",
         "agent_build": {
@@ -1507,7 +1510,8 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
-          "pool_max_size": "auto"
+          "pool_max_size": "auto",
+          "pool_recycle_timeout_ms": 1000
         },
         "databases": {
           "published_host": null,

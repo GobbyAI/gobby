@@ -260,6 +260,7 @@ mod tests {
     use super::super::super::SessionId;
     use super::super::super::transport::Writer;
     use super::super::CodexCallbacks;
+    use super::super::attach::Outbound;
     use super::*;
 
     #[test]
@@ -288,7 +289,11 @@ mod tests {
             .unwrap();
         let writer = Writer::new(child.stdin.take().unwrap());
         let frames = BufReader::new(child.stdout.take().unwrap()).lines();
-        let shared = Shared::new(writer, CodexCallbacks::default(), credentials);
+        let shared = Shared::new(
+            Outbound::Lines(writer),
+            CodexCallbacks::default(),
+            credentials,
+        );
         (child, frames, Arc::new(shared))
     }
 

@@ -214,7 +214,9 @@ fn wire_keeps_web_metadata_pcm_pair() {
     let listener = streams
         .bind(WsConnectionId::new(1), Some("session"))
         .unwrap();
-    let mut reply = streams.begin_reply("session", "conversation", "reply");
+    // A new subscription starts with speech off; this listener asked for audio.
+    assert!(streams.set_enabled(WsConnectionId::new(1), true));
+    let mut reply = streams.begin_reply("session", "conversation", "reply", "spoken text");
     let mut wire = WebWire::default();
     streams.push(&mut reply, 24000, &[0, 1, 2, 3], &mut wire);
     let [[WsFrame::Text(metadata), WsFrame::Binary(pcm)]] = wire.audio.as_slice() else {

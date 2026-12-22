@@ -1772,6 +1772,14 @@
       "activation": "restart_required",
       "export": "plain",
       "identityField": null,
+      "key": "database_concurrency.pool_recycle_timeout_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
       "key": "databases.falkordb.graph_min_score",
       "public": "plain",
       "removed": false
@@ -3157,6 +3165,14 @@
       "export": "skip",
       "identityField": null,
       "key": "rules.enforcement_enabled",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "runtime_handshake_timeout_seconds",
       "public": "plain",
       "removed": false
     },

@@ -70,19 +70,35 @@ pub fn current_cli_pid() -> Option<u32> {
 const CODEX: &str = "codex";
 const CODEX_SHARED_HOST_FLAG: &str = "--managed-daemon";
 
-/// Whether `process` is Codex's shared managed app-server worker.
+/// Whether `process` is a shared Codex app-server: Codex's own managed worker, or an
+/// `app-server` listening on a unix socket.
 ///
-/// That worker runs every hand-started thread's hooks and MCP clients, so its pid names
-/// no single session. This mirrors `_is_codex_shared_host` in the Python hook tooling.
+/// Such a server runs many threads' hooks and MCP clients, so its pid names no single
+/// session. `_is_codex_shared_host` in the Python hook tooling knows only the managed worker.
 pub fn is_codex_shared_host(process: &ProcessInfo) -> bool {
     process.name == CODEX
-        && process
-            .argv
-            .as_ref()
-            .is_some_and(|argv| argv.iter().any(|arg| arg == CODEX_SHARED_HOST_FLAG))
+        && process.argv.as_ref().is_some_and(|argv| {
+            argv.iter().any(|arg| arg == CODEX_SHARED_HOST_FLAG) || listens_on_unix_socket(argv)
+        })
 }
 
-/// Whether the process that spawned this one is Codex's shared app-server worker.
+/// Whether `argv` is `codex app-server` with a `--listen` naming a unix socket path. An
+/// `app-server` without one serves its parent over stdio, so it stays that session's CLI.
+fn listens_on_unix_socket(argv: &[String]) -> bool {
+    argv.get(1).is_some_and(|arg| arg == "app-server")
+        && argv.iter().enumerate().skip(2).any(|(index, arg)| {
+            let value = match arg.strip_prefix("--listen") {
+                Some("") => argv.get(index + 1).map(String::as_str),
+                Some(rest) => rest.strip_prefix('='),
+                None => None,
+            };
+            value
+                .and_then(|value| value.strip_prefix("unix://"))
+                .is_some_and(|path| !path.is_empty())
+        })
+}
+
+/// Whether the process that spawned this one is a shared Codex app-server.
 pub fn parent_is_codex_shared_host() -> bool {
     parent_pid()
         .and_then(process_info)

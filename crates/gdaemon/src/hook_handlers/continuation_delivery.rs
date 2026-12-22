@@ -16,6 +16,7 @@ use gobby_terminals::write::verified_submit::{
 };
 use gobby_terminals::write::{Coordinator, Delivery as WriteDelivery, Refusal, Stage};
 use gobby_terminals::write_api::ActionHold;
+use gobby_workflows::event::SessionSource;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
@@ -746,9 +747,15 @@ impl Submission<'_> {
         Confirmation::Retry
     }
 
-    async fn run(&self) -> TypedDelivery {
+    async fn run(&self, retry: bool) -> TypedDelivery {
         if self.initial_write().await == TerminalWrite::Refused {
             return TypedDelivery::NotSent;
+        }
+        if !retry {
+            return match self.confirmation().await {
+                Confirmation::Confirmed => TypedDelivery::ConfirmedBeforeAgent,
+                Confirmation::Halted | Confirmation::Retry => TypedDelivery::SubmittedUnconfirmed,
+            };
         }
         for remaining in (0..=RETRIES).rev() {
             match self.confirmation().await {
@@ -805,24 +812,42 @@ impl<H: ContinuationHost> Delivery for ContinuationDelivery<H> {
         prompt: &'a str,
     ) -> BoxFut<'a, Effect<TypedDelivery>> {
         Box::pin(async move {
-            let Ok(Some(turn)) = self.host.turn(target).await else {
-                return Ok(TypedDelivery::NotSent);
+            let is_agy = target.source == SessionSource::Agy;
+            let turn = match self.host.turn(target).await {
+                Ok(Some(turn)) => turn,
+                Err(_) if is_agy => return Ok(TypedDelivery::Deferred),
+                _ => return Ok(TypedDelivery::NotSent),
             };
             if !turn.writable() {
-                return Ok(TypedDelivery::NotSent);
+                return Ok(if is_agy {
+                    TypedDelivery::Deferred
+                } else {
+                    TypedDelivery::NotSent
+                });
             }
             let Some(attempt) = self.host.acquire(target, Some(turn.generation)).await? else {
-                return Ok(TypedDelivery::NotSent);
+                return Ok(if is_agy {
+                    TypedDelivery::Deferred
+                } else {
+                    TypedDelivery::NotSent
+                });
             };
             let receipt = attempt.watch_prompt(prompt).await?;
-            Ok(Submission {
+            let outcome = Submission {
                 prompt,
                 baseline: turn.generation,
                 attempt: attempt.as_ref(),
                 receipt: receipt.as_ref(),
             }
-            .run()
-            .await)
+            .run(!is_agy)
+            .await;
+            if is_agy
+                && outcome == TypedDelivery::NotSent
+                && !matches!(attempt.turn().await, Ok(Some(turn)) if turn.writable())
+            {
+                return Ok(TypedDelivery::Deferred);
+            }
+            Ok(outcome)
         })
     }
 }

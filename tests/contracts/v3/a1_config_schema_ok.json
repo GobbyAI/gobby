@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:b442c314049e4ccc46fa3b7c9c0c420b45b62c2e"
+    "head:40026ab563638627ae51971ae874875deacba78e"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -2305,6 +2305,16 @@
           "default": "auto",
           "description": "Runtime PostgreSQL pool maximum, or 'auto' for capacity sizing."
         },
+        "database_concurrency.pool_recycle_timeout_ms": {
+          "type": "integer",
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 1000,
+          "description": "Milliseconds a returned pool connection may spend resetting before discard."
+        },
         "databases.falkordb.graph_min_score": {
           "type": "number",
           "namespace": "databases",
@@ -4359,6 +4369,16 @@
           "activation": "live",
           "machineExport": false,
           "default": true
+        },
+        "runtime_handshake_timeout_seconds": {
+          "type": "number",
+          "namespace": "runtime_handshake_timeout_seconds",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 30.0,
+          "description": "Seconds a managed runtime waits for the daemon's runtime handshake. Runtimes use the default for a value that is not above 0 and at most 300."
         },
         "search.embedding_weight": {
           "type": "number",

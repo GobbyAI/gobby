@@ -67,6 +67,8 @@ const WRITE: &str = "write_sample";
 const DEFAULT: &str = "default_sample";
 /// A registered read-only tool with no table entry, so it is Proxy.
 const PROXIED: &str = "proxied_sample";
+/// A read-only tool that declares an effect. Its handler records `effect`, not `native`.
+const EFFECT: &str = "effect_sample";
 /// A read-only tool whose answer is the principal it runs under.
 const PRINCIPAL: &str = "principal_sample";
 
@@ -93,10 +95,10 @@ struct Input {
 /// Each native leg's caller, and whether it was handed a dispatch carrier.
 type Callers = Arc<Mutex<Vec<(Option<ToolCaller>, bool)>>>;
 
-/// The fixture tools, with [`PRINCIPAL`] among them when the flag is set.
+/// The fixture tools, with `extra` ([`PRINCIPAL`] or [`EFFECT`]) among them when it is set.
 struct Family {
     trace: Arc<Trace>,
-    principal_tool: bool,
+    extra: Option<&'static str>,
     callers: Callers,
 }
 
@@ -135,7 +137,8 @@ impl ToolFamily for Family {
                 move |context: ToolContext, input: Input| {
                     let trace = Arc::clone(&trace);
                     async move {
-                        trace.push("native", json!({"session": context.session_id, "project": context.project_id, "sample": input.sample}));
+                        let event = if name == EFFECT { "effect" } else { "native" };
+                        trace.push(event, json!({"session": context.session_id, "project": context.project_id, "sample": input.sample}));
                         if trace.1 {
                             std::future::pending::<()>().await;
                         }
@@ -154,7 +157,10 @@ impl ToolFamily for Family {
                 tool(PROXIED).read_only(true),
             ]
             .into_iter()
-            .chain(self.principal_tool.then(|| self.principal()))
+            .chain(self.extra.map(|name| match name {
+                PRINCIPAL => self.principal(),
+                _ => tool(name).read_only(true).nested_callable(false),
+            }))
             .collect(),
         )
     }
@@ -410,24 +416,24 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        Self::built(false, false, None).await
+        Self::built(false, None, None).await
     }
 
     async fn with_hanging_native(hangs: bool) -> Self {
-        Self::built(hangs, false, None).await
+        Self::built(hangs, None, None).await
     }
 
-    /// The fixture with [`PRINCIPAL`] registered and compared too.
-    async fn with_principal_tool() -> Self {
-        Self::built(false, true, None).await
+    /// The fixture with [`PRINCIPAL`] or [`EFFECT`] registered and compared too.
+    async fn with_tool(name: &'static str) -> Self {
+        Self::built(false, Some(name), None).await
     }
 
-    async fn built(hangs: bool, principal: bool, tool_result: Option<Value>) -> Self {
+    async fn built(hangs: bool, extra: Option<&'static str>, tool_result: Option<Value>) -> Self {
         let trace = Arc::new(Trace(Mutex::default(), hangs, tokio::sync::Notify::new()));
         let callers = Arc::new(Mutex::new(Vec::new()));
         let registry = ToolRegistry::new(vec![Box::new(Family {
             trace: Arc::clone(&trace),
-            principal_tool: principal,
+            extra,
             callers: Arc::clone(&callers),
         })])
         .unwrap();
@@ -534,9 +540,7 @@ impl Fixture {
         let credentials = credential_home();
         let log_reader = piped_log(home.path());
         let log = Arc::new(CompareLog::open(home.path()).unwrap());
-        let compared = [READ, WRITE, DEFAULT]
-            .into_iter()
-            .chain(principal.then_some(PRINCIPAL));
+        let compared = [READ, WRITE, DEFAULT].into_iter().chain(extra);
         let table = BackendTable::new(
             compared.map(|tool| (ToolKey::new(SERVER, tool), Backend::Compare)),
             None,
@@ -839,7 +843,7 @@ async fn compare_mcp_shapes_the_legacy_tool_result_after_completion() {
         "isError": false,
         "resultType": "complete",
     });
-    let fixture = Fixture::built(false, false, Some(tool_result.clone())).await;
+    let fixture = Fixture::built(false, None, Some(tool_result.clone())).await;
     let answer = fixture
         .mcp(
             "call_tool",
@@ -900,6 +904,31 @@ async fn writes_and_unmarked_tools_run_python_once() {
         );
     }
     assert!(fixture.records().is_empty());
+}
+
+/// A shadow run would repeat a declared effect Python already had, so only the ordinary read
+/// runs natively. That read is called second: its record means an earlier shadow has started.
+#[tokio::test]
+async fn a_read_only_tool_that_declares_an_effect_is_never_shadow_run() {
+    let fixture = Fixture::with_tool(EFFECT).await;
+    for tool in [EFFECT, READ] {
+        let answer = fixture
+            .mcp(
+                "call_tool",
+                json!({"tool_name": tool, "arguments": {"sample": "original"}}),
+            )
+            .await;
+        assert!(answer.to_string().contains("python answer"), "{answer}");
+    }
+    fixture.wait_for_record().await;
+
+    let events = fixture.trace.take();
+    let runs = |event| events.iter().filter(|(name, _)| *name == event).count();
+    assert_eq!(
+        [runs("endpoint"), runs("effect"), runs("native")],
+        [2, 0, 1],
+        "Python runs both calls, and only the ordinary read runs natively: {events:?}"
+    );
 }
 
 #[tokio::test]
@@ -1461,7 +1490,7 @@ async fn an_unmarked_rest_read_takes_the_caller_context_and_no_policy() {
 /// Python's answer; an agent bearer's leg has no principal.
 #[tokio::test]
 async fn the_compare_shadow_carries_the_callers_principal() {
-    let fixture = Fixture::with_principal_tool().await;
+    let fixture = Fixture::with_tool(PRINCIPAL).await;
     let body =
         json!({"server_name": SERVER, "tool_name": PRINCIPAL, "arguments": {"sample": "original"}});
     let (status, answer) = fixture

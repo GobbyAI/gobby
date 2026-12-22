@@ -1,7 +1,8 @@
 //! Blocking HTTP dialer, shared across blocking-pool requests.
 
-use crate::{contract::WRAPPER_CONTRACT, session_binding, terminal_context};
+use crate::{contract::WRAPPER_CONTRACT, handshake_bound, session_binding, terminal_context};
 use anyhow::Context;
+use gobby_core::grant::{DEFAULT_HANDSHAKE_BOUND, RUNTIME_CONFIG_PATH};
 use gobby_core::session_credential::{self, SESSION_ID_HEADER, SessionCredential};
 use gobby_core::{daemon_url::daemon_url, local_token, project};
 use serde_json::{Map, Value, json};
@@ -10,7 +11,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -29,10 +30,6 @@ const CANCEL_PATH: &str = "/api/mcp/tools/cancel";
 
 /// The daemon route that rotates an expired managed capability for this execution.
 const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
-
-/// The bound on one re-handshake after a managed capability expired (Python's
-/// `_REHANDSHAKE_TIMEOUT_SECONDS`).
-const REHANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The typed daemon error for a managed capability past its expiry.
 const CAPABILITY_EXPIRED: &str = "capability_expired";
@@ -65,6 +62,8 @@ pub struct Dialer {
     agent: ureq::Agent,
     state: Mutex<CachedState>,
     tool_timeouts: Mutex<Option<BTreeMap<String, Duration>>>,
+    /// The bound on one re-handshake, read once with the first tool lookup.
+    handshake_bound: OnceLock<Duration>,
     /// Credentials the daemon handed out for Codex threads under the shared worker.
     thread_credentials: Mutex<BTreeMap<String, SessionCredential>>,
     /// Serializes re-handshakes so concurrent expiries never rotate the same execution
@@ -256,6 +255,7 @@ impl Dialer {
                 .max_idle_connections(0)
                 .build(),
             tool_timeouts: Mutex::new(None),
+            handshake_bound: OnceLock::new(),
             thread_credentials: Mutex::new(BTreeMap::new()),
             rehandshake: Mutex::new(()),
             state: Mutex::new(CachedState {
@@ -294,6 +294,7 @@ impl Dialer {
             if cancelled() {
                 return None;
             }
+            self.read_handshake_bound(dispatch);
             let answer = self.request(
                 "GET",
                 "/api/mcp/bridge/tool-timeouts",
@@ -321,6 +322,31 @@ impl Dialer {
             );
         }
         cached.as_ref()?.get(tool).copied()
+    }
+
+    /// Read the re-handshake bound once per dialer, while the held credential still works.
+    /// A call cancelled during the read records nothing, so a later lookup reads again.
+    fn read_handshake_bound(&self, dispatch: Option<&CallDispatch>) {
+        if self.handshake_bound.get().is_some() {
+            return;
+        }
+        let answer = self.request(
+            "GET",
+            RUNTIME_CONFIG_PATH,
+            None,
+            RequestOptions {
+                timeout: handshake_bound::CONFIG_READ_TIMEOUT,
+                dispatch,
+                observe_only: true,
+                ..RequestOptions::default()
+            },
+        );
+        if dispatch.is_some_and(CallDispatch::is_cancelled) {
+            return;
+        }
+        let _ = self
+            .handshake_bound
+            .set(handshake_bound::from_config_answer(&answer));
     }
 
     /// The caller's project: the cached id, or the one `.gobby/project.json` names under the cwd.
@@ -707,7 +733,11 @@ impl Dialer {
             "session_id": env_value("GOBBY_SESSION_ID"),
         });
         let options = RequestOptions {
-            timeout: REHANDSHAKE_TIMEOUT,
+            timeout: self
+                .handshake_bound
+                .get()
+                .copied()
+                .unwrap_or(DEFAULT_HANDSHAKE_BOUND),
             ..RequestOptions::default()
         };
         // The handshake presents only the current credential, never the call's headers.

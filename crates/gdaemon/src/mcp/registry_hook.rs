@@ -71,7 +71,9 @@ impl ToolRegistrations for NativeToolsSlot {
                 tools
                     .registry()
                     .tool(server, tool)
-                    .is_some_and(|registration| registration.read_only())
+                    .is_some_and(|registration| {
+                        registration.read_only() && registration.nested_callable()
+                    })
             }))
         })
     }
@@ -163,11 +165,17 @@ fn production_families_with_broker(
         tools = tools.with_terminals(terminals);
     }
     families.push(Box::new(tools));
+    // Serve binds the terminal tools' transcripts once its family context exists.
     #[cfg(unix)]
-    families.push(crate::terminal_tools::family(
-        Arc::clone(&deps.pool),
-        deps.worker_ops.clone(),
-    ));
+    {
+        let transcripts = crate::terminal_tools::TerminalTranscripts::default();
+        deps.services.insert(transcripts.clone());
+        families.push(crate::terminal_tools::family(
+            Arc::clone(&deps.pool),
+            deps.worker_ops.clone(),
+            transcripts,
+        ));
+    }
     families.push(gobby_voice::vocabulary_tools(
         Arc::clone(&deps.pool),
         deps.services,

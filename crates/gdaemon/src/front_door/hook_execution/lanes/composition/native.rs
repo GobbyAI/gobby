@@ -1,45 +1,57 @@
-//! The door's handlers for one delivery. The stop family, the agent family (BeforeAgent and the
-//! subagent start and stop), the two worktree hooks, the two tool hooks and the observation arm
-//! (the neutral events, the model reports and the permission events) run their native handlers;
-//! every other family answers as [`UnboundHandlers`] until its lane binds it.
+//! The door's handlers for one delivery. SessionStart, the stop family, the agent family
+//! (BeforeAgent and the subagent start and stop), the two worktree hooks, the two tool hooks and
+//! the observation arm (the neutral events, the model reports and the permission events) run their
+//! native handlers; every other family answers as [`UnboundHandlers`] until its lane binds it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use chrono::Utc;
-use gobby_core::hook_ledger::EpochScope;
+use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
-use gobby_ingress::sessions::coordinator::register_startup;
-use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
+use gobby_projects::user_document::read_user_profile;
+use gobby_sessions::hook_rows::{
+    HookMutationScope, HookRegistration, HookRows, RegistrationParent,
+};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::status_sink_from;
+use gobby_workflows::engine::observers::tdd_skill_from_config;
 use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::super::super::replay_evidence::AdmittedHookDelivery;
+use super::super::session_start::{ClearRollout, StartDelivery};
 use super::super::tool_attribution::ToolDelivery;
 use super::super::{Lanes, effects};
-use super::chain::UnboundHandlers;
+use super::chain::{PinnedProject, UnboundHandlers};
 use super::refusal::refusal;
 use crate::hook_dispatch_composition::registered_checkout;
 use crate::hook_handlers::agent::{self, AgentPorts};
 use crate::hook_handlers::composer::agent_ports::{NativeAgent, NativeAgentHost};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
+use crate::hook_handlers::composer::start_authority::LocalStartCaller;
 use crate::hook_handlers::composer::stop_ports::{NativeStop, StopBinding};
+use crate::hook_handlers::composer::worker_compact::{CompactContinuation, StartRuntime};
 use crate::hook_handlers::observation;
+use crate::hook_handlers::session_start::NativeSessionStart;
 use crate::hook_handlers::session_start::materialize::LifecycleRow;
-use crate::hook_handlers::session_start::response::StartEffect;
-use crate::hook_handlers::session_start::response::native::SessionStartRuntime;
+use crate::hook_handlers::session_start::materialize::native::NativeStartInputs;
+use crate::hook_handlers::session_start::response::context_variables::UserProfileReader;
+use crate::hook_handlers::session_start::response::native::{
+    NativeSessionStartResponse, SessionStartRuntime,
+};
 use crate::hook_handlers::session_start::response::reported_model::resolve_reported_model;
+use crate::hook_handlers::session_start::response::startup_claim::ClaimOwner;
+use crate::hook_handlers::session_start::response::{StartEffect, StartupClaim};
 use crate::hook_handlers::stop::{self, MirrorTargets};
 use crate::hook_handlers::worktree::native::Owner;
 use crate::hook_handlers::worktree::{worktree_create_recovering, worktree_remove};
-use crate::hook_startup_registration::HookStartupRegistration;
 
 const DEBUG_ECHO_KEY: &str = "workflow.debug_echo_context";
 
@@ -119,6 +131,42 @@ impl SessionStartRuntime for CatalogModels<'_> {
     ) -> BoxFut<'a, Option<String>> {
         Box::pin(resolve_reported_model(self.0, source, model))
     }
+}
+
+/// The user profile a session start seeds, read from the hub's files owner (profile.py:66-77).
+struct HubProfile<'a>(&'a Path);
+
+impl UserProfileReader for HubProfile<'_> {
+    fn read(&self) -> StartEffect<'_, String> {
+        Box::pin(async move {
+            read_user_profile(self.0)
+                .await
+                .map_err(|message| HandlerError::SeamUnavailable { message })
+        })
+    }
+}
+
+/// The startup claim the adapter proved for this delivery (agy.rs), never the payload's.
+fn preflight_claim(metadata: &Map<String, Value>) -> Option<StartupClaim> {
+    let claim = metadata.get("_gobby_startup_claim")?;
+    let generation = i32::try_from(claim.get("generation")?.as_i64()?).ok()?;
+    let owner = claim.get("owner_token")?.as_str()?;
+    (!owner.is_empty()).then(|| StartupClaim {
+        generation,
+        owner: owner.to_owned(),
+    })
+}
+
+/// The launcher's agent depth as flow.py:301-305 reads it: a number or a numeric string, else 0.
+fn agent_depth(data: &Map<String, Value>) -> i32 {
+    let depth = match data.get("agent_depth") {
+        Some(Value::Number(depth)) => depth.as_i64(),
+        Some(Value::String(depth)) => depth.trim().parse().ok(),
+        _ => None,
+    };
+    depth
+        .and_then(|depth| i32::try_from(depth).ok())
+        .unwrap_or(0)
 }
 
 /// One delivery's handlers.
@@ -201,6 +249,136 @@ impl DoorHandlers<'_> {
         }
         let _ = self.skipped_begin.set(());
         Ok(HookResponse::default())
+    }
+
+    /// Every start runs the native start handler (flow.py) over the door's verified caller, so an
+    /// unbound start registers before the start rules run (hook_manager.py:570-582).
+    async fn session_start(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
+        let lanes = self.lanes;
+        let handles = &lanes.handles;
+        let processor = lanes
+            .processor()
+            .ok_or_else(|| unbound("the session processor"))?;
+        let status = status_sink_from(
+            Arc::clone(&handles.publisher),
+            Some(Arc::clone(&handles.status)),
+            Some(Arc::clone(&handles.activity)),
+        );
+        let data = &event.data;
+        let text = |key: &str| data.get(key).and_then(Value::as_str).map(str::to_owned);
+        let mode = text("source").unwrap_or_default();
+        let source = event.source;
+        let external_id = event.session_id.clone();
+        let transcript_path = text("transcript_path");
+        let workflow_name = text("workflow_name");
+        let project_path = text("cwd").or_else(|| event.cwd.clone());
+        let parent = match text("parent_session_id").map(|id| id.parse::<Uuid>()) {
+            Some(Ok(parent)) => RegistrationParent::Explicit(Some(parent)),
+            _ => RegistrationParent::Infer,
+        };
+        let agent_depth = agent_depth(data);
+        let sandbox_enabled = data.get("sandbox_enabled").and_then(Value::as_bool);
+        let owner_context = data
+            .get("terminal_context")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let preflight = preflight_claim(&event.metadata);
+        let active_task = event.task_id.as_deref().and_then(|id| id.parse().ok());
+        let rollout = transcript_path.as_deref().map(PathBuf::from);
+        let cwd = event.cwd.as_deref().map(PathBuf::from);
+
+        let caller = self.delivery.caller();
+        let local_caller = match (self.local, caller.peer.as_ref()) {
+            (true, Some(peer)) => Some(LocalStartCaller {
+                peer,
+                claim: caller.claim,
+                source,
+                external_id: &external_id,
+                resume: mode == "resume",
+            }),
+            _ => None,
+        };
+        let clear = match (&rollout, &cwd) {
+            (Some(path), Some(cwd)) if source == SessionSource::Codex && mode == "clear" => {
+                Some(ClearRollout { path, cwd })
+            }
+            _ => None,
+        };
+        let parts = lanes
+            .session_start()
+            .delivery(StartDelivery {
+                scope: self.scope,
+                project: self.project,
+                rows: self.rows,
+                status: &status,
+                projects: &PinnedProject,
+                turns: lanes.turns_arc(),
+                owner_context: &owner_context,
+                caller: local_caller,
+                clear,
+            })
+            .await?;
+
+        let continuation = CompactContinuation {
+            worker: &*handles.worker_ops,
+            deadline: self.deadline.into(),
+        };
+        let runtime = StartRuntime {
+            continuation: &continuation,
+            resolve_model: &|_, _| None,
+        };
+        let ledger = Ledger::new(handles.home.join("hooks/inbox"));
+        let tdd_skill = tdd_skill_from_config(&handles.config.borrow().active_values);
+        let claim_owner = match (&preflight, self.delivery.receipt_id()) {
+            (Some(claim), _) => ClaimOwner::Preflight(claim),
+            (None, Some(receipt)) => ClaimOwner::New(receipt),
+            (None, None) => ClaimOwner::Unproven,
+        };
+        let response = NativeSessionStartResponse {
+            pool: &handles.pool,
+            profile: &HubProfile(&handles.home),
+            runtime: &runtime,
+            ledger: &ledger,
+            epoch_scope: self.scope,
+            received_at: OffsetDateTime::now_utc(),
+            deadline: self.deadline,
+            claim_owner,
+            active_task,
+            tdd_skill: tdd_skill.as_deref(),
+            observers: None,
+        };
+        let admission = parts.admission();
+        let rows = parts.rows();
+        let start = NativeSessionStart {
+            admission: &admission,
+            rows: &rows,
+            terminal: parts.terminal(),
+            response: &response,
+            verified_resume: parts.verified_resume(),
+        };
+        let inputs = NativeStartInputs {
+            registration: HookRegistration {
+                external_id: &external_id,
+                source: source.as_str(),
+                project_id: Some(self.project),
+                machine_id: Some(handles.hub),
+                parent,
+                transcript_path: transcript_path.as_deref(),
+                git_branch: None,
+                project_path: project_path.as_deref(),
+                // The handler takes the hook's own terminal context.
+                terminal_context: None,
+                workflow_name: workflow_name.as_deref(),
+                agent_depth,
+                sandbox_enabled,
+            },
+            accepted_transcript: None,
+            status: &status,
+            workspace: parts.workspace(),
+            processor,
+        };
+        start.handle(event, inputs).await
     }
 
     /// The repository a local worktree hook acts in: the project's registered checkout the hook
@@ -310,29 +488,7 @@ impl HookHandlers for DoorHandlers<'_> {
         &'a self,
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        Box::pin(async move {
-            if self.rest.session.is_some() {
-                return self.rest.handle_session_start(event).await;
-            }
-            // hook_manager.py:570-582: the start handler looks up or registers the session
-            // before the start rules run, so an unbound start still evaluates with one.
-            let owner = HookStartupRegistration::new(&self.lanes.handles.pool, self.rows);
-            let hub = self.lanes.handles.hub.to_string();
-            let row = register_startup(&owner, event, self.scope, &hub)
-                .await
-                .map_err(|error| HandlerError::SeamUnavailable {
-                    message: format!("session start registration failed: {error}"),
-                })?;
-            let mut response = HookResponse::default();
-            if let Some(row) = row {
-                let id = Value::String(row.id);
-                event
-                    .metadata
-                    .insert("_platform_session_id".to_owned(), id.clone());
-                response.metadata.insert("session_id".to_owned(), id);
-            }
-            Ok(response)
-        })
+        Box::pin(self.session_start(event))
     }
 
     fn handle_session_end<'a>(

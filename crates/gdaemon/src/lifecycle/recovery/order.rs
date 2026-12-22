@@ -44,6 +44,7 @@ use crate::lifecycle::worker_handshake::{
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
 use crate::startup::progress::{PUBLIC_STEP_NAMES, UNNAMED_STEP};
+use crate::wake_host::NativeAttentionHost;
 
 /// The degraded-set name an incomplete barrier marks, until a complete barrier clears it.
 const BARRIER_DEGRADED: &str = "hook_replay_barrier";
@@ -78,6 +79,28 @@ impl Carry {
             complete,
         }
     }
+}
+
+/// Arms the wake host's restart policy after the restart step of round `order.n` succeeded,
+/// with the horizon and exclusions that step was sent, when its barrier was complete and its
+/// outcome safe. Any other slot or outcome leaves the policy as the round's start left it.
+async fn arm_restart_policy(
+    host: Option<&NativeAttentionHost>,
+    order: &OrderState,
+    slot: RecoverySlot,
+) {
+    let (Some(host), RecoverySlot::RestartSessionReconciliation, Some(carry)) =
+        (host, slot, order.carry.as_ref())
+    else {
+        return;
+    };
+    if !(carry.complete && carry.outcome.session_recovery_safe) {
+        return;
+    }
+    let excluded = carry.outcome.excluded_session_ids.iter().cloned().collect();
+    host.restart_policy()
+        .arm(order.n, order.horizon, excluded)
+        .await;
 }
 
 /// One order's running state.
@@ -371,6 +394,10 @@ impl RecoveryDriver {
             drain: None,
             carry: None,
         };
+        let wake_host = self.ctx.extension::<NativeAttentionHost>();
+        if let Some(host) = &wake_host {
+            host.restart_policy().begin_round(order.n).await;
+        }
         for entry in self.order {
             let slot = entry.slot;
             if let Some(fence) = channel.start_fence() {
@@ -419,6 +446,7 @@ impl RecoveryDriver {
                         Ran::Native(StepOutput::Done) => {
                             self.remember(slot);
                             self.succeed_slot(order.n, slot, channel, session).await?;
+                            arm_restart_policy(wake_host.as_deref(), &order, slot).await;
                         }
                         Ran::Python(value) => {
                             if reports_records(slot) {
@@ -432,6 +460,7 @@ impl RecoveryDriver {
                                 record_reported_errors(&value, row);
                             }
                             self.succeed_slot(order.n, slot, channel, session).await?;
+                            arm_restart_policy(wake_host.as_deref(), &order, slot).await;
                         }
                         Ran::Native(_) => self.fail(&mut order, slot, WRONG_OUTPUT),
                         Ran::Failed(reason) => self.fail(&mut order, slot, &reason),

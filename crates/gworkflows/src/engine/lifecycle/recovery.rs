@@ -186,7 +186,7 @@ pub(super) fn remember_block(
 
 /// `extract_rule_name` (blocked_tool_recovery.py:33-40): the first `[name]` of the standard
 /// header.
-fn header_rule_name(reason: &str) -> Option<&str> {
+pub(super) fn header_rule_name(reason: &str) -> Option<&str> {
     reason
         .strip_prefix(GATE_HEADER)?
         .strip_prefix('[')?

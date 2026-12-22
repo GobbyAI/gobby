@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use gobby_core::mcp::{
     LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolServer,
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 use crate::state_services::terminal_effects::{RecipientPolicy, TargetGate, TerminalToolEffects};
@@ -18,22 +20,49 @@ use gobby_core::session_ref;
 
 mod transcript;
 
+/// The hub's transcripts as the terminal tools read them. The family is built before the
+/// daemon's transcript host and configuration exist, so serve binds the source once they do,
+/// whatever route the Sessions family takes.
+#[derive(Clone, Default)]
+pub(crate) struct TerminalTranscripts(Arc<OnceLock<HubTranscriptsSource>>);
+
+impl TerminalTranscripts {
+    /// Binds `source`. Only the first bind takes; a later one is ignored.
+    pub(crate) fn bind(&self, source: HubTranscriptsSource) {
+        let _ignored = self.0.set(source);
+    }
+
+    /// The bound source's transcripts. Unbound, there are none, and a capture refuses them as
+    /// it refuses an absent source.
+    fn current(&self) -> Option<HubTranscripts> {
+        self.0.get().and_then(|source| source())
+    }
+}
+
 pub(crate) fn family<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
+    transcripts: TerminalTranscripts,
 ) -> Box<dyn ToolFamily> {
-    family_with(pool, ops, Arc::new(HubTranscripts::bound))
+    family_with(
+        pool,
+        ops,
+        Arc::new(move || transcripts.current()),
+        INVOKE_DEADLINE,
+    )
 }
 
-/// The family over a given source of the hub's transcripts.
+/// The family over a given source of the hub's transcripts, each worker invoke held to
+/// `invoke_budget`.
 fn family_with<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
     transcripts: HubTranscriptsSource,
+    invoke_budget: Duration,
 ) -> Box<dyn ToolFamily> {
     Box::new(TerminalTools(Arc::new(TerminalService {
         pool,
-        effects: TerminalToolEffects(ops),
+        effects: TerminalToolEffects { ops, invoke_budget },
         transcripts,
     })))
 }

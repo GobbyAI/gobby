@@ -784,6 +784,8 @@ async fn edit_write_epoch_survives_only_its_process() {
             "edit_write_pending": true,
             "edit_write_pending_process": "fixture-process-a",
             "edit_write_stop_blocks": 1,
+            // evaluation.py:396-406: the block's verbose-once signature lands in its own scope.
+            "_block_reasons_shown": ["edit-write-recovery:b9603a84c440638d"],
         }}))
     );
     assert_eq!(own.eager_changes.get("edit_write_pending"), None);

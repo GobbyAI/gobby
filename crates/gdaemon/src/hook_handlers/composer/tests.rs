@@ -31,7 +31,7 @@ use crate::hook_handlers::{
     },
     session_start::{
         admission::{StartMode, StartRow, StartRowKind},
-        materialize::{LifecycleRow, LifecycleScope, MaterializedStart},
+        materialize::{LifecycleRow, LifecycleScope, MaterializedStart, RowAdmission},
         response::{
             StartEffect,
             context_variables::{UserProfileReader, prepare_context_loss},
@@ -169,6 +169,7 @@ fn confirmed_session_start_worker_failure_completes_without_fallback() -> anyhow
                 agent_run_id: None,
                 transcript_path: None,
                 terminal_context: None,
+                admission: RowAdmission::Live,
             }),
             mode: StartMode::Compact,
             pre_created: false,

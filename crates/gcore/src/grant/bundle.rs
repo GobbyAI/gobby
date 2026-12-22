@@ -15,10 +15,10 @@ const GOLDEN_BASELINE_CHECKSUM: &str =
     "e5b08e67d3f5df97cfac96b9b12aac1f4f936a9465220f27b95d6e067e207e3a";
 #[cfg(not(feature = "postgres"))]
 const GOLDEN_LATEST_CHECKSUM: &str =
-    "d0332f858066106d5db5a4e6c8ddedb2317c45c0a3299254eccb8be20999dbda";
+    "a629538aa592ab7665a1ddcbc1ab3a6cb9f855f6c0647c7ea77e8b6c09ce7a20";
 #[cfg(not(feature = "postgres"))]
 const GOLDEN_ASSETS_ROOT_HASH: &str =
-    "9718798f3e92db2f955f284a2686833bacc353a2e38ad32f1b934a278da4e62c";
+    "7f39cd4868d19a90a8d576a3453aa41d0165122449e189da08debc5a914e9437";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -248,7 +248,7 @@ pub fn expected_schema_identity() -> GrantSchemaIdentity {
             runner_protocol: 1,
             baseline_version: 420,
             baseline_checksum: GOLDEN_BASELINE_CHECKSUM.to_string(),
-            latest_version: 511,
+            latest_version: 512,
             latest_checksum: GOLDEN_LATEST_CHECKSUM.to_string(),
             assets_root_hash: GOLDEN_ASSETS_ROOT_HASH.to_string(),
         }

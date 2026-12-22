@@ -221,3 +221,28 @@ def test_two_stage_pool_and_executor_sizing() -> None:
     delete_executor.assert_called_once_with(max_workers=4)
     watchdog.return_value.start.assert_called_once_with()
     init_telemetry.assert_called_once_with(active.telemetry, active.logging, verbose=False)
+
+
+POOL_RECYCLE_TIMEOUT_KEY = "database_concurrency.pool_recycle_timeout_ms"
+
+
+def test_pool_recycle_timeout_is_a_restart_key() -> None:
+    from gobby.config.database_concurrency import DatabaseConcurrencyConfig
+    from gobby.config.registry import CONFIG_REGISTRY
+    from gobby.runner_init.config_subscribers import live_consumer_matrix
+
+    assert DatabaseConcurrencyConfig().pool_recycle_timeout_ms == 1000
+    spec = CONFIG_REGISTRY.resolve(POOL_RECYCLE_TIMEOUT_KEY)
+    assert spec.activation is ActivationPolicy.RESTART_REQUIRED
+    assert spec.default == 1000
+    assert POOL_RECYCLE_TIMEOUT_KEY not in {entry.registry_key for entry in live_consumer_matrix()}
+
+
+def test_pool_recycle_timeout_rejects_non_positive_integers() -> None:
+    from pydantic import ValidationError
+
+    from gobby.config.database_concurrency import DatabaseConcurrencyConfig
+
+    for value in (0, -1, True, "auto"):
+        with pytest.raises(ValidationError):
+            DatabaseConcurrencyConfig.model_validate({"pool_recycle_timeout_ms": value})

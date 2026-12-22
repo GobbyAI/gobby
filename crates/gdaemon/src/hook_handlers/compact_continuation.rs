@@ -30,6 +30,7 @@ const DEFAULT_PROMPT: &str = concat!(
     "shows that call as cancelled; do not call `set_handoff` again unless there is new ",
     "context pressure."
 );
+const AGY_PROMPT: &str = "Call `get_handoff()` on `gobby-sessions`.";
 
 /// Construct from the settled session row and trusted source for a confirmed compact.
 #[derive(Clone)]
@@ -81,6 +82,7 @@ pub enum TypedDelivery {
     ConfirmedBeforeAgent,
     SubmittedUnconfirmed,
     NotSent,
+    Deferred,
 }
 
 pub trait Delivery: Send + Sync {
@@ -184,6 +186,33 @@ impl Owner {
         if !target.compact {
             return Ok(Scheduled::NoMarker);
         }
+        let proof = if target.source == SessionSource::Agy {
+            let Some(attempt_id) = attempt_id else {
+                return Ok(Scheduled::NoMarker);
+            };
+            let confirmed = self
+                .pool
+                .transaction(None, async |tx| {
+                    let receipt = tx
+                        .query_opt(
+                            "SELECT 1 FROM session_handoff_deliveries AS delivery
+                         JOIN session_handoffs AS handoff ON handoff.id = delivery.handoff_id
+                         WHERE delivery.attempt_id = $1 AND delivery.boundary_kind = 'compact'
+                           AND handoff.session_id = $2 AND delivery.continuation_session_id = $2",
+                            &[&attempt_id, &target.session_id],
+                        )
+                        .await?;
+                    Ok::<_, TransactionError>(receipt)
+                })
+                .await
+                .map_err(ContinuationError::Storage)?;
+            if confirmed.is_none() {
+                return Ok(Scheduled::NoMarker);
+            }
+            None
+        } else {
+            proof
+        };
         // A staged watcher already holds the receipt. Replaying its boundary
         // could notify a newer waiter on the same terminal.
         if attempt_id.is_none()
@@ -253,13 +282,17 @@ impl Owner {
 
 impl ContinuationJob {
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Effect<()> {
-        let prompt = self
-            .marker
-            .payload
-            .get("prompt")
-            .and_then(Value::as_str)
-            .filter(|prompt| !prompt.trim().is_empty())
-            .unwrap_or(DEFAULT_PROMPT);
+        let is_agy = self.target.source == SessionSource::Agy;
+        let prompt = if is_agy {
+            AGY_PROMPT
+        } else {
+            self.marker
+                .payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .filter(|prompt| !prompt.trim().is_empty())
+                .unwrap_or(DEFAULT_PROMPT)
+        };
         let mut started = false;
         let outcome = tokio::select! {
             biased;
@@ -269,12 +302,15 @@ impl ContinuationJob {
                 self.delivery.submit(&self.target, prompt).await
             } => Some(outcome),
         };
-        if !started {
+        if !started || matches!(outcome, Some(Ok(TypedDelivery::Deferred))) {
             return restore_marker(&self.pool, self.target.scope, &self.marker)
                 .await
                 .map_err(ContinuationError::Storage);
         }
         if matches!(outcome, Some(Ok(TypedDelivery::ConfirmedBeforeAgent))) {
+            return Ok(());
+        }
+        if is_agy && !matches!(outcome, Some(Ok(TypedDelivery::NotSent))) {
             return Ok(());
         }
 

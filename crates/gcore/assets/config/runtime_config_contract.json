@@ -2667,6 +2667,18 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 1000,
+      "description": "Milliseconds a returned pool connection may spend resetting before discard.",
+      "key": "database_concurrency.pool_recycle_timeout_ms",
+      "machineExport": false,
+      "namespace": "database_concurrency",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": 0.5,
       "description": "Minimum entity vector similarity score for graph search (0.0-1.0)",
       "key": "databases.falkordb.graph_min_score",
@@ -4942,6 +4954,18 @@
       "namespace": "rules",
       "secrecy": "none",
       "type": "boolean",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 30.0,
+      "description": "Seconds a managed runtime waits for the daemon's runtime handshake. Runtimes use the default for a value that is not above 0 and at most 300.",
+      "key": "runtime_handshake_timeout_seconds",
+      "machineExport": true,
+      "namespace": "runtime_handshake_timeout_seconds",
+      "secrecy": "none",
+      "type": "number",
       "visibility": "public"
     },
     {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use gobby_agents::activation::{ActivationError, ActivationOutcome};
 use gobby_agents::session_start_activation::{
-    VerifiedSessionStartActivation, reconcile_session_start_activation,
+    VerifiedSessionStartActivation, reconcile_session_start_activation_until,
 };
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 
@@ -29,6 +29,7 @@ impl DefaultAgentActivation for DefinitionAgentActivation {
     fn activate(
         &self,
         start: VerifiedSessionStart,
+        deadline: tokio::time::Instant,
     ) -> BoxFut<'_, Result<SessionStartActivation, ActivationError>> {
         Box::pin(async move {
             let input = VerifiedSessionStartActivation {
@@ -37,7 +38,7 @@ impl DefaultAgentActivation for DefinitionAgentActivation {
                 machine_id: start.machine_id,
                 source: start.source,
             };
-            reconcile_session_start_activation(&self.pool, &self.workspace, input)
+            reconcile_session_start_activation_until(&self.pool, &self.workspace, input, deadline)
                 .await
                 .map(answer)
         })

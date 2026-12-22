@@ -355,6 +355,11 @@ impl Coordinator {
         }
     }
 
+    /// The lease registry this coordinator was built with.
+    pub fn leases(&self) -> &Arc<Registry> {
+        &self.leases
+    }
+
     /// Configure the local machine identity and the runtime for node destinations.
     pub fn with_node_runtime(mut self, local_machine: Uuid, runtime: Arc<dyn Runtime>) -> Self {
         self.node = Some((local_machine, runtime));
