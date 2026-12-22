@@ -348,6 +348,84 @@ async fn recorded_http_worktree_deletes_row_and_git_state() -> Result<()> {
     assert_http_delete(Kind::Worktree, WORKTREE_HTTP).await
 }
 
+async fn seed_index_selector(
+    fixture: &Fixture,
+    machine: Uuid,
+    project: Uuid,
+    root: &Path,
+) -> Result<()> {
+    let connection = fixture.pool.get().await?;
+    connection
+        .execute(
+            "INSERT INTO code_indexed_projects (id) VALUES ($1) ON CONFLICT DO NOTHING",
+            &[&project],
+        )
+        .await?;
+    let root = root.to_str().context("fixture path is UTF-8")?;
+    connection
+        .execute(
+            "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+             VALUES ($1, $2, $3)",
+            &[&machine, &project, &root],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn selector_exists(fixture: &Fixture, machine: Uuid, project: Uuid) -> Result<bool> {
+    let connection = fixture.pool.get().await?;
+    let row = connection
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM code_indexed_project_states
+             WHERE machine_id=$1 AND project_id=$2)",
+            &[&machine, &project],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+#[tokio::test]
+async fn confirmed_worktree_removal_retires_only_its_proved_index_selector() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let root = fixture.checkout.canonicalize()?;
+    let overlay = gobby_core::project::code_index_id_for_canonical_root(&root).parse()?;
+    let ambiguous = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    {
+        let connection = fixture.pool.get().await?;
+        connection
+            .execute(
+                "INSERT INTO machines(id, hostname, owner_user_id) VALUES ($1, 'index-peer', $2)",
+                &[&foreign, &fixture.owner],
+            )
+            .await?;
+    }
+    for (machine, project, path) in [
+        (fixture.machine, overlay, root.as_path()),
+        (fixture.machine, ambiguous, root.as_path()),
+        (fixture.machine, fixture.project, fixture.source.as_path()),
+        (foreign, overlay, Path::new("/foreign/index-peer")),
+    ] {
+        seed_index_selector(&fixture, machine, project, path).await?;
+    }
+
+    let (status, _) = fixture.http_delete().await?;
+    assert_eq!(
+        status, 200,
+        "worktree removal must complete before retirement"
+    );
+    fixture.assert_deleted().await?;
+
+    assert!(
+        !selector_exists(&fixture, fixture.machine, overlay).await?,
+        "confirmed worktree removal left its overlay selector behind"
+    );
+    assert!(selector_exists(&fixture, fixture.machine, ambiguous).await?);
+    assert!(selector_exists(&fixture, fixture.machine, fixture.project).await?);
+    assert!(selector_exists(&fixture, foreign, overlay).await?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn recorded_http_clone_deletes_row_and_local_tree() -> Result<()> {
     assert_http_delete(Kind::Clone, CLONE_HTTP).await
@@ -532,6 +610,9 @@ async fn recorded_mcp_clone_delete_null_force() -> Result<()> {
 #[tokio::test]
 async fn dirty_worktree_refusal_restores_status_and_preserves_content() -> Result<()> {
     let fixture = Fixture::open(Kind::Worktree).await?;
+    let root = fixture.checkout.canonicalize()?;
+    let overlay = gobby_core::project::code_index_id_for_canonical_root(&root).parse()?;
+    seed_index_selector(&fixture, fixture.machine, overlay, &root).await?;
     std::fs::write(
         fixture.checkout.join("tracked.txt"),
         "unfinished local work\n",
@@ -545,6 +626,7 @@ async fn dirty_worktree_refusal_restores_status_and_preserves_content() -> Resul
     );
     assert_eq!(reply["success"], false);
     assert_eq!(fixture.row_status().await?, Some("active".into()));
+    assert!(selector_exists(&fixture, fixture.machine, overlay).await?);
     assert_eq!(
         std::fs::read_to_string(fixture.checkout.join("tracked.txt"))?,
         "unfinished local work\n"

@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gobby_code::node::hub::job_maintenance::ReconcileOutcome;
 use gobby_codeindex::jobs::breaker::{BreakerLimits, BreakerState, Monotonic, SyncCircuitBreaker};
@@ -1031,6 +1031,68 @@ fn fake_gcode(dir: &Path, body: &str) -> PathBuf {
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake gcode");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake gcode");
     path
+}
+
+#[test]
+fn orphan_graph_deadline_retains_authority_and_retries() {
+    let harness = Harness::new();
+    harness.orphans(&[O1]);
+    let binary = fake_gcode(
+        harness.dir.path(),
+        r#"case "$1 $2" in
+'graph clear')
+    dir="${0%/*}"
+    if [ ! -f "$dir/first-deadline" ]; then
+        printf '%s\n' "$GOBBY_GCODE_ORPHAN_GRAPH_DEADLINE_MS" > "$dir/first-deadline"
+        printf '%s\n' '{"success":false,"code":"code_graph_cleanup_deferred"}'
+        exit 0
+    fi
+    ;;
+'vector clear') touch "${0%/*}/vector-cleared" ;;
+*) exit 9 ;;
+esac
+printf '%s\n' '{"success":true}'"#,
+    );
+    let sweep = MaintenanceSweep::new(
+        Arc::clone(&harness.sweep_store) as Arc<dyn SweepStore>,
+        Some(Arc::new(GcodeCliSweepCommands::new(binary))),
+        Arc::new(|| BOTH),
+        Some(Arc::new(|| Ok(Vec::new()))),
+    );
+    let job = MaintenanceJob::new(
+        Arc::clone(&harness.store) as Arc<dyn MaintenanceStore>,
+        Some(Arc::clone(&harness.launch) as Arc<dyn MaintenanceLaunch>),
+        None,
+        Arc::clone(&harness.breaker),
+    )
+    .with_sweep(sweep);
+    let settings = MaintenanceSettings {
+        index_timeout: Duration::from_secs(8),
+        ..settings()
+    };
+    let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let first = job.pass(&ctx(), &settings).expect("deferred pass");
+    let finished = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+
+    assert!(
+        first.sweep.failed.is_empty(),
+        "an expired cooperative slice must be retryable rather than a command failure"
+    );
+    assert!(first.sweep.purged.is_empty());
+    assert_eq!(harness.count(&format!("purge {O1}")), 0);
+    assert!(!harness.dir.path().join("vector-cleared").exists());
+    let deadline: u128 = fs::read_to_string(harness.dir.path().join("first-deadline"))
+        .expect("the graph child ran")
+        .trim()
+        .parse()
+        .expect("the graph child must receive an absolute cutoff in milliseconds");
+    assert!(deadline > started.as_millis());
+    assert!(deadline <= (finished + settings.index_timeout / 2).as_millis());
+
+    let second = job.pass(&ctx(), &settings).expect("retry pass");
+    assert_eq!(second.sweep.purged, [O1]);
+    assert!(harness.dir.path().join("vector-cleared").exists());
+    assert_eq!(harness.count(&format!("purge {O1}")), 1);
 }
 
 /// A fake `gcode` that records its argv and the launch's marker, then runs `then`.
