@@ -587,3 +587,152 @@ mod unchanged {
             => "Usage: gobby tasks doctor [OPTIONS]\nTry 'gobby tasks doctor --help' for help.\n\nError: No such option '--zzzzzz'.\n";
     }
 }
+
+/// Pair 2 (RED 5485): '-' and unknown words at a group, boolean short clusters, and the hooks run
+/// suggestion. Each row fails before the fix. Expected stderr is Python's, from
+/// capture_pair2.jsonl (sha256 5d8f5dfd43371180bf87c7be3040a1fc3918ca67410b1ba29cb3b3bec2aa4839).
+mod pair2 {
+    use super::check;
+
+    rows! {
+        // pair-2 capture line 2
+        dash_cron: ["cron", "-"]
+            => "Usage: gobby cron [OPTIONS] COMMAND [ARGS]...\nTry 'gobby cron --help' for help.\n\nError: No such command '-'.\n";
+        // pair-2 capture line 4
+        dash_mcp_proxy: ["mcp-proxy", "-"]
+            => "Usage: gobby mcp-proxy [OPTIONS] COMMAND [ARGS]...\nTry 'gobby mcp-proxy --help' for help.\n\nError: No such command '-'.\n";
+        // pair-2 capture line 6
+        dash_projects: ["projects", "-"]
+            => "Usage: gobby projects [OPTIONS] COMMAND [ARGS]...\nTry 'gobby projects --help' for help.\n\nError: No such command '-'.\n";
+        // pair-2 capture line 7
+        dash_rules: ["rules", "-"]
+            => "Usage: gobby rules [OPTIONS] COMMAND [ARGS]...\nTry 'gobby rules --help' for help.\n\nError: No such command '-'.\n";
+        // pair-2 capture line 8
+        dash_sessions: ["sessions", "-"]
+            => "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...\nTry 'gobby sessions --help' for help.\n\nError: No such command '-'.\n";
+        // pair-2 capture line 10
+        dash_tasks: ["tasks", "-"]
+            => "Usage: gobby tasks [OPTIONS] COMMAND [ARGS]...\nTry 'gobby tasks --help' for help.\n\nError: No such command '-'.\n";
+        // pair-2 capture line 11
+        unknown_tasks_command: ["tasks", "bogus"]
+            => "Usage: gobby tasks [OPTIONS] COMMAND [ARGS]...\nTry 'gobby tasks --help' for help.\n\nError: No such command 'bogus'.\n";
+        // gclient contract, no capture: `close` is a real Python tasks subcommand
+        // (src/gobby/cli/tasks/crud.py:276) that gclient does not port. A ref is present,
+        // so the refusal is about the command, not a missing argument.
+        unported_tasks_command: ["tasks", "close", "1"]
+            => "Usage: gobby tasks [OPTIONS] COMMAND [ARGS]...\nTry 'gobby tasks --help' for help.\n\nError: Command 'close' is not available in gclient.\n";
+        // pair-2 capture line 13
+        cluster_tasks_search_unknown: ["tasks", "search", "-az", "query"]
+            => "Usage: gobby tasks search [OPTIONS] QUERY\nTry 'gobby tasks search --help' for help.\n\nError: No such option '-z'.\n";
+        // pair-2 capture line 14
+        cluster_tasks_search_valued: ["tasks", "search", "-at"]
+            => "Error: Option '-t' requires an argument.\n";
+        // pair-2 capture line 15
+        cluster_tasks_search_limit: ["tasks", "search", "-an"]
+            => "Error: Option '-n' requires an argument.\n";
+        // pair-2 capture line 16
+        cluster_tasks_diff_unknown: ["tasks", "diff", "-ux", "task"]
+            => "Usage: gobby tasks diff [OPTIONS] TASK\nTry 'gobby tasks diff --help' for help.\n\nError: No such option '-x'.\n";
+        // pair-2 capture line 17
+        suggest_hooks_run: ["hooks", "run", "--dry-ru"]
+            => "Usage: gobby hooks run [OPTIONS] {pre-commit|pre-push|pre-merge}\nTry 'gobby hooks run --help' for help.\n\nError: No such option '--dry-ru'. Did you mean '--dry-run'?\n";
+    }
+}
+
+/// Pair 2 rows whose group already answers Click's no-such-command: they must stay
+/// byte-identical across the fix.
+mod pair2_unchanged {
+    use super::check;
+
+    rows! {
+        // pair-2 capture line 1
+        dash_comms: ["comms", "-"]
+            => "Usage: gobby comms [OPTIONS] COMMAND [ARGS]...\nTry 'gobby comms --help' for help.\n\nError: No such command '-'.\n";
+        // pair-2 capture line 3
+        dash_hooks: ["hooks", "-"]
+            => "Usage: gobby hooks [OPTIONS] COMMAND [ARGS]...\nTry 'gobby hooks --help' for help.\n\nError: No such command '-'.\n";
+        // pair-2 capture line 5
+        dash_memory: ["memory", "-"]
+            => "Usage: gobby memory [OPTIONS] COMMAND [ARGS]...\nTry 'gobby memory --help' for help.\n\nError: No such command '-'.\n";
+        // pair-2 capture line 9
+        dash_skills: ["skills", "-"]
+            => "Usage: gobby skills [OPTIONS] COMMAND [ARGS]...\nTry 'gobby skills --help' for help.\n\nError: No such command '-'.\n";
+    }
+}
+
+/// `tasks search -at bug q` is `-a` then `-t bug`, as Click declares them
+/// (src/gobby/cli/tasks/search.py:15-20 `--type/-t`, :32-37 `--all-projects/-a`, :14 QUERY).
+/// Before the fix gclient refuses the cluster with "Option '-a' does not take a value."
+/// (tasks_search.rs:102) and sends nothing. The cwd resolves a project, so only a parsed `-a`
+/// turns the request into an all-projects search.
+#[tokio::test]
+async fn cluster_tasks_search_flag_then_value() {
+    // Click defaults: --limit 20, --min-score 0.0 (search.py:39-49); -a sends no project.
+    search_in_project(
+        &["search", "-at", "bug", "q"],
+        serde_json::json!({
+            "query": "q",
+            "task_type": "bug",
+            "limit": 20,
+            "min_score": 0.0,
+            "all_projects": true,
+        }),
+    )
+    .await;
+}
+
+/// Control for the row above: without `-a` the same cwd sends its project, so the fixture
+/// resolves and the row above observes `-a`.
+#[tokio::test]
+async fn search_without_all_projects_sends_the_project() {
+    search_in_project(
+        &["search", "-t", "bug", "q"],
+        serde_json::json!({
+            "query": "q",
+            "task_type": "bug",
+            "limit": 20,
+            "min_score": 0.0,
+            "project": SEARCH_PROJECT,
+        }),
+    )
+    .await;
+}
+
+const SEARCH_PROJECT: &str = "77ca7f5b-46b1-4ce0-ac98-e3d97afa022c";
+
+/// Runs `tasks <arguments>` in a cwd whose `.gobby/project.json` names `SEARCH_PROJECT`, and
+/// checks that exactly one search request with `body` went out and the command succeeded.
+async fn search_in_project(arguments: &[&str], body: serde_json::Value) {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "POST",
+        "/api/mcp/gobby-tasks/tools/search_tasks",
+        200,
+        serde_json::json!({"success": true, "result": {"tasks": [], "count": 0, "query": "q"}}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = tempfile::tempdir().expect("isolated working directory");
+    let marker = cwd.path().join(".gobby");
+    std::fs::create_dir(&marker).expect("project marker directory");
+    std::fs::write(
+        marker.join("project.json"),
+        serde_json::json!({"id": SEARCH_PROJECT}).to_string(),
+    )
+    .expect("project marker");
+    let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+    let output = tasks::run_recorded(&arguments, cwd.path(), &client).await;
+    let requests = daemon.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "expected one search request; stderr {:?}",
+        output.stderr
+    );
+    let request = &requests[0];
+    assert_eq!(
+        (request.method.as_str(), request.target.as_str()),
+        ("POST", "/api/mcp/gobby-tasks/tools/search_tasks"),
+    );
+    assert_eq!(request.body, Some(body));
+    assert_eq!(output.exit, 0, "stderr {:?}", output.stderr);
+}
