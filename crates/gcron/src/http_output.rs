@@ -263,6 +263,7 @@ async fn read_file(
     + 'static,
 ) -> Result<Chunk, OutputError> {
     let span = spec.span(total)?;
+    OutputFiles::require_receipt_support().map_err(|_| unavailable())?;
     let (reply, result) = oneshot::channel();
     tokio::task::spawn_blocking(move || {
         if reply.is_closed() {

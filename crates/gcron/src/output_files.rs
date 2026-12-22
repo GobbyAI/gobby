@@ -1,18 +1,21 @@
+#[cfg(unix)]
 use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-use gobby_core::files_home::{
-    Cancel, Durability, FilesHome, FilesHomeError, Identity, RelPath, Unlinked,
-};
+#[cfg(unix)]
+use gobby_core::files_home::{Cancel, Durability};
+use gobby_core::files_home::{FilesHome, FilesHomeError, Identity, RelPath, Unlinked};
 use uuid::Uuid;
 
 mod recovery;
 
 pub(crate) use recovery::{InterruptedCapture, collect_receipts, remove_receipts};
 
+#[cfg(unix)]
 const HALF_OUTPUT: usize = 524_288;
+#[cfg(unix)]
 pub(crate) const INLINE_OUTPUT: usize = 2 * HALF_OUTPUT;
 
 #[cfg(unix)]
@@ -39,6 +42,7 @@ pub struct CaptureFacts {
     pub bytes_seen: u64,
     pub truncated: bool,
     pub input_error: Option<io::Error>,
+    #[cfg(unix)]
     pub(crate) decoded_chars: u64,
 }
 
@@ -52,9 +56,19 @@ impl OutputFiles {
 
     /// Hold the private output root before any action can open or publish a file.
     pub fn hold(root: &Path) -> Result<Self, FilesHomeError> {
+        Self::require_receipt_support()?;
         FilesHome::hold(root).map(Self::new)
     }
 
+    pub(crate) fn require_receipt_support() -> Result<(), FilesHomeError> {
+        if cfg!(unix) {
+            Ok(())
+        } else {
+            Err(FilesHomeError::Unsupported)
+        }
+    }
+
+    #[cfg(unix)]
     pub fn capture(
         &self,
         run_id: Uuid,
@@ -98,6 +112,15 @@ impl OutputFiles {
         })
     }
 
+    #[cfg(not(unix))]
+    pub fn capture(
+        &self,
+        _run_id: Uuid,
+        _source: impl Read,
+    ) -> Result<CapturedOutput, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
     #[cfg(unix)]
     pub(crate) fn open_capture(
         &self,
@@ -139,6 +162,7 @@ impl OutputFiles {
     }
 
     pub fn unlink_if(&self, run_id: Uuid, expected: Identity) -> Result<Unlinked, FilesHomeError> {
+        Self::require_receipt_support()?;
         self.0.unlink_if(&output_path(run_id)?, expected)
     }
 }
@@ -147,6 +171,7 @@ fn output_path(run_id: Uuid) -> Result<RelPath, FilesHomeError> {
     RelPath::new(&format!("cron/{run_id}/output.raw"))
 }
 
+#[cfg(unix)]
 struct CaptureReader<R> {
     source: R,
     inline: InlineOutput,
@@ -154,6 +179,7 @@ struct CaptureReader<R> {
     input_error: Option<io::Error>,
 }
 
+#[cfg(unix)]
 impl<R: Read> Read for CaptureReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self.source.read(buffer) {
@@ -178,6 +204,7 @@ impl<R: Read> Read for CaptureReader<R> {
     }
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct InlineOutput {
     text: String,
@@ -187,6 +214,7 @@ struct InlineOutput {
     decoded_chars: u64,
 }
 
+#[cfg(unix)]
 impl InlineOutput {
     fn push_bytes(&mut self, mut bytes: &[u8]) {
         if self.carried != 0 {
@@ -301,6 +329,7 @@ impl InlineOutput {
     }
 }
 
+#[cfg(unix)]
 fn push_tail(tail: &mut VecDeque<u8>, text: &str) {
     if text.len() >= HALF_OUTPUT {
         tail.clear();
@@ -319,6 +348,7 @@ fn push_tail(tail: &mut VecDeque<u8>, text: &str) {
     }
 }
 
+#[cfg(unix)]
 fn floor_char_boundary(text: &str, index: usize) -> usize {
     (0..=index)
         .rev()
