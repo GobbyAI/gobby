@@ -55,10 +55,10 @@ use gobby_comms::attachments::{
 };
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::store::{self, StoreError};
-use gobby_core::mcp::{ToolContext, ToolRegistry};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Notify};
 use uuid::Uuid;
 
 const CHANNEL_ID: Uuid = Uuid::from_u128(0x33333333_3333_4333_8333_333333333333);
@@ -122,6 +122,26 @@ struct World {
     transcript_sizes: HashMap<String, u64>,
     calls: Vec<Call>,
     fail_target_writes: bool,
+    fail_cancels: bool,
+    /// Holds each target write after it has landed (a detached store writer that has
+    /// committed while its caller still waits on it).
+    target_gate: Option<Arc<Gate>>,
+    /// Holds each cancel before it runs.
+    cancel_gate: Option<Arc<Gate>>,
+}
+
+/// A point a fake call announces on `entered`, then waits at until `release`.
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    release: Notify,
+}
+
+async fn pass(gate: Option<Arc<Gate>>) {
+    if let Some(gate) = gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
 }
 
 struct Fake {
@@ -224,28 +244,38 @@ impl BindingComms for Fake {
         session_id: Option<Uuid>,
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let mut guard = lock(&self.world);
-            let world = &mut *guard;
-            world.calls.push(Call::SetTarget {
-                channel_id,
-                conversation_id: conversation_id.to_owned(),
-                session_id,
-            });
-            if world.fail_target_writes {
-                return Err(StoreError::Direction);
-            }
-            for channel in world.stored.iter_mut().chain(world.active.iter_mut()) {
-                if channel.id == channel_id {
-                    apply_target(channel, conversation_id, session_id);
+            let gate = {
+                let mut guard = lock(&self.world);
+                let world = &mut *guard;
+                world.calls.push(Call::SetTarget {
+                    channel_id,
+                    conversation_id: conversation_id.to_owned(),
+                    session_id,
+                });
+                if world.fail_target_writes {
+                    return Err(StoreError::Direction);
                 }
-            }
+                for channel in world.stored.iter_mut().chain(world.active.iter_mut()) {
+                    if channel.id == channel_id {
+                        apply_target(channel, conversation_id, session_id);
+                    }
+                }
+                world.target_gate.clone()
+            };
+            pass(gate).await;
             Ok(())
         })
     }
 
     fn cancel_transcript_messages(&self, session_id: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
         Box::pin(async move {
-            lock(&self.world).calls.push(Call::Cancel(session_id));
+            let gate = lock(&self.world).cancel_gate.clone();
+            pass(gate).await;
+            let mut world = lock(&self.world);
+            world.calls.push(Call::Cancel(session_id));
+            if world.fail_cancels {
+                return Err(StoreError::Direction);
+            }
             Ok(())
         })
     }
@@ -1183,6 +1213,203 @@ async fn attach_requires_an_active_telegram_channel() {
 }
 
 #[tokio::test]
+async fn cancel_failure_after_the_stored_target_keeps_the_attachment() {
+    let harness = Harness::new(telegram_channel());
+    harness.add_session(BindingSession {
+        transcript_path: Some(TRANSCRIPT.to_owned()),
+        ..session(HOLDER, PROJECT_ID)
+    });
+    harness
+        .world()
+        .transcript_sizes
+        .insert(TRANSCRIPT.to_owned(), 1234);
+    harness.world().fail_cancels = true;
+
+    // The stored target is the commit point: a later cancel failure cannot undo it.
+    let managed = harness
+        .bindings
+        .attach_conversation(CHANNEL, "dm:42", HOLDER)
+        .await;
+    assert!(
+        managed.is_ok(),
+        "managed attach after its commit: {managed:?}"
+    );
+    assert_eq!(harness.live("dm:42").await, Some(HOLDER));
+    assert_eq!(
+        harness.stored_targets(),
+        json!({"dm:42": HOLDER.to_string()})
+    );
+    assert_eq!(harness.bindings.attachment_mirror_offset(HOLDER), 1234);
+    assert_eq!(
+        harness.calls(),
+        vec![set_target("dm:42", Some(HOLDER)), Call::Cancel(HOLDER)]
+    );
+
+    // An unmanaged attach writes nothing durable, so its cancel failure still refuses.
+    harness.add_session(session(OTHER, PROJECT_ID));
+    let unmanaged = harness
+        .bindings
+        .attach_conversation(CHANNEL, "group:7", OTHER)
+        .await;
+    assert!(
+        matches!(unmanaged, Err(BindingError::Store(_))),
+        "{unmanaged:?}"
+    );
+    assert_eq!(harness.bindings.raw_holder(CHANNEL_ID, "group:7"), None);
+    assert_eq!(
+        raw_keys(&harness.bindings),
+        BTreeSet::from([("dm:42".to_owned(), HOLDER, true)])
+    );
+
+    // A switch is published at its commit, so neither cancel failure refuses it.
+    harness.add_session(session(LANE, PROJECT_ID));
+    let switched = harness
+        .bindings
+        .switch_conversation(CHANNEL, "dm:42", LANE)
+        .await;
+    assert!(
+        switched.is_ok(),
+        "managed switch after its commit: {switched:?}"
+    );
+    assert_eq!(harness.live("dm:42").await, Some(LANE));
+    assert_eq!(harness.stored_targets(), json!({"dm:42": LANE.to_string()}));
+    let calls = harness.calls();
+    assert!(
+        calls.ends_with(&[
+            set_target("dm:42", Some(LANE)),
+            Call::Cancel(LANE),
+            Call::Cancel(HOLDER),
+        ]),
+        "{calls:?}"
+    );
+}
+
+/// A guard, green before and after the fix: a clear whose durable write fails keeps the
+/// binding where it was, managed flag and listing position included.
+#[tokio::test]
+async fn failed_clear_write_puts_the_binding_back() {
+    let harness = Harness::new(telegram_channel());
+    harness.add_session(session(HOLDER, PROJECT_ID));
+    harness.add_session(session(OTHER, PROJECT_ID));
+    for (conversation_id, holder) in [("dm:42", HOLDER), ("group:7", OTHER)] {
+        let attached = harness
+            .bindings
+            .attach_conversation(CHANNEL, conversation_id, holder)
+            .await;
+        assert!(attached.is_ok(), "{conversation_id}: {attached:?}");
+    }
+    harness.world().fail_target_writes = true;
+
+    let detached = harness
+        .bindings
+        .detach_conversation(CHANNEL, "dm:42", HOLDER)
+        .await;
+    assert!(
+        matches!(detached, Err(BindingError::Store(_))),
+        "{detached:?}"
+    );
+    assert_eq!(harness.live("dm:42").await, Some(HOLDER));
+    assert_eq!(
+        harness.stored_targets(),
+        json!({"dm:42": HOLDER.to_string()})
+    );
+    let order: Vec<_> = harness
+        .bindings
+        .raw_bindings()
+        .into_iter()
+        .map(|binding| (binding.conversation_id, binding.session_id, binding.managed))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("dm:42".to_owned(), HOLDER, true),
+            ("group:7".to_owned(), OTHER, false)
+        ]
+    );
+}
+
+/// How long a dropped attach's owner gets to finish once its gate opens.
+const WAIT: Duration = Duration::from_secs(5);
+
+/// A managed `dm:42` attach by HOLDER, with a recorded transcript length, held at `gate`.
+fn gated_attach(gate: &Arc<Gate>, at_cancel: bool) -> Harness {
+    let harness = Harness::new(telegram_channel());
+    harness.add_session(BindingSession {
+        transcript_path: Some(TRANSCRIPT.to_owned()),
+        ..session(HOLDER, PROJECT_ID)
+    });
+    let mut world = harness.world();
+    world.transcript_sizes.insert(TRANSCRIPT.to_owned(), 1234);
+    let slot = if at_cancel {
+        &mut world.cancel_gate
+    } else {
+        &mut world.target_gate
+    };
+    *slot = Some(Arc::clone(gate));
+    drop(world);
+    harness
+}
+
+/// Drops the attach once it waits at `gate`, opens the gate, then gives whatever owns the
+/// rest of the commit up to WAIT to finish. Every observable must then agree.
+async fn drop_at_gate_then_check(harness: &Harness, gate: &Gate) {
+    let attach = harness
+        .bindings
+        .attach_conversation(CHANNEL, "dm:42", HOLDER);
+    tokio::select! {
+        biased;
+        result = attach => panic!("the attach finished past its gate: {result:?}"),
+        () = gate.entered.notified() => {}
+    }
+    gate.release.notify_one();
+    let settled = tokio::time::timeout(WAIT, async {
+        while harness.live("dm:42").await != Some(HOLDER)
+            || !harness.calls().contains(&Call::Cancel(HOLDER))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    assert_eq!(
+        harness.live("dm:42").await,
+        Some(HOLDER),
+        "the stored target landed, so the dropped attach's holder must too ({settled:?})"
+    );
+    assert_eq!(
+        harness.stored_targets(),
+        json!({"dm:42": HOLDER.to_string()})
+    );
+    assert_eq!(
+        raw_keys(&harness.bindings),
+        BTreeSet::from([("dm:42".to_owned(), HOLDER, true)])
+    );
+    assert_eq!(harness.bindings.attachment_mirror_offset(HOLDER), 1234);
+    assert_eq!(
+        harness.calls(),
+        vec![set_target("dm:42", Some(HOLDER)), Call::Cancel(HOLDER)]
+    );
+}
+
+/// A caller dropped while its committed target write is still being awaited: the holder,
+/// managed flag and offset still publish, and the cleanup cancel still runs.
+#[tokio::test]
+async fn dropped_attach_during_its_target_write_still_publishes() {
+    let gate = Arc::new(Gate::default());
+    let harness = gated_attach(&gate, false);
+    drop_at_gate_then_check(&harness, &gate).await;
+}
+
+/// A caller dropped during the cleanup cancel after its target committed: the holder,
+/// managed flag and offset are already published, and the cancel still completes.
+#[tokio::test]
+async fn dropped_attach_during_its_cancel_still_publishes() {
+    let gate = Arc::new(Gate::default());
+    let harness = gated_attach(&gate, true);
+    drop_at_gate_then_check(&harness, &gate).await;
+}
+
+#[tokio::test]
 async fn new_holder_records_mirror_offset_and_cancels_once() {
     let harness = Harness::new(telegram_channel());
     harness.add_session(BindingSession {
@@ -1259,9 +1486,15 @@ fn registry(harness: &Harness) -> ToolRegistry {
     .expect("the binding tools register")
 }
 
-fn caller(session_id: Option<&str>) -> ToolContext {
+fn caller(session_id: Option<&str>, project: Uuid) -> ToolContext {
     ToolContext {
         session_id: session_id.map(str::to_owned),
+        project_id: session_id.map(|_| project.to_string()),
+        caller: session_id.map(|session| ToolCaller::Session {
+            session_id: session.to_owned(),
+            user_id: Some("attachment-fixture-owner".to_owned()),
+            project_id: project.to_string(),
+        }),
         ..ToolContext::default()
     }
 }
@@ -1339,7 +1572,7 @@ async fn descriptors_and_recorded_empty_list_match_python() {
     let answer = call(
         &registry,
         "list_conversation_attachments",
-        caller(None),
+        caller(None, PROJECT_ID),
         list["invocation"]["arguments"].clone(),
     )
     .await;
@@ -1358,7 +1591,7 @@ async fn calls_without_session_context_answer_the_recorded_refusal() {
         let answer = call(
             &registry,
             tool,
-            caller(None),
+            caller(None, PROJECT_ID),
             case["invocation"]["arguments"].clone(),
         )
         .await;
@@ -1383,7 +1616,7 @@ async fn attach_and_detach_use_caller_session() {
     let attached = call(
         &registry,
         "attach_conversation",
-        caller(Some(&holder)),
+        caller(Some(&holder), PROJECT_ID),
         arguments.clone(),
     )
     .await;
@@ -1399,7 +1632,7 @@ async fn attach_and_detach_use_caller_session() {
     let listed = call(
         &registry,
         "list_conversation_attachments",
-        caller(None),
+        caller(Some(&holder), PROJECT_ID),
         json!({}),
     )
     .await;
@@ -1409,11 +1642,21 @@ async fn attach_and_detach_use_caller_session() {
             {"channel": CHANNEL, "conversation_id": "dm:42", "session_id": holder},
         ]})
     );
+    assert_eq!(
+        call(
+            &registry,
+            "list_conversation_attachments",
+            caller(None, PROJECT_ID),
+            json!({}),
+        )
+        .await,
+        json!({"attachments": []})
+    );
 
     let detached = call(
         &registry,
         "detach_conversation",
-        caller(Some(&holder)),
+        caller(Some(&holder), PROJECT_ID),
         arguments,
     )
     .await;
@@ -1433,7 +1676,7 @@ async fn tool_refusals_carry_python_text() {
     let foreign = call(
         &registry,
         "attach_conversation",
-        caller(Some(&holder)),
+        caller(Some(&holder), FOREIGN_PROJECT_ID),
         arguments.clone(),
     )
     .await;
@@ -1447,7 +1690,7 @@ async fn tool_refusals_carry_python_text() {
     let not_attached = call(
         &registry,
         "detach_conversation",
-        caller(Some(&holder)),
+        caller(Some(&holder), FOREIGN_PROJECT_ID),
         arguments.clone(),
     )
     .await;
@@ -1458,7 +1701,7 @@ async fn tool_refusals_carry_python_text() {
     let not_a_session = call(
         &registry,
         "attach_conversation",
-        caller(Some("not-a-session-uuid")),
+        caller(Some("not-a-session-uuid"), FOREIGN_PROJECT_ID),
         arguments,
     )
     .await;
@@ -1605,7 +1848,7 @@ async fn tool_store_failure_answers_fixed_text() {
     let answer = call(
         &registry,
         "attach_conversation",
-        caller(Some(&holder)),
+        caller(Some(&holder), PROJECT_ID),
         json!({"channel": CHANNEL, "conversation_id": "dm:42"}),
     )
     .await;

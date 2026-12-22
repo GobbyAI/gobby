@@ -2527,3 +2527,317 @@ async fn deactivation_overtakes_a_blocked_startup() -> Result<()> {
     runtime.stop().await;
     Ok(())
 }
+
+/// Refuses every connect as a platform outage, so the activation schedules its retry.
+struct TransientConnect;
+
+impl ChannelAdapter for TransientConnect {
+    fn supports_webhooks(&self) -> bool {
+        false
+    }
+
+    fn supports_polling(&self) -> bool {
+        true
+    }
+
+    fn connect<'a>(&'a self, _: &'a ChannelConfig, _: &'a dyn SecretLookup) -> AdapterCall<'a, ()> {
+        Box::pin(async {
+            Err(gobby_comms::adapter::AdapterError::Transient(
+                "fixture outage".into(),
+            ))
+        })
+    }
+
+    fn disconnect(&self) -> AdapterCall<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn inbound<'a>(&'a self, _: InboundDelivery<'a>) -> AdapterCall<'a, Vec<InboundMessage>> {
+        panic!("a refused connect is never polled")
+    }
+
+    fn acknowledge<'a>(&'a self, _: &'a [InboundMessage]) -> AdapterCall<'a, ()> {
+        panic!("a refused connect is never polled")
+    }
+
+    fn outbound<'a>(&'a self, _: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
+        panic!("a refused connect sends nothing")
+    }
+
+    fn send_attachment<'a>(
+        &'a self,
+        _: &'a OutboundMessage,
+        _: &'a OutboundAttachment,
+        _: &'a Path,
+    ) -> AdapterCall<'a, Option<String>> {
+        panic!("a refused connect sends nothing")
+    }
+
+    fn fetch_attachment<'a>(
+        &'a self,
+        _: &'a InboundAttachment,
+        _: &'a Path,
+        _: u64,
+    ) -> AdapterCall<'a, FetchedAttachment> {
+        panic!("a refused connect receives nothing")
+    }
+}
+
+#[tokio::test]
+async fn retry_deactivation_overtakes_a_blocked_reconcile() -> Result<()> {
+    let (retried, mut lifecycle) = lifecycle_probe();
+    let refused: Arc<dyn ChannelAdapter> = Arc::new(TransientConnect);
+    let rig = Rig::new([refused, retried], None, Map::new()).await?;
+    rig.activation
+        .operator_io()
+        .expect("operator retried startup port is composed");
+    let runtime = rig.activation.runtime();
+    let channel = ended_target_channel(&rig, "a3-retry-deactivated").await?;
+    let mut locker = rig.pool.get().await?;
+    let locker_pid = backend_pid(&locker).await?;
+    let tx = locker.transaction().await?;
+    tx.query_one(HOLD_CHANNEL_ROW, &[&channel.id]).await?;
+
+    assert!(
+        !runtime.activate_or_retry(&channel).await,
+        "a transient connect failure must leave the channel to its retry"
+    );
+    // The retry first waits out the policy's base delay; each probe gives up after WAIT.
+    tokio::time::timeout(
+        gobby_comms::runtime::RetryPolicy::default().base + WAIT,
+        async { while wait_until_blocks(&rig, locker_pid).await.is_err() {} },
+    )
+    .await
+    .context("the retry's reconcile waits for the held channel row")?;
+    assert_published_unpolled(runtime, &channel).await?;
+    tokio::time::timeout(WAIT, runtime.deactivate(&channel.name, Some(&channel)))
+        .await
+        .context("deactivate while the retry's reconcile is blocked")?;
+    assert!(
+        runtime.active_channel(&channel.name).is_none(),
+        "the deactivated channel must not stay active"
+    );
+    tx.commit().await?;
+    assert_eq!(
+        released(&mut lifecycle).await?,
+        (0, 1),
+        "an overtaken retry must disconnect its adapter once and never poll it"
+    );
+    assert_eq!(
+        runtime.retry_status(&channel.name)["retry_pending"],
+        json!(false),
+        "the deactivated channel must keep no retry"
+    );
+    runtime.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconnect_after_approval_refuses_the_old_press() -> Result<()> {
+    const INSERT_GATE: i64 = 5350;
+    let loopback = TelegramLoopback::new().await?;
+    let root = loopback.root.clone();
+    let rig = Rig::with_operator_inputs(
+        [],
+        loopback.config(),
+        OperatorIoInputs {
+            stt_engine: None,
+            transcript_roots: Vec::new(),
+            telegram_adapter: Some(Arc::new(move |writer| {
+                TelegramAdapter::with_api_root(&root, writer)
+            })),
+        },
+    )
+    .await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator menu reconnect port is composed");
+    let runtime = rig.activation.runtime();
+    let project = rig.project().await?;
+    let successor = rig.session(project, "active", "codex", None).await?;
+    let channel = telegram_channel("a3-menu-reconnected", project);
+    rig.seed_channel(&channel).await?;
+    operator
+        .start_channel(&channel)
+        .await
+        .map_err(sink_failure)?;
+    let tools = binding_registry(operator)?;
+    let displaced = Arc::downgrade(
+        &runtime
+            .active_channel(&channel.name)
+            .context("first adapter active")?
+            .adapter,
+    );
+
+    // The same insert gate as the replaced-channel row: the press is approved, then waits
+    // at its first channel access after the check while the channel reconnects.
+    fixture_schema_change(
+        &rig,
+        format!(
+            "CREATE FUNCTION a3_hold_inbound() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock({INSERT_GATE}); RETURN NULL; END $$; \
+             CREATE TRIGGER a3_hold_inbound AFTER INSERT ON comms_messages \
+             FOR EACH ROW WHEN (NEW.direction = 'inbound') EXECUTE FUNCTION a3_hold_inbound()"
+        ),
+    )
+    .await?;
+    let gate = rig.pool.get().await?;
+    let gate_pid = backend_pid(&gate).await?;
+    gate.execute("SELECT pg_advisory_lock($1)", &[&INSERT_GATE])
+        .await?;
+
+    let payload = json!({"op": "set", "channel_id": channel.id, "session_id": successor});
+    let mut locker = rig.pool.get().await?;
+    let locker_pid = backend_pid(&locker).await?;
+    let press = press_agent_menu(&rig, &channel, &loopback, Some("agent_target"), payload);
+    tokio::pin!(press);
+    let reconnect = async {
+        wait_until_blocks(&rig, gate_pid).await?;
+        let tx = locker.transaction().await?;
+        tokio::try_join!(
+            async {
+                tx.batch_execute("LOCK TABLE comms_channels IN ACCESS EXCLUSIVE MODE")
+                    .await?;
+                Ok::<(), anyhow::Error>(())
+            },
+            async {
+                let queued = "SELECT cardinality(pg_blocking_pids($1)) > 0";
+                wait_for_lock_state(&rig, queued, locker_pid).await?;
+                gate.execute("SELECT pg_advisory_unlock($1)", &[&INSERT_GATE])
+                    .await?;
+                Ok(())
+            },
+        )?;
+        wait_until_blocks(&rig, locker_pid).await?;
+        tokio::time::timeout(WAIT, runtime.activate(&channel))
+            .await
+            .context("reconnect the same channel")??;
+        Ok::<_, anyhow::Error>(tx)
+    };
+    let tx = tokio::select! {
+        tx = reconnect => tx?,
+        pressed = &mut press => {
+            panic!("the menu press finished before the reconnect: {pressed:?}")
+        }
+    };
+    tx.commit().await?;
+    drop(
+        tokio::time::timeout(WAIT, press)
+            .await
+            .context("finish the displaced press")?,
+    );
+
+    assert_eq!(
+        rig.config(&channel).await?,
+        Value::Object(channel.config_json.clone()),
+        "the reconnected channel must not receive the displaced selection"
+    );
+    let active = runtime
+        .active_channel(&channel.name)
+        .context("reconnected channel active")?;
+    assert_eq!(active.config.id, channel.id);
+    assert!(
+        !std::ptr::addr_eq(displaced.as_ptr(), Arc::as_ptr(&active.adapter)),
+        "the reconnect must publish a new adapter"
+    );
+    assert_eq!(
+        active.config.config_json["telegram_agent_targets"],
+        json!({})
+    );
+    drop(active);
+    let listed = tools
+        .call(
+            "gobby-communications",
+            "list_conversation_attachments",
+            binding_context(&rig, project, successor),
+            json!({}),
+        )
+        .await?;
+    assert_eq!(listed["attachments"], json!([]), "{listed}");
+    runtime.stop().await;
+    Ok(())
+}
+
+/// The raw holder and its managed flag are not visible from gdaemon. A holder left behind
+/// would come back live when its session resumes, and would refuse another session's
+/// attach, so both are asserted after the resume.
+#[tokio::test]
+async fn committed_reconcile_after_a_dropped_startup_leaves_no_binding() -> Result<()> {
+    let [dropped, restarted] = [lifecycle_probe().0, lifecycle_probe().0];
+    let rig = Rig::new([dropped, restarted], None, Map::new()).await?;
+    let operator = rig
+        .activation
+        .operator_io()
+        .expect("operator committed reconcile port is composed");
+    let runtime = rig.activation.runtime();
+    let channel = ended_target_channel(&rig, "a3-startup-committed").await?;
+    let conversation = format!("dm:{CHAT}");
+    let ended: Uuid = serde_json::from_value(
+        channel.config_json["telegram_agent_targets"][&conversation].clone(),
+    )?;
+    let project: Uuid = serde_json::from_value(channel.config_json["operator_project_id"].clone())?;
+    let mut locker = rig.pool.get().await?;
+    let locker_pid = backend_pid(&locker).await?;
+    let tx = locker.transaction().await?;
+    tx.query_one(HOLD_CHANNEL_ROW, &[&channel.id]).await?;
+
+    let mut start = operator.start_channel(&channel);
+    block_startup(&rig, &mut start, locker_pid).await?;
+    assert_published_unpolled(runtime, &channel).await?;
+    drop(start);
+    tx.commit().await?;
+    tokio::time::timeout(WAIT, async {
+        while rig.config(&channel).await?["telegram_agent_targets"] != json!({}) {
+            tokio::task::yield_now().await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("the dropped startup's reconcile commits")??;
+
+    let stored = store::channel_by_name(&rig.pool, &channel.name)
+        .await?
+        .context("stored channel")?;
+    tokio::time::timeout(WAIT, operator.start_channel(&stored))
+        .await
+        .context("start the channel again")?
+        .map_err(sink_failure)?;
+    let tools = binding_registry(operator)?;
+    let list = |session| {
+        tools.call(
+            "gobby-communications",
+            "list_conversation_attachments",
+            binding_context(&rig, project, session),
+            json!({}),
+        )
+    };
+    let listed = list(ended).await?;
+    assert_eq!(listed["attachments"], json!([]), "{listed}");
+    assert_eq!(
+        rig.config(&channel).await?["telegram_agent_targets"],
+        json!({})
+    );
+
+    rig.set_status(ended, "active").await?;
+    let listed = list(ended).await?;
+    assert_eq!(
+        listed["attachments"],
+        json!([]),
+        "a resumed session must not get back a binding its reconcile cleared: {listed}"
+    );
+    let other = rig.session(project, "active", "codex", None).await?;
+    bind_session(
+        &tools,
+        binding_context(&rig, project, other),
+        &channel,
+        other,
+    )
+    .await?;
+    assert_eq!(
+        rig.config(&channel).await?["telegram_agent_targets"],
+        json!({conversation: other})
+    );
+    runtime.stop().await;
+    Ok(())
+}
