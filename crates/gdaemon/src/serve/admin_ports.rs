@@ -8,8 +8,10 @@ use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
+#[cfg(unix)]
+use crate::admin_lifecycle::bindings::WorkerProtectedRuns;
 use crate::admin_lifecycle::bindings::{
-    WorkerManagedActivation, WorkerProtectedRuns, WorkerStartProof, mailbox_notices,
+    WorkerManagedActivation, WorkerStartProof, mailbox_notices,
 };
 use crate::admin_lifecycle::blockers::PgBlockerCounts;
 use crate::admin_lifecycle::handlers::RestartGate;
@@ -19,7 +21,9 @@ use crate::admin_lifecycle::native_activation::{
 };
 use crate::admin_lifecycle::ports::{AdminLifecyclePorts, StartProofPort};
 use crate::front_door::admission::agent::HubAgentAuthority;
-use crate::lifecycle::backend::{BackNotices, BackendSupervisor};
+#[cfg(unix)]
+use crate::lifecycle::backend::BackNotices;
+use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::start_proof::RustStartProof;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -54,15 +58,16 @@ pub(super) fn wire(
         pool,
     );
     match ports {
-        Some((ports, machine_id)) => (
-            supervisor
-                .with_notices(Arc::clone(&ports.notices))
-                .with_back_notices(BackNotices::Mailbox {
-                    pool: Arc::clone(pool),
-                    machine_id,
-                }),
-            Some(ports),
-        ),
+        Some((ports, _machine_id)) => {
+            let supervisor = supervisor.with_notices(Arc::clone(&ports.notices));
+            #[cfg(unix)]
+            let supervisor = supervisor.with_back_notices(BackNotices::Mailbox {
+                pool: Arc::clone(pool),
+                machine_id: _machine_id,
+            });
+            (supervisor, Some(ports))
+        }
+        #[cfg(unix)]
         None if mode == RunnerMode::Rust => {
             (supervisor.with_back_notices(BackNotices::Unavailable), None)
         }
@@ -82,6 +87,8 @@ pub(super) fn build(
     Dirs { home, bin }: Dirs<'_>,
     pool: &Arc<Pool>,
 ) -> Option<(AdminLifecyclePorts, Uuid)> {
+    #[cfg(windows)]
+    let _ = worker;
     if mode != RunnerMode::Rust {
         return None;
     }
@@ -119,7 +126,10 @@ pub(super) fn build(
                 Some(Arc::new(HubAgentAuthority::new(Arc::clone(pool)))),
             ),
         )),
+        #[cfg(unix)]
         protected_runs: Arc::new(WorkerProtectedRuns::new(worker, home.to_owned())),
+        #[cfg(windows)]
+        protected_runs: Arc::new(UnavailableProtectedRuns),
         start_proof,
         notices: Arc::new(mailbox_notices(Arc::clone(pool), mailbox_machine, ops)),
         blockers: Arc::new(PgBlockerCounts::new(Arc::clone(pool))),
@@ -129,6 +139,22 @@ pub(super) fn build(
         machine_id,
     };
     Some((ports, mailbox_machine))
+}
+
+#[cfg(windows)]
+struct UnavailableProtectedRuns;
+
+#[cfg(windows)]
+impl crate::admin_lifecycle::ports::ProtectedRunsPort for UnavailableProtectedRuns {
+    fn protected_runs(
+        &self,
+        _caller: &crate::admin_lifecycle::admission::Caller,
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<Vec<serde_json::Value>, crate::admin_lifecycle::ports::PortUnavailable>,
+    > {
+        Box::pin(async { Err(crate::admin_lifecycle::ports::PortUnavailable) })
+    }
 }
 
 #[cfg(test)]
