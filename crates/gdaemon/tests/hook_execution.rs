@@ -107,6 +107,9 @@ mod live_seat;
 #[path = "hook_execution/native_repair.rs"]
 mod native_repair;
 
+#[path = "hook_execution/proven_pane.rs"]
+mod proven_pane;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {
