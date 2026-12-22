@@ -161,6 +161,9 @@ fn a_replacement_that_keeps_size_and_mtime_resumes_the_pending_batch() {
     assert_eq!(replacement_metadata.modified().expect("mtime"), modified);
     std::fs::remove_file(&path).expect("remove original");
     std::fs::rename(replacement, &path).expect("move replacement into place");
+    let final_metadata = std::fs::metadata(&path).expect("metadata at the original path");
+    assert_eq!(final_metadata.len(), original.len());
+    assert_eq!(final_metadata.modified().expect("final mtime"), modified);
 
     assert!(
         starts(&trigger, later, true).is_empty(),
@@ -174,6 +177,7 @@ fn a_replacement_that_keeps_size_and_mtime_resumes_the_pending_batch() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_link_inside_the_root_is_batched_as_its_target() {
     let dir = tempfile::tempdir().expect("root");
@@ -200,22 +204,24 @@ fn trigger_batches_each_root_once() {
     write(&a, "src/b.rs", "pub fn b() {}\n");
     write(&b, "x.rs", "pub fn x() {}\n");
     write(&o, "o.rs", "pub fn o() {}\n");
-    let alias = o.join("alias");
-    std::os::unix::fs::symlink(&a, &alias).expect("root alias");
-    std::os::unix::fs::symlink(o.join("o.rs"), a.join("src/leak.rs")).expect("file link out");
-    std::os::unix::fs::symlink(&o, a.join("link")).expect("dir link out");
-
     let trigger = EditTrigger::new();
     let t0 = Instant::now();
-    trigger.notify_file_changed(&alias, Path::new("src/a.rs"));
+    #[cfg(unix)]
+    {
+        let alias = o.join("alias");
+        std::os::unix::fs::symlink(&a, &alias).expect("root alias");
+        std::os::unix::fs::symlink(o.join("o.rs"), a.join("src/leak.rs")).expect("file link out");
+        std::os::unix::fs::symlink(&o, a.join("link")).expect("dir link out");
+        trigger.notify_file_changed(&alias, Path::new("src/a.rs"));
+        trigger.notify_file_changed(&a, Path::new("src/leak.rs"));
+        trigger.notify_file_changed(&a, Path::new("link/o.rs"));
+    }
     trigger.notify_file_changed(&a, &a.join("src/b.rs"));
     trigger.notify_file_changed(&a, Path::new("src/a.rs"));
     trigger.notify_file_changed(&a, Path::new("."));
     trigger.notify_file_changed(&a, Path::new("src"));
     trigger.notify_file_changed(&a, &o.join("o.rs"));
     trigger.notify_file_changed(&a, Path::new("../outside.rs"));
-    trigger.notify_file_changed(&a, Path::new("src/leak.rs"));
-    trigger.notify_file_changed(&a, Path::new("link/o.rs"));
     trigger.notify_file_changed(&b, Path::new("x.rs"));
 
     let mut expected = vec![batch(&a, &["src/a.rs", "src/b.rs"]), batch(&b, &["x.rs"])];
