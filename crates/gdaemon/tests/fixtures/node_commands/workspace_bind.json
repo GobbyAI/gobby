@@ -1,0 +1,94 @@
+{
+  "messages": [
+    {
+      "name": "command.workspace.bind.session",
+      "kind": "command",
+      "json": "{\"type\":\"command\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"command\":\"workspace.bind\",\"payload\":{\"project_id\":\"55555555-5555-4555-8555-555555555555\",\"project_name\":\"fixture\",\"definition\":\"default\",\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"session_seq\":12,\"persistent\":false,\"fence\":null}}"
+    },
+    {
+      "name": "command.workspace.bind.persistent",
+      "kind": "command",
+      "json": "{\"type\":\"command\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"command\":\"workspace.bind\",\"payload\":{\"project_id\":\"55555555-5555-4555-8555-555555555555\",\"project_name\":\"fixture\",\"definition\":\"builder\",\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"session_seq\":12,\"persistent\":true,\"fence\":123456789}}"
+    },
+    {
+      "name": "reply.workspace.bind.session",
+      "kind": "reply",
+      "json": "{\"type\":\"reply\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"ok\":true,\"result\":{\"path\":\"/node/home/agents_workspaces/fixture/default/session-12\"}}"
+    },
+    {
+      "name": "reply.workspace.bind.persistent",
+      "kind": "reply",
+      "json": "{\"type\":\"reply\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"ok\":true,\"result\":{\"path\":\"/node/home/agents_workspaces/fixture/builder/current\"}}"
+    },
+    {
+      "name": "reply.workspace.bind.invalid_payload",
+      "kind": "reply",
+      "json": "{\"type\":\"reply\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"ok\":false,\"error\":{\"code\":\"invalid_payload\",\"message\":\"invalid workspace bind payload\",\"stage\":\"none\"}}"
+    },
+    {
+      "name": "reply.workspace.bind.workspace_conflict",
+      "kind": "reply",
+      "json": "{\"type\":\"reply\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"ok\":false,\"error\":{\"code\":\"workspace_conflict\",\"message\":\"workspace project or owner conflicts\",\"stage\":\"none\"}}"
+    },
+    {
+      "name": "reply.workspace.bind.workspace_stale",
+      "kind": "reply",
+      "json": "{\"type\":\"reply\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"ok\":false,\"error\":{\"code\":\"workspace_stale\",\"message\":\"workspace fence is stale\",\"stage\":\"none\"}}"
+    },
+    {
+      "name": "reply.workspace.bind.workspace_unavailable",
+      "kind": "reply",
+      "json": "{\"type\":\"reply\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"ok\":false,\"error\":{\"code\":\"workspace_unavailable\",\"message\":\"workspace is unavailable\",\"stage\":\"none\"}}"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "invalid.missing_fence",
+      "kind": "command",
+      "json": "{\"type\":\"command\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"command\":\"workspace.bind\",\"payload\":{\"project_id\":\"55555555-5555-4555-8555-555555555555\",\"project_name\":\"fixture\",\"definition\":\"default\",\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"session_seq\":12,\"persistent\":false}}",
+      "expect": "missing field `fence`"
+    },
+    {
+      "name": "invalid.unknown_path",
+      "kind": "command",
+      "json": "{\"type\":\"command\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"command\":\"workspace.bind\",\"payload\":{\"project_id\":\"55555555-5555-4555-8555-555555555555\",\"project_name\":\"fixture\",\"definition\":\"default\",\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"session_seq\":12,\"persistent\":false,\"fence\":null,\"path\":\"/other/root\"}}",
+      "expect": "unknown field `path`"
+    },
+    {
+      "name": "invalid.zero_session_seq",
+      "kind": "command",
+      "json": "{\"type\":\"command\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"command\":\"workspace.bind\",\"payload\":{\"project_id\":\"55555555-5555-4555-8555-555555555555\",\"project_name\":\"fixture\",\"definition\":\"default\",\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"session_seq\":0,\"persistent\":false,\"fence\":null}}",
+      "expect": "session_seq must be positive"
+    },
+    {
+      "name": "invalid.string_persistent",
+      "kind": "command",
+      "json": "{\"type\":\"command\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"command\":\"workspace.bind\",\"payload\":{\"project_id\":\"55555555-5555-4555-8555-555555555555\",\"project_name\":\"fixture\",\"definition\":\"default\",\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"session_seq\":12,\"persistent\":\"false\",\"fence\":null}}",
+      "expect": "invalid type: string"
+    },
+    {
+      "name": "invalid.fence_on_session",
+      "kind": "command",
+      "json": "{\"type\":\"command\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"command\":\"workspace.bind\",\"payload\":{\"project_id\":\"55555555-5555-4555-8555-555555555555\",\"project_name\":\"fixture\",\"definition\":\"default\",\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"session_seq\":12,\"persistent\":false,\"fence\":123456789}}",
+      "expect": "fence must be null for a non-persistent workspace"
+    },
+    {
+      "name": "invalid.null_persistent_fence",
+      "kind": "command",
+      "json": "{\"type\":\"command\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"command\":\"workspace.bind\",\"payload\":{\"project_id\":\"55555555-5555-4555-8555-555555555555\",\"project_name\":\"fixture\",\"definition\":\"builder\",\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"session_seq\":12,\"persistent\":true,\"fence\":null}}",
+      "expect": "fence must be positive for a persistent workspace"
+    },
+    {
+      "name": "invalid.zero_persistent_fence",
+      "kind": "command",
+      "json": "{\"type\":\"command\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"command\":\"workspace.bind\",\"payload\":{\"project_id\":\"55555555-5555-4555-8555-555555555555\",\"project_name\":\"fixture\",\"definition\":\"builder\",\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"session_seq\":12,\"persistent\":true,\"fence\":0}}",
+      "expect": "fence must be positive for a persistent workspace"
+    },
+    {
+      "name": "invalid.persistent_default",
+      "kind": "command",
+      "json": "{\"type\":\"command\",\"v\":5,\"request_id\":\"c1111111-1111-4111-8111-111111111111\",\"command\":\"workspace.bind\",\"payload\":{\"project_id\":\"55555555-5555-4555-8555-555555555555\",\"project_name\":\"fixture\",\"definition\":\"default\",\"session_id\":\"66666666-6666-4666-8666-666666666666\",\"session_seq\":12,\"persistent\":true,\"fence\":123456789}}",
+      "expect": "the default definition cannot be persistent"
+    }
+  ]
+}
