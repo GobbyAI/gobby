@@ -37,8 +37,9 @@ const EARLY_EXIT: &str = "_agent_early_exit_step";
 /// What the internal MCP servers register about their tools
 /// (`src/gobby/workflows/engine/enforcement_checks.py:951-956`).
 pub trait ToolRegistrations: Send + Sync {
-    /// Whether an internal server registers the tool as read-only. An unknown server or tool is
-    /// not.
+    /// Whether an internal server registers the tool as read-only and does not declare it
+    /// not nested-callable. Such a tool is admitted past a step's MCP list. Python admits on the
+    /// read-only flag alone (`docs/port/record.md`). An unknown server or tool is not.
     fn is_read_only<'a>(&'a self, server: &'a str, tool: &'a str) -> QueryFuture<'a, bool>;
 }
 

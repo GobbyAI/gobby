@@ -351,7 +351,9 @@ impl ToolDefinition {
     }
 
     /// Whether another tool may call this one in process. A read-only tool whose read has an
-    /// effect a nested caller must not trigger declares `false`; the default is `true`.
+    /// effect a nested caller must not trigger declares `false`; the default is `true`. A tool
+    /// that declares `false` also gets no read-only pass past a step's MCP list, and compare mode
+    /// never shadow-runs it.
     pub fn nested_callable(mut self, nested_callable: bool) -> Self {
         self.nested_callable = nested_callable;
         self
