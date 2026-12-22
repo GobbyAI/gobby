@@ -10,6 +10,7 @@ use super::{
     escape_terminal_multiline, escape_terminal_text, status_error, OperatorClient, OperatorOutput,
     OperatorReply,
 };
+use crate::command::option_suggestion::no_such_option;
 use crate::command::CommandError;
 
 const TASK_TOOL: &[&str] = &["api", "mcp", "gobby-tasks", "tools", "get_task"];
@@ -64,6 +65,73 @@ const UNPORTED_COMMANDS: [&str; 15] = [
     "expand",
     "clean",
 ];
+
+/// Python's `gobby tasks --help` (recorded golden cli_v2_tasks_help). It lists every Python
+/// subcommand, including the ones gclient refuses.
+const TASKS_HELP: &str = "Usage: gobby tasks [OPTIONS] COMMAND [ARGS]...
+
+  Manage development tasks.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  backup              Write current project tasks to a deterministic...
+  blocked             List blocked tasks with what blocks them.
+  clean               Fix data integrity issues (remove orphans).
+  close               Close one or more tasks.
+  commit              Manage commit links for tasks.
+  compact             Task compaction commands.
+  create              Create a new task.
+  de-escalate         Return an escalated task to ready.
+  delete              Delete one or more tasks.
+  dep                 Manage task dependencies.
+  diff                Show diff for all commits linked to a task.
+  doctor              Validate task data integrity.
+  expand              Compile and apply task expansion runs.
+  label               Manage task labels.
+  list                List tasks.
+  ready               List tasks with no unresolved blocking dependencies.
+  reindex             Rebuild the task search index.
+  reopen              Reopen a task.
+  restore             Non-destructively restore tasks from a JSONL backup.
+  search              Search tasks using keyword search.
+  show                Show details for a task.
+  stats               Show task statistics.
+  suggest             Suggest the next task to work on based on priority...
+  update              Update a task.
+  validation-history  View historical validation records for a task.
+";
+
+/// Options at the tasks group itself, whose only option is `--help`, answered as Click parses
+/// them: no arguments print the help on stderr with exit 2, and a dash-led first word other than
+/// '-' (a command name) or '--' (the end-of-options marker) is an option. Words after a
+/// subcommand stay with that subcommand's parser.
+fn group_options(arguments: &[String]) -> Option<OperatorOutput> {
+    let Some(first) = arguments.first() else {
+        return Some(OperatorOutput {
+            exit: 2,
+            stderr: TASKS_HELP.into(),
+            ..OperatorOutput::default()
+        });
+    };
+    if !first.starts_with('-') || first == "-" || first == "--" {
+        return None;
+    }
+    Some(match listing::split_option(first) {
+        ("--help", None) => OperatorOutput {
+            exit: 0,
+            stdout: TASKS_HELP.into(),
+            ..OperatorOutput::default()
+        },
+        ("--help", Some(_)) => OperatorOutput {
+            exit: 2,
+            stderr: "Error: Option '--help' does not take a value.\n".into(),
+            ..OperatorOutput::default()
+        },
+        (option, _) => group_usage(&no_such_option(option, &["--help"])),
+    })
+}
 
 /// A tasks group parse error, as Click prints it: exit 2 under the group usage, nothing sent.
 fn group_usage(message: &str) -> OperatorOutput {
@@ -162,6 +230,9 @@ async fn run_in_terminal(
     client: &OperatorClient,
     terminal: Option<listing::Terminal>,
 ) -> OperatorOutput {
+    if let Some(output) = group_options(arguments) {
+        return output;
+    }
     if let Some((verb, rest)) = arguments.split_first() {
         let listing = match verb.as_str() {
             "list" => Some(listing::Verb::List),
@@ -195,7 +266,8 @@ async fn run_in_terminal(
         if UNPORTED_COMMANDS.contains(&verb.as_str()) {
             return group_usage(&format!("Command '{verb}' is not available in gclient."));
         }
-        // Click reads a bare '-' as a command name; any other dash word stays an option.
+        // Click reads a bare '-' as a command name; group_options answered every other dash
+        // word except '--', which keeps the show path.
         if !PYTHON_COMMANDS.contains(&verb.as_str()) && (verb == "-" || !verb.starts_with('-')) {
             return group_usage(&format!("No such command '{verb}'."));
         }

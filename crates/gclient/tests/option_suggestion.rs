@@ -736,3 +736,60 @@ async fn search_in_project(arguments: &[&str], body: serde_json::Value) {
     assert_eq!(request.body, Some(body));
     assert_eq!(output.exit, 0, "stderr {:?}", output.stderr);
 }
+
+/// Pair 3 (RED 5487): options at the `tasks` group itself, whose only option is `--help`. Each
+/// row fails before the fix. Expected output is Python's, from capture_pair3.jsonl (sha256
+/// 46e300e9ee36aee423447b3f030bdf1008ee2c241e5e56f5f741ec468ae70769), and the recorded golden
+/// cli_v2_tasks_help for the group help.
+mod pair3 {
+    use super::{check, invoke};
+    use crate::command::operator::cli_golden::CliGolden;
+
+    /// The recorded `gobby tasks --help` stdout.
+    fn group_help() -> String {
+        CliGolden::load("cli_v2_tasks_help")
+            .expect("recorded tasks help")
+            .response
+            .stdout
+    }
+
+    rows! {
+        // pair-3 capture line 2
+        group_tasks_unknown_long: ["tasks", "--bogus"]
+            => "Usage: gobby tasks [OPTIONS] COMMAND [ARGS]...\nTry 'gobby tasks --help' for help.\n\nError: No such option '--bogus'.\n";
+        // pair-3 capture line 3
+        group_tasks_suggest_help: ["tasks", "--hlep"]
+            => "Usage: gobby tasks [OPTIONS] COMMAND [ARGS]...\nTry 'gobby tasks --help' for help.\n\nError: No such option '--hlep'. Did you mean '--help'?\n";
+        // pair-3 capture line 4
+        group_tasks_help_value: ["tasks", "--help=1"]
+            => "Error: Option '--help' does not take a value.\n";
+        // pair-3 capture line 5
+        group_tasks_unknown_short: ["tasks", "-x"]
+            => "Usage: gobby tasks [OPTIONS] COMMAND [ARGS]...\nTry 'gobby tasks --help' for help.\n\nError: No such option '-x'.\n";
+    }
+
+    /// Capture line 1. Click's no-args path prints the full group help on stderr and exits 2;
+    /// the captured stderr is byte-equal to the recorded help stdout.
+    #[tokio::test]
+    async fn group_tasks_bare() {
+        check("group_tasks_bare", &["tasks"], &group_help()).await;
+    }
+
+    /// Golden cli_v2_tasks_help: `tasks --help` prints the group help on stdout and exits 0.
+    #[tokio::test]
+    async fn group_tasks_help() {
+        let golden = CliGolden::load("cli_v2_tasks_help").expect("recorded tasks help");
+        let argv: Vec<&str> = golden.invocation.argv.iter().map(String::as_str).collect();
+        assert_eq!(argv, ["tasks", "--help"], "recorded argv");
+        let output = invoke(&argv).await;
+        assert_eq!(
+            (output.exit, output.stdout.as_str(), output.stderr.as_str()),
+            (
+                golden.response.exit,
+                golden.response.stdout.as_str(),
+                golden.response.stderr.as_str()
+            ),
+            "golden cli_v2_tasks_help"
+        );
+    }
+}
