@@ -5,6 +5,7 @@ use super::mock_daemon;
 use mock_daemon::MockDaemon;
 
 use crossterm::event::{KeyCode, KeyModifiers};
+#[cfg(unix)]
 use gobby_client::app::run_live_loop;
 use gobby_client::daemon::{
     Answer, Daemon, DaemonError, EventReceiver, Generation, KillOutcome, LiveDaemon, Page,
@@ -14,12 +15,13 @@ use gobby_client::daemon::{
 use gobby_client::teardown::{
     shutdown, ModeBackend, RecordingBackend, ShutdownWorkspace, TerminalGuard,
 };
+#[cfg(unix)]
 use gobby_client::ui::Chrome;
 use gobby_client::Workspace;
 use gobby_terminal::input::TerminalKey;
 use gobby_terminal::raw_input::RawInputEvent;
-use ratatui::backend::TestBackend;
-use ratatui::Terminal;
+#[cfg(unix)]
+use ratatui::{backend::TestBackend, Terminal};
 use serde_json::{json, Value};
 use std::future::pending;
 use std::io;
@@ -27,10 +29,14 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
-use tokio::time::{timeout, timeout_at, Duration, Instant};
+#[cfg(unix)]
+use tokio::time::timeout_at;
+use tokio::time::{timeout, Duration, Instant};
+#[cfg(unix)]
 use tracing::instrument::WithSubscriber;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::Context as LayerContext;
+#[cfg(unix)]
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::Layer;
 

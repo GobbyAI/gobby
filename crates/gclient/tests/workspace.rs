@@ -1,12 +1,15 @@
 //! 3.3.2 / 3.3.15 / 3.3.17 / 3.3.21 workspace control and attach.
 
+#[cfg(unix)]
 use super::mock_daemon;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use gobby_client::app::ViewerState;
+#[cfg(unix)]
+use gobby_client::daemon::LiveDaemon;
 use gobby_client::daemon::{
-    LayoutAxis, LayoutNode, LiveDaemon, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot,
+    LayoutAxis, LayoutNode, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot,
 };
 #[cfg(unix)]
 use gobby_client::frame_source::UnixSocketFrameSource;
@@ -30,7 +33,9 @@ use std::fs;
 use std::path::PathBuf;
 #[cfg(unix)]
 use tokio::net::UnixStream;
-use tokio::time::{timeout, Duration};
+#[cfg(unix)]
+use tokio::time::timeout;
+use tokio::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 

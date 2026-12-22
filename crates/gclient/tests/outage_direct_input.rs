@@ -9,7 +9,9 @@ use super::mock_daemon;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+#[cfg(unix)]
+use crossterm::event::MouseButton;
+use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
 use gobby_client::app::run_live_loop;
 use gobby_client::daemon::LiveDaemon;
 use gobby_client::teardown::TerminalGuard;

@@ -32,7 +32,9 @@ use gobby_client::frame_source::{
     FrameDelivery, FrameError, PaneFrameSource, ScriptedFrameSource, Transport,
 };
 use gobby_client::key_input::KeyInput;
-use gobby_client::prefs::{prefs_path, save_prefs};
+use gobby_client::prefs::prefs_path;
+#[cfg(unix)]
+use gobby_client::prefs::save_prefs;
 use gobby_client::startup::{initial_project, Ready};
 use gobby_client::teardown::{RecordingBackend, TerminalGuard};
 use gobby_client::ui::chrome::{Mode, RowState};
@@ -46,10 +48,13 @@ use gobby_client::ui::pane_layout::{metrics_for, pane_inner_rect, scrollbar_gutt
 use gobby_client::ui::scrollbar::{
     scrollbar_offset_from_drag_row, scrollbar_offset_from_row, scrollbar_thumb_grab_offset,
 };
+#[cfg(unix)]
 use gobby_client::ui::settings::{ClientPrefs, PassthroughModifier};
 use gobby_client::ui::sidebar::{terminal_rows, TERMINAL_ROW};
 use gobby_client::ui::status::{Toast, ToastKind};
-use gobby_client::ui::{render_workspace, Chrome, WorkspaceView};
+#[cfg(unix)]
+use gobby_client::ui::WorkspaceView;
+use gobby_client::ui::{render_workspace, Chrome};
 use gobby_client::Workspace;
 use gobby_terminal::input::TerminalKey;
 #[cfg(unix)]
