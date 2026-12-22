@@ -341,3 +341,33 @@ fn release_workflows_generate_and_upload_archive_checksums() {
         );
     }
 }
+
+#[test]
+fn ci_coverage_job_frees_runner_disk_first() {
+    const FREE_DISK: &str =
+        "sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup";
+    let workflow = include_str!("../../../.github/workflows/rust-ci.yml");
+    // The job's own lines are blank or indented deeper than a job key.
+    let mut job = workflow
+        .split_once("\n  coverage:\n")
+        .expect("coverage job")
+        .1
+        .lines()
+        .take_while(|line| line.trim().is_empty() || line.starts_with("   "));
+    job.find(|line| *line == "    steps:")
+        .expect("coverage job steps");
+    let mut steps = job.skip_while(|line| !line.starts_with("      - "));
+    let first = steps.next().expect("first coverage step").trim();
+    let body: Vec<&str> = steps
+        .take_while(|line| !line.starts_with("      - "))
+        .map(str::trim)
+        .collect();
+    assert!(
+        body.contains(&FREE_DISK),
+        "the instrumented coverage build exhausts runner disk unless the job's first step runs `{FREE_DISK}`; the first step is `{first}`"
+    );
+    assert_eq!(
+        first, "- name: Free runner disk for the instrumented build",
+        "the disk cleanup must be the coverage job's first step"
+    );
+}

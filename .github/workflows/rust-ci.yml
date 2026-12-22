@@ -364,6 +364,14 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
+      # The instrumented workspace build exhausts the hosted runner's disk
+      # (No space left on device, ld SIGBUS); drop preinstalled SDKs it never uses.
+      - name: Free runner disk for the instrumented build
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+
       - name: Initialize isolated test machine identity
         run: |
           mkdir -p "${RUNNER_TEMP}/gobby-home"
@@ -426,6 +434,7 @@ jobs:
           (
             eval "$(cargo llvm-cov show-env --sh)"
             cargo llvm-cov clean --workspace
+            df -h "$GITHUB_WORKSPACE"
             cargo build -p gobby-daemon --example backend_supervisor_fixture --example no_worker_serve_fixture
             cargo nextest run --workspace --profile ci -E 'not binary(catalog_manifest_freshness)'
             cargo llvm-cov report --lcov --output-path lcov.info
