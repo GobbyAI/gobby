@@ -122,6 +122,8 @@ mod comms_activation_lifecycle;
 mod comms_activation_logging;
 mod comms_activation_operator;
 #[cfg(unix)]
+mod comms_activation_providers;
+#[cfg(unix)]
 mod comms_activation_telegram;
 #[cfg(unix)]
 mod comms_send_ops;

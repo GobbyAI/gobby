@@ -26,6 +26,10 @@ use crate::model::{ChannelConfig, python_isoformat};
 use crate::polling::PollingManager;
 use crate::store::{self, StoreError};
 
+mod retire;
+
+pub use retire::{Admission, Gate, gateway_scope};
+
 /// The longest stored `init_error`, in characters (`lifecycle.py:157`).
 pub const INIT_ERROR_MAX_CHARS: usize = 512;
 
@@ -64,6 +68,17 @@ pub trait AdapterFactory: Send + Sync {
     /// transition lock (Python's target restore in `lifecycle.py:376-385`).
     fn published<'a>(&'a self, _channel: &'a ChannelConfig) -> BoxFut<'a, ()> {
         Box::pin(async {})
+    }
+
+    /// The job for this exact connected adapter, run while its generation is published.
+    /// `gate` is that generation's admission gate.
+    fn runner(
+        &self,
+        _adapter: &Arc<dyn ChannelAdapter>,
+        _channel: &ChannelConfig,
+        _gate: &Arc<Gate>,
+    ) -> Option<BoxFut<'static, ()>> {
+        None
     }
 }
 

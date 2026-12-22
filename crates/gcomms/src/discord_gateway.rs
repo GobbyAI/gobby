@@ -1,6 +1,8 @@
 //! Discord Gateway transport and resumable session. Activation owns the task lifecycle.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -20,6 +22,17 @@ use crate::adapter::{AdapterError, InboundMessage};
 use crate::discord::{parse_reaction, parse_text};
 use crate::platform_http::{MAX_RETRY_WAIT, PlatformHttp};
 use crate::polling::InboundSink;
+use crate::runtime::Gate;
+
+tokio::task_local! {
+    /// The gate of the generation that owns this gateway run, if any.
+    static GATEWAY_CLOSURE: Arc<Gate>;
+}
+
+/// Runs `run` with its gateway steps admitted through `gate` (`runtime::gateway_scope`).
+pub(crate) fn closure_scope<F: Future>(gate: Arc<Gate>, run: F) -> impl Future<Output = F::Output> {
+    GATEWAY_CLOSURE.scope(gate, run)
+}
 
 const DEFAULT_ENDPOINT: &str = "wss://gateway.discord.gg/";
 const UPGRADE_BUDGET: Duration = Duration::from_secs(10);

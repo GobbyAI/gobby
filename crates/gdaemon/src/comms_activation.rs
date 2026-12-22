@@ -2,7 +2,9 @@
 
 pub mod attachment_delivery;
 mod inbound_store;
+pub mod ingress;
 mod operator_io;
+pub mod providers;
 pub mod telegram;
 
 pub use operator_io::{OperatorIo, OperatorIoInputs};
@@ -239,9 +241,25 @@ impl CommsActivation {
         self.inbound.inbound()
     }
 
+    /// The same composed sink, shared, for webhook ingress.
+    pub fn sink(&self) -> Arc<dyn gobby_comms::polling::InboundSink> {
+        self.inbound.0.clone()
+    }
+
     /// The single active-channel registry and lifecycle owner for the daemon's composed sink.
     pub fn runtime(&self) -> &ChannelRuntime {
         &self.runtime
+    }
+
+    /// The provider webhook router, unmounted: `providers` must be this activation's factory.
+    pub fn webhook_router(
+        &self,
+        providers: &Arc<providers::ProviderAdapters>,
+        config: watch::Receiver<ConfigEpoch>,
+        clock: fn() -> std::time::SystemTime,
+    ) -> axum::Router {
+        let keys = Arc::new(providers::LiveTeamsKeys::new());
+        ingress::compose_ingress(self, providers, self.sink(), config, keys, clock)
     }
 
     /// The question port that GREEN 5293 binds to the native owner.
