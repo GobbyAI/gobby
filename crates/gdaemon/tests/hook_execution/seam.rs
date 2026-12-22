@@ -658,7 +658,7 @@ fn the_hook_door_warns_for_each_missing_serve_handle() -> Result<()> {
 
 #[test]
 fn serve_publishes_its_broadcast_broker_to_the_hook_door() -> Result<()> {
-    let flat = squeezed(&source("src/serve.rs")?);
+    let flat = squeezed(&[source("src/serve.rs")?, source("src/serve/start.rs")?].concat());
     assert_eq!(
         flat.matches("extensions.insert(broker.clone());").count(),
         1
@@ -671,7 +671,7 @@ fn serve_routes_its_gateway_policy_through_the_hook_door() -> Result<()> {
     let serve = source("src/serve.rs")?;
     let lines = serve.lines().count();
     assert!(lines <= SERVE_CAP, "serve.rs has {lines} lines");
-    let flat = squeezed(&serve);
+    let flat = squeezed(&[serve, source("src/serve/start.rs")?].concat());
     assert!(flat.contains(
         "letpolicy=hook_door::gateway(&bootstrap.front_door.routes,mcp::serve_policy(policy_worker()),&mutextensions);"
     ));

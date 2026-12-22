@@ -1681,6 +1681,7 @@ fn serve_builds_families_through_the_registry_and_shares_the_pool() {
     // the registry's selectable families from that pool.
     let serve = [
         production_text(include_str!("../src/serve.rs")),
+        production_text(include_str!("../src/serve/start.rs")),
         production_text(include_str!("../src/serve/ai.rs")),
     ]
     .concat();
@@ -1718,7 +1719,11 @@ fn serve_builds_families_through_the_registry_and_shares_the_pool() {
 /// observations once, through the hook door's one composition.
 #[test]
 fn serve_binds_the_production_codex_observations_once() {
-    let serve = production_text(include_str!("../src/serve.rs"));
+    let serve = [
+        production_text(include_str!("../src/serve.rs")),
+        production_text(include_str!("../src/serve/start.rs")),
+    ]
+    .concat();
     let door = production_text(include_str!("../src/serve/hook_door.rs"));
     let composition = production_text(include_str!(
         "../src/front_door/hook_runtime/hook_extensions.rs"
@@ -1735,7 +1740,7 @@ fn serve_binds_the_production_codex_observations_once() {
 
 #[test]
 fn worker_form_binds_before_the_supervisor_runs_the_phases() {
-    let serve = production_text(include_str!("../src/serve.rs"));
+    let serve = production_text(include_str!("../src/serve/start.rs"));
     let first = |needle: &str| {
         serve
             .find(needle)
@@ -1823,6 +1828,11 @@ fn no_lease_scoped_job_can_be_registered() {
         (
             "backend supervisor",
             production_text(include_str!("../src/lifecycle/backend.rs")),
+            ["LeaseScoped", "run_ending"].as_slice(),
+        ),
+        (
+            "backend supervisor",
+            production_text(include_str!("../src/lifecycle/backend/worker_unix.rs")),
             ["LeaseScoped", "run_ending"].as_slice(),
         ),
         (
