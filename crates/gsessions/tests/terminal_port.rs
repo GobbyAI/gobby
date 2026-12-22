@@ -184,8 +184,34 @@ async fn status(pool: &Pool) -> Result<String> {
     Ok(row.try_get(0)?)
 }
 
-fn bind_call() -> Vec<String> {
-    vec![format!("bind {TERMINAL} {SESSION} {PROJECT}")]
+/// The session a terminal row is bound to.
+async fn bound_session(pool: &Pool, terminal: Uuid) -> Result<Option<Uuid>> {
+    let client = pool.get().await?;
+    let row = client
+        .query_one(
+            "SELECT session_id FROM terminals WHERE id = $1",
+            &[&terminal],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+/// Registers the fixture session over HTTP with the bound terminal owner `port`.
+async fn http_register(pool: &Arc<Pool>, port: SessionTerminalsPort) -> Result<u16> {
+    let home = tempfile::tempdir()?;
+    std::fs::write(home.path().join("machine_id"), MACHINE.to_string())?;
+    let body = json!({
+        "external_id": "fixture-session",
+        "source": "codex",
+        "project_id": PROJECT,
+    });
+    let request = Request::post("/api/sessions/register")
+        .header("content-type", "application/json")
+        .header("x-gobby-session-id", SESSION.to_string())
+        .extension(Admission::Admitted(api_key()))
+        .body(Body::from(body.to_string()))?;
+    let (code, _) = invoke(router(pool, home.path(), port), request).await?;
+    Ok(code)
 }
 
 /// Expiry stops the session's tracked terminal through the bound owner, never through the
@@ -220,28 +246,43 @@ fn http_expiry_stops_a_tracked_terminal_through_the_bound_owner() -> Result<()> 
     })
 }
 
+/// Registration revives a parked terminal seat without binding the pane its stored context
+/// names: only a later attested hook binds a pane, so the owner sees no call.
 #[test]
-fn http_registration_revival_binds_the_terminal_through_the_bound_owner() -> Result<()> {
+fn http_registration_revival_binds_no_terminal() -> Result<()> {
     with_session("active", async |pool| {
         park_terminal_seat(&pool).await?;
-        let home = tempfile::tempdir()?;
-        std::fs::write(home.path().join("machine_id"), MACHINE.to_string())?;
         let (terminals, port) = bound();
-        let body = json!({
-            "external_id": "fixture-session",
-            "source": "codex",
-            "project_id": PROJECT,
-        });
-        let request = Request::post("/api/sessions/register")
-            .header("content-type", "application/json")
-            .header("x-gobby-session-id", SESSION.to_string())
-            .extension(Admission::Admitted(api_key()))
-            .body(Body::from(body.to_string()))?;
         let pool = Arc::new(pool);
-        let (code, _) = invoke(router(&pool, home.path(), port), request).await?;
-        assert_eq!(code, 200);
+        assert_eq!(http_register(&pool, port).await?, 200);
         assert_eq!(status(&pool).await?, "active");
-        assert_eq!(terminals.calls(), bind_call());
+        assert_eq!(terminals.calls(), Vec::<String>::new());
+        Ok(())
+    })
+}
+
+/// Control: a pane bound to the session before revival stays bound through it.
+#[test]
+fn http_registration_revival_keeps_a_pane_bound_before_it() -> Result<()> {
+    with_session("active", async |pool| {
+        park_terminal_seat(&pool).await?;
+        let terminal = Uuid::parse_str(TERMINAL)?;
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                   locator, locator_key, host_epoch, rows, cols, project_id, session_id)
+                 VALUES ($1, 'native', 'gobby', 'live', 'fixture-spawn', $2,
+                   '{\"host_terminal_id\":\"fixture-host\"}', 'fixture-host',
+                   'fixture-host-epoch', 24, 80, $3, $4)",
+                &[&terminal, &MACHINE, &PROJECT, &SESSION],
+            )
+            .await?;
+        let (_, port) = bound();
+        let pool = Arc::new(pool);
+        assert_eq!(http_register(&pool, port).await?, 200);
+        assert_eq!(status(&pool).await?, "active");
+        assert_eq!(bound_session(&pool, terminal).await?, Some(SESSION));
         Ok(())
     })
 }
@@ -284,8 +325,9 @@ impl TaskRead for NoTaskReads {
     }
 }
 
+/// The MCP registration revives the same seat without binding a pane either.
 #[test]
-fn mcp_registration_revival_binds_the_terminal_through_the_bound_owner() -> Result<()> {
+fn mcp_registration_revival_binds_no_terminal() -> Result<()> {
     with_session("active", async |pool| {
         park_terminal_seat(&pool).await?;
         let (terminals, port) = bound();
@@ -318,7 +360,7 @@ fn mcp_registration_revival_binds_the_terminal_through_the_bound_owner() -> Resu
             .await?;
         assert_eq!(answer["session_id"], json!(SESSION));
         assert_eq!(status(&pool).await?, "active");
-        assert_eq!(terminals.calls(), bind_call());
+        assert_eq!(terminals.calls(), Vec::<String>::new());
         Ok(())
     })
 }
