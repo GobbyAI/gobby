@@ -251,8 +251,7 @@ pub(crate) async fn write_w1_marker(
     stop: &StopControl,
     committed: super::daemon::lifecycle::stop::control::CommittedStop,
 ) {
-    use super::daemon::lifecycle::shutdown_intent::{Published, open_slot, publish_intent};
-    use super::daemon::lifecycle::stop::budget::MARKER_IO;
+    use super::daemon::lifecycle::shutdown_intent::{open_slot, publish_intent};
 
     let marker = committed.request.marker.expect("HTTP stop marker spec");
     let slot = stop.marker_slot().clone();
@@ -269,6 +268,19 @@ pub(crate) async fn write_w1_marker(
             Some(marker.details),
         )
     });
+    join_w1_writer(writer).await;
+}
+
+/// Awaits a W1 marker writer running on the blocking pool and asserts it renamed the marker
+/// into place.
+pub(crate) async fn join_w1_writer(
+    writer: tokio::task::JoinHandle<
+        std::io::Result<super::daemon::lifecycle::shutdown_intent::Published>,
+    >,
+) {
+    use super::daemon::lifecycle::shutdown_intent::Published;
+    use super::daemon::lifecycle::stop::budget::MARKER_IO;
+
     let published = tokio::time::timeout(MARKER_IO, writer)
         .await
         .expect("W1 marker deadline")
