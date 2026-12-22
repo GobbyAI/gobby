@@ -115,7 +115,7 @@ impl Input {
     fn rebind(&self, persistent: bool) -> BindingCall {
         BindingCall::Rebind(DefinitionBindingRequest {
             session_id: SESSION.to_string(),
-            machine_id: String::new(),
+            machine_id: MACHINE.to_string(),
             project_id: PROJECT.to_string(),
             seq_num: 9,
             definition: Some(self.definition.clone()),
@@ -151,10 +151,9 @@ fn with_binding<'a>(
 }
 
 #[test]
-fn the_binding_request_names_the_session_machine() -> Result<()> {
+fn activation_rebind_names_the_session_machine() -> Result<()> {
     with_db(async |pool| {
-        let machine = MACHINE.to_string();
-        let binding = FixtureDefinitionWorkspaceBinding::new([Ok(room()), Ok(room()), Ok(room())]);
+        let binding = FixtureDefinitionWorkspaceBinding::new([Ok(room())]);
         put_variables(&pool, &json!({"_agent_type": OLD})).await?;
         let input = Input::new(AGENT);
         let outcome =
@@ -164,12 +163,24 @@ fn the_binding_request_names_the_session_machine() -> Result<()> {
         let [BindingCall::Rebind(request)] = calls.as_slice() else {
             return Err(anyhow!("expected one activation rebind, got {calls:?}"));
         };
-        assert_eq!(request.machine_id, machine, "activation rebind machine");
+        assert_eq!(
+            request.machine_id,
+            MACHINE.to_string(),
+            "activation rebind machine"
+        );
+        Ok(())
+    })
+}
 
+#[test]
+fn unchanged_definition_bind_names_the_session_machine() -> Result<()> {
+    with_db(async |pool| {
+        let binding = FixtureDefinitionWorkspaceBinding::new([Ok(room())]);
         let body = json!({
             "provider": "inherit",
             "surfaces": ["persona"],
-            "prompts": {"persona": "Synthetic machine binding."}
+            "prompts": {"persona": "Synthetic machine binding."},
+            "workflows": {"rule_selectors": {}},
         });
         let conn = pool.get().await?;
         conn.execute(
@@ -187,7 +198,7 @@ fn the_binding_request_names_the_session_machine() -> Result<()> {
             })
             .await?;
         let Definition::Found(definition) = definition else {
-            return Err(anyhow!("missing synthetic machine binding definition"));
+            return Err(anyhow!("expected a found definition, got {definition:?}"));
         };
         let hash = definition_pin(&resolved_body(definition.body.normalized(), Some("codex")))?;
         put_variables(
@@ -213,8 +224,19 @@ fn the_binding_request_names_the_session_machine() -> Result<()> {
         let [BindingCall::BindUnchanged(request)] = calls.as_slice() else {
             return Err(anyhow!("expected one unchanged apply bind, got {calls:?}"));
         };
-        assert_eq!(request.machine_id, machine, "unchanged apply machine");
+        assert_eq!(
+            request.machine_id,
+            MACHINE.to_string(),
+            "unchanged apply machine"
+        );
+        Ok(())
+    })
+}
 
+#[test]
+fn session_start_default_bind_names_the_session_machine() -> Result<()> {
+    with_db(async |pool| {
+        let binding = FixtureDefinitionWorkspaceBinding::new([Ok(room())]);
         put_variables(&pool, &json!({})).await?;
         batch(
             &pool,
@@ -244,7 +266,11 @@ fn the_binding_request_names_the_session_machine() -> Result<()> {
             ));
         };
         assert!(request.definition.is_none());
-        assert_eq!(request.machine_id, machine, "default workspace machine");
+        assert_eq!(
+            request.machine_id,
+            MACHINE.to_string(),
+            "default workspace machine"
+        );
         Ok(())
     })
 }
