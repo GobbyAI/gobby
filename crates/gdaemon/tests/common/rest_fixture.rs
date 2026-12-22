@@ -480,6 +480,10 @@ pub(crate) const CONFIG_WRITE: &str = "config_write";
 /// The relay tool a relaying fixture adds to the Native server.
 pub(crate) const RELAY: &str = "relay_tool";
 
+/// The read-only tool [`RELAY`] calls in process. In-process calls reach only read-only,
+/// nested-callable tools.
+pub(crate) const NESTED_READ: &str = "nested_read_tool";
+
 /// A session-argument fixture's Native tool that takes any `session_id`.
 pub(crate) const SESSION_TOOL: &str = "session_tool";
 /// A session-argument fixture's Native tool whose argument check accepts only
@@ -547,7 +551,7 @@ impl Family {
         )
     }
 
-    /// The relay tool: logged as every Native tool is, it then calls `native_tool` in process
+    /// The relay tool: logged as every Native tool is, it then calls [`NESTED_READ`] in process
     /// under the carrier it was given.
     fn relay(log: &Arc<Log>) -> ToolDefinition {
         let log = Arc::clone(log);
@@ -581,9 +585,7 @@ impl Family {
                             let Value::Object(arguments) = arguments else {
                                 unreachable!("an object literal")
                             };
-                            log.slot
-                                .call(NATIVE, "native_tool", arguments, carrier)
-                                .await
+                            log.slot.call(NATIVE, NESTED_READ, arguments, carrier).await
                         }
                         None => Err(InProcessDispatchError::Unauthorized),
                     };
@@ -639,7 +641,15 @@ impl ToolFamily for Family {
                 Extra::ConfigWrite => vec![Family::tool(&self.0, CONFIG_WRITE, |_, principal| {
                     config_write(principal)
                 })],
-                Extra::Relay => vec![Family::relay(&self.0)],
+                Extra::Relay => vec![
+                    Family::relay(&self.0),
+                    Family::tool(
+                        &self.0,
+                        NESTED_READ,
+                        |arguments, _| json!({"success": true, "echo": arguments}),
+                    )
+                    .read_only(true),
+                ],
                 Extra::SessionArgument => vec![
                     Family::schema_tool(
                         &self.0,
@@ -1058,13 +1068,14 @@ impl Fixture {
             "failing_tool",
             CONFIG_WRITE,
             RELAY,
+            NESTED_READ,
             SESSION_TOOL,
             UUID_TOOL,
         ]
         .into_iter()
         .filter(|tool| match *tool {
             CONFIG_WRITE => extra == Extra::ConfigWrite,
-            RELAY => extra == Extra::Relay,
+            RELAY | NESTED_READ => extra == Extra::Relay,
             SESSION_TOOL | UUID_TOOL => extra == Extra::SessionArgument,
             _ => true,
         })
