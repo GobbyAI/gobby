@@ -176,8 +176,15 @@ async fn activate_in<B: DefinitionWorkspaceBinding>(
                 && current_agent.is_none_or(str::is_empty)
                 && let Some((project, seq_num)) = session.workspace_location()
             {
-                bind_default_workspace_only(tx, binding, input.session_id, project, seq_num)
-                    .await?;
+                bind_default_workspace_only(
+                    tx,
+                    binding,
+                    input.session_id,
+                    session.machine_id,
+                    project,
+                    seq_num,
+                )
+                .await?;
             }
             return Ok(None);
         }
@@ -255,6 +262,7 @@ async fn bind_default_workspace_only<B: DefinitionWorkspaceBinding>(
     tx: &Transaction<'_>,
     binding: &B,
     session_id: Uuid,
+    machine_id: Uuid,
     project_id: Uuid,
     seq_num: i32,
 ) -> Result<(), ActivationError> {
@@ -265,7 +273,7 @@ async fn bind_default_workspace_only<B: DefinitionWorkspaceBinding>(
     const INJECTED: &str = "_agent_workspace_injected";
     let request = DefinitionBindingRequest {
         session_id: session_id.to_string(),
-        machine_id: String::new(),
+        machine_id: machine_id.to_string(),
         project_id: project_id.to_string(),
         seq_num,
         definition: None,

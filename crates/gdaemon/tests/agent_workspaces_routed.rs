@@ -424,6 +424,31 @@ fn a_failed_node_call_commits_nothing() {
 }
 
 #[test]
+fn an_invalid_machine_id_refuses_without_dispatch_or_writes() {
+    fixture(async |fixture| {
+        seed_node_session(&fixture.pool, SESSION).await;
+        let router = Router::new(&fixture);
+        let mut receiver = router.connect();
+        for machine_id in ["", "invalid-machine"] {
+            let mut request = request(NODE, SESSION, 7, false);
+            request.machine_id = machine_id.to_owned();
+            let attempts = Attempts::default();
+            let bind = router.bind(&request, &attempts, Instant::now() + WAIT);
+            tokio::pin!(bind);
+            let result = tokio::select! {
+                biased;
+                _ = receiver.recv() => panic!("invalid machine must not dispatch"),
+                result = &mut bind => result,
+            };
+            refused(result, "invalid_machine_id");
+            assert_eq!(attempts.get(), 1);
+            assert_eq!(stored(&fixture.pool, SESSION).await, None);
+            assert!(!fixture.root().exists());
+        }
+    });
+}
+
+#[test]
 fn routed_reply_paths_accept_windows_and_posix_absolute_paths() {
     fixture(async |fixture| {
         seed_node_session(&fixture.pool, SESSION).await;

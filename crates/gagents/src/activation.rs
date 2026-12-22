@@ -290,13 +290,12 @@ pub(crate) async fn write_activation<B: DefinitionWorkspaceBinding>(
         delete_step_instances(tx, session_id).await?;
     }
     if let Some(workspace) = &commit.workspace {
-        let location = session.and_then(ActivationSession::workspace_location);
         *receipt = rebind_workspace(
             tx,
             session_id,
             commit.definition,
             workspace,
-            location,
+            session,
             &mut delta,
         )
         .await?;
@@ -448,15 +447,20 @@ async fn rebind_workspace<B: DefinitionWorkspaceBinding>(
     session_id: Uuid,
     definition: &AgentDefinitionPin,
     workspace: &WorkspaceChange<'_, B>,
-    location: Option<(Uuid, i32)>,
+    session: Option<&ActivationSession>,
     delta: &mut Map<String, Value>,
 ) -> Result<Option<B::Receipt>, ActivationError> {
     let agent = definition.identity.name.as_str();
     let persistent = workspace.persistent && agent != "default";
-    let (dir, receipt) = if let Some((project_id, seq_num)) = location {
+    let location = session.and_then(|session| {
+        session
+            .workspace_location()
+            .map(|(project_id, seq_num)| (project_id, seq_num, session.machine_id))
+    });
+    let (dir, receipt) = if let Some((project_id, seq_num, machine_id)) = location {
         let request = DefinitionBindingRequest {
             session_id: session_id.to_string(),
-            machine_id: String::new(),
+            machine_id: machine_id.to_string(),
             project_id: project_id.to_string(),
             seq_num,
             definition: Some(definition.clone()),
