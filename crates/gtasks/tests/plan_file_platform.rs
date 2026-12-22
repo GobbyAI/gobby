@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_tasks::mcp::{HubConnector, compose, plan_file_candidate_fragments};
@@ -34,7 +35,10 @@ fn listed_and_refused_before_any_read() -> Result<()> {
         Arc::new(|| postgres::Client::connect(UNREACHABLE, postgres::NoTls));
     let machine = Uuid::parse_str(MACHINE)?;
     let registry = ToolRegistry::new(compose(plan_file_candidate_fragments(
-        pool, machine, connect,
+        pool,
+        machine,
+        connect,
+        config_channel(ConfigEpoch::unpublished()).1,
     )))?;
     registry.tool(OPS, TOOL).context("plan file tool listed")?;
     let context = ToolContext {
