@@ -328,8 +328,9 @@ async fn wake_state_reads_status_route_unread_and_handoff_pending() -> Result<()
     Ok(())
 }
 
-/// W2: web chat first, then the managed terminal (bound, or named by the terminal context),
-/// then SDK for a sub-agent and nothing for a depth-0 session.
+/// W2: web chat first, then the bound managed terminal, then SDK for a sub-agent and nothing
+/// for a depth-0 session. A pane only the terminal context names is no route; Python's
+/// context fallback (storage/terminals.py:430-454) is a named difference.
 #[tokio::test]
 async fn wake_state_routes_like_python() -> Result<()> {
     let hub = Hub::new().await?;
@@ -382,10 +383,7 @@ async fn wake_state_routes_like_python() -> Result<()> {
             machine_id: NODE.to_string(),
         }
     );
-    assert_eq!(
-        hub.state(named).await?.route,
-        WakeRoute::LocalTerminal(named_terminal.to_string())
-    );
+    assert_eq!(hub.state(named).await?.route, WakeRoute::Unavailable);
     assert_eq!(hub.state(foreign).await?.route, WakeRoute::Unavailable);
     assert_eq!(hub.state(exited).await?.route, WakeRoute::Unavailable);
     Ok(())
