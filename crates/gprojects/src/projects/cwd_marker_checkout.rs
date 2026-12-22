@@ -489,7 +489,7 @@ fn refresh_marker_expected_id(
         .filter(|marker| marker_id_matches(marker, expected))
         .ok_or(Refresh::Mismatch)?;
     // Registration carries a held checkout on Unix. Windows needs that binding before it writes.
-    Err(io::ErrorKind::Unsupported.into())
+    Err(io::Error::from(io::ErrorKind::Unsupported).into())
 }
 
 #[cfg(all(test, windows))]
