@@ -25,6 +25,8 @@ pub(crate) fn validate_location(path: &Path, root_path: &Path) -> anyhow::Result
         !path.starts_with(root_path),
         "receipt must stay outside the repository root"
     );
+    #[cfg(not(unix))]
+    anyhow::bail!("receipt location requires Unix ownership validation");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -35,11 +37,11 @@ pub(crate) fn validate_location(path: &Path, root_path: &Path) -> anyhow::Result
             metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0,
             "receipt parent must be a private owned directory"
         );
+        if path.exists() {
+            require_private_file(&File::open(path)?)?;
+        }
+        Ok(())
     }
-    if path.exists() {
-        require_private_file(&File::open(path)?)?;
-    }
-    Ok(())
 }
 
 /// Reads an existing receipt. `Ok(None)` means no file exists; a file that cannot be
@@ -92,6 +94,8 @@ pub(crate) fn no_symlinks(path: &Path) -> anyhow::Result<()> {
 pub(crate) fn require_private_file(file: &File) -> anyhow::Result<()> {
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "expected a regular private file");
+    #[cfg(not(unix))]
+    anyhow::bail!("retirement requires Unix ownership validation");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -101,8 +105,6 @@ pub(crate) fn require_private_file(file: &File) -> anyhow::Result<()> {
             metadata.uid() == uid && metadata.mode() & 0o077 == 0,
             "file must be owner-only and owned by this user"
         );
+        Ok(())
     }
-    #[cfg(not(unix))]
-    anyhow::bail!("retirement requires Unix ownership validation");
-    Ok(())
 }
