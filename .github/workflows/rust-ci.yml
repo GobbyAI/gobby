@@ -5,6 +5,7 @@ on:
     branches: [main, "0.5.0", "0.9.0"]
     paths:
       - ".config/nextest.toml"
+      - ".github/actions/test-falkordb/**"
       - ".github/actions/test-postgres/**"
       - ".github/workflows/rust-ci.yml"
       - ".github/workflows/release-gcode.yml"
@@ -23,6 +24,7 @@ on:
     branches: [main, "0.9.0"]
     paths:
       - ".config/nextest.toml"
+      - ".github/actions/test-falkordb/**"
       - ".github/actions/test-postgres/**"
       - ".github/workflows/rust-ci.yml"
       - ".github/workflows/release-gcode.yml"
@@ -62,6 +64,9 @@ jobs:
 
       - name: Start isolated Rust test database
         uses: ./.github/actions/test-postgres
+
+      - name: Start isolated graph store
+        uses: ./.github/actions/test-falkordb
 
       - name: Install uv for Python interoperability tests
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
@@ -298,6 +303,9 @@ jobs:
           docker logs gobby-postgres-ci
           exit 1
 
+      - name: Start isolated graph store
+        uses: ./.github/actions/test-falkordb
+
       - name: Create the gcode test database and machine identity
         run: |
           docker exec gobby-postgres-ci psql -U gobby -d gobby -c "CREATE DATABASE gobby_gcode_test"
@@ -367,6 +375,9 @@ jobs:
 
       - name: Start isolated Rust test database
         uses: ./.github/actions/test-postgres
+
+      - name: Start isolated graph store
+        uses: ./.github/actions/test-falkordb
 
       - name: Install uv for Python interoperability tests
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
