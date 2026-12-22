@@ -108,6 +108,8 @@ pub use worktree::WorktreeLane;
 /// once into [`Lanes::build`]. Each comes from serve's own handles; none is re-read from disk.
 #[derive(Clone)]
 pub struct LaneHandles {
+    /// The published native transcript attachment reader when communications owns it.
+    pub comms_mirror_read: Option<Arc<dyn gobby_core::comms_mirror_read::CommsMirrorRead>>,
     /// The serve pool.
     pub pool: Arc<Pool>,
     /// The Gobby home.

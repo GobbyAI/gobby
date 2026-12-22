@@ -78,6 +78,7 @@ fn door<D: RuleDriver + 'static>(
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let handles = lane_handles(&hub.pool, &hub.transcripts, &hub.home, uuid(HUB)?);
     extensions.insert(LaneHandles {
+        comms_mirror_read: None,
         config: config.clone(),
         activity: Arc::new(pulse.clone()),
         ..handles

@@ -93,6 +93,21 @@ impl RecoveryJobs {
         Ok(())
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) async fn join_test_jobs(&self) -> anyhow::Result<()> {
+        let tasks = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("test job owner was poisoned"))?
+            .take();
+        if let Some(mut tasks) = tasks {
+            while let Some(result) = tasks.join_next().await {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn shutdown(&self) {
         let tasks = self
             .0
