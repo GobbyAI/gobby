@@ -71,7 +71,9 @@ impl ToolRegistrations for NativeToolsSlot {
                 tools
                     .registry()
                     .tool(server, tool)
-                    .is_some_and(|registration| registration.read_only())
+                    .is_some_and(|registration| {
+                        registration.read_only() && registration.nested_callable()
+                    })
             }))
         })
     }
