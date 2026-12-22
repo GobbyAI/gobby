@@ -459,3 +459,263 @@ fn a_dangling_yaml_link_inside_the_checkout_is_skipped_and_retirement_proceeds()
         assert_eq!(escaping.orphaned, 0);
     });
 }
+
+#[cfg(windows)]
+fn register_replacement(db: &mut Client, root: &Path) {
+    let updated = db
+        .execute(
+            "UPDATE project_checkouts SET root_path = $3 WHERE machine_id = $1 AND project_id = $2",
+            &[&LOCAL, &PROJECT, &root.to_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+}
+
+#[cfg(windows)]
+fn live_pipelines(db: &mut Client) -> Vec<String> {
+    db.query(
+        "SELECT name FROM pipeline_definitions WHERE project_id = $1 AND deleted_at IS NULL
+         ORDER BY name",
+        &[&PROJECT],
+    )
+    .unwrap()
+    .into_iter()
+    .map(|row| row.get(0))
+    .collect()
+}
+
+#[cfg(windows)]
+fn write_pipeline(checkout: &Path, name: &str) {
+    write(
+        &checkout.join(".gobby/workflows"),
+        FILES[1].0,
+        &FILES[1].1.replace("reload-pipeline", name),
+    );
+}
+
+#[cfg(windows)]
+fn init_checkout(root: &Path) {
+    git(root, &["init", "-q"]);
+    git(root, &["commit", "-qm", "fixture", "--allow-empty"]);
+}
+
+#[cfg(windows)]
+fn add_linked_checkout(root: &Path, linked: &Path) {
+    git(
+        root,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_reload_admits_ordinary_and_linked_checkouts() {
+    let main = Scratch::new();
+    let scratch = Scratch::new();
+    let linked = scratch.0.join("linked");
+    let home = scratch.0.join("home");
+    fs::create_dir(&home).unwrap();
+    init_checkout(&main.0);
+    add_linked_checkout(&main.0, &linked);
+    write_pipeline(&main.0, "ordinary-pipeline");
+    write_pipeline(&linked, "linked-overlay");
+
+    with_database(|db, pool, runtime| {
+        let pool = Arc::new(pool);
+        register(db, LOCAL, PROJECT, &main.0);
+        let ordinary = reload_project(&home, &pool, runtime);
+        assert_eq!(ordinary.synced, 1);
+        assert!(ordinary.errors.is_empty());
+        assert_eq!(live_pipelines(db), ["ordinary-pipeline"]);
+
+        register_replacement(db, &linked);
+        write_pipeline(&main.0, "primary-pipeline");
+        let redirected = reload_project(&home, &pool, runtime);
+        assert_eq!(redirected.synced, 1);
+        assert_eq!(redirected.orphaned, 1);
+        assert!(redirected.errors.is_empty());
+        assert_eq!(live_pipelines(db), ["primary-pipeline"]);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_reload_refuses_unverified_checkout_selection() {
+    use gobby_core::files_home::{ReadOnlyFilesHome, RelPath};
+
+    let main = Scratch::new();
+    let scratch = Scratch::new();
+    let linked = scratch.0.join("linked");
+    let alternate = scratch.0.join("alternate");
+    let junction = scratch.0.join("junction");
+    let home = scratch.0.join("home");
+    fs::create_dir(&home).unwrap();
+    init_checkout(&main.0);
+    add_linked_checkout(&main.0, &linked);
+    add_linked_checkout(&main.0, &alternate);
+    write_pipeline(&main.0, "retained-pipeline");
+
+    with_database(|db, pool, runtime| {
+        let pool = Arc::new(pool);
+        register(db, LOCAL, PROJECT, &main.0);
+        assert_eq!(reload_project(&home, &pool, runtime).synced, 1);
+        assert_eq!(live_pipelines(db), ["retained-pipeline"]);
+        write_pipeline(&main.0, "unverified-primary");
+        write_pipeline(&linked, "unverified-origin");
+        write_pipeline(&alternate, "unverified-alternate");
+
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&main.0)
+            .status()
+            .expect("run junction fixture command");
+        assert!(status.success(), "create junction fixture");
+        register_replacement(db, &junction);
+        let reparse = reload_project(&home, &pool, runtime);
+        fs::remove_dir(&junction).unwrap();
+        assert_eq!(reparse.synced, 0);
+        assert_eq!(reparse.orphaned, 0);
+        assert_eq!(live_pipelines(db), ["retained-pipeline"]);
+
+        let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+        let backlink = linked
+            .join(pointer.trim().strip_prefix("gitdir: ").unwrap())
+            .join("gitdir");
+        let alternate_marker = alternate.join(".git");
+        let marker = RelPath::new(".git").unwrap();
+        let marker_identity = |root: &Path| {
+            ReadOnlyFilesHome::hold_readable(root)
+                .unwrap()
+                .open_read(&marker)
+                .unwrap()
+                .identity()
+        };
+        assert_ne!(marker_identity(&linked), marker_identity(&alternate));
+        fs::write(backlink, alternate_marker.to_str().unwrap()).unwrap();
+        register_replacement(db, &linked);
+        let mismatched = reload_project(&home, &pool, runtime);
+        assert_eq!(mismatched.synced, 0);
+        assert_eq!(mismatched.orphaned, 0);
+        assert_eq!(live_pipelines(db), ["retained-pipeline"]);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_reload_refuses_new_nearer_git_marker() {
+    let main = Scratch::new();
+    let child = main.0.join("registered-child");
+    let home = main.0.join("home");
+    fs::create_dir(&child).unwrap();
+    fs::create_dir(&home).unwrap();
+    init_checkout(&main.0);
+    write_pipeline(&child, "seeded-pipeline");
+
+    with_database(|db, pool, runtime| {
+        let pool = Arc::new(pool);
+        register(db, LOCAL, PROJECT, &child);
+        assert_eq!(reload_project(&home, &pool, runtime).synced, 1);
+        assert_eq!(live_pipelines(db), ["seeded-pipeline"]);
+
+        write_pipeline(&child, "stale-inventory");
+        let checkouts = runtime
+            .block_on(registered_checkouts(&pool, LOCAL, Some(PROJECT)))
+            .unwrap();
+        let plan = plan_reload(&home, &checkouts);
+        fs::create_dir(child.join(".git")).unwrap();
+        let store = PipelineStore::from_shared_pool(pool);
+        let report = runtime.block_on(apply_reload(&store, &plan)).unwrap();
+        assert_eq!(report.synced, 0);
+        assert_eq!(report.orphaned, 0);
+        assert_eq!(live_pipelines(db), ["seeded-pipeline"]);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_reload_rechecks_checkout_between_retirements() {
+    let main = Scratch::new();
+    let child = main.0.join("registered-child");
+    let home = main.0.join("home");
+    fs::create_dir(&child).unwrap();
+    fs::create_dir(&home).unwrap();
+    init_checkout(&main.0);
+    let workflows = child.join(".gobby/workflows");
+    for (path, body) in FILES {
+        write(&workflows, path, body);
+    }
+
+    with_database(|db, pool, runtime| {
+        let pool = Arc::new(pool);
+        register(db, LOCAL, PROJECT, &child);
+        assert_eq!(reload_project(&home, &pool, runtime).synced, 4);
+        for (path, _) in FILES {
+            fs::remove_file(workflows.join(path)).unwrap();
+        }
+        let checkouts = runtime
+            .block_on(registered_checkouts(&pool, LOCAL, Some(PROJECT)))
+            .unwrap();
+        let plan = plan_reload(&home, &checkouts);
+        let store = PipelineStore::from_shared_pool(pool);
+
+        let report = std::thread::scope(|threads| {
+            let mut barrier = db.transaction().unwrap();
+            barrier
+                .batch_execute("LOCK TABLE agent_definitions IN ACCESS EXCLUSIVE MODE")
+                .unwrap();
+            let applying = threads.spawn(|| runtime.block_on(apply_reload(&store, &plan)));
+            // Wait for the first retirement to reach PostgreSQL with its checkout
+            // check already complete, then add the nearer marker before it finishes.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let waiting: bool = barrier
+                    .query_one(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM pg_locks
+                             WHERE locktype = 'relation' AND NOT granted
+                               AND relation = 'agent_definitions'::regclass
+                               AND database = (SELECT oid FROM pg_database
+                                               WHERE datname = current_database())
+                         )",
+                        &[],
+                    )
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "agent retirement never reached the lock"
+                );
+            }
+            fs::create_dir(child.join(".git")).unwrap();
+            barrier.commit().unwrap();
+            applying.join().unwrap().unwrap()
+        });
+        assert_eq!(report.synced, 0);
+        assert_eq!(report.orphaned, 1);
+        assert!(report.errors.is_empty());
+        let live_names: Vec<String> = db
+            .query(
+                "SELECT name FROM agent_definitions WHERE project_id = $1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT name FROM pipeline_definitions WHERE project_id = $1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT name FROM rule_definitions WHERE project_id = $1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT name FROM session_variable_defaults WHERE project_id = $1 AND deleted_at IS NULL
+                 ORDER BY name",
+                &[&PROJECT],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            live_names,
+            ["reload-pipeline", "reload-rule", "reload-variable"]
+        );
+    });
+}
