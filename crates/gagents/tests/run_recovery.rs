@@ -48,8 +48,13 @@ const LIVE_GROUP: i64 = 7002;
 /// Thirty days: older than any attempt a row seeds, so a machine up this long has not restarted
 /// since.
 const LONG_UPTIME: Duration = Duration::from_secs(86_400 * 30);
-/// The host budget a pass gets in these rows.
-const HOST_BUDGET: Duration = Duration::from_millis(600);
+/// The host budget a pass gets in rows that do not test the budget. The budget is wall-clock
+/// time from the start of the pass, hub queries included, so it is long enough that a slow hub
+/// never ends one of these passes before its last question.
+const HOST_BUDGET: Duration = Duration::from_secs(10);
+/// The host budget of a pass in the row that tests the budget, given through
+/// [`World::pass_within`].
+const BUDGET_ROW_BUDGET: Duration = Duration::from_secs(2);
 
 fn fixture(test: impl AsyncFnOnce(&World<'_>)) {
     let url = database_url_for_tests().expect("isolated test hub URL");
@@ -512,6 +517,20 @@ impl World<'_> {
     }
 
     async fn pass_holding(&self, recovery: &mut RunRecovery, held: &[Uuid]) -> PassOutcome {
+        self.pass_as(recovery, held, HOST_BUDGET).await
+    }
+
+    /// A pass with `budget` in place of [`HOST_BUDGET`].
+    async fn pass_within(&self, recovery: &mut RunRecovery, budget: Duration) -> PassOutcome {
+        self.pass_as(recovery, &[], budget).await
+    }
+
+    async fn pass_as(
+        &self,
+        recovery: &mut RunRecovery,
+        held: &[Uuid],
+        budget: Duration,
+    ) -> PassOutcome {
         recovery
             .pass(&Pass {
                 pool: self.pool,
@@ -519,7 +538,7 @@ impl World<'_> {
                 machine_id: MACHINE,
                 ports: self,
                 held_terminals: held,
-                host_budget: HOST_BUDGET,
+                host_budget: budget,
             })
             .await
     }
