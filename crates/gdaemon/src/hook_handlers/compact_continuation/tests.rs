@@ -537,7 +537,10 @@ enum AgyCompactOutcome {
     Refused,
 }
 
-fn exercise_held_agy_compact(outcome: AgyCompactOutcome) -> anyhow::Result<()> {
+fn exercise_held_agy_compact(
+    outcome: AgyCompactOutcome,
+    submitted: TypedDelivery,
+) -> anyhow::Result<Option<Uuid>> {
     use gobby_core::bootstrap::RouteBackend;
     use gobby_sessions::{
         handoff_dispatch::{ClaimSite, claim_staged_compact, fail_staged_compact},
@@ -547,7 +550,8 @@ fn exercise_held_agy_compact(outcome: AgyCompactOutcome) -> anyhow::Result<()> {
     use tokio::{sync::Notify, time::timeout};
 
     use crate::hook_handoff_delivery::{
-        ContinuationTarget, Owner as DeliveryOwner, StagedDelivery, boundary::BoundaryBinding,
+        ContinuationTarget, Owner as DeliveryOwner, StagedDelivery, agy,
+        boundary::{BoundaryBinding, TerminalProcess},
     };
 
     with_fixture(async move |fixture| {
@@ -582,7 +586,10 @@ fn exercise_held_agy_compact(outcome: AgyCompactOutcome) -> anyhow::Result<()> {
         let attempt_id = seed_compact_attempt(&fixture).await?;
         let latch = RouteLatch::new(RouteBackend::Native, WsRoutes::Registered)?;
         let owner = DeliveryOwner::bind(&latch).expect("fixture native owner");
-        let ports = Arc::new(Ports::default());
+        let ports = Arc::new(Ports {
+            submitted,
+            ..Ports::default()
+        });
         let composer_requested = Arc::new(Notify::new());
         let allow_composer = Arc::new(Notify::new());
         let released = Arc::new(Notify::new());
@@ -598,22 +605,46 @@ fn exercise_held_agy_compact(outcome: AgyCompactOutcome) -> anyhow::Result<()> {
                 (!matches!(outcome, AgyCompactOutcome::Refused)).then_some(composer)
             }
         };
-        let observation = {
-            let observed = observe_attempt.clone();
-            let allowed = allow_observation.clone();
-            async move {
-                allowed.notified().await;
-                observed.notify_one();
-                matches!(outcome, AgyCompactOutcome::Boundary)
-            }
-        };
         let binding = BoundaryBinding {
             session_id: SESSION,
             machine_id: SCOPE.machine_id,
             project_id: Some(SCOPE.project_id),
             source: "agy".to_owned(),
             external_id: SESSION.to_string(),
-            process: None,
+            process: Some(TerminalProcess {
+                terminal_id: SESSION,
+                pid: 123,
+                started_at: 145.5,
+            }),
+        };
+        let observation = {
+            let observed = observe_attempt.clone();
+            let allowed = allow_observation.clone();
+            let mut binding = binding.clone();
+            let attempt_id = attempt_id.clone();
+            agy::Observer::fixture(Box::pin(async move {
+                allowed.notified().await;
+                let outcome = match outcome {
+                    AgyCompactOutcome::Boundary => agy::Outcome::Boundary,
+                    AgyCompactOutcome::EmptyConversation => agy::Outcome::EmptyConversation,
+                    AgyCompactOutcome::Cancelled => agy::Outcome::Cancelled,
+                    AgyCompactOutcome::MissingBoundary => {
+                        binding
+                            .process
+                            .as_mut()
+                            .expect("fixture process")
+                            .started_at -= 1.0;
+                        agy::Outcome::Boundary
+                    }
+                    AgyCompactOutcome::Refused => agy::Outcome::MissingBoundary,
+                };
+                observed.notify_one();
+                agy::Observation {
+                    binding,
+                    attempt_id,
+                    outcome,
+                }
+            }))
         };
         let first_read = || {
             get_handoff(
@@ -634,7 +665,8 @@ fn exercise_held_agy_compact(outcome: AgyCompactOutcome) -> anyhow::Result<()> {
                         attempt_id: attempt_id.clone(),
                         site: ClaimSite::Stop,
                         composer,
-                        observe_boundary: observation,
+                        observe_boundary: std::future::pending(),
+                        agy_observer: Some(observation),
                         codex_readiness: None,
                         continuation_owner: Arc::new(fixture.owner(&ports)),
                         continuation_target: |session_id| async move {
@@ -669,6 +701,9 @@ fn exercise_held_agy_compact(outcome: AgyCompactOutcome) -> anyhow::Result<()> {
             ports.trace().is_empty(),
             "no continuation before the boundary"
         );
+        let mut wrong_source = binding.clone();
+        wrong_source.source = "codex".to_owned();
+        assert!(!owner.notify_compact(&fixture.pool, &wrong_source).await?);
         if let Some(stale) = stale_claim {
             assert_eq!(stale.session_id, binding.session_id);
             assert_ne!(stale.attempt_id, attempt_id);
@@ -706,6 +741,7 @@ fn exercise_held_agy_compact(outcome: AgyCompactOutcome) -> anyhow::Result<()> {
                 ],
                 "a confirmed AGY boundary must schedule exactly one retrieval-only continuation"
             );
+            assert!(fixture.mailbox.pending(SESSION).await?.is_empty());
             let (left, right) = tokio::join!(first_read(), first_read());
             let reads = [left?, right?];
             assert_eq!(reads.iter().filter(|read| read["found"] == true).count(), 1);
@@ -716,27 +752,58 @@ fn exercise_held_agy_compact(outcome: AgyCompactOutcome) -> anyhow::Result<()> {
             assert!(!owner.notify_compact(&fixture.pool, &binding).await?);
             assert!(ports.trace().is_empty(), "idle without a compact boundary");
             assert_eq!(first_read().await?["found"], false);
+            let expected = match outcome {
+                AgyCompactOutcome::Refused => "dispatch_failed",
+                AgyCompactOutcome::EmptyConversation => "compact_empty_conversation",
+                AgyCompactOutcome::Cancelled => "compact_cancelled",
+                AgyCompactOutcome::MissingBoundary => "compact_unconfirmed",
+                AgyCompactOutcome::Boundary => unreachable!(),
+            };
+            let failure: Option<String> = fixture
+                .pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT variables -> 'context_compact_handoff_result' ->> 'error_code'
+                 FROM session_variables WHERE session_id = $1",
+                    &[&SESSION],
+                )
+                .await?
+                .get(0);
+            assert_eq!(failure.as_deref(), Some(expected));
         }
         let receipt = fixture.pool.get().await?.query_opt(
             "SELECT continuation_session_id FROM session_handoff_deliveries WHERE attempt_id = $1",
             &[&attempt_id],
         ).await?;
-        assert_eq!(
-            receipt.map(|row| row.get::<_, Uuid>(0)),
-            matches!(outcome, AgyCompactOutcome::Boundary).then_some(SESSION),
-        );
-        Ok(())
+        Ok(receipt.map(|row| row.get(0)))
     })
 }
 
 #[test]
 fn agy_continues_once_after_receipt_and_hold() -> anyhow::Result<()> {
-    exercise_held_agy_compact(AgyCompactOutcome::Boundary)
+    for submitted in [
+        TypedDelivery::ConfirmedBeforeAgent,
+        TypedDelivery::SubmittedUnconfirmed,
+    ] {
+        assert_eq!(
+            exercise_held_agy_compact(AgyCompactOutcome::Boundary, submitted)?,
+            Some(SESSION)
+        );
+    }
+    Ok(())
 }
 
 #[test]
 fn agy_compact_boundary_is_bound_to_the_attempt() -> anyhow::Result<()> {
-    exercise_held_agy_compact(AgyCompactOutcome::MissingBoundary)
+    assert_eq!(
+        exercise_held_agy_compact(
+            AgyCompactOutcome::MissingBoundary,
+            TypedDelivery::ConfirmedBeforeAgent,
+        )?,
+        None
+    );
+    Ok(())
 }
 
 #[test]
@@ -746,7 +813,10 @@ fn agy_idle_without_compact_keeps_handoff_unconsumed() -> anyhow::Result<()> {
         AgyCompactOutcome::EmptyConversation,
         AgyCompactOutcome::Cancelled,
     ] {
-        exercise_held_agy_compact(outcome)?;
+        assert_eq!(
+            exercise_held_agy_compact(outcome, TypedDelivery::ConfirmedBeforeAgent)?,
+            None
+        );
     }
     Ok(())
 }
@@ -794,6 +864,7 @@ fn staged_owner_releases_hold_then_waits_for_receipt_and_codex_readiness() -> an
                         site: ClaimSite::Stop,
                         composer: async move { Some(composer) },
                         observe_boundary: std::future::pending::<bool>(),
+                        agy_observer: None,
                         codex_readiness: Some(Box::new(move || {
                             observe_checked.notify_one();
                             let outcome = if observe_ready.load(Ordering::Acquire) {

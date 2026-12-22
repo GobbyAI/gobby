@@ -159,9 +159,11 @@ impl BoundaryRegistry {
         F: Future<Output = Result<bool, E>>,
     {
         let mut waiters = self.waiters.lock().await;
-        let mut matches = waiters
-            .values_mut()
-            .filter(|waiter| waiter.submitted && waiter.binding.matches_boundary(binding));
+        let mut matches = waiters.values_mut().filter(|waiter| {
+            waiter.submitted
+                && waiter.binding.source != "agy"
+                && waiter.binding.matches_boundary(binding)
+        });
         let Some(waiter) = matches.next() else {
             return Ok(false);
         };

@@ -21,6 +21,8 @@ const RUN: Uuid = Uuid::from_u128(0x32000000000040008000000000000030);
 #[derive(Default)]
 struct Hosts {
     closed: bool,
+    expected_source: Option<&'static str>,
+    agy_compact: bool,
     target_missing: bool,
     target_dead: bool,
     interrupt_error: bool,
@@ -32,6 +34,10 @@ struct Hosts {
 }
 
 impl HandoffStageHost for Hosts {
+    fn supports_agy_compact(&self, _: Uuid, _: &HandoffTerminal) -> bool {
+        self.agy_compact
+    }
+
     fn terminal_target(&self, session_id: Uuid) -> BoxFut<'_, Result<HandoffTerminal, String>> {
         Box::pin(async move {
             assert_eq!(session_id, SESSION);
@@ -48,7 +54,7 @@ impl HandoffStageHost for Hosts {
 
     fn interrupt_observer_error(&self, session_id: Uuid, source: &str) -> Option<String> {
         assert_eq!(session_id, SESSION);
-        assert_eq!(source, "codex");
+        assert_eq!(source, self.expected_source.unwrap_or("codex"));
         self.interrupt_error
             .then(|| "fixture cannot observe interrupts".into())
     }
@@ -308,17 +314,30 @@ fn stage_gates_match_python_in_order() -> Result<()> {
 #[test]
 fn agy_compact_requires_native_interactive_support() -> Result<()> {
     with_session("active", async |pool| {
-        let hosted = Hosts::default();
+        let hosted = Hosts {
+            expected_source: Some("agy"),
+            agy_compact: true,
+            ..Hosts::default()
+        };
+        let unqualified = Hosts {
+            expected_source: Some("agy"),
+            ..Hosts::default()
+        };
         let without_terminal = Hosts {
+            expected_source: Some("agy"),
+            agy_compact: true,
             target_missing: true,
             ..Hosts::default()
         };
         let without_observer = Hosts {
+            expected_source: Some("agy"),
+            agy_compact: true,
             interrupt_error: true,
             ..Hosts::default()
         };
 
         for (session_type, host) in [
+            ("terminal", &unqualified),
             ("terminal", &without_terminal),
             ("terminal", &without_observer),
             ("headless", &hosted),
