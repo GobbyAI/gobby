@@ -671,3 +671,41 @@ async fn a_rule_reads_an_absent_tool_input_as_empty() {
         (Outcome::ZeroMatch, Some(json!(true)))
     );
 }
+
+/// Guard: a block rule with no condition whose reason renders `tool_input` still blocks when
+/// the input is unavailable. Only the reason reads the input, so this isolates the render: its
+/// text may differ from Python's (docs/port/record.md), the outcome may not.
+#[tokio::test]
+async fn a_block_reason_over_an_unavailable_tool_input_still_blocks() {
+    let rule = skill_rule(
+        1,
+        None,
+        json!([{"type": "block", "reason": "Scope fixture {{ tool_input.session_id }}"}]),
+    );
+    let mut outcomes = Vec::new();
+    for (case, fields) in [
+        (
+            "marked",
+            json!({"tool_input_error": {"field": "tool_input", "code": "invalid_json"}}),
+        ),
+        ("non-object", json!({"tool_input": 42})),
+    ] {
+        let mut data = Map::from_iter([
+            (
+                "tool_name".to_owned(),
+                json!("mcp__gobby-sessions__send_keys"),
+            ),
+            ("mcp_server".to_owned(), json!("gobby-sessions")),
+            ("mcp_tool".to_owned(), json!("send_keys")),
+        ]);
+        if let Value::Object(fields) = fields {
+            data.extend(fields);
+        }
+        let pass = pass_over(data, vec![rule.clone()], &mut Queries::default()).await;
+        outcomes.push((case, pass.outcome));
+    }
+    assert_eq!(
+        outcomes,
+        vec![("marked", Outcome::Block), ("non-object", Outcome::Block)]
+    );
+}

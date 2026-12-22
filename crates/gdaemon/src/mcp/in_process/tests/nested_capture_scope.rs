@@ -210,7 +210,9 @@ async fn a_nested_capture_reads_the_callers_own_session_project_and_agent_tree()
         let (answer, ops) = nested_capture(&hub, target, None).await;
         outcomes.push((case, answer, ops));
     }
-    let read = json!({"success": true, "output": "captured", "via": "native",
+    // The in-process gateway strips `success: true` from a nested answer
+    // (route_tests.rs:1264-1268, intercept.rs:851-857).
+    let read = json!({"output": "captured", "via": "native",
         "truncated": false, "dropped_bytes": null, "total_bytes": null});
     let expected: Vec<_> = outcomes
         .iter()
