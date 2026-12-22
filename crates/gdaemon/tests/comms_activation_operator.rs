@@ -46,6 +46,7 @@ const CHAT: &str = "4200";
 const WAIT: Duration = Duration::from_secs(5);
 const TOKEN: &str = "4215:a3-loopback-fixture";
 const WEBHOOK_SECRET: &str = "a3-loopback-webhook";
+const WEBHOOK_REFERENCE: &str = "$secret:tg_hook";
 const FIRST_AUDIO: &[u8] = b"first admitted";
 
 struct Rig {
@@ -148,6 +149,11 @@ impl Rig {
     }
 
     async fn seed_channel(&self, channel: &ChannelConfig) -> Result<()> {
+        if channel.webhook_secret.as_deref() == Some(WEBHOOK_REFERENCE) {
+            SecretStore::new(self.pool.clone(), self.home.path().canonicalize()?)
+                .set_in("tg_hook", WEBHOOK_SECRET, "integration", None, None)
+                .await?;
+        }
         self.pool
             .get()
             .await?
@@ -300,6 +306,15 @@ struct Adapters(Mutex<VecDeque<Arc<dyn ChannelAdapter>>>);
 impl AdapterFactory for Adapters {
     fn adapter(&self, _: &str) -> Option<Arc<dyn ChannelAdapter>> {
         self.0.lock().unwrap().pop_front()
+    }
+
+    fn credential_names<'a>(&self, channel: &'a ChannelConfig) -> Vec<&'a str> {
+        channel
+            .webhook_secret
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("$secret:"))
+            .into_iter()
+            .collect()
     }
 }
 
@@ -1207,7 +1222,7 @@ fn telegram_channel(name: &str, project: Uuid) -> ChannelConfig {
     let mut channel = operator_channel(name, project);
     channel.config_json.insert("bot_token".into(), json!(TOKEN));
     channel.config_json.insert("poll_offset".into(), json!(0));
-    channel.webhook_secret = Some(WEBHOOK_SECRET.into());
+    channel.webhook_secret = Some(WEBHOOK_REFERENCE.into());
     channel
 }
 

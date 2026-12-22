@@ -355,6 +355,32 @@ fn connected_case(
     (channel, vec![(200, me), (200, done.clone()), (200, done)])
 }
 
+#[tokio::test]
+async fn connect_refuses_a_plaintext_webhook_setting_before_network_io() -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let root = format!("http://{}", listener.local_addr()?);
+    let (channel, _) = connected_case(
+        json!({"webhook_base_url": "https://hooks.test"}),
+        Some("fixture-setting"),
+    );
+    let adapter = TelegramAdapter::with_api_root(&root, Arc::new(Writer::default()));
+    let secrets = Secrets(Map::new());
+    let result = tokio::select! {
+        biased;
+        accepted = listener.accept() => {
+            drop(accepted?);
+            panic!("connect contacted the Bot API before rejecting the webhook setting");
+        }
+        result = adapter.connect(&channel, &secrets) => result,
+    };
+    assert!(
+        matches!(&result, Err(AdapterError::Config(text))
+            if text == "Telegram webhook secret must be a secret-store reference"),
+        "connect must refuse the configured value with a fixed configuration error"
+    );
+    Ok(())
+}
+
 /// Difference from Python: a `$secret:` webhook secret is resolved before Telegram is told
 /// it, as the webhook check resolves it. Python sends the reference itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
