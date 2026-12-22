@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::{AdmissionHandle, Door, LOG, Lease, RESPONSE_CAPABILITY, Taken, claim_detached, run};
+use super::{AdmissionHandle, Door, LOG, Lease, RESPONSE_CAPABILITY, Taken, claim_detached};
 use crate::adapter_execution::{AdapterExecutionError, AdapterOutcome, AdmittedDelivery};
 use crate::envelope::Envelope;
 use crate::hook_responses as answer;
@@ -78,11 +78,13 @@ impl Door {
         if envelope.response_capability != RESPONSE_CAPABILITY {
             return ReplayOutcome::Failed;
         }
-        let hub_id = hub.to_string();
-        let machine = envelope.input_data["machine_id"].as_str();
-        let Ok(scope @ EpochScope::Local) = EpochScope::admit(machine, None, Ok(&hub_id)) else {
+        let machine = envelope.input_data["machine_id"]
+            .as_str()
+            .and_then(|id| Uuid::try_parse(id).ok());
+        if machine != Some(hub) {
             return ReplayOutcome::MachineMismatch;
-        };
+        }
+        let scope = EpochScope::Local;
         let hook_type = envelope.hook_type.clone();
         let critical = envelope.critical;
         let mut pending = match claim_detached(ledger, envelope_id, scope).await {
@@ -130,8 +132,25 @@ impl Door {
             deadline: deadline.into_std(),
             admission: Box::new(AdmissionHandle::of(slot.as_ref())),
         });
-        let Some((_renewal, result)) = run(&mut pending, renewal, slot, execution, deadline).await
-        else {
+        // A drain pass owns its callback. Unlike live delivery, cancellation cannot hand its
+        // execution to a late finalizer after the drain has stopped.
+        let work = async move {
+            let (_slot, _renewal) = (slot, renewal);
+            execution.await
+        };
+        let fenced = async {
+            match pending.fence.clone() {
+                Some(fence) => fence.scope(work).await,
+                None => work.await,
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => None,
+            result = fenced => (Instant::now() < deadline).then_some(result),
+        };
+        let Some(result) = result else {
+            pending.release().await;
             return ReplayOutcome::AdapterTimeout;
         };
         // Ended authority keeps the file for a pass under the next lifetime.

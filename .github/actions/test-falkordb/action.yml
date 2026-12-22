@@ -1,0 +1,39 @@
+name: Isolated Rust test graph store
+description: Start a runner-local, password-protected FalkorDB for the gtest-support graph fixture.
+runs:
+  using: composite
+  steps:
+    - name: Start isolated FalkorDB
+      shell: bash
+      run: |
+        # Per-run password, masked before any use. It reaches docker and
+        # redis-cli only through the environment, never through argv.
+        password="$(openssl rand -hex 24)"
+        echo "::add-mask::${password}"
+        export REDIS_ARGS="--requirepass ${password}"
+        export REDISCLI_AUTH="${password}"
+        # Index digest (linux/amd64 + linux/arm64) of FalkorDB 6.0.4, graph module 60004.
+        docker run --detach --name gobby-rust-falkordb-test \
+          --publish 127.0.0.1:26379:6379 \
+          --tmpfs /var/lib/falkordb/data:rw \
+          --env REDIS_ARGS \
+          --env BROWSER=0 \
+          --env FALKORDB_ARGS="MAX_QUEUED_QUERIES 25 TIMEOUT_DEFAULT 30000 TIMEOUT_MAX 0 RESULTSET_SIZE 10000" \
+          falkordb/falkordb@sha256:bef8acb1d8ed9ff8d2ea251767e75c6c05cfa759f7c6bc7e1c122f27d0ea4d7f
+        for _ in {1..60}; do
+          # Ready only when the password is accepted and the graph module answers.
+          if [ "$(docker exec --env REDISCLI_AUTH gobby-rust-falkordb-test redis-cli --no-auth-warning PING 2>/dev/null)" = PONG ] &&
+            docker exec --env REDISCLI_AUTH gobby-rust-falkordb-test redis-cli -e --no-auth-warning GRAPH.LIST >/dev/null 2>&1; then
+            {
+              echo "GOBBY_TEST_FALKOR_HOST=127.0.0.1"
+              echo "GOBBY_TEST_FALKOR_PORT=26379"
+              printf 'GOBBY_TEST_FALKOR_PASSWORD=%s\n' "${password}"
+            } >> "${GITHUB_ENV}"
+            exit 0
+          fi
+          sleep 2
+        done
+        # Server log only: redis-server does not log its arguments, and the
+        # browser is off, so the log carries no password. No env or inspect dump.
+        docker logs gobby-rust-falkordb-test
+        exit 1

@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+#[cfg(unix)]
 use gobby_client as client;
 #[cfg(unix)]
 pub mod host;

@@ -7,7 +7,7 @@
 
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -264,21 +264,70 @@ async fn a_failed_replay_stores_an_answer_only_when_the_hook_itself_failed() {
     }
 }
 
-/// A replay that outlives its timeout ends there, and its late answer is still stored once, as a
-/// live hook's is.
-#[tokio::test]
-async fn a_replay_past_its_timeout_stores_its_late_answer() {
-    let gate = Gate::new(false);
-    let shared = Shared::new([Step::Gated(Arc::clone(&gate))], 5.0);
+/// Marks its flag when the replay drops the execution that holds it.
+struct DropFlag(Arc<AtomicBool>);
 
-    let replay = shared.scripted(notification(), Duration::from_millis(200));
-    assert_eq!(ended(replay).await, ReplayOutcome::AdapterTimeout);
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// A replay that outlives its timeout drops its execution before it releases the claim, so its
+/// late answer is never stored: the live redelivery runs the hook again and stores that answer.
+#[tokio::test]
+async fn a_replay_past_its_timeout_drops_its_late_answer_and_redelivery_reruns() {
+    let gate = Gate::new(false);
+    let Value::Object(late_response) = json!({"continue": false, "stopReason": "late first run"})
+    else {
+        unreachable!("a JSON object literal");
+    };
+    let first = AdapterOutcome {
+        response: late_response,
+        evaluated: true,
+        credential: None,
+        hold: None,
+    };
+    let shared = Shared::new([Step::GatedOutcome(Arc::clone(&gate), first)], 5.0);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&dropped);
+    let adapter = Arc::clone(&shared.adapter);
+
+    let replay = shared.start(
+        notification(),
+        Duration::from_millis(200),
+        move |delivery| {
+            let guard = DropFlag(flag);
+            Box::pin(async move {
+                let _guard = guard;
+                adapter.execute(delivery).await
+            })
+        },
+    );
     gate.wait_started().await;
+    assert_eq!(ended(replay).await, ReplayOutcome::AdapterTimeout);
+    // Door::replay drops the execution when its deadline select ends, before pending.release()
+    // (gingress execute/replay.rs), so the flag is set once the timeout is reported.
+    assert!(
+        dropped.load(Ordering::Acquire),
+        "timeout drops the first execution before the claim release"
+    );
     gate.open();
+    assert!(
+        shared.marker().await.is_none(),
+        "the released first run writes nothing before the redelivery"
+    );
 
     assert_eq!(
         redeliver_until_settled(&shared.live, ENVELOPE_ID, SESSION_ID, &shared.adapter).await,
-        json!({"status": 200, "body": {"continue": true}, "adapter_calls": 1})
+        json!({"status": 200, "body": {"continue": true}, "adapter_calls": 2})
+    );
+    let marker = shared.marker().await.expect("the stored answer");
+    assert_eq!(marker["status"], json!("processed"));
+    assert_eq!(marker["response"]["continue"], json!(true));
+    assert!(
+        marker["response"]["stopReason"].is_null(),
+        "nothing from the first run is written after its release"
     );
 }
 

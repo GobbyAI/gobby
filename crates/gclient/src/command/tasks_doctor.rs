@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 
 use super::listing::{click_error, split_option};
 use super::{escape_terminal_text, server_error, OperatorClient, OperatorOutput};
+use crate::command::option_suggestion::no_such_option;
 use crate::command::CommandError;
 
 const DOCTOR_TOOL: &[&str] = &["api", "mcp", "gobby-tasks-ops", "tools", "doctor_tasks"];
@@ -35,13 +36,16 @@ fn parse(arguments: &[String]) -> Result<(), OperatorOutput> {
             only_positionals = true;
             continue;
         }
-        let (flag, attached) = split_option(argument, &[]);
+        let (flag, attached) = split_option(argument);
         match flag {
             "--help" if attached.is_some() => {
                 return Err(click_error("Option '--help' does not take a value."));
             }
             "--help" => return Err(help()),
-            _ => return Err(usage(&format!("No such option '{flag}'."))),
+            _ => {
+                let long_options = &["--help"];
+                return Err(usage(&no_such_option(flag, long_options)));
+            }
         }
     }
     match positionals.as_slice() {

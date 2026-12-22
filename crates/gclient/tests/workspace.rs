@@ -1,12 +1,17 @@
 //! 3.3.2 / 3.3.15 / 3.3.17 / 3.3.21 workspace control and attach.
 
+#[cfg(unix)]
 use super::mock_daemon;
 
+#[cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
+#[cfg(unix)]
 use base64::Engine;
 use gobby_client::app::ViewerState;
+#[cfg(unix)]
+use gobby_client::daemon::LiveDaemon;
 use gobby_client::daemon::{
-    LayoutAxis, LayoutNode, LiveDaemon, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot,
+    LayoutAxis, LayoutNode, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot,
 };
 #[cfg(unix)]
 use gobby_client::frame_source::UnixSocketFrameSource;
@@ -30,8 +35,12 @@ use std::fs;
 use std::path::PathBuf;
 #[cfg(unix)]
 use tokio::net::UnixStream;
-use tokio::time::{timeout, Duration};
+#[cfg(unix)]
+use tokio::time::timeout;
+#[cfg(unix)]
+use tokio::time::Duration;
 
+#[cfg(unix)]
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn semantic_frame(symbol: &str) -> ServerMessage {
@@ -53,6 +62,7 @@ fn semantic_frame(symbol: &str) -> ServerMessage {
     })
 }
 
+#[cfg(unix)]
 fn proxy_event(terminal_id: &str, attachment_id: &str, frame: &ServerMessage) -> serde_json::Value {
     let mut framed = Vec::new();
     write_message(&mut framed, frame).expect("encode proxy frame");

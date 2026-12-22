@@ -1,12 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use gobby_core::route_family::BoxFut;
-use tokio::runtime::{Handle, RuntimeFlavor};
 use uuid::Uuid;
 
 use crate::hook_handlers::worktree::{
     CreateCheckout, CreateProject, Effect, HookScope, PinnedBase, Record, Recovered, Recovery,
-    RemoveCheckout, Stage, WitnessUpdate, WorktreeFailure, WorktreePorts,
+    RemoveCheckout, Stage, WitnessUpdate, WorktreeFailure, WorktreePorts, blocking,
     native::{LocalScope, LocalWorktrees, Registry, recovery::Recovering},
     setup::{IndexPin, ProviderHookInstaller, ProviderHookSetup},
 };
@@ -61,15 +60,6 @@ pub struct NativeWorktrees<'a, R, I> {
     pub registry: &'a R,
     pub hooks: &'a ProviderHookSetup<I>,
     pub index: &'a dyn CheckoutPin,
-}
-
-/// Run blocking Git and filesystem work in this task, handing the worker's other tasks to
-/// another worker. A single-threaded runtime has none to hand them to.
-fn blocking<T>(work: impl FnOnce() -> T) -> T {
-    match Handle::current().runtime_flavor() {
-        RuntimeFlavor::CurrentThread => work(),
-        _ => tokio::task::block_in_place(work),
-    }
 }
 
 impl<R: WorktreeServices, I> NativeWorktrees<'_, R, I> {
@@ -288,7 +278,8 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
     }
 
     async fn install_provider_hooks(&self, path: &Path) -> Effect<()> {
-        if self.hooks.provider.is_some() && !self.hooks.install(path).await {
+        let owned = crate::front_door::hook_execution::replay::detached_replay();
+        if self.hooks.provider.is_some() && !self.hooks.install_with_owner(path, owned).await {
             return Err(WorktreeFailure("Provider hook setup failed".into()));
         }
         Ok(())

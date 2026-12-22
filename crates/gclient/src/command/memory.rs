@@ -7,6 +7,7 @@ use reqwest::Method;
 use serde::Deserialize;
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 mod graph_counts;
@@ -73,7 +74,14 @@ async fn execute(
         match args.next() {
             Some("--") | None => break,
             Some("--help") => help = true,
-            Some(option) => return Err(option_error(option, GROUP_USAGE, "gobby memory")),
+            Some(option) => {
+                return Err(option_error(
+                    option,
+                    &["--help"],
+                    GROUP_USAGE,
+                    "gobby memory",
+                ))
+            }
         }
     }
     if help {
@@ -143,7 +151,12 @@ fn parse_read<'a>(
                 {
                     project = Some(value);
                 } else if is_option(arg) {
-                    return Err(option_error(arg, usage, command));
+                    let long_options: &[&str] = if allow_json {
+                        &["--help", "--json", "--project"]
+                    } else {
+                        &["--help", "--project"]
+                    };
+                    return Err(option_error(arg, long_options, usage, command));
                 } else {
                     extras.push(arg);
                 }
@@ -174,7 +187,7 @@ fn is_option(value: &str) -> bool {
     value.starts_with('-') && value != "-"
 }
 
-fn option_error(option: &str, usage: &str, command: &str) -> CommandError {
+fn option_error(option: &str, long_options: &[&str], usage: &str, command: &str) -> CommandError {
     if option.starts_with("--help=") {
         return CommandError::usage("Error: Option '--help' does not take a value.");
     }
@@ -187,7 +200,7 @@ fn option_error(option: &str, usage: &str, command: &str) -> CommandError {
             .map_or(option.len(), |(index, _)| index);
         &option[..end]
     };
-    usage_error(usage, command, &format!("No such option '{option}'."))
+    usage_error(usage, command, &no_such_option(option, long_options))
 }
 
 fn usage_error(usage: &str, command: &str, message: &str) -> CommandError {

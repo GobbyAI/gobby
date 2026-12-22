@@ -7,10 +7,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 const GROUP_USAGE: &str = "Usage: gobby skills [OPTIONS] COMMAND [ARGS]...";
 const LIST_USAGE: &str = "Usage: gobby skills list [OPTIONS]";
+/// The long options Click knows for `skills list`, for its suggestion.
+const LIST_LONG_OPTIONS: &[&str] = &[
+    "--category",
+    "--disabled",
+    "--enabled",
+    "--help",
+    "--json",
+    "--limit",
+    "--tags",
+];
 
 const GROUP_HELP: &str = concat!(
     "Usage: gobby skills [OPTIONS] COMMAND [ARGS]...\n",
@@ -68,7 +79,14 @@ async fn execute(
         match args.next() {
             Some("--help") => help = true,
             Some("--") | None => break,
-            Some(arg) => return Err(unknown_option(arg, GROUP_USAGE, "gobby skills")),
+            Some(arg) => {
+                return Err(unknown_option(
+                    arg,
+                    &["--help"],
+                    GROUP_USAGE,
+                    "gobby skills",
+                ))
+            }
         }
     }
     if help {
@@ -150,7 +168,7 @@ fn parse_list<'a>(
                     _ => limit = Some(value),
                 }
             }
-            _ => return Err(unknown_option(arg, LIST_USAGE, COMMAND)),
+            _ => return Err(unknown_option(arg, LIST_LONG_OPTIONS, LIST_USAGE, COMMAND)),
         }
     }
 
@@ -197,12 +215,12 @@ fn split_option(arg: &str) -> (&str, Option<&str>) {
     (arg, None)
 }
 
-fn unknown_option(arg: &str, usage: &str, command: &str) -> CommandError {
+fn unknown_option(arg: &str, long_options: &[&str], usage: &str, command: &str) -> CommandError {
     let (option, inline) = split_option(arg);
     if option == "--help" && inline.is_some() {
         return CommandError::usage("Error: Option '--help' does not take a value.");
     }
-    usage_error(usage, command, &format!("No such option '{option}'."))
+    usage_error(usage, command, &no_such_option(option, long_options))
 }
 
 fn usage_error(usage: &str, command: &str, message: &str) -> CommandError {

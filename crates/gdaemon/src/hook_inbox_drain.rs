@@ -18,8 +18,10 @@
 mod acks;
 mod barrier;
 mod registration;
+mod replay_binding;
 
 pub use acks::AckWait;
+pub(crate) use replay_binding::replay_target;
 
 use crate::{
     hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome},
@@ -31,15 +33,12 @@ use gobby_core::{
     family::{FamilyContext, lifecycle::HookError},
     hook_ledger::{EpochScope, Ledger, envelope_timestamp_ms_from_inbox_path},
     machine::read_machine_id_from_home,
-    postgres_pool::{Pool, TransactionError},
+    postgres_pool::Pool,
     recovery_step::{DrainFields, NativeRecoveryStep, StepInput, StepOutput},
     route_family::BoxFut,
 };
-use gobby_ingress::replay_decision::{ReplayRequest, decide_replay};
-use gobby_sessions::{
-    hook_rows::{HookMutationScope, HookRows},
-    mutate::StatusSink,
-};
+use gobby_ingress::replay_decision::{ReplayRequest, decide_admitted_replay};
+use gobby_sessions::hook_rows::HookMutationScope;
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -438,23 +437,45 @@ impl Core {
                 .fatal()?;
             return Ok(1);
         }
-        let disposition = self.decide(hub, id, map, age, processed, live).await;
-        if disposition != "execute" {
-            return self.apply(id, path, disposition, &identity).await;
-        }
-        if !hub.admits(text(
-            map.get("input_data")
-                .and_then(|data| data.get("machine_id")),
-        )) {
-            return Ok(quarantine(path, "hook_machine_mismatch", &identity)
-                .await?
-                .into());
-        }
-        let Some(binding) = self.binding_on_hub(hub, map).await else {
-            return Ok(0);
+        let binding = match self.binding_on_hub(hub, map).await {
+            Ok(binding) => binding,
+            Err(error) => {
+                tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
+                return Ok(0);
+            }
         };
-        self.ledger.clear_stale(id, None).await.fatal()?;
-        match self.dispatch.dispatch(id, &envelope, binding).await {
+        let outcome = match binding {
+            Ok(binding) => {
+                let request = ReplayRequest {
+                    envelope_id: id,
+                    envelope: map,
+                    age_seconds: age,
+                    processed,
+                    live,
+                };
+                let disposition =
+                    decide_admitted_replay(&self.pool, hub.id, request, binding.mutation_scope())
+                        .await
+                        .disposition;
+                if disposition != "execute" {
+                    return self.apply(id, path, disposition, &identity).await;
+                }
+                if hub.admits(text(
+                    map.get("input_data")
+                        .and_then(|data| data.get("machine_id")),
+                )) {
+                    self.ledger.clear_stale(id, None).await.fatal()?;
+                    self.dispatch.dispatch(id, &envelope, binding).await
+                } else {
+                    DispatchOutcome::MachineMismatch
+                }
+            }
+            Err(DispatchOutcome::AuthRejected | DispatchOutcome::MachineMismatch) if processed => {
+                return self.apply(id, path, "unlink", &identity).await;
+            }
+            Err(outcome) => outcome,
+        };
+        match outcome {
             DispatchOutcome::Settled => {
                 // The dispatcher finalized the hook's marker, so a later pass finds it
                 // processed. A producer's replacement is kept by identity. A failed mark or
@@ -464,7 +485,20 @@ impl Core {
                     .mark_processed(id, None, text(map.get("hook_type")))
                     .await
                     .fatal()?;
-                let disposition = self.decide(hub, id, map, age, true, false).await;
+                let disposition = decide_admitted_replay(
+                    &self.pool,
+                    hub.id,
+                    ReplayRequest {
+                        envelope_id: id,
+                        envelope: map,
+                        age_seconds: age,
+                        processed: true,
+                        live: false,
+                    },
+                    binding.ok().and_then(|binding| binding.mutation_scope()),
+                )
+                .await
+                .disposition;
                 match self.apply(id, path, disposition, &identity).await {
                     Err(error) if error.downcast_ref::<PassFault>().is_some() => Err(error),
                     Err(error) => {
@@ -506,31 +540,6 @@ impl Core {
                     .into())
             }
         }
-    }
-
-    async fn decide(
-        &self,
-        hub: &Hub,
-        id: &str,
-        envelope: &Map<String, Value>,
-        age_seconds: f64,
-        processed: bool,
-        live: bool,
-    ) -> &'static str {
-        decide_replay(
-            &self.pool,
-            hub.id,
-            hub.id,
-            ReplayRequest {
-                envelope_id: id,
-                envelope,
-                age_seconds,
-                processed,
-                live,
-            },
-        )
-        .await
-        .disposition
     }
 
     /// Applies a non-execute decision; answers whether it counts as replay progress.
@@ -575,101 +584,6 @@ impl Core {
             .fatal()?;
         Ok(())
     }
-
-    /// The replay fence admits a session it finds on another machine, and one that leaves
-    /// the hub after its match. This recheck reads the fence's session by id alone under a
-    /// row lock and compares its machine here, so a session that moved is retained. The
-    /// lock ends with the read; the dispatcher's mutation fence holds every effect to the
-    /// binding answered here. `None` retains, a failed read included. A named session with
-    /// no row is authorized absence and replays unbound: its provider id never finds a
-    /// different row, which could bind another session.
-    async fn binding_on_hub(
-        &self,
-        hub: &Hub,
-        envelope: &Map<String, Value>,
-    ) -> Option<ReplayBinding> {
-        match replay_target(&self.pool, hub.id, envelope).await {
-            Ok(Some(target)) => Self::bind(hub, target),
-            Ok(None) => Some(ReplayBinding {
-                hub_machine: hub.id,
-                session: None,
-            }),
-            Err(error) => {
-                tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
-                None
-            }
-        }
-    }
-
-    /// A binding for a session row on the hub; another machine's row has none.
-    fn bind(hub: &Hub, target: ReplayTarget) -> Option<ReplayBinding> {
-        (target.machine_id == hub.id).then_some(ReplayBinding {
-            hub_machine: hub.id,
-            session: Some(CheckedSession {
-                id: target.id,
-                project_id: target.project_id,
-            }),
-        })
-    }
-}
-
-/// The session row an envelope's replay targets, as its row stood at the read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReplayTarget {
-    pub(crate) id: Uuid,
-    pub(crate) machine_id: Uuid,
-    pub(crate) project_id: Uuid,
-}
-
-/// The replay fence's session for `envelope` and its row's machine and project, read by id
-/// under a row lock: the named session, else the provider id's terminal session. `None` when
-/// no row answers; a named session with no row never falls back to its provider id, which
-/// could find a different row.
-pub(crate) async fn replay_target(
-    pool: &Arc<Pool>,
-    hub: Uuid,
-    envelope: &Map<String, Value>,
-) -> Result<Option<ReplayTarget>> {
-    if let Some(session) = named_session(envelope).and_then(|named| Uuid::try_parse(named).ok()) {
-        return owner_of(pool, session).await;
-    }
-    let (Some(external_id), Some(source)) = (
-        provider_session_id(envelope.get("input_data")),
-        text(envelope.get("source")),
-    ) else {
-        return Ok(None);
-    };
-    let status: StatusSink = Arc::new(|_| {});
-    let rows = HookRows::new(pool, &status, None, hub);
-    let Some(session) = rows
-        .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE), hub)
-        .await?
-    else {
-        return Ok(None);
-    };
-    owner_of(pool, session.id).await
-}
-
-/// The session row's machine and project, read under a row lock.
-async fn owner_of(pool: &Pool, session: Uuid) -> Result<Option<ReplayTarget>> {
-    Ok(pool
-        .transaction::<_, TransactionError, _>(None, async |tx| {
-            match tx
-                .query_opt(
-                    "SELECT machine_id, project_id FROM sessions WHERE id = $1 FOR SHARE",
-                    &[&session],
-                )
-                .await?
-            {
-                Some(row) => Ok(Some(ReplayTarget {
-                    id: session,
-                    machine_id: row.try_get(0)?,
-                    project_id: row.try_get(1)?,
-                })),
-                None => Ok(None),
-            }
-        })
-        .await?)
 }
 
 impl Core {
