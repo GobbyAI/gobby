@@ -124,6 +124,57 @@ fn a_rewrite_that_keeps_size_and_mtime_lifts_the_suspension() {
 }
 
 #[test]
+fn a_replacement_that_keeps_size_and_mtime_resumes_the_pending_batch() {
+    let dir = tempfile::tempdir().expect("root");
+    let r = root(&dir);
+    write(&r, "src/a.rs", "pub fn a() {}\n");
+    write(&r, "src/b.rs", "pub fn b() {}\n");
+    let path = r.join("src/a.rs");
+    let original = std::fs::metadata(&path).expect("original metadata");
+    let modified = original.modified().expect("original modification time");
+    let trigger = EditTrigger::new();
+    let now = Instant::now();
+    let both = batch(&r, &["src/a.rs", "src/b.rs"]);
+    trigger.notify_file_changed(&r, Path::new("src/a.rs"));
+    trigger.notify_file_changed(&r, Path::new("src/b.rs"));
+    assert_eq!(starts(&trigger, now, true), vec![both.clone()]);
+    trigger.finish_at(now, both.clone(), refused());
+
+    let later = now + Duration::from_secs(3600);
+    // Both checkout markers are absent in this temporary root.
+    trigger.notify_file_changed(&r, Path::new("src/a.rs"));
+    assert!(
+        starts(&trigger, later, true).is_empty(),
+        "an unchanged notice with stable missing markers keeps the suspension"
+    );
+
+    // Create the replacement while the original still occupies its file identity.
+    let replacement = r.join("src/replacement.rs");
+    write(&r, "src/replacement.rs", "pub fn c() {}\n");
+    std::fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .and_then(|file| file.set_modified(modified))
+        .expect("set the replacement modification time");
+    let replacement_metadata = std::fs::metadata(&replacement).expect("replacement metadata");
+    assert_eq!(replacement_metadata.len(), original.len());
+    assert_eq!(replacement_metadata.modified().expect("mtime"), modified);
+    std::fs::remove_file(&path).expect("remove original");
+    std::fs::rename(replacement, &path).expect("move replacement into place");
+
+    assert!(
+        starts(&trigger, later, true).is_empty(),
+        "a tick alone does not lift the suspension after a replacement"
+    );
+    trigger.notify_file_changed(&r, Path::new("src/a.rs"));
+    assert_eq!(
+        starts(&trigger, later, true),
+        vec![both],
+        "an explicit notice of replacement resumes all pending files"
+    );
+}
+
+#[test]
 fn a_link_inside_the_root_is_batched_as_its_target() {
     let dir = tempfile::tempdir().expect("root");
     let r = root(&dir);
