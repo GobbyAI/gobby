@@ -4,6 +4,7 @@ use std::path::Path;
 
 use gobby_agents::session_start_activation::{
     VerifiedSessionStartActivation, reconcile_bound_session_start_activation,
+    reconcile_expired_session_start_activation,
 };
 use gobby_agents::spawn_resume_metadata::record_provider_native_session;
 use gobby_core::{domain_error::DomainError, postgres_pool::Pool, route_family::BoxFut};
@@ -29,8 +30,8 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::{
-    LifecycleEffect, LifecycleRow, LifecycleScope, MaterializedStart, SessionStartWrite,
-    StartLifecyclePorts, StartRow, StartRowKind, StartWrite, TerminalBinding,
+    LifecycleEffect, LifecycleRow, LifecycleScope, MaterializedStart, RowAdmission,
+    SessionStartWrite, StartLifecyclePorts, StartRow, StartRowKind, StartWrite, TerminalBinding,
     current_terminal_context, materialize_session_start,
 };
 use crate::agent_workspaces::AgentWorkspaceBinding;
@@ -276,7 +277,7 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
                         .await;
                 }
                 BindWorkspace => {
-                    return bind_workspace(self.rows.pool, self.input.workspace, identity).await;
+                    return bind_workspace(self.rows.pool, self.input.workspace, row).await;
                 }
                 RecordClearSubmit => return self.terminal.record_clear_submit(row).await,
                 RegisterTranscript => {
@@ -338,11 +339,14 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
                     return Ok(());
                 }
             };
-            self.rows
-                .rows
-                .settle_start_fact(start_target(identity), fact)
-                .await
-                .map_err(|_| unavailable())
+            let target = start_target(identity);
+            match row.admission {
+                RowAdmission::Live => self.rows.rows.settle_start_fact(target, fact).await,
+                RowAdmission::OwnExpired => {
+                    self.rows.rows.settle_expired_start_fact(target, fact).await
+                }
+            }
+            .map_err(|_| unavailable())
         })
     }
 }
@@ -361,6 +365,7 @@ fn lifecycle_row(mut row: SessionRow) -> Option<LifecycleRow> {
         agent_run_id,
         transcript_path,
         terminal_context,
+        admission: RowAdmission::Live,
     })
 }
 
@@ -423,21 +428,26 @@ fn start_target(row: &StartRow) -> HookStartTarget<'_> {
 async fn bind_workspace(
     pool: &Pool,
     workspace: &AgentWorkspaceBinding,
-    row: &StartRow,
+    lifecycle: &LifecycleRow,
 ) -> Result<(), HandlerError> {
-    reconcile_bound_session_start_activation(
-        pool,
-        workspace,
-        VerifiedSessionStartActivation {
-            session_id: row.id,
-            project_id: Some(row.project_id),
-            machine_id: row.machine_id,
-            source: row.source,
-        },
-        &row.external_id,
-        session_type(row.kind),
-    )
-    .await
+    let row = &lifecycle.identity;
+    let input = VerifiedSessionStartActivation {
+        session_id: row.id,
+        project_id: Some(row.project_id),
+        machine_id: row.machine_id,
+        source: row.source,
+    };
+    let (external_id, kind) = (&row.external_id, session_type(row.kind));
+    match lifecycle.admission {
+        RowAdmission::Live => {
+            reconcile_bound_session_start_activation(pool, workspace, input, external_id, kind)
+                .await
+        }
+        RowAdmission::OwnExpired => {
+            reconcile_expired_session_start_activation(pool, workspace, input, external_id, kind)
+                .await
+        }
+    }
     .map(drop)
     .map_err(|_| unavailable())
 }

@@ -150,6 +150,7 @@ fn materialized() -> LifecycleRow {
         terminal_context: json!({"gobby_terminal_id": "previous-terminal", "tty": "/dev/previous"})
             .as_object()
             .cloned(),
+        admission: RowAdmission::Live,
     }
 }
 

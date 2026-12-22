@@ -59,21 +59,45 @@ pub async fn reconcile_bound_session_start_activation<B: DefinitionWorkspaceBind
     external_id: &str,
     session_type: &str,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
-    reconcile(
-        pool,
-        binding,
-        input,
-        Some((external_id, session_type)),
-        None,
-    )
-    .await
+    let settled = SettledIdentity {
+        external_id,
+        session_type,
+        status: "active",
+    };
+    reconcile(pool, binding, input, Some(settled), None).await
+}
+
+/// [`reconcile_bound_session_start_activation`] for the start's own row that SessionStart
+/// materialization accepted already expired. The locked row must still be `expired`, and the
+/// activation writes no status, as Python's `activate_materialized_session` does not.
+pub async fn reconcile_expired_session_start_activation<B: DefinitionWorkspaceBinding>(
+    pool: &Pool,
+    binding: &B,
+    input: VerifiedSessionStartActivation,
+    external_id: &str,
+    session_type: &str,
+) -> Result<Option<ActivationOutcome>, ActivationError> {
+    let settled = SettledIdentity {
+        external_id,
+        session_type,
+        status: "expired",
+    };
+    reconcile(pool, binding, input, Some(settled), None).await
+}
+
+/// The settled row a bound activation must still find under the step lock.
+#[derive(Clone, Copy)]
+struct SettledIdentity<'a> {
+    external_id: &'a str,
+    session_type: &'a str,
+    status: &'static str,
 }
 
 async fn reconcile<B: DefinitionWorkspaceBinding>(
     pool: &Pool,
     binding: &B,
     input: VerifiedSessionStartActivation,
-    settled_identity: Option<(&str, &str)>,
+    settled_identity: Option<SettledIdentity<'_>>,
     deadline: Option<Instant>,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
     let mut receipt = None;
@@ -100,7 +124,7 @@ async fn activate_in<B: DefinitionWorkspaceBinding>(
     tx: &Transaction<'_>,
     binding: &B,
     input: VerifiedSessionStartActivation,
-    settled_identity: Option<(&str, &str)>,
+    settled_identity: Option<SettledIdentity<'_>>,
     receipt: &mut Option<B::Receipt>,
 ) -> Result<Option<ActivationOutcome>, ActivationError> {
     // Project defaults and workspace routing depend on this locked row.
@@ -112,12 +136,20 @@ async fn activate_in<B: DefinitionWorkspaceBinding>(
     }) else {
         return Ok(Some(held("session_context_mismatch", None)));
     };
-    if let Some((external_id, session_type)) = settled_identity {
-        let matches: bool = tx.query_one(
-                        "SELECT EXISTS(SELECT 1 FROM sessions
-                         WHERE id = $1 AND external_id = $2 AND session_type = $3 AND status = 'active')",
-                        &[&input.session_id, &external_id, &session_type],
-                    ).await?.get(0);
+    if let Some(settled) = settled_identity {
+        let matches: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM sessions
+                         WHERE id = $1 AND external_id = $2 AND session_type = $3 AND status = $4)",
+                &[
+                    &input.session_id,
+                    &settled.external_id,
+                    &settled.session_type,
+                    &settled.status,
+                ],
+            )
+            .await?
+            .get(0);
         if !matches {
             return Ok(Some(held("session_context_mismatch", None)));
         }

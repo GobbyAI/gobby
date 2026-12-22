@@ -73,6 +73,7 @@ fn settled(row: &StartRow) -> LifecycleRow {
         agent_run_id: None,
         transcript_path: None,
         terminal_context: None,
+        admission: RowAdmission::Live,
     }
 }
 

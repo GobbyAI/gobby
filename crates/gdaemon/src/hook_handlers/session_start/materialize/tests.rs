@@ -209,6 +209,7 @@ fn materialized(external: &str, source: SessionSource) -> LifecycleRow {
         agent_run_id: None,
         transcript_path: Some(TRANSCRIPT.into()),
         terminal_context: None,
+        admission: RowAdmission::Live,
     }
 }
 

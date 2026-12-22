@@ -212,6 +212,26 @@ impl HookRows<'_> {
         target: HookStartTarget<'_>,
         fact: StartFact,
     ) -> Result<(), DomainError> {
+        self.settle_fact_for(target, fact, "active").await
+    }
+
+    /// Settles a fact on the start's own row that materialize accepted already expired. Under
+    /// the lock the row must still be `expired`; it stays expired (`activate_materialized_session`
+    /// in Python writes no status either).
+    pub async fn settle_expired_start_fact(
+        &self,
+        target: HookStartTarget<'_>,
+        fact: StartFact,
+    ) -> Result<(), DomainError> {
+        self.settle_fact_for(target, fact, "expired").await
+    }
+
+    async fn settle_fact_for(
+        &self,
+        target: HookStartTarget<'_>,
+        fact: StartFact,
+        status: &str,
+    ) -> Result<(), DomainError> {
         if !self.is_local_session_start(target.scope.machine_id) || target.external_id.is_empty() {
             return Ok(());
         }
@@ -221,7 +241,7 @@ impl HookRows<'_> {
             .transaction(Some(&lock), async |tx| -> Result<_, SessionVariableError> {
                 let Some(row) = locked_row(tx, session_id)
                     .await?
-                    .filter(|row| target.matches(row) && row.status.as_deref() == Some("active"))
+                    .filter(|row| target.matches(row) && row.status.as_deref() == Some(status))
                 else {
                     return Ok(());
                 };

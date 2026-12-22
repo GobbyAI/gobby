@@ -49,6 +49,20 @@ pub struct LifecycleRow {
     pub agent_run_id: Option<Uuid>,
     pub transcript_path: Option<String>,
     pub terminal_context: Option<Map<String, Value>>,
+    pub admission: RowAdmission,
+}
+
+/// How the start holds its row. Only [`materialize_session_start`] sets `OwnExpired`, never
+/// a payload, event metadata or a row read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RowAdmission {
+    /// The row reads back active; every effect takes its ordinary path.
+    Live,
+    /// A registration over the start's own row, already expired when admission selected it
+    /// and still expired when read back. The row stays expired; its effects use the entry
+    /// points that require `expired` under their own locks (Python's
+    /// `activate_materialized_session` runs on it without a status check).
+    OwnExpired,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -220,6 +234,12 @@ pub async fn materialize_session_start(
         return Ok(refuse("SessionStart identity is unverified"));
     };
     let external = external.to_owned();
+    let own_expired = match &write {
+        SessionStartWrite::Register {
+            prior: Some(prior), ..
+        } => prior.status.as_deref() == Some("expired"),
+        _ => false,
+    };
     let target = match &write {
         SessionStartWrite::Refresh(row)
         | SessionStartWrite::Resume(row)
@@ -265,10 +285,19 @@ pub async fn materialize_session_start(
             != selected
                 .as_ref()
                 .map_or(StartRowKind::Terminal, |row| row.kind)
-        || row.identity.status.as_deref() != Some("active")
     {
         return Ok(refuse("SessionStart materialized row changed"));
     }
+    // Python returns the start's own expired row untouched and activates it
+    // (_upsert.py:65-66, materialize.py). Native accepts only that row: the one admission
+    // selected, already expired then, and still expired now. Any other status refuses.
+    row.admission = match row.identity.status.as_deref() {
+        Some("active") => RowAdmission::Live,
+        Some("expired") if own_expired && selected.as_ref().is_some_and(|prior| prior.id == id) => {
+            RowAdmission::OwnExpired
+        }
+        _ => return Ok(refuse("SessionStart materialized row changed")),
+    };
     // flow.py:418-425: a start written under a named parent expires that parent.
     if !pre_created && mode != StartMode::Compact && row.parent_id.is_some() {
         ports
