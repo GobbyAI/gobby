@@ -804,3 +804,34 @@ fn failure(class: DomainErrorClass, code: &str, message: &str) -> Response<Body>
     });
     json_response(status, body)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use axum::{body::to_bytes, http::StatusCode};
+    use serde_json::{Value, json};
+
+    use super::invalid_value;
+
+    #[tokio::test]
+    async fn invalid_value_treats_empty_key_as_unspecified() {
+        let response = invalid_value(&BTreeMap::new(), "m", Some(""));
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("config validation response body");
+        let body: Value = serde_json::from_slice(&body).expect("config validation response JSON");
+        // The Python values service treats an empty error key as unspecified.
+        assert_eq!(
+            body,
+            json!({"error": {
+                "code": "validation_error",
+                "message": "m",
+                "path": ["values"],
+                "retryable": false,
+            }}),
+        );
+    }
+}
