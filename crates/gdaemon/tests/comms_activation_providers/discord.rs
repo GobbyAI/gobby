@@ -699,7 +699,10 @@ async fn spawn_runner(
     let adapter: Arc<dyn ChannelAdapter> = providers
         .adapter("discord")
         .expect("A6.5: ProviderAdapters builds a Discord Instance");
-    let lookup = StoreSecrets(HashMap::from([(TOKEN_NAME.to_owned(), TOKEN.to_owned())]));
+    let lookup = StoreSecrets(HashMap::from([
+        (TOKEN_NAME.to_owned(), TOKEN.to_owned()),
+        (KEY_NAME.to_owned(), hex(&[0x5a; 32])),
+    ]));
     AdapterFactory::connect(providers, &*adapter, &channel, &lookup)
         .await
         .map_err(|error| anyhow::anyhow!("connect the Discord Instance: {error}"))?;
@@ -999,5 +1002,230 @@ async fn bind_sink_is_set_once_and_unbound_refuses() -> Result<()> {
         vec![Some("a6-bound".to_owned())],
         "the unbound dispatch reached no other sink"
     );
+    Ok(())
+}
+
+/// The gateway's dispatch wait (`discord_gateway.rs:40`, `WRITE_BUDGET`, private there).
+const GATEWAY_WRITE_BUDGET: Duration = Duration::from_secs(5);
+/// How long a connection is watched for any frame or drop before it counts as quiet.
+const QUIET_WINDOW: Duration = Duration::from_millis(200);
+
+/// One accepted gateway connection whose every client frame is kept by a reader task, so a
+/// bounded wait never cancels a partly read frame. `None` marks the client's close or drop.
+struct Conn {
+    send: futures_util::stream::SplitSink<Socket, Message>,
+    frames: mpsc::UnboundedReceiver<Option<Value>>,
+    _reader: Task,
+}
+
+impl Conn {
+    fn new(socket: Socket) -> Self {
+        let (send, mut read) = socket.split();
+        let (tx, frames) = mpsc::unbounded_channel();
+        let reader = tokio::spawn(async move {
+            while let Some(message) = read.next().await {
+                match message {
+                    Ok(Message::Text(text)) => {
+                        let _ = tx.send(serde_json::from_str(&text).ok());
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = tx.send(None);
+        });
+        Self {
+            send,
+            frames,
+            _reader: Task(reader),
+        }
+    }
+
+    async fn frame(&mut self, value: Value) -> Result<()> {
+        self.send
+            .send(Message::Text(value.to_string().into()))
+            .await?;
+        Ok(())
+    }
+
+    /// The next kept client frame (`None` once the client closed), within `WAIT`.
+    async fn next(&mut self) -> Result<Option<Value>> {
+        timeout(WAIT, self.frames.recv())
+            .await
+            .context("a gateway frame or closure")?
+            .context("the connection reader is alive")
+    }
+
+    /// Reads until the client closes the connection, asserting it sent no auth frame.
+    async fn closed(&mut self) -> Result<()> {
+        while let Some(frame) = self.next().await? {
+            ensure!(!is_auth(&frame), "no auth frame before the drop");
+        }
+        Ok(())
+    }
+
+    /// Requests a heartbeat and polls for the client's op-1 reply: the client has handled
+    /// every earlier frame, and its next beat is at least one 60 s interval away.
+    async fn heartbeat_synced(&mut self) -> Result<()> {
+        self.frame(json!({"op": 1, "d": null})).await?;
+        loop {
+            let frame = self
+                .next()
+                .await?
+                .context("open until the heartbeat reply")?;
+            if frame["op"] == 1 {
+                return Ok(());
+            }
+            ensure!(!is_auth(&frame), "no auth frame before the heartbeat reply");
+        }
+    }
+}
+
+/// The next redial: HELLO at 60 s, a RESUME whose sequence is still READY's (no timed-out or
+/// refused write advanced the cursor), RESUMED, then a polled heartbeat reply.
+async fn resumed(gateway: &mut Gateway) -> Result<Conn> {
+    let mut socket = gateway.socket().await?;
+    hello(&mut socket).await?;
+    let auth = next_op(&mut socket)
+        .await?
+        .context("an auth frame on the redial")?;
+    assert_eq!(auth["op"], 6, "the redial resumes its session");
+    assert_eq!(auth["d"]["seq"], 1, "RESUME carries READY's sequence");
+    let mut conn = Conn::new(socket);
+    conn.frame(json!({"op": 0, "t": "RESUMED", "s": 1, "d": {}}))
+        .await?;
+    conn.heartbeat_synced().await?;
+    Ok(conn)
+}
+
+/// Amendments 16-17 (RED-b 5477-b): an admitted gateway write outlives the gateway's
+/// dispatch deadline. The write and its single permit belong to the spawned write, so a
+/// later dispatch waits on that capacity unadmitted, and retirement still drains write 1.
+#[tokio::test]
+async fn discord_runner_admitted_write_outlives_the_gateway_deadline() -> Result<()> {
+    let rest = Rest::start().await?;
+    let mut gateway = Gateway::start().await?;
+    let mut run = direct(&rest, &gateway, false).await?;
+    let (mut socket, auth) = identified(&mut gateway).await?;
+    assert_eq!(auth["op"], 2, "one IDENTIFY");
+    ready(&mut socket, 1).await?;
+    let mut first = Conn::new(socket);
+
+    // Write 1 is admitted and held inside the recorder.
+    run.recorder.held.store(true, Ordering::SeqCst);
+    first.frame(chat(2, "a6-held")).await?;
+    timeout(WAIT, run.recorder.entered.notified())
+        .await
+        .context("write 1 reached the recorder")?;
+
+    // Deadline 1, paused segment: one jump past min(next heartbeat, WRITE_BUDGET). Nothing
+    // in the test waits while paused, and time resumes before any connection read.
+    tokio::time::pause();
+    tokio::time::advance(GATEWAY_WRITE_BUDGET + Duration::from_millis(100)).await;
+    tokio::time::resume();
+    // Witness: the first transport drop, while write 1 is still outstanding.
+    first.closed().await?;
+    assert!(run.recorder.ids().is_empty(), "write 1 is still held");
+    assert_eq!(
+        run.recorder.calls.load(Ordering::SeqCst),
+        1,
+        "one write started"
+    );
+
+    // Phase two, gate open: the runner redials and MESSAGE_CREATE 2 arrives while write 1
+    // owns the single permit. Witness, in real time: the transport drops no sooner than the
+    // dispatch's own WRITE_BUDGET after the send (a refusal would drop it at once), with no
+    // second recorder call. Dispatch 2 was blocked in the bound sink on capacity.
+    let mut second = resumed(&mut gateway).await?;
+    let sent = tokio::time::Instant::now();
+    second.frame(chat(3, "a6-timed-out")).await?;
+    second.closed().await?;
+    assert!(
+        sent.elapsed() >= GATEWAY_WRITE_BUDGET - Duration::from_millis(100),
+        "dispatch 2 waited out its deadline"
+    );
+    assert_eq!(
+        run.recorder.calls.load(Ordering::SeqCst),
+        1,
+        "dispatch 2 waited on capacity: no second write started"
+    );
+    assert!(run.recorder.ids().is_empty(), "write 1 is still held");
+
+    // Phase three: MESSAGE_CREATE 3 waits the same way. A heartbeat request after it goes
+    // unanswered and the connection stays up, so the runner is blocked in dispatch 3.
+    let mut third = resumed(&mut gateway).await?;
+    let sent = tokio::time::Instant::now();
+    third.frame(chat(4, "a6-refused")).await?;
+    third.frame(json!({"op": 1, "d": null})).await?;
+    assert!(
+        timeout(QUIET_WINDOW, third.frames.recv()).await.is_err(),
+        "no frame and no drop: the runner is blocked in dispatch 3"
+    );
+    assert_eq!(
+        run.recorder.calls.load(Ordering::SeqCst),
+        1,
+        "still one write"
+    );
+
+    // Close while waiter 3 waits on the permit. Write 1's admission holds the gate; nothing
+    // is recorded and the runner is still running (a negative check only).
+    run.gate.close();
+    assert!(
+        run.gate.draining(),
+        "write 1 holds the gate past its deadline"
+    );
+    assert!(
+        run.recorder.ids().is_empty(),
+        "nothing recorded before the release"
+    );
+    assert!(
+        !run.job.as_ref().context("the runner's job")?.is_finished(),
+        "the runner is still running"
+    );
+
+    // Release write 1 (unheld, so a wrongly admitted write would record and show).
+    run.recorder.held.store(false, Ordering::SeqCst);
+    run.recorder.release.notify_one();
+    timeout(WAIT, async {
+        while run.gate.draining() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("the admission dropped after write 1 completed")?;
+
+    // Waiter 3 acquires, is refused at admission and spawns nothing: its transport drops
+    // promptly, well before its own deadline, with the heartbeat request never answered.
+    let dropped = third.next().await?;
+    assert!(
+        dropped.is_none(),
+        "the refused dispatch dropped the transport"
+    );
+    assert!(
+        sent.elapsed() < GATEWAY_WRITE_BUDGET,
+        "a refusal, not a timeout"
+    );
+
+    // Backoff ends at the closed gate with no redial.
+    tokio::time::pause();
+    tokio::time::advance(MAX_RETRY_WAIT + Duration::from_secs(1)).await;
+    run.ended().await?;
+    tokio::time::resume();
+    let writes = run.recorder.writes.lock().expect("recorder writes").clone();
+    assert_eq!(
+        writes,
+        vec![(NAME.to_owned(), run.channel.id, Some("a6-held".to_owned()))],
+        "exactly one write in total: write 1, verified under the channel ID"
+    );
+    assert_eq!(
+        run.recorder.calls.load(Ordering::SeqCst),
+        1,
+        "exactly one recorder call"
+    );
+    assert!(
+        !run.recorder.unverified.load(Ordering::SeqCst),
+        "the bound sink never takes the unverified path"
+    );
+    assert_eq!(gateway.untaken().await?, 0, "no redial after the closure");
     Ok(())
 }
