@@ -371,6 +371,7 @@ const ABANDON: &str = include_str!(
 const REACTIVATE: &str = include_str!(
     "../../../tests/fixtures/port/ag4-checkouts/cases/mcp-gobby-worktrees-reactivate-worktree.json"
 );
+#[cfg(unix)]
 const MARK_MERGED: &str = include_str!(
     "../../../tests/fixtures/port/ag4-checkouts/cases/mcp-gobby-worktrees-mark-worktree-merged.json"
 );
@@ -397,6 +398,7 @@ async fn reactivate_worktree() -> Result<()> {
     assert_replay(REACTIVATE).await
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn mark_worktree_merged() -> Result<()> {
     assert_replay(MARK_MERGED).await
@@ -408,6 +410,7 @@ async fn set_worktree_note() -> Result<()> {
 }
 
 /// Python refuses to mark a branch merged unless Git shows it is an ancestor of its base.
+#[cfg(unix)]
 #[tokio::test]
 async fn mark_worktree_merged_refuses_an_unmerged_branch() -> Result<()> {
     let fixture = tokio::task::spawn_blocking(|| Fixture::prepare("active", false)).await??;
@@ -438,6 +441,96 @@ async fn mark_worktree_merged_refuses_an_unmerged_branch() -> Result<()> {
         before,
         "an unmerged branch changed rows"
     );
+    Ok(())
+}
+
+async fn stored_merged_detail(fixture: &Fixture, id: Uuid) -> Result<Value> {
+    let conn = fixture.pool.get().await?;
+    let worktree: Value = conn
+        .query_one(
+            "WITH updated AS (
+                UPDATE worktrees SET status='merged', base_branch='main',
+                    merged_at=now(), cleanup_after=now() + interval '1 day'
+                WHERE id=$1 RETURNING *
+             ) SELECT to_jsonb(projection) FROM (
+                SELECT id, project_id, machine_id, task_id, branch_name, worktree_path,
+                       base_branch, agent_session_id, status, created_at, updated_at,
+                       last_activity_at, merged_at, merge_state, cleanup_after, workspace_role
+                FROM updated
+             ) projection",
+            &[&id],
+        )
+        .await?
+        .get(0);
+    assert!(worktree["merged_at"].is_string());
+    assert!(worktree["cleanup_after"].is_string());
+    Ok(json!({"worktree": worktree, "git_status": null}))
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unavailable_git_preserves_stored_checkout_detail() -> Result<()> {
+    let fixture = tokio::task::spawn_blocking(|| Fixture::prepare("active", false)).await??;
+    let worktree_path = fixture.worktree_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        std::fs::write(worktree_path.join("tracked.txt"), "diverged\n")?;
+        git(&worktree_path, &["commit", "-am", "diverge"])?;
+        Ok(())
+    })
+    .await??;
+    let expected = stored_merged_detail(&fixture, WORKTREE).await?;
+    let actual = fixture
+        .call(SESSION, "get_worktree", &json!({"worktree_id": WORKTREE}))
+        .await;
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_checkout_detail_preserves_stored_projection() -> Result<()> {
+    let fixture = tokio::task::spawn_blocking(|| Fixture::prepare("active", false)).await??;
+    let conn = fixture.pool.get().await?;
+    conn.execute(
+        "INSERT INTO machines(id,hostname,owner_user_id) VALUES ($1,'status-remote',$2)",
+        &[&REMOTE_MACHINE, &OWNER],
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO worktrees(id,project_id,machine_id,branch_name,worktree_path,status)
+         VALUES ($1,$2,$3,'remote-worktree','/node-only/remote-worktree','active')",
+        &[&REFERENCE_MAIN, &PROJECT, &REMOTE_MACHINE],
+    )
+    .await?;
+    drop(conn);
+    let expected = stored_merged_detail(&fixture, REFERENCE_MAIN).await?;
+    let actual = fixture
+        .call(
+            SESSION,
+            "get_worktree",
+            &json!({"worktree_id": REFERENCE_MAIN}),
+        )
+        .await;
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unavailable_git_does_not_mark_checkout_merged() -> Result<()> {
+    let fixture = tokio::task::spawn_blocking(|| Fixture::prepare("active", false)).await??;
+    let before = fixture.snapshots().await?;
+    let actual = fixture
+        .call(
+            SESSION,
+            "mark_worktree_merged",
+            &json!({"worktree_id": WORKTREE}),
+        )
+        .await;
+    assert_eq!(
+        actual,
+        json!({"success": false, "error": "Git manager not available"})
+    );
+    assert_eq!(fixture.snapshots().await?, before);
     Ok(())
 }
 
