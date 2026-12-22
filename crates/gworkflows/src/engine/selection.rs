@@ -1,16 +1,20 @@
 //! Which loaded rules apply to this event (`rule_selection.py`), and which effects the event
 //! selects (`_effect_matches_event`).
 
-use serde_json::{Map, Value as Json};
+use serde_json::{Map, Value as Json, json};
 
 use crate::definitions::EffectType;
 use crate::matching::selectors::{
     RuleFacts, Selection, agent_scope_matches, binds_named_definition,
 };
 use crate::matching::{CommandPatterns, command_patterns_match};
-use crate::normalize::is_shell_tool;
+use crate::normalize::{
+    call_tool_arguments_refusal, canonical_call_tool_input, is_non_object_tool_input,
+    is_shell_tool, tool_input_error,
+};
 
 use super::compiled::{CompiledEffect, CompiledRule, PatternSlot};
+use super::lifecycle::is_gobby_call_tool;
 
 /// Active rules (`_filter_by_active_rules`, rule_selection.py:110-139) whose audience, agent
 /// scope and rule-level tools admit this event. Mandatory rules are always active; a resolved
@@ -82,6 +86,49 @@ pub(super) fn tool_input(data: &Map<String, Json>) -> Option<&Map<String, Json>>
     data.get("tool_input")
         .and_then(Json::as_object)
         .or_else(|| data.get("arguments").and_then(Json::as_object))
+}
+
+/// The tool input rule conditions read (`_rule_tool_input`, templating.py:213-251), or `None`
+/// when normalization marked it unavailable or it is a non-object: Python then hands
+/// conditions an `UnavailableToolInput` whose every read raises, and a rule naming
+/// `tool_input` fails closed for block effects and open for others. A proxied `call_tool`
+/// shows its target's arguments with the routing pair overlaid, or, when the proxy refuses
+/// them, the wrapper without them plus a typed `call_tool_arguments_error`.
+pub(super) fn rule_tool_input(data: &Map<String, Json>) -> Option<Map<String, Json>> {
+    if tool_input_error(data).is_some()
+        || data.get("tool_input").is_some_and(is_non_object_tool_input)
+    {
+        return None;
+    }
+    let raw = tool_input(data).cloned().unwrap_or_default();
+    let name = data.get("tool_name").and_then(Json::as_str);
+    if !name.is_some_and(is_gobby_call_tool) {
+        return Some(raw);
+    }
+    let wrapper = canonical_call_tool_input(&raw);
+    if let Some((field, code)) = call_tool_arguments_refusal(&raw) {
+        let mut input: Map<String, Json> = wrapper
+            .into_iter()
+            .filter(|(key, _)| key != "arguments" && key != "args")
+            .collect();
+        input.insert(
+            "call_tool_arguments_error".to_owned(),
+            json!({"field": field, "code": code}),
+        );
+        return Some(input);
+    }
+    Some(match wrapper.get("arguments") {
+        Some(Json::Object(inner)) => {
+            let mut input = inner.clone();
+            for field in ["server_name", "tool_name"] {
+                if let Some(value) = wrapper.get(field) {
+                    input.insert(field.to_owned(), value.clone());
+                }
+            }
+            input
+        }
+        _ => wrapper,
+    })
 }
 
 /// `_effect_matches_event`: the effect's tool, MCP tool and command selectors.

@@ -323,7 +323,7 @@ impl HookExecution {
         };
         // Python lets a replayed hook's rules call (recorded difference).
         let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
-        *proven = claim(&pool, &caller, &mut envelope).await?;
+        *proven = claim(&pool, &rows, &caller, &mut envelope).await?;
         let Attribution {
             session: platform_session_id,
             proven: proven_session_id,

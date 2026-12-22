@@ -689,10 +689,11 @@ fn r1_a_node_hook_changes_nothing_in_another_machines_session() -> Result<()> {
     refused_twice(&hub, &daemon, "claimant_unverified")
 }
 
-/// R1 (FAIL at RED). While no revival is bound, a later hook from the CLI that owns an expired
-/// row is refused as unpinned (session_claimant.py:388-400): the row stays expired and unclaimed.
+/// R1 (FAIL at RED). The CLI an expired row records has exited, so the revival refuses it and a
+/// later hook claiming that CLI is refused as unpinned (session_claimant.py:388-400,
+/// _terminal_revival.py:81-91): the row stays expired and unclaimed.
 #[test]
-fn r1_an_expired_row_stays_expired_while_no_revival_is_bound() -> Result<()> {
+fn r1_an_expired_row_of_an_exited_cli_stays_expired() -> Result<()> {
     let hub = owned_hub("expired")?;
 
     let owner = call_from(&hub, Some(hook_of(Some(OWNER_PID))));

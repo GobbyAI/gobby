@@ -1852,6 +1852,8 @@ async fn only_the_trusted_pipeline_binding_carries_step_provenance() {
 mod hook_session;
 #[path = "tests/memory_scope.rs"]
 mod memory_scope;
+#[path = "tests/nested_capture_scope.rs"]
+mod nested_capture_scope;
 #[path = "tests/nested_read_only.rs"]
 mod nested_read_only;
 #[path = "route_tests.rs"]

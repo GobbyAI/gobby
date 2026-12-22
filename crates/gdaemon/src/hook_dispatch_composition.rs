@@ -53,6 +53,7 @@ use crate::{
     hook_activation_reconcile::{
         ActivationReconcile, AgentRunRecovery, DefaultAgentActivation, TerminalPickupBackfill,
     },
+    hook_handlers::session_start::terminal_owner::native::ProvenPane,
     hook_preparation::{HookPreparationOwner, SessionStartTranscriptActivation},
     hook_preparation_composition::ComposedPreparationOwner,
     hook_resume_finalize::ManagedResumeOwner,
@@ -105,6 +106,8 @@ pub struct LaneHookOwners<'a> {
     pub transcript_folders: &'a gobby_sessions::transcripts::paths::TranscriptFolders,
     /// The repair a Codex terminal hook runs on its saved native seat.
     pub automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
+    /// The pane a local terminal hook binds once its peer is proven to sit in it.
+    pub proven_pane: Option<&'a ProvenPane>,
 }
 
 /// Everything a dispatch attaches to its preparation owner.
@@ -129,6 +132,7 @@ impl HookDispatchComposition<'_> {
                 activity_pulse: owners.activity_pulse,
                 transcript_folders: owners.transcript_folders,
                 automatic_terminal_repair: None,
+                proven_pane: None,
             },
             native_bindings: Some(owners.native_bindings),
             #[cfg(test)]
@@ -237,6 +241,9 @@ impl HookDispatchComposition<'_> {
                 }
                 if let Some(repair) = attached.owners.automatic_terminal_repair {
                     owner = owner.with_automatic_terminal_repair(repair);
+                }
+                if let Some(pane) = attached.owners.proven_pane {
+                    owner = owner.with_proven_pane(pane);
                 }
                 if let Some(reads) = attached.native_bindings {
                     owner = owner.with_native_binding_reconciliation(reads);

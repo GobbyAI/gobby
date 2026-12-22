@@ -15,6 +15,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
 
+use super::operator_io::{NativeOperator, is_agent_menu};
 use super::telegram::TelegramComms;
 
 /// Persistence uses the daemon's hub and machine. Action ports retain their policy.
@@ -23,6 +24,7 @@ pub(super) struct HubInboundStore {
     machine_id: Uuid,
     actions: Arc<dyn InboundComms>,
     telegram: Arc<TelegramComms>,
+    operator: Arc<NativeOperator>,
     threads: Mutex<ThreadMap>,
 }
 
@@ -32,12 +34,14 @@ impl HubInboundStore {
         machine_id: Uuid,
         actions: Arc<dyn InboundComms>,
         telegram: Arc<TelegramComms>,
+        operator: Arc<NativeOperator>,
     ) -> Self {
         Self {
             pool,
             machine_id,
             actions,
             telegram,
+            operator,
             threads: Mutex::new(ThreadMap::new(MAX_THREADS)),
         }
     }
@@ -177,6 +181,9 @@ impl InboundComms for HubInboundStore {
         channel: &'a ChannelConfig,
         message: &'a mut CommsMessage,
     ) -> InboundCall<'a, bool> {
+        if is_agent_menu(channel, message) {
+            return Box::pin(self.operator.agent_menu(channel, message, false));
+        }
         self.telegram
             .settle_callback(self.actions.as_ref(), channel, message)
     }
@@ -196,11 +203,19 @@ impl InboundComms for HubInboundStore {
         message: &'a CommsMessage,
     ) -> InboundCall<'a, bool> {
         Box::pin(async move {
+            if is_agent_menu(channel, message) {
+                self.operator.agent_menu(channel, message, true).await?;
+                return Ok(true);
+            }
             if self.actions.handle_session_action(channel, message).await? {
                 return Ok(true);
             }
             self.telegram.dispatch_chat(channel, message).await
         })
+    }
+
+    fn release_callback(&self, id: Uuid) {
+        self.operator.release_press(id);
     }
 
     fn emit_message_received<'a>(&'a self, message: &'a CommsMessage) -> InboundCall<'a, ()> {

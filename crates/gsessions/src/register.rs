@@ -584,10 +584,11 @@ pub(crate) async fn revive_terminal(
     Ok(
         revive_terminal_row(pool, session.id, None, from_activity, terminals, sink)
             .await?
-            .unwrap_or(session),
+            .map_or(session, |(row, _)| row),
     )
 }
 
+/// Returns the row as it stands afterwards, and whether this call brought it back.
 pub(crate) async fn revive_terminal_row(
     pool: &Pool,
     id: Uuid,
@@ -595,7 +596,7 @@ pub(crate) async fn revive_terminal_row(
     from_activity: bool,
     terminals: Option<&dyn TerminalBinding>,
     sink: &StatusSink,
-) -> Result<Option<SessionRow>, TransactionError> {
+) -> Result<Option<(SessionRow, bool)>, TransactionError> {
     let now = Utc::now();
     let lock = SessionVariableMutation { session_id: id };
     let revived = pool
@@ -660,7 +661,7 @@ pub(crate) async fn revive_terminal_row(
             transition: Some(status_transition(&row, "active", now)),
         });
     }
-    Ok(Some(row))
+    Ok(Some((row, changed)))
 }
 
 async fn live_cli_holder(

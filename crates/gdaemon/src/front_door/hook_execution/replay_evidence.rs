@@ -25,12 +25,17 @@ use super::steps::Translator;
 pub(in crate::front_door::hook_execution) struct DeliveryCaller {
     pub peer: Option<VerifiedSocketPeer>,
     pub claim: Option<ProvenCli>,
+    /// The claim brought the session back.
+    pub revived: bool,
 }
 
 impl DeliveryCaller {
-    pub(super) fn new(peer: Option<VerifiedSocketPeer>, claim: Option<&ProvenClaim>) -> Self {
-        let claim = claim.and_then(ProvenClaim::owner);
-        Self { peer, claim }
+    pub(super) fn new(peer: Option<VerifiedSocketPeer>, proven: Option<&ProvenClaim>) -> Self {
+        Self {
+            peer,
+            claim: proven.and_then(ProvenClaim::owner),
+            revived: proven.is_some_and(ProvenClaim::revived),
+        }
     }
 }
 

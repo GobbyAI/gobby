@@ -18,6 +18,7 @@ use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 use crate::state_services::terminal_effects::{RecipientPolicy, TargetGate, TerminalToolEffects};
 use gobby_core::session_ref;
 
+mod caller_scope;
 mod transcript;
 
 /// The hub's transcripts as the terminal tools read them. The family is built before the
@@ -196,9 +197,9 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
                      terminal output. Useful for inspecting permission dialogs, trust prompts, \
                      or other state not visible through hooks. For terminal-pattern waits, use \
                      gobby-agents:wait_for_output instead of repeated capture_output calls.",
-                    move |_, args| {
+                    move |ctx, args| {
                         let service = Arc::clone(&capture);
-                        async move { Ok(service.capture_output(args).await) }
+                        async move { Ok(service.capture_output(&ctx, args).await) }
                     },
                 )
                 .read_only(true)
@@ -369,7 +370,11 @@ pub(crate) async fn terminal_for_session(
 }
 
 impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
-    async fn capture_output(&self, args: CaptureArgs) -> Value {
+    async fn capture_output(&self, ctx: &ToolContext, args: CaptureArgs) -> Value {
+        let reader = match self.capture_reader(ctx).await {
+            Ok(reader) => reader,
+            Err(refusal) => return refusal,
+        };
         let session = match Uuid::parse_str(&args.session_id) {
             Ok(id) => {
                 let canonical = id.to_string();
@@ -381,6 +386,11 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             }
             Err(_) => None,
         };
+        if let (Some(reader), Some(target)) = (&reader, &session)
+            && let Err(refusal) = self.capture_admits(reader, target).await
+        {
+            return refusal;
+        }
         if let Some(session) = &session
             && let Ok(Some(terminal)) = self.terminal_for_session(session, true).await
             && let Ok(Some(snapshot)) = self.effects.capture_terminal(terminal.id, args.lines).await
@@ -706,28 +716,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         if bound == actor.id {
             return true;
         }
-        // UNION drops repeated rows, so a parent_session_id cycle ends the walk.
-        let related = async {
-            let client = self.pool.get().await?;
-            let row = client
-                .query_one(
-                    "WITH RECURSIVE chain(origin, id) AS (
-                         SELECT id, parent_session_id FROM sessions
-                         WHERE id IN ($1, $2) AND parent_session_id IS NOT NULL
-                         UNION
-                         SELECT chain.origin, sessions.parent_session_id
-                         FROM chain JOIN sessions ON sessions.id = chain.id
-                         WHERE sessions.parent_session_id IS NOT NULL
-                     )
-                     SELECT EXISTS (SELECT 1 FROM chain
-                         WHERE (origin = $1 AND id = $2) OR (origin = $2 AND id = $1))",
-                    &[&actor.id, &bound],
-                )
-                .await?;
-            anyhow::Ok(row.try_get::<_, bool>(0)?)
-        }
-        .await;
-        related.unwrap_or(false)
+        self.related(actor.id, bound).await.unwrap_or(false)
     }
 
     async fn resolve_terminal(

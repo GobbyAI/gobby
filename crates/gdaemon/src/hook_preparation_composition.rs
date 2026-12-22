@@ -22,6 +22,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::front_door::hook_runtime::observer_host::ComposedObserverReads;
+use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
 use crate::hook_preparation::HookPreparationOwner;
 
 /// Combines the scoped Sessions owner with the caller's remaining preparation effects.
@@ -30,6 +31,7 @@ pub struct ComposedPreparationOwner<'a> {
     remaining: &'a dyn PreparationOwner,
     receipt_inbox: Option<&'a Path>,
     automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
+    proven_pane: Option<&'a ProvenPane>,
     activity_pulse: Option<&'a ActivityPulse>,
     machine_ingress: bool,
     native_binding_reads: Option<&'a ComposedObserverReads>,
@@ -42,6 +44,7 @@ impl<'a> ComposedPreparationOwner<'a> {
             remaining,
             receipt_inbox: None,
             automatic_terminal_repair: None,
+            proven_pane: None,
             activity_pulse: None,
             machine_ingress: false,
             native_binding_reads: None,
@@ -85,6 +88,12 @@ impl<'a> ComposedPreparationOwner<'a> {
         repair: &'a dyn AutomaticTerminalRepair,
     ) -> Self {
         self.automatic_terminal_repair = Some(repair);
+        self
+    }
+
+    /// Supply the pane a local terminal hook binds once its peer is proven to sit in it.
+    pub fn with_proven_pane(mut self, pane: &'a ProvenPane) -> Self {
+        self.proven_pane = Some(pane);
         self
     }
 }
@@ -191,11 +200,14 @@ impl PreparationOwner for ComposedPreparationOwner<'_> {
         event: &'a mut HookEvent,
         session: &'a BoundSession,
     ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        let Some(repair) = self.automatic_terminal_repair else {
+        let (repair, pane) = (self.automatic_terminal_repair, self.proven_pane);
+        if repair.is_none() && pane.is_none() {
             return self.remaining.repair_codex_seat(event, session);
-        };
+        }
         Box::pin(async move {
-            self.sessions.repair_codex_seat(session, repair).await?;
+            self.sessions
+                .repair_terminal_seat(event.event_type, session, repair, pane)
+                .await?;
             Ok(None)
         })
     }
