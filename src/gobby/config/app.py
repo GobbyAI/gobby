@@ -266,6 +266,13 @@ class DaemonConfig(BaseModel):
         description="Seconds a managed runtime waits for the daemon's runtime handshake. "
         "Runtimes use the default for a value that is not above 0 and at most 300.",
     )
+    runtime_grant_lifetime_seconds: int = Field(
+        default=3600,
+        ge=1,
+        le=86400,
+        description="Seconds a native runtime grant, and the database credential it carries, "
+        "stays valid after issue. The native daemon uses the default for a missing value.",
+    )
     test_mode: bool = Field(
         default=False,
         description="Run daemon in test mode (enables test endpoints)",

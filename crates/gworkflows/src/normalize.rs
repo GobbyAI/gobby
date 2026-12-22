@@ -109,7 +109,7 @@ pub use launch::{LaunchVerdict, PythonParser, provider_launch_verdict};
 pub use mcp::normalize_mcp_fields;
 pub(crate) use mcp::{call_tool_arguments_refusal, canonical_call_tool_input};
 pub use notifications::normalize_notification_input;
-pub(crate) use tool_input::{is_non_object_tool_input, tool_input_error};
+pub(crate) use tool_input::{ToolInputError, rule_tool_input_error, tool_input_error};
 pub(crate) use tools::paths::{compact_tool_name, original_tool_input_paths};
 pub use tools::{
     canonicalize_shell_tool_name, is_shell_tool, normalize_tool_display_fields,

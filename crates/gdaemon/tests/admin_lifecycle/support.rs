@@ -251,8 +251,7 @@ pub(crate) async fn write_w1_marker(
     stop: &StopControl,
     committed: super::daemon::lifecycle::stop::control::CommittedStop,
 ) {
-    use super::daemon::lifecycle::shutdown_intent::{Published, open_slot, publish_intent};
-    use super::daemon::lifecycle::stop::budget::MARKER_IO;
+    use super::daemon::lifecycle::shutdown_intent::{open_slot, publish_intent};
 
     let marker = committed.request.marker.expect("HTTP stop marker spec");
     let slot = stop.marker_slot().clone();
@@ -269,9 +268,26 @@ pub(crate) async fn write_w1_marker(
             Some(marker.details),
         )
     });
-    let published = tokio::time::timeout(MARKER_IO, writer)
+    join_w1_writer(writer).await;
+}
+
+/// How long a test waits for a W1 marker writer before calling it hung. MARKER_IO bounds the
+/// supervisor's own write, which treats a miss as handled; a test's write lands however long the
+/// disk takes to flush it, so this only catches a writer that never returns.
+const W1_WRITER_HANG: Duration = Duration::from_secs(30);
+
+/// Awaits a W1 marker writer running on the blocking pool and asserts it renamed the marker
+/// into place.
+pub(crate) async fn join_w1_writer(
+    writer: tokio::task::JoinHandle<
+        std::io::Result<super::daemon::lifecycle::shutdown_intent::Published>,
+    >,
+) {
+    use super::daemon::lifecycle::shutdown_intent::Published;
+
+    let published = tokio::time::timeout(W1_WRITER_HANG, writer)
         .await
-        .expect("W1 marker deadline")
+        .expect("W1 marker writer hung")
         .expect("marker writer joined")
         .expect("marker published");
     assert!(matches!(published, Published::Renamed));

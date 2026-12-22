@@ -91,6 +91,17 @@ pub(crate) fn is_non_object_tool_input(value: &Value) -> bool {
     !matches!(value, Value::Null | Value::Object(_) | Value::String(_))
 }
 
+pub(crate) fn rule_tool_input_error(data: &Map<String, Value>) -> Option<ToolInputError> {
+    tool_input_error(data).or_else(|| {
+        data.get("tool_input")
+            .filter(|value| is_non_object_tool_input(value))
+            .map(|_| ToolInputError {
+                field: "tool_input",
+                code: ToolInputErrorCode::NonObject,
+            })
+    })
+}
+
 /// `_normalization_tool_input.decode_string_tool_input` (:51).
 ///
 /// Python's `json.loads` also accepts `NaN`/`Infinity`, lone surrogate escapes and
