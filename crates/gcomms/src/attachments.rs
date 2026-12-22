@@ -49,14 +49,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gobby_core::route_family::BoxFut;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::model::ChannelConfig;
 use crate::store::StoreError;
 use crate::telegram_actions::LIVE_SESSION_STATUSES;
 
+mod clear;
+mod commit;
+mod scoped_list;
 pub mod tools;
+
+use clear::Gate;
 
 /// The `config_json` key Python persists managed targets under.
 pub const TELEGRAM_AGENT_TARGETS: &str = "telegram_agent_targets";
@@ -186,6 +191,12 @@ pub trait BindingComms: Send + Sync {
     /// (Python's `os.path.getsize` with `OSError` read as 0): where mirroring starts for a
     /// newly attached session.
     fn transcript_offset<'a>(&'a self, transcript_path: &'a str) -> BoxFut<'a, u64>;
+
+    /// Spawns a commit task, which must run to its end whatever happens to its caller. An
+    /// implementation carries the caller's task-local context into it here.
+    fn spawn_commit(&self, commit: BoxFut<'static, ()>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(commit)
+    }
 }
 
 /// One conversation on one channel.
@@ -296,6 +307,14 @@ fn managed_kind(conversation_id: &str) -> Result<bool, Refusal> {
     Ok(kind != "group")
 }
 
+/// The channel's persisted `telegram_agent_targets` object, when it has one.
+fn targets_of(channel: &ChannelConfig) -> Option<&Map<String, Value>> {
+    channel
+        .config_json
+        .get(TELEGRAM_AGENT_TARGETS)
+        .and_then(Value::as_object)
+}
+
 /// Whether a persisted target key is restorable: `dm:<address>` or `topic:<address>` with a
 /// non-empty address (Python's `kind in {"dm", "topic"} and address`).
 fn restorable(conversation_id: &str) -> bool {
@@ -345,10 +364,10 @@ fn owns_channel(channel: &ChannelConfig, session: &BindingSession) -> bool {
 /// The conversation bindings of every channel.
 pub struct ConversationBindings {
     comms: Arc<dyn BindingComms>,
-    /// Serializes every mutation, across its awaits.
-    gate: tokio::sync::Mutex<()>,
+    /// Serializes every mutation, across its awaits; a commit task carries it (see `commit`).
+    gate: Arc<tokio::sync::Mutex<()>>,
     /// Locked only for synchronous reads and writes, never across `.await`.
-    state: Mutex<BindingState>,
+    state: Arc<Mutex<BindingState>>,
 }
 
 /// Leaves out the collaborators and the holders.
@@ -370,7 +389,7 @@ impl ConversationBindings {
         let Some(conversation_id) = conversation_id else {
             return Ok(None);
         };
-        let _gate = self.gate.lock().await;
+        let mut gate = self.gate().await;
         let mut holder = self.raw_holder(channel.id, conversation_id);
         if self.is_live_terminal(holder).await? {
             return Ok(holder);
@@ -391,7 +410,8 @@ impl ConversationBindings {
             return Ok(holder);
         }
         if let Some(holder) = holder {
-            self.clear_held(channel.id, conversation_id, holder).await?;
+            self.clear_held(channel.id, conversation_id, holder, &mut gate)
+                .await?;
         }
         for candidate in candidates {
             if !sessions.can_auto_attach(&candidate).await? {
@@ -401,7 +421,7 @@ impl ConversationBindings {
                 .prepare_attach(channel, conversation_id, candidate.id)
                 .await
             {
-                Ok(claim) => self.commit(&claim).await,
+                Ok(claim) => self.commit(claim, &mut gate).await,
                 Err(error) => Err(error),
             };
             match result {
@@ -428,13 +448,18 @@ impl ConversationBindings {
     pub fn new(comms: Arc<dyn BindingComms>) -> Self {
         Self {
             comms,
-            gate: tokio::sync::Mutex::new(()),
-            state: Mutex::new(BindingState::default()),
+            gate: Arc::default(),
+            state: Arc::default(),
         }
     }
 
     fn state(&self) -> MutexGuard<'_, BindingState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The gate, owned, for a mutation that may commit.
+    async fn gate(&self) -> Option<Gate> {
+        Some(Arc::clone(&self.gate).lock_owned().await)
     }
 
     /// Restores a Telegram channel's persisted targets as managed holders: each
@@ -444,18 +469,23 @@ impl ConversationBindings {
     /// restored session ids, first-seen order and without repeats, for the caller to
     /// reconcile through its status-transition handler. A non-Telegram channel restores
     /// nothing.
+    ///
+    /// The targets installed are read from the stored row under the gate, never taken from
+    /// `channel`: a clear still in flight owns the gate, so its outcome is what is read. An
+    /// empty snapshot reads nothing, since any target written after it came from a commit
+    /// task that held the gate through its own publish. A failed read restores nothing.
     pub async fn restore_telegram_targets(&self, channel: &ChannelConfig) -> Vec<Uuid> {
-        if channel.channel_type != TELEGRAM {
+        if channel.channel_type != TELEGRAM || targets_of(channel).is_none_or(Map::is_empty) {
             return Vec::new();
         }
-        let Some(targets) = channel
-            .config_json
-            .get(TELEGRAM_AGENT_TARGETS)
-            .and_then(Value::as_object)
-        else {
+        let _gate = self.gate.lock().await;
+        let Ok(stored) = self.comms.channel(channel.id).await else {
+            tracing::warn!(channel_id = %channel.id, error_kind = "restore_read", "targets not restored");
             return Vec::new();
         };
-        let _gate = self.gate.lock().await;
+        let Some(targets) = stored.as_ref().and_then(targets_of) else {
+            return Vec::new();
+        };
         let mut restored = Vec::new();
         let mut state = self.state();
         for (conversation_id, value) in targets {
@@ -498,29 +528,6 @@ impl ConversationBindings {
         Ok(Some(holder))
     }
 
-    /// Every live holder whose channel row exists, in binding order.
-    pub async fn list_conversation_attachments(
-        &self,
-    ) -> Result<Vec<ConversationAttachment>, BindingError> {
-        let mut attachments = Vec::new();
-        for binding in self.raw_bindings() {
-            let live = self
-                .attached_session(binding.channel_id, &binding.conversation_id)
-                .await?;
-            if live != Some(binding.session_id) {
-                continue;
-            }
-            if let Some(channel) = self.comms.channel(binding.channel_id).await? {
-                attachments.push(ConversationAttachment {
-                    channel: channel.name,
-                    conversation_id: binding.conversation_id,
-                    session_id: binding.session_id,
-                });
-            }
-        }
-        Ok(attachments)
-    }
-
     /// Attaches a live non-comms session to a conversation of an active Telegram channel
     /// whose operator or chat project is the session's project.
     pub async fn attach_conversation(
@@ -535,8 +542,7 @@ impl ConversationBindings {
         let claim = self
             .prepare_attach(&channel, conversation_id, session_id)
             .await?;
-        let _gate = self.gate.lock().await;
-        self.commit(&claim).await
+        self.commit(claim, &mut self.gate().await).await
     }
 
     async fn prepare_attach(
@@ -563,9 +569,11 @@ impl ConversationBindings {
     /// Replaces the conversation's holder with `session_id`, with no project check and no
     /// interval in which the conversation has no holder. On failure the previous holder and
     /// its managed flag are restored. A replaced holder's transcript messages are cancelled.
+    /// `channel_id` is the channel the caller approved: a same-name replacement is refused.
     pub async fn switch_conversation(
         &self,
         channel_name: &str,
+        channel_id: Uuid,
         conversation_id: &str,
         session_id: Uuid,
     ) -> Result<(), BindingError> {
@@ -573,30 +581,35 @@ impl ConversationBindings {
             .comms
             .stored_channel_by_name(channel_name)
             .await?
+            .filter(|channel| channel.id == channel_id)
             .ok_or(Refusal::ChannelNotFound)?;
-        let _gate = self.gate.lock().await;
-        self.switch_held(channel_name, channel.id, conversation_id, session_id)
-            .await
+        let mut gate = self.gate().await;
+        self.switch_held(
+            channel_name,
+            channel.id,
+            conversation_id,
+            session_id,
+            &mut gate,
+        )
+        .await
     }
 
-    /// `switch_conversation`'s locked half. The caller holds the gate.
+    /// `switch_conversation`'s locked half. The caller holds the gate in `gate`.
     async fn switch_held(
         &self,
         channel_name: &str,
         channel_id: Uuid,
         conversation_id: &str,
         session_id: Uuid,
+        gate: &mut Option<Gate>,
     ) -> Result<(), BindingError> {
         let key = BindingKey::new(channel_id, conversation_id);
         // Python pops the holder for the switch's duration under its lock, so its readers
         // never see the gap. Natively the readers take no gate, so the holder stays in place
         // and the commit replaces it in one step (see `Claim::switching`).
-        let (previous, was_managed) = {
-            let state = self.state();
-            (state.holder(&key), state.managed.contains(&key))
-        };
+        let was_managed = self.state().managed.contains(&key);
         let switched = self
-            .switch_unchecked(channel_name, conversation_id, session_id)
+            .switch_unchecked(channel_name, channel_id, conversation_id, session_id, gate)
             .await;
         if let Err(error) = switched {
             // Python's rollback re-inserts the previous holder last.
@@ -608,11 +621,6 @@ impl ConversationBindings {
                 state.managed.remove(&key);
             }
             return Err(error);
-        }
-        if let Some(previous) = previous
-            && previous != session_id
-        {
-            self.comms.cancel_transcript_messages(previous).await?;
         }
         Ok(())
     }
@@ -629,8 +637,8 @@ impl ConversationBindings {
         let Some(channel) = self.comms.stored_channel_by_name(channel_name).await? else {
             return Ok(false);
         };
-        let _gate = self.gate.lock().await;
-        self.clear_held(channel.id, conversation_id, expected_session_id)
+        let mut gate = self.gate().await;
+        self.clear_held(channel.id, conversation_id, expected_session_id, &mut gate)
             .await
     }
 
@@ -651,7 +659,7 @@ impl ConversationBindings {
         expected_session_id: Uuid,
         replacement_session_id: Uuid,
     ) -> Result<bool, BindingError> {
-        let _gate = self.gate.lock().await;
+        let mut gate = self.gate().await;
         if self.raw_holder(channel.id, conversation_id) != Some(expected_session_id) {
             return Ok(false);
         }
@@ -663,6 +671,7 @@ impl ConversationBindings {
             channel.id,
             conversation_id,
             replacement_session_id,
+            &mut gate,
         )
         .await?;
         Ok(true)
@@ -678,11 +687,11 @@ impl ConversationBindings {
         conversation_id: &str,
         expected_session_id: Uuid,
     ) -> Result<bool, BindingError> {
-        let _gate = self.gate.lock().await;
+        let mut gate = self.gate().await;
         if self.attached_session(channel.id, conversation_id).await? == Some(expected_session_id) {
             return Ok(false);
         }
-        self.clear_held(channel.id, conversation_id, expected_session_id)
+        self.clear_held(channel.id, conversation_id, expected_session_id, &mut gate)
             .await
     }
 
@@ -698,59 +707,14 @@ impl ConversationBindings {
             .stored_channel_by_name(channel_name)
             .await?
             .ok_or(Refusal::ChannelNotFound)?;
-        let _gate = self.gate.lock().await;
+        let mut gate = self.gate().await;
         let live = self.attached_session(channel.id, conversation_id).await?;
         if live != Some(session_id) {
             return Err(Refusal::NotAttachedToSession.into());
         }
-        self.clear_held(channel.id, conversation_id, session_id)
+        self.clear_held(channel.id, conversation_id, session_id, &mut gate)
             .await?;
         Ok(())
-    }
-
-    /// The conversation on the channel that `session_id` holds live, if any.
-    pub async fn attached_destination(
-        &self,
-        channel_id: Uuid,
-        session_id: Uuid,
-    ) -> Result<Option<String>, BindingError> {
-        for binding in self.raw_bindings() {
-            if binding.channel_id != channel_id || binding.session_id != session_id {
-                continue;
-            }
-            let live = self
-                .attached_session(channel_id, &binding.conversation_id)
-                .await?;
-            if live == Some(session_id) {
-                return Ok(Some(binding.conversation_id));
-            }
-        }
-        Ok(None)
-    }
-
-    /// The raw holder of the conversation, live or stale (Python's
-    /// `_conversation_attachments.get`).
-    pub fn raw_holder(&self, channel_id: Uuid, conversation_id: &str) -> Option<Uuid> {
-        let state = self.state();
-        state
-            .position(channel_id, conversation_id)
-            .map(|index| state.holders[index].1)
-    }
-
-    /// A snapshot of every raw holder in binding order, for consumers that iterate the
-    /// holders (Python's `list(_conversation_attachments.items())`).
-    pub fn raw_bindings(&self) -> Vec<RawBinding> {
-        let state = self.state();
-        state
-            .holders
-            .iter()
-            .map(|(key, session_id)| RawBinding {
-                channel_id: key.channel_id,
-                conversation_id: key.conversation_id.clone(),
-                session_id: *session_id,
-                managed: state.managed.contains(key),
-            })
-            .collect()
     }
 
     /// Removes the conversation's raw holder only when it is `session_id` (Python's fallback
@@ -777,17 +741,6 @@ impl ConversationBindings {
             return false;
         }
         state.remove_if_holder(channel_id, conversation_id, session_id)
-    }
-
-    /// Removes the conversation's raw holder only when it is `session_id`, whatever the key.
-    fn remove_held_unchecked(
-        &self,
-        channel_id: Uuid,
-        conversation_id: &str,
-        session_id: Uuid,
-    ) -> bool {
-        self.state()
-            .remove_if_holder(channel_id, conversation_id, session_id)
     }
 
     /// Where transcript mirroring starts for the session: the transcript length when it was
@@ -824,10 +777,15 @@ impl ConversationBindings {
     async fn switch_unchecked(
         &self,
         channel_name: &str,
+        channel_id: Uuid,
         conversation_id: &str,
         session_id: Uuid,
+        gate: &mut Option<Gate>,
     ) -> Result<(), BindingError> {
         let channel = self.active_telegram_channel(channel_name).await?;
+        if channel.id != channel_id {
+            return Err(Refusal::TelegramChannelRequired.into());
+        }
         let managed = managed_kind(conversation_id)?;
         let session = attachable(self.comms.session(session_id).await?)?;
         let offset = self.offset_of(&session).await;
@@ -838,76 +796,6 @@ impl ConversationBindings {
             offset,
             switching: true,
         };
-        self.commit(&claim).await
-    }
-
-    /// The locked half of `_attach_conversation_unchecked`. The caller holds the gate; the
-    /// holder checks read the raw holders here, under it.
-    async fn commit(&self, claim: &Claim) -> Result<(), BindingError> {
-        let key = &claim.key;
-        let conversation_id = key.conversation_id.as_str();
-        let session_id = claim.session_id;
-        if !claim.switching {
-            let holder = self
-                .attached_session(key.channel_id, conversation_id)
-                .await?;
-            if holder.is_some_and(|holder| holder != session_id) {
-                return Err(Refusal::HeldByAnotherSession.into());
-            }
-        }
-        {
-            let mut state = self.state();
-            if state.holds_elsewhere(key, session_id) {
-                return Err(Refusal::SessionAttachedElsewhere.into());
-            }
-            if claim.switching || state.holder(key) != Some(session_id) {
-                state.mirror_offsets.insert(session_id, claim.offset);
-            }
-        }
-        if claim.managed {
-            self.comms
-                .set_telegram_agent_target(key.channel_id, conversation_id, Some(session_id))
-                .await?;
-            self.state().managed.insert(key.clone());
-        }
-        let is_new_holder = claim.switching || self.state().holder(key) != Some(session_id);
-        if is_new_holder {
-            self.comms.cancel_transcript_messages(session_id).await?;
-        }
-        let mut state = self.state();
-        if claim.switching {
-            // Python's pop-then-assign: the key goes last.
-            state.remove(key);
-            state.holders.push((key.clone(), session_id));
-        } else {
-            state.set_holder(key.clone(), session_id);
-        }
-        Ok(())
-    }
-
-    /// `clear_conversation_target`'s locked half. The caller holds the gate.
-    async fn clear_held(
-        &self,
-        channel_id: Uuid,
-        conversation_id: &str,
-        expected_session_id: Uuid,
-    ) -> Result<bool, BindingError> {
-        if self.raw_holder(channel_id, conversation_id) != Some(expected_session_id) {
-            return Ok(false);
-        }
-        self.comms
-            .cancel_transcript_messages(expected_session_id)
-            .await?;
-        let key = BindingKey::new(channel_id, conversation_id);
-        let managed = self.state().managed.contains(&key);
-        if managed {
-            self.comms
-                .set_telegram_agent_target(channel_id, conversation_id, None)
-                .await?;
-            self.state().managed.remove(&key);
-        }
-        // Only a raw removal can have run since the check, and it removes only this holder.
-        self.remove_held_unchecked(channel_id, conversation_id, expected_session_id);
-        Ok(true)
+        self.commit(claim, gate).await
     }
 }

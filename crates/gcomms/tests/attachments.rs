@@ -576,7 +576,7 @@ async fn switch_replaces_holder_atomically() {
 
         let switched = harness
             .bindings
-            .switch_conversation(CHANNEL, "dm:99", LANE)
+            .switch_conversation(CHANNEL, CHANNEL_ID, "dm:99", LANE)
             .await;
 
         assert!(switched.is_ok(), "{lane_project}: {switched:?}");
@@ -604,7 +604,7 @@ async fn telegram_target_survives_restart() {
 
     let switched = harness
         .bindings
-        .switch_conversation(CHANNEL, "dm:99", LANE)
+        .switch_conversation(CHANNEL, CHANNEL_ID, "dm:99", LANE)
         .await;
     assert!(switched.is_ok(), "{switched:?}");
     assert_eq!(harness.stored_targets(), json!({"dm:99": LANE.to_string()}));
@@ -1040,7 +1040,7 @@ async fn attach_switch_detach_reattach_sequence() {
     assert_eq!(harness.live("dm:99").await, Some(HOLDER));
     let switched = harness
         .bindings
-        .switch_conversation(CHANNEL, "dm:99", LANE)
+        .switch_conversation(CHANNEL, CHANNEL_ID, "dm:99", LANE)
         .await;
     assert!(switched.is_ok(), "{switched:?}");
     assert_eq!(harness.live("dm:99").await, Some(LANE));
@@ -1103,7 +1103,7 @@ async fn failed_switch_restores_the_previous_holder() {
 
     let managed = harness
         .bindings
-        .switch_conversation(CHANNEL, "dm:99", LANE)
+        .switch_conversation(CHANNEL, CHANNEL_ID, "dm:99", LANE)
         .await;
     assert!(
         matches!(managed, Err(BindingError::Store(_))),
@@ -1122,7 +1122,7 @@ async fn failed_switch_restores_the_previous_holder() {
     // A switch onto an unheld conversation that fails leaves no holder and no managed flag.
     let fresh = harness
         .bindings
-        .switch_conversation(CHANNEL, "topic:5:6", LANE)
+        .switch_conversation(CHANNEL, CHANNEL_ID, "topic:5:6", LANE)
         .await;
     assert!(matches!(fresh, Err(BindingError::Store(_))), "{fresh:?}");
     assert_eq!(harness.bindings.raw_holder(CHANNEL_ID, "topic:5:6"), None);
@@ -1180,7 +1180,7 @@ async fn attach_requires_an_active_telegram_channel() {
     );
     let switch = harness
         .bindings
-        .switch_conversation(CHANNEL, "dm:42", HOLDER)
+        .switch_conversation(CHANNEL, CHANNEL_ID, "dm:42", HOLDER)
         .await;
     assert_eq!(
         refusal(&switch),
@@ -1189,7 +1189,7 @@ async fn attach_requires_an_active_telegram_channel() {
     );
     let unknown = harness
         .bindings
-        .switch_conversation("no-such-channel", "dm:42", HOLDER)
+        .switch_conversation("no-such-channel", CHANNEL_ID, "dm:42", HOLDER)
         .await;
     assert_eq!(
         refusal(&unknown),
@@ -1265,7 +1265,7 @@ async fn cancel_failure_after_the_stored_target_keeps_the_attachment() {
     harness.add_session(session(LANE, PROJECT_ID));
     let switched = harness
         .bindings
-        .switch_conversation(CHANNEL, "dm:42", LANE)
+        .switch_conversation(CHANNEL, CHANNEL_ID, "dm:42", LANE)
         .await;
     assert!(
         switched.is_ok(),

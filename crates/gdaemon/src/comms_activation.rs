@@ -21,11 +21,13 @@ use gobby_comms::telegram_decisions::DecisionLocks;
 use gobby_comms::webhook_ingress::BASE_URL_KEY;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use gobby_runtime::secrets::SecretStore;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use self::inbound_store::HubInboundStore;
+use self::operator_io::NativeOperator;
 
 /// Daemon dependencies for a native owner. The adapters and action ports are supplied by
 /// the composition layers that admit those surfaces.
@@ -46,10 +48,14 @@ impl PreparedComms {
         store: Arc<dyn InboundComms>,
         channels: Arc<dyn ActiveChannels>,
         config: watch::Receiver<ConfigEpoch>,
+        transcriber: Option<Arc<dyn gobby_comms::inbound::Transcriber>>,
     ) -> Result<Self, SinkError> {
-        Ok(Self(Arc::new(HubInboundSink::new(
-            store, channels, config, files_home,
-        )?)))
+        let sink = HubInboundSink::new(store, channels, config, files_home)?;
+        let sink = match transcriber {
+            Some(engine) => sink.with_transcriber(engine),
+            None => sink,
+        };
+        Ok(Self(Arc::new(sink)))
     }
 
     /// The inbound sink prepared with the configured file root.
@@ -64,6 +70,7 @@ pub struct CommsActivation {
     runtime: Arc<ChannelRuntime>,
     store: Arc<HubInboundStore>,
     telegram: Arc<telegram::TelegramComms>,
+    operator: Arc<NativeOperator>,
 }
 
 impl CommsActivation {
@@ -78,7 +85,7 @@ impl CommsActivation {
         if !native_owner {
             return Ok(None);
         }
-        PreparedComms::new(files_home, store, channels, config).map(Some)
+        PreparedComms::new(files_home, store, channels, config, None).map(Some)
     }
 
     /// Compose the hub-backed owner without connecting adapters or looking up credentials.
@@ -88,7 +95,7 @@ impl CommsActivation {
         config: watch::Receiver<ConfigEpoch>,
         inputs: NativeCommsInputs,
     ) -> Result<Option<Self>, SinkError> {
-        Self::compose_inner(native_owner, files_home, config, inputs, None, None)
+        Self::compose_with_operator_io(native_owner, files_home, config, inputs, Default::default())
     }
 
     /// Accepts the optional dependencies of the operator port.
@@ -97,14 +104,22 @@ impl CommsActivation {
         files_home: &Path,
         config: watch::Receiver<ConfigEpoch>,
         inputs: NativeCommsInputs,
-        _operator: OperatorIoInputs,
+        operator: OperatorIoInputs,
     ) -> Result<Option<Self>, SinkError> {
-        Self::compose(native_owner, files_home, config, inputs)
+        Self::compose_inner(
+            native_owner,
+            files_home,
+            config,
+            inputs,
+            operator,
+            None,
+            None,
+        )
     }
 
     /// Returns the operator port when it is available in the native composition.
     pub fn operator_io(&self) -> Option<&dyn OperatorIo> {
-        None
+        Some(self.operator.as_ref())
     }
 
     fn compose_inner(
@@ -112,6 +127,7 @@ impl CommsActivation {
         files_home: &Path,
         config: watch::Receiver<ConfigEpoch>,
         inputs: NativeCommsInputs,
+        operator: OperatorIoInputs,
         chat: Option<telegram::TelegramChatInputs>,
         decision_locks: Option<Arc<DecisionLocks>>,
     ) -> Result<Option<Self>, SinkError> {
@@ -138,14 +154,19 @@ impl CommsActivation {
             context,
             locks,
         ));
+        let (operator, transcriber) =
+            NativeOperator::new(&inputs, view.clone(), operator, files_home, &config);
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
             inputs.machine_id,
             inputs.actions,
             Arc::clone(&telegram),
+            operator.clone(),
         ));
         let adapter_config = config.clone();
-        let inbound = PreparedComms::new(files_home, store.clone(), view.clone(), config)?;
+        let inbound =
+            PreparedComms::new(files_home, store.clone(), view.clone(), config, transcriber)?;
+        operator.bind_sink(&inbound.0);
         let policy = RetryPolicy::default();
         let polling = Arc::new(PollingManager::new(
             inbound.0.clone(),
@@ -158,6 +179,7 @@ impl CommsActivation {
                 adapters: inputs.adapters,
                 secrets: inputs.secrets,
                 config: adapter_config,
+                operator: operator.clone(),
             }),
             Arc::new(PreparedSecrets::default()),
             policy,
@@ -169,6 +191,7 @@ impl CommsActivation {
             runtime,
             store,
             telegram,
+            operator,
         }))
     }
 
@@ -180,7 +203,15 @@ impl CommsActivation {
         inputs: NativeCommsInputs,
         chat: telegram::TelegramChatInputs,
     ) -> Result<Option<Self>, SinkError> {
-        Self::compose_inner(native_owner, files_home, config, inputs, Some(chat), None)
+        Self::compose_inner(
+            native_owner,
+            files_home,
+            config,
+            inputs,
+            Default::default(),
+            Some(chat),
+            None,
+        )
     }
 
     /// Composes the native owner with the decision locks supplied by its owner.
@@ -196,6 +227,7 @@ impl CommsActivation {
             files_home,
             config,
             inputs,
+            Default::default(),
             None,
             Some(decision_locks),
         )
@@ -257,6 +289,7 @@ struct StoreAdapterFactory {
     adapters: Arc<dyn AdapterFactory>,
     secrets: Arc<SecretStore>,
     config: watch::Receiver<ConfigEpoch>,
+    operator: Arc<NativeOperator>,
 }
 
 #[derive(Default)]
@@ -270,7 +303,14 @@ impl SecretLookup for PreparedSecrets {
 
 impl AdapterFactory for StoreAdapterFactory {
     fn adapter(&self, channel_type: &str) -> Option<Arc<dyn ChannelAdapter>> {
+        if channel_type == "telegram" {
+            return Some(self.operator.telegram_adapter(self.adapters.as_ref()));
+        }
         self.adapters.adapter(channel_type)
+    }
+
+    fn published<'a>(&'a self, channel: &'a ChannelConfig) -> BoxFut<'a, ()> {
+        Box::pin(self.operator.restore_and_reconcile(channel))
     }
 
     fn webhook_base_url(&self) -> String {
