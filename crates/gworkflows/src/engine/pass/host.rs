@@ -18,7 +18,8 @@ pub struct HelperContext<'a> {
     pub variables: &'a Map<String, Json>,
     pub data: &'a Map<String, Json>,
     pub metadata: &'a Map<String, Json>,
-    /// `tool_input`, else `arguments`, when it is an object.
+    /// The first of `tool_input` and `arguments` that carries anything, when it is an object
+    /// (`tool_input or arguments`, as rule conditions read it).
     pub tool_input: Option<&'a Map<String, Json>>,
     /// The caller's verified checkout path ([`super::PassInput::project_path`]).
     pub project_path: Option<&'a str>,
