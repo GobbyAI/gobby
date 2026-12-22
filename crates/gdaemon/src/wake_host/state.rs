@@ -5,7 +5,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::host::{WakeRoute, WakeState};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
-use gobby_terminals::repository::{self, RepositoryError, State, Terminal, session_binding};
+use gobby_terminals::repository::{self, RepositoryError, Terminal, session_binding};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -16,7 +16,6 @@ const FRESH: TimeDelta = TimeDelta::seconds(30);
 
 /// The session row, its unread mail and the three wake variables, in one read.
 const SELECT_SESSION: &str = "SELECT s.status, s.agent_depth, s.session_type, \
-     s.terminal_context::text, s.project_id, \
      EXISTS (SELECT 1 FROM inter_session_messages m \
              WHERE m.to_session = s.id AND m.delivered_at IS NULL), \
      (v.variables -> 'live_wake_sent_at')::text, \
@@ -40,8 +39,6 @@ struct Session {
     status: String,
     agent_depth: i32,
     session_type: String,
-    terminal_context: Option<Value>,
-    project_id: Option<Uuid>,
     unread: bool,
     sent_at: Option<Value>,
     turn_end_pending: Option<Value>,
@@ -143,15 +140,13 @@ async fn session(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Session>, Repo
         status: status.unwrap_or_default(),
         agent_depth: agent_depth.unwrap_or(0),
         session_type: row.try_get(2).map_err(TransactionError::from)?,
-        terminal_context: json(3)?,
-        project_id: row.try_get(4).map_err(TransactionError::from)?,
-        unread: row.try_get(5).map_err(TransactionError::from)?,
-        sent_at: json(6)?,
-        turn_end_pending: json(7)?,
-        handoff_marker: json(8)?,
-        source: row.try_get(9).map_err(TransactionError::from)?,
-        updated_at: row.try_get(10).map_err(TransactionError::from)?,
-        last_activity: row.try_get(11).map_err(TransactionError::from)?,
+        unread: row.try_get(3).map_err(TransactionError::from)?,
+        sent_at: json(4)?,
+        turn_end_pending: json(5)?,
+        handoff_marker: json(6)?,
+        source: row.try_get(7).map_err(TransactionError::from)?,
+        updated_at: row.try_get(8).map_err(TransactionError::from)?,
+        last_activity: row.try_get(9).map_err(TransactionError::from)?,
     }))
 }
 
@@ -236,34 +231,17 @@ async fn route(
     })
 }
 
-/// `resolve_live_for_session` (storage/terminals.py:430-454): the bound pending or live row,
-/// else an eligible row the terminal context names. The route only names the target: the
-/// terminal host proves write authority under its lock before any input.
+/// The pending or live row bound to the session. Python's `resolve_live_for_session`
+/// (storage/terminals.py:430-454) falls back to a row the stored terminal context names; native
+/// does not, because that id is no proof the session runs there. The next attested hook binds
+/// the pane it proves. The route only names the target: the terminal host proves write
+/// authority under its lock before any input.
 async fn managed_terminal(
     tx: &Transaction<'_>,
     session: &Session,
 ) -> Result<Option<Terminal>, RepositoryError> {
-    if let Some(id) = session_binding::live_for_session(tx, session.id).await?
-        && let Some(terminal) = repository::get(tx, id).await?
-    {
-        return Ok(Some(terminal));
-    }
-    if session.session_type != "terminal" {
-        return Ok(None);
-    }
-    let Some(id) = session
-        .terminal_context
-        .as_ref()
-        .and_then(|context| context.get("gobby_terminal_id"))
-        .and_then(Value::as_str)
-        .and_then(|id| id.parse::<Uuid>().ok())
-    else {
+    let Some(id) = session_binding::live_for_session(tx, session.id).await? else {
         return Ok(None);
     };
-    Ok(repository::get(tx, id).await?.filter(|terminal| {
-        matches!(terminal.state, State::Pending | State::Live)
-            && Some(terminal.project_id) == session.project_id
-            && terminal.agent_run_id.is_none()
-            && terminal.session_id.is_none_or(|bound| bound == session.id)
-    }))
+    repository::get(tx, id).await
 }
