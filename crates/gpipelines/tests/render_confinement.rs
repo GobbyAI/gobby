@@ -1,11 +1,15 @@
 //! Confinement pins for the step renderer: template errors carry no rendered values, and the
 //! checkout file probe never resolves through a path outside the checkout.
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gobby_pipelines::render::{RenderFailure, StepRenderCause, StepRenderer, project_file_exists};
+#[cfg(unix)]
+use gobby_pipelines::render::project_file_exists;
+use gobby_pipelines::render::{RenderFailure, StepRenderCause, StepRenderer};
 use gobby_workflows::templates::{RenderError, Templates};
 use serde_json::{Map, json};
 
@@ -74,6 +78,7 @@ fn template_errors_carry_no_rendered_values() {
     }
 }
 
+#[cfg(unix)]
 fn scratch(name: &str) -> PathBuf {
     let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("render-confinement-{name}-{}", std::process::id()));

@@ -8,7 +8,7 @@ use std::sync::{
 
 use gobby_core::{
     hook_ledger::{EpochScope, Ledger},
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool},
     route_family::BoxFut,
 };
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome, AdmittedDelivery};
@@ -33,7 +33,9 @@ use super::binding_reads::{bound_session, proven_row, refuse_missing_claude_node
 use super::lanes::{DoorPass, resolve_project};
 use super::session_claim::settles;
 use super::{HookExecution, PassBinding, Passed, SweepMode, failed_pass, unavailable};
-use crate::hook_inbox_drain::{BARRIER_BUDGET, DispatchOutcome, ReplayBinding, ReplayDispatch};
+use crate::hook_inbox_drain::{
+    BARRIER_BUDGET, DispatchOutcome, ReplayBinding, ReplayDispatch, record_dispatch_settled,
+};
 
 pub(crate) type ExecutionSlot = Arc<OnceLock<Weak<HookExecution>>>;
 
@@ -46,11 +48,22 @@ tokio::task_local! {
 struct ReplayContext {
     deadline: std::time::Instant,
     binding: Option<(Uuid, HookMutationScope)>,
-    changed: Arc<AtomicBool>,
+    report: Arc<ReplayReport>,
+}
+
+#[derive(Default)]
+struct ReplayReport {
+    binding_changed: AtomicBool,
+    adapter_succeeded: AtomicBool,
 }
 
 pub(crate) fn replay_binding_changed() {
-    let _ = DETACHED_REPLAY.try_with(|context| context.changed.store(true, Ordering::Relaxed));
+    let _ = DETACHED_REPLAY.try_with(|context| {
+        context
+            .report
+            .binding_changed
+            .store(true, Ordering::Relaxed);
+    });
 }
 
 /// A lane running inside the adapter's owned detached callback must await its effects.
@@ -74,6 +87,8 @@ pub(crate) struct InboxReplay {
     ledger: Ledger,
     pool: Arc<Pool>,
     execution: ExecutionSlot,
+    #[cfg(test)]
+    test_budget: std::time::Duration,
 }
 
 impl InboxReplay {
@@ -88,7 +103,15 @@ impl InboxReplay {
             ledger: Ledger::new(inbox),
             pool,
             execution,
+            #[cfg(test)]
+            test_budget: BARRIER_BUDGET,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_budget(mut self, budget: std::time::Duration) -> Self {
+        self.test_budget = budget;
+        self
     }
 
     pub(crate) async fn replay_with(
@@ -103,11 +126,11 @@ impl InboxReplay {
         + Send
         + 'static,
     ) -> DispatchOutcome {
-        let changed = Arc::new(AtomicBool::new(false));
-        let report = Arc::clone(&changed);
-        let outcome = self
-            .pool
-            .capture_fence()
+        let report = Arc::<ReplayReport>::default();
+        let adapter_report = Arc::clone(&report);
+        let capture =
+            FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
+        let outcome = capture
             .scope(self.door.replay(
                 Replay {
                     ledger: &self.ledger,
@@ -115,14 +138,17 @@ impl InboxReplay {
                     envelope,
                     hub: binding.hub_machine,
                     session: binding.session.map(|session| session.id),
+                    #[cfg(not(test))]
                     timeout: BARRIER_BUDGET,
+                    #[cfg(test)]
+                    timeout: self.test_budget,
                 },
                 move |delivery| {
                     Box::pin(async move {
                         let context = ReplayContext {
                             deadline: delivery.deadline,
                             binding: binding.mutation_scope(),
-                            changed: Arc::clone(&report),
+                            report: Arc::clone(&adapter_report),
                         };
                         let result = DETACHED_REPLAY
                             .scope(context, execute(delivery, binding))
@@ -133,13 +159,20 @@ impl InboxReplay {
                                 code: BINDING_CHANGED
                             })
                         ) {
-                            report.store(true, Ordering::Relaxed);
+                            adapter_report
+                                .binding_changed
+                                .store(true, Ordering::Relaxed);
                         }
-                        if report.load(Ordering::Relaxed) {
+                        if adapter_report.binding_changed.load(Ordering::Relaxed) {
                             Err(AdapterExecutionError::Forbidden {
                                 code: BINDING_CHANGED,
                             })
                         } else {
+                            if result.is_ok() {
+                                adapter_report
+                                    .adapter_succeeded
+                                    .store(true, Ordering::Relaxed);
+                            }
                             result
                         }
                     })
@@ -147,11 +180,16 @@ impl InboxReplay {
             ))
             .await;
         match outcome {
-            ReplayOutcome::Settled => DispatchOutcome::Settled,
+            ReplayOutcome::Settled => {
+                if report.adapter_succeeded.load(Ordering::Relaxed) {
+                    record_dispatch_settled(envelope_id);
+                }
+                DispatchOutcome::Settled
+            }
             ReplayOutcome::Duplicate => DispatchOutcome::Duplicate,
             ReplayOutcome::AdapterTimeout => DispatchOutcome::AdapterTimeout,
             ReplayOutcome::MachineMismatch => DispatchOutcome::MachineMismatch,
-            ReplayOutcome::Failed if changed.load(Ordering::Relaxed) => {
+            ReplayOutcome::Failed if report.binding_changed.load(Ordering::Relaxed) => {
                 DispatchOutcome::BindingChanged
             }
             ReplayOutcome::Failed => DispatchOutcome::Failed,
@@ -327,7 +365,7 @@ impl HookExecution {
             )
             .await;
         if DETACHED_REPLAY
-            .try_with(|context| context.changed.load(Ordering::Relaxed))
+            .try_with(|context| context.report.binding_changed.load(Ordering::Relaxed))
             .unwrap_or(false)
         {
             return Err(AdapterExecutionError::Forbidden {

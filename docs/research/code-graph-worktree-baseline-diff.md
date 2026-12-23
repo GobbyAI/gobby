@@ -1,0 +1,96 @@
+# Worktree code graphs and vectors
+
+Research evidence for #27143, December 23, 2026. Source pin `0ec0c66f8029bfb19ffb06cce75f241de66cca85`, tree `311c40ada3390e9abf2fc6f4bdd5bae819765371`. Findings come from source and existing fixture assertions. No tests were executed and neither production projection service was queried. Byte estimates are derived.
+
+## Today
+
+| Store | Warm worktree at creation | After edits or source movement |
+| --- | --- | --- |
+| PostgreSQL | Per-file pins point to immutable source versions. The worktree does not copy inherited symbol, import, call or inheritance rows. | Added, changed and unpinned indexable paths acquire local facts. A deleted inherited path gets a tombstone, which shadows its pin. The pin retains the old source version even if a source selector changes. A cold or mostly unmatched baseline can approach a full local index. [P1–P4] |
+| FalkorDB | A shared `gobby_code` graph has logical namespaces by project ID on nodes. The worktree reads its own namespace plus admitted source versions. No whole graph is copied on warm creation. | Owned facts project locally. Once a source selector moves off an unshadowed pin, background recovery replays the retained version into the worktree namespace. Explicit per-file sync can also create a copy. Several worktrees can store separate copies of the same old version. [G1–G4, S1, S2, F2] |
+| Qdrant | Collection names use `code_symbols_<project_id>`. Overlay semantic search queries the overlay and configured parent collections. Inherited points can come from the parent without overlay points for those files. | Owned symbols project locally. Recovery of a displaced, unshadowed pin fetches the retained source symbols and re-embeds them into the worktree collection. Several collections can hold the same embeddings. [V1–V4, S1, S3] |
+
+**PostgreSQL baseline.** The initial pin matches effective source selectors to the base commit's Git blobs. Unmatched tracked paths become pin gaps. Each pin references `(source project, path, content hash)` in the version catalog. Local selectors shadow pins, including tombstones that return no file. A managed read has a separately authorized parent fallback for paths neither pinned nor shadowed when the SQL binding permits it. Warm indexing routes Git divergence plus persisted gaps. Full discovery expands the scan while the same matching-pin skip rule still applies. The missing-parent path seeds the parent first only with write authority. The persisted-gap fixture asserts that an unpinned path acquires an overlay selector. The graph re-pin fixture verifies three inherited paths with pins and no overlay-owned file selectors. [P1–P4, F1, F2]
+
+**Graph projection.** Admission uses `path|content_hash` in each namespace. Projected pins are admitted locally. Unprojected pins are admitted from the source namespace while the machine's source selector still names that exact version. A source graph version can still physically exist, since graph retirement considers pins. Current reads nevertheless require the source selector match until the overlay copy is ready. That is the opportunity to share more, and a source move can otherwise leave a pending interval. The isolated re-pin fixture explicitly syncs three copies, then asserts that re-pinning removes the moved and deleted versions and keeps the unchanged copy. [G1, G4, S2, F2]
+
+**Vector projection.** Overlay semantic search embeds the query once, overfetches fourfold per collection, filters by PostgreSQL visibility and projection origin, keeps the maximum score per symbol ID and sorts with a stable ID tie-break. A pin copy is admitted from the overlay only after that exact pin projects. The source collection is admitted while its selector still matches the pin. Recovery reads source symbol rows, verifies the corresponding checkout bytes before embedding and upserts one point per successfully embedded symbol in the overlay collection. The separately scoped evidence-search entry point has its own single-collection contract. [V1–V5, S1, S3]
+
+### Cost per worktree
+
+Let `F` be the number of eligible source paths, `D` the owned versions including indexed gaps, `T` the tombstones and `R_g` and `R_v` the inherited versions that actually acquired local graph or vector copies. Counts below exclude transient and retired versions.
+
+| Store | Increment |
+| --- | --- |
+| PostgreSQL | Up to `F` pin/gap rows at warm creation, plus local selector and fact rows for `D` and file/version metadata for `T`. A populated pin with three UUIDs, a 64-byte hex digest, a 40-byte Git blob ID, two Boolean fields and a path of length `L` has `154 + L` bytes of field values, or `170 + L` with two timestamps. At 10,000 pins and 60-byte paths this is 2.14–2.30 MB of field payload before PostgreSQL tuple, index, alignment and page overhead. Shared old source facts are retained once. [P1, P2] |
+| Graph | The nodes and edges of `D ∪ R_g`, merged by namespace identity. A projected isolated file with one symbol and no other facts needs two nodes and one DEFINES edge. Imports add a module endpoint and edge, and calls and heritage can add placeholders as well as edges. For byte estimates multiply realized nodes and edges by measured per-element bytes and add index/allocator overhead. Source and fixtures establish cardinality and ownership, but supply no physical FalkorDB bytes per element. [G2, S2, F2] |
+| Vectors | One point per successful symbol in `D ∪ R_v`. Raw float32 payload is `4 × dimensions × points`. The fixture's explicit 1,536 dimensions gives 6,144 bytes per point, before payload, ANN structures, quantization or replication. Actual dimension is configurable. [V4, F3] |
+
+An illustrative worktree with 2,000 changed symbol points and 30,000 copied inherited points goes from 12.29 MB to 196.61 MB raw at 1,536 dimensions. Eight worktrees copying those same 30,000 points spend 1,474.56 MB on the repeated vectors. A shared retained copy costs 184.32 MB if absent from source storage, and zero incremental vector payload if already retained. In a hypothetical 100,000-node, 400,000-edge graph with uniform fact density, projecting 30% of inherited facts locally adds about 30,000 nodes and 120,000 edges per worktree. For capacity sensitivity, assumed average footprints of 100–300 bytes per node and 80–240 bytes per edge put that duplicate at 12.6–37.8 MB before external indexes. These assumptions are illustrative and need a fixture measurement. Actual endpoint reuse and dependency density change the count. If churn displaces nearly every pin, per-worktree projection storage can approach a full duplicate. If worktrees retain unrelated generations, less data is shareable.
+
+## Baseline plus delta
+
+**Common view.** Bind each request to an authenticated worktree and one generation of its existing PostgreSQL pins and selectors. The view selects a baseline by immutable file version, adds locally owned versions, and masks changed or deleted baseline paths. A file replacement masks symbols and outgoing facts from its old version. Represent renames as delete plus add initially. Authorize memberships independently of shared content identity. Projection availability can make a result pending or degraded and must not change which version is visible.
+
+**Graph.** Retain each pinned source version's projection once in its source namespace. Keep local edges for added and changed owners and explicit removals for overlay-specific changes to shared relationships. For traversal, batch adjacency per frontier from the admitted namespaces, disallow superseded edge owners and endpoint versions, union local additions, and deduplicate by canonical endpoint identity and edge provenance. Repeat for each hop, including incoming caller and inheritance traversal. Unioning complete paths from separate namespaces misses paths that cross layers. When a local provider changes, re-resolve affected inherited consumers or record an edge override, since masking a stale endpoint cannot find its replacement. Cache whole-view analytics by generation when needed. [G1, G2, P5]
+
+Use the existing immutable file-version identities first. Cross-owner node and fact interning is optional. Its key must include the parser and relevant resolution context, because identical file bytes can produce different resolved edges under different paths, build configurations or provider versions. Keep location, visibility and provenance membership separate from the immutable content.
+
+**Vectors.** Search the retained baseline and worktree delta with the same model and metric. Reject tombstoned, superseded or unauthorized memberships, union hits, deduplicate by visible symbol ID, and re-rank using the same full-precision score and stable tie-break. Fuse with lexical results after semantic merge. A delta changes the eligible candidate set. Subtracting embeddings neither models deletion nor produces the view's nearest neighbors.
+
+Start with stable versioned source point IDs and keep old points searchable while referenced. Backfill a missing retained point once through an authorized source writer, using verified input bytes. Later, if repeated embeddings warrant it, intern points within the repository/model partition by model and revision, dimension, metric, input format version and the digest of the exact rendered text. Map each point to versioned symbol memberships. Current text includes path, symbol name, location and other metadata, so a source snippet hash alone is insufficient. [V4, V5]
+
+The union of two exact, already filtered, disjoint top-k lists suffices for exact union top-k under a common total order. ANN plus post-filtering cannot guarantee this. Indexed filters can remove ineligible points early. Use bounded adaptive overfetch and batch membership checks when filters are too large. Exact-score re-ranking corrects ordering among retrieved candidates and cannot recover unseen ones. Provide a small-corpus exact fallback and report degraded coverage at the budget limit. Measure recall against an exact filtered oracle. [Qdrant filtered vector search](https://qdrant.tech/documentation/search-design/vector-search-filtering/)
+
+**Retention.** Switch manifests atomically on re-pin. Retain versions referenced by any live selector or pin, plus an in-flight lease or retirement grace period. Fence projection publication on the expected version and generation. Make repair and GC use the same reference authority. A source store outage should degrade the read and preserve the selected version.
+
+## Prior art
+
+- Git shares content-addressed blobs across trees and commits. Use its tree as provenance, with a separate identity for dirty or independently resolved content. [Pro Git, Git Objects](https://git-scm.com/book/en/v2/Git-Internals-Git-Objects)
+- Zoekt stores branch membership with indexed file blobs. It shows that one searchable asset can serve multiple branch views, with a simpler lexical visibility problem. [Zoekt design](https://gerrit.googlesource.com/zoekt/%2Bshow/68f6f793740ae82802f6aadebb25dee0686942a0/doc/design.md)
+- Cursor reports Merkle change detection and reuse of similar codebase indexes. It validates the code-search workload and content reuse, under a different deployment and permission model. [Cursor codebase indexing](https://cursor.com/blog/secure-codebase-indexing)
+- Neon / Lakebase Postgres shares pages across copy-on-write branches and stores diverged writes. It is a useful retention model. Branching the whole database would be broader than this projection problem. [Neon storage](https://neon.com/storage)
+- TerminusDB builds version-controlled graph views from immutable addition/removal layers. This is the closest graph-native analogue for branch visibility and tombstones. [TerminusDB architecture](https://terminusdb.org/docs/terminusdb-explanation/)
+- turbopuffer documents instant copy-on-write vector namespace branches. It is a direct precedent for shared storage across independent semantic views. [turbopuffer namespace concepts](https://turbopuffer.com/docs/concepts)
+- Qdrant supports shared collections with indexed payload filters. Application-level membership still applies. Its snapshot workflow restores data and does not provide live branch semantics. [Qdrant multitenancy](https://qdrant.tech/documentation/manage-data/multitenancy/) [Qdrant snapshots](https://qdrant.tech/documentation/operations/snapshots/)
+- Taelman et al.'s OSTRICH compresses RDF revision histories and supports random-access version queries. It supports using version-specific indexes and retention while exposing the space/lookup trade-off. [Journal of Web Semantics, 2019](https://doi.org/10.1016/j.websem.2018.08.001)
+
+## Recommendation
+
+**Post-port, keep PostgreSQL's current view manifest and retain each displaced source projection once.** Start with graph admission of exact retained source versions, using current pin-aware graph retention and one authorized source repair if needed. Then change vector retention and reconciliation to preserve or backfill versioned source points once. Keep worktree-local projections for owned data. Defer compact pin manifests, cross-source interning and backend changes until measured costs justify them.
+
+Storage changes from source plus the sum of owned and copied historical projections per worktree to source plus distinct retained historical versions and owned deltas. Per-worktree PostgreSQL pin metadata remains `O(F)`. A typical one-source semantic query still needs two searches. For `C` retrieved candidates at dimension `d`, membership filtering and deduplication are `O(C)` locally with batched lookups, candidate re-ranking is `O(Cd)` and a top-k heap is `O(C log k)`. More admitted source namespaces or adaptive fetch rounds add backend calls. Graph reads pay for adjacency touched and filtered per frontier, with batched queries per active namespace and hop. Whole-view analytics may still read the full resolved graph.
+
+| Component | Work after the port |
+| --- | --- |
+| gcode | Bind branch-aware graph and semantic reads to the current pin/selector generation. Keep public result shapes, checkout authorization and canonical PostgreSQL facts. |
+| Graph | Change namespace admission, traversal joins, pinned sync, repair and retirement. Keep provenance and endpoint version visibility exact. |
+| Vectors | Change source point retention, recovery, cleanup/reconcile and search merge. Keep repository/model boundaries and compare filtered ANN with exact scores. |
+| Verification | Use isolated eager-view oracles for source advancement, re-pin, deletions, cross-namespace multi-hop paths, incoming-edge changes, concurrent GC and restricted membership. Compare bytes per store, copy and re-embed counts, p95 and recall@k at 1, 8 and 32 worktrees. |
+
+## Source and fixture evidence
+
+Hashes are `gcode evidence` excerpt SHA-256 values at the source pin above. Links identify the starting source location.
+
+| ID | Citation |
+| --- | --- |
+| P1 | [Pin schema](../../crates/gcore/assets/schema/migrations/471_code_overlay_pins.sql#L19), lines 19–34, `02e683fb1ad23b89b7e9017fa863c8cec4dc84b58eb9cd76ce7129405cf8c159`. [Content digest width](../../crates/gcode/src/index/hasher.rs#L6). |
+| P2 | [Source selectors matched by Git blob](../../crates/gcode/src/commands/pin.rs#L66), lines 66–89, `d6fd82c951d05d4be42b016f45eefee088070ed1bd73746d01bff667fb5c2ec0`. |
+| P3 | [Owned, pinned and fallback selectors](../../crates/gcode/src/visibility/selectors.rs#L32), lines 32–96, `e01ab3c19779fa53e0076b02deaef97031cdce225cde6c3a4844e6aa6472be77`. |
+| P4 | [Reconcile actions](../../crates/gcode/src/index/indexer/overlay.rs#L59), lines 59–95, `15525c41c0cee9462f9695737ea27ea3cb4f165fab305abc234520ff3c372639`. [Candidate discovery](../../crates/gcode/src/index/indexer/overlay.rs#L183), lines 183–233, `b66b7696da3b0ef302368bdefa2b6a71221d1e2b2704d809c4c4fdd1e81981c9`. [Parent-first gate](../../crates/gcode/src/index/indexer/overlay.rs#L114). |
+| P5 | [Overlay relationship resolution](../../crates/gcode/src/index/indexer/overlay.rs#L418), lines 418–486, `effd9105811d93623548042eb03ad4516bd00213cdb210187efe0e1d1f97a9ee`. |
+| G1 | [Version admission](../../crates/gcode/src/visibility/graph_versions.rs#L113), lines 113–165, `7f06931a67b4faa44a9685eb021c2be2021ee7586cb64765489b6aaa0865361d`. |
+| G2 | [Namespace write identities](../../crates/gcode/src/graph/code_graph/write/mutation.rs#L15), lines 15–48, `1b579eda17ceed6ba7a3ad221e08db55948a606a0e2eeb5bd8bd3ff0c1088ede`. |
+| G3 | [Store names](../../crates/gcode/src/config/context.rs#L45), lines 45–51, `26e4342e6062eb3d627e4e6907e31e2906bc5180aa41a63c1a777ab972e70948`. [Default graph name](../../crates/gcore/src/config/mod.rs#L18). |
+| G4 | [Pin-aware retirement references](../../crates/gcode/src/projection/retire.rs#L241), lines 241–267, `807294f7722029f5e184f8fca4622d9dbd6db3e48ea9c80fe42c021dca5d62d1`. |
+| V1 | [Collection scoping](../../crates/gcode/src/vector/code_symbols/store.rs#L37), lines 37–64, `a21d5e0552d915db602848fc8ffb74026ea3687dd5a5c0fd14dead07cca54c99`. |
+| V2 | [Semantic candidates](../../crates/gcode/src/vector/code_symbols/search.rs#L145), lines 145–218, `1debb7cedf3d2c92851847f65ac88070d2405f619c91c6c6ed7beded2c4de4b9`. [Origin admission](../../crates/gcode/src/vector/code_symbols/search.rs#L303), lines 303–323, `350c8c1f85472a121f8998e7bbe79c33bdc3d1e496494460bd1052e6f561925e`. |
+| V3 | [Collection merge](../../crates/gcode/src/vector/code_symbols/search.rs#L363), lines 363–414, `2b45a4410a4bfd7e3936509e20463d3b0967470f45692fa6da1b47954688195d`. |
+| V4 | [Vector construction and point identity](../../crates/gcode/src/vector/code_symbols/lifecycle.rs#L339), lines 339–423, `f30428bf5498472b12407dc04fb7a6b757f206e1df81944f18f7377f7f60686a`. |
+| V5 | [Indexed source and embedding metadata](../../crates/gcode/src/vector/code_symbols/vector_text.rs#L13), lines 13–86, `1403c9c6a5bad59c8d4e5c48a48b6dd0fe2025a04ea7a6e5ced21072e8acab38`. |
+| S1 | [Pending pin selector](../../crates/gcode/src/node/hub/job_sync.rs#L145), lines 145–204, `ff06d76815a11e63622cd3d408af43f1ba58ad4c81d5ae0969b12fb5a64e3a7c`. |
+| S2 | [Graph pin replay](../../crates/gcode/src/projection/sync/pinned.rs#L259), lines 259–303, `003619bf91839abf9c22c8222f2bffc8cbb15b61aa990b2660a37349555c8ee9`. |
+| S3 | [Vector pin replay](../../crates/gcode/src/projection/sync/pinned.rs#L198), lines 198–239, `f8dde18e750c43a68741c7dc178f53bc305b1cae90b17cd627cbbcdafcc69308`. |
+| F1 | [Persisted-gap test](../../crates/gcode/src/index/indexer/tests/overlay.rs#L1121), lines 1121–1163, `f62bcea097c2b3c6310e8c633fe7244ddc84525e31c25b7f9973590928eec766`. |
+| F2 | [Pins without owned selectors](../../crates/gcode/src/projection/retire/tests/serial_db_events.rs#L865), lines 865–891, `a8734f0d9a501567c0de7e14b7886fc5380fdcf0b47f995d8e247755253c26e6`. [Three copies and re-pin retirement](../../crates/gcode/src/projection/retire/tests/serial_db_events.rs#L985), lines 985–1043, `9ef8b910152fbd2e345654e6a1c563cd242e72d6f86d170002ca01aaee468663`. |
+| F3 | [Explicit 1,536-dimension schema fixture](../../crates/gcode/src/vector/code_symbols/tests/sync.rs#L438), lines 438–468, `3fa13697d6c97f365e357eb76e6e8bb35a266d8a4c44a04555607764f531edcd`. |

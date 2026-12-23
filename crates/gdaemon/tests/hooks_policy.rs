@@ -4,6 +4,8 @@
 
 #[path = "hooks_policy/allow_audit.rs"]
 mod allow_audit;
+#[path = "hooks_policy/direct_completion.rs"]
+mod direct_completion;
 #[path = "hooks_policy/flip_lifecycle.rs"]
 mod flip_lifecycle;
 #[path = "hooks_policy/gateway_activation.rs"]

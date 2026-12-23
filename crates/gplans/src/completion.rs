@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::{borrow::Cow, path::Path};
 
 #[cfg(unix)]
-use gobby_core::git_checkout::{Checkout, Unavailable};
+use gobby_core::git_checkout::{Checkout, CheckoutIdentity, Unavailable};
 
 use crate::document::PlanSectionDetails;
 
@@ -159,6 +159,38 @@ pub async fn has_landed_marked_task_commit(
 }
 
 #[cfg(unix)]
+pub(crate) async fn has_verified_landed_marked_task_commit(
+    shared: &CheckoutIdentity,
+    validated: &CheckoutIdentity,
+    commit_ids: &[&str],
+    task_seq: Option<i64>,
+) -> bool {
+    if commit_ids.is_empty() && task_seq.is_none() {
+        return false;
+    }
+    let Ok(shared_checkout) = Checkout::open_verified(shared).await else {
+        return false;
+    };
+    let validated_checkout = if shared == validated {
+        None
+    } else {
+        match Checkout::open_verified(validated).await {
+            Ok(checkout) => Some(checkout),
+            Err(_) => return false,
+        }
+    };
+    prove_commits(
+        &shared_checkout,
+        validated_checkout.as_ref().unwrap_or(&shared_checkout),
+        commit_ids,
+        CommitIds::Marked(task_seq),
+    )
+    .await
+        && shared.is_current()
+        && validated.is_current()
+}
+
+#[cfg(unix)]
 enum CommitIds {
     Exact,
     Recorded,
@@ -173,11 +205,7 @@ async fn prove_landed_task_commit(
     commit_ids: &[&str],
     kind: CommitIds,
 ) -> bool {
-    let task_seq = match kind {
-        CommitIds::Marked(task_seq) => task_seq,
-        CommitIds::Exact | CommitIds::Recorded => None,
-    };
-    if commit_ids.is_empty() && task_seq.is_none() {
+    if commit_ids.is_empty() && !matches!(kind, CommitIds::Marked(Some(_))) {
         return false;
     }
     let Ok(shared) = Checkout::open(shared_checkout).await else {
@@ -186,20 +214,30 @@ async fn prove_landed_task_commit(
     let Ok(validated) = Checkout::open(validated_checkout).await else {
         return false;
     };
+    prove_commits(&shared, &validated, commit_ids, kind).await
+}
+
+#[cfg(unix)]
+async fn prove_commits(
+    shared: &Checkout,
+    validated: &Checkout,
+    commit_ids: &[&str],
+    kind: CommitIds,
+) -> bool {
     // As in Python, the history is read before any candidate, and a failed read proves nothing.
-    let marked = match task_seq {
-        Some(seq) => match shared.task_marked_commits(seq).await {
+    let marked = match kind {
+        CommitIds::Marked(Some(seq)) => match shared.task_marked_commits(seq).await {
             Ok(marked) => marked,
             Err(_) => return false,
         },
-        None => Vec::new(),
+        _ => Vec::new(),
     };
 
     let recorded = commit_ids.iter().map(|&oid| (oid, true));
     let found = marked.iter().map(|oid| (oid.as_str(), false));
     for (oid, is_recorded) in recorded.chain(found) {
         let full = if is_recorded && !matches!(kind, CommitIds::Exact) {
-            match expand_in_both(&shared, &validated, oid).await {
+            match expand_in_both(shared, validated, oid).await {
                 Ok(Some(full)) => full,
                 Ok(None) => continue,
                 Err(_) => return false,

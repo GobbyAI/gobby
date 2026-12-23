@@ -125,10 +125,11 @@
      "bot_token": "$secret:tg",
      "webhook_base_url": "https://hooks.test/"
     },
-    "webhook_secret": "hooksecret"
+    "webhook_secret": "$secret:hook"
    },
    "secrets": {
-    "tg": "123:fake-token"
+    "tg": "123:fake-token",
+    "hook": "hooksecret"
    },
    "answers": [
     [
@@ -2278,7 +2279,10 @@
     "config_json": {
      "bot_token": "123:fake-token"
     },
-    "webhook_secret": "hooksecret"
+    "webhook_secret": "$secret:hook"
+   },
+   "secrets": {
+    "hook": "hooksecret"
    },
    "answers": [
     [

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use gobby_core::config::embedding_keys;
 use gobby_core::grant::{
     AiCapability, BrokerOperation, FalkorCapability, GrantCapabilities, PostgresCapability,
     QdrantCapability,
@@ -20,7 +21,6 @@ const FALKOR_PORT: &str = "databases.falkordb.port";
 const FALKOR_PASSWORD: &str = "databases.falkordb.password";
 const QDRANT_URL: &str = "databases.qdrant.url";
 const QDRANT_API_KEY: &str = "databases.qdrant.api_key";
-const EMBED_MODEL: &str = "ai.embeddings.model";
 
 pub fn capabilities_from_snapshot(
     values: &Map<String, Value>,
@@ -29,8 +29,8 @@ pub fn capabilities_from_snapshot(
 ) -> GrantCapabilities {
     let falkordb = falkor(values, secrets);
     let qdrant = qdrant(values, secrets);
-    let embed_enabled =
-        text(values, EMBED_MODEL).is_some_and(|model| !model.is_empty() && !unresolved(model));
+    let embed_enabled = text(values, embedding_keys::AI_MODEL)
+        .is_some_and(|model| !model.is_empty() && !unresolved(model));
     let mut broker_operations = Vec::new();
     if embed_enabled {
         broker_operations.push(operation("embed", "POST", "/api/embeddings"));

@@ -49,6 +49,10 @@ use uuid::Uuid;
 
 use super::{CHAT, WAIT, callback_session_is_live};
 
+const WEBHOOK_REFERENCE: &str = "$secret:tg_hook";
+pub(super) const REVIEW_WEBHOOK_REFERENCE: &str = "$secret:tg_review";
+pub(super) const REVIEW_WEBHOOK_VALUE: &str = "fixture-review-webhook-secret";
+
 pub(super) struct Rig {
     pub(super) activation: CommsActivation,
     pub(super) actions: Arc<Actions>,
@@ -142,17 +146,29 @@ impl Rig {
     }
 
     pub(super) async fn seed_channel(&self, channel: &ChannelConfig) -> Result<()> {
+        let reference = channel.webhook_secret.as_deref();
+        let webhook_fixture = match reference {
+            Some(WEBHOOK_REFERENCE) => Some(("tg_hook", WEBHOOK_SECRET)),
+            Some(REVIEW_WEBHOOK_REFERENCE) => Some(("tg_review", REVIEW_WEBHOOK_VALUE)),
+            _ => None,
+        };
+        if let Some((name, value)) = webhook_fixture {
+            SecretStore::new(self.pool.clone(), self._home.path().to_owned())
+                .set_in(name, value, "integration", None, None)
+                .await?;
+        }
         let connection = self.pool.get().await?;
         connection
             .execute(
-                "INSERT INTO comms_channels (id, channel_type, name, enabled, config_json) \
-             VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO comms_channels (id, channel_type, name, enabled, config_json, webhook_secret) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
                 &[
                     &channel.id,
                     &channel.channel_type,
                     &channel.name,
                     &channel.enabled,
                     &Value::Object(channel.config_json.clone()),
+                    &channel.webhook_secret,
                 ],
             )
             .await?;
@@ -165,6 +181,15 @@ struct QueueFactory(Mutex<VecDeque<Arc<dyn ChannelAdapter>>>);
 impl AdapterFactory for QueueFactory {
     fn adapter(&self, _: &str) -> Option<Arc<dyn ChannelAdapter>> {
         self.0.lock().unwrap().pop_front()
+    }
+
+    fn credential_names<'a>(&self, channel: &'a ChannelConfig) -> Vec<&'a str> {
+        channel
+            .webhook_secret
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("$secret:"))
+            .into_iter()
+            .collect()
     }
 }
 
@@ -822,7 +847,7 @@ impl CallbackRig {
         channel
             .config_json
             .insert("bot_token".into(), json!("4215:callback-loopback"));
-        channel.webhook_secret = Some(WEBHOOK_SECRET.into());
+        channel.webhook_secret = Some(WEBHOOK_REFERENCE.into());
         let session = Uuid::new_v4();
         let policy = Arc::new(CallbackPolicy {
             channel: channel.id,

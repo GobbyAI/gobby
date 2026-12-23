@@ -52,6 +52,7 @@ fn handles(
     let (_publisher, config) = config_channel(config);
     let broker = BroadcastBroker::default();
     Ok(LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
         user_home: hub.home.clone(),

@@ -823,7 +823,7 @@ mod tests {
         // The terminal default is paired with the host-mode assertion above.
         for family in FAMILIES {
             let expected = match family.name() {
-                "admin_lifecycle" | "startup_progress" => RouteBackend::Native,
+                "admin_lifecycle" | "rules" | "startup_progress" => RouteBackend::Native,
                 "terminal_ws" => continue,
                 _ => RouteBackend::Proxy,
             };

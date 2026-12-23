@@ -39,6 +39,43 @@ const HISTORY_CAP: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unavailable;
 
+/// A no-follow observation of the Git metadata belonging to a held checkout directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckoutIdentity {
+    root_path: PathBuf,
+    root: Identity,
+    marker: Identity,
+    own: Identity,
+    common: Identity,
+    linked: bool,
+}
+
+impl CheckoutIdentity {
+    /// Observe the Git metadata from the same held root used to read checkout content.
+    pub fn observe(root_path: &Path, root: &File) -> Result<Self, Unavailable> {
+        snapshot::observe(root_path, root).map_err(|_| Unavailable)
+    }
+
+    /// Observe the registered root without building a Git snapshot.
+    pub fn at_path(root_path: &Path) -> Result<Self, Unavailable> {
+        let root = crate::held_directory::open(root_path).map_err(|_| Unavailable)?;
+        Self::observe(root_path, &root)
+    }
+
+    pub fn root_path(&self) -> &Path {
+        &self.root_path
+    }
+
+    pub fn is_current(&self) -> bool {
+        Self::at_path(&self.root_path).ok().as_ref() == Some(self)
+    }
+
+    /// The registered root owns this common directory through its own `.git` directory.
+    pub fn owns_common_directory_of(&self, validated: &Self) -> bool {
+        !self.linked && self.common == validated.common
+    }
+}
+
 /// Commits on each side of `reference...HEAD`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AheadBehind {
@@ -54,6 +91,7 @@ pub struct Checkout {
     marker: Identity,
     objects: PathBuf,
     objects_identity: Identity,
+    verified: Option<CheckoutIdentity>,
     snapshot: tempfile::TempDir,
     current_branch: String,
     holds_gitlink: bool,
@@ -63,8 +101,19 @@ pub struct Checkout {
 impl Checkout {
     /// Opens the checkout at `root` and takes its snapshot.
     pub async fn open(root: &Path) -> Result<Self, Unavailable> {
-        let root = root.to_owned();
-        tokio::task::spawn_blocking(move || snapshot::take(root))
+        Self::open_snapshot(root.to_owned(), None).await
+    }
+
+    /// Read history only from metadata whose identity matches the earlier observation.
+    pub async fn open_verified(identity: &CheckoutIdentity) -> Result<Self, Unavailable> {
+        Self::open_snapshot(identity.root_path.clone(), Some(identity.clone())).await
+    }
+
+    async fn open_snapshot(
+        root: PathBuf,
+        verified: Option<CheckoutIdentity>,
+    ) -> Result<Self, Unavailable> {
+        tokio::task::spawn_blocking(move || snapshot::take(root, verified))
             .await
             .map_err(|_| Unavailable)?
             .map_err(|_| Unavailable)
@@ -348,7 +397,13 @@ impl Checkout {
     fn confirm(&self) -> Result<(), Unavailable> {
         let same = crate::held_directory::still_names(&self.root_path, &self.root)
             && snapshot::marker_identity(&self.root).ok() == Some(self.marker)
-            && snapshot::path_identity(&self.objects).ok() == Some(self.objects_identity);
+            && snapshot::path_identity(&self.objects).ok() == Some(self.objects_identity)
+            && self.verified.as_ref().is_none_or(|expected| {
+                CheckoutIdentity::observe(&self.root_path, &self.root)
+                    .ok()
+                    .as_ref()
+                    == Some(expected)
+            });
         same.then_some(()).ok_or(Unavailable)
     }
 }

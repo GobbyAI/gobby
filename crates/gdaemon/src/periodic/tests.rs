@@ -1622,6 +1622,7 @@ async fn lease_loss_starts_nothing_sends_nothing_and_joins_within_five_seconds()
 }
 
 mod drain_by;
+mod inbox;
 mod native_selection;
 mod run_recovery;
 mod skip_rest;

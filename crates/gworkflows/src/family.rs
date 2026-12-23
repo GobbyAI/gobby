@@ -8,6 +8,7 @@ use axum::http::Method;
 use axum::http::request::Parts;
 use axum::routing::any;
 use gobby_core::admission::{BrowserScope, ObjectScope};
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
 
@@ -81,5 +82,9 @@ where
 
     fn preflight_owned(&self, method: &Method, path: &str) -> bool {
         *method == Method::GET && Route::matches(method, path).is_some()
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
     }
 }

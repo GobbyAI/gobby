@@ -66,17 +66,14 @@ impl AgentHostEffects for NativeAgentHost<'_> {
     ) -> BoxFut<'a, Result<(), HandlerError>> {
         Box::pin(async move {
             if let Some(session) = self.stop.admitted_session() {
-                let targets = self.stop.mirror_targets(session);
-                if targets.telegram || targets.voice {
-                    let expected = event
-                        .data
-                        .get("last_assistant_message")
-                        .and_then(Value::as_str);
-                    self.stop
-                        .complete_turn(session, expected)
-                        .await
-                        .map_err(|_| unavailable())?;
-                }
+                let expected = event
+                    .data
+                    .get("last_assistant_message")
+                    .and_then(Value::as_str);
+                self.stop
+                    .complete_turn(session, expected)
+                    .await
+                    .map_err(|_| unavailable())?;
             }
             Ok(())
         })

@@ -238,6 +238,153 @@ fn pick(steps: &[(SegmentSpec, Arc<dyn NativeStep>)], wanted: ExpiryStep) -> Arc
     Arc::clone(native)
 }
 
+async fn seed_prune_candidate(client: &Client, name: &str) -> Uuid {
+    seed_session(
+        client,
+        &json!({"name": name, "status": "expired", "updated_minutes_ago": 120}),
+        None,
+    )
+    .await
+}
+
+async fn assert_prune_retained_ledger(client: &Client, id: Uuid, ledger: &Value) {
+    let row = client
+        .query_opt(
+            "SELECT s.status, s.had_edits, v.variables -> 'session_unclaimed_edits'
+             FROM sessions s JOIN session_variables v ON v.session_id = s.id
+             WHERE s.id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .expect("periodic prune deleted the ledger-only session");
+    assert_eq!(row.get::<_, String>(0), "expired");
+    assert!(!row.get::<_, bool>(1));
+    assert_eq!(&row.get::<_, Value>(2), ledger);
+}
+
+#[tokio::test]
+async fn periodic_prune_retains_sessions_with_unclaimed_edits() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let id = seed_prune_candidate(&client, "pending").await;
+    let ledger = json!({
+        "/empty": {},
+        "/fixture": {"gone.rs": {"digest": null, "edited_at": 1.0}},
+    });
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+            &[&id, &json!({"session_unclaimed_edits": ledger})],
+        )
+        .await
+        .unwrap();
+    seed_prune_candidate(&client, "missing-row").await;
+    for (name, variables) in [
+        ("missing-key", json!({"unrelated": true})),
+        ("null", json!({"session_unclaimed_edits": null})),
+        ("empty", json!({"session_unclaimed_edits": {}})),
+        (
+            "outer-array",
+            json!({"session_unclaimed_edits": [{"file.rs": {}}]}),
+        ),
+        (
+            "empty-roots",
+            json!({"session_unclaimed_edits": {"/empty": {}, "/scalar": "file.rs", "/array": [1]}}),
+        ),
+    ] {
+        let control = seed_prune_candidate(&client, name).await;
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+                &[&control, &variables],
+            )
+            .await
+            .unwrap();
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (_, config) = watch::channel(ConfigEpoch::unpublished());
+    let steps = native_steps(
+        database.url(),
+        EPOCH,
+        home.path(),
+        &config,
+        &Sent::default(),
+    );
+
+    let outcome = run(&pick(&steps, ExpiryStep::PruneEmpty)).await;
+
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_prune_retained_ledger(&client, id, &ledger).await;
+    assert_eq!(
+        statuses(&client).await,
+        BTreeMap::from([("pending".to_owned(), "expired".to_owned())])
+    );
+}
+
+#[tokio::test]
+async fn periodic_prune_skips_a_session_locked_by_an_edit_writer() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let id = seed_prune_candidate(&client, "writer").await;
+    seed_prune_candidate(&client, "empty").await;
+    let home = tempfile::tempdir().unwrap();
+    let (_, config) = watch::channel(ConfigEpoch::unpublished());
+    let steps = native_steps(
+        database.url(),
+        EPOCH,
+        home.path(),
+        &config,
+        &Sent::default(),
+    );
+    let prune = pick(&steps, ExpiryStep::PruneEmpty);
+    let mut writer = connect(database.url()).await;
+    let tx = writer.transaction().await.unwrap();
+    tx.query_one("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&id])
+        .await
+        .unwrap();
+    let ledger = json!({"/fixture": {"added.rs": {"digest": "synthetic", "edited_at": 1.0}}});
+    tx.execute(
+        "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+        &[&id, &json!({"session_unclaimed_edits": ledger})],
+    )
+    .await
+    .unwrap();
+
+    let bound = Duration::from_secs(5);
+    let first_tick = run(&prune);
+    tokio::pin!(first_tick);
+    let outcome = match tokio::time::timeout(bound, &mut first_tick).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            tx.rollback().await.unwrap();
+            // Allow the in-flight step to settle within the isolated fixture.
+            let _ = tokio::time::timeout(bound, &mut first_tick)
+                .await
+                .expect("prune did not settle after writer rollback");
+            panic!("periodic prune waited on the edit writer's session lock");
+        }
+    };
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_eq!(
+        statuses(&client).await,
+        BTreeMap::from([("writer".to_owned(), "expired".to_owned())])
+    );
+    tx.commit().await.unwrap();
+
+    let outcome = tokio::time::timeout(bound, run(&prune))
+        .await
+        .expect("periodic prune did not finish after writer commit");
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_prune_retained_ledger(&client, id, &ledger).await;
+}
+
 async fn run(native: &Arc<dyn NativeStep>) -> NativeOutcome {
     let (_stop, receiver) = watch::channel(false);
     native.run(NativeStop(receiver)).await

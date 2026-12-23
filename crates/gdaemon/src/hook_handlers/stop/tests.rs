@@ -13,7 +13,6 @@ const RESUME_PROMPT: &str = "The previous turn stopped because of a temporary pr
 
 #[derive(Debug, PartialEq)]
 enum Call {
-    MirrorTargets,
     Complete(Option<String>),
     SuppressStatus,
     End(TurnDisposition, TurnEvidence),
@@ -46,7 +45,6 @@ struct RecordingPorts {
     session: Option<Uuid>,
     lifecycle: bool,
     shutdown: bool,
-    targets: MirrorTargets,
     queued_at: Option<DateTime<Utc>>,
     debug_echo: bool,
     failure: Option<FailedOperation>,
@@ -62,7 +60,6 @@ impl Default for RecordingPorts {
             session: Some(SESSION),
             lifecycle: true,
             shutdown: false,
-            targets: MirrorTargets::default(),
             queued_at: None,
             debug_echo: false,
             failure: None,
@@ -111,12 +108,6 @@ impl StopPorts for RecordingPorts {
         self.check_session(session);
         self.record(Call::SuppressStatus);
         self.shutdown
-    }
-
-    fn mirror_targets(&self, session: Uuid) -> MirrorTargets {
-        self.check_session(session);
-        self.record(Call::MirrorTargets);
-        self.targets
     }
 
     fn apply_stop_debug_echo(&self, response: &mut HookResponse) {
@@ -368,15 +359,10 @@ delivery_case!(
     recorded_stop_orders_completion_and_host_effects,
     stop_event(TurnDisposition::Completed),
     RecordingPorts {
-        targets: MirrorTargets {
-            telegram: true,
-            voice: true
-        },
         queued_at: Some(TURN_TIME),
         ..Default::default()
     },
     [
-        Call::MirrorTargets,
         completion(),
         Call::SuppressStatus,
         end(TurnDisposition::Completed),
@@ -440,7 +426,7 @@ delivery_case!(
         ..Default::default()
     },
     [
-        Call::MirrorTargets,
+        completion(),
         Call::SuppressStatus,
         Call::Retire,
         handoff(),
@@ -449,11 +435,11 @@ delivery_case!(
 );
 
 delivery_case!(
-    stop_with_no_memory_target_does_not_mirror,
+    stop_with_no_queued_prompt_closes_resumed_wait,
     stop_event(TurnDisposition::Completed),
     RecordingPorts::default(),
     [
-        Call::MirrorTargets,
+        completion(),
         Call::SuppressStatus,
         end(TurnDisposition::Completed),
         Call::CloseWait(WaitResolution::Resumed),
@@ -464,28 +450,7 @@ delivery_case!(
 );
 
 delivery_case!(
-    stop_mirrors_a_telegram_attachment,
-    stop_event(TurnDisposition::Completed),
-    RecordingPorts {
-        targets: MirrorTargets {
-            telegram: true,
-            voice: false
-        },
-        shutdown: true,
-        ..Default::default()
-    },
-    [
-        Call::MirrorTargets,
-        completion(),
-        Call::SuppressStatus,
-        Call::Retire,
-        handoff(),
-        Call::Echo
-    ]
-);
-
-delivery_case!(
-    stop_mirrors_voice_without_a_text_preview,
+    stop_schedules_completion_without_a_text_preview,
     {
         let mut event = stop_event(TurnDisposition::Completed);
         event
@@ -494,15 +459,10 @@ delivery_case!(
         event
     },
     RecordingPorts {
-        targets: MirrorTargets {
-            telegram: false,
-            voice: true
-        },
         shutdown: true,
         ..Default::default()
     },
     [
-        Call::MirrorTargets,
         Call::Complete(None),
         Call::SuppressStatus,
         Call::Retire,
@@ -515,16 +475,11 @@ delivery_case!(
     stop_continues_after_mirror_failure,
     stop_event(TurnDisposition::Completed),
     RecordingPorts {
-        targets: MirrorTargets {
-            telegram: true,
-            voice: false
-        },
         shutdown: true,
         failure: Some(FailedOperation::Mirror),
         ..Default::default()
     },
     [
-        Call::MirrorTargets,
         completion(),
         Call::SuppressStatus,
         Call::Retire,

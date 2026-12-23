@@ -703,6 +703,7 @@ pub(crate) fn lane_handles(
 ) -> LaneHandles {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(pool),
         home: home.to_path_buf(),
         user_home: home.to_path_buf(),

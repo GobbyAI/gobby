@@ -289,13 +289,14 @@ pub(crate) fn clear_with_mode(
         if orphan_only {
             super::orphan::require_orphan(ctx)?;
         }
-        let mut lifecycle = lifecycle_from_context(ctx)?;
+        // Clearing never embeds, so it needs only the Qdrant store.
+        let store = code_symbols::store_from_context(ctx)?;
         let mut conn = db::connect_readwrite(&ctx.database_url)?;
         db::reset_vectors_sync_for_project(&mut conn, &ctx.project_id)?;
         let output = if drop_collection {
-            lifecycle.drop_project_collection()?
+            store.drop_project_collection()?
         } else {
-            lifecycle.clear_project_vectors()?
+            store.clear_project_vectors()?
         };
         let report = ProjectionSyncReport::ok(0, 0);
         print_lifecycle_output(&output, report, format)

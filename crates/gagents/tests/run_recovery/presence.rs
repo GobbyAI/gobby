@@ -213,12 +213,27 @@ fn r22_another_host_epoch_needs_the_terminal_absent_and_the_group_dead() {
                 },
             )
             .await;
+        let group_unknown = world
+            .run(
+                3,
+                Seed {
+                    terminal: Some(Term {
+                        pgid: Some(7003),
+                        ..old
+                    }),
+                    ..ended()
+                },
+            )
+            .await;
         world.once().await;
         world
             .assert_recovered(both_gone, "absent and group dead")
             .await;
         world
             .assert_untouched(group_alive, "absent but group alive")
+            .await;
+        world
+            .assert_untouched(group_unknown, "absent but group unobservable")
             .await;
     });
 }
@@ -349,6 +364,7 @@ fn r25_no_uptime_gives_no_restart_proof() {
         world.once().await;
         world.assert_recovered(control, "control").await;
         world.assert_untouched(unrecorded, "no uptime").await;
+        assert_eq!(*world.uptime_calls.lock().expect("uptime calls"), 1);
     });
 }
 

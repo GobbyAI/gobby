@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use axum::http::Uri;
+use gobby_core::config::embedding_keys;
 use serde_json::{Map, Value, json};
 
 use crate::AiState;
@@ -288,7 +289,7 @@ pub(crate) fn embedding_binding(config: Option<&AiConfigSnapshot>) -> Capability
         || (matches!(
             cloud_model,
             "text-embedding-3-small" | "text-embedding-3-large" | "text-embedding-ada-002"
-        ) && config.has_secret_value("ai.embeddings.api_key"));
+        ) && config.has_secret_value(embedding_keys::AI_API_KEY));
     let provider = if configured && !api_base {
         "openai"
     } else {
