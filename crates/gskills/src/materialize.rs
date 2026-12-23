@@ -19,7 +19,7 @@ use crate::scanner::{ScanFile, Scanner, Severity};
 #[cfg(not(windows))]
 use crate::script_cache::ScriptsOwner;
 use crate::script_cache::{
-    self as cache, StageState, create_private_dir, create_private_dirs, exists, remove_entry,
+    self as cache, StageState, create_private_dir, create_private_dirs, exists,
 };
 
 #[cfg(windows)]
@@ -240,7 +240,7 @@ fn publish_path(
                 if cache::generation_in_use(&generation) {
                     return Err(MaterializeError::InUse(generation));
                 }
-                remove_entry(&generation)?;
+                cache::remove_entry(&generation)?;
             }
             if !exists(&generation) {
                 match publish_staged(

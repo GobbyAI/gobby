@@ -366,7 +366,17 @@ fn validate_generation(
 #[cfg(test)]
 #[test]
 fn windows_generation_collision_uses_independent_winner() -> anyhow::Result<()> {
-    let home = tempfile::tempdir()?;
+    struct Home(std::path::PathBuf);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("gobby-windows-collision-{}", Uuid::new_v4()));
+    std::fs::create_dir(&path)?;
+    let home = Home(path);
     let mut snapshot = ScriptSnapshot {
         skill_id: "collision-test",
         skill_name: "collision-test",
@@ -376,7 +386,7 @@ fn windows_generation_collision_uses_independent_winner() -> anyhow::Result<()> 
         files: &[],
         metadata: None,
     };
-    let initial = publish_pinned(home.path(), &snapshot)?;
+    let initial = publish_pinned(&home.0, &snapshot)?;
     let root = &initial.destination;
     let files = [crate::scanner::ScanFile {
         path: "scripts/report.py",
@@ -390,7 +400,7 @@ fn windows_generation_collision_uses_independent_winner() -> anyhow::Result<()> 
 
     let mut stage = begin_stage(root, "generation")?;
     image.write(&mut stage, &[])?;
-    let independent = publish_pinned(home.path(), &snapshot)?;
+    let independent = publish_pinned(&home.0, &snapshot)?;
     let accepted = publish_generation_stage(root, name, &image, stage)?;
     assert_eq!(accepted.root_identity(), independent.identity);
     assert_eq!(accepted.path(), independent.published.generation());
