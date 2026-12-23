@@ -12,16 +12,16 @@ use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
-use gobby_core::schema::SchemaRunner;
 use gobby_skills::family::SkillsFamily;
 use gobby_skills::model::RegistryEvent;
 use gobby_skills::registry::Registry;
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tower_service::Service;
 
 use super::replay::snapshot;
+use crate::fixture_database::migrated_database;
 
 type Asset = (&'static str, &'static [u8]);
 type Events = Arc<Mutex<Vec<RegistryEvent>>>;
@@ -65,14 +65,8 @@ pub(super) fn isolated() -> Result<Option<(RunDatabase, postgres::Client)>> {
         Err(error) => return Err(error.into()),
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
-    let run = start_run_database(&guard)?;
-    let mut db = connect_readwrite_without_grant(run.url())?;
-    SchemaRunner::new(&mut db, "public")?
-        .with_catalog_lock_wait(
-            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-        )
-        .apply()?;
+    let run = migrated_database(&guard)?;
+    let db = connect_readwrite_without_grant(run.url())?;
     Ok(Some((run, db)))
 }
 
