@@ -27,6 +27,8 @@ use crate::git::{
 };
 use crate::targets::CheckoutRefusal;
 
+mod edit_provenance;
+
 /// `TaskToolErrorCode.SESSION_REQUIRED`.
 pub(crate) const SESSION_REQUIRED: &str = "SESSION_REQUIRED";
 /// `TaskToolErrorCode.TASK_CLAIM_CONFLICT`.
@@ -719,7 +721,8 @@ fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
 
 /// `assert_task_edit_paths_available` over the claim owner's session variables: refuse
 /// paths live-attributed to another task the owner holds.
-pub(crate) fn commit_paths_available(
+// The caller normalizes the checkout once so both reads check the same ledger key.
+fn commit_paths_available(
     owner_variables: &Map<String, Value>,
     task_id: &str,
     paths: &BTreeSet<String>,
@@ -729,9 +732,7 @@ pub(crate) fn commit_paths_available(
     if paths.is_empty() {
         return Ok(());
     }
-    let root = checkout_root
-        .and_then(normalize_checkout_root)
-        .unwrap_or_default();
+    let root = checkout_root.unwrap_or_default();
     let Some(claimed) = object(owner_variables.get("claimed_tasks")) else {
         return Ok(());
     };
@@ -741,7 +742,7 @@ pub(crate) fn commit_paths_available(
             continue;
         }
         let by_checkout = object(live.and_then(|live| live.get(other)));
-        let starts = object(by_checkout.and_then(|checkouts| checkouts.get(&root)));
+        let starts = object(by_checkout.and_then(|checkouts| checkouts.get(root)));
         let owned: BTreeSet<&str> = match checkout_root {
             Some(_) => starts
                 .into_iter()
@@ -845,8 +846,8 @@ async fn held_paths_available(
 ) -> Result<(), CommitError> {
     let paths = &commit.paths;
     let variables = owner_variables(tx, owner).await?;
-    let root_text = root.to_string_lossy();
-    let Err(conflict) = commit_paths_available(&variables, task_id, paths, Some(&root_text), None)
+    let root = normalize_checkout_root(&root.to_string_lossy()).unwrap_or_default();
+    let Err(conflict) = commit_paths_available(&variables, task_id, paths, Some(&root), None)
     else {
         return Ok(());
     };
@@ -859,7 +860,22 @@ async fn held_paths_available(
     };
     // The one commit changes every collected path, against one parent or another.
     let times: BTreeMap<String, f64> = paths.iter().map(|path| (path.clone(), stamp)).collect();
-    commit_paths_available(&variables, task_id, paths, Some(&root_text), Some(&times))
+    let Err(conflict) =
+        commit_paths_available(&variables, task_id, paths, Some(&root), Some(&times))
+    else {
+        return Ok(());
+    };
+    if root.is_empty() {
+        return Err(conflict);
+    }
+    let Ok(Some(filtered)) =
+        edit_provenance::without_misattributed_starts(tx, owner, task_id, &root, paths, &variables)
+            .await
+    else {
+        return Err(conflict);
+    };
+    commit_paths_available(&filtered, task_id, paths, Some(&root), Some(&times))
+        .map_err(|_| conflict)
 }
 
 /// The claim owner's stored session variables.

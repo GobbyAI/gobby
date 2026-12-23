@@ -428,16 +428,17 @@ fn link_admits_the_earlier_tasks_edit_after_a_later_claim_in_another_checkout() 
         let Commits { repo, feature, .. } = commits(&fx)?;
         let variables = seed_later_claim(&fx, &repo).await?;
         seed_owner_variables(&fx, &variables).await?;
-        let admitted = link(&fx, &repo, &feature, true)
-            .await
-            .expect("the earlier task can link its own checkout's edit");
+        let result = link(&fx, &repo, &feature, true).await;
+        #[cfg(unix)]
         assert_eq!(
-            admitted,
+            result.expect("the earlier task can link its own checkout's edit"),
             AdmittedLink {
                 sha: feature,
                 declared_candidate: true,
             }
         );
+        #[cfg(not(unix))]
+        assert_eq!(refusal(result), (COMMIT_PATHS, refused_for(SHARED_PATH)));
         Ok(())
     })
 }
@@ -505,6 +506,14 @@ fn link_refuses_without_unambiguous_earlier_task_provenance() -> Result<()> {
                     {"task_id": null, "epoch": "2026-01-02T23:58:50.000000"},
                     {"task_id": ROOT, "epoch": "2026-01-02T23:58:55.000000"},
                     {"task_id": CHILD, "epoch": "2026-01-02T23:59:50.000000"},
+                ]),
+            ),
+            (
+                "later selection tied with task creation",
+                "task_selection_history",
+                json!([
+                    {"task_id": ROOT, "epoch": "2026-01-02T23:58:00.000000"},
+                    {"task_id": CHILD, "epoch": "2026-01-02T23:59:40.000000"},
                 ]),
             ),
             (
@@ -582,6 +591,38 @@ fn link_refuses_a_second_conflict_even_with_proof_for_the_first() -> Result<()> 
         let (code, message) = refusal(link(&fx, &repo, &feature, true).await);
         assert_eq!(code, COMMIT_PATHS);
         assert!(message.contains("src/gone.rs"), "{message}");
+        Ok(())
+    })
+}
+
+#[test]
+fn link_refuses_when_an_exact_ledger_path_also_covers_another_changed_path() -> Result<()> {
+    with_fixture(async |fx| {
+        let Commits { repo, landed, .. } = commits(&fx)?;
+        let variables = seed_later_claim(&fx, &repo).await?;
+        seed_owner_variables(&fx, &variables).await?;
+
+        repo.git(&["checkout", "-q", "-b", "replacement"], None)?;
+        let path = fx.checkout.join(SHARED_PATH);
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        std::fs::write(path.join("nested.rs"), "nested\n")?;
+        repo.git(&["add", "-A"], None)?;
+        let replacement = repo.commit("replace a file with a directory", FEATURE_DATE)?;
+        let changed = repo.git(
+            &["diff", "--name-only", "--no-renames", &landed, &replacement],
+            None,
+        )?;
+        assert_eq!(
+            changed.lines().collect::<Vec<_>>(),
+            [SHARED_PATH, "src/shared.rs/nested.rs"]
+        );
+        repo.git(&["checkout", "-q", "trunk"], None)?;
+
+        assert_eq!(
+            refusal(link(&fx, &repo, &replacement, true).await),
+            (COMMIT_PATHS, refused_for(SHARED_PATH))
+        );
         Ok(())
     })
 }
