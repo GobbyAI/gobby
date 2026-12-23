@@ -21,10 +21,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{
-    LocalScope, LocalWorktrees, Registry, branch_ref, checkout_head, checkout_lock, launch_git,
-    path_text, refusal, registration,
-};
+use super::{LocalScope, LocalWorktrees, Registry, checkout_lock, launch_git, path_text, refusal};
 use crate::hook_handlers::worktree::{
     CreateCheckout, Effect, Recovery, Stage, WitnessUpdate, WorktreeFailure,
 };
@@ -487,12 +484,7 @@ impl LocalScope<'_> {
     ) -> Effect<()> {
         let mut uncertain = None;
         let created = self.create_checkout_with(request, launch_git, |repo, reference| {
-            let created = registration(repo, request.path)?
-                .ok_or_else(|| refusal("Created checkout registration is unavailable"))?;
-            let head = checkout_head(repo, request.path, &created)?;
-            if created.branch.as_deref() != Some(reference) || head != request.base.commit {
-                return Err(refusal("Created checkout differs from selected commit"));
-            }
+            Self::verify_created(repo, request, reference)?;
             let Some(recovery) = recovery else {
                 return Ok(());
             };
@@ -660,20 +652,6 @@ impl<R: Registry> LocalWorktrees<'_, R> {
         };
         self.check_registration(request)?;
         Ok(Some(held))
-    }
-
-    /// The checkout's Git registration holds the request's branch at its commit, unlocked.
-    pub(super) fn check_registration(&self, request: &CreateCheckout<'_>) -> Effect<()> {
-        let repo = self.scope.repository;
-        let expected = branch_ref(repo, request.name)?;
-        let entry = registration(repo, request.path)?
-            .ok_or_else(|| refusal("Checkout registration unavailable"))?;
-        if entry.branch.as_deref() != Some(expected.as_str())
-            || checkout_head(repo, request.path, &entry)? != request.base.commit
-        {
-            return Err(refusal("Checkout does not match its pinned branch"));
-        }
-        Ok(())
     }
 
     /// Insert the row of a proven partial create, refusing any conflicting row or occupant.

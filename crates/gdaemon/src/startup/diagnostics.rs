@@ -11,7 +11,6 @@ use gobby_core::postgres_pool::Pool;
 
 use super::readiness::{ReadinessConfig, RedactedSecret};
 
-#[cfg(any(unix, test))]
 const TARGET: &str = "gobby.daemon";
 
 #[derive(PartialEq, Eq)]
@@ -83,12 +82,12 @@ impl StartupDiagnostics {
         }
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) fn emit(&self) {
         let pending =
             std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
         for diagnostic in pending {
             match diagnostic {
+                #[cfg(any(unix, test))]
                 Diagnostic::UnrecognizedSslMode => tracing::debug!(
                     target: TARGET,
                     "unrecognized PostgreSQL sslmode value `<redacted>`; using parser default"

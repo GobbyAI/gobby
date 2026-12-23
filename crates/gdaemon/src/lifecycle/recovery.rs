@@ -10,7 +10,6 @@ pub mod carry;
 pub mod cron;
 #[cfg(all(test, unix))]
 mod cron_tests;
-#[cfg(unix)]
 pub mod driver;
 #[cfg(all(test, unix))]
 mod spawn_tests;

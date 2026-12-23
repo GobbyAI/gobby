@@ -88,7 +88,7 @@ fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {
 }
 
 fn hook_inbox_cut(_ctx: &FamilyContext) -> bool {
-    true
+    !cfg!(windows)
 }
 
 /// Failure to resolve the ownership declarations.

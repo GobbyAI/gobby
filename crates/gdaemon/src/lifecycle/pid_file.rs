@@ -845,7 +845,6 @@ pub fn cancel_service_reservation(pid_file: &Path) -> io::Result<ProbeState> {
     Ok(ProbeState::Absent)
 }
 
-#[cfg(unix)]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -19,6 +19,7 @@
 
 use std::ffi::OsStr;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -224,10 +225,35 @@ pub(crate) fn claim_folder(folder: &Directory, checkout: &Path) -> Result<()> {
     let owner = checkout.as_os_str().as_encoded_bytes();
     match folder.read(name, READ_LIMIT) {
         Ok(held) if held == owner => Ok(()),
+        #[cfg(windows)]
+        Ok(held) if std::str::from_utf8(&held).is_err() => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the Cargo target owner receipt has an unsupported path encoding",
+        )
+        .into()),
         Ok(_) => bail!("the Cargo target folder belongs to another checkout"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(folder.replace(name, owner)?),
         Err(error) => Err(error.into()),
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_raw_cache_receipt_refuses_without_changing_owner() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = ProjectFiles::new(temp.path())?.real_directory(Path::new(""))?;
+    let receipt = temp.path().join(OWNER_FILE);
+    let owner = b"raw Unix owner receipt\xff";
+    std::fs::write(&receipt, owner)?;
+
+    let error = claim_folder(&directory, &temp.path().join("other"))
+        .expect_err("Windows must refuse the Unix receipt");
+    assert_eq!(
+        error.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::Unsupported)
+    );
+    assert_eq!(std::fs::read(receipt)?, owner);
+    Ok(())
 }
 
 /// Add `/target` to the repository's `info/exclude`, shared by all its worktrees.
@@ -246,7 +272,13 @@ fn exclude_target(source: &Path) -> Result<()> {
         common.pop();
     }
     // Relative to the source when Git prints it so; `join` keeps an absolute path.
+    #[cfg(unix)]
     let common = source.join(std::ffi::OsString::from_vec(common));
+    #[cfg(windows)]
+    let common = source.join(
+        String::from_utf8(common)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+    );
     ProjectFiles::new(&common)?
         .real_directory(Path::new("info"))?
         .append_line(OsStr::new("exclude"), "/target", READ_LIMIT)?;
