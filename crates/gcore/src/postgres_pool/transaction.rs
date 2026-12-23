@@ -1,5 +1,8 @@
 //! The transaction boundary: one checkout, its commit outcome, and the
 //! advisory locks and after-commit callbacks that belong to it.
+//!
+//! The checkout guard detaches a connection from the pool if the transaction
+//! is dropped before commit or rollback settles the connection's state.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -972,38 +975,5 @@ fn is_definite_commit_rejection(code: Option<&SqlState>, severity: Option<&str>)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn commit_rejection_table() {
-        let cases = [
-            (Some(SqlState::UNIQUE_VIOLATION), Some("ERROR"), true),
-            (Some(SqlState::UNIQUE_VIOLATION), Some("FATAL"), true),
-            (
-                Some(SqlState::T_R_SERIALIZATION_FAILURE),
-                Some("ERROR"),
-                true,
-            ),
-            (Some(SqlState::T_R_DEADLOCK_DETECTED), None, true),
-            (
-                Some(SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN),
-                Some("ERROR"),
-                false,
-            ),
-            (Some(SqlState::QUERY_CANCELED), Some("ERROR"), false),
-            (Some(SqlState::LOCK_NOT_AVAILABLE), Some("ERROR"), false),
-            (Some(SqlState::DIVISION_BY_ZERO), Some("ERROR"), true),
-            (Some(SqlState::ADMIN_SHUTDOWN), Some("FATAL"), false),
-            (None, None, false),
-        ];
-        for (code, severity, definite) in cases {
-            assert_eq!(
-                is_definite_commit_rejection(code.as_ref(), severity),
-                definite,
-                "{:?} at {severity:?}",
-                code.as_ref().map(SqlState::code)
-            );
-        }
-    }
-}
+#[path = "transaction/tests.rs"]
+mod tests;
