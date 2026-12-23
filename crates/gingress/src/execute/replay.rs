@@ -126,6 +126,7 @@ impl Door {
             key_machine: None,
             agent_run: false,
             replayed: true,
+            interaction_authority: None,
             peer: None,
             scope,
             hub: Some(hub),

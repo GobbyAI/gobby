@@ -90,7 +90,15 @@ impl Interactions for Person {
         Box::pin(async { Ok(0) })
     }
 
-    fn resolve<'a>(&'a self, _: Uuid, _: &'a str, _: Interaction<'a>) -> BoxFut<'a, Result<Value>> {
+    fn resolve<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a str,
+        _: Interaction<'a>,
+        _: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+        _: tokio::time::Instant,
+        _: std::time::Duration,
+    ) -> BoxFut<'a, Result<Value>> {
         Box::pin(async {
             self.asked.send(Asked::Approval)?;
             self.wait().await
@@ -748,6 +756,13 @@ fn native_hold_with_lease(capture: LeaseCapture, hook: HoldRequest) -> Result<()
                         json!({})
                     )
                 ),
+                HoldRequest::Approval if matches!(capture, LeaseCapture::Replaced) => {
+                    assert_eq!(result["status"], 503);
+                    assert_eq!(
+                        result["body"],
+                        json!({"status": "retry", "retry_kind": "authority_ended"})
+                    );
+                }
                 HoldRequest::Approval | HoldRequest::Lookalike => {
                     assert_eq!(result["status"], 200);
                     assert_eq!(
@@ -790,7 +805,7 @@ fn real_hold_with_a_current_native_capture_creates_one_row_frame_and_wait() -> R
 }
 
 #[test]
-fn real_hold_denies_a_lease_replaced_after_ingress() -> Result<()> {
+fn real_hold_retries_a_lease_replaced_after_ingress() -> Result<()> {
     native_hold_with_lease(LeaseCapture::Replaced, HoldRequest::Approval)
 }
 

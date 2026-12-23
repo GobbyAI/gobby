@@ -216,6 +216,18 @@ impl RecoveryDriver {
         }
     }
 
+    pub(crate) async fn reset_admission_after_commits(&self, deadline: tokio::time::Instant) {
+        if let Some(writer) = &self.admission {
+            writer.reset_after_commits(self.round().n, deadline).await;
+        }
+    }
+
+    pub(crate) fn close_interaction_finalization(&self) {
+        if let Some(writer) = &self.admission {
+            writer.close_interaction_finalization(self.round().n);
+        }
+    }
+
     pub(crate) fn startup_entries(
         &self,
         session: &crate::lifecycle::worker_handshake::WorkerSession,
@@ -321,6 +333,15 @@ impl RecoveryDriver {
     /// The child's exit was observed: the row goes back to pending before any backoff.
     pub fn note_child_exited(&self, row: &dyn RecoveryRow) {
         self.reset_admission();
+        row.pending();
+    }
+
+    pub(crate) async fn note_child_exited_after_commits(
+        &self,
+        row: &dyn RecoveryRow,
+        deadline: tokio::time::Instant,
+    ) {
+        self.reset_admission_after_commits(deadline).await;
         row.pending();
     }
 

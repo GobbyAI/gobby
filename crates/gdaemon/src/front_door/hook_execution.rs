@@ -16,7 +16,8 @@ use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::adapter_execution::{
-    AdapterExecutionError, AdapterOutcome, AdmittedDelivery, AnswerHold, PendingHold,
+    AdapterExecutionError, AdapterOutcome, AdmittedDelivery, AnswerHold, InteractionAuthority,
+    PendingHold,
 };
 use gobby_ingress::adapters::agy::{
     self, AgyDispatches, execution_num, merge_start, strip_unbudgeted_force_continue,
@@ -258,6 +259,7 @@ impl HookExecution {
             scope,
             hub: _,
             deadline,
+            interaction_authority,
             mut admission,
         } = delivery;
         let source = envelope.source.clone();
@@ -529,7 +531,16 @@ impl HookExecution {
                 }),
             );
         }
-        let hold = self.hold(scope, &event, row, &adapter, &response).await;
+        let hold = self
+            .hold(
+                scope,
+                &event,
+                row,
+                &adapter,
+                &response,
+                interaction_authority,
+            )
+            .await;
         // hook_manager.py:488-506, :759-760: a tool decision its own pass evaluated is a verdict.
         Ok(AdapterOutcome {
             response,
@@ -548,6 +559,7 @@ impl HookExecution {
         row: Option<SessionRow>,
         translator: &Arc<Translator>,
         response: &Map<String, Value>,
+        authority: Option<InteractionAuthority>,
     ) -> Option<PendingHold> {
         let lanes = &self.door()?.lanes;
         let row = row.filter(|_| lanes.hold_open().can_hold(&scope))?;
@@ -556,6 +568,8 @@ impl HookExecution {
             scope,
             row,
             translator: Arc::clone(translator),
+            authority,
+            write_timeout: gobby_ingress::adapter_timeout(&self.context),
         };
         match event.event_type {
             HookEventType::BeforeTool | HookEventType::PermissionRequest

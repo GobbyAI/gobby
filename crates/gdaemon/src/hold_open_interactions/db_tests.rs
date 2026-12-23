@@ -1343,12 +1343,12 @@ mod worker_creation {
         if matches!(order, Order::RetireBeforeCreate) {
             writer.reset(2);
         }
-        // The RED test holds the future gate while observing real INSERT and
-        // COMMIT on PostgreSQL. GREEN connects this fixture to the admission
-        // handle's gate so the same test can verify pre-COMMIT rollback.
-        let finalization_gate = tokio::sync::RwLock::new(());
+        // Hold the real generation's exclusive permit across INSERT.
+        // GREEN must wait for its shared permit before sending COMMIT.
+        // The deferred PostgreSQL trigger independently witnesses any early COMMIT.
+        // ROLLBACK does not run that trigger or wait for its held key.
         let _exclusive = if matches!(order, Order::FinalizationDeadline) {
-            Some(finalization_gate.write().await)
+            Some(admission.lock_interaction_finalization().await)
         } else {
             None
         };
