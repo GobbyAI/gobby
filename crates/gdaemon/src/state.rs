@@ -8,7 +8,7 @@ use crate::{
     lease::{ActiveDaemonLease, LeaseLifetime, LeaseState, NamedLock},
     lifecycle::{
         backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit},
-        pid_file::{PidFileClaim, claim_from_environment},
+        pid_file::PidFileClaim,
         worker_handshake::{RUNNER_DEFAULT, RunnerMode},
     },
     startup::gate::PgStartGate,
@@ -30,9 +30,20 @@ use tokio::sync::watch;
 /// The adopted claim when one was handed over, else a direct claim of `home`'s `gobby.pid`.
 /// A refused adoption never reaches here, so no refusal falls back to a direct claim.
 fn held_or_direct(home: &Path, claim: Option<PidFileClaim>) -> Result<Option<PidFileClaim>> {
+    #[cfg(windows)]
+    let _ = home;
     match claim {
         Some(claim) => Ok(Some(claim)),
-        None => Ok(claim_from_environment(&home.join("gobby.pid"))?),
+        #[cfg(unix)]
+        None => Ok(crate::lifecycle::pid_file::claim_from_environment(
+            &home.join("gobby.pid"),
+        )?),
+        #[cfg(windows)]
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Windows daemon startup requires an existing PID claim",
+        )
+        .into()),
     }
 }
 

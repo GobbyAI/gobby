@@ -15,6 +15,7 @@ use gobby_core::family::{ConfigEpoch, FamilyContext};
 pub use gobby_core::periodic::NativeContext;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 
+#[cfg(not(windows))]
 use crate::hook_inbox_drain::periodic as hook_inbox;
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
@@ -547,6 +548,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         hook_retention::receipt_retention,
     )
     .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
     NativeEntry::existing(
         hook_inbox::DRAIN,
         hook_inbox::DRAIN,
@@ -557,6 +559,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     .atomic_row()
     .cadence(hook_inbox::cadence)
     .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
     NativeEntry::existing(
         hook_inbox::DRAIN,
         hook_inbox::PRUNE,
@@ -566,6 +569,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .atomic_row()
     .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
     NativeEntry::existing(
         hook_inbox::QUARANTINE,
         hook_inbox::QUARANTINE,

@@ -424,6 +424,38 @@ async fn predecessor_read_failure_is_not_reclassified_as_headless() {
     );
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_clear_seat_refuses_before_reading_rollout() -> anyhow::Result<()> {
+    use gobby_core::postgres_pool::PoolSettings;
+
+    let temp = tempfile::tempdir()?;
+    let rollout = temp.path().join("rollout.jsonl");
+    let bytes = header(THREAD, "codex-tui");
+    std::fs::write(&rollout, &bytes)?;
+    let pool = Pool::build(
+        "postgresql://127.0.0.1:9/unused",
+        PoolSettings {
+            max_size: 1,
+            application_name: "windows-clear-seat-refusal-test".to_owned(),
+            acquire_timeout: std::time::Duration::from_secs(1),
+        },
+    )?;
+    let seat = HubClearSeat::new(&pool, HUB, vec![temp.path().to_path_buf()].into());
+    let request = ClearSeatRequest {
+        rollout_path: Some(&rollout),
+        cwd: Some(temp.path()),
+        ..request()
+    };
+
+    assert!(matches!(
+        seat.resolve(request, &NoStartupMarks, &[]).await,
+        Err(DispatchError::SeamUnavailable)
+    ));
+    assert_eq!(std::fs::read_to_string(&rollout)?, bytes);
+    Ok(())
+}
+
 fn header(thread: &str, originator: &str) -> String {
     format!(
         "{}\n",
@@ -431,6 +463,7 @@ fn header(thread: &str, originator: &str) -> String {
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn rollout_origin_requires_confined_regular_file_and_matching_first_header() {
     let fixture = tempfile::tempdir().unwrap();
