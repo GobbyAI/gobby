@@ -12,7 +12,7 @@ use gobby_sessions::clear_lineage::{
     ClearSuccessorClaims, VerifiedClearSuccessor, bind_verified_clear_successor,
 };
 use gobby_sessions::hook_rows::{
-    HookMutationScope, HookRows, HookStartRefresh, StartRefreshKind,
+    CompactRecovery, HookMutationScope, HookRows, HookStartRefresh, StartRefreshKind,
     start_refresh::{CompactRefresh, HookStartTarget, StartFact},
 };
 use gobby_sessions::model::SessionRow;
@@ -246,6 +246,100 @@ fn a_compact_start_names_a_row_that_is_gone_or_deleted() -> Result<()> {
         assert_eq!(snapshot(&pool).await?, before, "the deleted target");
         assert!(matches!(deleted, CompactRefresh::Deleted), "{deleted:?}");
         Ok(())
+    })
+}
+
+async fn seed_unclaimed_edit_sibling(pool: &Pool) -> Result<Value> {
+    let ledger = json!({"/fixture": {"gone.rs": {"digest": null, "edited_at": 1.0}}});
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                   status, session_type, terminal_context, created_at, had_edits)
+             SELECT $2, 'unclaimed-sibling', machine_id, source, project_id, seq_num + 1,
+                    'active', 'terminal', terminal_context, created_at + INTERVAL '1 second', FALSE
+             FROM sessions WHERE id = $1",
+            &[&SESSION, &SUCCESSOR],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+            &[&SUCCESSOR, &json!({"session_unclaimed_edits": ledger})],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(ledger)
+}
+
+async fn assert_unclaimed_edit_sibling(pool: &Pool, ledger: &Value) -> Result<()> {
+    let (status, had_edits, stored) = pool
+        .transaction(None, async |tx| -> Result<_, TransactionError> {
+            let row = tx
+                .query_one(
+                    "SELECT s.status, s.had_edits, v.variables -> 'session_unclaimed_edits'
+                     FROM sessions s JOIN session_variables v ON v.session_id = s.id
+                     WHERE s.id = $1",
+                    &[&SUCCESSOR],
+                )
+                .await?;
+            Ok((
+                row.try_get::<_, String>(0)?,
+                row.try_get::<_, bool>(1)?,
+                row.try_get::<_, Value>(2)?,
+            ))
+        })
+        .await?;
+    assert_eq!(status, "active");
+    assert!(!had_edits);
+    assert_eq!(&stored, ledger);
+    Ok(())
+}
+
+#[test]
+fn a_compact_refresh_retains_an_unclaimed_edit_sibling() -> Result<()> {
+    with_session("expired", async |pool| {
+        set_up_terminal(&pool).await?;
+        let ledger = seed_unclaimed_edit_sibling(&pool).await?;
+        let before = snapshot(&pool).await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+
+        let result = rows
+            .refresh_compact_start(start_target(TARGET), None)
+            .await?;
+
+        assert!(
+            matches!(result, CompactRefresh::Conflict),
+            "ledger-only compact sibling must block refresh: {result:?}"
+        );
+        assert_eq!(snapshot(&pool).await?, before);
+        assert_unclaimed_edit_sibling(&pool, &ledger).await
+    })
+}
+
+#[test]
+fn compact_recovery_retains_an_unclaimed_edit_sibling() -> Result<()> {
+    with_session("awaiting_handoff", async |pool| {
+        set_up_terminal(&pool).await?;
+        let ledger = seed_unclaimed_edit_sibling(&pool).await?;
+        let before = snapshot(&pool).await?;
+        let context = before["session"]["terminal_context"]
+            .as_object()
+            .expect("fixture terminal context");
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+
+        let result = rows
+            .recover_compact_in_scope(SESSION, SCOPE, TARGET.source, context)
+            .await?;
+
+        assert!(
+            matches!(&result, CompactRecovery::Conflict(ids) if ids.as_slice() == [SUCCESSOR]),
+            "ledger-only compact sibling must block recovery"
+        );
+        assert_eq!(snapshot(&pool).await?, before);
+        assert_unclaimed_edit_sibling(&pool, &ledger).await
     })
 }
 
