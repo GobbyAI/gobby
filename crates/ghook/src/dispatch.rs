@@ -22,6 +22,27 @@ fn emit_exit(action: HookAction) -> ExitCode {
     emit_action(action).exit_code
 }
 
+/// Fixed on purpose: the answer to a timed-out Stop carries nothing from the request or reply.
+const STOP_TIMEOUT_BODY: &str = r#"{"continue":true,"decision":"block","reason":"Gobby timed out checking the stop gates. Stopping is blocked to fail safe; finish any open work, then stop again."}"#;
+
+/// The block for a Stop the daemon answered with `adapter_timeout`. The door treats Stop as
+/// fail-safe, so a timeout blocks like a failure, unless the daemon is going down. AGY has no
+/// Stop block without a daemon-confirmed budget, so it keeps continuing.
+fn stop_timeout_block(
+    cfg: &CliConfig,
+    hook_type: &str,
+    report: &transport::DeliveryReport,
+) -> Option<HookAction> {
+    if !report.is_adapter_timeout()
+        || !planned_shutdown::is_stop_hook(hook_type)
+        || cfg.source == "agy"
+        || planned_shutdown::fail_open_after_enqueue_failure(hook_type)
+    {
+        return None;
+    }
+    action_from_success_response(cfg.source, hook_type, STOP_TIMEOUT_BODY).ok()
+}
+
 pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
     let (Some(cli), Some(hook_type)) = (args.cli.as_deref(), args.hook_type.as_deref()) else {
         emit_empty_json();
@@ -196,6 +217,9 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
                         diagnostics::FailureKind::DirectPostAfterEnqueueFailure,
                         Some(&diagnostic_error),
                     );
+                    if let Some(action) = stop_timeout_block(&cfg, hook_type, &report) {
+                        return Ok(action);
+                    }
                     if let Some(action) = crate::daemon_down::action_for(
                         hook_type,
                         &cfg,
@@ -323,6 +347,9 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
                 report.transport_error.as_deref(),
             );
 
+            if let Some(action) = stop_timeout_block(&cfg, hook_type, &report) {
+                return emit_exit(action);
+            }
             // Keep the inbox file durable and log the failed POST before
             // returning a fail-open action, including adapter timeouts.
             if report.is_adapter_timeout() && !is_critical {
