@@ -239,9 +239,9 @@ jobs:
       # gtest-support hub guard (gobby_test user and database), and gcode's
       # build.rs compiles its gcode_postgres_tests modules only when it is set.
       # The service container below creates that identity before any test step.
-      DATABASE_URL: postgresql://gobby_test:gobby_test@127.0.0.1:15432/gobby_test
-      GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:15432/gobby
-      GCODE_POSTGRES_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:15432/gobby_gcode_test
+      DATABASE_URL: postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test
+      GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:60892/gobby
+      GCODE_POSTGRES_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:60892/gobby_gcode_test
     steps:
       - name: Set isolated Gobby home
         run: echo "GOBBY_HOME=${RUNNER_TEMP}/gobby-home" >> "$GITHUB_ENV"
@@ -282,7 +282,7 @@ jobs:
         run: |
           docker run --detach \
             --name gobby-postgres-ci \
-            --publish 127.0.0.1:15432:5432 \
+            --publish 127.0.0.1:60892:5432 \
             --env POSTGRES_DB=gobby \
             --env POSTGRES_USER=gobby \
             --env POSTGRES_PASSWORD=gobby_dev \
@@ -344,7 +344,7 @@ jobs:
       # database whose name does not end in `_test`.
       - name: Test gcore PostgreSQL pool
         env:
-          GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:15432/gobby_pool_test
+          GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:60892/gobby_pool_test
         run: cargo nextest run --profile ci -p gobby-core --features postgres-pool -E 'test(postgres_pool)'
 
       # The job's DATABASE_URL enables every gcode_postgres_tests module at build time.

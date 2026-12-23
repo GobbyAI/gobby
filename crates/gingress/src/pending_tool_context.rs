@@ -44,6 +44,7 @@ pub enum PendingMatch {
 #[derive(Default)]
 pub struct PendingToolContexts {
     entries: Mutex<HashMap<ContextScope, VecDeque<PendingContext>>>,
+    completions: Mutex<HashMap<ContextScope, VecDeque<ToolFingerprint>>>,
 }
 
 struct PendingContext {
@@ -125,9 +126,56 @@ impl PendingToolContexts {
         true
     }
 
+    /// Record one gateway step completion, so the provider's own after-tool for the same call
+    /// is a duplicate. Each mark is its own entry; past the cap the oldest is dropped.
+    pub fn mark_direct_completion(&self, scope: ContextScope, data: &Map<String, Value>) {
+        let Some(call) = fingerprint(data) else {
+            return;
+        };
+        let mut completions = self
+            .completions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let completed = completions.entry(scope).or_default();
+        if completed.len() == MAX_PENDING_PER_SCOPE {
+            completed.pop_front();
+        }
+        completed.push_back(call);
+    }
+
+    /// Consume the oldest gateway step completion matching a provider after-tool, if any.
+    pub fn consume_direct_completion(
+        &self,
+        scope: ContextScope,
+        data: &Map<String, Value>,
+    ) -> bool {
+        let Some(call) = fingerprint(data) else {
+            return false;
+        };
+        let mut completions = self
+            .completions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(completed) = completions.get_mut(&scope) else {
+            return false;
+        };
+        let Some(index) = completed.iter().position(|marked| *marked == call) else {
+            return false;
+        };
+        completed.remove(index);
+        if completed.is_empty() {
+            completions.remove(&scope);
+        }
+        true
+    }
+
     /// Retire all entries when the admitted hook scope ends.
     pub fn clear(&self, scope: ContextScope) {
         self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&scope);
+        self.completions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&scope);
@@ -285,5 +333,64 @@ mod tests {
         );
         cache.clear(scope);
         assert_eq!(cache.lookup(scope, &call), PendingMatch::Absent);
+    }
+
+    #[test]
+    fn direct_completions_evict_the_oldest_past_the_cap() {
+        let cache = PendingToolContexts::default();
+        let scope = scope();
+        let call = |n: usize| delivery(json!({"tool_name": "Read", "tool_input": {"n": n}}));
+        for n in 0..=MAX_PENDING_PER_SCOPE {
+            cache.mark_direct_completion(scope, &call(n));
+        }
+        assert!(
+            !cache.consume_direct_completion(scope, &call(0)),
+            "the oldest mark is evicted at the cap"
+        );
+        for n in 1..=MAX_PENDING_PER_SCOPE {
+            assert!(cache.consume_direct_completion(scope, &call(n)), "mark {n}");
+        }
+    }
+
+    #[test]
+    fn direct_completions_are_consumed_once_each_within_their_scope() {
+        let cache = PendingToolContexts::default();
+        let scope = scope();
+        let call = delivery(json!({
+            "tool_name": "mcp__gobby__call_tool",
+            "tool_input": {"server_name": "fixture", "tool_name": "read", "args": "{\"a\":1}"}
+        }));
+        let provider = delivery(json!({
+            "tool_name": "mcp__gobby__call_tool",
+            "tool_input": {
+                "server_name": "fixture", "tool_name": "read", "arguments": {"a": 1},
+                "session_id": "wrapper-context"
+            }
+        }));
+        let other_arguments = delivery(json!({
+            "tool_name": "mcp__gobby__call_tool",
+            "tool_input": {"server_name": "fixture", "tool_name": "read", "arguments": {"a": 2}}
+        }));
+        cache.mark_direct_completion(scope, &call);
+        cache.mark_direct_completion(scope, &call);
+        for other in [
+            ContextScope {
+                session: Uuid::nil(),
+                ..scope
+            },
+            ContextScope {
+                source: SessionSource::Codex,
+                ..scope
+            },
+        ] {
+            assert!(!cache.consume_direct_completion(other, &provider));
+        }
+        assert!(!cache.consume_direct_completion(scope, &other_arguments));
+        assert!(cache.consume_direct_completion(scope, &provider));
+        assert!(cache.consume_direct_completion(scope, &provider));
+        assert!(!cache.consume_direct_completion(scope, &provider));
+        cache.mark_direct_completion(scope, &call);
+        cache.clear(scope);
+        assert!(!cache.consume_direct_completion(scope, &provider));
     }
 }

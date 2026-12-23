@@ -9,8 +9,8 @@ use crate::admin_lifecycle::ports::{GuardRefusal, HandoffGuardPort};
 use anyhow::{Result, ensure};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::schema::SchemaRunner;
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -59,14 +59,18 @@ pub(super) async fn run_database() -> Result<Option<RunDatabase>> {
     );
     tokio::task::spawn_blocking(move || {
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
-        let run = start_run_database(&guard)?;
+        let identity = schema_identity();
+        let run = start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )?;
         let mut client = connect_readwrite_without_grant(run.url())?;
-        SchemaRunner::new(&mut client, "public")?
-            .with_catalog_lock_wait(
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            )
-            .apply()?;
         client.execute(
             "INSERT INTO users (id, email, name, password_hash) \
              VALUES ($1, 'handoff@example.test', 'Fixture', 'fixture')",

@@ -264,6 +264,7 @@ exit 1
             )
             .await;
             extensions.insert(LaneHandles {
+                comms_mirror_read: None,
                 home: home.clone(),
                 user_home: home.clone(),
                 hub: HUB,
