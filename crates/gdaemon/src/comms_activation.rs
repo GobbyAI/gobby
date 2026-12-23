@@ -16,9 +16,9 @@ use std::sync::{Arc, OnceLock, Weak};
 use gobby_comms::adapter::{AdapterCall, AdapterError, ChannelAdapter, SecretLookup};
 use gobby_comms::inbound::{HubInboundSink, InboundComms};
 use gobby_comms::model::ChannelConfig;
-use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, PollingManager, SinkError};
+use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, InboundSink, PollingManager, SinkError};
 use gobby_comms::runtime::{
-    ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime, RetryPolicy,
+    ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime, Gate, RetryPolicy,
 };
 use gobby_comms::telegram_decisions::DecisionLocks;
 use gobby_comms::webhook_ingress::BASE_URL_KEY;
@@ -31,6 +31,9 @@ use uuid::Uuid;
 
 use self::inbound_store::HubInboundStore;
 use self::operator_io::NativeOperator;
+
+/// The connect-time key that carries the trusted webhook base (as Telegram's does).
+const WEBHOOK_BASE_URL: &str = "webhook_base_url";
 
 /// Daemon dependencies for a native owner. The adapters and action ports are supplied by
 /// the composition layers that admit those surfaces.
@@ -170,6 +173,11 @@ impl CommsActivation {
         let inbound =
             PreparedComms::new(files_home, store.clone(), view.clone(), config, transcriber)?;
         operator.bind_sink(&inbound.0);
+        // A factory already bound to another sink fails the composition (amendment 11).
+        inputs
+            .adapters
+            .bind_sink(inbound.0.clone())
+            .map_err(|error| -> SinkError { error.to_string().into() })?;
         let policy = RetryPolicy::default();
         let polling = Arc::new(PollingManager::new(
             inbound.0.clone(),
@@ -258,7 +266,7 @@ impl CommsActivation {
         config: watch::Receiver<ConfigEpoch>,
         clock: fn() -> std::time::SystemTime,
     ) -> axum::Router {
-        let keys = Arc::new(providers::LiveTeamsKeys::new());
+        let keys = Arc::new(providers::LiveTeamsKeys::default());
         ingress::compose_ingress(self, providers, self.sink(), config, keys, clock)
     }
 
@@ -329,7 +337,26 @@ impl AdapterFactory for StoreAdapterFactory {
     }
 
     fn published<'a>(&'a self, channel: &'a ChannelConfig) -> BoxFut<'a, ()> {
-        Box::pin(self.operator.restore_and_reconcile(channel))
+        Box::pin(async move {
+            self.operator.restore_and_reconcile(channel).await;
+            self.adapters.published(channel).await;
+        })
+    }
+
+    fn runner(
+        &self,
+        adapter: &Arc<dyn ChannelAdapter>,
+        channel: &ChannelConfig,
+        gate: &Arc<Gate>,
+    ) -> Option<BoxFut<'static, ()>> {
+        if channel.channel_type == "telegram" {
+            return None;
+        }
+        self.adapters.runner(adapter, channel, gate)
+    }
+
+    fn bind_sink(&self, sink: Arc<dyn InboundSink>) -> Result<(), AdapterError> {
+        self.adapters.bind_sink(sink)
     }
 
     fn webhook_base_url(&self) -> String {
@@ -362,12 +389,28 @@ impl AdapterFactory for StoreAdapterFactory {
                         "required communications credential is missing".into(),
                     ));
                 };
+                if value.is_empty() {
+                    let empty = "a stored communications credential is empty";
+                    return Err(AdapterError::Config(empty.into()));
+                }
                 resolved.0.insert(name.to_owned(), value);
             }
-            if channel.channel_type == "telegram" {
-                adapter.connect_native(channel, &resolved).await
-            } else {
-                self.adapters.connect(adapter, channel, &resolved).await
+            match channel.channel_type.as_str() {
+                "telegram" => adapter.connect_native(channel, &resolved).await,
+                // Twilio signs the public URL: the trusted base is read here, at connect,
+                // never from the stored config.
+                "sms" => {
+                    let mut selected = channel.clone();
+                    let base = self.webhook_base_url();
+                    selected.config_json.remove(WEBHOOK_BASE_URL);
+                    if !base.is_empty() {
+                        selected
+                            .config_json
+                            .insert(WEBHOOK_BASE_URL.into(), base.into());
+                    }
+                    self.adapters.connect(adapter, &selected, &resolved).await
+                }
+                _ => self.adapters.connect(adapter, channel, &resolved).await,
             }
         })
     }

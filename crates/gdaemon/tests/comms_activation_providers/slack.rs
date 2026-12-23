@@ -526,7 +526,7 @@ async fn a_dropped_webhook_request_still_drains_its_admitted_write() -> Result<(
     // The ingress composition over an in-memory sink that holds the store once entered.
     let recorder = Arc::new(Recorder::default());
     recorder.held.store(true, Ordering::SeqCst);
-    let router = rig.router_with_sink(Arc::new(LiveTeamsKeys::new()), recorder.clone());
+    let router = rig.router_with_sink(Arc::new(LiveTeamsKeys::default()), recorder.clone());
     let ts = "1800000000.006100";
     let body = event("T0000ONE", "A0000ONE", ts, "held store");
     let mut request = Request::builder()

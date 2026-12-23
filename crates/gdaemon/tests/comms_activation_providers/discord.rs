@@ -45,6 +45,8 @@ const NAME: &str = "a6-discord";
 const TOKEN_NAME: &str = "A6_DISCORD_BOT_TOKEN";
 const TOKEN: &str = "a6-synthetic-discord-bot-token";
 const KEY_NAME: &str = "A6_DISCORD_PUBLIC_KEY";
+/// The installed application: ingress admits only an interaction that names it.
+const APP_ID: &str = "a6-synthetic-application";
 const TEXT: &str = "a6-synthetic-gateway-text";
 const CLOSE_REASON: &str = "a6-synthetic-close-reason";
 const DISCOVERY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
@@ -340,7 +342,11 @@ fn discord_channel(name: &str) -> ChannelConfig {
     let mut channel = channel(
         name,
         "discord",
-        json!({"bot_token": format!("$secret:{TOKEN_NAME}"), "allow_from": ["*"]}),
+        json!({
+            "bot_token": format!("$secret:{TOKEN_NAME}"),
+            "allow_from": ["*"],
+            "application_id": APP_ID,
+        }),
     );
     channel.webhook_secret = Some(format!("$secret:{KEY_NAME}"));
     channel
@@ -402,6 +408,8 @@ async fn post_signed(
     key: &Ed25519KeyPair,
     body: &Value,
 ) -> Result<(u16, Value)> {
+    let mut body = body.clone();
+    body["application_id"] = json!(APP_ID);
     let body = body.to_string();
     let timestamp = "1700000000";
     let signature = key.sign(format!("{timestamp}{body}").as_bytes());
@@ -418,22 +426,27 @@ async fn post_signed(
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
-/// Waits for a backend of this database to wait on a lock in a statement naming `table`.
-async fn blocked_on(rig: &Rig, table: &str) -> Result<()> {
-    let pattern = format!("%{table}%");
+/// Waits until a backend of this database waits for a lock behind `holder`, and fails if
+/// `attempt` finishes first. `pg_blocking_pids` is visible to the pool's runtime role, unlike
+/// another backend's `query` or `wait_event_type` in `pg_stat_activity`.
+async fn blocked_on<T>(rig: &Rig, holder: i32, attempt: &JoinHandle<T>) -> Result<()> {
     timeout(WAIT, async {
         loop {
+            ensure!(
+                !attempt.is_finished(),
+                "the activation finished before it blocked on the held table lock"
+            );
             let connection = rig.pool.get().await?;
-            let waiting: i64 = connection
+            let blocked: bool = connection
                 .query_one(
-                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-                     AND wait_event_type = 'Lock' AND query ILIKE $1",
-                    &[&pattern],
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&holder],
                 )
                 .await?
                 .get(0);
             drop(connection);
-            if waiting > 0 {
+            if blocked {
                 return anyhow::Ok(());
             }
             tokio::task::yield_now().await;
@@ -471,6 +484,8 @@ async fn eventually_stored(rig: &Rig, channel: &ChannelConfig, id: &str) -> Resu
 
 /// A table lock held in an open transaction on its own connection until released.
 struct HeldLock {
+    /// The holder connection's backend PID.
+    pid: i32,
     task: JoinHandle<Result<()>>,
     release: Option<oneshot::Sender<()>>,
 }
@@ -478,21 +493,26 @@ struct HeldLock {
 impl HeldLock {
     async fn take(rig: &Rig, lock: &'static str) -> Result<Self> {
         let pool = Arc::clone(&rig.pool);
-        let (locked_tx, locked_rx) = oneshot::channel();
+        let (locked_tx, locked_rx) = oneshot::channel::<i32>();
         let (release, released) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let connection = pool.get().await?;
+            let pid = connection
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await?
+                .get(0);
             connection.batch_execute("BEGIN").await?;
             connection.batch_execute(lock).await?;
-            let _ = locked_tx.send(());
+            let _ = locked_tx.send(pid);
             let _ = released.await;
             connection.batch_execute("COMMIT").await?;
             anyhow::Ok(())
         });
-        timeout(WAIT, locked_rx)
+        let pid = timeout(WAIT, locked_rx)
             .await
             .context("table lock taken")??;
         Ok(Self {
+            pid,
             task,
             release: Some(release),
         })
@@ -605,7 +625,7 @@ async fn discord_gateway_is_owned_by_the_published_generation() -> Result<()> {
         let dropped = dropped.clone();
         tokio::spawn(async move { runtime.activate(&dropped).await })
     };
-    blocked_on(&rig, "secrets").await?;
+    blocked_on(&rig, lock.pid, &attempt).await?;
     runtime.deactivate(&dropped.name, Some(&dropped)).await;
     lock.release().await?;
     let outcome = timeout(WAIT, attempt).await??;
@@ -1014,10 +1034,11 @@ const GATEWAY_WRITE_BUDGET: Duration = Duration::from_secs(5);
 const QUIET_WINDOW: Duration = Duration::from_millis(200);
 
 /// One accepted gateway connection whose every client frame is kept by a reader task, so a
-/// bounded wait never cancels a partly read frame. `None` marks the client's close or drop.
+/// bounded wait never cancels a partly read frame. `None` marks the client's close or drop;
+/// a text frame that is not JSON is kept as an error, which fails the row.
 struct Conn {
     send: futures_util::stream::SplitSink<Socket, Message>,
-    frames: mpsc::UnboundedReceiver<Option<Value>>,
+    frames: mpsc::UnboundedReceiver<Option<Result<Value, String>>>,
     _reader: Task,
 }
 
@@ -1029,7 +1050,9 @@ impl Conn {
             while let Some(message) = read.next().await {
                 match message {
                     Ok(Message::Text(text)) => {
-                        let _ = tx.send(serde_json::from_str(&text).ok());
+                        let parsed = serde_json::from_str(&text)
+                            .map_err(|_| "a malformed gateway text frame".to_owned());
+                        let _ = tx.send(Some(parsed));
                     }
                     Ok(Message::Close(_)) | Err(_) => break,
                     Ok(_) => {}
@@ -1051,12 +1074,15 @@ impl Conn {
         Ok(())
     }
 
-    /// The next kept client frame (`None` once the client closed), within `WAIT`.
+    /// The next kept client frame (`None` once the client closed), within `WAIT`. A
+    /// malformed frame is an error.
     async fn next(&mut self) -> Result<Option<Value>> {
-        timeout(WAIT, self.frames.recv())
+        let kept = timeout(WAIT, self.frames.recv())
             .await
             .context("a gateway frame or closure")?
-            .context("the connection reader is alive")
+            .context("the connection reader is alive")?;
+        kept.map(|frame| frame.map_err(anyhow::Error::msg))
+            .transpose()
     }
 
     /// Reads until the client closes the connection, asserting it sent no auth frame.
@@ -1154,15 +1180,15 @@ async fn discord_runner_admitted_write_outlives_the_gateway_deadline() -> Result
     );
     assert!(run.recorder.ids().is_empty(), "write 1 is still held");
 
-    // Phase three: MESSAGE_CREATE 3 waits the same way. A heartbeat request after it goes
-    // unanswered and the connection stays up, so the runner is blocked in dispatch 3.
+    // Phase three: MESSAGE_CREATE 3 and a heartbeat request, then a quiet window with no
+    // frame and no drop. This proves only that the connection is still up before the close.
     let mut third = resumed(&mut gateway).await?;
     let sent = tokio::time::Instant::now();
     third.frame(chat(4, "a6-refused")).await?;
     third.frame(json!({"op": 1, "d": null})).await?;
     assert!(
         timeout(QUIET_WINDOW, third.frames.recv()).await.is_err(),
-        "no frame and no drop: the runner is blocked in dispatch 3"
+        "no frame and no drop within the quiet window"
     );
     assert_eq!(
         run.recorder.calls.load(Ordering::SeqCst),
@@ -1170,8 +1196,8 @@ async fn discord_runner_admitted_write_outlives_the_gateway_deadline() -> Result
         "still one write"
     );
 
-    // Close while waiter 3 waits on the permit. Write 1's admission holds the gate; nothing
-    // is recorded and the runner is still running (a negative check only).
+    // Close. Write 1's admission holds the gate; nothing is recorded and the runner is
+    // still running (a negative check only).
     run.gate.close();
     assert!(
         run.gate.draining(),
@@ -1197,12 +1223,13 @@ async fn discord_runner_admitted_write_outlives_the_gateway_deadline() -> Result
     .await
     .context("the admission dropped after write 1 completed")?;
 
-    // Waiter 3 acquires, is refused at admission and spawns nothing: its transport drops
-    // promptly, well before its own deadline, with the heartbeat request never answered.
+    // After the release, dispatch 3 is refused at the closed gate: its transport drops
+    // promptly, before its own deadline, with the heartbeat request never answered, and no
+    // second write is recorded (asserted below).
     let dropped = third.next().await?;
     assert!(
         dropped.is_none(),
-        "the refused dispatch dropped the transport"
+        "the closed gate refused dispatch 3 and the transport dropped"
     );
     assert!(
         sent.elapsed() < GATEWAY_WRITE_BUDGET,
