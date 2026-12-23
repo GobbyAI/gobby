@@ -10,6 +10,8 @@
 //!
 //! This is fixture composition only; production composition is still pending.
 
+#![cfg(unix)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
