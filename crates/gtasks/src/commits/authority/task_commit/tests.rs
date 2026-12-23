@@ -279,20 +279,14 @@ async fn unlink(
 /// `ROOT`'s claim holder also holds `CHILD`, with live edits begun at `starts`.
 async fn owner_holds_child(fx: &Fixture, starts: serde_json::Value) -> Result<()> {
     let checkout = fx.checkout.to_str().expect("utf-8 temp path");
-    fx.client
-        .execute(
-            "INSERT INTO session_variables(session_id, variables) VALUES ($1::text::uuid, $2)
-             ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
-            &[
-                &OWNER,
-                &json!({
-                    "claimed_tasks": {ROOT: "#1", CHILD: "#2"},
-                    "task_live_edit_starts": {CHILD: {checkout: starts}},
-                }),
-            ],
-        )
-        .await?;
-    Ok(())
+    seed_owner_variables(
+        fx,
+        &json!({
+            "claimed_tasks": {ROOT: "#1", CHILD: "#2"},
+            "task_live_edit_starts": {CHILD: {checkout: starts}},
+        }),
+    )
+    .await
 }
 
 #[test]
@@ -358,6 +352,277 @@ fn link_refuses_paths_another_held_task_is_editing() -> Result<()> {
         // An edit begun a full second after the commit cannot have contaminated it.
         owner_holds_child(&fx, json!({"src/shared.rs": FEATURE_EPOCH + 1.0})).await?;
         link(&fx, &repo, &feature, false).await?;
+        Ok(())
+    })
+}
+
+const SHARED_PATH: &str = "src/shared.rs";
+const ROOT_EDIT: f64 = FEATURE_EPOCH - 80.0;
+const STALE_CHILD_EDIT: f64 = FEATURE_EPOCH - 60.0;
+const CHILD_EDIT: f64 = FEATURE_EPOCH - 5.0;
+
+async fn seed_later_claim(fx: &Fixture, repo: &CheckoutRepo) -> Result<serde_json::Value> {
+    let checkout = fx.checkout.to_str().expect("utf-8 temp path");
+    let later_checkout = fx.outside.to_str().expect("utf-8 temp path");
+    repo.git(
+        &["worktree", "add", "--detach", later_checkout, "trunk"],
+        None,
+    )?;
+    for (task, root, created_at) in [
+        (ROOT, checkout, FEATURE_EPOCH - 180.0),
+        (CHILD, later_checkout, FEATURE_EPOCH - 20.0),
+    ] {
+        claim(&fx.client, task, OWNER).await?;
+        fx.client
+            .execute(
+                "UPDATE tasks SET created_at = to_timestamp($2) WHERE id = $1::text::uuid",
+                &[&task, &created_at],
+            )
+            .await?;
+        fx.client
+            .execute(
+                "WITH workspace AS (
+                    INSERT INTO worktrees (id, project_id, machine_id, task_id, worktree_path)
+                    VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3::text::uuid, $4)
+                    RETURNING id, task_id, worktree_path
+                 )
+                 INSERT INTO task_artifacts (task_id, worktree_id, worktree_path)
+                 SELECT task_id, id, worktree_path FROM workspace",
+                &[&PROJECT, &MACHINE, &task, &root],
+            )
+            .await?;
+    }
+    Ok(json!({
+        "claimed_tasks": {ROOT: "#1", CHILD: "#2"},
+        "active_task_id": CHILD,
+        "task_selection_history": [
+            {"task_id": ROOT, "epoch": "2026-01-02T23:58:00.000000"},
+            {"task_id": CHILD, "epoch": "2026-01-02T23:59:50.000000"},
+        ],
+        "task_live_edit_starts": {CHILD: {checkout: {SHARED_PATH: STALE_CHILD_EDIT}}},
+        "task_edited_file_checkouts": {CHILD: {checkout: [SHARED_PATH]}},
+        "task_edited_file_checkouts_history": {
+            ROOT: {checkout: [SHARED_PATH]}, CHILD: {checkout: [SHARED_PATH]},
+        },
+        "task_edited_checkout_times": {
+            ROOT: {checkout: {SHARED_PATH: ROOT_EDIT}},
+            CHILD: {checkout: {SHARED_PATH: STALE_CHILD_EDIT}},
+        },
+    }))
+}
+
+async fn seed_owner_variables(fx: &Fixture, variables: &serde_json::Value) -> Result<()> {
+    fx.client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)
+             ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
+            &[&OWNER, variables],
+        )
+        .await?;
+    Ok(())
+}
+
+#[test]
+fn link_admits_the_earlier_tasks_edit_after_a_later_claim_in_another_checkout() -> Result<()> {
+    with_fixture(async |fx| {
+        let Commits { repo, feature, .. } = commits(&fx)?;
+        let variables = seed_later_claim(&fx, &repo).await?;
+        seed_owner_variables(&fx, &variables).await?;
+        let result = link(&fx, &repo, &feature, true).await;
+        #[cfg(unix)]
+        assert_eq!(
+            result.expect("the earlier task can link its own checkout's edit"),
+            AdmittedLink {
+                sha: feature,
+                declared_candidate: true,
+            }
+        );
+        #[cfg(not(unix))]
+        assert_eq!(refusal(result), (COMMIT_PATHS, refused_for(SHARED_PATH)));
+        Ok(())
+    })
+}
+
+#[test]
+fn link_still_refuses_a_genuine_edit_by_the_later_task() -> Result<()> {
+    with_fixture(async |fx| {
+        let Commits { repo, feature, .. } = commits(&fx)?;
+        let mut variables = seed_later_claim(&fx, &repo).await?;
+        let checkout = fx.checkout.to_str().expect("utf-8 temp path");
+        variables["task_edited_checkout_times"][CHILD][checkout][SHARED_PATH] = json!(CHILD_EDIT);
+        // The live start can be stale even though the latest edit was genuinely made under CHILD.
+        seed_owner_variables(&fx, &variables).await?;
+        assert_eq!(
+            refusal(link(&fx, &repo, &feature, true).await),
+            (COMMIT_PATHS, refused_for(SHARED_PATH))
+        );
+
+        variables["task_live_edit_starts"][CHILD][checkout][SHARED_PATH] = json!(CHILD_EDIT);
+        seed_owner_variables(&fx, &variables).await?;
+        assert_eq!(
+            refusal(link(&fx, &repo, &feature, true).await),
+            (COMMIT_PATHS, refused_for(SHARED_PATH))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn link_refuses_without_unambiguous_earlier_task_provenance() -> Result<()> {
+    with_fixture(async |fx| {
+        let Commits { repo, feature, .. } = commits(&fx)?;
+        let original = seed_later_claim(&fx, &repo).await?;
+        let checkout = fx.checkout.to_str().expect("utf-8 temp path");
+        for (case, key, value) in [
+            (
+                "ordinary pre-claim adoption without the earlier task's exact pair",
+                "task_edited_file_checkouts_history",
+                json!({ROOT: {checkout: ["src/other.rs"]}, CHILD: {checkout: [SHARED_PATH]}}),
+            ),
+            (
+                "missing selection history",
+                "task_selection_history",
+                json!(null),
+            ),
+            (
+                "malformed epoch",
+                "task_selection_history",
+                json!([{"task_id": ROOT, "epoch": true}]),
+            ),
+            (
+                "competing selection at the same epoch",
+                "task_selection_history",
+                json!([
+                    {"task_id": ROOT, "epoch": "2026-01-02T23:58:00.000000"},
+                    {"task_id": null, "epoch": "2026-01-02T23:58:00.000000"},
+                    {"task_id": CHILD, "epoch": "2026-01-02T23:59:50.000000"},
+                ]),
+            ),
+            (
+                "intervening deselection",
+                "task_selection_history",
+                json!([
+                    {"task_id": ROOT, "epoch": "2026-01-02T23:58:00.000000"},
+                    {"task_id": null, "epoch": "2026-01-02T23:58:50.000000"},
+                    {"task_id": ROOT, "epoch": "2026-01-02T23:58:55.000000"},
+                    {"task_id": CHILD, "epoch": "2026-01-02T23:59:50.000000"},
+                ]),
+            ),
+            (
+                "later selection tied with task creation",
+                "task_selection_history",
+                json!([
+                    {"task_id": ROOT, "epoch": "2026-01-02T23:58:00.000000"},
+                    {"task_id": CHILD, "epoch": "2026-01-02T23:59:40.000000"},
+                ]),
+            ),
+            (
+                "missing latest timestamp",
+                "task_edited_checkout_times",
+                json!({ROOT: {checkout: {SHARED_PATH: ROOT_EDIT}}}),
+            ),
+            (
+                "directory-only overlap",
+                "task_live_edit_starts",
+                json!({CHILD: {checkout: {"src": STALE_CHILD_EDIT}}}),
+            ),
+        ] {
+            let mut variables = original.clone();
+            variables[key] = value;
+            let path = if case == "directory-only overlap" {
+                "src"
+            } else {
+                SHARED_PATH
+            };
+            seed_owner_variables(&fx, &variables).await?;
+            assert_eq!(
+                refusal(link(&fx, &repo, &feature, true).await),
+                (COMMIT_PATHS, refused_for(path)),
+                "{case}"
+            );
+        }
+
+        seed_owner_variables(&fx, &original).await?;
+        fx.client
+            .execute(
+                "UPDATE task_artifacts AS later
+                 SET worktree_id = earlier.worktree_id, worktree_path = earlier.worktree_path
+                 FROM task_artifacts AS earlier
+                 WHERE later.task_id = $1::text::uuid AND earlier.task_id = $2::text::uuid",
+                &[&CHILD, &ROOT],
+            )
+            .await?;
+        assert_eq!(
+            refusal(link(&fx, &repo, &feature, true).await),
+            (COMMIT_PATHS, refused_for(SHARED_PATH)),
+            "later task points to the same checkout"
+        );
+        fx.client
+            .execute(
+                "UPDATE task_artifacts SET worktree_id = NULL, worktree_path = NULL
+                 WHERE task_id = $1::text::uuid",
+                &[&CHILD],
+            )
+            .await?;
+        assert_eq!(
+            refusal(link(&fx, &repo, &feature, true).await),
+            (COMMIT_PATHS, refused_for(SHARED_PATH)),
+            "unbound later task"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn link_refuses_a_second_conflict_even_with_proof_for_the_first() -> Result<()> {
+    with_fixture(async |fx| {
+        let Commits { repo, feature, .. } = commits(&fx)?;
+        let mut variables = seed_later_claim(&fx, &repo).await?;
+        let checkout = fx.checkout.to_str().expect("utf-8 temp path");
+        variables["task_live_edit_starts"][CHILD][checkout]["src/gone.rs"] = json!(CHILD_EDIT);
+        for key in [
+            "task_edited_file_checkouts",
+            "task_edited_file_checkouts_history",
+        ] {
+            variables[key][CHILD][checkout] = json!([SHARED_PATH, "src/gone.rs"]);
+        }
+        variables["task_edited_checkout_times"][CHILD][checkout]["src/gone.rs"] = json!(CHILD_EDIT);
+        seed_owner_variables(&fx, &variables).await?;
+        let (code, message) = refusal(link(&fx, &repo, &feature, true).await);
+        assert_eq!(code, COMMIT_PATHS);
+        assert!(message.contains("src/gone.rs"), "{message}");
+        Ok(())
+    })
+}
+
+#[test]
+fn link_refuses_when_an_exact_ledger_path_also_covers_another_changed_path() -> Result<()> {
+    with_fixture(async |fx| {
+        let Commits { repo, landed, .. } = commits(&fx)?;
+        let variables = seed_later_claim(&fx, &repo).await?;
+        seed_owner_variables(&fx, &variables).await?;
+
+        repo.git(&["checkout", "-q", "-b", "replacement"], None)?;
+        let path = fx.checkout.join(SHARED_PATH);
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        std::fs::write(path.join("nested.rs"), "nested\n")?;
+        repo.git(&["add", "-A"], None)?;
+        let replacement = repo.commit("replace a file with a directory", FEATURE_DATE)?;
+        let changed = repo.git(
+            &["diff", "--name-only", "--no-renames", &landed, &replacement],
+            None,
+        )?;
+        assert_eq!(
+            changed.lines().collect::<Vec<_>>(),
+            [SHARED_PATH, "src/shared.rs/nested.rs"]
+        );
+        repo.git(&["checkout", "-q", "trunk"], None)?;
+
+        assert_eq!(
+            refusal(link(&fx, &repo, &replacement, true).await),
+            (COMMIT_PATHS, refused_for(SHARED_PATH))
+        );
         Ok(())
     })
 }

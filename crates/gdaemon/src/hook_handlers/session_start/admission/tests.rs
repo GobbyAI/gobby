@@ -1150,3 +1150,91 @@ fn resume_finds_the_hubs_drifted_row_behind_a_newer_foreign_row() -> anyhow::Res
         Ok(())
     })
 }
+
+#[test]
+fn resume_does_not_infer_compact_from_a_stale_marker() -> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
+
+    use super::native::NativeStartAdmission;
+    use crate::hook_handlers::test_support::with_hook_database;
+
+    with_hook_database(async |pool| {
+        let user = Uuid::from_u128(207);
+        let external = EXTERNAL.to_string();
+        let db = pool.get().await?;
+        db.execute(
+            "INSERT INTO users (id, email, name, password_hash)
+             VALUES ($1, 'launch@example.invalid', 'Fixture', 'unused')",
+            &[&user],
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+            &[&HUB, &user],
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'fixture')",
+            &[&PROJECT],
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, project_id, source, session_type,
+                                   status, updated_at)
+             VALUES ($1, $2, $3, $4, 'claude', 'terminal', 'expired', now() - INTERVAL '23 hours')",
+            &[&LAUNCH, &external, &HUB, &PROJECT],
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2)",
+            &[&LAUNCH, &json!({"handoff_source": "compact"})],
+        )
+        .await?;
+        drop(db);
+
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, HUB);
+        let ports = NativeStartAdmission {
+            scope: EpochScope::Local,
+            hub_machine: HUB,
+            resolved_project: Some(PROJECT),
+            pool: &pool,
+            rows: &rows,
+            projects: &VerifiedLaunch,
+            marks: &VerifiedLaunch,
+            authority: &VerifiedLaunch,
+            launch_binding: None,
+        };
+        let mut fresh = start(SessionSource::Claude, "resume");
+        let (disposition, witness) = admit_session_start_verified(&mut fresh, &ports).await?;
+        assert!(matches!(
+            disposition,
+            StartDisposition::Materialize { mode: StartMode::Compact, row: Some(row), clear_owner: None }
+                if row.id == LAUNCH
+        ));
+        assert!(witness.is_some_and(|witness| witness.session_id == LAUNCH));
+
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET updated_at = now() - INTERVAL '25 hours' WHERE id = $1",
+                &[&LAUNCH],
+            )
+            .await?;
+        let mut stale = start(SessionSource::Claude, "resume");
+        let (disposition, witness) = admit_session_start_verified(&mut stale, &ports).await?;
+        assert!(
+            matches!(
+                disposition,
+                StartDisposition::Materialize { mode: StartMode::Resume, row: Some(row), clear_owner: None }
+                    if row.id == LAUNCH
+            ),
+            "stale marker must preserve the reported resume disposition"
+        );
+        assert!(witness.is_none());
+        assert_eq!(stale.data["source"], "resume");
+        Ok(())
+    })
+}

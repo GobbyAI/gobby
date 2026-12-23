@@ -16,8 +16,10 @@ use super::{Pool, PoolError};
 use crate::write_fence::{self, StaleAuthority, WriteFence};
 
 mod bounded_scope;
+#[cfg(feature = "bounded-scope-park")]
+pub mod park;
 
-pub use bounded_scope::BoundedScope;
+pub use bounded_scope::{Armed, BoundedError, BoundedScope, Origin, Refusal, Stage};
 
 /// A synchronous after-commit callback. One that needs database work signals
 /// an async task (a channel send or `Notify`) instead of blocking a worker.
@@ -317,14 +319,25 @@ impl Transaction<'_> {
         bounds: &str,
         statement: &str,
     ) -> Result<Statement, TransactionError> {
+        let (bounded, prepared) = self.prepare_staged(bounds, statement).await;
+        bounded?;
+        prepared
+    }
+
+    /// [`Self::prepare_bounded`]'s two results apart: the bounds' setter, then the statement.
+    async fn prepare_staged(
+        &self,
+        bounds: &str,
+        statement: &str,
+    ) -> (
+        Result<(), TransactionError>,
+        Result<Statement, TransactionError>,
+    ) {
         let (bounded, prepared) = tokio::join!(
             self.inner.batch_execute(bounds),
             self.inner.prepare_cached(statement),
         );
-        let bounded = self.record(bounded);
-        let prepared = self.record(prepared);
-        bounded?;
-        prepared
+        (self.record(bounded), self.record(prepared))
     }
 
     async fn batch(&self, statements: &str) -> Result<(), TransactionError> {

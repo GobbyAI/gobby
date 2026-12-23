@@ -16,6 +16,89 @@ const SAVE: &str = "SELECT
 const RESTORE: &str =
     "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)";
 
+/// A failed [`BoundedScope::query_opt`], with where it failed when that is known. It reads as
+/// its [`TransactionError`] does.
+#[derive(Debug)]
+pub struct BoundedError {
+    /// Where the query failed: `None` for a failure anywhere else, such as a setter's.
+    pub origin: Option<Origin>,
+    pub error: TransactionError,
+}
+
+/// Where a [`BoundedScope::query_opt`] failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The scope's deadline was spent at this check, so nothing more was sent.
+    Refused(Refusal),
+    /// The server failed a statement after its setter had armed these bounds.
+    Armed(Armed),
+}
+
+/// The deadline checks of a [`BoundedScope::query_opt`], in the order it makes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Before the query sends anything.
+    Entry,
+    /// During the read of the timeouts in force, or after its answer.
+    Save,
+    /// After the bounds and `Parse`.
+    Prepare,
+}
+
+/// The bounds a setter armed for the statement the server then failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Armed {
+    pub stage: Stage,
+    /// Whether `lock_timeout` came from the scope's deadline, not a stricter saved timeout.
+    pub lock_from_cap: bool,
+    /// Whether `statement_timeout` came from the scope's deadline, not a stricter saved timeout.
+    pub statement_from_cap: bool,
+}
+
+/// The statement a setter armed bounds for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The `Parse` of a statement missing from the cache.
+    Prepare,
+    /// The statement itself.
+    Execute,
+}
+
+impl From<TransactionError> for BoundedError {
+    fn from(error: TransactionError) -> Self {
+        Self {
+            origin: None,
+            error,
+        }
+    }
+}
+
+/// Drops the origin, for a caller that only needs the error.
+impl From<BoundedError> for TransactionError {
+    fn from(bounded: BoundedError) -> Self {
+        bounded.error
+    }
+}
+
+impl std::fmt::Display for BoundedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for BoundedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+fn at(origin: Origin) -> impl FnOnce(TransactionError) -> BoundedError {
+    move |error| BoundedError {
+        origin: Some(origin),
+        error,
+    }
+}
+
 /// The queries [`Transaction::bounded_scope`] lends its body, each ending by one deadline.
 pub struct BoundedScope<'a, 'c> {
     txn: &'a Transaction<'c>,
@@ -34,34 +117,49 @@ impl BoundedScope<'_, '_> {
         &self,
         statement: &str,
         params: &[&(dyn ToSql + Sync)],
-    ) -> Result<Option<Row>, TransactionError> {
+    ) -> Result<Option<Row>, BoundedError> {
         // From the first query on, only the restore clears the transaction's own flag.
         let aborted = self.txn.failed.swap(true, Ordering::Relaxed);
         if self.failed.swap(true, Ordering::Relaxed) || (aborted && !self.saved.initialized()) {
-            return Err(TransactionError::Aborted);
+            return Err(TransactionError::Aborted.into());
         }
-        bounds_until(self.deadline, STATEMENT_BOUNDS)?;
+        bounds_until(self.deadline, STATEMENT_BOUNDS)
+            .map_err(at(Origin::Refused(Refusal::Entry)))?;
         let saved = *self.saved.get_or_try_init(|| self.save()).await?;
         // `Transaction::bounded`'s two stages, each also under any stricter saved timeout.
-        let bounds = self.bounds(saved)?;
-        let prepared = self.txn.prepare_bounded(&bounds, statement).await?;
-        let bounds = self.bounds(saved)?;
+        let (bounds, armed) = self
+            .bounds(saved, Stage::Prepare)
+            .map_err(at(Origin::Refused(Refusal::Save)))?;
+        let (bounded, prepared) = self.txn.prepare_staged(&bounds, statement).await;
+        bounded?;
+        let prepared = prepared.map_err(at(Origin::Armed(armed)))?;
+        #[cfg(feature = "bounded-scope-park")]
+        super::park::at(super::park::Phase::Prepare).await;
+        let (bounds, armed) = self
+            .bounds(saved, Stage::Execute)
+            .map_err(at(Origin::Refused(Refusal::Prepare)))?;
         let (bounded, row) = tokio::join!(
             self.txn.inner.batch_execute(&bounds),
             self.txn.inner.query_opt(&prepared, params),
         );
-        bounded?;
-        let row = row?;
+        bounded.map_err(TransactionError::from)?;
+        let row = row
+            .map_err(TransactionError::from)
+            .map_err(at(Origin::Armed(armed)))?;
         self.failed.store(false, Ordering::Relaxed);
         Ok(row)
     }
 
     /// Not through [`Transaction::query_one`], which sets both timeouts before it reads them.
     /// The client ends the wait instead, since any server bound would replace what is read.
-    async fn save(&self) -> Result<[i64; 2], TransactionError> {
+    async fn save(&self) -> Result<[i64; 2], BoundedError> {
         let row = timeout_at(self.deadline, self.txn.inner.query_one(SAVE, &[]))
             .await
-            .map_err(|_| TransactionError::DeadlinePassed)??;
+            .map_err(|_| TransactionError::DeadlinePassed)
+            .map_err(at(Origin::Refused(Refusal::Save)))?
+            .map_err(TransactionError::from)?;
+        #[cfg(feature = "bounded-scope-park")]
+        super::park::at(super::park::Phase::Save).await;
         Ok([0, 1].map(|column| row.get(column)))
     }
 
@@ -80,13 +178,22 @@ impl BoundedScope<'_, '_> {
         Ok(())
     }
 
-    fn bounds(&self, saved: [i64; 2]) -> Result<String, TransactionError> {
+    /// The setter for `stage`, and the bounds it arms.
+    fn bounds(&self, saved: [i64; 2], stage: Stage) -> Result<(String, Armed), TransactionError> {
         let [lock, statement] = saved.map(|millis| match u64::try_from(millis) {
             Ok(millis @ 1..) => (Instant::now() + Duration::from_millis(millis)).min(self.deadline),
             _ => self.deadline,
         });
-        let lock = bounds_until(lock, LOCK_BOUND)?;
-        Ok(lock + "; " + &bounds_until(statement, &["statement_timeout"])?)
+        let setter = bounds_until(lock, LOCK_BOUND)? + "; ";
+        let armed = Armed {
+            stage,
+            lock_from_cap: lock == self.deadline,
+            statement_from_cap: statement == self.deadline,
+        };
+        Ok((
+            setter + &bounds_until(statement, &["statement_timeout"])?,
+            armed,
+        ))
     }
 }
 

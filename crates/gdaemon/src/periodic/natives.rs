@@ -3,6 +3,7 @@
 mod comms_retention;
 mod hook_retention;
 mod skills_retention;
+mod workflow_audit_retention;
 
 use std::io;
 use std::sync::Arc;
@@ -460,6 +461,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cut(CLAIM_SWEEP_CUT, claim_sweep::cut_active),
     NativeEntry::existing(
+        workflow_audit_retention::GROUP,
+        workflow_audit_retention::STEP,
+        Some("hooks"),
+        true,
+        workflow_audit_retention::step,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
         LOOP_PROGRESS_CLEANUP,
         LOOP_PROGRESS_CLEANUP,
         Some("sessions"),
@@ -484,6 +493,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         Some("hooks"),
         true,
         hook_retention::retire_effects,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
+        "session-expire",
+        hook_retention::PRUNE_STARTUP_MARKS,
+        Some("hooks"),
+        true,
+        hook_retention::startup_marks,
     )
     .cut(hook_retention::CUT, hook_retention::cut_active),
     expiry(sessions_jobs::empty_sessions, "expire-empty-sessions"),
@@ -548,6 +565,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         hook_inbox::prune,
     )
     .atomic_row()
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
+        hook_inbox::QUARANTINE,
+        hook_inbox::QUARANTINE,
+        Some("hooks"),
+        false,
+        hook_inbox::quarantine,
+    )
     .cut(hook_retention::CUT, hook_retention::cut_active),
     NativeEntry::existing(
         comms_retention::GROUP,
