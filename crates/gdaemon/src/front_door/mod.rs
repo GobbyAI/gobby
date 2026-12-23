@@ -57,8 +57,6 @@ pub struct FrontDoorState {
     #[cfg(any(unix, windows))]
     pub runtime: Option<Arc<crate::state::RuntimeState>>,
     pub admission: Option<worker_admission::AdmissionHandle>,
-    /// The committed stop view for a Rust-supervised worker, when present.
-    pub worker_stop: Option<crate::lifecycle::stop::control::WorkerStopView>,
     pub target: SocketAddr,
     pub backend_state: BackendState,
     pub client: ProxyClient,
@@ -100,7 +98,6 @@ impl FrontDoorState {
             #[cfg(any(unix, windows))]
             runtime: None,
             admission: None,
-            worker_stop: None,
             target,
             backend_state,
             client: proxy::client(),
@@ -387,6 +384,9 @@ async fn serve_backend(
     peer: SocketAddr,
     request: Request<Body>,
 ) -> Response<Body> {
+    if let Some(response) = table.hook_shutdown_refusal(backend_state, &request) {
+        return response;
+    }
     let mut state = backend_state.clone();
     let mut request = match claims::run_claims(table, &mut state, peer, request).await {
         claims::Flow::Answer(response) => return response,

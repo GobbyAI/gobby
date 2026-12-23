@@ -38,6 +38,8 @@ pub struct Admission {
     /// The generation whose worker this supervisor opened, until that worker's exit is seen.
     opened_generation: Option<u64>,
     retired: bool,
+    // Survives the committed stop's close and replacement startup until admission opens.
+    shutdown_committed: bool,
 }
 
 impl Default for Admission {
@@ -50,6 +52,7 @@ impl Default for Admission {
             opened_worker_live: true,
             opened_generation: None,
             retired: false,
+            shutdown_committed: false,
         }
     }
 }
@@ -124,6 +127,10 @@ impl AdmissionWriter {
 
     pub(crate) fn handle(&self) -> AdmissionHandle {
         AdmissionHandle(self.0.subscribe())
+    }
+
+    pub(crate) fn commit_stop(&self) {
+        self.0.send_modify(|state| state.shutdown_committed = true);
     }
 
     pub(crate) fn reset(&self, generation: u64) {
@@ -214,6 +221,7 @@ impl AdmissionWriter {
             state.incomplete_generations = 0;
             state.opened_worker_live = true;
             state.opened_generation = Some(generation);
+            state.shutdown_committed = false;
             true
         })
     }
@@ -253,10 +261,6 @@ impl LegFence {
     pub(crate) fn holds(&self) -> bool {
         let now = self.handle.snapshot();
         now.generation == self.generation && now.state != AdmissionState::Unbound
-    }
-
-    pub(super) fn holds_open_worker(&self) -> bool {
-        self.handle.snapshot().open_worker(self.generation)
     }
 }
 
@@ -318,36 +322,21 @@ pub(crate) fn admit(
     Err(snapshot)
 }
 
-/// Captures the only worker allowed to answer this live request during a committed stop.
-pub(super) fn stopping_hook_fence(
-    state: &super::FrontDoorState,
-    family: &str,
+/// Live worker-form hook execution is unavailable from committed close until Open.
+pub(super) fn hook_shutdown_gap(
+    handle: Option<&AdmissionHandle>,
     method: &Method,
     raw_path: &str,
     headers: &HeaderMap,
-) -> Option<LegFence> {
-    use crate::lifecycle::stop::control::StopIntent;
-
-    if family != gobby_ingress::family::HOOKS_FAMILY
-        || *method != Method::POST
-        || raw_path != HOOK_EXECUTE
-        || headers.contains_key(HOOK_REPLAY)
-        || headers.contains_key(UPGRADE)
-    {
-        return None;
-    }
-    let handle = state.admission.as_ref()?;
-    let snapshot = handle.snapshot();
-    let intent = state.worker_stop.as_ref()?.intent(snapshot.generation)?;
-    // Fresh requests in a restart gap still take the startup gate. A plain stop keeps
-    // refusing this generation after its worker exits, until the listener shuts down.
-    if intent == StopIntent::Restart && !snapshot.open_worker(snapshot.generation) {
-        return None;
-    }
-    Some(LegFence {
-        handle: handle.clone(),
-        generation: snapshot.generation,
-    })
+) -> bool {
+    *method == Method::POST
+        && raw_path == HOOK_EXECUTE
+        && !headers.contains_key(HOOK_REPLAY)
+        && !headers.contains_key(UPGRADE)
+        && handle.is_some_and(|handle| {
+            let snapshot = handle.snapshot();
+            snapshot.shutdown_committed && !snapshot.open_worker(snapshot.generation)
+        })
 }
 
 /// The hooks family's Native gate: its rows answer only a request a forward to the worker

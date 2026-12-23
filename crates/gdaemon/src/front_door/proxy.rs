@@ -198,43 +198,18 @@ pub async fn try_forward(
     state: &FrontDoorState,
     request: Request<Body>,
 ) -> Result<Response<Body>, ForwardError> {
-    try_forward_with_fence(state, request, None).await
-}
-
-/// The old worker answers while its selected generation still owns the connection.
-pub(super) async fn forward_stopping_hook(
-    state: &FrontDoorState,
-    request: Request<Body>,
-    fence: LegFence,
-) -> Response<Body> {
-    if fence.holds_open_worker()
-        && let Ok(response) = try_forward_with_fence(state, request, Some(fence.clone())).await
-        && fence.holds_open_worker()
-    {
-        return response;
-    }
-    crate::admin_lifecycle::bodies::shutdown_in_progress()
-}
-
-async fn try_forward_with_fence(
-    state: &FrontDoorState,
-    request: Request<Body>,
-    fence: Option<LegFence>,
-) -> Result<Response<Body>, ForwardError> {
     if !state.client.forwards() {
         return Err(ForwardError::Unavailable);
     }
     let (mut parts, body) = request.into_parts();
     super::request_path::restore(&mut parts.uri, &mut parts.extensions);
-    let fence = match fence {
-        Some(fence) => Some(fence),
-        None => worker_admission::admit(
-            state.admission.as_ref(),
-            &parts.method,
-            parts.uri.path(),
-            &parts.headers,
-        )
-        .map_err(|_| ForwardError::Unavailable)?,
+    let Ok(fence) = worker_admission::admit(
+        state.admission.as_ref(),
+        &parts.method,
+        parts.uri.path(),
+        &parts.headers,
+    ) else {
+        return Err(ForwardError::Unavailable);
     };
     let Some(http) = state.client.http(fence) else {
         return Err(ForwardError::Unavailable);
