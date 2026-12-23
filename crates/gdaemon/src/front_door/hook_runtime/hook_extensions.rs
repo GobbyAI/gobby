@@ -38,7 +38,6 @@ use crate::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_act
 use crate::hook_flip_lifecycle::{AdmittedDispatch, HookFlipLifecycle};
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::hook_receipt_ack::HubReceiptAck;
-use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
 /// Everything the composition reads, supplied by the caller. No field has a default.
@@ -250,7 +249,7 @@ pub(crate) async fn hook_extensions_for_backend(
     extensions.insert(Door::new(Arc::clone(&admission)));
     // Serve published the slot when hooks resolve Native; the gateway answers through it.
     if let Some(gateway) = extensions.get::<GatewaySlot>() {
-        gateway.fill(Arc::clone(&passes.gateway) as Arc<dyn PreDispatch>);
+        passes.bind_gateway(&gateway);
     }
     extensions.insert(RulePass {
         driver: Arc::clone(&passes.hook.driver),

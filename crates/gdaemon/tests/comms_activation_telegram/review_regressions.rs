@@ -17,9 +17,10 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::WAIT;
-use super::fixtures::{Adapter, CALLBACK_CHAT, CALLBACK_MESSAGE, ConfigWriter, Rig, channel};
-
-const WEBHOOK_SECRET: &str = "fixture-review-webhook-secret";
+use super::fixtures::{
+    Adapter, CALLBACK_CHAT, CALLBACK_MESSAGE, ConfigWriter, REVIEW_WEBHOOK_REFERENCE,
+    REVIEW_WEBHOOK_VALUE, Rig, channel,
+};
 
 #[derive(Clone, Default)]
 pub(super) struct HttpLedger(
@@ -99,7 +100,7 @@ impl NativeTelegram {
         channel
             .config_json
             .insert("bot_token".into(), json!("4215:callback-loopback"));
-        channel.webhook_secret = Some(WEBHOOK_SECRET.into());
+        channel.webhook_secret = Some(REVIEW_WEBHOOK_REFERENCE.into());
         rig.seed_channel(&channel).await?;
         timeout(WAIT, rig.activation.runtime().activate(&channel)).await??;
         Ok(Self {
@@ -116,7 +117,7 @@ impl NativeTelegram {
             let payload = serde_json::to_vec(&update)?;
             let headers = [(
                 "x-telegram-bot-api-secret-token".into(),
-                WEBHOOK_SECRET.into(),
+                REVIEW_WEBHOOK_VALUE.into(),
             )];
             timeout(
                 WAIT,

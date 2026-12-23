@@ -1,7 +1,10 @@
 //! Where completion records a gateway step completion: only when the after phase answered
 //! before the reply was prepared.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use gobby_core::admission::Caller;
@@ -10,8 +13,10 @@ use gobby_ingress::pending_tool_context::{ContextScope, PendingToolContexts};
 use gobby_workflows::event::SessionSource;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
+use super::native_after::{AfterOrigin, NativeAfter};
 use super::*;
 use crate::lifecycle::worker_exchange::{ExchangeDriver, Retire};
 use crate::lifecycle::worker_handshake::{ChannelError, WorkerSession};
@@ -76,7 +81,12 @@ fn provider_data() -> Map<String, Value> {
 
 /// Completes one enforced call whose after phase answers `delay` after it starts, with a
 /// request budget when `budget` is set. Answers how many after phases reached the worker.
-async fn complete(store: &Arc<PendingToolContexts>, delay: Duration, budget: bool) -> usize {
+async fn complete(
+    store: &Arc<PendingToolContexts>,
+    delay: Duration,
+    started_at: Option<Instant>,
+    native_after: Option<ArmedNativeAfter>,
+) -> usize {
     let (requests, mut seen) = mpsc::unbounded_channel();
     let (retire, _retired) = mpsc::unbounded_channel::<Retire>();
     let session = WorkerSession::new(7).expect("a nonzero generation");
@@ -94,9 +104,9 @@ async fn complete(store: &Arc<PendingToolContexts>, delay: Duration, budget: boo
     let completion = Completion::new(WorkerHandle::new(worker), Arc::new(pool));
 
     let mut context = CallContext::new(SESSION, Some(PROJECT.to_owned()));
-    if budget {
-        let started = RequestBudget::new(CALL_ID, tokio::time::Instant::now(), true, "f", "t")
-            .expect("an ordinary budget");
+    if let Some(started_at) = started_at {
+        let started =
+            RequestBudget::new(CALL_ID, started_at, true, "f", "t").expect("an ordinary budget");
         context.request_budget = Some(Arc::new(started));
     }
     context.offer_direct_completion(DirectCompletionTarget::new(
@@ -133,6 +143,7 @@ async fn complete(store: &Arc<PendingToolContexts>, delay: Duration, budget: boo
             intent: None,
             result: json!({"ok": true}),
             form: ResultForm::Plain,
+            native_after,
         })
         .await;
     assert_eq!(result, json!({"ok": true}), "the result stands");
@@ -148,7 +159,7 @@ async fn complete(store: &Arc<PendingToolContexts>, delay: Duration, budget: boo
 #[tokio::test(start_paused = true)]
 async fn a_completion_before_the_reply_marks_the_call() {
     let store = Arc::new(PendingToolContexts::default());
-    assert_eq!(complete(&store, Duration::ZERO, false).await, 1);
+    assert_eq!(complete(&store, Duration::ZERO, None, None).await, 1);
     assert!(
         store.consume_direct_completion(scope(), &provider_data()),
         "the provider after-tool is the duplicate"
@@ -161,12 +172,18 @@ async fn a_completion_before_the_reply_marks_the_call() {
 #[tokio::test(start_paused = true)]
 async fn a_completion_after_the_reply_is_prepared_marks_nothing() {
     let store = Arc::new(PendingToolContexts::default());
-    assert_eq!(complete(&store, Duration::from_secs(26), true).await, 1);
+    assert_eq!(
+        complete(&store, Duration::from_secs(26), Some(Instant::now()), None).await,
+        1
+    );
     assert!(
         !store.consume_direct_completion(scope(), &provider_data()),
         "no mark follows a reply that left first"
     );
-    assert_eq!(complete(&store, Duration::from_secs(26), true).await, 1);
+    assert_eq!(
+        complete(&store, Duration::from_secs(26), Some(Instant::now()), None).await,
+        1
+    );
     assert!(!store.consume_direct_completion(scope(), &provider_data()));
 }
 
@@ -175,6 +192,59 @@ async fn a_completion_after_the_reply_is_prepared_marks_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_budgeted_completion_that_answers_in_time_marks_the_call() {
     let store = Arc::new(PendingToolContexts::default());
-    assert_eq!(complete(&store, Duration::from_secs(1), true).await, 1);
+    assert_eq!(
+        complete(&store, Duration::from_secs(1), Some(Instant::now()), None).await,
+        1
+    );
     assert!(store.consume_direct_completion(scope(), &provider_data()));
+}
+
+#[derive(Default)]
+struct FailingNativeAfter(AtomicUsize);
+
+impl NativeAfter for FailingNativeAfter {
+    fn authorize<'a>(
+        &'a self,
+        _scope: &'a AuthorizedScope,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<AfterOrigin, NativeAfterFailure>> {
+        unreachable!("the fixture dispatch is already armed")
+    }
+
+    fn evaluate<'a>(
+        &'a self,
+        _origin: AfterOrigin,
+        _input: &'a CompletionInput<'_>,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<NativeAfterOutcome, NativeAfterFailure>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Err(NativeAfterFailure::Evaluation) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_after_deadline_or_error_keeps_the_result_without_a_worker_or_mark() {
+    let store = Arc::new(PendingToolContexts::default());
+    for (started_at, evaluations) in [
+        (Instant::now() - Duration::from_secs(31), 0),
+        (Instant::now(), 1),
+    ] {
+        let driver = Arc::new(FailingNativeAfter::default());
+        let scope = scope();
+        let armed = ArmedNativeAfter::fixture(
+            driver.clone(),
+            AfterOrigin {
+                session: scope.session,
+                project: scope.project,
+                machine: scope.machine,
+                created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            },
+        );
+        assert_eq!(
+            complete(&store, Duration::ZERO, Some(started_at), Some(armed)).await,
+            0
+        );
+        assert_eq!(driver.0.load(Ordering::Relaxed), evaluations);
+        assert_eq!(store.direct_completion_count(scope), 0);
+    }
 }

@@ -54,6 +54,7 @@ const EFFECTS: &str = "_gobby_staged_effects";
 fn handles(hub: &Hub) -> Result<LaneHandles> {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Ok(LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
         user_home: hub.home.clone(),

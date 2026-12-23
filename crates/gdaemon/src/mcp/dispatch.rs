@@ -490,6 +490,14 @@ fn installed_scope_refuses_owner_drift_after_evaluation() {
 /// The hook point after a native dispatch: called once per dispatched call with the call
 /// as dispatched and the tool's raw result, before that result is shaped for the client.
 pub trait PostDispatch: Send + Sync {
+    /// Verify the native completion authority before entering the handler.
+    fn arm_native<'a>(
+        &'a self,
+        _finish: &'a super::completion::Finish<'_>,
+    ) -> BoxFut<'a, Result<Option<super::completion::native_after::ArmedNativeAfter>, Value>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Observes one dispatched call and its result.
     fn after<'a>(
         &'a self,
