@@ -20,8 +20,11 @@
 
 use std::sync::Arc;
 
+use gobby_core::config::plan_file_limit;
+use gobby_core::family::ConfigEpoch;
 use gobby_core::mcp::{ToolDefinition, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::Pool;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{Fragment, HubConnector, OPS_DESCRIPTION, OPS_SERVER, Slot, recorded, tool};
@@ -34,13 +37,19 @@ const VALIDATE_PLAN_FILE_BRIEF: &str =
 const VALIDATE_PLAN_FILE_SCHEMA: &str = r#"{"type":"object","properties":{"plan_file":{"type":"string","description":"Plan file path"}},"required":["plan_file"]}"#;
 
 /// The tool at its listing place, after the expansion tools Python registers before it.
-pub(super) fn fragment(pool: Arc<Pool>, current_machine: Uuid, connect: HubConnector) -> Fragment {
+pub(super) fn fragment(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    connect: HubConnector,
+    config: watch::Receiver<ConfigEpoch>,
+) -> Fragment {
     Fragment {
         slot: Slot::OpsExpansion,
         family: Box::new(PlanFile {
             pool,
             current_machine,
             connect,
+            config,
         }),
     }
 }
@@ -49,6 +58,7 @@ struct PlanFile {
     pool: Arc<Pool>,
     current_machine: Uuid,
     connect: HubConnector,
+    config: watch::Receiver<ConfigEpoch>,
 }
 
 impl ToolFamily for PlanFile {
@@ -61,13 +71,24 @@ impl PlanFile {
     fn tool(&self) -> ToolDefinition {
         let machine = self.current_machine;
         let connect = Arc::clone(&self.connect);
+        let config = self.config.clone();
         tool::<ValidatePlanFile, _, _>(
             &self.pool,
             "validate_plan_file",
             VALIDATE_PLAN_FILE_DESCRIPTION,
             VALIDATE_PLAN_FILE_BRIEF,
             move |pool, context, arguments| {
-                validate_plan_file(pool, machine, Arc::clone(&connect), context, arguments)
+                let max_bytes = plan_file_limit::effective(
+                    config.borrow().active_values.get(plan_file_limit::KEY),
+                );
+                validate_plan_file(
+                    pool,
+                    machine,
+                    Arc::clone(&connect),
+                    context,
+                    arguments,
+                    max_bytes,
+                )
             },
         )
     }
@@ -81,6 +102,7 @@ async fn validate_plan_file(
     _connect: HubConnector,
     _context: gobby_core::mcp::ToolContext,
     _arguments: super::Arguments<ValidatePlanFile>,
+    _max_bytes: u64,
 ) -> Result<serde_json::Value, gobby_core::mcp::ToolError> {
     Ok(serde_json::json!({
         "success": false,
@@ -193,6 +215,7 @@ mod checkout_read {
         connect: HubConnector,
         context: ToolContext,
         arguments: Arguments<ValidatePlanFile>,
+        max_bytes: u64,
     ) -> Result<Value, ToolError> {
         let Some((project, session)) = caller(&context) else {
             return Ok(CheckoutRefusal::Unresolved(NO_VERIFIED_PROJECT.to_owned()).answer());
@@ -216,6 +239,7 @@ mod checkout_read {
             project: project.to_owned(),
             root,
             plan_file: PathBuf::from(arguments.str("plan_file").unwrap_or_default()),
+            max_bytes,
         };
         // The file, Git and code-index reads block, so the whole validation runs off the runtime;
         // the completion lookup is driven back on it.
@@ -236,6 +260,7 @@ mod checkout_read {
         root: PathBuf,
         /// Relative to `root`, or absolute.
         plan_file: PathBuf,
+        max_bytes: u64,
     }
 
     impl Validation {
@@ -243,21 +268,20 @@ mod checkout_read {
             let root = self.root.as_path();
             // Python's `Path(root) / plan_file`: an absolute plan path is kept as given.
             let plan_path = root.join(&self.plan_file);
-            let bytes = match read_plan_file(root, &self.plan_file) {
-                Ok(bytes) => bytes,
+            let read = match read_plan_file(root, &self.plan_file, self.max_bytes) {
+                Ok(read) => read,
                 Err(outcome) => return plan_answer(&plan_path, &outcome),
             };
-            let roots = LandingRoots {
-                shared: root,
-                validated: root,
-            };
+            let roots = read
+                .checkout
+                .and_then(|checkout| LandingRoots::verify(root, checkout));
             let ready = match self.handle.block_on(validate_plan_through_completion(
                 &self.pool,
                 self.project_id,
                 &plan_path,
-                &bytes,
+                &read.bytes,
                 None,
-                Some(roots),
+                roots,
             )) {
                 PlanCompletionOutcome::Ready(ready) => ready,
                 PlanCompletionOutcome::Structural(errors) => {

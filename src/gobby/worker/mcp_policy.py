@@ -496,6 +496,9 @@ async def run_after(ctx: PolicyContext, req: Mapping[str, object]) -> dict[str, 
         except Exception as exc:
             logger.exception("mcp_tool_policy after pass failed; the result is kept")
             reply["after_error"] = f"after-tool workflow failed ({type(exc).__name__})"
+        reply["direct_completion"] = (
+            event is not None and event.metadata.get("_mcp_proxy_direct_completion") is True
+        )
         sv_mgr = _tracking_variable_manager(service)
         if sv_mgr is not None:
             try:

@@ -5,6 +5,7 @@
 //! 130-141), capped by `_count_violation_lines` (:237-265), and is zero otherwise.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -19,12 +20,14 @@ fn home() -> TestResult<(TempDir, PathBuf)> {
     let home = TempDir::new()?;
     let retention = home.path().join("logs").join("sandbox-violations");
     fs::create_dir_all(&retention)?;
+    #[cfg(unix)]
     fs::set_permissions(&retention, fs::Permissions::from_mode(0o700))?;
     Ok((home, retention))
 }
 
 fn write_log(path: &Path, body: &str) -> TestResult {
     fs::write(path, body)?;
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
@@ -83,6 +86,7 @@ fn retained_log_below_retention_root_counts() -> TestResult {
     let (home, retention) = home()?;
     let nested = retention.join("nested");
     fs::create_dir(&nested)?;
+    #[cfg(unix)]
     fs::set_permissions(&nested, fs::Permissions::from_mode(0o700))?;
     let log = nested.join("run-d.jsonl");
     write_log(&log, "{}\n{}\n")?;
@@ -113,6 +117,7 @@ fn retained_log_outside_retention_root_counts_zero() -> TestResult {
 }
 
 /// Born passing: a symlinked path counts zero.
+#[cfg(unix)]
 #[test]
 fn symlinked_retained_log_counts_zero() -> TestResult {
     let (home, retention) = home()?;

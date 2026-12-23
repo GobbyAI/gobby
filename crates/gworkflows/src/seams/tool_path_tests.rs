@@ -5,7 +5,6 @@ use super::{
     CheckoutFacts, CheckoutReads, LocalCheckout, NodeReply, NodeRequest, PathFact, PathKind,
 };
 use gobby_core::hook_ledger::EpochScope;
-use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -115,6 +114,8 @@ fn node_is_dir_requires_a_directory_fact() {
 #[cfg(unix)]
 #[test]
 fn local_tool_path_and_is_dir_read_the_hub_disk() -> std::io::Result<()> {
+    use std::fs;
+
     let temp = tempfile::tempdir()?;
     let root = fs::canonicalize(temp.path())?;
     let directory = root.join("dir");
