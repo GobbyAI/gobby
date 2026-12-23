@@ -258,3 +258,7 @@ async fn an_answer_that_is_not_a_typed_decision_fails_closed() {
         assert_generic_failure(evaluate(&attached(&rig)).await, case);
     }
 }
+
+#[cfg(unix)]
+#[path = "tests/production_binding.rs"]
+mod production_binding;

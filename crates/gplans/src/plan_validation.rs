@@ -165,7 +165,7 @@ pub async fn validate_plan_through_completion<'a>(
     path: &'a Path,
     bytes: &'a [u8],
     plan_id_override: Option<&'a str>,
-    roots: Option<LandingRoots<'_>>,
+    roots: Option<LandingRoots>,
 ) -> PlanCompletionOutcome<'a> {
     let structure = match validate_implementation_structure(path, bytes, plan_id_override) {
         Ok(structure) => structure,
