@@ -16,6 +16,7 @@ use crate::{
     handoff_state::{FOUND_WORK_GATE, found_work_gate_is_armed},
     model::isoformat,
     mutate::delete_row_in,
+    register::past_revival_horizon,
     store::SELECT_SESSIONS,
 };
 
@@ -132,6 +133,9 @@ impl HookRows<'_> {
                         if row.session_type == "terminal" && status.is_some_and(|status|
                             TERMINAL_OWNER_STATUSES.contains(&status) || status == "expired") =>
                     {
+                        if past_revival_horizon(&row, Utc::now()) {
+                            return Ok(CompactRefresh::Unreconciled);
+                        }
                         let Some(found) = compact_ghosts(tx, target.scope, &row).await? else {
                             return Ok(CompactRefresh::Conflict);
                         };
