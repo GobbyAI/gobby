@@ -73,7 +73,7 @@ impl ShellWriteLedger for LaneShellLedger {
             .filter(|ledger| claims.contains(&ledger.task))
             .flat_map(|ledger| ledger.hashes.keys().cloned())
             .collect();
-        let mut current = fingerprints(checkout.root, recorded).await?;
+        let mut current = fingerprints(checkout.root, recorded, None).await?;
         Ok(newest_owners(&ledgers, &current)
             .into_iter()
             .filter(|(_, task)| claims.contains(task))
@@ -108,7 +108,7 @@ impl ShellWriteLedger for LaneShellLedger {
             session_id: checkout.session,
         })
         .await?;
-        let digests = fingerprints(checkout.root, edits.paths.clone()).await?;
+        let digests = fingerprints(checkout.root, edits.paths.clone(), edits.cutoff).await?;
         record_settled_edits(
             txn,
             SettledEdits {
@@ -120,6 +120,7 @@ impl ShellWriteLedger for LaneShellLedger {
                 started_at: edits.task_started_at,
                 edited_at: edits.edited_at,
                 claim: edits.claim,
+                cutoff: edits.cutoff,
             },
         )
         .await
@@ -137,38 +138,50 @@ fn root(checkout: ShellCheckout<'_>) -> anyhow::Result<&str> {
 async fn fingerprints(
     root: &Path,
     paths: BTreeSet<String>,
+    cutoff: Option<std::time::Instant>,
 ) -> anyhow::Result<BTreeMap<String, Option<String>>> {
     let root = root.to_path_buf();
-    Ok(tokio::task::spawn_blocking(move || held_fingerprints(root, paths)).await?)
+    tokio::task::spawn_blocking(move || held_fingerprints(root, paths, cutoff)).await?
 }
 
 #[cfg(unix)]
-fn held_fingerprints(root: PathBuf, paths: BTreeSet<String>) -> BTreeMap<String, Option<String>> {
+fn held_fingerprints(
+    root: PathBuf,
+    paths: BTreeSet<String>,
+    cutoff: Option<std::time::Instant>,
+) -> anyhow::Result<BTreeMap<String, Option<String>>> {
     use gobby_core::held_directory;
 
-    use crate::hook_handlers::shell_receipts::held_fingerprint;
+    use crate::hook_handlers::shell_receipts::{check_settlement_cutoff, held_fingerprint};
 
+    check_settlement_cutoff(cutoff)?;
     let Ok(held) = held_directory::open(&root) else {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     };
     if root.canonicalize().ok().as_ref() != Some(&root)
         || !held_directory::still_names(&root, &held)
     {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     }
     let held = std::os::fd::OwnedFd::from(held);
-    paths
-        .into_iter()
-        .filter_map(|path| {
-            let digest = held_fingerprint(&held, &path)?;
-            Some((path, digest))
-        })
-        .collect()
+    let mut digests = BTreeMap::new();
+    for path in paths {
+        check_settlement_cutoff(cutoff)?;
+        if let Some(digest) = held_fingerprint(&held, &path) {
+            digests.insert(path, digest);
+        }
+    }
+    Ok(digests)
 }
 
 #[cfg(not(unix))]
-fn held_fingerprints(_root: PathBuf, _paths: BTreeSet<String>) -> BTreeMap<String, Option<String>> {
-    BTreeMap::new()
+fn held_fingerprints(
+    _root: PathBuf,
+    _paths: BTreeSet<String>,
+    cutoff: Option<std::time::Instant>,
+) -> anyhow::Result<BTreeMap<String, Option<String>>> {
+    crate::hook_handlers::shell_receipts::check_settlement_cutoff(cutoff)?;
+    Ok(BTreeMap::new())
 }
 
 /// Handoffs are scheduled through `worker_handoff`.

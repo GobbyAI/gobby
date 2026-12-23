@@ -177,6 +177,7 @@ impl Fixture {
                             task_started_at,
                             edited_at,
                             claim: true,
+                            cutoff: None,
                         },
                     )
                     .await

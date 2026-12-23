@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use gobby_core::git_child::GitExit;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::{BoundedScope, LockTarget, Pool, Transaction};
+use gobby_core::postgres_pool::{BoundedScope, LockTarget, Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{SessionVariableMutation, SessionVariableTransfer, mutate_in};
 use gobby_sessions::variables::full_layered_variables;
 use gobby_workflows::engine::FactReads;
@@ -31,6 +31,71 @@ mod claim;
 mod ledger;
 #[cfg(test)]
 pub(crate) mod pause;
+
+#[cfg(test)]
+pub(crate) mod claim_retry_probe {
+    use std::{
+        cell::Cell,
+        future::Future,
+        time::{Duration, Instant},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Progress {
+        Entry,
+        Selected,
+        LastWindow,
+    }
+
+    struct Probe {
+        cutoff: Instant,
+        progress: Cell<Progress>,
+    }
+
+    tokio::task_local! {
+        static PROBE: Probe;
+    }
+
+    pub(crate) async fn observe<T>(
+        cutoff: Instant,
+        work: impl Future<Output = T>,
+    ) -> (T, Progress) {
+        let probe = Probe {
+            cutoff,
+            progress: Cell::new(Progress::Entry),
+        };
+        PROBE
+            .scope(probe, async {
+                let outcome = work.await;
+                (outcome, PROBE.with(|probe| probe.progress.get()))
+            })
+            .await
+    }
+
+    pub(super) fn now() -> Instant {
+        PROBE
+            .try_with(|probe| {
+                let remaining = match probe.progress.get() {
+                    Progress::Entry => Duration::from_millis(238),
+                    Progress::Selected | Progress::LastWindow => Duration::from_millis(1),
+                };
+                probe.cutoff - remaining
+            })
+            .unwrap_or_else(|_| Instant::now())
+    }
+
+    pub(super) fn selected() {
+        let _ = PROBE.try_with(|probe| probe.progress.set(Progress::Selected));
+    }
+
+    pub(super) fn last_window() {
+        let _ = PROBE.try_with(|probe| {
+            if probe.progress.get() == Progress::Selected {
+                probe.progress.set(Progress::LastWindow);
+            }
+        });
+    }
+}
 
 const SEQUENCER_REFUSAL: &str = "Sequencer recovery outside the seat's own checkout is blocked.";
 const GIT_BUDGET: Duration = Duration::from_secs(3);
@@ -606,6 +671,7 @@ pub(crate) struct SettledEdits<'a> {
     pub(crate) digests: &'a BTreeMap<String, Option<String>>,
     pub(crate) started_at: Option<f64>,
     pub(crate) edited_at: f64,
+    pub(crate) cutoff: Option<Instant>,
     /// False for the rerun of a settlement whose claim budget ran out: the edits are then
     /// recorded unclaimed, with no task row read and the session's flag left as it is.
     pub(crate) claim: bool,
@@ -630,12 +696,21 @@ pub(crate) async fn record_settled_edits(
         .started_at
         .filter(|_| edits.claim)
         .and_then(|time| ledger::checkout_task(&variables, root, time));
-    let until = Instant::now() + CLAIM_BUDGET;
-    // The transaction has no deadline of its own, so the budget bounds the scope.
+    #[cfg(not(test))]
+    let claim_cap = Instant::now() + CLAIM_BUDGET;
+    #[cfg(test)]
+    let claim_cap = claim_retry_probe::now() + CLAIM_BUDGET;
+    let (until, limit) = match edits.cutoff {
+        Some(cutoff) if cutoff <= claim_cap => (cutoff, ClaimLimit::ShellDelivery),
+        _ => (claim_cap, ClaimLimit::ClaimBudget),
+    };
     let task = tx
         .bounded_scope(until.into(), async |claims| -> anyhow::Result<_> {
             Ok(match selected {
-                Some(task) if hold_claim(claims, session, project, task, until, true).await? => {
+                Some(task)
+                    if hold_claim_with_limit(claims, session, project, task, until, limit)
+                        .await? =>
+                {
                     Some(task)
                 }
                 _ => None,
@@ -705,6 +780,29 @@ async fn claim_is_current(
         .is_some())
 }
 
+#[derive(Clone, Copy)]
+enum ClaimLimit {
+    ClaimBudget,
+    DirectDelivery,
+    ShellDelivery,
+}
+
+async fn hold_claim(
+    claims: &BoundedScope<'_, '_>,
+    session: Uuid,
+    project: Uuid,
+    task: &str,
+    until: Instant,
+    owned: bool,
+) -> anyhow::Result<bool> {
+    let limit = if owned {
+        ClaimLimit::ClaimBudget
+    } else {
+        ClaimLimit::DirectDelivery
+    };
+    hold_claim_with_limit(claims, session, project, task, until, limit).await
+}
+
 /// Whether `session` claims `task`, its row then locked until `tx` ends. False when the claim is
 /// gone, or when `until` is spent between tries, for example while another writer holds the row.
 /// A try that `until` ends fails, so `tx` rolls back: with [`ClaimSpent`] when `owned` says
@@ -714,20 +812,23 @@ async fn claim_is_current(
 /// session-variable lock that the caller holds, so a wait could deadlock. Each try must see
 /// what has committed since the last, so `tx` must be READ COMMITTED. At a stricter level the
 /// claim is refused or the transaction fails.
-async fn hold_claim(
+async fn hold_claim_with_limit(
     claims: &BoundedScope<'_, '_>,
     session: Uuid,
     project: Uuid,
     task: &str,
     until: Instant,
-    owned: bool,
+    limit: ClaimLimit,
 ) -> anyhow::Result<bool> {
     let Ok(id) = Uuid::parse_str(task) else {
         return Ok(false);
     };
     let hold = format!("{CLAIM} FOR SHARE SKIP LOCKED");
+    #[cfg(not(test))]
     let spent = || until.saturating_duration_since(Instant::now()) < CLAIM_RETRY;
-    let fails = |error| claim::claim_error(error, owned);
+    #[cfg(test)]
+    let spent = || until.saturating_duration_since(claim_retry_probe::now()) < CLAIM_RETRY;
+    let fails = |error| claim::claim_error(error, matches!(limit, ClaimLimit::ClaimBudget));
     while !spent() {
         if claims
             .query_opt(&hold, &[&id, &project, &session])
@@ -748,10 +849,18 @@ async fn hold_claim(
         {
             return Ok(false);
         }
+        #[cfg(test)]
+        claim_retry_probe::selected();
         if spent() {
             break;
         }
         tokio::time::sleep(CLAIM_RETRY).await;
+    }
+    #[cfg(test)]
+    claim_retry_probe::last_window();
+    if matches!(limit, ClaimLimit::ShellDelivery) {
+        // The selected task may still be claimed. An exhausted delivery cannot downgrade it.
+        return Err(TransactionError::DeadlinePassed.into());
     }
     tracing::warn!(session_id = %session, task_id = %id, "no time left to hold the claimed task row; recording the edit as unclaimed");
     Ok(false)

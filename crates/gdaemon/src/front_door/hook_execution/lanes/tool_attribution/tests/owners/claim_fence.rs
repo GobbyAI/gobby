@@ -250,6 +250,7 @@ async fn a_credited_settlement_holds_only_its_task_row_until_commit() -> anyhow:
                         task_started_at: Some(120.0),
                         edited_at: 150.0,
                         claim: true,
+                        cutoff: None,
                     },
                 )
                 .await?;
