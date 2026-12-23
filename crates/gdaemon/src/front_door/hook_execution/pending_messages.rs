@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use gobby_agents::messaging::Message;
 use gobby_agents::messaging::mailbox::read_pending;
-use gobby_core::config::runtime_contract::exact_key_default;
+use gobby_core::config::exact_key_default;
 use gobby_core::family::FamilyContext;
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::postgres_pool::Pool;
