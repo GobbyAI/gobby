@@ -170,6 +170,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
     });
     let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
     extensions.insert(LaneHandles {
+        comms_mirror_read: None,
         hub,
         ..fixture_handles(Arc::clone(&pool), publisher)
     });
