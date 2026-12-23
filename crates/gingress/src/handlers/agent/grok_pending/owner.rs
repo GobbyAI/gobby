@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::paging::{
-    PreparedFlush, component_parts, enqueue_within_caps, page_origin, prepare_flush,
+    BRIEFING_MAX_COMPONENTS, PreparedFlush, component_parts, enqueue_within_caps, page_origin,
+    prepare_flush,
 };
 use super::state::{
     BRIEFING_VARIABLE, DELIVERY_VARIABLE, PendingState, QueueCodecError, TURN_CONTEXT_VARIABLE,
@@ -25,6 +26,15 @@ const JUST_MATERIALIZED: &str = "_session_just_materialized";
 const STAGED_EFFECTS: &str = "_gobby_staged_effects";
 const PLAN_MODE: &str = "plan_mode";
 const PLAN_DELIVERED: &str = "plan_skill_directive_delivered";
+const MAILBOX_PREFIX: &str = "p2p:";
+
+pub fn mailbox_component_id(message: &str) -> String {
+    format!("{MAILBOX_PREFIX}{message}")
+}
+
+pub(crate) fn is_mailbox_component(id: &str) -> bool {
+    id.starts_with(MAILBOX_PREFIX)
+}
 const RESPONSE_KEYS: &[&str] = &[
     BRIEFING_VARIABLE,
     TURN_CONTEXT_VARIABLE,
@@ -41,6 +51,80 @@ pub struct GrokPendingOwner<'a> {
 impl<'a> GrokPendingOwner<'a> {
     pub fn new(pool: &'a Pool) -> Self {
         Self { pool }
+    }
+
+    /// Stash mailbox references in the existing briefing, without advancing delivery.
+    pub async fn enqueue_mailbox(
+        &self,
+        session: Uuid,
+        components: Vec<PendingComponent>,
+        open: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Vec<PendingComponent>, PendingContextError> {
+        self.pool
+            .transaction(None, async |tx| {
+                mutate_in(tx, session, RESPONSE_KEYS, false, |variables| {
+                    let queued = || {
+                        if !open() {
+                            return Ok((Vec::new(), false));
+                        }
+                        let mut state =
+                            PendingState::from_variables(variables).map_err(codec_error)?;
+                        let before = state.briefing.pending().len();
+                        for component in &components {
+                            if state.briefing.pending().len() >= BRIEFING_MAX_COMPONENTS {
+                                break;
+                            }
+                            let already_queued = state
+                                .briefing
+                                .pending()
+                                .iter()
+                                .chain(
+                                    state
+                                        .delivery
+                                        .iter()
+                                        .flat_map(|delivery| delivery.components.pending()),
+                                )
+                                .any(|item| {
+                                    item.id == component.id
+                                        || item
+                                            .message_ids
+                                            .iter()
+                                            .any(|id| component.message_ids.contains(id))
+                                });
+                            if !already_queued {
+                                state.briefing.enqueue(component.clone());
+                            }
+                        }
+                        let changed = state.briefing.pending().len() != before;
+                        if changed {
+                            state.write_variables(variables).map_err(codec_error)?;
+                        }
+                        let selected = if state.delivery.is_some() {
+                            Vec::new()
+                        } else {
+                            components
+                                .into_iter()
+                                .filter_map(|component| {
+                                    state
+                                        .briefing
+                                        .pending()
+                                        .iter()
+                                        .find(|item| item.id == component.id)
+                                        .cloned()
+                                })
+                                .collect()
+                        };
+                        Ok((selected, changed))
+                    };
+                    match queued() {
+                        Ok((selected, changed)) => (Ok(selected), changed),
+                        Err(error) => (Err(error), false),
+                    }
+                })
+                .await
+            })
+            .await
+            .map_err(|_| storage_error("mailbox briefing transaction failed"))?
     }
 
     async fn respond(
@@ -191,7 +275,11 @@ fn prepare_response(
             || (stop && (denied || !state.briefing.pending().is_empty()));
     if can_deliver && delivery_id(event).is_some() {
         let prepared = prepare_flush(&state).map_err(|_| PendingContextError::QueueUnavailable)?;
-        if let Some(prepared) = prepared {
+        if let Some(mut prepared) = prepared {
+            // Mailbox receipts require a live reservation and full wire visibility.
+            prepared
+                .represented
+                .retain(|component| !is_mailbox_component(&component.id));
             apply_prepared(response, prepared, session)?;
             changed = true;
         }

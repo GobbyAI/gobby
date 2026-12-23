@@ -72,6 +72,21 @@ class HookTimeoutConfig(BaseModel):
             "use additional_context_limit."
         ),
     )
+    pending_message_context_budget: int = Field(
+        default=6_500,
+        gt=0,
+        description="Maximum characters of pending inter-session messages in a Native hook answer.",
+    )
+    pending_message_inline_limit: int = Field(
+        default=2_000,
+        gt=0,
+        description="Maximum characters of a pending message body before a Native hook uses a reference.",
+    )
+    grok_pending_message_selection: int = Field(
+        default=16,
+        gt=0,
+        description="Maximum pending inter-session messages considered for one Native Grok briefing.",
+    )
     claude_saved_result_bytes: int = Field(
         default=16 * 1024 * 1024,
         gt=0,

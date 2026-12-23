@@ -30,11 +30,12 @@ use gobby_ingress::adapters::{AdapterKind, select};
 use gobby_ingress::cwd_marker_checkout::{CheckoutRegistrationError, CwdMarkerCheckoutPort};
 use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::Envelope;
+use gobby_ingress::handlers::agent::messages::PendingMessageReservations;
 use gobby_ingress::pipeline::ordering::HookManager;
 use gobby_ingress::pipeline::receipt::{ReceiptPreparation, UnboundReceiptPreparation};
 use gobby_ingress::project::ProjectError;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
-use gobby_sessions::hook_rows::HookRows;
+use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
@@ -57,6 +58,7 @@ mod binding_reads;
 pub mod lanes;
 mod lifecycle_route;
 mod origin;
+mod pending_messages;
 pub(crate) mod replay;
 mod replay_evidence;
 mod session_claim;
@@ -194,6 +196,7 @@ pub fn project_error(error: &ProjectError) -> AdapterExecutionError {
 pub struct HookExecution {
     context: FamilyContext,
     door: OnceLock<DoorLanes>,
+    mailbox_reservations: PendingMessageReservations,
 }
 
 /// What every delivery of one door shares: the lanes, and the manager that remembers a held
@@ -208,6 +211,7 @@ impl HookExecution {
         Self {
             context,
             door: OnceLock::new(),
+            mailbox_reservations: PendingMessageReservations::default(),
         }
     }
 
@@ -489,9 +493,67 @@ impl HookExecution {
         // A stale prompt leaves the queued context for the next admitted turn.
         let carrier =
             receipt_owner.filter(|_| !skipped_begin && delivery_id.is_some() && store.is_some());
-        let rendered = adapter
-            .render_decision(decision, carrier.map(|id| (id, &*pool)))
-            .await?;
+        let recipient = carrier.zip(row.as_ref()).filter(|(session, row)| {
+            !replayed
+                && mode == SweepMode::Live
+                && *session == row.id
+                && (verified_agent.as_ref().is_some_and(|agent| {
+                    Uuid::parse_str(&agent.machine_id).ok() == Some(row.machine_id)
+                        && Uuid::parse_str(&agent.project_id).ok() == Some(row.project_id)
+                        && (Uuid::parse_str(&agent.session_id).ok() == Some(row.id)
+                            || (proven_session_id
+                                && header.as_deref().and_then(|id| Uuid::parse_str(id).ok())
+                                    == Some(row.id)))
+                }) || proven.as_ref().is_some_and(|claim| claim.matches_row(row)))
+        });
+        let mut mail = if let Some((recipient, _)) = recipient {
+            pending_messages::Delivery::prepare(
+                &self.context,
+                &pool,
+                &self.mailbox_reservations,
+                &lanes::HubSessionRefs {
+                    pool: Arc::clone(&pool),
+                },
+                hub,
+                recipient,
+                &event,
+            )
+            .await
+        } else {
+            None
+        };
+        let carrier_pool = carrier.map(|id| (id, &*pool));
+        let enriched = if let Some(mail) = &mail {
+            let mut with_mail = decision.clone();
+            mail.add_to(&mut with_mail);
+            match adapter.render_decision(with_mail, carrier_pool).await {
+                Ok(rendered)
+                    if rendered.context_shown
+                        && mail.appeared_in(&rendered.response)
+                        && pending_messages::open(&self.context)
+                        && mail.pin() =>
+                {
+                    Some(rendered)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let rendered = match enriched {
+            Some(rendered) => {
+                if let Some(mail) = &mail {
+                    staged_effects = staged_effects.merge(&mail.effects());
+                }
+                rendered
+            }
+            None => {
+                mail = None;
+                adapter
+                    .render_decision(decision.clone(), carrier_pool)
+                    .await?
+            }
+        };
         staged_effects = rendered.carried(staged_effects);
         let mut response = rendered.response;
         // hooks.py:282-284: only a forced continuation spends its execution's budget.
@@ -511,7 +573,31 @@ impl HookExecution {
             &UnboundReceiptPreparation as &dyn ReceiptPreparation,
             |store| store.0.as_ref(),
         );
-        let receipt = replay::prepare_receipt(port, request, mutation_scope).await?;
+        let (receipt, shown_mail) = match (request, recipient, mail.is_some()) {
+            (Some(request), Some((session, row)), true) => {
+                let binding = (
+                    session,
+                    HookMutationScope {
+                        machine_id: row.machine_id,
+                        project_id: row.project_id,
+                    },
+                );
+                port.prepare_mailbox(request, binding, &|| pending_messages::open(&self.context))
+                    .await
+                    .unwrap_or((None, false))
+            }
+            (request, _, _) => (
+                replay::prepare_receipt(port, request, mutation_scope).await?,
+                false,
+            ),
+        };
+        if !shown_mail && mail.is_some() {
+            mail = None;
+            response = adapter
+                .render_decision(decision, carrier_pool)
+                .await?
+                .response;
+        }
         // receipt_redelivery.py:113-148: a forced continuation stands only within a counted
         // budget. Python keeps an uncounted one; it is stripped here (recorded difference).
         let count = receipt
@@ -520,6 +606,9 @@ impl HookExecution {
         response = strip_unbudgeted_force_continue(response, count);
         // receipt_redelivery.py:113-114, :138-144: without a receipt the response stands.
         if let Some(receipt) = receipt {
+            if let Some(mail) = &mut mail {
+                mail.keep_for_receipt();
+            }
             response.insert(
                 "_gobby_delivery_receipt".to_owned(),
                 json!({

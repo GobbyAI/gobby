@@ -308,6 +308,9 @@ where
             Arc::clone(&auth),
             form,
         );
+        if let Some(admission) = &admission {
+            extensions.insert(admission.clone());
+        }
         extensions.insert(gobby_sessions::activity_pulse::ActivityPulse::default());
         extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
             home.to_owned(),

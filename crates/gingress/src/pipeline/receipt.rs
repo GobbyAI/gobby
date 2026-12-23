@@ -45,6 +45,17 @@ pub trait ReceiptPreparation: Send + Sync {
     ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
         Box::pin(async { Err(DispatchError::SeamUnavailable) })
     }
+
+    /// Stage mailbox effects under live, checked session ownership. The flag says
+    /// whether the response can expose the candidate mailbox context.
+    fn prepare_mailbox<'a>(
+        &'a self,
+        _request: ReceiptRequest<'a>,
+        _binding: (Uuid, HookMutationScope),
+        _open: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> BoxFut<'a, Result<(Option<PreparedReceipt>, bool), DispatchError>> {
+        Box::pin(async { Ok((None, false)) })
+    }
 }
 
 /// Dormant binding. The delivery remains usable without a durable receipt.

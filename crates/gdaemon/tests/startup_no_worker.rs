@@ -109,6 +109,119 @@ fn seed(client: &mut postgres::Client, skip_readiness: bool) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn ungated_native_hook_carries_mail_once_before_acknowledgement() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    use gobby_test_support::http_sender::agent;
+    use serde_json::json;
+
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let project = id("00000000-0000-0000-0000-000000000e2e");
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'mail-fixture')",
+        &[&project],
+    )?;
+    let root = FixtureRoot::new(run.url());
+    let bootstrap_file = root.bootstrap_path();
+    let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&bootstrap_file)?)?;
+    bootstrap["front_door"]["routes"]["hooks"] = json!("native");
+    std::fs::write(bootstrap_file, serde_json::to_vec(&bootstrap)?)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.path().join("service-database-url"))?
+        .write_all(run.url().as_bytes())?;
+    let checkout = root.files_home();
+    std::fs::create_dir(checkout.join(".gobby"))?;
+    std::fs::write(
+        checkout.join(".gobby/project.json"),
+        json!({"id": project, "name": "mail-fixture"}).to_string(),
+    )?;
+    let mut boot = boot(&root, "mail");
+    wait_accept(&mut boot, root.ports.http);
+    let row = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT).map_err(anyhow::Error::msg)?;
+    assert_eq!(row["done"], true);
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let seed_mail = |name, arguments: &[&str]| -> Result<Value> {
+        let output = Command::new(poll_python())
+            .arg(repo.join("tests/e2e/service_wake_seed.py"))
+            .arg(name)
+            .arg(root.path())
+            .args(arguments)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root.path())
+            .env("GOBBY_HOME", root.path())
+            .env("GOBBY_E2E_ISOLATED_HOME", root.path())
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env("PYTHONPATH", repo.join("src"))
+            .current_dir(root.path())
+            .output()?;
+        anyhow::ensure!(output.status.success(), "isolated mailbox seed failed");
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let credentials = seed_mail("credentials", &[])?;
+    let field = |key| credentials[key].as_str().expect("fixture credential field");
+    let session = field("session_id");
+    let mail = seed_mail("message", &[session])?;
+    let message = mail["message_id"].as_str().expect("fixture message id");
+    let envelope = json!({
+        "schema_version": 1,
+        "enqueued_at": "2026-11-28T00:00:00Z",
+        "critical": false,
+        "response_capability": "hook-response.v1",
+        "source": "claude",
+        "hook_type": "PreToolUse",
+        "input_data": {
+            "hook_event_name": "PreToolUse", "session_id": field("external_id"),
+            "cwd": checkout, "tool_name": "Read", "tool_input": {"file_path": checkout.join("README.md")},
+        },
+    });
+    let hook = |id: &str| -> Result<Value> {
+        let url = format!("http://127.0.0.1:{}/api/hooks/execute", root.ports.http);
+        let answer = agent()
+            .post(&url)
+            .set("Authorization", &format!("Bearer {}", field("bearer")))
+            .set("X-Gobby-Caller-Project-Id", field("project_id"))
+            .set("X-Gobby-Session-Id", session)
+            .set("X-Gobby-Agent-Run-Id", field("run_id"))
+            .set("X-Gobby-Envelope-Id", id)
+            .set("Content-Type", "application/json")
+            .send_string(&envelope.to_string())?;
+        Ok(serde_json::from_str(&answer.into_string()?)?)
+    };
+    let envelope_id = || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("current epoch");
+        format!("n-{}-{}", now.as_millis(), Uuid::new_v4())
+    };
+    let first = envelope_id();
+    let response = hook(&first)?;
+    assert!(
+        response["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .is_some_and(|text| text.contains(message))
+    );
+    assert_eq!(
+        response["_gobby_delivery_receipt"]["original_envelope_id"],
+        first
+    );
+    let repeated = hook(&envelope_id())?;
+    assert!(!repeated.to_string().contains(message));
+    assert!(repeated["_gobby_delivery_receipt"].is_null());
+    assert!(seed_mail("message-state", &[message])?["delivered_at"].is_null());
+    assert!(!root.path().join("backend-started").exists());
+    Ok(())
+}
+
 /// Python's body for a path no route claims (Starlette's default 404).
 fn not_found() -> Value {
     serde_json::json!({"detail": "Not Found"})

@@ -215,16 +215,22 @@ impl RouteTable {
                 )
             })
             .flatten();
-        if stopping_hook.is_none()
-            && let Some(refusal) = super::worker_admission::hooks_refusal(
+        if stopping_hook.is_none() {
+            let hook_admission = super::worker_admission::hooks_admission(
                 state,
                 entry.family.name(),
                 request.method(),
                 request.uri().path(),
                 request.headers(),
-            )
-        {
-            return refusal;
+            );
+            let Ok(open) = hook_admission else {
+                return state.backend_unavailable();
+            };
+            if entry.backend == RouteBackend::Native
+                && let Some(open) = open
+            {
+                request.extensions_mut().insert(open);
+            }
         }
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy

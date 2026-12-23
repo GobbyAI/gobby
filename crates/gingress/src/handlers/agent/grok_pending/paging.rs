@@ -9,7 +9,7 @@ use crate::adapters::degradation::ContextError;
 
 use super::{PendingComponent, PendingQueue, state::PendingState};
 
-const BRIEFING_MAX_COMPONENTS: usize = 64;
+pub(super) const BRIEFING_MAX_COMPONENTS: usize = 64;
 const TURN_MAX_COMPONENTS: usize = 32;
 const TURN_MAX_COMPONENT_BYTES: usize = 8_192;
 const TURN_MAX_TOTAL_BYTES: usize = 16_384;

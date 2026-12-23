@@ -180,10 +180,7 @@ impl Mailbox {
     }
 
     pub async fn pending(&self, session_id: Uuid) -> Result<Vec<Message>, DomainError> {
-        self.pool
-            .transaction(None, async |tx| pending_in(tx, session_id).await)
-            .await
-            .map_err(DomainError::internal)
+        read_pending(&self.pool, session_id).await
     }
 
     pub async fn pending_count(&self, session_id: Uuid) -> Result<u64, DomainError> {
@@ -675,6 +672,12 @@ pub(crate) async fn get_in(
 }
 
 /// Pending mailbox in send order, with ID breaking equal timestamps.
+pub async fn read_pending(pool: &Pool, session_id: Uuid) -> Result<Vec<Message>, DomainError> {
+    pool.transaction(None, async |tx| pending_in(tx, session_id).await)
+        .await
+        .map_err(DomainError::internal)
+}
+
 pub(crate) async fn pending_in(
     tx: &Transaction<'_>,
     session_id: Uuid,

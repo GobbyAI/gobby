@@ -248,7 +248,9 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         deadline: deadline.into_std(),
         admission: Box::new(AdmissionHandle::of(slot.as_ref())),
     };
-    let execution = async move { port.execute(delivery).await };
+    use crate::adapter_execution::{HTTP_OPEN_ADMISSION, OpenHookAdmission};
+    let open = parts.extensions.get::<OpenHookAdmission>().copied();
+    let execution = HTTP_OPEN_ADMISSION.scope(open, async move { port.execute(delivery).await });
     let Some((_renewal, result)) = run(&mut pending, renewal, slot, execution, deadline).await
     else {
         // The late finalizer releases a refused worker's claim.
