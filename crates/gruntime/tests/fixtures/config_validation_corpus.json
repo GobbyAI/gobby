@@ -292,6 +292,8 @@
 {"key": "cors_origins", "input": "{\"a\": 1}", "error": "Invalid value for configuration key 'cors_origins': Input should be a valid array", "waiver": "a1-config.patch.validation-detail"},
 {"key": "cors_origins", "input": "{\"a\": \"x\"}", "error": "Invalid value for configuration key 'cors_origins': Input should be a valid array", "waiver": "a1-config.patch.validation-detail"},
 {"key": "cors_origins", "input": "1e400", "error": "Invalid value for configuration key 'cors_origins': non-finite floats are not valid JSON values"},
+{"key": "http_body_drain_timeout_ms", "input": "1000", "stored": "1000"},
+{"key": "http_body_drain_timeout_ms", "input": "null", "error": "Invalid value for configuration key 'http_body_drain_timeout_ms': Input should be a valid integer", "waiver": "a1-config.patch.validation-detail"},
 {"key": "mcp_allowed_hosts", "input": "[]", "stored": "[]"},
 {"key": "mcp_allowed_hosts", "input": "null", "error": "Invalid value for configuration key 'mcp_allowed_hosts': Input should be a valid array", "waiver": "a1-config.patch.validation-detail"},
 {"key": "ui_exposure.mode", "input": "\"off\"", "stored": "\"off\""},

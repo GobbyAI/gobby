@@ -8,13 +8,13 @@ mod captures;
 #[path = "common/hub.rs"]
 mod hub;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use gobby_comms::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
@@ -23,7 +23,7 @@ use gobby_comms::adapter::{
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, InboundSink, PollingManager, SinkError};
 use gobby_comms::runtime::{
-    ActivationError, ActiveChannels, AdapterFactory, ChannelRuntime, INIT_ERROR_MAX_CHARS,
+    ActivationError, ActiveChannels, AdapterFactory, ChannelRuntime, Gate, INIT_ERROR_MAX_CHARS,
     RetryPolicy,
 };
 use gobby_comms::store;
@@ -32,6 +32,8 @@ use gobby_core::route_family::BoxFut;
 use hub::Fixture;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 const FAKE: &str = "fake";
 
@@ -851,6 +853,909 @@ async fn stop_disconnects_everything() -> Result<()> {
         h.ledger.disconnects(),
         3,
         "both connected adapters shut down"
+    );
+    Ok(())
+}
+
+// Generation lifecycle witnesses (RT.1-RT.7): every connected generation owns a job, its
+// retirement is a barrier that drains, joins and disconnects, and no successor starts
+// before every earlier generation of the name has finished.
+
+/// The bound on every event wait in the generation rows.
+const WAIT: Duration = Duration::from_secs(10);
+/// RT.7: how long the successor may run while the late barrier is held.
+const SUCCESSOR_WINDOW: Duration = Duration::from_millis(200);
+
+/// What the generation adapters did, in order, with the scripted holds they wait on.
+/// Events: `connect N`, `connect N done`, `runner N`, `job N start`, `job N end`,
+/// `published`, `disconnect N start`, `disconnect N end`, then `disconnect N ok|err`.
+#[derive(Default)]
+struct Journal {
+    events: Mutex<Vec<String>>,
+    changed: Notify,
+    /// One scripted connect per adapter number.
+    connects: Mutex<HashMap<usize, Step>>,
+    /// Scripted disconnects per adapter number; an empty script answers `Ok` at once.
+    disconnects: Mutex<HashMap<usize, VecDeque<Step>>>,
+    /// Holds for successive `published` hooks; an empty queue does not hold.
+    published: Mutex<VecDeque<Arc<Notify>>>,
+    /// The adapter number whose runner hook panics after connect; 0 for none.
+    panic_runner: AtomicUsize,
+}
+
+impl Journal {
+    fn record(&self, event: String) {
+        if let Ok(mut events) = self.events.lock() {
+            events.push(event);
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .map(|events| events.clone())
+            .unwrap_or_default()
+    }
+
+    fn saw(&self, event: &str) -> bool {
+        self.events().iter().any(|seen| seen == event)
+    }
+
+    fn count(&self, event: &str) -> usize {
+        self.events().iter().filter(|seen| *seen == event).count()
+    }
+
+    /// Both events happened, and the first `first` precedes the first `second`.
+    fn before(&self, first: &str, second: &str) -> bool {
+        let events = self.events();
+        let at = |event: &str| events.iter().position(|seen| seen == event);
+        matches!((at(first), at(second)), (Some(a), Some(b)) if a < b)
+    }
+
+    /// Waits, without polling, until `event` has been recorded.
+    async fn until(&self, event: &str, what: &str) -> Result<()> {
+        let wait = async {
+            loop {
+                let mut changed = std::pin::pin!(self.changed.notified());
+                changed.as_mut().enable();
+                if self.saw(event) {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(WAIT, wait)
+            .await
+            .map_err(|_| anyhow!("timed out waiting for {what} ({event})"))
+    }
+}
+
+/// Records the end of a job when its future is dropped: aborted, joined or never spawned.
+struct JobEnd {
+    id: usize,
+    journal: Arc<Journal>,
+}
+
+impl Drop for JobEnd {
+    fn drop(&mut self) {
+        self.journal.record(format!("job {} end", self.id));
+    }
+}
+
+/// The `N`th adapter a generation factory built.
+struct GenerationAdapter {
+    id: usize,
+    journal: Arc<Journal>,
+}
+
+impl ChannelAdapter for GenerationAdapter {
+    fn supports_webhooks(&self) -> bool {
+        true
+    }
+
+    fn supports_polling(&self) -> bool {
+        false
+    }
+
+    fn connect<'a>(
+        &'a self,
+        _channel: &'a ChannelConfig,
+        _secrets: &'a dyn SecretLookup,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async move {
+            let id = self.id;
+            self.journal.record(format!("connect {id}"));
+            let step = self
+                .journal
+                .connects
+                .lock()
+                .ok()
+                .and_then(|mut connects| connects.remove(&id));
+            let (hold, result) = step.unwrap_or((None, Ok(())));
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
+            self.journal.record(format!("connect {id} done"));
+            result
+        })
+    }
+
+    fn disconnect(&self) -> AdapterCall<'_, ()> {
+        Box::pin(async move {
+            let id = self.id;
+            self.journal.record(format!("disconnect {id} start"));
+            let step = self
+                .journal
+                .disconnects
+                .lock()
+                .ok()
+                .and_then(|mut disconnects| disconnects.get_mut(&id)?.pop_front());
+            let (hold, result) = step.unwrap_or((None, Ok(())));
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
+            self.journal.record(format!("disconnect {id} end"));
+            let outcome = if result.is_ok() { "ok" } else { "err" };
+            self.journal.record(format!("disconnect {id} {outcome}"));
+            result
+        })
+    }
+
+    fn inbound<'a>(
+        &'a self,
+        _delivery: InboundDelivery<'a>,
+    ) -> AdapterCall<'a, Vec<InboundMessage>> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
+    }
+
+    fn acknowledge<'a>(&'a self, _stored: &'a [InboundMessage]) -> AdapterCall<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn outbound<'a>(&'a self, _message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
+    }
+
+    fn send_attachment<'a>(
+        &'a self,
+        _message: &'a OutboundMessage,
+        _attachment: &'a OutboundAttachment,
+        _bytes: &'a [u8],
+    ) -> AdapterCall<'a, Option<String>> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
+    }
+
+    fn fetch_attachment<'a>(
+        &'a self,
+        _attachment: &'a InboundAttachment,
+        _into: &'a Path,
+        _max_bytes: u64,
+    ) -> AdapterCall<'a, FetchedAttachment> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
+    }
+}
+
+/// Builds numbered adapters, holds `published` hooks on request, and gives every connected
+/// adapter a job that records its start and end and otherwise runs until it is aborted.
+struct GenerationFactory {
+    journal: Arc<Journal>,
+    built: Mutex<Vec<Arc<dyn ChannelAdapter>>>,
+}
+
+impl GenerationFactory {
+    fn number(&self, adapter: &Arc<dyn ChannelAdapter>) -> Option<usize> {
+        let built = self.built.lock().ok()?;
+        built
+            .iter()
+            .position(|known| Arc::ptr_eq(known, adapter))
+            .map(|index| index + 1)
+    }
+}
+
+impl AdapterFactory for GenerationFactory {
+    fn adapter(&self, channel_type: &str) -> Option<Arc<dyn ChannelAdapter>> {
+        if channel_type != FAKE {
+            return None;
+        }
+        let mut built = self.built.lock().ok()?;
+        let adapter: Arc<dyn ChannelAdapter> = Arc::new(GenerationAdapter {
+            id: built.len() + 1,
+            journal: Arc::clone(&self.journal),
+        });
+        built.push(Arc::clone(&adapter));
+        Some(adapter)
+    }
+
+    fn published<'a>(&'a self, _channel: &'a ChannelConfig) -> BoxFut<'a, ()> {
+        let hold = self
+            .journal
+            .published
+            .lock()
+            .ok()
+            .and_then(|mut holds| holds.pop_front());
+        Box::pin(async move {
+            self.journal.record("published".to_owned());
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
+        })
+    }
+
+    fn runner(
+        &self,
+        adapter: &Arc<dyn ChannelAdapter>,
+        _channel: &ChannelConfig,
+        _gate: &Arc<Gate>,
+    ) -> Option<BoxFut<'static, ()>> {
+        let id = self.number(adapter)?;
+        self.journal.record(format!("runner {id}"));
+        if self.journal.panic_runner.load(Ordering::SeqCst) == id {
+            panic!("synthetic runner hook panic after connect {id}");
+        }
+        let journal = Arc::clone(&self.journal);
+        let end = JobEnd {
+            id,
+            journal: Arc::clone(&journal),
+        };
+        Some(Box::pin(async move {
+            let _end = end;
+            journal.record(format!("job {id} start"));
+            std::future::pending::<()>().await;
+        }))
+    }
+}
+
+/// A runtime over the generation factory and an isolated run database.
+struct Rig {
+    db: Fixture,
+    journal: Arc<Journal>,
+    runtime: ChannelRuntime,
+}
+
+impl Rig {
+    /// The isolated test hub is mandatory for the RT rows: a missing hub fails the row.
+    async fn open() -> Result<Self> {
+        let db = Fixture::open()
+            .await?
+            .context("RT rows require the isolated test hub; none is configured")?;
+        let journal = Arc::new(Journal::default());
+        let factory = Arc::new(GenerationFactory {
+            journal: Arc::clone(&journal),
+            built: Mutex::default(),
+        });
+        let polling = Arc::new(PollingManager::new(
+            Arc::new(NoInbound),
+            DEFAULT_POLL_INTERVAL,
+            RetryPolicy::default(),
+        ));
+        let runtime = ChannelRuntime::new(
+            Arc::clone(&db.pool),
+            factory as Arc<dyn AdapterFactory>,
+            Arc::new(NoSecrets),
+            slow(),
+            polling,
+        );
+        Ok(Self {
+            db,
+            journal,
+            runtime,
+        })
+    }
+
+    /// Insert an enabled `fake` channel row and read it back through the store.
+    async fn channel(&self, name: &str) -> Result<ChannelConfig> {
+        self.db
+            .client
+            .execute(
+                "INSERT INTO comms_channels (id, channel_type, name, enabled, config_json) \
+                 VALUES (gen_random_uuid(), $1, $2, true, '{}'::jsonb)",
+                &[&FAKE, &name],
+            )
+            .await
+            .context("insert a channel")?;
+        store::channel_by_name(&self.db.pool, name)
+            .await?
+            .context("the inserted channel reads back")
+    }
+
+    /// Adapter `id`'s connect waits until the returned hold is released.
+    fn hold_connect(&self, id: usize) -> Arc<Notify> {
+        let hold = Arc::new(Notify::new());
+        if let Ok(mut connects) = self.journal.connects.lock() {
+            connects.insert(id, (Some(Arc::clone(&hold)), Ok(())));
+        }
+        hold
+    }
+
+    /// Adapter `id`'s successive disconnects follow `script`.
+    fn script_disconnect(&self, id: usize, script: Vec<Step>) {
+        if let Ok(mut disconnects) = self.journal.disconnects.lock() {
+            disconnects.entry(id).or_default().extend(script);
+        }
+    }
+
+    /// Adapter `id`'s next disconnect succeeds once the returned hold is released.
+    fn hold_disconnect(&self, id: usize) -> Arc<Notify> {
+        let hold = Arc::new(Notify::new());
+        self.script_disconnect(id, vec![(Some(Arc::clone(&hold)), Ok(()))]);
+        hold
+    }
+
+    /// The next `published` hook waits until the returned hold is released.
+    fn hold_published(&self) -> Arc<Notify> {
+        let hold = Arc::new(Notify::new());
+        if let Ok(mut holds) = self.journal.published.lock() {
+            holds.push_back(Arc::clone(&hold));
+        }
+        hold
+    }
+
+    fn spawn_activate(&self, channel: &ChannelConfig) -> JoinHandle<Result<(), ActivationError>> {
+        let runtime = self.runtime.clone();
+        let channel = channel.clone();
+        tokio::spawn(async move { runtime.activate(&channel).await })
+    }
+
+    /// Spawns `channel`'s activation and counts each poll of it that returns once the journal
+    /// already holds `after`: an explicit signal that the activation ran after that event,
+    /// which a JoinHandle that merely stays pending does not give.
+    fn spawn_counted(
+        &self,
+        channel: &ChannelConfig,
+        after: &'static str,
+    ) -> (JoinHandle<Result<(), ActivationError>>, Arc<AtomicUsize>) {
+        let runtime = self.runtime.clone();
+        let channel = channel.clone();
+        let journal = Arc::clone(&self.journal);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&polls);
+        let task = tokio::spawn(async move {
+            let mut activation = std::pin::pin!(runtime.activate(&channel));
+            std::future::poll_fn(|context| {
+                let polled = activation.as_mut().poll(context);
+                if journal.saw(after) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                polled
+            })
+            .await
+        });
+        (task, polls)
+    }
+
+    fn spawn_deactivate(&self, name: &str) -> JoinHandle<()> {
+        let runtime = self.runtime.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move { runtime.deactivate(&name, None).await })
+    }
+
+    async fn until(&self, event: &str, what: &str) -> Result<()> {
+        self.journal.until(event, what).await
+    }
+
+    fn saw(&self, event: &str) -> bool {
+        self.journal.saw(event)
+    }
+
+    fn before(&self, first: &str, second: &str) -> bool {
+        self.journal.before(first, second)
+    }
+}
+
+/// Cancels a spawned call and waits for it to finish, whether it was cancelled or had
+/// already returned.
+async fn cancel<T>(task: JoinHandle<T>) -> Result<()> {
+    task.abort();
+    let _ = tokio::time::timeout(WAIT, task).await?;
+    Ok(())
+}
+
+/// RT.1: an activation cancelled after its connect succeeded, while it waits for the
+/// transition lock, still disconnects its adapter, and no job ever starts for it.
+#[tokio::test]
+async fn cancelled_activation_after_connect_disconnects_without_a_job() -> Result<()> {
+    let rig = Rig::open().await?;
+    let other = rig.channel("other").await?;
+    let alerts = rig.channel("alerts").await?;
+    rig.runtime.activate(&other).await?;
+    let release_other = rig.hold_disconnect(1);
+    let connected = rig.hold_connect(2);
+
+    let activating = rig.spawn_activate(&alerts);
+    rig.until("connect 2", "the activation to start connecting")
+        .await?;
+    let deactivating = rig.spawn_deactivate("other");
+    rig.until(
+        "disconnect 1 start",
+        "the deactivation to hold the transition lock in its teardown",
+    )
+    .await?;
+    connected.notify_one();
+    rig.until("connect 2 done", "the connect to succeed")
+        .await?;
+    activating.abort();
+    let cancelled = tokio::time::timeout(WAIT, activating).await?;
+    ensure!(
+        cancelled.is_err_and(|error| error.is_cancelled()),
+        "the activation was still waiting for the transition lock when it was cancelled"
+    );
+    release_other.notify_one();
+    tokio::time::timeout(WAIT, deactivating).await??;
+
+    rig.until(
+        "disconnect 2 end",
+        "the cancelled activation's connected adapter to disconnect",
+    )
+    .await?;
+    ensure!(
+        !rig.saw("job 2 start"),
+        "no job ever started for the cancelled activation"
+    );
+    ensure!(!rig.runtime.is_active("alerts"), "nothing was published");
+
+    tokio::time::timeout(WAIT, rig.runtime.activate(&alerts)).await??;
+    rig.until("job 3 start", "the successor's job to start")
+        .await?;
+    ensure!(
+        rig.before("disconnect 2 end", "job 3 start"),
+        "the cancelled generation disconnected before the successor's job started"
+    );
+    Ok(())
+}
+
+/// RT.2: a publication dropped in its `published` hook retires its generation, and a
+/// replacement right after it starts its job only once the old job is joined and the old
+/// adapter has disconnected.
+#[tokio::test]
+async fn dropped_publication_then_replacement_joins_the_old_job_first() -> Result<()> {
+    let rig = Rig::open().await?;
+    let alerts = rig.channel("alerts").await?;
+    let hook = rig.hold_published();
+
+    let first = rig.spawn_activate(&alerts);
+    rig.until("published", "the publication hook to be entered")
+        .await?;
+    rig.until("job 1 start", "the published generation's job to start")
+        .await?;
+    first.abort();
+    let cancelled = tokio::time::timeout(WAIT, first).await?;
+    ensure!(
+        cancelled.is_err_and(|error| error.is_cancelled()),
+        "the publication was dropped inside its hook"
+    );
+    drop(hook);
+
+    tokio::time::timeout(WAIT, rig.runtime.activate(&alerts)).await??;
+    rig.until("job 2 start", "the replacement's job to start")
+        .await?;
+    ensure!(
+        rig.before("job 1 end", "disconnect 1 start"),
+        "the dropped generation's job was joined before its adapter disconnected"
+    );
+    ensure!(
+        rig.before("disconnect 1 end", "job 2 start"),
+        "the old job was joined and the old adapter disconnected before the new job started"
+    );
+    ensure!(
+        rig.runtime.is_active("alerts"),
+        "the replacement is published"
+    );
+    Ok(())
+}
+
+/// RT.3: an ordinary replacement and `stop` each join the generation's job before its
+/// adapter disconnects, and return only after that disconnect.
+#[tokio::test]
+async fn replacement_and_stop_join_jobs_before_disconnect() -> Result<()> {
+    let rig = Rig::open().await?;
+    let alerts = rig.channel("alerts").await?;
+    rig.runtime.activate(&alerts).await?;
+    rig.until("job 1 start", "the published generation's job to start")
+        .await?;
+
+    tokio::time::timeout(WAIT, rig.runtime.activate(&alerts)).await??;
+    ensure!(
+        rig.saw("disconnect 1 end"),
+        "the replacement returned only after the old adapter disconnected"
+    );
+    ensure!(
+        rig.before("job 1 end", "disconnect 1 start"),
+        "the replacement joined the old job before disconnecting it"
+    );
+    rig.until("job 2 start", "the replacement's job to start")
+        .await?;
+    ensure!(
+        rig.before("disconnect 1 end", "job 2 start"),
+        "the new job started after the old generation finished"
+    );
+
+    tokio::time::timeout(WAIT, rig.runtime.stop()).await?;
+    ensure!(
+        rig.saw("disconnect 2 end"),
+        "stop returned only after the last adapter disconnected"
+    );
+    ensure!(
+        rig.before("job 2 end", "disconnect 2 start"),
+        "stop joined the job before disconnecting its adapter"
+    );
+    ensure!(!rig.runtime.is_active("alerts"), "nothing stays active");
+    Ok(())
+}
+
+/// Which waiter on a retirement RT.4 cancels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cancelled {
+    /// A deactivation, once the held disconnect has been entered.
+    Deactivation,
+    /// An ordinary replacement, once the held disconnect has been entered.
+    Replacement,
+    /// A replacement whose drain is held by an outstanding admission.
+    DrainingReplacement,
+}
+
+/// RT.4: cancelling the waiter of a retirement keeps its barrier. The retirement still
+/// finishes after its hold is released, and a same-name activation that follows at once
+/// starts its job only after the old job is joined and the old disconnect completed.
+#[tokio::test]
+async fn cancelled_retirement_keeps_its_barrier() -> Result<()> {
+    for case in [
+        Cancelled::Deactivation,
+        Cancelled::Replacement,
+        Cancelled::DrainingReplacement,
+    ] {
+        cancelled_retirement(case).await?;
+    }
+    Ok(())
+}
+
+async fn cancelled_retirement(case: Cancelled) -> Result<()> {
+    let rig = Rig::open().await?;
+    let alerts = rig.channel("alerts").await?;
+    rig.runtime.activate(&alerts).await?;
+
+    let mut admission = None;
+    let release = match case {
+        Cancelled::Deactivation => {
+            let release = rig.hold_disconnect(1);
+            let deactivating = rig.spawn_deactivate("alerts");
+            rig.until("disconnect 1 start", "the held disconnect to be entered")
+                .await?;
+            cancel(deactivating).await?;
+            Some(release)
+        }
+        Cancelled::Replacement => {
+            let release = rig.hold_disconnect(1);
+            let replacing = rig.spawn_activate(&alerts);
+            rig.until("disconnect 1 start", "the held disconnect to be entered")
+                .await?;
+            cancel(replacing).await?;
+            Some(release)
+        }
+        Cancelled::DrainingReplacement => {
+            let (_, gate) = rig
+                .runtime
+                .admitting_channel("alerts")
+                .context("the published generation admits")?;
+            let held = gate.admit().context("the open gate admits")?;
+            let replacing = rig.spawn_activate(&alerts);
+            rig.until("connect 2 done", "the replacement to connect")
+                .await?;
+            ensure!(
+                gate.draining(),
+                "the replacement's retirement waits on the held admission ({case:?})"
+            );
+            cancel(replacing).await?;
+            admission = Some(held);
+            None
+        }
+    };
+    let successor_id = if case == Cancelled::Deactivation {
+        2
+    } else {
+        3
+    };
+
+    let successor = rig.spawn_activate(&alerts);
+    if let Some(release) = release {
+        release.notify_one();
+    }
+    drop(admission);
+    rig.until(
+        "disconnect 1 end",
+        "old disconnect completed before successor start",
+    )
+    .await?;
+    tokio::time::timeout(WAIT, successor).await???;
+    let start = format!("job {successor_id} start");
+    rig.until(&start, "the successor's job to start").await?;
+    ensure!(
+        rig.before("disconnect 1 end", &start),
+        "old disconnect completed before successor start ({case:?})"
+    );
+    ensure!(
+        rig.before("job 1 end", "disconnect 1 start"),
+        "the old job was joined before its disconnect ({case:?})"
+    );
+    if case != Cancelled::Deactivation {
+        rig.until(
+            "disconnect 2 end",
+            "the cancelled replacement's adapter to disconnect",
+        )
+        .await?;
+        ensure!(
+            rig.before("disconnect 2 end", &start),
+            "the cancelled replacement finished before the successor's job started ({case:?})"
+        );
+    }
+    ensure!(
+        rig.runtime.is_active("alerts"),
+        "the successor is published"
+    );
+    Ok(())
+}
+
+/// RT.5: retirement closes the generation's gate in the section that removes it, and
+/// drains admitted writes before it joins the job and disconnects. An unadmitted
+/// retirement has nothing to drain and goes straight to its disconnect.
+#[tokio::test]
+async fn retirement_closes_admission_and_drains_admitted_writes() -> Result<()> {
+    let rig = Rig::open().await?;
+    let alerts = rig.channel("alerts").await?;
+    rig.runtime.activate(&alerts).await?;
+    let (captured, gate) = rig
+        .runtime
+        .admitting_channel("alerts")
+        .context("the published generation admits")?;
+    ensure!(
+        captured.config.id == alerts.id,
+        "the capture is this channel"
+    );
+    let admission = gate.admit().context("the open gate admits")?;
+
+    let deactivating = rig.spawn_deactivate("alerts");
+    eventually("the deactivation to remove the channel", || {
+        !rig.runtime.is_active("alerts")
+    })
+    .await?;
+    ensure!(gate.admit().is_none(), "admit after removal is None");
+    ensure!(gate.draining(), "the closed gate drains the held admission");
+    ensure!(
+        !rig.saw("job 1 end") && !rig.saw("disconnect 1 start"),
+        "neither the job join nor the disconnect runs while the admission is held"
+    );
+
+    drop(admission);
+    tokio::time::timeout(WAIT, deactivating).await??;
+    ensure!(
+        rig.before("job 1 end", "disconnect 1 end"),
+        "the job was joined before the adapter disconnected"
+    );
+    ensure!(!gate.draining(), "nothing is left to drain");
+    ensure!(gate.admit().is_none(), "the retired gate stays closed");
+
+    let quiet = rig.channel("quiet").await?;
+    rig.runtime.activate(&quiet).await?;
+    let (_, quiet_gate) = rig
+        .runtime
+        .admitting_channel("quiet")
+        .context("the second generation admits")?;
+    let release = rig.hold_disconnect(2);
+    let retiring_quiet = rig.spawn_deactivate("quiet");
+    rig.until(
+        "disconnect 2 start",
+        "the unadmitted retirement to reach its disconnect",
+    )
+    .await?;
+    ensure!(
+        quiet_gate.admit().is_none(),
+        "the unadmitted retirement's gate refuses once its channel is removed"
+    );
+    ensure!(!quiet_gate.draining(), "no admission was ever taken");
+    release.notify_one();
+    tokio::time::timeout(WAIT, retiring_quiet).await??;
+    Ok(())
+}
+
+/// RT.6: a teardown that fails keeps the successor out. Each activation reruns the failed
+/// teardown once; while it fails again the activation is refused with fixed text and no
+/// successor runner starts, and once it succeeds the successor activates.
+#[tokio::test]
+async fn failed_teardown_keeps_the_successor_out_until_a_rerun_succeeds() -> Result<()> {
+    let rig = Rig::open().await?;
+    let alerts = rig.channel("alerts").await?;
+    rig.runtime.activate(&alerts).await?;
+    let failure = || fail(AdapterError::Transient("scripted teardown failure".into()));
+    rig.script_disconnect(1, vec![failure(), failure(), (None, Ok(()))]);
+    tokio::time::timeout(WAIT, rig.runtime.deactivate("alerts", None)).await?;
+    ensure!(!rig.runtime.is_active("alerts"), "the channel was removed");
+
+    let refused = tokio::time::timeout(WAIT, rig.runtime.activate(&alerts)).await?;
+    assert_eq!(
+        refused,
+        Err(ActivationError::Adapter(AdapterError::Transient(
+            "previous channel generation did not shut down".into()
+        ))),
+        "successor refused while the previous generation's teardown keeps failing"
+    );
+    assert_eq!(
+        rig.journal.count("disconnect 1 err"),
+        2,
+        "the initial teardown and its rerun both failed before the refusal"
+    );
+    ensure!(
+        !rig.runtime.is_active("alerts"),
+        "the refused successor is not published"
+    );
+    ensure!(!rig.saw("job 2 start"), "no successor runner started");
+    rig.until(
+        "disconnect 2 end",
+        "the refused successor's connection to be released",
+    )
+    .await?;
+
+    tokio::time::timeout(WAIT, rig.runtime.activate(&alerts)).await??;
+    assert_eq!(
+        rig.journal.count("disconnect 1 ok"),
+        1,
+        "the second rerun succeeded"
+    );
+    ensure!(
+        rig.runtime.is_active("alerts"),
+        "the successor is published"
+    );
+    rig.until("job 3 start", "the successor's job to start")
+        .await?;
+    ensure!(
+        rig.before("disconnect 1 ok", "job 3 start"),
+        "the successor started only after the teardown succeeded"
+    );
+    assert_eq!(
+        rig.journal.count("job 1 end"),
+        1,
+        "the job ended exactly once"
+    );
+    ensure!(
+        rig.before("job 1 end", "disconnect 1 start"),
+        "the job ended before the first disconnect, so reruns never re-join it"
+    );
+    Ok(())
+}
+
+/// RT.7: a retirement registered while a replacement already waits on an earlier barrier is
+/// still seen at the replacement's insertion. The late barrier comes from a concurrent
+/// same-name activation that connected after the replacement superseded it: its connected
+/// adapter retires through its guard, with no transition lock.
+#[tokio::test]
+async fn retirement_registered_after_the_wait_is_seen_at_insertion() -> Result<()> {
+    let rig = Rig::open().await?;
+    let alerts = rig.channel("alerts").await?;
+    rig.runtime.activate(&alerts).await?;
+    let release_first = rig.hold_disconnect(1);
+    let release_late = rig.hold_disconnect(2);
+    let late_connect = rig.hold_connect(2);
+    let concurrent = ChannelConfig {
+        id: Uuid::new_v4(),
+        ..alerts.clone()
+    };
+
+    let late = rig.spawn_activate(&concurrent);
+    rig.until("connect 2", "the concurrent activation to start connecting")
+        .await?;
+    let (mut replacing, polls) = rig.spawn_counted(&alerts, "disconnect 1 end");
+    rig.until(
+        "disconnect 1 start",
+        "the replacement to wait on the first generation's teardown",
+    )
+    .await?;
+    late_connect.notify_one();
+    rig.until("connect 2 done", "the superseded activation to connect")
+        .await?;
+    cancel(late).await?;
+    release_first.notify_one();
+    rig.until(
+        "disconnect 1 end",
+        "the first generation's teardown to complete",
+    )
+    .await?;
+    // Amendment 12 (A18 H5): the successor runs past the first barrier while the late one is
+    // held, an explicit poll that returned after "disconnect 1 end". Only then is it polled
+    // for a bounded window, and it must still be pending.
+    eventually(
+        "the replacement to run again after the first barrier completed",
+        || polls.load(Ordering::SeqCst) > 0,
+    )
+    .await?;
+    ensure!(
+        tokio::time::timeout(SUCCESSOR_WINDOW, &mut replacing)
+            .await
+            .is_err(),
+        "the replacement finished while the late barrier was held"
+    );
+    ensure!(
+        !rig.runtime.is_active("alerts"),
+        "no insert before the late barrier"
+    );
+    ensure!(
+        !rig.saw("job 3 start"),
+        "no successor job before the late barrier"
+    );
+
+    release_late.notify_one();
+    tokio::time::timeout(WAIT, replacing).await???;
+    ensure!(
+        rig.runtime.is_active("alerts"),
+        "the replacement is published"
+    );
+    rig.until("job 3 start", "the replacement's job to start")
+        .await?;
+    ensure!(
+        rig.before("disconnect 2 end", "job 3 start"),
+        "the late barrier completed before the replacement's job started"
+    );
+    ensure!(
+        rig.before("disconnect 1 end", "job 3 start"),
+        "the first barrier completed before the replacement's job started"
+    );
+    Ok(())
+}
+
+/// RT.8 (A18 H3): a runner hook that panics after connect still retires the connected
+/// generation, because the guard is armed before the hook runs. Its held disconnect is a
+/// barrier: a successor requested meanwhile connects and runs, but starts no job and is not
+/// published until that disconnect completes. No job ever starts for the panicked generation.
+#[tokio::test]
+async fn a_runner_hook_panic_after_connect_still_retires_the_generation() -> Result<()> {
+    let rig = Rig::open().await?;
+    let alerts = rig.channel("alerts").await?;
+    rig.journal.panic_runner.store(1, Ordering::SeqCst);
+    let release_first = rig.hold_disconnect(1);
+
+    let ended = tokio::time::timeout(WAIT, rig.spawn_activate(&alerts)).await?;
+    ensure!(
+        ended.is_err_and(|error| error.is_panic()),
+        "the runner hook's panic after connect unwound the activation"
+    );
+    ensure!(
+        rig.before("connect 1 done", "runner 1"),
+        "the runner hook ran after the connect succeeded"
+    );
+    rig.until(
+        "disconnect 1 start",
+        "the panicked activation's connected adapter to start disconnecting",
+    )
+    .await?;
+
+    rig.journal.panic_runner.store(0, Ordering::SeqCst);
+    let mut successor = rig.spawn_activate(&alerts);
+    rig.until("connect 2 done", "the successor to run and connect")
+        .await?;
+    ensure!(
+        tokio::time::timeout(SUCCESSOR_WINDOW, &mut successor)
+            .await
+            .is_err(),
+        "the successor finished while the panicked generation's disconnect was held"
+    );
+    ensure!(
+        !rig.saw("job 2 start"),
+        "no successor job while the panicked generation's disconnect is held"
+    );
+    ensure!(
+        !rig.runtime.is_active("alerts"),
+        "nothing is published while the panicked generation's disconnect is held"
+    );
+
+    release_first.notify_one();
+    tokio::time::timeout(WAIT, successor).await???;
+    rig.until("job 2 start", "the successor's job to start")
+        .await?;
+    ensure!(
+        rig.before("disconnect 1 end", "job 2 start"),
+        "the panicked generation disconnected before the successor's job started"
+    );
+    ensure!(
+        !rig.saw("job 1 start"),
+        "no job ever started for the panicked generation"
     );
     Ok(())
 }

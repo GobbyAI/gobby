@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::pending_tool_context::{ContextScope, PendingToolContexts};
 use gobby_workflows::definitions::ToolScope;
 use gobby_workflows::engine::pass::PassDriver;
 use serde_json::{Map, Value};
@@ -39,6 +40,43 @@ pub struct CallContext {
     native_rewrite_stamp: OnceLock<CanonicalCall>,
     /// The scope an allowing policy pass authorized, set by the policy.
     pub authorized_scope: OnceLock<AuthorizedScope>,
+    /// Where completion records the call's gateway step completion, set by an allowing hook
+    /// door policy pass whose authority binds the caller's session row.
+    direct_completion: OnceLock<DirectCompletionTarget>,
+}
+
+/// The provider-context store and verified scope a gateway step completion is recorded in,
+/// with the caller's call as its own after-tool will report it.
+#[derive(Clone)]
+pub(crate) struct DirectCompletionTarget {
+    store: Arc<PendingToolContexts>,
+    scope: ContextScope,
+    data: Map<String, Value>,
+}
+
+impl DirectCompletionTarget {
+    pub(crate) fn new(
+        store: Arc<PendingToolContexts>,
+        scope: ContextScope,
+        data: Map<String, Value>,
+    ) -> Self {
+        Self { store, scope, data }
+    }
+
+    /// Records the completion, so the provider's after-tool for the call is a duplicate.
+    pub(crate) fn mark(&self) {
+        self.store.mark_direct_completion(self.scope, &self.data);
+    }
+}
+
+/// The scope ids only: the call data holds arguments, which are never printed.
+impl std::fmt::Debug for DirectCompletionTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectCompletionTarget")
+            .field("session", &self.scope.session)
+            .field("project", &self.scope.project)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CallContext {
@@ -55,7 +93,19 @@ impl CallContext {
             policy_stamp: OnceLock::new(),
             native_rewrite_stamp: OnceLock::new(),
             authorized_scope: OnceLock::new(),
+            direct_completion: OnceLock::new(),
         }
+    }
+
+    /// Sets where completion records this call's step completion; a second offer is ignored,
+    /// so a call is marked at most once.
+    pub(crate) fn offer_direct_completion(&self, target: DirectCompletionTarget) {
+        let _ = self.direct_completion.set(target);
+    }
+
+    /// Where completion records this call's step completion, if the policy pass offered one.
+    pub(crate) fn direct_completion(&self) -> Option<&DirectCompletionTarget> {
+        self.direct_completion.get()
     }
 
     pub(super) fn policy_deadline(&self, limit: std::time::Duration) -> tokio::time::Instant {
@@ -440,6 +490,14 @@ fn installed_scope_refuses_owner_drift_after_evaluation() {
 /// The hook point after a native dispatch: called once per dispatched call with the call
 /// as dispatched and the tool's raw result, before that result is shaped for the client.
 pub trait PostDispatch: Send + Sync {
+    /// Verify the native completion authority before entering the handler.
+    fn arm_native<'a>(
+        &'a self,
+        _finish: &'a super::completion::Finish<'_>,
+    ) -> BoxFut<'a, Result<Option<super::completion::native_after::ArmedNativeAfter>, Value>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Observes one dispatched call and its result.
     fn after<'a>(
         &'a self,

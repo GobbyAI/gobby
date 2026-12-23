@@ -609,7 +609,15 @@ def is_removed_config_store_key(key: str) -> bool:
     )
 
 
-_RESTART_PATHS = frozenset({"cors_origins", "mcp_allowed_hosts", "test_mode", "memory.backend"})
+_RESTART_PATHS = frozenset(
+    {
+        "cors_origins",
+        "http_body_drain_timeout_ms",
+        "mcp_allowed_hosts",
+        "test_mode",
+        "memory.backend",
+    }
+)
 _RESTART_PREFIXES = (
     "database_concurrency.",
     "databases.",

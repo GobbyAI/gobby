@@ -79,6 +79,15 @@ impl FenceCapture {
         CAPTURED.try_with(Clone::clone).ok()
     }
 
+    /// Returns the current task's capture only if it belongs to this exact pool.
+    /// The captured binding and refusal flag are preserved regardless of liveness.
+    pub fn current_for(pool: &Pool) -> Option<Self> {
+        CAPTURED
+            .try_with(|capture| Arc::ptr_eq(&capture.slot, &pool.fence).then(|| capture.clone()))
+            .ok()
+            .flatten()
+    }
+
     /// Whether a transaction bound by this capture, or by a clone of it, was refused because its
     /// authority was revoked or its epoch had risen.
     pub fn refused(&self) -> bool {

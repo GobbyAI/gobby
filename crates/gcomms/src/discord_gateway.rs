@@ -1,6 +1,8 @@
 //! Discord Gateway transport and resumable session. Activation owns the task lifecycle.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -20,6 +22,24 @@ use crate::adapter::{AdapterError, InboundMessage};
 use crate::discord::{parse_reaction, parse_text};
 use crate::platform_http::{MAX_RETRY_WAIT, PlatformHttp};
 use crate::polling::InboundSink;
+use crate::runtime::{Admission, Gate};
+
+tokio::task_local! {
+    /// The gate of the generation that owns this gateway run, if any.
+    static GATEWAY_CLOSURE: Arc<Gate>;
+}
+
+/// Runs `run` with its gateway steps admitted through `gate` (`runtime::gateway_scope`).
+pub(crate) fn closure_scope<F: Future>(gate: Arc<Gate>, run: F) -> impl Future<Output = F::Output> {
+    GATEWAY_CLOSURE.scope(gate, run)
+}
+
+/// One outbound step's admission: `Ok(None)` outside any scope, `Err` once the gate is closed.
+fn admit_step() -> Result<Option<Admission>, ()> {
+    GATEWAY_CLOSURE
+        .try_with(|gate| gate.admit().map(Some).ok_or(()))
+        .unwrap_or(Ok(None))
+}
 
 const DEFAULT_ENDPOINT: &str = "wss://gateway.discord.gg/";
 const UPGRADE_BUDGET: Duration = Duration::from_secs(10);
@@ -167,6 +187,7 @@ enum End {
     InvalidSession,
     Fresh,
     Fatal,
+    Closed,
 }
 
 /// Runs the dormant gateway session for one channel.
@@ -182,7 +203,10 @@ pub(super) async fn run(
     channel: &str,
     sink: &dyn InboundSink,
 ) -> Result<(), AdapterError> {
-    let discovery = discover(http).await?;
+    let discovery = match admit_step() {
+        Ok(_discovering) => discover(http).await?,
+        Err(()) => return Ok(()),
+    };
     let mut session: Option<Session> = None;
     let mut failures = 0;
     loop {
@@ -190,7 +214,11 @@ pub(super) async fn run(
             .as_ref()
             .and_then(|session| session.endpoint.as_ref())
             .unwrap_or(&discovery);
-        let reason = if let Some(mut socket) = endpoint.dial(loopback).await {
+        let dialed = match admit_step() {
+            Ok(_dialing) => endpoint.dial(loopback).await,
+            Err(()) => return Ok(()),
+        };
+        let reason = if let Some(mut socket) = dialed {
             run_connection(
                 &mut socket,
                 token,
@@ -218,6 +246,7 @@ pub(super) async fn run(
             }
             End::InvalidSession => true,
             End::Backoff => false,
+            End::Closed => return Ok(()),
         };
         failures += 1;
         if failures >= FAILURE_BUDGET {
@@ -310,7 +339,11 @@ async fn run_connection(
         )
     };
     let mut heartbeat = Heartbeat::new(Duration::from_millis(interval))?;
-    if !send_json(socket, auth, WRITE_BUDGET).await {
+    let sent = match admit_step() {
+        Ok(_sending) => send_json(socket, auth, WRITE_BUDGET).await,
+        Err(()) => return Ok(End::Closed),
+    };
+    if !sent {
         return Ok(End::Backoff);
     }
     let auth_deadline = Instant::now() + AUTH_BUDGET;

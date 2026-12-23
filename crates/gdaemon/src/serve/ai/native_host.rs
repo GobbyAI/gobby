@@ -374,6 +374,7 @@ fn refused() -> TransportError {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
+    use gobby_core::config::embedding_keys;
     use serde_json::json;
     use tokio::sync::watch;
 
@@ -401,9 +402,9 @@ mod tests {
                 Some(active_state(
                     revision,
                     json!({
-                        "ai.embeddings.api_base": base,
-                        "ai.embeddings.dim": 2,
-                        "ai.embeddings.model": model,
+                        (embedding_keys::AI_API_BASE): base,
+                        (embedding_keys::AI_DIM): 2,
+                        (embedding_keys::AI_MODEL): model,
                     }),
                 )),
                 "fixture",

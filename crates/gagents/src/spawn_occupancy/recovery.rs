@@ -1,15 +1,20 @@
+#[cfg(any(unix, test))]
 use std::collections::BTreeMap;
 
+#[cfg(any(unix, test))]
 use anyhow::{Context, ensure};
 use gobby_core::{postgres_pool::Pool, write_fence::WriteFence};
+use gobby_terminals::host::{HostInfo, HostSupervisor};
+#[cfg(any(unix, test))]
 use gobby_terminals::{
-    host::{HostInfo, HostSupervisor},
     repository::{State, Terminal},
     workspace_placement::PlacementAttempt,
 };
 use uuid::Uuid;
 
-use super::{SpawnClaim, SpawnResource, insert_claim};
+use super::SpawnClaim;
+#[cfg(any(unix, test))]
+use super::{SpawnResource, insert_claim};
 
 #[cfg(test)]
 #[path = "recovery/tests.rs"]
@@ -26,6 +31,7 @@ pub struct ReconciledSpawnClaims {
 
 impl ReconciledSpawnClaims {
     /// Recover claims after predecessor fencing and host reconciliation, before admitting spawns.
+    #[cfg(unix)]
     pub async fn recover(
         pool: &Pool,
         fence: &WriteFence,
@@ -41,6 +47,21 @@ impl ReconciledSpawnClaims {
             lease_epoch: fence.epoch(),
             claims: project_claims(&rows)?,
         })
+    }
+
+    /// No authenticated inventory can be obtained on this platform.
+    #[cfg(not(unix))]
+    pub async fn recover(
+        _pool: &Pool,
+        _fence: &WriteFence,
+        _host: &HostSupervisor,
+        _expected: &HostInfo,
+    ) -> anyhow::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "terminal host inventory reconciliation is unavailable on this platform",
+        )
+        .into())
     }
 
     pub fn machine_id(&self) -> Uuid {
@@ -62,6 +83,7 @@ impl ReconciledSpawnClaims {
     }
 }
 
+#[cfg(any(unix, test))]
 fn project_claims(rows: &[Terminal]) -> anyhow::Result<Vec<SpawnClaim>> {
     let mut claims = BTreeMap::new();
     for row in rows.iter().filter(|row| row.state == State::Pending) {

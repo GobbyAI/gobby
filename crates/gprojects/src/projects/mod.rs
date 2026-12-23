@@ -199,11 +199,13 @@ async fn serve_mutation(
     let result = match route {
         #[cfg(not(unix))]
         CheckoutMutation::Init => {
-            return Err(Refused::detail(
-                StatusCode::NOT_IMPLEMENTED,
-                "Project marker writes are unavailable on this platform",
-            )
-            .into_response());
+            return Err(Box::new(
+                Refused::detail(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "Project marker writes are unavailable on this platform",
+                )
+                .into_response(),
+            ));
         }
         #[cfg(unix)]
         CheckoutMutation::Init => {

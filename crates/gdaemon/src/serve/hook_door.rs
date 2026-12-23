@@ -12,6 +12,7 @@ use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
+use gobby_core::recovery_step::RecoveryRegistry;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::transcript_service::TranscriptHost;
@@ -142,6 +143,17 @@ fn bind_drain_consumers(
     publish_lane: impl FnOnce(&mut ContextParts, &HookDoor, Option<Arc<HubInboxDrain>>),
 ) -> ServedDoor {
     let drain = recovery_steps(ctx, parts, &door);
+    if let Some(drain) = &drain {
+        match parts.extensions.get::<RecoveryRegistry>() {
+            Some(registry) => match drain.register_shared(&registry) {
+                Ok(()) => parts.extensions.insert_shared(drain.clone()),
+                Err(error) => {
+                    tracing::warn!(target: TARGET, ?error, "native inbox recovery registration refused")
+                }
+            },
+            None => tracing::warn!(target: TARGET, "native inbox recovery has no registry"),
+        }
+    }
     publish_lane(parts, &door, drain.clone());
     ServedDoor {
         door: Some(door),
@@ -237,6 +249,7 @@ fn lane_handles(
         "AdminLifecyclePorts",
     );
     Some(LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&inputs.pool),
         home: inputs.home.clone(),
         user_home: inputs.observer.user_home.clone(),

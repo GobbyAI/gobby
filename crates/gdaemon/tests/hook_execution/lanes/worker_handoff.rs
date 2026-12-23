@@ -54,6 +54,7 @@ fn handles() -> Result<LaneHandles> {
     let home = std::path::PathBuf::from("/nonexistent/synthetic-l8b-home");
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Ok(LaneHandles {
+        comms_mirror_read: None,
         transcripts: Arc::new(TranscriptHost::new(Arc::clone(&pool), home.clone())),
         attention: Arc::new(AttentionStore::new(
             Arc::clone(&pool),

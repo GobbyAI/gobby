@@ -553,6 +553,48 @@ fn agy_inbound_hook_names_match_exact_provider_spelling() {
 }
 
 #[test]
+fn native_hook_ingress_has_no_completed_after_agent_stop_pairing() {
+    use gobby_ingress::adapters::capabilities::provider_capabilities;
+    use gobby_workflows::event::TurnDisposition;
+
+    let mut hooks = Vec::new();
+    for source in ["agy", "claude", "codex", "droid", "grok", "unknown"] {
+        let profile = provider_capabilities(source).expect("hook provider capabilities");
+        for hook in profile.hook_events {
+            if hook.event_type == "after_agent" {
+                hooks.push((source, hook.hook_name));
+            }
+        }
+    }
+    assert_eq!(
+        hooks,
+        [("agy", "PostInvocation")],
+        "audit each new AfterAgent disposition and Stop pairing: NativeStop has no one-job-per-turn dedup"
+    );
+    let mut completed = Vec::new();
+    for (source, hook) in hooks {
+        let event = translate_without_transcript(EpochScope::Local, &invocation(hook, None, 1))
+            .expect("declared AfterAgent hook translates");
+        assert_eq!(event.event_type, HookEventType::AfterAgent);
+        if event.lifecycle.turn_disposition == TurnDisposition::Completed {
+            let profile = provider_capabilities(source).expect("hook provider capabilities");
+            assert!(
+                !profile
+                    .hook_events
+                    .iter()
+                    .any(|hook| hook.event_type == "stop"),
+                "{source} pairs Completed AfterAgent with Stop, but NativeStop has no one-job-per-turn dedup"
+            );
+            completed.push(source);
+        }
+    }
+    assert!(
+        completed.is_empty(),
+        "new Completed AfterAgent producers require a pairing review: {completed:?}"
+    );
+}
+
+#[test]
 fn agy_without_context_channel_keeps_pending() {
     use gobby_ingress::adapters::degradation::ContextPiece;
 

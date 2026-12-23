@@ -232,10 +232,10 @@ pub fn adopt_unknown_graph_projects(
 pub fn clear_projections(ctx: &Context) -> anyhow::Result<()> {
     with_exclusive_project_lock(ctx, || {
         crate::commands::graph::clear_project_graph(ctx)?;
-        let mut lifecycle = crate::commands::vector::lifecycle_from_context(ctx)?;
+        let store = crate::vector::code_symbols::store_from_context(ctx)?;
         let mut conn = db::connect_readwrite(&ctx.database_url)?;
         db::reset_vectors_sync_for_project(&mut conn, &ctx.project_id)?;
-        lifecycle.clear_project_vectors()?;
+        store.clear_project_vectors()?;
         Ok(())
     })
 }
@@ -260,8 +260,8 @@ impl std::fmt::Debug for ProjectionTargets {
 }
 
 impl ProjectionTargets {
-    /// The clear's context for `project_id`. The vector clear resolves its embedding from
-    /// the hub, as the launched `gcode vector clear` did.
+    /// The clear's context for `project_id`. Clearing vectors never embeds, so the context
+    /// carries only the graph and Qdrant targets.
     fn context(&self, database_url: &str, project_id: &str) -> Context {
         let mut ctx = Context::for_machine(
             database_url,

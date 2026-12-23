@@ -34,11 +34,14 @@ use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::HookRuleSessionQueries;
 use crate::mcp::authority::AuthorizedScope;
 use crate::mcp::dispatch::{
-    CallContext, CanonicalCall, InstalledScope, PolicyError, PolicyOutcome, PreDispatch,
-    ToolScopeEvaluation,
+    CallContext, CanonicalCall, DirectCompletionTarget, InstalledScope, PolicyError, PolicyOutcome,
+    PreDispatch, ToolScopeEvaluation,
 };
 use crate::mcp::in_process::VerifiedScopeCaller;
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
+
+#[path = "gateway/after.rs"]
+mod after;
 
 /// The wrapper tool a direct gateway call is evaluated as.
 const CALL_TOOL: &str = "mcp__gobby__call_tool";
@@ -202,6 +205,31 @@ impl GatewayPolicy {
                 .insert("_mcp_proxy_duplicate_before_tool".to_owned(), json!(true));
         }
 
+        // Where an allowed call's gateway step completion is recorded: the provider contexts of
+        // the stored row the caller's verified authority binds, keyed by the caller's call as
+        // its own after-tool reports it, before any rewrite. Any other caller gets none, so its
+        // provider after-tool completes the step as before.
+        let direct_completion = row
+            .as_ref()
+            .filter(|row| project == Some(row.project_id))
+            .filter(|row| {
+                ctx.effect_authority.as_ref().is_some_and(|authority| {
+                    authority.binds(row.id, row.project_id, row.machine_id)
+                })
+            })
+            .map(|row| {
+                DirectCompletionTarget::new(
+                    Arc::clone(&self.provider_contexts),
+                    ContextScope {
+                        machine: row.machine_id,
+                        project: row.project_id,
+                        session: row.id,
+                        source: event.source,
+                    },
+                    event.data.clone(),
+                )
+            });
+
         let pass_project = match project {
             Some(id) => PassProject::Project(id),
             None => PassProject::GlobalOnly,
@@ -253,13 +281,20 @@ impl GatewayPolicy {
             )
         });
         if let Some(modified) = response.modified_input {
-            return Ok(PolicyOutcome::NativeRewrite {
+            let outcome = PolicyOutcome::NativeRewrite {
                 call: rewrite(call, &modified)?,
                 scope: Box::new(scope.ok_or(PolicyError::Refused)?),
-            });
+            };
+            if let Some(target) = direct_completion {
+                ctx.offer_direct_completion(target);
+            }
+            return Ok(outcome);
         }
         if let Some(scope) = scope {
             ctx.authorize_native_rewrite(call, scope)?;
+        }
+        if let Some(target) = direct_completion {
+            ctx.offer_direct_completion(target);
         }
         Ok(PolicyOutcome::Allow)
     }
