@@ -189,7 +189,7 @@ pub(crate) fn create_private_folder_at(
     )
 }
 
-fn open_at_with_security(
+pub(crate) fn open_at_with_security(
     directory: &impl AsRawHandle,
     name: &[u16],
     access: u32,
