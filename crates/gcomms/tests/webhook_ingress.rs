@@ -584,14 +584,14 @@ async fn telegram_plaintext_configuration_never_becomes_active() -> Result<()> {
         )?),
         Arc::new(TelegramFactory(adapter)),
         Arc::new(Secrets),
-        policy.clone(),
+        policy,
         Arc::new(PollingManager::new(
             sink.clone(),
             DEFAULT_POLL_INTERVAL,
             policy,
         )),
     ));
-    let channel = ChannelConfig {
+    let mut channel = ChannelConfig {
         id: Uuid::new_v4(),
         channel_type: "telegram".into(),
         name: "telegram-fixture".into(),
@@ -600,12 +600,6 @@ async fn telegram_plaintext_configuration_never_becomes_active() -> Result<()> {
         webhook_secret: Some("fixture-setting".into()),
     };
     let activation = runtime.activate(&channel).await;
-    server.abort();
-    match server.await {
-        Ok(result) => result?,
-        Err(error) if error.is_cancelled() => {}
-        Err(error) => return Err(error.into()),
-    }
     assert!(
         !runtime.is_active(&channel.name),
         "an invalid webhook setting must not publish an active channel"
@@ -617,7 +611,7 @@ async fn telegram_plaintext_configuration_never_becomes_active() -> Result<()> {
 
     let (_publisher, config) = config_channel(epoch(1, &[]));
     let ingress = Arc::new(WebhookIngress::new(
-        runtime,
+        runtime.clone(),
         sink.clone(),
         Arc::new(Secrets),
         Arc::new(Keys::default()),
@@ -631,6 +625,34 @@ async fn telegram_plaintext_configuration_never_becomes_active() -> Result<()> {
         "Channel 'telegram-fixture' not found or not active",
     );
     assert!(sink.batches.lock().expect("batches").is_empty());
+
+    channel.webhook_secret = Some("$secret:tg_hook".into());
+    let activation = runtime.activate(&channel).await;
+    server.abort();
+    match server.await {
+        Ok(result) => result?,
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => return Err(error.into()),
+    }
+    activation?;
+    assert!(runtime.is_active(&channel.name));
+
+    let body = json!({
+        "update_id": 24,
+        "message": {
+            "message_id": 9,
+            "from": {"id": 42, "first_name": "Fixture"},
+            "chat": {"id": 42, "type": "private"},
+            "text": "fixture hello"
+        }
+    });
+    let reply = send(
+        &router,
+        post(&channel.name, &telegram_headers(), body.to_string())?,
+    )
+    .await?;
+    assert_stored(&reply, 1);
+    assert_eq!(*sink.batches.lock().expect("batches"), [(channel.name, 1)]);
     Ok(())
 }
 
