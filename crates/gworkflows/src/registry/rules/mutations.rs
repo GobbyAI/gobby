@@ -6,9 +6,11 @@ use axum::extract::Path;
 use axum::http::{StatusCode as Status, request::Parts};
 use gobby_core::admission::{self, Admission, Caller, Refusal};
 use gobby_core::postgres_pool::TransactionError;
+use gobby_core::workflow_export::ExportKind;
 use gobby_templates::rule_normalization::prepare_rule_definition_for_persist;
 use serde_json::{Map, Value, json};
 
+use super::super::exports::Destination;
 use super::super::rule_store::{self, RuleRow, RuleUpdate};
 use super::super::{RuleServices, validation, views};
 use super::{
@@ -36,6 +38,7 @@ pub(super) async fn serve(
         let name = rule_name(parts).await?;
         let query = Query::of(parts);
         let force = query.flag("force")?.unwrap_or(false);
+        let mutation = services.exports.begin(ExportKind::Rule, &name).await;
         let row = delete(
             services,
             &name,
@@ -45,6 +48,11 @@ pub(super) async fn serve(
         )
         .await
         .map_err(Failure::http)?;
+        if row.tag_names().any(|tag| tag == "user")
+            && let Some(destination) = Destination::global(services)
+        {
+            mutation.finish(destination, None).await;
+        }
         return success(
             Status::OK,
             Map::from_iter([("deleted".into(), json!({"id": row.id, "name": row.name}))]),

@@ -10,10 +10,14 @@ use regex::Regex;
 
 use super::interpret::{self, Refusal};
 use super::messages::{self, LineError, Loc};
-use super::{Resolved, ValueError, carrier, validate_value};
+use super::{BorrowedResolved, Carrier, ValueError, carrier, validate_value_in};
 use crate::json::Json;
 use crate::pystr::{lower, repr};
 use crate::secret_write::{SecretWriteError, normalize_secret_name};
+
+#[cfg(test)]
+#[path = "plan_file_limit_tests.rs"]
+mod plan_file_limit_tests;
 
 /// What a stored secret reference starts with; the secret's name follows.
 pub(crate) const REFERENCE: &str = "$secret:";
@@ -167,15 +171,17 @@ fn checked(
     values: &[(String, Json)],
     bindings: &BTreeMap<String, Binding>,
 ) -> Result<Json, Failure> {
-    let tree = assemble(values, bindings).map_err(|failure| Failure::Integrity(failure.text()))?;
-    validate_tree(&tree).map_err(|refusal| match refusal {
+    let registry = carrier();
+    let tree = assemble(registry, values, bindings)
+        .map_err(|failure| Failure::Integrity(failure.text()))?;
+    validate_tree(registry, &tree).map_err(|refusal| match refusal {
         Refusal::Invalid(errors) => Failure::Invalid(errors),
         Refusal::Unported(functions) => Failure::Unported(functions),
     })
 }
 
-fn validate_tree(tree: &Json) -> Result<Json, Refusal> {
-    interpret::validate(&carrier().candidate, tree)
+fn validate_tree(registry: &Carrier, tree: &Json) -> Result<Json, Refusal> {
+    interpret::validate(&registry.candidate, tree)
 }
 
 fn join(functions: BTreeSet<String>) -> String {
@@ -199,12 +205,13 @@ impl AssemblyError {
 
 /// The nested document `runtime_candidate` hands to `DaemonConfig`.
 fn assemble(
+    registry: &Carrier,
     values: &[(String, Json)],
     bindings: &BTreeMap<String, Binding>,
 ) -> Result<Json, AssemblyError> {
     let mut tree = Vec::new();
     for (key, value) in values {
-        let (spec, matched) = carrier().resolve(key).map_err(|error| match error {
+        let (spec, matched) = registry.resolve(key).map_err(|error| match error {
             ValueError::UnknownKey(_) => {
                 AssemblyError::Integrity(format!("Unknown stored configuration key: {key}"))
             }
@@ -298,6 +305,16 @@ fn put(entries: &mut Vec<(String, Json)>, key: &str, value: Json) {
 pub fn validate_candidate(
     patch: &ConfigPatch,
     stored: &StoredConfig,
+    secrets: BTreeMap<String, Result<String, SecretWriteError>>,
+    allow_internal: bool,
+) -> Result<Accepted, CandidateError> {
+    validate_candidate_in(carrier(), patch, stored, secrets, allow_internal)
+}
+
+fn validate_candidate_in(
+    registry: &Carrier,
+    patch: &ConfigPatch,
+    stored: &StoredConfig,
     mut secrets: BTreeMap<String, Result<String, SecretWriteError>>,
     allow_internal: bool,
 ) -> Result<Accepted, CandidateError> {
@@ -309,13 +326,13 @@ pub fn validate_candidate(
     };
 
     for key in &patch.unset {
-        resolve(patch, key, allow_internal)?;
+        resolve(registry, patch, key, allow_internal)?;
         overrides.retain(|(name, _)| name != key);
         bindings.remove(key);
     }
     for (key, value) in &patch.values {
-        let (spec, matched) = resolve(patch, key, allow_internal)?;
-        let value = validate_value(key, value).map_err(|error| match error {
+        let (spec, matched) = resolve(registry, patch, key, allow_internal)?;
+        let value = validate_value_in(registry, key, value).map_err(|error| match error {
             ValueError::Unported { .. } => CandidateError::Internal(error.to_string()),
             refused => invalid(key, refused.to_string()),
         })?;
@@ -359,7 +376,7 @@ pub fn validate_candidate(
         put(&mut accepted.values, key, value);
     }
     for (key, update) in &patch.secrets {
-        let (spec, matched) = resolve(patch, key, allow_internal)?;
+        let (spec, matched) = resolve(registry, patch, key, allow_internal)?;
         if !spec.is_reference(&matched) {
             return Err(invalid(
                 key,
@@ -383,13 +400,13 @@ pub fn validate_candidate(
         accepted.references.insert(key.clone(), reference);
     }
 
-    let tree = assemble(&overrides, &bindings).map_err(|failure| match failure {
+    let tree = assemble(registry, &overrides, &bindings).map_err(|failure| match failure {
         AssemblyError::Integrity(message) => CandidateError::Internal(message),
         AssemblyError::Ambiguous(message) => ambiguous(patch, &message),
     })?;
-    match validate_tree(&tree) {
+    match validate_tree(registry, &tree) {
         Ok(_) => Ok(accepted),
-        Err(Refusal::Invalid(errors)) => Err(refused_tree(patch, &errors)?),
+        Err(Refusal::Invalid(errors)) => Err(refused_tree(registry, patch, &errors)?),
         Err(Refusal::Unported(functions)) => Err(CandidateError::Internal(
             TreeError::Unported(join(functions)).to_string(),
         )),
@@ -420,12 +437,13 @@ fn ambiguous(patch: &ConfigPatch, message: &str) -> CandidateError {
 }
 
 /// `_resolve`, then `_authorize`.
-fn resolve(
+fn resolve<'a>(
+    registry: &'a Carrier,
     patch: &ConfigPatch,
     key: &str,
     allow_internal: bool,
-) -> Result<Resolved, CandidateError> {
-    let (spec, matched) = carrier().resolve(key).map_err(|error| match error {
+) -> Result<BorrowedResolved<'a>, CandidateError> {
+    let (spec, matched) = registry.resolve(key).map_err(|error| match error {
         ValueError::UnknownKey(_) => invalid(key, format!("Unknown configuration key: {key}")),
         other => ambiguous(patch, &other.to_string()),
     })?;
@@ -517,6 +535,7 @@ fn is_secret_reference(text: &str) -> bool {
 /// The refusal for an invalid tree, keyed to the first error that names a registry key.
 /// `Err` is the failure Python raises while it looks for that key.
 fn refused_tree(
+    registry: &Carrier,
     patch: &ConfigPatch,
     errors: &[LineError],
 ) -> Result<CandidateError, CandidateError> {
@@ -524,7 +543,7 @@ fn refused_tree(
     for error in errors {
         let path: Vec<String> = error.loc.iter().map(Loc::to_string).collect();
         let path = path.join(".");
-        match carrier().resolve(&path) {
+        match registry.resolve(&path) {
             Ok(_) => {
                 key = Some(path);
                 break;
@@ -535,7 +554,7 @@ fn refused_tree(
     }
     let key = key.or_else(|| only_changed_key(patch));
     let secret = key.as_deref().is_some_and(|key| {
-        carrier()
+        registry
             .resolve(key)
             .is_ok_and(|(spec, matched)| spec.is_reference(&matched))
     });

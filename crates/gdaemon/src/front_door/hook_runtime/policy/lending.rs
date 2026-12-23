@@ -125,6 +125,7 @@ impl RuleDriver for LendingDriver {
                 event_kind,
                 HookEventType::BeforeTool
                     | HookEventType::AfterTool
+                    | HookEventType::AfterAgent
                     | HookEventType::Stop
                     | HookEventType::SessionEnd
             ) {
@@ -159,9 +160,23 @@ impl RuleDriver for LendingDriver {
                 (HookEventType::BeforeTool, false) => Some(input.event.data.clone()),
                 (HookEventType::AfterTool, false) => {
                     self.pending.complete(scope, &input.event.data);
+                    // The gateway already completed the step for this call: the provider's
+                    // own after-tool is its duplicate (result_handling.py's consume).
+                    if self
+                        .pending
+                        .consume_direct_completion(scope, &input.event.data)
+                    {
+                        input
+                            .event
+                            .metadata
+                            .insert("_mcp_proxy_duplicate_after_tool".to_owned(), json!(true));
+                    }
                     None
                 }
-                (HookEventType::SessionEnd, false) => {
+                (
+                    HookEventType::SessionEnd | HookEventType::AfterAgent | HookEventType::Stop,
+                    false,
+                ) => {
                     self.pending.clear(scope);
                     None
                 }

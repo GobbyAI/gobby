@@ -62,6 +62,7 @@ fn handles(hub: &Hub, frames: Arc<Frames>) -> Result<LaneHandles> {
         Arc::clone(&frames) as Arc<dyn FramePublisher>,
     ));
     Ok(LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
         user_home: hub.home.clone(),

@@ -71,6 +71,8 @@ mod mcp_stdio;
 mod native_answer_tests;
 pub(crate) mod normalize;
 #[cfg(test)]
+mod path_owner_tests;
+#[cfg(test)]
 mod pilot_format_tests;
 mod platform_http;
 mod post_answer_wait;
@@ -472,7 +474,8 @@ async fn observe_request(
     let addr = if case.target == "backend" {
         target
     } else {
-        let backends = Backends::all_proxied(&case.family);
+        let path = request["path"].as_str().unwrap_or_default();
+        let backends = Backends::all_proxied(&case.family, door.path_owner(path));
         let (addr, task) = start_door_task(door, &backends, target, home).await;
         leg.0.push(task);
         addr

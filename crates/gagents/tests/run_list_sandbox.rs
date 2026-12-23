@@ -289,47 +289,60 @@ async fn an_active_run_counts_the_nonblank_lines_of_its_live_log() -> TestResult
 async fn an_active_run_without_a_trusted_log_lists_its_frozen_count_or_zero() -> TestResult {
     let home = tempfile::tempdir()?;
     let outside = tempfile::tempdir()?;
-    let target = log(&home, &live(run(9)), b"a\n")?;
-    let link = home.path().join(live(run(2)));
-    if let Some(parent) = link.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::os::unix::fs::symlink(&target, &link)?;
+    #[cfg(unix)]
+    let link = {
+        let target = log(&home, &live(run(9)), b"a\n")?;
+        let link = home.path().join(live(run(2)));
+        if let Some(parent) = link.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(&target, &link)?;
+        link.to_string_lossy().into_owned()
+    };
     let paths = [
         // Outside every trusted root.
-        log(&outside, &live(run(1)), b"a\n")?,
+        (1, log(&outside, &live(run(1)), b"a\n")?),
         // A symlink inside the root to a trusted log.
-        link.to_string_lossy().into_owned(),
+        #[cfg(unix)]
+        (2, link),
         // The legacy two-part shape under the managed root.
-        log(
-            &home,
-            &format!("runtime/managed-executions/{}/violations.jsonl", run(3)),
-            b"a\n",
-        )?,
+        (
+            3,
+            log(
+                &home,
+                &format!("runtime/managed-executions/{}/violations.jsonl", run(3)),
+                b"a\n",
+            )?,
+        ),
         // Another file name in the run's log directory.
-        log(
-            &home,
-            &format!("runtime/managed-executions/{}/logs/other.jsonl", run(4)),
-            b"a\n",
-        )?,
+        (
+            4,
+            log(
+                &home,
+                &format!("runtime/managed-executions/{}/logs/other.jsonl", run(4)),
+                b"a\n",
+            )?,
+        ),
         // A trusted shape with no file.
-        home.path()
-            .join(live(run(5)))
-            .to_string_lossy()
-            .into_owned(),
+        (
+            5,
+            home.path()
+                .join(live(run(5)))
+                .to_string_lossy()
+                .into_owned(),
+        ),
     ];
     let mut runs: Vec<RunRow> = paths
         .iter()
-        .zip(1..)
-        .map(|(path, n)| (run(n), "running", stored(json!({"violation_path": path}))))
+        .map(|(n, path)| (run(*n), "running", stored(json!({"violation_path": path}))))
         .collect();
     runs.push((
         run(6),
         "running",
-        stored(json!({"violation_path": paths[0], "violation_count": 5})),
+        stored(json!({"violation_path": paths[0].1, "violation_count": 5})),
     ));
     let fixture = Fixture::open(home, runs).await?;
-    for n in 1..=5 {
+    for (n, _) in paths {
         assert_eq!(
             fixture.sandbox(run(n)).await?,
             Some(summary(true, json!(0))),

@@ -1,7 +1,10 @@
 //! The production process-group probe and uptime, on this machine. No database.
 
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command};
+#[cfg(unix)]
+use std::{
+    os::unix::process::CommandExt,
+    process::{Child, Command},
+};
 
 use gobby_agents::run_recovery::presence::{os_group, os_uptime};
 
@@ -9,8 +12,10 @@ use super::*;
 
 /// A child in a process group of its own, killed and reaped when dropped, so a failing row leaves
 /// nothing behind. Its process name is `sleep`.
+#[cfg(unix)]
 struct GroupLeader(Child);
 
+#[cfg(unix)]
 impl GroupLeader {
     fn spawn() -> Self {
         Self(
@@ -32,12 +37,14 @@ impl GroupLeader {
     }
 }
 
+#[cfg(unix)]
 impl Drop for GroupLeader {
     fn drop(&mut self) {
         self.reap();
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn r52_the_group_probe_reads_alive_then_dead_and_refuses_reserved_ids() {
     let mut leader = GroupLeader::spawn();
@@ -86,6 +93,7 @@ fn recorded_uptime() -> f64 {
         .expect("uptime seconds")
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn r52_uptime_agrees_with_the_hosts_boot_record() {
     let uptime = os_uptime().expect("this machine's uptime");
@@ -95,4 +103,11 @@ fn r52_uptime_agrees_with_the_hosts_boot_record() {
         gap < 5.0,
         "uptime {uptime:?} against the boot record {recorded} s"
     );
+}
+
+#[cfg(not(unix))]
+#[test]
+fn unobservable_os_presence_is_unknown() {
+    assert_eq!(os_group(7001), GroupState::Unknown);
+    assert_eq!(os_uptime(), None);
 }
