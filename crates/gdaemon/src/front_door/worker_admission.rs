@@ -304,3 +304,20 @@ pub(crate) fn admit(
     }
     Err(snapshot)
 }
+
+/// The hooks family's Native gate: its rows answer only a request a forward to the worker
+/// would admit, and refuse the rest with the forward's own 503. Hook ingress opens no worker
+/// leg, so only the decision applies. Like the forward's gate it reads the raw path and
+/// follows front-door authentication, and it precedes the family's admission, the body and
+/// any session check.
+pub(crate) fn hooks_refusal(
+    state: &super::FrontDoorState,
+    family: &str,
+    method: &Method,
+    raw_path: &str,
+    headers: &HeaderMap,
+) -> Option<axum::http::Response<axum::body::Body>> {
+    (family == gobby_ingress::family::HOOKS_FAMILY
+        && admit(state.admission.as_ref(), method, raw_path, headers).is_err())
+    .then(|| state.backend_unavailable())
+}

@@ -204,6 +204,15 @@ impl RouteTable {
         let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
             return unclaimed(state, request, entry.is_some()).await;
         };
+        if let Some(refusal) = super::worker_admission::hooks_refusal(
+            state,
+            entry.family.name(),
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+        ) {
+            return refusal;
+        }
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy
         // unchanged, since the proxy forwards no extension. The family and its router see
