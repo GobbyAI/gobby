@@ -498,6 +498,7 @@ impl Home {
         #[cfg(unix)]
         std::fs::set_permissions(&break_glass, std::fs::Permissions::from_mode(0o600))
             .expect("an owner-only break-glass file");
+        #[cfg(unix)]
         write_capability_signing_key(&path, &SIGNING_KEY).expect("the capability signing key");
         Self { _dir: dir, path }
     }

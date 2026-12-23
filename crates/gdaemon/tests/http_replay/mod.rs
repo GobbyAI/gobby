@@ -96,7 +96,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub(crate) use backend::{AgentBearer, Backends, Door, Presents, start_door_task};
+#[cfg(unix)]
+pub(crate) use backend::AgentBearer;
+pub(crate) use backend::{Backends, Door, Presents, start_door_task};
 use backend::{Leg, WsHop, start_ws_hop};
 use body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use compare::{first_difference, normalized_document, recorded_document};
