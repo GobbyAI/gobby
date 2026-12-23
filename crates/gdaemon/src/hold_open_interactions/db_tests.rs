@@ -322,9 +322,19 @@ async fn serial_db_timeout_expires_an_unanswered_row() -> Result<()> {
 #[tokio::test]
 async fn serial_db_resolve_stops_the_timeout() -> Result<()> {
     let db = Fixture::new().await?;
-    let id = db.create(SESSION, "tool", 1).await?;
+    let id = db.create(SESSION, "tool", 60).await?;
+    let timeout = db.store.timeout_handle(id).expect("created timeout task");
+    assert!(
+        !timeout.is_finished(),
+        "timeout task must be live before resolve"
+    );
     assert!(db.store.resolve(id, "approve", None).await?);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !timeout.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     assert_eq!(
         db.row(id).await?,
         ("resolved".into(), Some("approve".into()), None, true)
