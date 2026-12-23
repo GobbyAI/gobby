@@ -6,6 +6,7 @@
 //! keeps its own queue (`queued_claim_renews_and_lost_claim_never_dispatches`).
 
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -520,6 +521,7 @@ async fn a_replay_after_another_live_claim_refusal_runs_unproven() {
 /// is active: once it lapses, `clear_stale` removes the claim and the envelope replays unproven,
 /// as Python's does (named limit N1).
 #[tokio::test]
+#[cfg(unix)]
 async fn an_unwritten_claimant_mismatch_record_lets_nothing_run() {
     let gate = Gate::new(false);
     let shared = Shared::new([Step::GatedFail(Arc::clone(&gate), refusal(MISMATCH))], 5.0);

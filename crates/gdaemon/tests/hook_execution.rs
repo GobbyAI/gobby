@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use gobby_core::admission::{AgentClaims, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
@@ -966,9 +966,24 @@ fn a_saved_result_notice_is_not_read_back_from_disk() -> Result<()> {
     Ok(())
 }
 
+/// The claims of a session token minted on `machine`.
+fn claims(session: &str, machine: &str) -> AgentClaims {
+    AgentClaims {
+        kind: "session".to_owned(),
+        session_id: session.to_owned(),
+        project_id: PROJECT.to_owned(),
+        machine_id: machine.to_owned(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    }
+}
+
 /// Reading a saved result back. Claude's notice names a slash path, so these run on Unix.
 #[cfg(unix)]
 mod saved_results {
+    use anyhow::bail;
     use std::os::unix::fs::symlink;
 
     use gobby_daemon::front_door::hook_execution::claude_projects_root;
@@ -1013,20 +1028,6 @@ mod saved_results {
         let hub = Hub::new(Some(HUB))?;
         hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
         Ok(hub)
-    }
-
-    /// The claims of a session token minted on `machine`.
-    pub(super) fn claims(session: &str, machine: &str) -> AgentClaims {
-        AgentClaims {
-            kind: "session".to_owned(),
-            session_id: session.to_owned(),
-            project_id: PROJECT.to_owned(),
-            machine_id: machine.to_owned(),
-            agent_run_id: None,
-            managed_execution_id: None,
-            iat: 0,
-            exp: i64::MAX,
-        }
     }
 
     fn own_session() -> String {
@@ -1503,12 +1504,12 @@ mod saved_results {
 
 /// Grok cuts a large MCP result short in the hook and names the file that holds all of it
 /// (Python's `_spilled_mcp_output`, grok.py:44-60).
+#[cfg(unix)]
 mod grok_overflow {
     use std::os::unix::fs::symlink;
 
     use gobby_daemon::front_door::hook_execution::grok_sessions_root;
 
-    use super::saved_results::claims;
     use super::*;
 
     const SESSIONS: &str = ".grok/sessions";
