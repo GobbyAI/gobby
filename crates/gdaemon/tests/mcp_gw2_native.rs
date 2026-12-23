@@ -35,6 +35,9 @@ const TASK_REF: &str = "#1";
 const NATIVE_HITS: &str = "fixture_native_gateway_hits";
 const NATIVE_PROJECT: &str = "fixture_native_gateway_project";
 
+#[path = "mcp_gw2_native_deadline.rs"]
+mod native_deadline;
+
 /// A harness on the native mount with [`GET_TASK`] and [`GET_FILES`] compiled Native.
 fn native_harness() -> GatewayHarness {
     gateway_harness(false)

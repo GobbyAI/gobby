@@ -42,7 +42,7 @@ const WAIT: Duration = Duration::from_secs(10);
 
 /// A hub whose serve pool holds the write fence, as production's does, with a stored session
 /// on `machine` that was never activated.
-fn armed_hub(machine: &str) -> Result<Hub> {
+pub(super) fn armed_hub(machine: &str) -> Result<Hub> {
     let mut hub = Hub::new(Some(HUB))?;
     let pool = Pool::build(
         hub.database.url(),
@@ -67,7 +67,7 @@ fn armed_hub(machine: &str) -> Result<Hub> {
     Ok(hub)
 }
 
-fn variables(hub: &Hub) -> Result<Value> {
+pub(super) fn variables(hub: &Hub) -> Result<Value> {
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     let row = admin.query_opt(
         "SELECT variables FROM session_variables WHERE session_id::text = $1",
@@ -78,7 +78,7 @@ fn variables(hub: &Hub) -> Result<Value> {
 
 /// The verified authority of a session bearer for [`SESSION`] in [`PROJECT`] whose claims
 /// name `machine`, built as admission builds one.
-async fn session_bearer(hub: &Hub, machine: &str) -> Result<EffectAuthority> {
+pub(super) async fn session_bearer(hub: &Hub, machine: &str) -> Result<EffectAuthority> {
     let (mut parts, ()) = Request::new(()).into_parts();
     parts
         .extensions

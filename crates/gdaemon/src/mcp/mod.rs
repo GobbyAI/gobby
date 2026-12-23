@@ -85,6 +85,8 @@ mod py_text;
 pub mod registry;
 pub mod registry_hook;
 mod request_budget;
+#[cfg(test)]
+pub(crate) use request_budget::assert_known_cutoff_wire;
 pub mod resolve;
 pub mod rest;
 pub(crate) mod rest_shapes;
