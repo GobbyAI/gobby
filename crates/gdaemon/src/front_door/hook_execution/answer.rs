@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
-use gobby_ingress::adapter_execution::{AdapterExecutionError, AnswerHold};
+use gobby_ingress::adapter_execution::{AdapterExecutionError, AnswerHold, InteractionAuthority};
 use gobby_ingress::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
 use gobby_sessions::model::SessionRow;
 use gobby_workflows::event::{HookEvent, HookResponse};
@@ -22,6 +22,8 @@ pub(super) struct LaneHold {
     pub scope: EpochScope,
     pub row: SessionRow,
     pub translator: Arc<Translator>,
+    pub authority: Option<InteractionAuthority>,
+    pub write_timeout: std::time::Duration,
 }
 
 impl AnswerHold for LaneHold {
@@ -44,6 +46,8 @@ impl AnswerHold for LaneHold {
                     source: &envelope.source,
                     payload: &payload,
                     result: response,
+                    authority: self.authority.as_ref(),
+                    write_timeout: self.write_timeout,
                     translate: &|answer| {
                         self.translator
                             .render_answer(answer)
