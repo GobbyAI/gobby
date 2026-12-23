@@ -5,8 +5,10 @@
 //! The tests are plain `#[test]`s: the blocking seeding client owns a runtime of its own, so the
 //! async read runs on a runtime each test builds after seeding.
 
+#[cfg(unix)]
 use std::fs;
 use std::future::Future;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,8 +17,8 @@ use std::time::Duration;
 
 use crate::fixture_database::{empty_database, ready_database};
 use anyhow::{Context, Result};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE;
+#[cfg(unix)]
+use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::startup::readiness::{
@@ -115,6 +117,7 @@ enum Kek {
     Wrong,
 }
 
+#[cfg(unix)]
 fn wrong_kek() -> String {
     URL_SAFE.encode([0x5a_u8; 32])
 }
@@ -122,17 +125,22 @@ fn wrong_kek() -> String {
 /// A temporary home holding a `.secret_kek`; the key file's path is asserted under it.
 fn home(kek: Kek) -> TempDir {
     let home = TempDir::new().expect("a temporary home");
-    let path = home.path().join(".secret_kek");
-    assert!(
-        path.starts_with(home.path()),
-        "the key file is under the temporary home"
-    );
-    let contents = match kek {
-        Kek::Vector => text(&vector(), "kek"),
-        Kek::Wrong => wrong_kek(),
-    };
-    fs::write(&path, contents).expect("write the key file");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("key file mode");
+    #[cfg(unix)]
+    {
+        let path = home.path().join(".secret_kek");
+        assert!(
+            path.starts_with(home.path()),
+            "the key file is under the temporary home"
+        );
+        let contents = match kek {
+            Kek::Vector => text(&vector(), "kek"),
+            Kek::Wrong => wrong_kek(),
+        };
+        fs::write(&path, contents).expect("write the key file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("key file mode");
+    }
+    #[cfg(not(unix))]
+    let _ = kek;
     home
 }
 
@@ -301,6 +309,7 @@ fn read_then_readiness(url: &str, home: &Path) -> (Option<String>, usize) {
     (failure(&result), probes.count())
 }
 
+#[cfg(unix)]
 #[test]
 fn stored_values_are_read_for_this_start() -> Result<()> {
     let Some(run) = run_database() else {
@@ -347,6 +356,7 @@ fn stored_values_are_read_for_this_start() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn password_reference_opens_through_the_secret_store() -> Result<()> {
     let Some(run) = run_database() else {
@@ -433,6 +443,7 @@ fn missing_secret_row_reads_as_no_password() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn unseal_failure_fails_with_the_fixed_text() -> Result<()> {
     let Some(run) = run_database() else {
@@ -819,6 +830,7 @@ fn stored_boolean_test_mode_skips_before_any_unseal() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn stored_string_test_mode_runs_the_check() -> Result<()> {
     let Some(run) = run_database() else {
@@ -904,6 +916,7 @@ fn the_active_state_row_is_never_read() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn readiness_never_shows_credentials_userinfo_or_query() -> Result<()> {
     let Some(run) = run_database() else {

@@ -16,6 +16,8 @@
 //! mark and a receipt's acknowledgment that fail end the pass and fail the barrier, as
 //! Python's uncaught raise does.
 
+#![cfg(unix)]
+
 use super::*;
 use gobby_core::{
     family::{FamilyContext, lifecycle::SpawnKind},

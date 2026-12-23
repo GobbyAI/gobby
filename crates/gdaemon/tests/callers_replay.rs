@@ -48,9 +48,9 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::{activation_plan, selectable, surfaces};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
-use gobby_test_support::credentials::{
-    AgentTokenClaims, mint_agent_token, mint_session_token, write_capability_signing_key,
-};
+#[cfg(unix)]
+use gobby_test_support::credentials::write_capability_signing_key;
+use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token, mint_session_token};
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
@@ -1604,6 +1604,7 @@ fn code_index_grant_dispatch_matches_python() {
     assert_eq!((observed, logged), (expected, skipped));
 }
 
+#[cfg(unix)]
 #[test]
 fn recorded_callers_cases_replay_through_the_native_front_door() {
     let (run, client) = hub_run_database();

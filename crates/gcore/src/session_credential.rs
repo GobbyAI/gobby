@@ -6,8 +6,11 @@
 
 use std::borrow::Cow;
 use std::fmt;
+#[cfg(not(windows))]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(not(windows), test))]
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -109,6 +112,19 @@ pub fn extract(body: &str) -> (Cow<'_, str>, Option<SessionCredential>) {
 }
 
 /// Write the record under every key, owner-only.
+#[cfg(windows)]
+pub fn store(home: &Path, keys: &[String], credential: &SessionCredential) -> anyhow::Result<()> {
+    windows::store(home, keys, credential)
+}
+
+/// Read the record stored under one key. A record that fails its owner-only check is absent.
+#[cfg(windows)]
+pub fn load(home: &Path, key: &str) -> Option<SessionCredential> {
+    windows::load(home, key)
+}
+
+/// Write the record under every key, owner-only.
+#[cfg(not(windows))]
 pub fn store(home: &Path, keys: &[String], credential: &SessionCredential) -> anyhow::Result<()> {
     let dir = home.join(STORE_DIR);
     std::fs::create_dir_all(&dir)?;
@@ -121,6 +137,7 @@ pub fn store(home: &Path, keys: &[String], credential: &SessionCredential) -> an
 }
 
 /// Read the record stored under one key.
+#[cfg(not(windows))]
 pub fn load(home: &Path, key: &str) -> Option<SessionCredential> {
     let bytes = std::fs::read(record_path(home, key)).ok()?;
     serde_json::from_slice(&bytes).ok()
@@ -132,15 +149,19 @@ pub fn bound_for_provider(home: &Path, provider_session_id: &str) -> Option<Sess
         .filter(|credential| credential.provider_session_id == provider_session_id)
 }
 
+/// The record file name for one key.
+fn record_name(key: &str) -> String {
+    format!("{}.json", Uuid::new_v5(&RECORD_NAMESPACE, key.as_bytes()))
+}
+
+#[cfg(any(not(windows), test))]
 fn record_path(home: &Path, key: &str) -> PathBuf {
-    home.join(STORE_DIR).join(format!(
-        "{}.json",
-        Uuid::new_v5(&RECORD_NAMESPACE, key.as_bytes())
-    ))
+    home.join(STORE_DIR).join(record_name(key))
 }
 
 /// Write through a sibling temp file and rename it into place, so a reader never
 /// sees a partial record and a failed write leaves no temp file behind.
+#[cfg(not(windows))]
 fn write_owner_only(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let written = (|| -> std::io::Result<()> {
@@ -163,6 +184,7 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn owner_only_options() -> std::fs::OpenOptions {
     let options = std::fs::OpenOptions::new();
     #[cfg(unix)]
@@ -175,6 +197,7 @@ fn owner_only_options() -> std::fs::OpenOptions {
     options
 }
 
+#[cfg(not(windows))]
 fn restrict_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -185,6 +208,10 @@ fn restrict_dir(dir: &Path) -> std::io::Result<()> {
     let _ = dir;
     Ok(())
 }
+
+#[cfg(windows)]
+#[path = "session_credential/windows.rs"]
+mod windows;
 
 #[cfg(test)]
 #[path = "session_credential/tests.rs"]

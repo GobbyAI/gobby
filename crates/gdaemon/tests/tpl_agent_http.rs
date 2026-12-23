@@ -14,9 +14,12 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
@@ -35,12 +38,14 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::FAMILIES;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+#[cfg(unix)]
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
 use crate::admission_local::{BREAK_GLASS, CredentialHome};
 use crate::common;
 
@@ -51,6 +56,7 @@ mod writes;
 
 const HOST: &str = "127.0.0.1:60887";
 const PEER: &str = "127.0.0.1:4100";
+#[cfg(unix)]
 const KEY: [u8; 32] = [7; 32];
 const SESSION: &str = "4a000000-0000-4000-8000-000000000001";
 const PROJECT: &str = "4b000000-0000-4000-8000-000000000001";
@@ -64,6 +70,7 @@ const DETAIL: &str = "Agent API tokens cannot access agent definitions";
 /// How long a refused request is watched for a late backend dial.
 const QUIET: Duration = Duration::from_millis(200);
 /// The answer an admitted operator gets on a definition route no handler serves yet.
+#[cfg(unix)]
 const UNWIRED: &str = "definition_route_unavailable";
 
 /// Every method and path the definition routes answer (`agents.py:181-581`, `:836`).
@@ -86,6 +93,7 @@ fn claimed() -> Vec<(Method, String)> {
 
 /// Routes beside the definition routes that the family must leave to Python: the run routes
 /// of the same router and a near-miss prefix.
+#[cfg(unix)]
 fn beside() -> Vec<(Method, String)> {
     vec![
         (Method::GET, "/api/agents/running".to_owned()),
@@ -112,6 +120,7 @@ fn templates() -> &'static dyn RouteFamily<FrontDoorState> {
         .expect("the templates family is registered in FAMILIES")
 }
 
+#[cfg(unix)]
 fn now() -> i64 {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -120,6 +129,7 @@ fn now() -> i64 {
 }
 
 /// A live run token signed with the home's key.
+#[cfg(unix)]
 fn live_token() -> String {
     let token = mint_agent_token(
         &KEY,
@@ -138,6 +148,7 @@ fn live_token() -> String {
 }
 
 /// The identity headers a bound run token presents.
+#[cfg(unix)]
 const BOUND: [(&str, &str); 3] = [
     ("x-gobby-project-id", PROJECT),
     ("x-gobby-session-id", SESSION),
@@ -217,11 +228,11 @@ fn state(backend: SocketAddr) -> FrontDoorState {
 fn door(
     backend: SocketAddr,
     route: RouteBackend,
-    home: &CredentialHome,
+    home: &Path,
     authority: &Arc<Authority>,
 ) -> FrontDoor {
     let state = state(backend)
-        .with_credential_home(home.path().to_owned())
+        .with_credential_home(home.to_owned())
         .with_agent_authority(Arc::clone(authority) as Arc<dyn AgentAuthority>);
     let routes = BTreeMap::from([(gobby_templates::ROUTE_FAMILY.to_owned(), route)]);
     let families = [templates()];
@@ -331,34 +342,45 @@ fn refused(status: u16, message: &str, code: &str) -> (u16, Value) {
 #[tokio::test]
 async fn agent_definition_routes_refuse_agent_credentials_and_unavailable_authority() {
     let (backend, dialed) = common::recording_listener(SocketAddr::from(([127, 0, 0, 1], 0))).await;
+    let not_permitted = refused(401, REQUEST_REJECTED, "route_not_permitted");
+
+    #[cfg(unix)]
     let home = CredentialHome::new(BREAK_GLASS);
+    #[cfg(not(unix))]
+    let home = tempfile::tempdir().expect("a temporary Gobby home");
+    #[cfg(unix)]
     write_capability_signing_key(home.path(), &KEY).expect("write the signing key");
     let live = Authority::arc(false);
+    #[cfg(unix)]
     let down = Authority::arc(true);
-    let native = door(backend, RouteBackend::Native, &home, &live);
-    let native_down = door(backend, RouteBackend::Native, &home, &down);
+    let native = door(backend, RouteBackend::Native, home.path(), &live);
+    #[cfg(unix)]
+    let native_down = door(backend, RouteBackend::Native, home.path(), &down);
+    #[cfg(unix)]
     let token = live_token();
-    let mut agent_headers: Vec<(&str, &str)> = BOUND.to_vec();
-    agent_headers.push(("authorization", token.as_str()));
+    #[cfg(unix)]
+    let agent_headers = [BOUND.as_slice(), &[("authorization", token.as_str())]].concat();
     let api_key = format!("Bearer {}", api_key_format::generate());
-    let not_permitted = refused(401, REQUEST_REJECTED, "route_not_permitted");
 
     let mut observed = Vec::new();
     let mut expected = Vec::new();
     for (method, path) in claimed() {
-        let rows: [DoorRow<'_>; 5] = [
+        let rows: &[DoorRow<'_>] = &[
+            #[cfg(unix)]
             (
                 "the break-glass operator reaches the gate and no handler yet",
                 &native,
                 vec![("x-gobby-break-glass", BREAK_GLASS)],
                 refused(503, REQUEST_REJECTED, UNWIRED),
             ),
+            #[cfg(unix)]
             (
                 "a live agent bearer is off the capability matrix",
                 &native,
                 agent_headers.clone(),
                 not_permitted.clone(),
             ),
+            #[cfg(unix)]
             (
                 "an agent bearer under an unavailable authority is still off the matrix",
                 &native_down,
@@ -378,7 +400,7 @@ async fn agent_definition_routes_refuse_agent_credentials_and_unavailable_author
                 lookup_unavailable(),
             ),
         ];
-        for (label, front, pairs, answer) in rows {
+        for (label, front, pairs, answer) in rows.iter().cloned() {
             let row = format!("{method} {path}: {label}");
             observed.push((
                 row.clone(),
@@ -390,6 +412,7 @@ async fn agent_definition_routes_refuse_agent_credentials_and_unavailable_author
     assert_eq!(observed, expected);
     common::assert_never_dialed(&dialed, QUIET).await;
     assert_eq!(live.reads(), 0, "a matrix miss reads no liveness");
+    #[cfg(unix)]
     assert_eq!(down.reads(), 0, "a matrix miss reads no liveness");
 
     // Behind the front door the gate answers every claimed route itself: Python's 403 for an
@@ -473,11 +496,14 @@ async fn agent_definition_routes_refuse_agent_credentials_and_unavailable_author
     // would refuse; it carries no credential, since a claim row matches by path prefix and a
     // credential there is admitted before the family sees the route. Every definition route
     // stays Python's while the family keeps its default backend.
-    let proxied = door(backend, RouteBackend::Proxy, &home, &live);
+    #[cfg(unix)]
+    let proxied = door(backend, RouteBackend::Proxy, home.path(), &live);
     let mut forwarded = Vec::new();
     for (front, routes, pairs) in [
+        #[cfg(unix)]
         (&native, beside(), agent_headers.clone()),
         (&native, unrouted(), Vec::new()),
+        #[cfg(unix)]
         (&proxied, claimed(), agent_headers.clone()),
     ] {
         for (method, path) in routes {
@@ -485,7 +511,9 @@ async fn agent_definition_routes_refuse_agent_credentials_and_unavailable_author
             forwarded.push((format!("{method} {path}"), answer));
         }
     }
-    let total = beside().len() + unrouted().len() + claimed().len();
+    let total = unrouted().len();
+    #[cfg(unix)]
+    let total = total + beside().len() + claimed().len();
     let recorded = (200, Value::String("recorded".into()));
     assert!(
         forwarded.iter().all(|(_, answer)| *answer == recorded),

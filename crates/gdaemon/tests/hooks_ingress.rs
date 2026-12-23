@@ -45,7 +45,9 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
 };
 use gobby_sessions::transcript_service::TranscriptHost;
-use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
+use gobby_test_support::credentials::mint_session_token;
+#[cfg(unix)]
+use gobby_test_support::credentials::write_capability_signing_key;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;

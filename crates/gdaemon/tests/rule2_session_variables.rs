@@ -1,5 +1,7 @@
 //! Session-variable contracts for the direct MCP tools and the stdio relay.
 
+#![cfg(unix)]
+
 use anyhow::{Context, Result, bail, ensure};
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext};
 use serde_json::{Value, json};

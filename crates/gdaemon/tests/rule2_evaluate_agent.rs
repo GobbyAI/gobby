@@ -1,5 +1,7 @@
 //! Read-only agent evaluation contracts for the workflow registry.
 
+#![cfg(unix)]
+
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::http::{Method, StatusCode, header};

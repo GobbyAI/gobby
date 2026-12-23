@@ -34,14 +34,16 @@ pub(crate) mod pause;
 
 #[cfg(test)]
 pub(crate) mod claim_retry_probe {
+    #[cfg(unix)]
+    use std::future::Future;
     use std::{
         cell::Cell,
-        future::Future,
         time::{Duration, Instant},
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Progress {
+        #[cfg(unix)]
         Entry,
         Selected,
         LastWindow,
@@ -56,6 +58,7 @@ pub(crate) mod claim_retry_probe {
         static PROBE: Probe;
     }
 
+    #[cfg(unix)]
     pub(crate) async fn observe<T>(
         cutoff: Instant,
         work: impl Future<Output = T>,
@@ -76,6 +79,7 @@ pub(crate) mod claim_retry_probe {
         PROBE
             .try_with(|probe| {
                 let remaining = match probe.progress.get() {
+                    #[cfg(unix)]
                     Progress::Entry => Duration::from_millis(238),
                     Progress::Selected | Progress::LastWindow => Duration::from_millis(1),
                 };

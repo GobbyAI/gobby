@@ -511,7 +511,7 @@ async fn non_commit_branch_paths_proxy_for_api_key_and_confined_callers() -> Res
     let (addr, mut rx) = stub_backend().await?;
     let (state, cookie) = browser_state(addr)?;
     let door = native_door(family, state);
-    let authorization = format!("Bearer {}", common::channel::KEY);
+    let authorization = format!("Bearer {}", gobby_core::api_key_format::generate());
 
     for path in [
         "/api/source-control/branches/fixture",

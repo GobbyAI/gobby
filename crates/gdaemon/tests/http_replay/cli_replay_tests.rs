@@ -9,7 +9,9 @@
 //! Each probe below is a POSIX `sh` script that uses only shell builtins, so it reports its
 //! environment whatever `PATH` the observer gives it.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -22,6 +24,7 @@ use super::{
 };
 
 /// The operator daemon's default port, which no replay may dial or name.
+#[cfg(unix)]
 const DEFAULT_DAEMON_PORT: &str = "60887";
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
@@ -32,6 +35,7 @@ fn target_url() -> String {
 }
 
 /// Writes an executable `gobby` stand-in named `name` under `dir` with `body` as its script.
+#[cfg(unix)]
 fn probe(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write probe");
@@ -40,6 +44,7 @@ fn probe(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 /// A probe that prints its daemon URL, its homes and its home's `bootstrap.yaml`, one line each.
+#[cfg(unix)]
 fn environment_probe(dir: &Path) -> PathBuf {
     probe(
         dir,
@@ -59,11 +64,13 @@ fn environment_probe(dir: &Path) -> PathBuf {
 }
 
 /// The value of the first `prefix` line of `stdout`, if any.
+#[cfg(unix)]
 fn reported<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
     stdout.lines().find_map(|line| line.strip_prefix(prefix))
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_cli_case_runs_in_a_sealed_home_bound_to_its_daemon_url() {
     let (_, case) = v3_case("cli_schema_help.json");
     let dir = tempfile::tempdir().expect("probe dir");
@@ -145,11 +152,18 @@ async fn a_self_replayed_cli_case_is_answered_from_its_recording_without_running
     let dir = tempfile::tempdir().expect("probe dir");
     let marker = dir.path().join("ran");
     let mut transports = Transports::recorded();
-    transports.gobby = probe(
-        dir.path(),
-        "gobby-marker-probe",
-        &format!(": > '{}'\nprintf 'probe output\\n'\n", marker.display()),
-    );
+    #[cfg(unix)]
+    {
+        transports.gobby = probe(
+            dir.path(),
+            "gobby-marker-probe",
+            &format!(": > '{}'\nprintf 'probe output\\n'\n", marker.display()),
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        transports.gobby = dir.path().join("absent-probe.exe");
+    }
     assert_eq!(
         transports.cli_daemon_url, None,
         "a self-replay names no daemon"
@@ -190,23 +204,33 @@ async fn a_missing_cli_entry_point_is_a_typed_error_naming_its_path_and_uv_sync(
         .await
         .expect_err("a missing entry point is refused");
 
-    assert!(
-        matches!(
-            &error,
-            DriverError::MissingCli { case: name, path } if *name == case.name && *path == absent
-        ),
-        "a missing entry point is not the typed MissingCli error: {error:?}"
-    );
-    let message = error.to_string();
-    assert!(
-        message.contains(&case.name)
-            && message.contains(&absent.display().to_string())
-            && message.contains("uv sync --frozen"),
-        "the error names neither the missing path nor `uv sync --frozen`: {message}"
-    );
+    #[cfg(unix)]
+    {
+        assert!(
+            matches!(
+                &error,
+                DriverError::MissingCli { case: name, path } if *name == case.name && *path == absent
+            ),
+            "a missing entry point is not the typed MissingCli error: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&case.name)
+                && message.contains(&absent.display().to_string())
+                && message.contains("uv sync --frozen"),
+            "the error names neither the missing path nor `uv sync --frozen`: {message}"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        assert!(matches!(error, DriverError::UnsupportedSealedCli));
+        assert_eq!(error.to_string(), "sealed live CLI replay requires Unix");
+        assert_eq!(format!("{error:?}"), "UnsupportedSealedCli");
+    }
 }
 
 #[test]
+#[cfg(unix)]
 fn a_service_start_reset_requires_a_boolean() {
     let (_, mut case) = v3_case("cli_schema_help.json");
     let dir = tempfile::tempdir().expect("probe dir");
@@ -227,6 +251,7 @@ fn a_service_start_reset_requires_a_boolean() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_boolean_service_start_reset_is_admitted() {
     let (_, mut case) = v3_case("cli_schema_help.json");
     let dir = tempfile::tempdir().expect("probe dir");
@@ -244,6 +269,7 @@ fn a_boolean_service_start_reset_is_admitted() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_cli_daemon_url_on_the_default_port_is_refused_before_the_cli_runs() {
     let (_, case) = v3_case("cli_schema_help.json");
     let dir = tempfile::tempdir().expect("probe dir");
@@ -273,6 +299,7 @@ async fn a_cli_daemon_url_on_the_default_port_is_refused_before_the_cli_runs() {
 
 /// The error a live replay against `daemon_url` and `database_url` stops with, and whether the
 /// CLI ran before it stopped.
+#[cfg(unix)]
 async fn refused_run(daemon_url: &str, database_url: &str) -> (DriverError, bool) {
     let (_, case) = v3_case("cli_schema_help.json");
     let dir = tempfile::tempdir().expect("probe dir");
@@ -293,6 +320,7 @@ async fn refused_run(daemon_url: &str, database_url: &str) -> (DriverError, bool
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_cli_daemon_url_off_loopback_is_refused_before_the_cli_runs() {
     for host in ["example.com", "10.0.0.5", "0.0.0.0"] {
         let url = format!("http://{host}:{TARGET_PORT}");
@@ -306,6 +334,7 @@ async fn a_cli_daemon_url_off_loopback_is_refused_before_the_cli_runs() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_run_database_that_is_not_a_harness_database_on_the_test_hub_is_refused_first() {
     let refused = [
         "postgresql://gobby_test:gobby_test@10.0.0.5:60892/gobby_harness_4242_0123456789ab",

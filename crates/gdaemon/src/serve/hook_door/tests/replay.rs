@@ -29,12 +29,12 @@ use tokio::sync::Notify;
 use crate::{
     front_door::hook_execution::replay::InboxReplay,
     hook_flip_lifecycle::AdmittedDispatch,
-    hook_handlers::test_support::{with_hook_database, with_hook_database_on},
-    hook_inbox_drain::{
-        BARRIER_BUDGET, CheckedSession, DispatchOutcome, ReplayBinding, ReplayDispatch,
-    },
+    hook_handlers::test_support::with_hook_database,
+    hook_inbox_drain::{CheckedSession, DispatchOutcome, ReplayBinding, ReplayDispatch},
     hook_receipt_ack::HubReceiptAck,
 };
+#[cfg(unix)]
+use crate::{hook_handlers::test_support::with_hook_database_on, hook_inbox_drain::BARRIER_BUDGET};
 
 const HUB: Uuid = Uuid::from_u128(1);
 // The baseline seeds projects 0, 1, 2 and 0x060887 into every migrated database.

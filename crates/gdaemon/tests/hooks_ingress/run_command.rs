@@ -647,6 +647,7 @@ exit 0
 }
 
 #[test]
+#[cfg(unix)]
 fn command_uses_the_admitted_checkout_and_guarded_skill() {
     run_case(
         r#"/bin/cat > command-environment-input.json

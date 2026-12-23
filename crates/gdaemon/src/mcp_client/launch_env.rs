@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(unix)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

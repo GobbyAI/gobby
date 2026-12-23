@@ -13,18 +13,25 @@
 //! settled; its receipt stays in the inbox, and the step's pass settles it.
 
 use super::*;
+#[cfg(unix)]
 use gobby_core::{
-    family::{
-        ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel, lifecycle::SpawnKind,
-    },
-    recovery_step::{NativeRecoveryStep, RecoveryRegistry, RecoverySlot, StepInput},
+    family::lifecycle::SpawnKind,
+    recovery_step::{NativeRecoveryStep, StepInput},
 };
+use gobby_core::{
+    family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel},
+    recovery_step::{RecoveryRegistry, RecoverySlot},
+};
+#[cfg(unix)]
+use gobby_daemon::hook_inbox_drain::BARRIER_BUDGET;
 use gobby_daemon::{
-    hook_inbox_drain::{AckWait, BARRIER_BUDGET, BARRIER_POLL},
+    hook_inbox_drain::{AckWait, BARRIER_POLL},
     hook_receipt_ack::HubReceiptAck,
     lifecycle::ownership::{OWNER_TABLE, OwnerKey},
 };
-use std::{os::fd::AsRawFd, time::Instant};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+use std::time::Instant;
 
 /// A drain over `inbox` with a recorded dispatcher, so every row can pin that no hook ran.
 fn drain(hub: &Hub, inbox: &Inbox, acks: Arc<Acks>) -> (HubInboxDrain, Arc<Dispatches>) {
@@ -40,6 +47,7 @@ fn drain(hub: &Hub, inbox: &Inbox, acks: Arc<Acks>) -> (HubInboxDrain, Arc<Dispa
 }
 
 /// Runs the drain's recovery step once, as the driver does when the hooks family owns the slot.
+#[cfg(unix)]
 fn arm(runtime: &tokio::runtime::Runtime, drain: &HubInboxDrain) {
     let context = FamilyContext::unconfigured();
     let input = StepInput {
@@ -55,6 +63,7 @@ fn arm(runtime: &tokio::runtime::Runtime, drain: &HubInboxDrain) {
         .expect("the step runs");
 }
 
+#[cfg(unix)]
 fn hold_drain_lock(inbox: &Inbox) -> fs::File {
     let lock = fs::File::options()
         .read(true)
@@ -135,9 +144,12 @@ fn an_unarmed_drain_settles_nothing_before_any_lock() {
     let inbox = Inbox::new();
     let ack = live_id("unarmed");
     let path = inbox.put(&ack, &receipt("n-1-original"));
-    let (bytes, before) = (fs::read(&path).unwrap(), inode(&path));
+    let bytes = fs::read(&path).unwrap();
+    #[cfg(unix)]
+    let before = inode(&path);
     let acks = committed(&[]);
     let (drain, dispatch) = drain(&hub, &inbox, acks.clone());
+    #[cfg(unix)]
     let lock = hold_drain_lock(&inbox);
     for wait in [AckWait::Live, AckWait::Replay] {
         let started = Instant::now();
@@ -147,8 +159,11 @@ fn an_unarmed_drain_settles_nothing_before_any_lock() {
             "{wait:?}: no lock attempt"
         );
     }
+    #[cfg(unix)]
     drop(lock);
-    assert_eq!((fs::read(&path).unwrap(), inode(&path)), (bytes, before));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    #[cfg(unix)]
+    assert_eq!(inode(&path), before);
     assert!(acks.calls.lock().unwrap().is_empty(), "no query");
     assert!(dispatch.calls.lock().unwrap().is_empty());
     assert!(!processed(&runtime, &inbox, &ack));
@@ -167,14 +182,18 @@ fn a_live_ack_before_the_first_run_is_left_for_the_pass() {
     assert_eq!(settle(&runtime, &drain, AckWait::Live), 0);
     assert!(path.exists(), "the receipt stays for the pass");
     assert!(acks.calls.lock().unwrap().is_empty());
-    arm(&runtime, &drain);
-    assert!(!path.exists(), "the step's pass settles it");
-    assert!(processed(&runtime, &inbox, &ack));
+    #[cfg(unix)]
+    {
+        arm(&runtime, &drain);
+        assert!(!path.exists(), "the step's pass settles it");
+        assert!(processed(&runtime, &inbox, &ack));
+    }
 }
 
 /// P3 and E+: once the step has run, a receipt minted for that delivery and the hub is acked
 /// and consumed, under either wait.
 #[test]
+#[cfg(unix)]
 fn an_armed_drain_settles_a_committed_receipt() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
@@ -201,6 +220,7 @@ fn an_armed_drain_settles_a_committed_receipt() {
 
 /// E: a refused receipt, one minted for another delivery or machine, stays in place unmarked.
 #[test]
+#[cfg(unix)]
 fn an_armed_drain_retains_a_refused_receipt() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
@@ -226,6 +246,7 @@ fn an_armed_drain_retains_a_refused_receipt() {
 /// E2: only receipts are touched. Hook envelopes and an invalid file stay byte-identical and no
 /// hook is dispatched, under either wait.
 #[test]
+#[cfg(unix)]
 fn settlement_leaves_every_other_file_byte_identical() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
@@ -251,6 +272,7 @@ fn settlement_leaves_every_other_file_byte_identical() {
 
 /// F1: a live settlement waits for a pass's lock and settles once the lock is released.
 #[test]
+#[cfg(unix)]
 fn a_live_settlement_waits_for_the_lock_within_the_budget() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
@@ -280,13 +302,16 @@ fn a_live_settlement_waits_for_the_lock_within_the_budget() {
 }
 
 /// The fixed text a live settlement logs when its budget runs out (security K3).
+#[cfg(unix)]
 const BUDGET_EXPIRED: &str =
     "hub hook drain: live acknowledgments left for the next pass at the barrier budget";
 
 /// Collects formatted log lines.
 #[derive(Clone, Default)]
+#[cfg(unix)]
 struct Logs(Arc<Mutex<Vec<u8>>>);
 
+#[cfg(unix)]
 impl Logs {
     fn lines(&self) -> Vec<String> {
         String::from_utf8_lossy(&self.0.lock().unwrap())
@@ -296,6 +321,7 @@ impl Logs {
     }
 }
 
+#[cfg(unix)]
 impl std::io::Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
@@ -311,6 +337,7 @@ impl std::io::Write for Logs {
 /// one log line is the fixed text, with no session, path, delivery id or receipt id. The log is
 /// written by `settle_acks` itself, on the thread that awaits it.
 #[test]
+#[cfg(unix)]
 fn a_live_settlement_past_the_budget_settles_nothing() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
@@ -358,6 +385,7 @@ fn a_live_settlement_past_the_budget_settles_nothing() {
 
 /// F3: a replay's settlement tries the lock once and returns at once when a pass holds it.
 #[test]
+#[cfg(unix)]
 fn a_replay_settlement_under_a_held_lock_returns_at_once() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
@@ -377,11 +405,13 @@ fn a_replay_settlement_under_a_held_lock_returns_at_once() {
 
 /// Commits each receipt, and writes one more receipt into the inbox during the first ack: after
 /// that settlement listed the inbox.
+#[cfg(unix)]
 struct WritesDuringAck {
     late: (PathBuf, Vec<u8>),
     calls: Mutex<Vec<String>>,
 }
 
+#[cfg(unix)]
 impl ReceiptAck for WritesDuringAck {
     fn acknowledge<'a>(
         &'a self,
@@ -406,6 +436,7 @@ impl ReceiptAck for WritesDuringAck {
 /// F4: a settlement consumes the receipts it listed; one written after its listing is left for
 /// the next call.
 #[test]
+#[cfg(unix)]
 fn a_receipt_written_after_the_listing_waits_for_the_next_settlement() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();

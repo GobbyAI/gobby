@@ -5,24 +5,34 @@
 //! settles only once armed, so the settling rows arm it through its recovery step first, as the
 //! driver does when the hooks family owns the slot; the no-drain row pins the Unbound answer.
 
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Result;
 use gobby_agents::attention::AttentionStore;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
-use gobby_core::family::lifecycle::SpawnKind;
-use gobby_core::family::{ConfigEpoch, FamilyContext, config_channel};
+use gobby_core::family::{ConfigEpoch, config_channel};
+#[cfg(unix)]
+use gobby_core::family::{FamilyContext, lifecycle::SpawnKind};
 use gobby_core::hook_ledger::EpochScope;
+#[cfg(unix)]
 use gobby_core::recovery_step::{NativeRecoveryStep, StepInput};
+#[cfg(unix)]
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneHandles, Lanes, SweepMode};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
-use gobby_daemon::hook_inbox_drain::{
-    DispatchOutcome, HubInboxDrain, ReplayBinding, ReplayDispatch,
-};
+use gobby_daemon::hook_inbox_drain::HubInboxDrain;
+#[cfg(unix)]
+use gobby_daemon::hook_inbox_drain::{DispatchOutcome, ReplayBinding, ReplayDispatch};
+#[cfg(unix)]
 use gobby_daemon::hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome};
 use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_ops::WorkerOps;
@@ -31,11 +41,14 @@ use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher}
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
+#[cfg(unix)]
 use serde_json::{Value, json};
+#[cfg(unix)]
 use uuid::Uuid;
 
 use crate::hook_execution::{HUB, Hub, Logs, uuid};
 
+#[cfg(unix)]
 const RECEIPT: &str = "00000000-0000-4000-8000-00000000f401";
 const SWEEP_FAILED: &str = "Pending delivery-receipt sweep failed";
 
@@ -72,14 +85,17 @@ fn handles(hub: &Hub, drain: Option<Arc<HubInboxDrain>>) -> Result<LaneHandles> 
 
 /// A replay dispatcher the sweep must never call: it settles acknowledgements only.
 #[derive(Default)]
+#[cfg(unix)]
 struct NoReplays(Mutex<Vec<String>>);
 
+#[cfg(unix)]
 impl NoReplays {
     fn calls(&self) -> Vec<String> {
         self.0.lock().map(|calls| calls.clone()).unwrap_or_default()
     }
 }
 
+#[cfg(unix)]
 impl ReplayDispatch for NoReplays {
     fn dispatch<'a>(
         &'a self,
@@ -94,18 +110,22 @@ impl ReplayDispatch for NoReplays {
     }
 }
 
+#[cfg(unix)]
 type AckCall = (Uuid, Uuid, i32, String);
 
 /// Records each acknowledgement and answers Committed.
 #[derive(Default)]
+#[cfg(unix)]
 struct Acks(Mutex<Vec<AckCall>>);
 
+#[cfg(unix)]
 impl Acks {
     fn calls(&self) -> Vec<AckCall> {
         self.0.lock().map(|calls| calls.clone()).unwrap_or_default()
     }
 }
 
+#[cfg(unix)]
 impl ReceiptAck for Acks {
     fn acknowledge<'a>(
         &'a self,
@@ -131,6 +151,7 @@ impl ReceiptAck for Acks {
 }
 
 /// An armed hub inbox drain over `inbox`, whose home names the hub machine.
+#[cfg(unix)]
 struct Drain {
     _home: tempfile::TempDir,
     drain: Arc<HubInboxDrain>,
@@ -138,6 +159,7 @@ struct Drain {
     acks: Arc<Acks>,
 }
 
+#[cfg(unix)]
 impl Drain {
     /// Builds the drain and runs its recovery step once on `runtime`, which arms it.
     fn armed(runtime: &tokio::runtime::Runtime, hub: &Hub, inbox: PathBuf) -> Result<Self> {
@@ -207,6 +229,7 @@ fn sweep_logged_in(
 }
 
 /// Writes one pending delivery receipt named `ack_id` into `inbox` and returns its path.
+#[cfg(unix)]
 fn put_receipt(inbox: &Path, ack_id: &str) -> Result<PathBuf> {
     let path = inbox.join(format!("{ack_id}.json"));
     std::fs::write(
@@ -223,6 +246,7 @@ fn put_receipt(inbox: &Path, ack_id: &str) -> Result<PathBuf> {
 }
 
 /// Holds the drain lock a pass takes, as another pass would, until the file drops.
+#[cfg(unix)]
 fn hold_drain_lock(inbox: &Path) -> Result<std::fs::File> {
     let lock = std::fs::File::options()
         .read(true)
@@ -259,6 +283,7 @@ fn a_sweep_without_a_drain_does_nothing() -> Result<()> {
 /// acknowledgement in the hub inbox, for any session, before its handler, and replays no hook
 /// envelope (py hooks/inbox.py consume_pending_delivery_receipts).
 #[test]
+#[cfg(unix)]
 fn a_live_sweep_settles_every_pending_receipt_ack() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let runtime = runtime()?;
@@ -288,6 +313,7 @@ fn a_live_sweep_settles_every_pending_receipt_ack() -> Result<()> {
 /// A4: a sweep that fails only logs Python's warning, once, with no content, and the hook goes
 /// on (py hooks.py:459-462). The inbox becomes a regular file after arming, so settling fails.
 #[test]
+#[cfg(unix)]
 fn a_failed_sweep_only_logs() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let runtime = runtime()?;
@@ -315,6 +341,7 @@ fn a_failed_sweep_only_logs() -> Result<()> {
 /// a held drain lock its sweep tries once, returns at once, settles nothing and logs nothing. A
 /// live hook's sweep waits for the lock and settles once the holder lets go.
 #[test]
+#[cfg(unix)]
 fn a_replay_sweep_never_waits_on_a_held_drain_lock() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let runtime = runtime()?;
@@ -365,6 +392,7 @@ fn a_replay_sweep_never_waits_on_a_held_drain_lock() -> Result<()> {
 //   adapter emits it.
 
 mod door {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
@@ -396,6 +424,7 @@ mod door {
     fn hook_inbox(hub: &Hub) -> Result<PathBuf> {
         let inbox = hub.home.join("hooks").join("inbox");
         std::fs::create_dir_all(&inbox)?;
+        #[cfg(unix)]
         std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o700))?;
         Ok(inbox)
     }
@@ -514,6 +543,7 @@ mod door {
     /// whose ACK ghook emitted and applies its staged session variable, before the rule pass.
     /// RED: no inbox is bound, so the receipt stays prepared and nothing applies.
     #[test]
+    #[cfg(unix)]
     fn h12_the_next_before_tool_acks_the_prior_receipt_and_applies_its_staged_effects() -> Result<()>
     {
         let hub = claude_hub()?;
@@ -534,6 +564,7 @@ mod door {
     /// so it settles the prior receipt the same way. RED: no inbox is bound, and the door
     /// settles on BeforeTool only.
     #[test]
+    #[cfg(unix)]
     fn h12_a_permission_request_settles_the_prior_receipt() -> Result<()> {
         let hub = claude_hub()?;
         let inbox = hook_inbox(&hub)?;

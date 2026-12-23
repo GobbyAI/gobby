@@ -1,4 +1,5 @@
 //! Variable default contracts over the existing rules family and workflow tools.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::PathBuf;

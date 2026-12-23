@@ -108,7 +108,7 @@ impl InboxReplay {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_test_budget(mut self, budget: std::time::Duration) -> Self {
         self.test_budget = budget;
         self
