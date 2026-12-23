@@ -264,7 +264,8 @@ impl BackendSupervisor {
         markers: &mut IntentMarker,
     ) -> Result<StartNext> {
         let flag = StopFlag::new();
-        self.stop.attach(flag.clone());
+        self.stop
+            .attach_worker(flag.clone(), attachment.session.generation());
         let deadline = backend.spawned_at + READINESS_DEADLINE;
         let at_spawn = markers.at_spawn(self.stop.marker_slot().clone());
         let step = self

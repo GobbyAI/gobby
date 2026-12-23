@@ -98,6 +98,8 @@ pub struct AdmittedUnder(u64);
 struct Reserved {
     started: bool,
     flag: Option<StopFlag>,
+    worker_generation: Option<u64>,
+    worker_stop: Option<(u64, StopIntent)>,
     /// Advances each time a generation is attached or ended and at each lease lifetime's start
     /// and end, so an identity taken before any of them no longer matches.
     admission: u64,
@@ -144,6 +146,19 @@ struct Inner {
 /// The shared stop control. Clones share one reservation.
 #[derive(Clone)]
 pub struct StopControl(Arc<Inner>);
+
+/// Read-only access to the stop dispatched for a particular Python worker generation.
+#[derive(Clone)]
+pub struct WorkerStopView(Arc<Inner>);
+
+impl WorkerStopView {
+    pub(crate) fn intent(&self, generation: u64) -> Option<StopIntent> {
+        lock(&self.0.reserved)
+            .worker_stop
+            .filter(|(stopping, _)| *stopping == generation)
+            .map(|(_, intent)| intent)
+    }
+}
 
 /// The supervisor's end of the committed stops.
 pub struct StopRequests {
@@ -211,12 +226,26 @@ impl StopControl {
     /// An uncommitted admitted reservation is the exception: this attach ends its admission,
     /// so it can no longer commit and the new generation stays unfenced.
     pub fn attach(&self, flag: StopFlag) {
+        self.attach_flag(flag, None);
+    }
+
+    pub(crate) fn attach_worker(&self, flag: StopFlag, generation: u64) {
+        self.attach_flag(flag, Some(generation));
+    }
+
+    fn attach_flag(&self, flag: StopFlag, generation: Option<u64>) {
         let mut reserved = lock(&self.0.reserved);
         if reserved.started && !reserved.bound {
             flag.set();
         }
         reserved.flag = Some(flag);
+        reserved.worker_generation = generation;
+        reserved.worker_stop = None;
         reserved.admission += 1;
+    }
+
+    pub(crate) fn worker_stop_view(&self) -> WorkerStopView {
+        WorkerStopView(Arc::clone(&self.0))
     }
 
     /// The admission a lifecycle claim enters under, taken before its readiness check.
@@ -435,6 +464,7 @@ impl Drop for StopReservation {
 /// and its ticket and guard are dropped by the caller after the lock.
 fn settle_stale(inner: &Inner, reserved: &mut Reserved) {
     reserved.started = false;
+    reserved.worker_stop = None;
     inner.exit_intent.send_replace(None);
     inner.started.send_replace(false);
 }
@@ -465,6 +495,9 @@ impl StopRequests {
         let inner = &self.control.0;
         let mut reserved = lock(&inner.reserved);
         if reserved.dispatches(&stop) {
+            reserved.worker_stop = reserved
+                .worker_generation
+                .map(|generation| (generation, stop.request.intent));
             return Some(stop);
         }
         settle_stale(inner, &mut reserved);
@@ -504,6 +537,7 @@ impl StopRequests {
         // One critical section: a stop that begins after the release is never drained here.
         let mut reserved = lock(&inner.reserved);
         while self.rx.try_recv().is_ok() {}
+        reserved.worker_stop = None;
         inner.exit_intent.send_replace(None);
         reserved.started = false;
         inner.started.send_replace(false);

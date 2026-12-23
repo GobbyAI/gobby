@@ -929,3 +929,13 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     - The 2026-12-04 decision on a browser tied to one project stands until Josh changes it.
     - #26362 inventories existing hardcoded cross-project access limits after the port so they
       can move into agent definitions and rules.
+
+## Temporary activation divergences
+
+The Native hooks family forwards worker-form live POST `/api/hooks/execute` to the stopping
+Python worker only while its committed-stop generation owns that request. Python owns hook
+evaluation through Stop grace and the HTTP admission close. Requests that lose the selected
+generation receive the same `503 shutdown_in_progress` refusal. Replacement restores ordinary
+Native ownership for new requests. Ruling SHA256
+`b2612a93893433634a43ac713d54595b932d4f2f66d313ebdfd4549d9c8e4b9d`.
+Remove this branch when the Python worker is deleted.

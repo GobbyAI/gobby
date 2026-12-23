@@ -204,13 +204,26 @@ impl RouteTable {
         let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
             return unclaimed(state, request, entry.is_some()).await;
         };
-        if let Some(refusal) = super::worker_admission::hooks_refusal(
-            state,
-            entry.family.name(),
-            request.method(),
-            request.uri().path(),
-            request.headers(),
-        ) {
+        let stopping_hook = (entry.backend == RouteBackend::Native)
+            .then(|| {
+                super::worker_admission::stopping_hook_fence(
+                    state,
+                    entry.family.name(),
+                    request.method(),
+                    request.uri().path(),
+                    request.headers(),
+                )
+            })
+            .flatten();
+        if stopping_hook.is_none()
+            && let Some(refusal) = super::worker_admission::hooks_refusal(
+                state,
+                entry.family.name(),
+                request.method(),
+                request.uri().path(),
+                request.headers(),
+            )
+        {
             return refusal;
         }
         // The family reads the admission in `claims()`. A claimed refusal is answered and
@@ -250,7 +263,10 @@ impl RouteTable {
         let request = Request::from_parts(parts, body);
         match (entry.backend, claimed, refusal) {
             (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),
-            (RouteBackend::Native, true, None) => call(&entry.router, request).await,
+            (RouteBackend::Native, true, None) => match stopping_hook {
+                Some(fence) => proxy::forward_stopping_hook(state, request, fence).await,
+                None => call(&entry.router, request).await,
+            },
             (RouteBackend::Native, false, Some(refusal)) if config_patch => refusal.into_response(),
             (RouteBackend::Compare, true, refusal) => {
                 let mut request = request;
