@@ -261,7 +261,7 @@ impl StoredConfigReader {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn with_startup_diagnostics(
         mut self,
         diagnostics: super::diagnostics::StartupDiagnostics,
