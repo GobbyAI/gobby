@@ -158,6 +158,9 @@ impl BackendSupervisor {
         pulse: &mut Pulse<'_>,
         in_flight: Option<InFlight<'_>>,
     ) -> Result<StopEnd> {
+        if let Some(driver) = self.recovery_driver() {
+            driver.commit_stop();
+        }
         let driver_start = Instant::now();
         let CommittedStop {
             request,
@@ -289,6 +292,9 @@ impl BackendSupervisor {
         stop: CommittedStop,
         pulse: &mut Pulse<'_>,
     ) -> Option<SupervisorExit> {
+        if let Some(driver) = self.recovery_driver() {
+            driver.commit_stop();
+        }
         let CommittedStop {
             request,
             budget,

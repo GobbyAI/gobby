@@ -228,6 +228,12 @@ impl RecoveryDriver {
         }
     }
 
+    pub(crate) fn commit_stop(&self) {
+        if let Some(writer) = &self.admission {
+            writer.commit_stop();
+        }
+    }
+
     pub(crate) fn startup_entries(
         &self,
         session: &crate::lifecycle::worker_handshake::WorkerSession,
