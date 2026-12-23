@@ -6203,6 +6203,8 @@ The exception covers the deletions and the rewrites they required, with no other
 - **Batch 33 record fold landed (#26269, landing 1523).** Candidate `55cbd44431e9bbeca1f2878b2c775bb834fcb7b5` landed at `dcfb4b7672e0d4c0f7d81ccbb235ea61b9ca7cc9`. See the Batch 33 header and its numbered rows in this record.
 - **Batch 34 record fold landed (#26269, landing 1524).** `dd6f87b5d7e8b01a63114ee5b809b027cdbbb484` fast-forwarded on `0.9.0`. See the Batch 34 header and its numbered rows in this record.
 - **Batch 35 record fold landed (#26269, landing 1525).** `1df33a0e548e065d42fb2213eb1fdecd891dc6d6` fast-forwarded on `0.9.0`. See the Batch 35 header and its numbered rows in this record.
+- **Record batch 37.** Numbered receipts from coordinator gobby#23332 cover 11 landings 1526–1536 and end at the pushed tip `d48b3e7adc9f22d83d2b59f6593870e518723ae9`. Landing 1526 fast-forwarded. Git corroborates the other ten titled merges. Clerk gobby#23431 folded the batch. The next receipt is 1537.
+- **Batch 36 record fold landed (#26269, landing 1526).** `455be44608456a08a0fc327383247a6d0f51418c` fast-forwarded on `0.9.0`. See the Batch 36 header and its numbered rows in this record.
 <!-- gport:end found:P0-RECORD -->
 
 ### P0-HARNESS
@@ -6342,6 +6344,7 @@ The exception covers the deletions and the rewrites they required, with no other
 - **Hosted Rust jobs start an isolated graph store (#27090, landing 1513).** Candidate `ee408497737523638a3a837148a64c8131a52a90` landed at `3dd70c1e2dc82fd111ddb04c155160da062d41e1`. Fix 5490 adds the test FalkorDB action and wires it into the Rust workflow. The coordinator recorded main-tip check b338 passing before push.
 - **Hosted PostgreSQL Rust tests receive the job database URL (#27083, landing 1518).** Candidate `c195d1ba2257657a822139830d8ba3c50e55d2ab` landed at `570422775f25b913a6ec485b4176bc8f11d1736f`. GREEN 5497 R3 gives the PostgreSQL-backed Rust job its database URL. Later hosted execution reported the remaining hub-guard port mismatch, which the coordinator assigned follow-up pair 5543/5544.
 - **Hosted coverage job frees runner disk before building (#27107, landing 1522).** Candidate `78ded64f14617e84c2deb04d7f6c049912154957` landed at `98411358ce1e6d1ac44264c4867408bb448f681d`. RED 5521 pins cleanup as the first step. GREEN 5522 removes unused preinstalled Android, .NET and GHC trees and logs disk headroom before the instrumented build. The coordinator recorded main-tip check b345 passing.
+- **Hosted Rust test hub uses an admitted loopback port (#27083, landing 1529).** Candidate `b9dd18c0f737cdb5e5a07d7fc2654f60f98f0b9d` landed at `18e1275ff44be078c3128edc2151968c4decdc71`. RED 5543 and GREEN 5544 move the PostgreSQL-backed job from port 15432 to 60892 and align the job database URLs while retaining the test-hub guard. Main-tip check b348 passed.
 <!-- gport:end found:P0-HARNESS -->
 
 ### P0-DECISIONS
@@ -6478,6 +6481,11 @@ The exception covers the deletions and the rewrites they required, with no other
 - **gclient suite fixtures compile on Windows (#27086, landing 1509).** Candidate `dba5f2fca70d61e77815cccf5afe6cd2f307092c` landed at `d1d4765814c7a17c263f09e1360370faad6e1035`. GREEN 5483 adapts the remaining client loop, liveness, mock daemon, outage, teardown and workspace fixtures for the Windows compile check.
 - **Workspace declarations follow platform availability (#27071, landing 1511).** Candidate `6d34fc9ad1bebac4c03bf2ac7a24f68b1570c2ca` landed at `3367d3205d9ac15171f343aa10576421971c359d`. Fix 5489 aligns Unix-only declarations and fixtures with platform availability across the workspace. The coordinator recorded main-tip check b336 passing.
 - **Session and client test targets compile on Windows (#27071, landing 1521).** Candidate `5181afa8ad0d02d64c342d57f058585f801ca7b7` landed at `1fcd6e74a7c93907bb305b2c3ffb3bd1af6d67ee`. GREEN 5498 updates the session message and client teardown fixtures. The coordinator recorded main-tip check b344 passing before push.
+- **Managed checkout Git observations select a platform implementation (#27110, landing 1527).** Candidate `d3c07ee19c54e892b8c45392a82c6a8889f0827d` landed at `892274effcbf8fe8eea2711ac57a94ed0c8878da`. RED 5527 and GREEN 5528 cover checkout detail and status. Hosted MSVC run 51181790476 no longer reported the two checkout import errors. Other workspace compile failures remained.
+- **Windows workflow imports and reloads use confined reads (#27109, landing 1530).** Candidate `ec8834d4efbdfcc53270d3426ea6a5278a129972` landed at `4323a291b2fb420d2ebfe098670c621384c59e50`. RED 5525 and GREEN 5526 cover Windows pipeline import and reload through the platform read provider. This is separate from the agent and project portability changes in the adjacent receipts.
+- **Windows recovery preserves claims when inventory is unavailable (#27111, landing 1531).** Candidate `5b1ed68cc9d9b4a0658cea0a5b5481753cb28792` landed at `d5893e22613023df136d3c4c0da928eec40e1647`. RED 5529 and GREEN 5530 retain the Unix process probes and return unavailable evidence when authenticated host inventory cannot be observed.
+- **Windows project marker refresh preserves typed refusals (#27114, landing 1532).** Candidate `c3960e826e7c256851738a377dd85eda460e5bab` landed at `63bef7bc8ce861814d7751df06e7a883f540ec5a`. RED 5539 and GREEN 5540 cover the Windows refusal result types. Main-tip check b351 passed. Hosted Rust CI 51189779525 exposed separate agent test and daemon failures.
+- **Sandbox test fixtures updated for Windows compilation (#27119, landing 1536).** Candidate `8f33c50300b2369005b7b2cb09cf5eac73574635` landed at `d48b3e7adc9f22d83d2b59f6593870e518723ae9`. The targeted change updates the run-list sandbox and retained-count fixtures. The coordinator pushed this tip and opened hosted Rust CI 51206289579. Both workspace MSVC check outcomes were pending when the batch was drafted.
 <!-- gport:end found:REC-PLATFORM -->
 
 ### REC-CATALOG
@@ -8164,6 +8172,7 @@ The exception covers the deletions and the rewrites they required, with no other
 - **Closing a task archives plans of ancestor epics closed with it (#26964, landing 1332).** Candidate `6e1d865865f4b9107abad0b75b595c343e5d5b9d` landed at `e04763de68d95301ce3708be37ee840a8e9ae561`. RED 5102 (`13d30d9553`) and GREEN 5103 extend the dormant close route recorded in batch 31. The coordinator recorded the main-tip check passing.
 - **Delete or reparent archives plans of ancestor epics closed by the operation (#26964, landing 1351).** Candidate `4a823f2d1d74d637d193927676580bd11d0c9b7e` landed at `cef66593eb23af7deec229a311d7cbe6c4f3a169`. The merged candidate includes RED 5145 (`86917b691c`) and GREEN 5146 (`e0940206f3`). This follows close-triggered archival at 1332.
 - **Dormant Tasks candidate assembly (#27002, landing 1371).** Candidate `bff6e35620133c4ff5d7c2bbb37126f9f6b50b6c` landed at `e27b998d3a3511a92676307ab4c6ed6b26205588`. The merged candidate carries RED 5238 (`2b0daa1a56`) and GREEN 5239 (`b91b1bb1d9`). Coordinator receipt `5addab69`; main-tip check passed and task closed.
+- **Native task closure binds policy at family startup (#27103, landing 1533).** Candidate `2e71397d5712c5b66c00bc495346785fd1a3afe4` landed at `9bf952c6bd81d4c1a3b0a35d15f742949d358d43`. The tests-first and implementation pair adds coverage for the production closure evaluator binding. Main-tip check b352 passed and the leaf closed.
 <!-- gport:end found:B0-CLOSE -->
 
 ### CP-TEMPLATE-REVIEW
@@ -8545,6 +8554,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Plan validation answer as JSON (#26984, landing 1353).** Candidate `5b13c814d6cf5b61481f1a3928693ba0387a1328` landed at `1add65d40b1ab055684cceebb52909096fb4e86d`. The merged candidate includes RED 5170 (`fbc19d3e23`) and GREEN 5171 (`2fa21df36f`). The coordinator recorded the task closed.
 - **Contained plan-file reader, pair 33 (#27009, landing 1378).** Candidate `47f2498aa465809e3f0f41767f991f47600c145e` landed at `57addc73156d4ef475621136b9acbe0c3f20bb1a`. RED 5257 and GREEN 5258 read below the held checkout directory without following links. The reader distinguishes outside-checkout, symlink, missing and unreadable outcomes. `plan_answer` renders them. Coordinator receipt `d56f15a2`. The first native route has its own entry at 1396.
 - **First dormant native validate_plan_file route, pair 34 (#27015, landing 1396).** Candidate `2a425f9184bb236d64d12f34f2ae4d04c75e867e` landed at `513cf08454a8b3dae72710ae90ff96426adaffb3`. RED 5273 and GREEN 5274 require a verified caller project and resolve its primary checkout on the daemon machine. File, Git and symbol work runs on a blocking thread. `HubSymbolIndex` uses the daemon machine and validation expects the verified project. Coordinator receipt `50f48323`.
+- **Native plan reads are bounded and completion checks repository ownership (#27113, landing 1534).** Candidate `15eb68afe8b7b414b7ad6b27c6d2c4d485b61a5c` landed at `0ffead6b2aad36a1e7786470d69a5e850572c58d`. RED 5545 and GREEN 5546 cover the configured file-read cap and the repository ownership proof used by plan completion. The production native route and config write stayed dormant. Main-tip check b353 passed and the leaf closed.
 <!-- gport:end found:PLANS -->
 
 ### AI-2
@@ -9036,6 +9046,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Native run recovery step (#27014, landing 1429).** Candidate `ed3a67e24205f7d50cb702ba856f5f2a9caa7ef8` landed at `a429ee42e32927152246d08800a4e0fa5b9cde12`. RED 5226 and GREEN 5227 land the run recovery step, including the split tests-only witnesses carried by the candidate.
 - **Native sweep ends dead-terminal and timed-out local runs (#26965, landing 1439).** Candidate `e2ded40fc1d4217745b06e6b42ea2cede1598cb0` landed at `2904dcc19b61e523531c92ab5f674eb928ed1bf9`. GREEN 5140 v5 lands the native sweep. The RED follow-ups exercise owner-scoped setup and runs whose terminal has not been checked.
 - **Run recovery test releases survive hub latency (#26898, landing 1471).** Candidate `a34b7182250df8ffc9274d4eca4e0cdf56bb5355` landed at `1556cc58f0451ee18ed0fc8b6e08f7272b0b36c3`. GREEN 5401 r2 repairs the recovery witnesses so hub latency does not lose the test release.
+- **Linux sandbox reaper skips a redundant mode conversion (#27108, landing 1528).** Candidate `35ae92aa285907d7575512721cf1119d6a360d27` landed at `5409d044117d3323b68da0b34518c992dc4fc697`. RED 5523 and GREEN 5524 cover the Linux-only compile fix. Main-tip check b347 passed.
 <!-- gport:end found:AG-2 -->
 
 ### CP-WAVE2-REVIEW
@@ -9649,6 +9660,7 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 
 - **Dormant rules text escaping (#26699).** Candidate `5a1bc93f1a` landed at `52cb485657`. List, show, enable, disable and usage errors escape control and format characters in text. Embedded newlines print as a visible backslash-n. Python prints these characters raw. JSON keeps its existing encoding (coordinator `c13af3ba`).
 
+- **Rules family defaults to Native and HTTP deletes update the user export (#27101, landing 1535).** Candidate `0710d488de4ade23b3669ad96acf59aae269cc3e` landed at `5a4daaf17d9747c252fea226f08a0bb86403607f`. RED 5501 and GREEN 5502 set the default backend to Native in source and remove the global YAML export for HTTP-deleted user rules. Main-tip check b354 passed. The coordinator kept the leaf open for the gateway test follow-up. This receipt records the source landing and push, with no installed cutover attested.
 <!-- gport:end found:RULE-2 -->
 
 ### HOOK-ADAPT-1
