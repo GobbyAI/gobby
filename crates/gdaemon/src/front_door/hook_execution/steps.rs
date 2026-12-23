@@ -13,13 +13,13 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::telemetry::Telemetry;
 use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission, AgyDispatches, render_hook};
-use gobby_ingress::adapters::capabilities::provider_capabilities;
+use gobby_ingress::adapters::capabilities::{ContextChannel, provider_capabilities};
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::CodexAdapter;
 use gobby_ingress::adapters::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
 use gobby_ingress::adapters::degradation::{
-    AdapterDegradation, ContextEffect, ContextError, ContextPiece, carried_context,
-    carried_context_variable,
+    AdapterDegradation, AdapterDegradationKind, ContextEffect, ContextError, ContextPiece,
+    carried_context, carried_context_variable,
 };
 use gobby_ingress::adapters::droid::DroidAdapter;
 use gobby_ingress::adapters::grok::{GrokAdapter, GrokSpillReader};
@@ -44,6 +44,7 @@ use crate::nodes::hooks::codex_observations::{CodexObservationLimits, ReadWindow
 
 type NativeError = Box<dyn Error + Send + Sync>;
 type ContextEffects<'a> = dyn FnMut(ContextEffect) -> Result<(), String> + 'a;
+type Recorder<'a> = dyn Fn(AdapterDegradation<'_>) + 'a;
 
 /// The verified row as the proof a claim merge compares with the stored one. Its project is
 /// the row's own, never the delivery's.
@@ -204,7 +205,7 @@ impl Translator {
             None => self.codex_permit().await?,
             held => held,
         };
-        self.step(permit, |native, delivery| native.to_event(delivery))
+        self.step(permit, |native, delivery, _| native.to_event(delivery))
             .await
     }
 
@@ -222,7 +223,8 @@ impl Translator {
     /// context cannot be carried is rendered again without it, so the tool stays blocked; so
     /// is an AGY forced continuation, which is its denied turn end. Any other answer keeps
     /// the error. A Grok or Droid answer pages through `carrier`'s session queue, read only
-    /// when a receipt can carry its remainder (degradation.py:168-221).
+    /// when a receipt can carry its remainder (degradation.py:168-221), and each paging is
+    /// counted under that queue's channel (degradation.py:201-213).
     pub(super) async fn render_decision(
         self: &Arc<Self>,
         response: HookResponse,
@@ -235,16 +237,27 @@ impl Translator {
             ..HookResponse::default()
         };
         let agy = self.kind == AdapterKind::Agy;
-        let (variable, pending) = self.carried_queue(carrier).await.unzip();
+        let (channel, variable, pending) = match self.carried_queue(carrier).await {
+            Some((channel, variable, pending)) => (Some(channel), Some(variable), pending),
+            None => (None, None, None),
+        };
         let permit = self.codex_permit().await?;
-        self.step(permit, move |native, _| {
+        self.step(permit, move |native, delivery, record| {
             let mut step_notice_ids = Vec::new();
             let mut remainder = None;
-            let error = match native.to_native(response, pending.flatten(), &mut |effect| {
+            let error = match native.to_native(response, pending, &mut |effect| {
                 match effect {
                     ContextEffect::StepNoticesEmitted(ids) => step_notice_ids.extend(ids),
                     ContextEffect::Stage(rows) => remainder = Some(rows),
-                    _ => {}
+                    // The report's sizes stay out of the counter.
+                    ContextEffect::Report(_) => record(AdapterDegradation {
+                        provider: delivery.source,
+                        hook_type: delivery.hook_type,
+                        kind: AdapterDegradationKind::ContextPaged,
+                        response_field: "context",
+                        destination_channel: channel.unwrap_or(ContextChannel::None.as_str()),
+                        detail: None,
+                    }),
                 }
                 Ok(())
             }) {
@@ -290,16 +303,16 @@ impl Translator {
         &self,
         answer: HookResponse,
     ) -> Result<Map<String, Value>, AdapterExecutionError> {
-        self.with_adapter(move |native, _| native.to_native(answer, None, &mut |_| Ok(())))
+        self.with_adapter(move |native, _, _| native.to_native(answer, None, &mut |_| Ok(())))
     }
 
-    /// The variable of a Grok or Droid hook's carried queue and its rows: the queue is absent
-    /// without a carrier or when it cannot be read (degradation.py:168-221), so context that
-    /// needs a second page keeps today's typed error.
+    /// The channel and variable of a Grok or Droid hook's carried queue and its rows: the queue
+    /// is absent without a carrier or when it cannot be read (degradation.py:168-221), so
+    /// context that needs a second page keeps today's typed error.
     async fn carried_queue(
         &self,
         carrier: Option<(Uuid, &Pool)>,
-    ) -> Option<(Cow<'static, str>, Option<Vec<ContextPiece>>)> {
+    ) -> Option<(&'static str, Cow<'static, str>, Option<Vec<ContextPiece>>)> {
         let hook_type = self.envelope.hook_type.as_str();
         let channel = match self.kind {
             AdapterKind::Grok => provider_capabilities(&self.envelope.source)?
@@ -321,7 +334,7 @@ impl Translator {
             |read| read.map(Option::unwrap_or_default),
             |error| tracing::warn!("the carried context queue could not be read: {error}"),
         );
-        Some((variable, pending))
+        Some((channel, variable, pending))
     }
 
     /// The permit of a Codex step, whose observations read files. The caller owns the
@@ -342,7 +355,9 @@ impl Translator {
     async fn step<T: Send + 'static>(
         self: &Arc<Self>,
         permit: Option<OwnedSemaphorePermit>,
-        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>) -> Result<T, NativeError> + Send + 'static,
+        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>, &Recorder<'_>) -> Result<T, NativeError>
+        + Send
+        + 'static,
     ) -> Result<T, AdapterExecutionError> {
         let Some(permit) = permit else {
             return self.with_adapter(step);
@@ -358,7 +373,7 @@ impl Translator {
 
     fn with_adapter<T>(
         &self,
-        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>) -> Result<T, NativeError>,
+        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>, &Recorder<'_>) -> Result<T, NativeError>,
     ) -> Result<T, AdapterExecutionError> {
         let delivery = self.delivery();
         let hook_type = self.envelope.hook_type.as_str();
@@ -394,6 +409,7 @@ impl Translator {
                     &CodexAdapter::new(hook_type, self.scope, &mut reads, observations.as_ref())
                         .with_degradation_recorder(&record),
                     &delivery,
+                    &record,
                 )
             }
             None => match self.kind {
@@ -406,6 +422,7 @@ impl Translator {
                         record: &record,
                     },
                     &delivery,
+                    &record,
                 ),
                 AdapterKind::Droid => step(
                     &DroidStep {
@@ -416,6 +433,7 @@ impl Translator {
                         record: &record,
                     },
                     &delivery,
+                    &record,
                 ),
                 AdapterKind::Agy => step(
                     &AgyStep {
@@ -426,6 +444,7 @@ impl Translator {
                         record: &record,
                     },
                     &delivery,
+                    &record,
                 ),
                 _ => step(
                     &ClaudeAdapter::new(hook_type, self.scope, &mut reads)
@@ -435,6 +454,7 @@ impl Translator {
                         })
                         .with_degradation_recorder(&record),
                     &delivery,
+                    &record,
                 ),
             },
         };

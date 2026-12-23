@@ -3,11 +3,17 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::telemetry::{Sample, SampleValue, Telemetry};
 use gobby_ingress::adapters::select;
 use gobby_ingress::envelope::Envelope;
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::event::{HookDecision, HookResponse};
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -209,4 +215,122 @@ fn supported_answer_counts_nothing() {
         .render_answer(HookResponse::default())
         .expect("the answer renders");
     assert_eq!(telemetry.snapshot(), Vec::<Sample>::new());
+}
+
+/// A migrated database on the isolated test hub. It holds no session, so a carried queue reads
+/// as present and empty.
+fn carrier_database() -> anyhow::Result<RunDatabase> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
+    anyhow::ensure!(
+        guard.mode == GuardMode::TestHub,
+        "use the isolated test hub"
+    );
+    let identity = schema_identity();
+    Ok(start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?)
+}
+
+/// An answer of `decision` whose context needs two pages. Only a denial carries a reason.
+fn two_pages(decision: HookDecision) -> HookResponse {
+    HookResponse {
+        decision,
+        reason: (decision == HookDecision::Deny).then(|| "blocked by a synthetic rule".into()),
+        context: Some("synthetic context line\n".repeat(600)),
+        ..HookResponse::default()
+    }
+}
+
+/// Renders `response` for `source`'s `hook_type` with a carrier on the test hub, and returns
+/// whether its context was shown and the paging samples counted.
+fn paged_render(
+    source: &str,
+    hook_type: &str,
+    response: HookResponse,
+) -> anyhow::Result<(bool, Vec<Sample>)> {
+    let database = carrier_database()?;
+    let telemetry = isolated();
+    let translator = Arc::new(translator(source, hook_type, telemetry));
+    let shown = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-paging-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let rendered = translator
+                .render_decision(response, Some((Uuid::new_v4(), &pool)))
+                .await?;
+            anyhow::Ok(rendered.context_shown)
+        })?;
+    let paging = telemetry
+        .snapshot()
+        .into_iter()
+        .filter(|sample| sample.labels.contains(&("kind", "context_paged".into())))
+        .collect();
+    Ok((shown, paging))
+}
+
+/// degradation.py:201-213: a Grok answer paged through its carried queue counts one paging.
+/// Grok renders no context with a pre-tool refusal (grok.rs:438-444), so the paged answer is
+/// an allow.
+#[test]
+fn grok_paged_context_counts_its_paging() -> anyhow::Result<()> {
+    assert_eq!(
+        paged_render("grok", "pre_tool_use", two_pages(HookDecision::Allow))?,
+        (
+            true,
+            vec![counted(
+                "grok",
+                "pre_tool_use",
+                "context_paged",
+                "context",
+                "additionalContext"
+            )]
+        )
+    );
+    Ok(())
+}
+
+/// A Droid tool call pages through its deny-reason channel and counts it there.
+#[test]
+fn droid_paged_context_counts_its_paging() -> anyhow::Result<()> {
+    assert_eq!(
+        paged_render("droid", "PreToolUse", two_pages(HookDecision::Deny))?,
+        (
+            true,
+            vec![counted(
+                "droid",
+                "PreToolUse",
+                "context_paged",
+                "context",
+                "permissionDecisionReason"
+            )]
+        )
+    );
+    Ok(())
+}
+
+/// A kind with no carried queue refuses the overflow before any page (degradation.py:196-199):
+/// the denial stands without its context, and nothing is counted as paged.
+#[test]
+fn queueless_overflow_counts_no_paging() -> anyhow::Result<()> {
+    assert_eq!(
+        paged_render("claude", "pre-tool-use", two_pages(HookDecision::Deny))?,
+        (false, Vec::new())
+    );
+    Ok(())
 }
