@@ -7712,8 +7712,7 @@
             "name": "synthetic-gw-schema-gate",
             "definition": {
               "event": "before_tool",
-              "group": "progressive-discovery",
-              "when": "tool_input.get('server_name') == 'corpus-stdio' and tool_input.get('tool_name') == 'echo' and not is_tool_unlocked(tool_input) and variables.get('enforce_tool_schema_check', True)",
+              "when": "event.metadata.get('_cli_internal_request') is not True and tool_input.get('server_name') == 'corpus-stdio' and tool_input.get('tool_name') == 'echo' and not is_tool_unlocked(tool_input) and variables.get('enforce_tool_schema_check', True)",
               "effects": [
                 {
                   "type": "block",

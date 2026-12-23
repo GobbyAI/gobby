@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.1.0"
 tags: [progressive-discovery, enforcement, mcp, gobby, default]
 
 rules:
@@ -7,7 +7,7 @@ rules:
     event: after_tool
     enabled: true
     priority: 22
-    when: "tool_input.get('server_name') and (event.data.get('mcp_tool') == 'list_tools' or event.data.get('tool_name') in ('list_tools', 'mcp__gobby__list_tools'))"
+    when: "event.metadata.get('_cli_internal_request') is not True and tool_input.get('server_name') and (event.data.get('mcp_tool') == 'list_tools' or event.data.get('tool_name') in ('list_tools', 'mcp__gobby__list_tools'))"
     effects:
       - type: set_variable
         variable: listed_servers
