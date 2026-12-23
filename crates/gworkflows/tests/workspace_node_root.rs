@@ -243,3 +243,110 @@ async fn unresolved_fallback_root_refuses_node_workspace_checks() {
         "each check must return a violation before checkout: {outcomes:?}"
     );
 }
+
+const HUB_OTHER: &str = "/synthetic/hub/agents_workspaces/two/example/session-two/note.txt";
+
+#[tokio::test]
+async fn an_unbound_or_misshapen_node_folder_keeps_the_host_root() {
+    let cases = [
+        ("both unset", json!({})),
+        (
+            "relative folder",
+            json!({"_agent_workspace_dir": "a/b/c/d"}),
+        ),
+        (
+            "dot-dot folder",
+            json!({
+                "_agent_workspace_dir": "/synthetic/node/agents_workspaces/one/example/../session-one",
+            }),
+        ),
+        (
+            "third ancestor not agents_workspaces",
+            json!({"_agent_workspace_dir": "/synthetic/node/workspaces/one/example/session-one"}),
+        ),
+    ];
+    let mut outcomes = Vec::new();
+    for (case, variables) in &cases {
+        for tool in ["Read", "Write"] {
+            for (target, expected) in [(HUB_OTHER, true), (OTHER, false)] {
+                let mut seat = StoredSeat::operator();
+                let (result, _) = decision(tool, target, variables, HUB_ROOT, &mut seat).await;
+                if result != Ok(expected) {
+                    outcomes.push((*case, tool, target, result));
+                }
+            }
+        }
+    }
+    assert!(
+        outcomes.is_empty(),
+        "the host root judges each node case: {outcomes:?}"
+    );
+}
+
+async fn hub_decision(
+    tool: &str,
+    target: &str,
+    variables: &Value,
+    configured_root: &str,
+) -> (Result<bool, HelperError>, usize) {
+    let host = PathHost {
+        workspaces_root: Some(configured_root.into()),
+        ..PathHost::default()
+    };
+    let native = |value: &Value| Native::from_json(value).expect("shallow fixture JSON");
+    let event = native(&json!({"tool_name": tool}));
+    let input = native(&json!({"file_path": target}));
+    let variables = native(variables);
+    let local = LocalCheckout::default();
+    let mut node = CountingNode {
+        lexical: LexicalNode { first: None },
+        requests: 0,
+    };
+    let hub = json!({"origin": "hub"});
+    let mut reads = CheckoutReads::new(checkout::machine(&hub), NODE_CWD, &local, &mut node);
+    let mut identities = checkout::identities(&Value::Null);
+    let decision = if tool == "Write" {
+        agent_workspace_write_violation(
+            &mut reads,
+            &host,
+            &mut identities,
+            &event,
+            &input,
+            &variables,
+            None,
+        )
+    } else {
+        agent_workspace_read_violation(
+            &mut Reads::new(&mut StoredSeat::operator()),
+            &mut reads,
+            &host,
+            &mut identities,
+            &[event, input, variables, Native::None],
+        )
+        .await
+    };
+    (decision, node.requests)
+}
+
+#[tokio::test]
+async fn hub_events_keep_the_host_root() {
+    let node_folder = json!({"_agent_workspace_dir": OWN});
+    let cases = [
+        ("hub root, other hub folder", HUB_ROOT, HUB_OTHER, Ok(true)),
+        ("hub root, node folder ignored", HUB_ROOT, OTHER, Ok(false)),
+        ("unresolved hub root", "a/b/c/d", HUB_OTHER, Ok(false)),
+    ];
+    let mut outcomes = Vec::new();
+    for (case, root, target, expected) in cases {
+        for tool in ["Read", "Write"] {
+            let (result, requests) = hub_decision(tool, target, &node_folder, root).await;
+            if result != expected || requests != 0 {
+                outcomes.push((case, tool, result, requests));
+            }
+        }
+    }
+    assert!(
+        outcomes.is_empty(),
+        "a hub event keeps the host root: {outcomes:?}"
+    );
+}
