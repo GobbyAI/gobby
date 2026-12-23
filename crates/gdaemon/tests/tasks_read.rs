@@ -67,6 +67,7 @@ use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::OwnerKey;
 use gobby_daemon::mcp::surface::GatewayMount;
+#[cfg(unix)]
 use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -107,6 +108,7 @@ const PEER: &str = "127.0.0.1:4100";
 const ORIGIN: &str = "http://localhost:5173";
 
 /// The capability signing key agent tokens are signed with.
+#[cfg(unix)]
 const SIGNING_KEY: [u8; 32] = [0x6b; 32];
 /// The operator's API key seed: the hub key the recorder's `operator` credential stands for.
 const OPERATOR_SEED: [u8; 32] = [0x3d; 32];
@@ -959,6 +961,7 @@ impl Harness {
 
     async fn with_database(url: &str) -> Self {
         let home = tempfile::tempdir().expect("a Gobby home");
+        #[cfg(unix)]
         write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
         let clock_offset = Arc::new(AtomicI64::new(0));
         let offset = Arc::clone(&clock_offset);
@@ -1019,10 +1022,12 @@ impl Harness {
     }
 
     /// The headers of a valid session token bound to `project` and [`AGENT_SESSION`].
+    #[cfg(unix)]
     fn agent(&self, project: &str) -> Vec<(String, String)> {
         self.agent_for(AGENT_SESSION, project, MACHINE)
     }
 
+    #[cfg(unix)]
     fn agent_for(&self, session: &str, project: &str, machine: &str) -> Vec<(String, String)> {
         let token = mint_session_token(
             &SIGNING_KEY,
@@ -1779,6 +1784,7 @@ fn assert_native_tool_metrics(
     }
 }
 
+#[cfg(unix)]
 fn mcp_observations(url: &str, case: &str, python_response: &Value) -> Value {
     let record = recording(case);
     let invocation = &record["invocation"];
@@ -1916,7 +1922,14 @@ fn tasks_differential_observations() {
     let output = if case.starts_with("tasks_http_") {
         http_observations(url, case, &input["http_case"], &input["response"])
     } else {
-        mcp_observations(url, case, &input["response"])
+        #[cfg(unix)]
+        {
+            mcp_observations(url, case, &input["response"])
+        }
+        #[cfg(not(unix))]
+        {
+            panic!("the recorded MCP session fixture requires Unix credential files");
+        }
     };
     println!("B0-READ observations {output}");
 }
@@ -2238,6 +2251,7 @@ fn tasks_browser_uses_shared_admission() {
 /// the request's project context or the daemon checkout's (tasks.py:127-132,
 /// http.py:648-678), never all projects. The Hub read is MCP-only, and its recordings use the
 /// REST transport (`/api/mcp/{server}/tools/{tool}`), a path no native route owns.
+#[cfg(unix)]
 #[test]
 fn agent_token_cross_project_reads_match_python() {
     let run = seeded(&[
@@ -2801,13 +2815,18 @@ fn tasks_mcp_admitted_callers_and_session_suggestions() {
             .python
             .answer(&Method::POST, "/mcp", relayed_mcp_answer());
         let operator = harness.operator();
+        #[cfg(unix)]
         let agent = harness.agent(project);
         let unscoped = suggest_call(json!({}));
         let scoped = suggest_call(json!({"session_id": AGENT_SESSION}));
         let mut failures = Vec::new();
 
         // The compiled mount relays every admitted caller's tool call whole.
-        for (name, credential) in [("API key", &operator), ("agent token", &agent)] {
+        for (name, credential) in [
+            ("API key", &operator),
+            #[cfg(unix)]
+            ("agent token", &agent),
+        ] {
             let compiled = harness.door(None, GatewayMount::Proxy).await;
             if let Err(difference) = relays_whole(&harness, &compiled, credential, &unscoped).await
             {
@@ -2853,39 +2872,41 @@ fn tasks_mcp_admitted_callers_and_session_suggestions() {
         // An agent token's tool call is refused on the native mount as Python refuses it:
         // `/mcp` is outside agent capability (matrix.rs, Python's route table), recorded as
         // `gateway_mcp_agent_run_rejected`. Nothing reaches Python and nothing dispatches.
-        let refusal = recording("gateway_mcp_agent_run_rejected")["response"].clone();
-        let native = harness.mcp_door(project).await;
-        let before = harness.python.count();
-        let answer = native
-            .send(
-                &Method::POST,
-                "/mcp",
-                &in_mcp_session(&agent),
-                Some(&unscoped),
-            )
-            .await;
-        let refused = (
-            harness.python.count() - before,
-            native.dispatches(),
-            u64::from(answer.status),
-            answer.json(),
-        ) == (
-            0,
-            0,
-            refusal["status"].as_u64().expect("a recorded status"),
-            Some(refusal["body"].clone()),
-        );
-        check(
-            &mut failures,
-            "agent_token_call_refused_as_python",
-            refused.then_some(()).ok_or_else(|| {
-                format!(
-                    "answer {} where Python refuses with {refusal}",
-                    answer.describe()
+        #[cfg(unix)]
+        {
+            let refusal = recording("gateway_mcp_agent_run_rejected")["response"].clone();
+            let native = harness.mcp_door(project).await;
+            let before = harness.python.count();
+            let answer = native
+                .send(
+                    &Method::POST,
+                    "/mcp",
+                    &in_mcp_session(&agent),
+                    Some(&unscoped),
                 )
-            }),
-        );
-
+                .await;
+            let refused = (
+                harness.python.count() - before,
+                native.dispatches(),
+                u64::from(answer.status),
+                answer.json(),
+            ) == (
+                0,
+                0,
+                refusal["status"].as_u64().expect("a recorded status"),
+                Some(refusal["body"].clone()),
+            );
+            check(
+                &mut failures,
+                "agent_token_call_refused_as_python",
+                refused.then_some(()).ok_or_else(|| {
+                    format!(
+                        "answer {} where Python refuses with {refusal}",
+                        answer.describe()
+                    )
+                }),
+            );
+        }
         report(
             &failures,
             "admitted MCP callers are served or relayed as Python routes them",

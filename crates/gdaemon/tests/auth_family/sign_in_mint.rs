@@ -16,6 +16,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,9 +31,9 @@ use gobby_daemon::auth_family::sign_in::{
     PendingLink, Principal, PrincipalSource, SignIn, SignInLinks, SignInRequest,
 };
 use gobby_daemon::front_door::auth::KeyIdentity;
-use gobby_test_support::credentials::{
-    AgentTokenClaims, mint_agent_token, mint_session_token, write_capability_signing_key,
-};
+#[cfg(unix)]
+use gobby_test_support::credentials::write_capability_signing_key;
+use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token, mint_session_token};
 use gobby_test_support::database::RunDatabase;
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
@@ -145,8 +146,11 @@ impl Door {
         let runtime = runtime();
         let pool = url.map(|url| Arc::new(runtime.block_on(async { pool_for(url) })));
         let home = tempfile::tempdir().expect("a Gobby home");
-        write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
-        write_break_glass(home.path());
+        #[cfg(unix)]
+        {
+            write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
+            write_break_glass(home.path());
+        }
         let clock = TestClock::new();
         let links = Arc::new(SignInLinks::with_clock(clock.clone()));
         Self {
@@ -191,6 +195,7 @@ impl Door {
 }
 
 /// Write the break-glass file as Python does: owner-only, its value stripped when read.
+#[cfg(unix)]
 pub(super) fn write_break_glass(home: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -878,26 +883,30 @@ fn stamp_first() {
         "each link has its own token"
     );
 
-    let Some(mut fx) = Fixture::open() else {
-        return;
-    };
-    fx.plant_cookie(COOKIE_TOKEN, 3600.0);
-    let door = fx.door();
-    let beside = Call {
-        stamp: Call::stamped().stamp,
-        ..Call::run()
-            .with_break_glass()
-            .with("cookie", &format!("gobby_session={COOKIE_TOKEN}"))
-    };
-    let link = door.link("the stamp beside every credential", &door.send(&beside));
-    assert_eq!(link.principal, operator);
-    assert_eq!(link.managed_headers, None);
+    #[cfg(unix)]
+    {
+        let Some(mut fx) = Fixture::open() else {
+            return;
+        };
+        fx.plant_cookie(COOKIE_TOKEN, 3600.0);
+        let door = fx.door();
+        let beside = Call {
+            stamp: Call::stamped().stamp,
+            ..Call::run()
+                .with_break_glass()
+                .with("cookie", &format!("gobby_session={COOKIE_TOKEN}"))
+        };
+        let link = door.link("the stamp beside every credential", &door.send(&beside));
+        assert_eq!(link.principal, operator);
+        assert_eq!(link.managed_headers, None);
+    }
 }
 
 /// A live managed capability signs in the owner of the machine it names, with its session and
 /// its run or execution id, even beside break-glass
 /// (`src/gobby/servers/routes/browser_sign_in.py:79-90`). A session reference that resolves to
 /// the claimed session is the claimed session (`src/gobby/servers/auth_service.py:199-203`).
+#[cfg(unix)]
 #[test]
 fn managed_bearer_owned_machine() {
     let Some(mut fx) = Fixture::open() else {
@@ -941,6 +950,7 @@ fn managed_bearer_owned_machine() {
 /// is forged or expired, whose run or session has ended, or whose identity headers do not bind
 /// it (`src/gobby/servers/auth_service.py:652-672`, `:183-222`). The live caller in the same
 /// fixture does sign in.
+#[cfg(unix)]
 #[test]
 fn refused_managed_bearer_401() {
     let Some(fx) = Fixture::open() else {
@@ -1011,6 +1021,7 @@ fn refused_managed_bearer_401() {
 /// A verified capability whose machine has no row, and so no owner, is no principal by itself,
 /// and the next step decides: break-glass beside it signs in this machine's owner as an
 /// operator, with no managed headers kept (`src/gobby/servers/routes/browser_sign_in.py:81-98`).
+#[cfg(unix)]
 #[test]
 fn managed_unowned_falls_through() {
     let Some(fx) = Fixture::open() else {
@@ -1037,6 +1048,7 @@ fn managed_unowned_falls_through() {
 /// Break-glass signs in the owner of this daemon's machine, with no session, run or key
 /// (`src/gobby/servers/routes/browser_sign_in.py:91-98`), also when a bearer beside it is no
 /// capability. A wrong value, or a machine with no row, signs no one in.
+#[cfg(unix)]
 #[test]
 fn break_glass_local_owned() {
     let Some(fx) = Fixture::open() else {
@@ -1084,6 +1096,7 @@ fn cookie_never_read() {
     let door = fx.door();
     for token in [COOKIE_TOKEN, EXPIRED_COOKIE_TOKEN] {
         let cookie = format!("gobby_session={token}");
+        #[cfg(unix)]
         assert_eq!(
             door.principal(
                 "break-glass beside a cookie",
@@ -1194,6 +1207,7 @@ fn purge_then_cap_429() {
 /// (`src/gobby/servers/routes/browser_sign_in.py:137-151`). Verification reads the first of a
 /// repeated header and the link keeps the last: Python builds it as a dict over every header
 /// (`:139-143`).
+#[cfg(unix)]
 #[test]
 fn managed_captures_six_headers() {
     let Some(mut fx) = Fixture::open() else {
@@ -1298,6 +1312,7 @@ fn cookie_only_403_and_loopback_401() {
 /// looked up (`src/gobby/servers/routes/browser_sign_in.py:94`,
 /// `src/gobby/servers/routes/_database.py:20-26`). A managed bearer answers 401: its liveness
 /// read fails first, and a failed one is not live (`src/gobby/servers/auth_service.py:694-721`).
+#[cfg(unix)]
 #[test]
 fn no_hub_database() {
     let door = Door::without_hub();
@@ -1316,6 +1331,7 @@ fn no_hub_database() {
 /// 500 for anything else. A managed caller's failed lookup does not fall through to the
 /// break-glass beside it. Its liveness and session reference reads are caught instead, and leave
 /// no capability (`src/gobby/servers/auth_service.py:694-728`).
+#[cfg(unix)]
 #[test]
 fn machine_lookup_failures_take_the_global_answers() {
     let Some(mut fx) = Fixture::open() else {
@@ -1387,6 +1403,7 @@ fn machine_lookup_failures_take_the_global_answers() {
 /// The route runs ordinary hub operations, and the hub bounds a statement only under an active
 /// operation deadline (`src/gobby/storage/hub/postgres_pool.py:405-425`), which it does not
 /// open. So each read that waits for a lock waits as long as the lock is held, then signs in.
+#[cfg(unix)]
 #[test]
 fn statements_wait_for_locks_without_a_bound() {
     const SESSIONS: &str = "LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE";
@@ -1476,6 +1493,7 @@ fn audit_line_names_the_principal_and_no_secret() {
                  key_id={STAMP_KEY}"
             ),
         ),
+        #[cfg(unix)]
         (
             "a run",
             Call::run(),
@@ -1484,6 +1502,7 @@ fn audit_line_names_the_principal_and_no_secret() {
                  key_id=None"
             ),
         ),
+        #[cfg(unix)]
         (
             "break-glass",
             Call::break_glass(),

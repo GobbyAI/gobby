@@ -1,5 +1,7 @@
 //! Registry contracts driven through the production front door with isolated state.
 
+#![cfg(unix)]
+
 mod validation;
 
 use anyhow::{Context, Result};
