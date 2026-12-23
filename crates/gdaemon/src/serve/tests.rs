@@ -19,11 +19,11 @@ mod serving_owner {
         postgres::connect_readwrite_without_grant,
         postgres_pool::{Pool, PoolSettings},
         route_family::BoxFut,
-        schema::SchemaRunner,
+        schema::{SchemaRunner, schema_identity},
         write_fence::WriteFence,
     };
     use gobby_test_support::{
-        database::start_run_database,
+        database::start_migrated_run_database,
         hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
     };
     use uuid::Uuid;
@@ -78,18 +78,18 @@ mod serving_owner {
         };
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("DATABASE_URL names the isolated test hub");
-        let run = start_run_database(&guard).expect("start an isolated run database");
-        let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
-        SchemaRunner::new(&mut client, "public")
-            .and_then(|runner| {
-                runner
-                    .with_catalog_lock_wait(
-                        SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                        SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                    )
-                    .apply()
-            })
-            .expect("apply the schema");
+        let identity = schema_identity();
+        let run = start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )
+        .expect("start a migrated run database");
         let pool = Arc::new(
             Pool::build(
                 run.url(),
