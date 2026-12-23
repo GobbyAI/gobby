@@ -16,6 +16,7 @@ const ACK_ID: &str = "n-1730000000000-ack-envelope";
 
 const REPLAY: &str = "/api/nodes/hooks/replay";
 
+#[cfg(unix)]
 fn spool(ledger: &Ledger, id: &str) -> anyhow::Result<std::path::PathBuf> {
     fs::create_dir_all(&ledger.inbox)?;
     let path = ledger.inbox.join(format!("{id}.json"));
@@ -30,6 +31,7 @@ fn spool(ledger: &Ledger, id: &str) -> anyhow::Result<std::path::PathBuf> {
     Ok(path)
 }
 
+#[cfg(unix)]
 fn quarantine_reasons(ledger: &Ledger) -> anyhow::Result<Vec<String>> {
     let mut reasons = Vec::new();
     let directory = ledger.inbox.join("quarantine");
@@ -46,6 +48,7 @@ fn quarantine_reasons(ledger: &Ledger) -> anyhow::Result<Vec<String>> {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn drain_applies_dispositions() -> anyhow::Result<()> {
     use gobby_daemon::nodes::hooks::drain::drain_once;
     for (disposition, reason) in [
@@ -114,6 +117,7 @@ async fn drain_applies_dispositions() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn drain_preserves_replaced_delivery_receipts() -> anyhow::Result<()> {
     use gobby_daemon::nodes::hooks::drain::drain_once;
     for stage in ["replay", "execute", "recheck"] {
@@ -215,6 +219,7 @@ async fn drain_preserves_replaced_delivery_receipts() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn drain_auth_rejection_and_retry_retention() -> anyhow::Result<()> {
     use gobby_daemon::nodes::hooks::drain::drain_once;
     for (stage, status) in [
@@ -285,6 +290,7 @@ async fn drain_auth_rejection_and_retry_retention() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn drain_retains_bad_inputs_and_continues_after_retry() -> anyhow::Result<()> {
     use gobby_daemon::nodes::hooks::drain::drain_once;
     let hub = FakeHub::start().await?;
@@ -324,6 +330,7 @@ async fn drain_retains_bad_inputs_and_continues_after_retry() -> anyhow::Result<
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn drain_skips_live_and_sweeps_receipts() -> anyhow::Result<()> {
     use gobby_daemon::nodes::hooks::drain::drain_once;
     let hub = FakeHub::start().await?;
@@ -403,14 +410,22 @@ async fn node_registers_hook_jobs() -> anyhow::Result<()> {
     let node = NodeHome::new(&hub)?;
     let mut heartbeat = HeartbeatHost::new();
     register_jobs(&mut heartbeat, node.node.clone())?;
-    for name in ["node-hook-drain", "node-hook-prune"] {
-        assert!(
-            heartbeat
-                .register(name, std::time::Duration::from_secs(1), || async { Ok(()) })
-                .is_err(),
-            "node heartbeat must already own {name}"
-        );
-    }
+    let drain_registration = heartbeat.register(
+        "node-hook-drain",
+        std::time::Duration::from_secs(1),
+        || async { Ok(()) },
+    );
+    assert_eq!(drain_registration.is_err(), cfg!(unix), "drain ownership");
+    assert!(
+        heartbeat
+            .register(
+                "node-hook-prune",
+                std::time::Duration::from_secs(1),
+                || async { Ok(()) }
+            )
+            .is_err(),
+        "node heartbeat must already own node-hook-prune"
+    );
     heartbeat.start()?;
     heartbeat.stop().await?;
     hub.shutdown().await;

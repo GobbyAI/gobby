@@ -12,27 +12,31 @@
 //! matched, is retained before any dispatch.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+#[cfg(unix)]
+use std::{collections::HashSet, os::unix::fs::MetadataExt};
+
 use gobby_core::{
     hook_ledger::Ledger,
     postgres::connect_readwrite_without_grant,
-    postgres_pool::{Pool, PoolSettings, TransactionError},
-    recovery_step::DrainFields,
+    postgres_pool::{Pool, PoolSettings},
     route_family::BoxFut,
 };
+#[cfg(unix)]
+use gobby_core::{postgres_pool::TransactionError, recovery_step::DrainFields};
+#[cfg(unix)]
+use gobby_daemon::hook_inbox_drain::CheckedSession;
 use gobby_daemon::{
-    hook_inbox_drain::{
-        CheckedSession, DispatchOutcome, HubInboxDrain, ReplayBinding, ReplayDispatch,
-    },
+    hook_inbox_drain::{DispatchOutcome, HubInboxDrain, ReplayBinding, ReplayDispatch},
     hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome},
 };
+#[cfg(unix)]
 use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
@@ -45,23 +49,33 @@ const PROJECT: &str = "00000000-0000-4000-8000-00000000f201";
 /// An active session on the hub.
 const LOCAL: &str = "00000000-0000-4000-8000-00000000f301";
 /// A second active session on the hub.
+#[cfg(unix)]
 const LOCAL_TWO: &str = "00000000-0000-4000-8000-00000000f302";
 /// An active session on another machine.
+#[cfg(unix)]
 const AWAY: &str = "00000000-0000-4000-8000-00000000f303";
 /// An expired session on the hub.
+#[cfg(unix)]
 const ENDED: &str = "00000000-0000-4000-8000-00000000f304";
 /// A session id no row carries.
+#[cfg(unix)]
 const UNKNOWN: &str = "00000000-0000-4000-8000-00000000f3ff";
 /// A Grok session on the hub whose stored delivery carries `CARRIER`.
+#[cfg(unix)]
 const GROK: &str = "00000000-0000-4000-8000-00000000f305";
 /// A Grok session on the hub whose stored delivery cannot be decoded.
+#[cfg(unix)]
 const GROK_UNREADABLE: &str = "00000000-0000-4000-8000-00000000f306";
 /// A Grok session on the hub with no stored delivery.
+#[cfg(unix)]
 const GROK_EMPTY: &str = "00000000-0000-4000-8000-00000000f307";
 /// Another machine's session, added by the row that needs it.
+#[cfg(unix)]
 const COLLIDING: &str = "00000000-0000-4000-8000-00000000f308";
+#[cfg(unix)]
 const COLLIDING_PROJECT: &str = "00000000-0000-4000-8000-00000000f202";
 /// The residue envelope a stored Grok delivery carries.
+#[cfg(unix)]
 const CARRIER: &str = "n-1767225600000-grok-carrier";
 const RECEIPT: &str = "00000000-0000-4000-8000-00000000f401";
 const CAPABILITY: &str = "hook-response.v1";
@@ -151,6 +165,7 @@ fn hook(session: &str) -> Value {
 }
 
 /// A capable Grok stop envelope for `session`.
+#[cfg(unix)]
 fn grok(session: &str) -> Value {
     let mut envelope = hook(session);
     envelope["source"] = json!("grok");
@@ -159,6 +174,7 @@ fn grok(session: &str) -> Value {
 }
 
 /// Sets a file's modification time `seconds` before now.
+#[cfg(unix)]
 fn age(path: &Path, seconds: u64) {
     let time = std::time::SystemTime::now() - Duration::from_secs(seconds);
     fs::File::options()
@@ -305,6 +321,7 @@ impl Inbox {
     }
 
     /// Each quarantined envelope's recorded reason.
+    #[cfg(unix)]
     fn quarantined(&self) -> Vec<String> {
         let Ok(entries) = fs::read_dir(self.dir.path().join("quarantine")) else {
             return Vec::new();
@@ -322,10 +339,12 @@ impl Inbox {
     }
 }
 
+#[cfg(unix)]
 fn inode(path: &Path) -> u64 {
     fs::metadata(path).expect("the file is present").ino()
 }
 
+#[cfg(unix)]
 struct Pass {
     fields: DrainFields,
     dispatched: Vec<String>,
@@ -333,6 +352,7 @@ struct Pass {
     acks: Vec<AckCall>,
 }
 
+#[cfg(unix)]
 fn pass(
     runtime: &tokio::runtime::Runtime,
     pool: Arc<Pool>,
@@ -362,10 +382,12 @@ fn pass(
     }
 }
 
+#[cfg(unix)]
 fn no_acks() -> Arc<Acks> {
     Acks::answering(ReceiptAckOutcome::Failed)
 }
 
+#[cfg(unix)]
 fn fields(replayed: u64, residue: u64, live: u64, receipts: u64) -> DrainFields {
     DrainFields {
         replayed,
@@ -384,12 +406,14 @@ fn processed(runtime: &tokio::runtime::Runtime, inbox: &Inbox, id: &str) -> bool
         .expect("read the ledger")
 }
 
+#[cfg(unix)]
 fn marker(runtime: &tokio::runtime::Runtime, inbox: &Inbox, id: &str) -> Option<Value> {
     runtime
         .block_on(inbox.ledger().marker(id))
         .expect("read the marker")
 }
 
+#[cfg(unix)]
 #[test]
 fn settled_residue_is_marked_processed_unlinked_and_counted() {
     let Some(hub) = hub() else { return };
@@ -410,6 +434,7 @@ fn settled_residue_is_marked_processed_unlinked_and_counted() {
     assert_eq!(pass.fields, fields(1, 0, 0, 0));
 }
 
+#[cfg(unix)]
 #[test]
 fn live_envelope_and_its_marker_stay_untouched_before_any_decision() {
     let Some(hub) = hub() else { return };
@@ -444,6 +469,7 @@ fn live_envelope_and_its_marker_stay_untouched_before_any_decision() {
     assert_eq!(pass.fields, fields(0, 0, 1, 0));
 }
 
+#[cfg(unix)]
 #[test]
 fn processed_residue_is_unlinked_without_dispatch() {
     let Some(hub) = hub() else { return };
@@ -472,6 +498,7 @@ fn processed_residue_is_unlinked_without_dispatch() {
 
 /// The replay fence admits a session it finds on another machine, so the drain refuses it
 /// itself, before the seam and before any marker write.
+#[cfg(unix)]
 #[test]
 fn known_session_on_another_machine_is_quarantined_before_the_seam() {
     let Some(hub) = hub() else { return };
@@ -500,6 +527,7 @@ fn known_session_on_another_machine_is_quarantined_before_the_seam() {
 }
 
 /// Authorized absence is distinct from a foreign identity: the ordinary decisions apply.
+#[cfg(unix)]
 #[test]
 fn unknown_session_reaches_the_ordinary_dispatch() {
     let Some(hub) = hub() else { return };
@@ -523,6 +551,7 @@ fn unknown_session_reaches_the_ordinary_dispatch() {
 /// fails, or names no UUID, the pass is refused before it touches the inbox: no dispatch, no
 /// acknowledgment, no quarantine, no marker, and every file stays in place. The drain was
 /// built while the machine id was readable.
+#[cfg(unix)]
 #[test]
 fn an_unreadable_machine_id_refuses_the_pass_and_changes_nothing() {
     let Some(hub) = hub() else { return };
@@ -561,6 +590,7 @@ fn an_unreadable_machine_id_refuses_the_pass_and_changes_nothing() {
 /// when it names that same text, as `EpochScope::admit` compares identities with no verified
 /// node identity: the uppercase form is admitted and bound to the hub, and the lowercase form
 /// of the same UUID is refused as another machine.
+#[cfg(unix)]
 #[test]
 fn the_hub_machine_is_the_machine_id_as_written() {
     let Some(hub) = hub() else { return };
@@ -600,6 +630,7 @@ fn the_hub_machine_is_the_machine_id_as_written() {
 /// A named session with no row is authorized absence: the hook replays unbound. Its provider
 /// session id is never used to find a different row, which could bind another session.
 /// Intended difference from the fence's provider-id lookup (coordinator f7013f78).
+#[cfg(unix)]
 #[test]
 fn a_named_session_without_a_row_takes_no_provider_id_fallback() {
     let Some(hub) = hub() else { return };
@@ -632,6 +663,7 @@ fn a_named_session_without_a_row_takes_no_provider_id_fallback() {
 /// A capable hook that names its session only through the terminal context, which the replay
 /// fence reads and the pending-delivery carrier lookup does not, so no read inside the replay
 /// decision waits on the session's row.
+#[cfg(unix)]
 fn hook_by_context(session: &str) -> Value {
     let mut envelope = hook(session);
     envelope["headers"]
@@ -646,6 +678,7 @@ fn hook_by_context(session: &str) -> Value {
 /// admission recheck before the seam: the replay fence can still answer admissible. The move
 /// is held uncommitted until the pass waits on that session's row, then committed. A second
 /// hub session's envelope of the same shape, never moved, still dispatches.
+#[cfg(unix)]
 #[test]
 fn session_leaving_the_hub_after_its_match_is_retained_before_the_seam() {
     let Some(hub) = hub() else { return };
@@ -744,12 +777,14 @@ fn session_leaving_the_hub_after_its_match_is_retained_before_the_seam() {
 
 /// Moves the bound session off the hub after the drain's recheck, then admits through the
 /// hook mutation fence with the binding it was handed, as the dispatch contract requires.
+#[cfg(unix)]
 struct MovesThenFences {
     pool: Arc<Pool>,
     bindings: Mutex<Vec<ReplayBinding>>,
     effects: Mutex<Vec<String>>,
 }
 
+#[cfg(unix)]
 impl ReplayDispatch for MovesThenFences {
     fn dispatch<'a>(
         &'a self,
@@ -793,6 +828,7 @@ impl ReplayDispatch for MovesThenFences {
 /// A session that leaves the hub after the drain's recheck and before dispatch admission is
 /// refused by the hook mutation fence holding the binding the drain handed over: no effect,
 /// and the envelope stays in place, unmarked.
+#[cfg(unix)]
 #[test]
 fn session_leaving_the_hub_after_the_recheck_is_refused_at_dispatch_admission() {
     let Some(hub) = hub() else { return };
@@ -838,6 +874,7 @@ fn session_leaving_the_hub_after_the_recheck_is_refused_at_dispatch_admission() 
 
 /// A receipt id that is not a UUID is kept in place without an acknowledgment: it is not
 /// definitively settled, and Python's parser accepts any non-empty string.
+#[cfg(unix)]
 #[test]
 fn receipt_id_that_is_not_a_uuid_is_retained_without_an_ack() {
     let Some(hub) = hub() else { return };
@@ -866,6 +903,7 @@ fn receipt_id_that_is_not_a_uuid_is_retained_without_an_ack() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn terminal_session_envelope_is_quarantined_as_superseded() {
     let Some(hub) = hub() else { return };
@@ -885,6 +923,7 @@ fn terminal_session_envelope_is_quarantined_as_superseded() {
     assert_eq!(pass.fields, fields(1, 0, 0, 0));
 }
 
+#[cfg(unix)]
 #[test]
 fn below_floor_envelope_releases_its_claim_and_is_quarantined() {
     let Some(hub) = hub() else { return };
@@ -922,6 +961,7 @@ fn below_floor_envelope_releases_its_claim_and_is_quarantined() {
 }
 
 /// Each dispatch answer and what the pass does with the file.
+#[cfg(unix)]
 #[test]
 fn dispatch_answers_retain_or_quarantine() {
     let Some(hub) = hub() else { return };
@@ -965,6 +1005,7 @@ fn dispatch_answers_retain_or_quarantine() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn auth_rejection_releases_the_processing_claim() {
     let Some(hub) = hub() else { return };
@@ -982,6 +1023,7 @@ fn auth_rejection_releases_the_processing_claim() {
 
 /// An admission timeout holds the session, so its later envelopes wait for the next pass,
 /// while another session's envelope still runs.
+#[cfg(unix)]
 #[test]
 fn adapter_timeout_skips_the_sessions_later_envelopes_this_pass() {
     let Some(hub) = hub() else { return };
@@ -1019,6 +1061,7 @@ fn adapter_timeout_skips_the_sessions_later_envelopes_this_pass() {
 }
 
 /// A producer that replaces the file after the decision keeps its replacement.
+#[cfg(unix)]
 #[test]
 fn replacement_during_dispatch_is_preserved() {
     let Some(hub) = hub() else { return };
@@ -1047,6 +1090,7 @@ fn replacement_during_dispatch_is_preserved() {
 }
 
 /// A residue envelope whose processing claim is current belongs to its live owner.
+#[cfg(unix)]
 #[test]
 fn currently_claimed_residue_is_never_dispatched() {
     let Some(hub) = hub() else { return };
@@ -1081,6 +1125,7 @@ fn currently_claimed_residue_is_never_dispatched() {
 
 /// The envelope must name the hub's machine, as the hook route requires
 /// (`servers/routes/mcp/hooks.py:160-170`); the drain refuses it before any dispatch.
+#[cfg(unix)]
 #[test]
 fn envelope_naming_another_machine_or_none_is_quarantined_without_dispatch() {
     let Some(hub) = hub() else { return };
@@ -1112,6 +1157,7 @@ fn envelope_naming_another_machine_or_none_is_quarantined_without_dispatch() {
 
 /// The local admission check gates dispatch only: a processed envelope of a session on
 /// another machine is still unlinked, with no dispatch.
+#[cfg(unix)]
 #[test]
 fn processed_envelope_of_another_machines_session_is_unlinked() {
     let Some(hub) = hub() else { return };
@@ -1139,6 +1185,7 @@ fn processed_envelope_of_another_machines_session_is_unlinked() {
 }
 
 /// The carrier is read through the scoped pending-delivery decision.
+#[cfg(unix)]
 #[test]
 fn grok_carrier_decisions() {
     let Some(hub) = hub() else { return };
@@ -1232,6 +1279,7 @@ fn grok_carrier_decisions() {
 }
 
 /// A filename without a timestamp is residue (inbox.py:790-803).
+#[cfg(unix)]
 #[test]
 fn filename_without_a_timestamp_is_residue() {
     let Some(hub) = hub() else { return };
@@ -1252,6 +1300,7 @@ fn filename_without_a_timestamp_is_residue() {
 
 /// An envelope that cannot be read as a supported hook or receipt is quarantined, as Python's
 /// `load_envelope` does, before any decision or call, live or not.
+#[cfg(unix)]
 #[test]
 fn invalid_envelope_is_quarantined_without_a_call() {
     let Some(hub) = hub() else { return };
@@ -1311,6 +1360,7 @@ fn invalid_envelope_is_quarantined_without_a_call() {
 /// An ack an earlier daemon claimed (`<ack>.json.<owner>.claimed.tmp`, Python's form) and never
 /// acknowledged goes back to its public name and is consumed in the same pass. A newer file
 /// already at the public name is kept, and the stranded claim is dropped.
+#[cfg(unix)]
 #[test]
 fn stranded_receipt_claim_is_restored_and_consumed() {
     let Some(hub) = hub() else { return };
@@ -1370,6 +1420,7 @@ fn stranded_receipt_claim_is_restored_and_consumed() {
 
 /// Another owner holding the inbox's drain lock (`.drain.lock`, the node drain's) makes this
 /// pass change nothing; it still reports what remains, so the barrier keeps waiting.
+#[cfg(unix)]
 #[test]
 fn held_drain_lock_changes_nothing_and_reports_what_remains() {
     use std::os::fd::AsRawFd;
@@ -1409,6 +1460,7 @@ fn held_drain_lock_changes_nothing_and_reports_what_remains() {
 }
 
 /// A failed session read proves nothing: the envelope stays, unmarked and undispatched.
+#[cfg(unix)]
 #[test]
 fn storage_failure_retains_without_dispatch_or_marker() {
     let runtime = runtime();
@@ -1439,6 +1491,7 @@ fn storage_failure_retains_without_dispatch_or_marker() {
 }
 
 /// Ruling 682211bb: what each acknowledgment outcome does with the receipt file.
+#[cfg(unix)]
 #[test]
 fn receipt_outcomes_settle_or_retain() {
     let Some(hub) = hub() else { return };
@@ -1508,6 +1561,7 @@ fn receipt_outcomes_settle_or_retain() {
 }
 
 /// Every retained file is classified once, after the pass.
+#[cfg(unix)]
 #[test]
 fn remaining_files_are_classified_once() {
     let Some(hub) = hub() else { return };
@@ -1533,6 +1587,7 @@ fn remaining_files_are_classified_once() {
 }
 
 /// A capable hook that names its session only by its provider id.
+#[cfg(unix)]
 fn hook_by_provider_id(external_id: &str) -> Value {
     let mut envelope = hook(UNKNOWN);
     envelope["headers"] = json!({});
@@ -1542,6 +1597,7 @@ fn hook_by_provider_id(external_id: &str) -> Value {
 
 /// RED: a newer row of another machine, in another project, hides the hub's own session, so its
 /// envelope is rejected as foreign.
+#[cfg(unix)]
 #[test]
 fn provider_id_binds_the_hubs_session_behind_a_newer_foreign_row() {
     let hub = hub().expect("DATABASE_URL names the isolated test hub");
@@ -1590,6 +1646,7 @@ fn provider_id_binds_the_hubs_session_behind_a_newer_foreign_row() {
 
 /// Control: the hub's machine is a preference in the provider-id lookup. With only another
 /// machine's row, the envelope is quarantined and never replayed unbound.
+#[cfg(unix)]
 #[test]
 fn provider_id_of_another_machines_session_is_quarantined_before_the_seam() {
     let hub = hub().expect("DATABASE_URL names the isolated test hub");
@@ -1614,11 +1671,67 @@ fn provider_id_of_another_machines_session_is_quarantined_before_the_seam() {
     assert_eq!(pass.fields, fields(1, 0, 0, 0));
 }
 
+#[cfg(windows)]
+#[test]
+fn a_missing_drain_provider_preserves_the_inbox() -> anyhow::Result<()> {
+    use gobby_core::family::lifecycle::HookError;
+
+    let runtime = runtime();
+    let inbox = Inbox::new();
+    inbox.machine_id(None);
+    let hook_id = residue_id("unsupported-provider");
+    let receipt_id = live_id("unsupported-provider");
+    let hook_path = inbox.put(&hook_id, &hook(LOCAL));
+    let receipt_path = inbox.put(&receipt_id, &receipt(&hook_id));
+    let snapshot = |directory: &Path| -> std::io::Result<Vec<(PathBuf, Vec<u8>)>> {
+        let mut files = fs::read_dir(directory)?
+            .map(|entry| {
+                let path = entry?.path();
+                let bytes = fs::read(&path)?;
+                Ok((path, bytes))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(files)
+    };
+    let before = snapshot(&inbox.path())?;
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().any(|(path, _)| path == &hook_path));
+    assert!(before.iter().any(|(path, _)| path == &receipt_path));
+
+    // Building the pool is lazy. The unavailable provider must refuse before
+    // touching the missing machine ID, a database, or any staged inbox file.
+    let pool = Arc::new(gobby_daemon::native_pools::build_serve(
+        "postgresql://127.0.0.1:9/unused",
+    )?);
+    let dispatch = Arc::new(Dispatches::default());
+    let acks = Acks::answering(ReceiptAckOutcome::Committed {
+        carrying_envelope_ids: vec![hook_id.clone()],
+    });
+    let drain = HubInboxDrain::new(
+        pool,
+        inbox.home(),
+        inbox.path(),
+        dispatch.clone(),
+        acks.clone(),
+    );
+    let result = runtime.block_on(drain.drain_once(HORIZON_MS));
+    assert!(matches!(result, Err(HookError::Ordinary { message })
+        if message == "hub hook drain: hook spool drain requires POSIX file ownership and locking"));
+    assert_eq!(snapshot(&inbox.path())?, before);
+    assert!(dispatch.calls.lock().unwrap().is_empty());
+    assert!(acks.calls.lock().unwrap().is_empty());
+    assert!(!processed(&runtime, &inbox, &hook_id));
+    assert!(!processed(&runtime, &inbox, &receipt_id));
+    Ok(())
+}
+
 #[path = "hook_inbox_drain_barrier.rs"]
 mod barrier;
 
 #[path = "hook_inbox_drain_acks.rs"]
 mod acks;
 
+#[cfg(unix)]
 #[path = "hook_inbox_drain_claimant.rs"]
 mod claimant;
