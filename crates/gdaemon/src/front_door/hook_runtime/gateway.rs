@@ -40,6 +40,9 @@ use crate::mcp::dispatch::{
 use crate::mcp::in_process::VerifiedScopeCaller;
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 
+#[path = "gateway/after.rs"]
+mod after;
+
 /// The wrapper tool a direct gateway call is evaluated as.
 const CALL_TOOL: &str = "mcp__gobby__call_tool";
 /// `ToolProxyErrorCode.TOOL_BLOCKED`.

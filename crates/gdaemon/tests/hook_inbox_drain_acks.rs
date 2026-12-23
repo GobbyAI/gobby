@@ -113,12 +113,17 @@ fn registration_stays_dormant_without_an_owner_row() {
     assert!(registry.freeze().is_empty(), "nothing is registered");
 }
 
-/// P2: the owner table names no row for the drain slot. Flip A adds one with its cut, and this
-/// row changes with it.
+/// P2: the owner table declares one hooks-family recovery row for the drain slot.
 #[test]
-fn the_owner_table_gives_the_drain_slot_to_no_family() {
+fn the_owner_table_gives_the_drain_slot_to_hooks() {
     let slot = OwnerKey::Recovery(RecoverySlot::HookInboxDrain);
-    assert!(OWNER_TABLE.iter().all(|row| !row.keys.contains(&slot)));
+    let owners: Vec<_> = OWNER_TABLE
+        .iter()
+        .filter(|row| row.keys.contains(&slot))
+        .map(|row| row.family)
+        .collect();
+    assert_eq!(owners.len(), 1);
+    assert_eq!(owners[0], "hooks");
 }
 
 /// P1 (condition P-b): an unarmed drain settles nothing, under either wait, and returns before
@@ -254,15 +259,23 @@ fn a_live_settlement_waits_for_the_lock_within_the_budget() {
     arm(&runtime, &drain);
     let path = inbox.put(&live_id("waited"), &receipt("n-1-original"));
     let lock = hold_drain_lock(&inbox);
-    let held = Duration::from_millis(300);
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(held);
+    runtime.block_on(async {
+        let deadline = tokio::time::Instant::now() + BARRIER_BUDGET;
+        let settling = drain.settle_acks(AckWait::Live);
+        tokio::pin!(settling);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut settling)
+                .await
+                .is_err(),
+            "settlement must wait while the lock is held"
+        );
         drop(lock);
+        let settled = tokio::time::timeout_at(deadline, settling)
+            .await
+            .expect("settlement finishes within the budget")
+            .expect("settlement succeeds after the lock is released");
+        assert_eq!(settled, 1);
     });
-    let started = Instant::now();
-    assert_eq!(settle(&runtime, &drain, AckWait::Live), 1);
-    assert!(started.elapsed() >= held, "it waited for the lock");
-    release.join().unwrap();
     assert!(!path.exists());
 }
 

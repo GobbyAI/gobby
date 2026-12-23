@@ -26,6 +26,16 @@ const REVIEW_DELIVERED: &str = "_memory_review_stop_delivered";
 /// Review records kept besides those a pending review still needs.
 const REVIEW_HISTORY: usize = 50;
 
+/// The claim gate treats any nonempty checkout object as pending.
+/// In the surrounding query, alias the session variable row as `sv`.
+pub(crate) const HAS_UNCLAIMED_EDITS: &str = "EXISTS (
+    SELECT 1 FROM jsonb_each(
+        CASE WHEN jsonb_typeof(sv.variables -> 'session_unclaimed_edits') = 'object'
+             THEN sv.variables -> 'session_unclaimed_edits' ELSE '{}'::jsonb END
+    ) AS checkout(root, files)
+    WHERE (CASE WHEN jsonb_typeof(files) = 'object' THEN files ELSE '{}'::jsonb END) <> '{}'::jsonb
+)";
+
 /// Python's `WORKSPACE_VARIABLE_NAMES`.
 const WORKSPACE: [&str; 4] = [
     "_agent_workspace_dir",

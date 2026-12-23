@@ -4,8 +4,8 @@
 //! 1. The dispatched pair is checked against the call's authorized scope; a dispatch that
 //!    ran with another session or project answers `DISPATCH_SCOPE_MISMATCH` and nothing
 //!    below runs.
-//! 2. When the call took the policy pass, the worker op's after phase runs with the scope's
-//!    pair and authority. Its failure keeps the result.
+//! 2. When the call took the policy pass, its native or worker after phase runs with the
+//!    scope's pair and authority. Its failure keeps the result.
 //! 3. The result is classified; a failed result is never offloaded.
 //! 4. When the served kind offloads, a large result is stored in the dispatch project and
 //!    replaced by its retrieval envelope.
@@ -27,11 +27,15 @@ use gobby_core::tool_results::store::{
 };
 use serde_json::{Value, json};
 
-use super::authority::{AuthorizedScope, DispatchedPair};
+use super::authority::{AuthorityClass, AuthorizedScope, DispatchedPair};
 use super::dispatch::{CallContext, CanonicalCall, PostDispatch};
 use super::preflight::{self, AfterRequest, Served, WorkerHandle};
+use crate::front_door::hook_runtime::gateway_slot::GatewaySlot;
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_handshake::WorkerChannel;
+
+pub mod native_after;
+use native_after::{ArmedNativeAfter, NativeAfterFailure, NativeAfterOutcome};
 
 /// The error code of a dispatch that ran with a pair other than the authorized one.
 pub const DISPATCH_SCOPE_MISMATCH: &str = "DISPATCH_SCOPE_MISMATCH";
@@ -64,6 +68,7 @@ pub struct CompletionInput<'a> {
     pub result: Value,
     /// Which kind of value the result is, as the dispatch that produced it says.
     pub form: ResultForm,
+    pub native_after: Option<ArmedNativeAfter>,
 }
 
 /// The completion pipeline as the gateway's post-dispatch hook: the after phase over the
@@ -71,13 +76,28 @@ pub struct CompletionInput<'a> {
 pub struct Completion<C = WorkerLink> {
     worker: WorkerHandle<C>,
     pool: Arc<Pool>,
+    native_after: Option<Arc<GatewaySlot>>,
+}
+
+enum AfterPhase {
+    Worker(bool),
+    Native(Result<NativeAfterOutcome, NativeAfterFailure>),
 }
 
 impl<C> Completion<C> {
     /// Completion sending after phases on the exchange `worker` publishes and storing
     /// offloaded results through `pool`.
     pub fn new(worker: WorkerHandle<C>, pool: Arc<Pool>) -> Self {
-        Self { worker, pool }
+        Self {
+            worker,
+            pool,
+            native_after: None,
+        }
+    }
+
+    pub fn with_native_after(mut self, slot: Option<Arc<GatewaySlot>>) -> Self {
+        self.native_after = slot;
+        self
     }
 }
 
@@ -115,6 +135,42 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             );
         }
         direct_completion
+    }
+
+    async fn run_after(
+        &self,
+        input: &CompletionInput<'_>,
+        armed: Option<ArmedNativeAfter>,
+    ) -> AfterPhase {
+        match armed {
+            Some(armed) => {
+                let outcome = armed.evaluate(input).await;
+                if let Err(failure) = &outcome {
+                    tracing::warn!(
+                        ?failure,
+                        "the native after phase did not complete; the result stands"
+                    );
+                }
+                AfterPhase::Native(outcome)
+            }
+            None => AfterPhase::Worker(self.after_phase(input).await),
+        }
+    }
+
+    async fn finish_after(&self, input: &CompletionInput<'_>, after: AfterPhase) -> Option<Value> {
+        match after {
+            AfterPhase::Worker(mark) => mark_direct_completion(input, mark),
+            AfterPhase::Native(Ok(outcome)) => mark_direct_completion(input, outcome.mark),
+            AfterPhase::Native(Err(_)) => return self.publish_standing(input),
+        }
+        self.prepare_reply(input).await
+    }
+
+    fn publish_standing(&self, input: &CompletionInput<'_>) -> Option<Value> {
+        if let Some(budget) = &input.context.request_budget {
+            publish_inline_reply(budget, &input.result, input.form);
+        }
+        None
     }
 
     /// The chunks of the stored result that match `intent`, best first.
@@ -253,6 +309,33 @@ fn scope_mismatch(call: &CanonicalCall) -> Value {
 }
 
 impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
+    fn arm_native<'a>(
+        &'a self,
+        finish: &'a Finish<'_>,
+    ) -> BoxFut<'a, Result<Option<ArmedNativeAfter>, Value>> {
+        Box::pin(async move {
+            // User credentials retain their existing worker after path. Only an agent
+            // authority names the machine and session needed by the native adapter.
+            if finish
+                .context
+                .effect_authority
+                .as_ref()
+                .is_some_and(|authority| {
+                    matches!(
+                        authority.class(),
+                        AuthorityClass::ApiKey | AuthorityClass::Browser
+                    )
+                })
+            {
+                return Ok(None);
+            }
+            match self.native_after.as_deref().filter(|_| finish.enforce) {
+                Some(slot) => ArmedNativeAfter::arm(slot, finish).await.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
     /// Completion observes nothing outside [`PostDispatch::complete`].
     fn after<'a>(
         &'a self,
@@ -263,7 +346,7 @@ impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
         Box::pin(async {})
     }
 
-    fn complete<'a>(&'a self, input: CompletionInput<'a>) -> BoxFut<'a, Value> {
+    fn complete<'a>(&'a self, mut input: CompletionInput<'a>) -> BoxFut<'a, Value> {
         Box::pin(async move {
             if !input.dispatched {
                 return input.result;
@@ -290,7 +373,9 @@ impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
                 budget.result_known();
             }
             let offloaded = if input.enforce {
-                let after = self.after_phase(&input);
+                let armed = input.native_after.take();
+                let native = armed.is_some();
+                let after = self.run_after(&input, armed);
                 if let Some(prepare_at) = budget.and_then(|budget| budget.prepare_reply_at()) {
                     // Keep normal after-before-offload ordering while there is time to do so.
                     // If after is still blocked, prepare the verified reply and resume the
@@ -299,20 +384,25 @@ impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
                     tokio::select! {
                         biased;
                         completed = &mut after => {
-                            mark_direct_completion(&input, completed);
-                            self.prepare_reply(&input).await
+                            self.finish_after(&input, completed).await
                         }
                         () = tokio::time::sleep_until(prepare_at) => {
                             // The reply is published before after answers, so the provider's
                             // after-tool may already have run: a late completion is not marked.
-                            let (reply, _late) = tokio::join!(self.prepare_reply(&input), after);
+                            let prepare = async {
+                                if native {
+                                    // No offload without a completed native authority check.
+                                    self.publish_standing(&input)
+                                } else {
+                                    self.prepare_reply(&input).await
+                                }
+                            };
+                            let (reply, _late) = tokio::join!(prepare, after);
                             reply
                         }
                     }
                 } else {
-                    let completed = after.await;
-                    mark_direct_completion(&input, completed);
-                    self.prepare_reply(&input).await
+                    self.finish_after(&input, after.await).await
                 }
             } else {
                 self.prepare_reply(&input).await
@@ -341,6 +431,15 @@ pub struct Finish<'a> {
 /// What `hook` makes of `result`: the full completion when the call carries an authorized
 /// scope, else the hook's observation of the unchanged result.
 pub async fn finish(hook: &dyn PostDispatch, finish: Finish<'_>, result: Value) -> Value {
+    finish_native(hook, finish, result, None).await
+}
+
+pub(super) async fn finish_native(
+    hook: &dyn PostDispatch,
+    finish: Finish<'_>,
+    result: Value,
+    native_after: Option<ArmedNativeAfter>,
+) -> Value {
     let Some(scope) = finish.context.authorized_scope.get() else {
         hook.after(finish.context, finish.fin, &result).await;
         return result;
@@ -359,6 +458,7 @@ pub async fn finish(hook: &dyn PostDispatch, finish: Finish<'_>, result: Value) 
         intent: finish.intent,
         result,
         form: finish.form,
+        native_after,
     })
     .await
 }
