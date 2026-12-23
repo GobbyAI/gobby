@@ -20,6 +20,17 @@ use crate::startup::workspace_occupancy;
 const HOST_EPOCH: &str = "workspace-recovery-fixture";
 const HOSTED: Uuid = Uuid::from_u128(80);
 
+fn restored_claims() -> [SpawnClaim; 3] {
+    [
+        claim(SpawnResource::WorkspacePane(ATTEMPT.pane_id)),
+        claim(SpawnResource::Terminal(ATTEMPT.terminal_id)),
+        SpawnClaim {
+            resource: SpawnResource::Terminal(HOSTED),
+            attempt_id: HOSTED,
+        },
+    ]
+}
+
 #[tokio::test]
 async fn startup_restores_authenticated_inventory_and_durable_attempt() -> Result<()> {
     let fixture = Fixture::new().await?;
@@ -39,14 +50,7 @@ async fn startup_restores_authenticated_inventory_and_durable_attempt() -> Resul
         restored.is_ok(),
         "matching fenced recovery must restore: {restored:?}"
     );
-    assert!(owner.holds_all(&[
-        claim(SpawnResource::WorkspacePane(ATTEMPT.pane_id)),
-        claim(SpawnResource::Terminal(ATTEMPT.terminal_id)),
-        SpawnClaim {
-            resource: SpawnResource::Terminal(HOSTED),
-            attempt_id: HOSTED
-        },
-    ])?);
+    assert!(owner.holds_all(&restored_claims())?);
     Ok(())
 }
 
@@ -88,32 +92,51 @@ async fn startup_keeps_placement_closed_when_host_recovery_refuses() -> Result<(
     let recovery = RecoveryHost::new(&fixture).await?;
     let mut changed = recovery.info.clone();
     changed.epoch = "unreconciled-host".into();
-    let proof = ReconciledSpawnClaims::recover(
-        &fixture.pool,
-        &recovery.fence,
-        &recovery.supervisor,
-        &changed,
-    )
-    .await;
-    assert!(proof.is_err());
     let owner = SpawnOccupancy::default();
-    assert!(
-        workspace_occupancy::restore(
+    let held = marked_owner()?;
+    for target in [&owner, &held] {
+        let proof = ReconciledSpawnClaims::recover(
             &fixture.pool,
-            MACHINE,
-            &recovery.info,
             &recovery.fence,
-            &owner,
-            proof,
+            &recovery.supervisor,
+            &changed,
         )
-        .await
-        .is_err()
-    );
-    assert!(
-        owner
-            .workspace_spawns_in_flight(&[ATTEMPT.pane_id])
+        .await;
+        assert!(proof.is_err());
+        assert!(
+            workspace_occupancy::restore(
+                &fixture.pool,
+                MACHINE,
+                &recovery.info,
+                &recovery.fence,
+                target,
+                proof,
+            )
+            .await
             .is_err()
+        );
+    }
+    assert_eq!(
+        owner.workspace_spawns_in_flight(&[ATTEMPT.pane_id]),
+        Err(OccupancyError::Unavailable)
     );
+    assert_eq!(
+        owner.terminal_spawns_in_doubt(&[ATTEMPT.terminal_id]),
+        Err(OccupancyError::Unavailable)
+    );
+    assert!(held.holds_all(&claims(ATTEMPT))?);
+
+    let proof = recovery.claims(&fixture.pool).await?;
+    workspace_occupancy::restore(
+        &fixture.pool,
+        MACHINE,
+        &recovery.info,
+        &recovery.fence,
+        &owner,
+        Ok(proof),
+    )
+    .await?;
+    assert!(owner.holds_all(&restored_claims())?);
     Ok(())
 }
 

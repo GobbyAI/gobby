@@ -249,6 +249,7 @@ fn lane_handles(
         "AdminLifecyclePorts",
     );
     Some(LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&inputs.pool),
         home: inputs.home.clone(),
         user_home: inputs.observer.user_home.clone(),

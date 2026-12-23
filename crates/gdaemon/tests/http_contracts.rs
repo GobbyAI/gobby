@@ -660,16 +660,8 @@ fn search_run_database(
     let url = database_url_for_tests().expect("DATABASE_URL must name the isolated test hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("isolated test hub");
-    let run = gobby_test_support::database::start_run_database(&guard).expect("start run database");
+    let run = crate::fixture_database::migrated_database(&guard).expect("start run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect run database");
-    gobby_core::schema::SchemaRunner::new(&mut client, "public")
-        .expect("schema runner")
-        .with_catalog_lock_wait(
-            gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-        )
-        .apply()
-        .expect("apply schema");
     for (home, active_values) in [
         (home, json!({"code_index.graph_enabled": false})),
         (disabled_home, json!({"code_index.enabled": false})),

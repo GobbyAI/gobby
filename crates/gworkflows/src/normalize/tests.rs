@@ -66,6 +66,7 @@ fn uv_project(root: &Path) -> std::io::Result<std::path::PathBuf> {
     Ok(project)
 }
 
+#[cfg(not(windows))]
 fn expected_lock(directory: &str) -> Option<Vec<String>> {
     Some(vec![format!("{directory}/uv.lock")])
 }

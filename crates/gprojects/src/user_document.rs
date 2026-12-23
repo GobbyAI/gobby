@@ -387,15 +387,28 @@ pub(crate) fn reply(status: StatusCode, body: &Value) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
     use gobby_core::files_home::Identity;
 
     /// A write that failed before publication is a conflict, and one that published with an
     /// uncertain result is an internal error. Python answers 500 to a failed staging write.
     #[test]
     fn write_outcomes_separate_unpublished_from_uncertain() {
+        #[cfg(not(windows))]
+        let identity = Identity { dev: 1, ino: 2 };
+        #[cfg(windows)]
+        let identity = {
+            use gobby_core::files_home::ReadOnlyFilesHome;
+
+            let dir = tempfile::tempdir().expect("create a temporary files home");
+            ReadOnlyFilesHome::hold(dir.path())
+                .expect("hold the temporary files home")
+                .root_identity()
+                .expect("read the temporary files home identity")
+        };
         let stored = |durability| {
             published(Ok(Published {
-                identity: Identity { dev: 1, ino: 2 },
+                identity,
                 durability,
             }))
         };

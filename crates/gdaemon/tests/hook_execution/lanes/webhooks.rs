@@ -102,6 +102,7 @@ fn lanes(hub: &Hub) -> Result<(Lanes, Arc<ConfigEpochPublisher>)> {
 fn lanes_over(hub: &Hub, broker: BroadcastBroker) -> Result<(Lanes, Arc<ConfigEpochPublisher>)> {
     let (publisher, config) = config_channel(ConfigEpoch::unpublished());
     let handles = LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
         user_home: hub.home.clone(),

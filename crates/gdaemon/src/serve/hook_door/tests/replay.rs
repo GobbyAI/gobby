@@ -74,6 +74,10 @@ fn detached_foreground_timeout_reaps_the_command_before_releasing_the_claim() ->
 }
 
 #[cfg(unix)]
+#[expect(
+    clippy::print_stderr,
+    reason = "the run reports the watchdog warm-up apart from the row's own timing"
+)]
 fn foreground_command(
     command: &'static str,
     expected: DispatchOutcome,
@@ -93,6 +97,25 @@ fn foreground_command(
                 .context("locate the candidate's Cargo binary directory")?
                 .join("gdaemon");
             assert!(watchdog.is_file(), "build the candidate's gdaemon binary");
+            // Exec the freshly linked watchdog once before the window opens: its first exec can
+            // stall on the OS's assessment of a new binary. With no endpoint the watchdog refuses
+            // before it reads anything, so this launches nothing. `status` spawns synchronously, so
+            // the timeout bounds only the exit wait after the spawn; the runner bounds the spawn.
+            let warm_started = std::time::Instant::now();
+            let mut warm_up = tokio::process::Command::new(&watchdog);
+            warm_up
+                .arg(gobby_core::child::WATCHDOG_ARG)
+                .env_clear()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let warm = tokio::time::timeout(Duration::from_secs(60), warm_up.status())
+                .await
+                .context("the gdaemon warm-up did not exit within 60 s of its spawn")?
+                .context("warm the candidate's gdaemon binary")?;
+            eprintln!("watchdog warm-up: {warm} in {:?}", warm_started.elapsed());
+            assert_eq!(warm.code(), Some(gobby_core::child::WATCHDOG_REFUSED));
             let cwd = fixture.home.path().to_owned();
             let pid_file = cwd.join("command.pid");
             let replay_budget = completion_budget.unwrap_or(BARRIER_BUDGET);
@@ -275,6 +298,7 @@ exit 1
             )
             .await;
             extensions.insert(LaneHandles {
+                comms_mirror_read: None,
                 home: home.clone(),
                 user_home: home.clone(),
                 hub: HUB,

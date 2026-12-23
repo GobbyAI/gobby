@@ -11,7 +11,6 @@ use gobby_core::admission::AgentClaims;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -19,12 +18,12 @@ use gobby_skills::family::SkillsFamily;
 use gobby_skills::model::RegistryEvent;
 use gobby_skills::registry::Registry;
 use gobby_skills::scanner::Scanner;
-use gobby_test_support::database::start_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::*;
+use crate::fixture_database::migrated_database;
 
 const CASES: &[&str] = &[
     "http_list_default",
@@ -454,14 +453,8 @@ fn skills_http_replay_selected_recordings() -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
-    let run = start_run_database(&guard)?;
+    let run = migrated_database(&guard)?;
     let mut db = connect_readwrite_without_grant(run.url())?;
-    SchemaRunner::new(&mut db, "public")?
-        .with_catalog_lock_wait(
-            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-        )
-        .apply()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

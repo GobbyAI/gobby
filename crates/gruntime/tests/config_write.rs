@@ -251,6 +251,27 @@ fn invalid(outcome: Result<Committed, ConfigWriteError>) -> Result<(String, Opti
 }
 
 #[tokio::test]
+async fn dormant_plan_limit_refuses_mixed_patch_atomically() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::at_revision(db, 4).await?;
+        let ordinary = "gobby-tasks.show_result_on_create";
+        let dormant = "gobby-tasks.plan_file_max_bytes";
+        hub.seed(ordinary, "false").await?;
+        let rows = hub.rows().await?;
+        let revision = hub.revision().await?;
+        let update = patch(&[(ordinary, "true"), (dormant, "4096")], &[])?;
+
+        let (message, key) = invalid(hub.user(&update, revision).await)?;
+        assert_eq!(message, format!("Unknown configuration key: {dormant}"));
+        assert_eq!(key.as_deref(), Some(dormant));
+        assert_eq!(hub.rows().await?, rows);
+        assert_eq!(hub.revision().await?, revision);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn waits_while_only_the_advisory_lock_is_held() -> Result<()> {
     database_case(async |db| {
         let hub = Hub::at_revision(db, 3).await?;

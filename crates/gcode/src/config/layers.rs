@@ -531,7 +531,7 @@ mod tests {
         );
         assert_eq!(
             source
-                .config_value("ai.embeddings.api_key")
+                .config_value(embedding_keys::AI_API_KEY)
                 .expect("secret key without hub degrades to absent"),
             None
         );
