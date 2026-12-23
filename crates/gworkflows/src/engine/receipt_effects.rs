@@ -85,6 +85,9 @@ pub struct StagedEffects {
     /// The current native renderer confirmed the candidate identities.
     #[serde(skip)]
     pub step_transition_notices_rendered: bool,
+    /// The direct after pass processed the current step without losing its instance version.
+    #[serde(skip)]
+    pub direct_step_processed: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -129,6 +132,7 @@ impl StagedEffects {
     /// replaces the current one. Neither input changes.
     pub fn merge(&self, incoming: &StagedEffects) -> StagedEffects {
         let mut merged = self.clone();
+        merged.direct_step_processed |= incoming.direct_step_processed;
         let known = [
             (&mut merged.session_id, &incoming.session_id, Kind::Plain),
             (

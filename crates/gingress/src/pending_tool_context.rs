@@ -143,6 +143,15 @@ impl PendingToolContexts {
         completed.push_back(call);
     }
 
+    /// Number of pending completion marks in this scope, without reading their fingerprints.
+    pub fn direct_completion_count(&self, scope: ContextScope) -> usize {
+        self.completions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&scope)
+            .map_or(0, VecDeque::len)
+    }
+
     /// Consume the oldest gateway step completion matching a provider after-tool, if any.
     pub fn consume_direct_completion(
         &self,

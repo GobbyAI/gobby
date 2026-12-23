@@ -1310,3 +1310,391 @@ async fn signal_task_leaves_a_held_reservation_and_python_mode_alone() {
 /// The shutdown order of the owner and the doors.
 #[cfg(unix)]
 mod shutdown_order;
+
+/// A refused request whose body the front door never read: the connection must survive
+/// the body that arrives after the refusal, and every bound on it must hold.
+mod refused_body {
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use anyhow::{Context, Result, bail};
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_ingress::family::HOOKS_FAMILY;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+    use tokio::time::timeout;
+
+    use super::accept;
+    use crate::auth_family::body::AUTH_JSON_BODY_LIMIT;
+    use crate::front_door::auth::AuthState;
+    use crate::front_door::health::BackendState;
+    use crate::front_door::routes::{FAMILIES, RouteTable};
+    use crate::front_door::{FrontDoor, FrontDoorState};
+
+    const ROW_BOUND: Duration = Duration::from_secs(10);
+    const STEP: Duration = Duration::from_secs(2);
+    const CLOSE_OBSERVABLE: Duration = Duration::from_millis(250);
+    const ITERATIONS: usize = 20;
+    const BODY: &[u8; 64] = br#"{"hook_type":"pre_tool_use","source":"claude","input_data":{}}  "#;
+
+    /// The door with the hooks family served natively, so a request with no credential is
+    /// refused by admission with 401 `missing_auth` before any handler reads its body.
+    async fn refusing_door(listener: TcpListener) -> Result<JoinHandle<Result<()>>> {
+        let auth = Arc::new(AuthState::new(
+            "test-secret".into(),
+            None,
+            Default::default(),
+        )?);
+        let state = FrontDoorState::new("127.0.0.1:1".parse()?, BackendState::Down, auth);
+        let routes = BTreeMap::from([(HOOKS_FAMILY.to_owned(), RouteBackend::Native)]);
+        let table = RouteTable::new(FAMILIES, &routes, &state);
+        Ok(tokio::spawn(accept(
+            listener,
+            FrontDoor::new(state, table),
+            None,
+        )))
+    }
+
+    async fn bound_door() -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        Ok((addr, refusing_door(listener).await?))
+    }
+
+    fn head(content_length: usize, extra: &str) -> String {
+        format!(
+            "POST /api/hooks/execute HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Length: {content_length}\r\n{extra}\r\n"
+        )
+    }
+
+    fn whole_request() -> Vec<u8> {
+        let mut request = head(BODY.len(), "").into_bytes();
+        request.extend_from_slice(BODY);
+        request
+    }
+
+    /// How a framed read ended when it did not yield a response.
+    #[derive(Debug)]
+    enum ReadEnd {
+        Eof,
+        Io,
+        Malformed,
+    }
+
+    /// One connection, buffering whatever arrived past the last framed response.
+    struct Client {
+        stream: TcpStream,
+        buffered: Vec<u8>,
+    }
+
+    impl Client {
+        async fn connect(addr: SocketAddr) -> Result<Self> {
+            let stream = timeout(STEP, TcpStream::connect(addr)).await??;
+            Ok(Self {
+                stream,
+                buffered: Vec::new(),
+            })
+        }
+
+        async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            match timeout(STEP, self.stream.write_all(bytes)).await {
+                Ok(written) => written,
+                Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+            }
+        }
+
+        async fn fill(&mut self) -> Result<(), ReadEnd> {
+            let mut chunk = [0u8; 4096];
+            match timeout(STEP, self.stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => Err(ReadEnd::Eof),
+                Ok(Ok(n)) => {
+                    self.buffered.extend_from_slice(&chunk[..n]);
+                    Ok(())
+                }
+                Ok(Err(_)) | Err(_) => Err(ReadEnd::Io),
+            }
+        }
+
+        /// The next response's status line, after reading exactly its Content-Length body.
+        async fn read_framed(&mut self) -> Result<String, ReadEnd> {
+            let head_end = loop {
+                if let Some(at) = self.buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                self.fill().await?;
+            };
+            let head = std::str::from_utf8(&self.buffered[..head_end])
+                .map_err(|_| ReadEnd::Malformed)?
+                .to_owned();
+            let status = head.lines().next().unwrap_or_default().to_owned();
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .ok_or(ReadEnd::Malformed)?;
+            while self.buffered.len() < head_end + length {
+                self.fill().await?;
+            }
+            self.buffered.drain(..head_end + length);
+            Ok(status)
+        }
+
+        /// Whether the server has closed the connection within `within`: a FIN or a reset.
+        async fn closed_within(&mut self, within: Duration) -> Result<bool> {
+            let mut byte = [0u8; 1];
+            match timeout(within, self.stream.read(&mut byte)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => Ok(true),
+                Ok(Ok(_)) => bail!("unexpected bytes after a framed response"),
+                Err(_) => Ok(false),
+            }
+        }
+    }
+
+    fn assert_refused(status: &str, row: &str) {
+        assert!(
+            status.starts_with("HTTP/1.1 401"),
+            "{row}: expected a 401 refusal, got status line {status:?}"
+        );
+    }
+
+    /// How one late-body iteration ended.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Kept,
+        Closed,
+        WriteErr,
+        ReadErr,
+        Eof,
+        Other,
+    }
+
+    async fn late_body_iteration(addr: SocketAddr) -> Result<Outcome> {
+        let mut client = Client::connect(addr).await?;
+        client
+            .write(head(BODY.len(), "").as_bytes())
+            .await
+            .context("writing the head")?;
+        let status = client
+            .read_framed()
+            .await
+            .map_err(|end| anyhow::anyhow!("reading the first refusal: {end:?}"))?;
+        assert_refused(&status, "first refusal");
+        let closed = client.closed_within(CLOSE_OBSERVABLE).await?;
+        if client.write(BODY).await.is_err() {
+            return Ok(Outcome::WriteErr);
+        }
+        if client.write(&whole_request()).await.is_err() {
+            return Ok(Outcome::WriteErr);
+        }
+        let outcome = match client.read_framed().await {
+            Ok(status) if status.starts_with("HTTP/1.1 401") && !closed => Outcome::Kept,
+            Ok(_) if closed => Outcome::Closed,
+            Ok(_) => Outcome::Other,
+            Err(ReadEnd::Eof) => Outcome::Eof,
+            Err(ReadEnd::Io) => Outcome::ReadErr,
+            Err(ReadEnd::Malformed) => Outcome::Other,
+        };
+        Ok(outcome)
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_whose_body_arrives_late_keeps_its_connection() -> Result<()> {
+        let (addr, door) = bound_door().await?;
+        let outcomes = timeout(ROW_BOUND, async {
+            let mut outcomes = Vec::with_capacity(ITERATIONS);
+            for _ in 0..ITERATIONS {
+                outcomes.push(late_body_iteration(addr).await?);
+            }
+            anyhow::Ok(outcomes)
+        })
+        .await??;
+        door.abort();
+        let kept = outcomes.iter().filter(|o| **o == Outcome::Kept).count();
+        assert_eq!(
+            kept, ITERATIONS,
+            "late-body connections kept {kept}/{ITERATIONS}; outcomes {outcomes:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_with_its_body_in_one_write_keeps_its_connection() -> Result<()> {
+        let (addr, door) = bound_door().await?;
+        timeout(ROW_BOUND, async {
+            for iteration in 0..ITERATIONS {
+                let mut client = Client::connect(addr).await?;
+                for request in ["first", "second"] {
+                    client.write(&whole_request()).await?;
+                    let status = client.read_framed().await.map_err(|end| {
+                        anyhow::anyhow!("iteration {iteration}, {request} request: {end:?}")
+                    })?;
+                    assert_refused(&status, request);
+                }
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        door.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_oversized_refused_body_is_answered_then_closed() -> Result<()> {
+        let (addr, door) = bound_door().await?;
+        let closed = timeout(ROW_BOUND, async {
+            let mut client = Client::connect(addr).await?;
+            client
+                .write(head(AUTH_JSON_BODY_LIMIT + 1, "").as_bytes())
+                .await?;
+            let status = client
+                .read_framed()
+                .await
+                .map_err(|end| anyhow::anyhow!("reading the refusal: {end:?}"))?;
+            assert_refused(&status, "oversized");
+            client.closed_within(STEP).await
+        })
+        .await??;
+        door.abort();
+        assert!(closed, "an oversized refused body left its connection open");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_body_that_never_arrives_is_closed_after_the_drain_bound() -> Result<()> {
+        let (addr, door) = bound_door().await?;
+        let closed = timeout(ROW_BOUND, async {
+            let mut client = Client::connect(addr).await?;
+            client.write(head(BODY.len(), "").as_bytes()).await?;
+            let status = client
+                .read_framed()
+                .await
+                .map_err(|end| anyhow::anyhow!("reading the refusal: {end:?}"))?;
+            assert_refused(&status, "stalled body");
+            client.closed_within(Duration::from_secs(5)).await
+        })
+        .await??;
+        door.abort();
+        assert!(
+            closed,
+            "a refused body that never arrived held its connection past 5 s"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_expecting_continue_gets_no_interim_response() -> Result<()> {
+        let (addr, door) = bound_door().await?;
+        let closed = timeout(ROW_BOUND, async {
+            let mut client = Client::connect(addr).await?;
+            client
+                .write(head(BODY.len(), "Expect: 100-continue\r\n").as_bytes())
+                .await?;
+            let status = client
+                .read_framed()
+                .await
+                .map_err(|end| anyhow::anyhow!("reading the refusal: {end:?}"))?;
+            assert!(
+                !status.starts_with("HTTP/1.1 100"),
+                "a 100 Continue was written before the refusal"
+            );
+            assert_refused(&status, "expect continue");
+            client.closed_within(STEP).await
+        })
+        .await??;
+        door.abort();
+        assert!(closed, "a refused Expect request left its connection open");
+        Ok(())
+    }
+}
+
+/// The drain bound a door reads from its start epoch's `http_body_drain_timeout_ms`.
+mod body_drain_setting {
+    use std::time::Duration;
+
+    use serde_json::{Map, Value, json};
+
+    use crate::serve::drain::{DEFAULT_BODY_DRAIN, body_drain_from_values};
+
+    fn values(value: Value) -> Map<String, Value> {
+        let Value::Object(values) = value else {
+            panic!("fixture values must be an object");
+        };
+        values
+    }
+
+    #[test]
+    fn an_absent_or_unreadable_bound_reads_as_the_default() {
+        for (label, fixture) in [
+            ("absent", json!({})),
+            ("null", json!({ "http_body_drain_timeout_ms": null })),
+            ("string", json!({ "http_body_drain_timeout_ms": "1500" })),
+            ("float", json!({ "http_body_drain_timeout_ms": 1.5 })),
+        ] {
+            assert_eq!(
+                body_drain_from_values(&values(fixture)),
+                DEFAULT_BODY_DRAIN,
+                "{label}"
+            );
+        }
+        assert_eq!(DEFAULT_BODY_DRAIN, Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn a_configured_bound_is_read_and_clamped_into_its_range() {
+        for (configured, expected) in [(250, 250), (2000, 2000), (0, 1), (-5, 1), (60_000, 2000)] {
+            assert_eq!(
+                body_drain_from_values(&values(
+                    json!({ "http_body_drain_timeout_ms": configured })
+                )),
+                Duration::from_millis(expected),
+                "configured {configured}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_door_reads_its_bound_from_the_start_epoch_and_defaults_without_a_context()
+    -> anyhow::Result<()> {
+        use std::sync::Arc;
+
+        use super::{AuthState, FamilyContext, ListenerShared, door_state};
+
+        let context = Arc::new(FamilyContext::unconfigured());
+        context
+            .config_publisher()
+            .reload(|| async {
+                anyhow::Ok(gobby_core::family::ConfigEpoch {
+                    revision: 1,
+                    active_values: Arc::new(values(json!({ "http_body_drain_timeout_ms": 250 }))),
+                })
+            })
+            .await?;
+        let auth = Arc::new(AuthState::new(
+            "test-secret".into(),
+            None,
+            Default::default(),
+        )?);
+        let backend = "127.0.0.1:1".parse()?;
+        let mut observed = Vec::new();
+        for (label, door_context) in [("start epoch", Some(context)), ("no context", None)] {
+            let shared = ListenerShared {
+                context: door_context,
+                ..ListenerShared::default()
+            };
+            observed.push((label, door_state(&shared, backend, false, &auth).body_drain));
+        }
+        assert_eq!(
+            observed,
+            [
+                ("start epoch", Duration::from_millis(250)),
+                ("no context", DEFAULT_BODY_DRAIN),
+            ]
+        );
+        Ok(())
+    }
+}

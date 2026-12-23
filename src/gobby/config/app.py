@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
 
 from gobby.config._loading import (
     apply_cli_overrides,
@@ -281,6 +281,14 @@ class DaemonConfig(BaseModel):
         default_factory=lambda: ["http://localhost:*", "https://localhost:*"],
         description="Allowed CORS origins. Defaults to localhost only. "
         "Add your Tailscale hostname (e.g., 'https://myhost.tail*.ts.net') for remote access.",
+    )
+    http_body_drain_timeout_ms: StrictInt = Field(
+        default=1000,
+        ge=1,
+        le=2000,
+        description="Milliseconds the front door waits to discard a request body its handler "
+        "answered without reading, so the connection stays open for the next request. A body "
+        "still arriving after this is dropped and its connection closed. Read at daemon start.",
     )
     mcp_allowed_hosts: list[str] = Field(
         default_factory=list,

@@ -412,6 +412,26 @@ impl Call<'_> {
                 }
                 _ => {
                     let pair = handler_pair(&context);
+                    let finish = Finish {
+                        served: Served::Mcp,
+                        context: &context,
+                        caller: &caller,
+                        fin: &call,
+                        dispatched_pair: DispatchedPair {
+                            session_id: pair.0.as_deref(),
+                            project_id: pair.1.as_deref(),
+                        },
+                        enforce: true,
+                        offload: true,
+                        cli_internal: false,
+                        intent: read.intent.as_deref(),
+                        form: ResultForm::Plain,
+                    };
+                    let hook = &**tools.post_dispatch();
+                    let armed = match hook.arm_native(&finish).await {
+                        Ok(armed) => armed,
+                        Err(refusal) => return McpAnswer::Shaped(refusal),
+                    };
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
                         project_id: pair.1.clone(),
@@ -433,22 +453,7 @@ impl Call<'_> {
                     let (invoked, handler_reply) = dispatched.await;
                     let result = match invoked {
                         Invoked::Dispatched(result) => {
-                            let finish = Finish {
-                                served: Served::Mcp,
-                                context: &context,
-                                caller: &caller,
-                                fin: &call,
-                                dispatched_pair: DispatchedPair {
-                                    session_id: pair.0.as_deref(),
-                                    project_id: pair.1.as_deref(),
-                                },
-                                enforce: true,
-                                offload: true,
-                                cli_internal: false,
-                                intent: read.intent.as_deref(),
-                                form: ResultForm::Plain,
-                            };
-                            completion::finish(&**tools.post_dispatch(), finish, result).await
+                            completion::finish_native(hook, finish, result, armed).await
                         }
                         Invoked::Refused(refusal) => refusal,
                     };
