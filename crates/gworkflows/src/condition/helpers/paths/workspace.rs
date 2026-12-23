@@ -6,10 +6,12 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::{
-    Fault, PathHost, agent_workspace_write_dirs, casefold, current_project_root, current_tool_cwd,
-    dict_field, field, py_suffix, resolved_write_paths, sequence,
+    Fault, PathHost, WORKSPACE_DIR, WORKSPACE_EPIC_DIR, agent_workspace_write_dirs, casefold,
+    current_project_root, current_tool_cwd, dict_field, field, nonempty, py_suffix,
+    resolved_write_paths, sequence, variable,
 };
 use crate::condition::HelperError;
+use crate::condition::helpers::read_path_patterns::{py_join_parts, py_parts};
 use crate::condition::value::Value;
 use crate::normalize::metadata::path_is_unresolved;
 use crate::seams::{CheckoutReadError, CheckoutReads, NodeCheckoutBackend};
@@ -291,12 +293,13 @@ fn violation<B: NodeCheckoutBackend>(
     if !is_write && unresolved.is_empty() {
         return Ok(false);
     }
-    let configured = host
-        .workspaces_root
-        .as_deref()
-        .ok_or(Fault::Helper(HelperError::Seam))?;
-    let Some(root) = reads.resolve_tool_path(&configured.to_string_lossy(), None)? else {
-        return Ok(false);
+    let Some(configured) =
+        checked_workspaces_root(reads, host, variables).map_err(Fault::Helper)?
+    else {
+        return Ok(true);
+    };
+    let Some(root) = reads.resolve_tool_path(&configured, None)? else {
+        return Ok(reads.node_origin());
     };
     let base = match current_tool_cwd(reads, event_data)? {
         Some(cwd) => Some(cwd),
@@ -349,6 +352,56 @@ fn violation<B: NodeCheckoutBackend>(
         field(event_data, "canonical_tree_write_cwds"),
         base.as_deref(),
     )
+}
+
+/// The workspaces root a workspace check judges against, before it is resolved. A hub
+/// delivery keeps `host.workspaces_root`. A node delivery takes the root its bound folder
+/// sits under, `<root>/<name>/<definition>/<live>` or `<root>/<name>/epics/epic-<seq>`, and
+/// otherwise keeps `host.workspaces_root`. `None` is a stored folder in a dialect the node
+/// path checks cannot judge, which each caller refuses before any checkout read. Only the
+/// daemon binding writes the folder variables, so the derived root is trusted (security W1).
+pub(super) fn checked_workspaces_root<B: NodeCheckoutBackend>(
+    reads: &CheckoutReads<'_, B>,
+    host: &PathHost,
+    variables: &Value,
+) -> Result<Option<String>, HelperError> {
+    let configured = host
+        .workspaces_root
+        .as_deref()
+        .ok_or(HelperError::Seam)?
+        .to_string_lossy()
+        .into_owned();
+    if !reads.node_origin() {
+        return Ok(Some(configured));
+    }
+    let own = nonempty(variable(variables, WORKSPACE_DIR)?);
+    let epic = nonempty(variable(variables, WORKSPACE_EPIC_DIR)?);
+    if [own, epic].into_iter().flatten().any(unsupported_dialect) {
+        return Ok(None);
+    }
+    Ok(Some(
+        own.or(epic).and_then(derived_root).unwrap_or(configured),
+    ))
+}
+
+/// A drive (`C:`), backslash or network (`//`) spelling, which no POSIX node path takes.
+fn unsupported_dialect(folder: &str) -> bool {
+    let bytes = folder.as_bytes();
+    matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic())
+        || folder.contains('\\')
+        || folder.starts_with("//")
+}
+
+/// The bound folder's third ancestor, when the folder is absolute with no `.` or `..` part
+/// and that ancestor is named `agents_workspaces`.
+fn derived_root(folder: &str) -> Option<String> {
+    if !folder.starts_with('/') || folder.split('/').any(|part| part == "." || part == "..") {
+        return None;
+    }
+    let parts = py_parts(folder);
+    let root = &parts[..parts.len().checked_sub(3)?];
+    (root.len() > 1 && root.last().is_some_and(|name| name == "agents_workspaces"))
+        .then(|| py_join_parts(root))
 }
 
 #[cfg(test)]
