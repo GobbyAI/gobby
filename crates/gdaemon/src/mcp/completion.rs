@@ -83,8 +83,9 @@ impl<C> Completion<C> {
 
 impl<C: WorkerChannel + Send + 'static> Completion<C> {
     /// Runs the op's after phase for `input` with its scope's pair and authority. Whatever
-    /// it answers, the result stands; a failure is logged.
-    async fn after_phase(&self, input: &CompletionInput<'_>) {
+    /// it answers, the result stands; a failure is logged. Answers whether the phase recorded
+    /// the call's step completion; it records nothing itself.
+    async fn after_phase(&self, input: &CompletionInput<'_>) -> bool {
         let request = AfterRequest {
             caller: input.caller.clone(),
             dispatched: input.fin.clone(),
@@ -98,9 +99,12 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             .to_owned(),
             result: input.result.clone(),
         };
-        let failure = match preflight::after(&self.worker, &request).await {
-            Ok(reply) => reply.refused.or(reply.after_error),
-            Err(error) => Some(format!("{error:?}")),
+        let (failure, direct_completion) = match preflight::after(&self.worker, &request).await {
+            Ok(reply) => {
+                let completed = reply.direct_completion && reply.refused.is_none();
+                (reply.refused.or(reply.after_error), completed)
+            }
+            Err(error) => (Some(format!("{error:?}")), false),
         };
         if let Some(failure) = failure {
             tracing::warn!(
@@ -110,6 +114,7 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
                 "the after phase did not complete; the result stands"
             );
         }
+        direct_completion
     }
 
     /// The chunks of the stored result that match `intent`, best first.
@@ -227,6 +232,14 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
     }
 }
 
+/// Records the call's gateway step completion, before any reply is prepared, when the after
+/// phase made one and the policy pass offered where to record it.
+fn mark_direct_completion(input: &CompletionInput<'_>, completed: bool) {
+    if completed && let Some(target) = input.context.direct_completion() {
+        target.mark();
+    }
+}
+
 /// The failure a call answers when its dispatch ran with a pair other than the authorized
 /// one. It is not an argument refusal, so it latches no schema lease.
 fn scope_mismatch(call: &CanonicalCall) -> Value {
@@ -285,14 +298,20 @@ impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
                     tokio::pin!(after);
                     tokio::select! {
                         biased;
-                        () = &mut after => self.prepare_reply(&input).await,
+                        completed = &mut after => {
+                            mark_direct_completion(&input, completed);
+                            self.prepare_reply(&input).await
+                        }
                         () = tokio::time::sleep_until(prepare_at) => {
-                            let (reply, ()) = tokio::join!(self.prepare_reply(&input), after);
+                            // The reply is published before after answers, so the provider's
+                            // after-tool may already have run: a late completion is not marked.
+                            let (reply, _late) = tokio::join!(self.prepare_reply(&input), after);
                             reply
                         }
                     }
                 } else {
-                    after.await;
+                    let completed = after.await;
+                    mark_direct_completion(&input, completed);
                     self.prepare_reply(&input).await
                 }
             } else {
@@ -343,6 +362,10 @@ pub async fn finish(hook: &dyn PostDispatch, finish: Finish<'_>, result: Value) 
     })
     .await
 }
+
+#[cfg(test)]
+#[path = "completion/tests.rs"]
+mod tests;
 
 pub(super) fn publish_inline_reply(
     budget: &super::request_budget::RequestBudget,

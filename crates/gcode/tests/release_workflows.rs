@@ -262,12 +262,24 @@ fn ci_workflow_runs_postgres_backed_rust_tests_without_standalone_setup() {
     let workflow = include_str!("../../../.github/workflows/rust-ci.yml");
 
     assert!(workflow.contains("postgres-backed-tests:"));
+    // The gtest-support hub guard admits only ports 60892-60900, so the job's
+    // container and every URL that reaches it use 60892.
+    assert!(workflow.contains("--publish 127.0.0.1:60892:5432 \\"));
+    assert!(
+        workflow.contains(
+            "DATABASE_URL: postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test"
+        )
+    );
     assert!(workflow.contains(
-        "GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:15432/gobby"
+        "GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:60892/gobby"
     ));
     assert!(workflow.contains(
-        "GCODE_POSTGRES_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:15432/gobby_gcode_test"
+        "GCODE_POSTGRES_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:60892/gobby_gcode_test"
     ));
+    assert!(workflow.contains(
+        "GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:60892/gobby_pool_test"
+    ));
+    assert_eq!(workflow.matches("127.0.0.1:15432").count(), 0);
     assert!(workflow.contains("docker build \\"));
     assert!(workflow.contains("--build-arg PG_SEARCH_VERSION=0.23.4 \\"));
     assert!(workflow.contains(
@@ -340,4 +352,34 @@ fn release_workflows_generate_and_upload_archive_checksums() {
             "release-{tool}.yml should upload checksum files during gh release create"
         );
     }
+}
+
+#[test]
+fn ci_coverage_job_frees_runner_disk_first() {
+    const FREE_DISK: &str =
+        "sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup";
+    let workflow = include_str!("../../../.github/workflows/rust-ci.yml");
+    // The job's own lines are blank or indented deeper than a job key.
+    let mut job = workflow
+        .split_once("\n  coverage:\n")
+        .expect("coverage job")
+        .1
+        .lines()
+        .take_while(|line| line.trim().is_empty() || line.starts_with("   "));
+    job.find(|line| *line == "    steps:")
+        .expect("coverage job steps");
+    let mut steps = job.skip_while(|line| !line.starts_with("      - "));
+    let first = steps.next().expect("first coverage step").trim();
+    let body: Vec<&str> = steps
+        .take_while(|line| !line.starts_with("      - "))
+        .map(str::trim)
+        .collect();
+    assert!(
+        body.contains(&FREE_DISK),
+        "the instrumented coverage build exhausts runner disk unless the job's first step runs `{FREE_DISK}`; the first step is `{first}`"
+    );
+    assert_eq!(
+        first, "- name: Free runner disk for the instrumented build",
+        "the disk cleanup must be the coverage job's first step"
+    );
 }

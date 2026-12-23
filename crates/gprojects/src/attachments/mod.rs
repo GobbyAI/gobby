@@ -11,6 +11,7 @@ pub mod namespace;
 mod repository;
 mod upload;
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub(crate) use repository::ChatAttachmentMutation;
 pub(crate) use upload::check_proxied as check_upload;
 
