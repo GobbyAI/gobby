@@ -1,6 +1,7 @@
 //! B2 rows for the end decision: the lane's end services settle one run from its rows, its
 //! transcript, its step workflow and its terminals. A run it cannot decide answers one refusal.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use gobby_agents::session_end_decision::{SessionEndAction, SessionEndDecision};
@@ -127,6 +128,7 @@ fn a_live_transcript_supplies_the_counts_the_rows_lack() -> anyhow::Result<()> {
 /// As in Python, the other counts decide when the transcript cannot be read: no activity is a
 /// failure, never a completion and never a run left open.
 #[test]
+#[cfg(unix)]
 fn an_unreadable_transcript_leaves_the_decision_to_the_rows() -> anyhow::Result<()> {
     run(async |fixture| {
         fixture.seed_run().await?;

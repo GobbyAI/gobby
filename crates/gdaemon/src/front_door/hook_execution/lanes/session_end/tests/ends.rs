@@ -434,6 +434,7 @@ fn operator_clear_resets_the_identity_and_keeps_the_session() -> anyhow::Result<
 }
 
 #[test]
+#[cfg(unix)]
 fn graceful_end_settles_a_waiting_call_whose_jobs_are_gone() -> anyhow::Result<()> {
     run(async |fixture| {
         let root = fixture.homes.user_home.join("checkout");
