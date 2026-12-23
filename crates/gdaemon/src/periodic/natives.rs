@@ -559,6 +559,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     .atomic_row()
     .cut(hook_retention::CUT, hook_retention::cut_active),
     NativeEntry::existing(
+        hook_inbox::QUARANTINE,
+        hook_inbox::QUARANTINE,
+        Some("hooks"),
+        false,
+        hook_inbox::quarantine,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
         comms_retention::GROUP,
         comms_retention::MESSAGES,
         Some(comms_retention::FAMILY),
