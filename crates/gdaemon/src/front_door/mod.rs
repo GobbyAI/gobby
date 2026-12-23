@@ -57,6 +57,8 @@ pub struct FrontDoorState {
     #[cfg(any(unix, windows))]
     pub runtime: Option<Arc<crate::state::RuntimeState>>,
     pub admission: Option<worker_admission::AdmissionHandle>,
+    /// The committed stop view for a Rust-supervised worker, when present.
+    pub worker_stop: Option<crate::lifecycle::stop::control::WorkerStopView>,
     pub target: SocketAddr,
     pub backend_state: BackendState,
     pub client: ProxyClient,
@@ -98,6 +100,7 @@ impl FrontDoorState {
             #[cfg(any(unix, windows))]
             runtime: None,
             admission: None,
+            worker_stop: None,
             target,
             backend_state,
             client: proxy::client(),

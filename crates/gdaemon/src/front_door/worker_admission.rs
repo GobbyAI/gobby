@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+const HOOK_EXECUTE: &str = "/api/hooks/execute";
+const HOOK_REPLAY: &str = "x-gobby-hook-replay";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AdmissionState {
     #[default]
@@ -54,6 +57,12 @@ impl Default for Admission {
 impl Admission {
     fn is_open(self) -> bool {
         self.state == AdmissionState::Open
+    }
+
+    fn open_worker(self, generation: u64) -> bool {
+        self.generation == generation
+            && self.is_open()
+            && self.opened_generation == Some(generation)
     }
 
     pub(crate) fn report(self) -> Value {
@@ -245,6 +254,10 @@ impl LegFence {
         let now = self.handle.snapshot();
         now.generation == self.generation && now.state != AdmissionState::Unbound
     }
+
+    pub(super) fn holds_open_worker(&self) -> bool {
+        self.handle.snapshot().open_worker(self.generation)
+    }
 }
 
 /// Connects a worker leg admitted under `fence`, refusing it when the admitted generation
@@ -295,14 +308,46 @@ pub(crate) fn admit(
     }
     if snapshot.state == AdmissionState::Pending
         && *method == Method::POST
-        && raw_path == "/api/hooks/execute"
+        && raw_path == HOOK_EXECUTE
     {
-        let mut marker = headers.get_all("x-gobby-hook-replay").iter();
+        let mut marker = headers.get_all(HOOK_REPLAY).iter();
         if marker.next().is_some_and(|value| value.as_bytes() == b"1") && marker.next().is_none() {
             return Ok(fence);
         }
     }
     Err(snapshot)
+}
+
+/// Captures the only worker allowed to answer this live request during a committed stop.
+pub(super) fn stopping_hook_fence(
+    state: &super::FrontDoorState,
+    family: &str,
+    method: &Method,
+    raw_path: &str,
+    headers: &HeaderMap,
+) -> Option<LegFence> {
+    use crate::lifecycle::stop::control::StopIntent;
+
+    if family != gobby_ingress::family::HOOKS_FAMILY
+        || *method != Method::POST
+        || raw_path != HOOK_EXECUTE
+        || headers.contains_key(HOOK_REPLAY)
+        || headers.contains_key(UPGRADE)
+    {
+        return None;
+    }
+    let handle = state.admission.as_ref()?;
+    let snapshot = handle.snapshot();
+    let intent = state.worker_stop.as_ref()?.intent(snapshot.generation)?;
+    // Fresh requests in a restart gap still take the startup gate. A plain stop keeps
+    // refusing this generation after its worker exits, until the listener shuts down.
+    if intent == StopIntent::Restart && !snapshot.open_worker(snapshot.generation) {
+        return None;
+    }
+    Some(LegFence {
+        handle: handle.clone(),
+        generation: snapshot.generation,
+    })
 }
 
 /// The hooks family's Native gate: its rows answer only a request a forward to the worker

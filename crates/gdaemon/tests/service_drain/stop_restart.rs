@@ -3,9 +3,18 @@
 //! reached the stopping worker is answered `worker_unusable` and runs nothing, and a restart
 //! reaches a new open generation.
 
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use gobby_core::capability_signing_key::{
+    capability_signing_key_path, read_capability_signing_key,
+};
+use gobby_core::local_token::AGENT_API_TOKEN_ENV;
+use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token};
 use gobby_test_support::full_daemon::pid_alive;
 use gobby_test_support::http_sender::post_json;
 use serde_json::{Value, json};
@@ -293,6 +302,358 @@ fn gobby_stop_dispatches_nothing_after_the_admission_close() {
             }
         }
         Err(failure) => failures.push(failure),
+    }
+    failures.extend(drain.teardown());
+    assert_clean(&failures);
+}
+
+struct SpawnedHook<'a> {
+    session_id: &'a str,
+    run_id: String,
+    token: String,
+}
+
+fn spawned_hook<'a>(drain: &'a Drain, project_id: &str) -> Result<SpawnedHook<'a>, String> {
+    let session_id = drain.session_ids["listener"]
+        .as_str()
+        .ok_or("missing fixture listener session")?;
+    let machine_id = drain.machine_id.as_str().ok_or("missing fixture machine")?;
+    let mut database = gobby_core::postgres::connect_readwrite_without_grant(&drain.database_url)
+        .map_err(|_| "connect to the isolated drain database")?;
+    let run_id: String = database
+        .query_opt(
+            "SELECT run.id::text
+             FROM sessions AS seat
+             JOIN agent_runs AS run
+               ON run.id = seat.agent_run_id AND run.child_session_id = seat.id
+             WHERE seat.id = $1::text::uuid AND seat.project_id = $2::text::uuid
+               AND seat.machine_id = $3::text::uuid AND run.machine_id = seat.machine_id
+               AND run.status IN ('queued', 'pending', 'running')",
+            &[&session_id, &project_id, &machine_id],
+        )
+        .map_err(|_| "read the isolated listener run")?
+        .ok_or("fixture listener has no active, mutually bound run")?
+        .get(0);
+
+    let root = drain
+        .daemon
+        .run_root()
+        .canonicalize()
+        .map_err(|_| "resolve the isolated daemon fixture root")?;
+    let home = drain
+        .home
+        .canonicalize()
+        .map_err(|_| "resolve the isolated daemon fixture home")?;
+    let key_path = capability_signing_key_path(&home);
+    if home == root || !home.starts_with(&root) || !key_path.starts_with(&home) {
+        return Err("the capability signing key must be inside the isolated daemon fixture".into());
+    }
+    if !key_path.is_file() {
+        return Err("the isolated daemon fixture signing key is missing".into());
+    }
+    let key = read_capability_signing_key(&home)
+        .map_err(|_| "read the isolated daemon fixture signing key")?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "fixture clock precedes the Unix epoch")?
+        .as_secs() as i64;
+    let token = mint_agent_token(
+        key.as_bytes(),
+        &AgentTokenClaims {
+            session_id,
+            project_id,
+            machine_id,
+            iat: now,
+            exp: now + 300,
+            agent_run_id: Some(&run_id),
+            managed_execution_id: None,
+            kind: Some("agent_run"),
+        },
+    );
+    Ok(SpawnedHook {
+        session_id,
+        run_id,
+        token,
+    })
+}
+
+fn ghook_command(drain: &Drain, root: &Path) -> Command {
+    let binary = Path::new(super::GDAEMON).with_file_name("ghook");
+    assert!(
+        binary.is_absolute() && binary.is_file(),
+        "service_drain requires the candidate target's ghook binary at {}",
+        binary.display()
+    );
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .current_dir(root)
+        .env("HOME", root)
+        .env("GOBBY_HOME", root.join("state"))
+        .env("TMPDIR", root)
+        .env("GOBBY_DAEMON_URL", drain.daemon.front_door())
+        .env_remove(AGENT_API_TOKEN_ENV)
+        .env_remove("GOBBY_AGENT_RUN_ID")
+        .env_remove("GOBBY_SESSION_ID")
+        .env_remove("GOBBY_IS_SPAWNED_AGENT");
+    command
+}
+
+fn prepare_unspawned_hook(drain: &Drain, root: &Path, inbox: &Path) -> Result<(), String> {
+    let fixture_key = serde_json::to_string(drain.daemon.operator_key())
+        .map_err(|_| "serialize fixture machine key")?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("state/bootstrap.yaml"))
+        .map_err(|_| "create isolated bootstrap")?;
+    writeln!(file, "api_key: {fixture_key}").map_err(|_| "write isolated bootstrap")?;
+    let mode = file
+        .metadata()
+        .map_err(|_| "read isolated bootstrap permissions")?
+        .permissions()
+        .mode();
+    if mode & 0o777 != 0o600 {
+        return Err("the isolated bootstrap must have mode 0600".into());
+    }
+    drop(file);
+
+    let output = ghook_command(drain, root)
+        .args(["--diagnose", "--cli", "codex", "--type", "PreToolUse"])
+        .output()
+        .map_err(|_| "start isolated ghook diagnose")?;
+    if !output.status.success() {
+        return Err("isolated ghook diagnose failed".into());
+    }
+    let diagnosis: Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| "parse isolated ghook diagnose")?;
+    if diagnosis["api_key_present"] != json!(true)
+        || diagnosis["daemon_url"] != json!(drain.daemon.front_door())
+        || diagnosis["failure_dir"] != json!(inbox.join("failures"))
+    {
+        return Err("ghook diagnose must identify the isolated bootstrap, daemon and inbox".into());
+    }
+    Ok(())
+}
+
+fn run_ghook(
+    drain: &Drain,
+    root: &Path,
+    hook_type: &str,
+    spawned: Option<&SpawnedHook<'_>>,
+    enqueue_only: bool,
+) -> Result<Vec<u8>, String> {
+    let mut command = ghook_command(drain, root);
+    command
+        .args(["--gobby-owned", "--cli", "codex", "--type", hook_type])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(spawned) = spawned {
+        command
+            .env("GOBBY_IS_SPAWNED_AGENT", "1")
+            .env("GOBBY_SESSION_ID", spawned.session_id)
+            .env("GOBBY_AGENT_RUN_ID", &spawned.run_id)
+            .env(AGENT_API_TOKEN_ENV, &spawned.token);
+    }
+    if enqueue_only {
+        command.arg("--enqueue-only");
+    }
+    let input = json!({
+        "session_id": drain.external_ids["listener"],
+        "cwd": root,
+        "hook_event_name": hook_type,
+        "tool_name": "Read",
+        "tool_input": {"file_path": root.join("example.txt")},
+    });
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("start ghook: {error}"))?;
+    let input_result = child
+        .stdin
+        .take()
+        .expect("piped hook input")
+        .write_all(input.to_string().as_bytes());
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("wait for ghook: {error}"))?;
+    input_result.map_err(|error| format!("write the fixture hook: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "ghook {hook_type} exited with {} (stdout {} bytes, stderr {} bytes)",
+            output.status,
+            output.stdout.len(),
+            output.stderr.len()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn fixture_inbox_json(path: &Path) -> Result<Vec<Value>, String> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path).map_err(|error| format!("read fixture inbox: {error}"))? {
+        let path = entry
+            .map_err(|error| format!("read fixture inbox entry: {error}"))?
+            .path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            let raw =
+                std::fs::read(&path).map_err(|error| format!("read fixture JSON: {error}"))?;
+            entries.push(
+                serde_json::from_slice(&raw)
+                    .map_err(|error| format!("parse fixture JSON: {error}"))?,
+            );
+        }
+    }
+    Ok(entries)
+}
+
+fn check_held_tool_decisions(
+    drain: &Drain,
+    project_id: &str,
+    spawned_hook: &SpawnedHook<'_>,
+) -> Result<(), String> {
+    let expected = json!({"error": "Daemon is shutting down", "code": "shutdown_in_progress"});
+    let url = format!("{}/api/hooks/execute", drain.daemon.front_door());
+    let (status, _) = post_json(&url, None, &json!({})).map_err(|error| error.to_string())?;
+    if status != 401 {
+        return Err(format!(
+            "an unauthenticated execute gets the existing 401, got {status}"
+        ));
+    }
+    for hook in [None, Some(spawned_hook)] {
+        let spawned = hook.is_some();
+        let root = tempfile::tempdir_in(drain.daemon.run_root())
+            .map_err(|error| format!("create ghook fixture root: {error}"))?;
+        let project = root.path().join(".gobby");
+        std::fs::create_dir(&project)
+            .and_then(|()| {
+                std::fs::write(
+                    project.join("project.json"),
+                    json!({"id": project_id}).to_string(),
+                )
+            })
+            .map_err(|error| format!("write isolated ghook project metadata: {error}"))?;
+        let inbox = root.path().join("state/hooks/inbox");
+        std::fs::create_dir_all(&inbox)
+            .map_err(|error| format!("create isolated inbox: {error}"))?;
+        if !spawned {
+            prepare_unspawned_hook(drain, root.path(), &inbox)?;
+        }
+        let output = run_ghook(drain, root.path(), "PreToolUse", hook, false)?;
+        let verdict: Value = serde_json::from_slice(&output)
+            .map_err(|error| format!("parse ghook verdict: {error}"))?;
+        if verdict["hookSpecificOutput"]["permissionDecision"] != json!("deny") {
+            return Err(format!("the host denies the tool with spawned={spawned}"));
+        }
+        let failures = fixture_inbox_json(&inbox.join("failures"))?;
+        let [failure] = failures.as_slice() else {
+            return Err(format!(
+                "expected one failure artifact with spawned={spawned}"
+            ));
+        };
+        let preview = failure["response_body_preview"]
+            .as_str()
+            .unwrap_or_default();
+        if failure["status_code"] != json!(503)
+            || failure["failure_kind"] != json!("http")
+            || serde_json::from_str::<Value>(preview).ok().as_ref() != Some(&expected)
+        {
+            let status = failure["status_code"].as_u64().unwrap_or(0);
+            let kind = failure["failure_kind"]
+                .as_str()
+                .filter(|kind| matches!(*kind, "http" | "timeout" | "connect" | "transport"))
+                .unwrap_or("other");
+            let preview = serde_json::from_str::<Value>(preview).unwrap_or(Value::Null);
+            let error_equal = preview["error"] == expected["error"];
+            let code_equal = preview["code"] == expected["code"];
+            let code = preview["code"]
+                .as_str()
+                .filter(|code| {
+                    (1..=40).contains(&code.len())
+                        && code
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                })
+                .unwrap_or("other");
+            return Err(format!(
+                "ghook must observe the exact HTTP shutdown refusal with spawned={spawned}: \
+                 status_code={status}, failure_kind={kind}, error_equal={error_equal}, \
+                 code_equal={code_equal}, code={code}"
+            ));
+        }
+        if !fixture_inbox_json(&inbox)?.is_empty() {
+            return Err(format!(
+                "a refused live decision produces no spool entry with spawned={spawned}"
+            ));
+        }
+        run_ghook(drain, root.path(), "SessionEnd", hook, true)?;
+        let envelopes = fixture_inbox_json(&inbox)?;
+        if envelopes.len() != 1 || envelopes[0]["hook_type"] != json!("SessionEnd") {
+            return Err(format!(
+                "only the enqueue-only control spools under the fixture root with spawned={spawned}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_stop_refuses_live_tool_decisions_on_spawned_and_unspawned_seats() {
+    let Some(_url) = test_hub() else { return };
+    let mut sessions = pair();
+    sessions[0]["run"] = json!("hook-seat");
+    let mut spec = case(
+        "drain-stop-live-tool-decisions",
+        sessions,
+        &["sessions"],
+        json!({"park": {"step": "admission_closed", "mode": "yield", "release": true}}),
+    );
+    spec["seed"]["runs"] = json!([{
+        "label": "hook-seat",
+        "agent_name": "fixture-hook-seat",
+        "status": "queued",
+        "resume_metadata": {},
+        "terminal": null,
+        "age_minutes": 0,
+    }]);
+    let mut drain = start(&spec).expect("start");
+    let mut failures = Vec::new();
+    if let Err(failure) = drain.wait_served() {
+        failures.push(failure);
+        failures.extend(drain.teardown());
+        return assert_clean(&failures);
+    }
+    let project_id = gobby_core::project::read_project_id(&drain.daemon.run_root().join("project"))
+        .expect("read the isolated daemon fixture project");
+    let spawned = match spawned_hook(&drain, &project_id) {
+        Ok(spawned) => spawned,
+        Err(failure) => {
+            failures.push(failure);
+            failures.extend(drain.teardown());
+            return assert_clean(&failures);
+        }
+    };
+    let stop = cli_thread(&drain, "stop");
+    match drain.wait_parked("the admission close") {
+        Ok(()) => {
+            if let Err(failure) = check_held_tool_decisions(&drain, &project_id, &spawned) {
+                failures.push(failure);
+            }
+            if let Err(failure) = drain.release() {
+                failures.push(failure);
+            }
+        }
+        Err(failure) => failures.push(failure),
+    }
+    if let Err(failure) = drain.wait_daemon_exit() {
+        failures.push(failure);
+    }
+    if let Err(failure) = join(stop) {
+        failures.push(failure);
     }
     failures.extend(drain.teardown());
     assert_clean(&failures);
