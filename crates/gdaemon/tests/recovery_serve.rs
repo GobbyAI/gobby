@@ -33,7 +33,10 @@ from gobby.config.bootstrap_io import update_bootstrap_yaml
 
 
 def native_row(data):
-    data.setdefault("front_door", {}).setdefault("routes", {})["startup_progress"] = "native"
+    routes = data.setdefault("front_door", {}).setdefault("routes", {})
+    routes["startup_progress"] = "native"
+    if sys.argv[2] == "proxy-hooks":
+        routes["hooks"] = "proxy"
 
 
 update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", native_row)
@@ -52,6 +55,13 @@ fn now_ms() -> i64 {
 
 /// Seed the installed user and fixture script, then route startup progress to Rust.
 fn seed(script: Value) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
+    seed_with_hook_route(script, false)
+}
+
+fn seed_with_hook_route(
+    script: Value,
+    proxy_hooks: bool,
+) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
     move |context| {
         let key = python_seed(context)?;
         std::fs::write(context.home.join("fixture.json"), script.to_string())
@@ -60,6 +70,11 @@ fn seed(script: Value) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String
             .arg("-c")
             .arg(ROUTE_OVERRIDE)
             .arg(context.home)
+            .arg(if proxy_hooks {
+                "proxy-hooks"
+            } else {
+                "default-hooks"
+            })
             .current_dir(context.repo_root)
             .env("GOBBY_HOME", context.home)
             .env("GOBBY_TEST_PROTECT", "1")
@@ -225,6 +240,17 @@ fn a_whole_start_drains_with_the_bind_instant() {
 #[cfg(unix)]
 #[test]
 fn startup_leaves_project_metadata_recovery_dormant() {
+    assert_project_metadata_recovery_dormant(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_leaves_project_metadata_recovery_dormant_under_native_hooks() {
+    assert_project_metadata_recovery_dormant(false);
+}
+
+#[cfg(unix)]
+fn assert_project_metadata_recovery_dormant(proxy_hooks: bool) {
     use std::fs;
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -250,7 +276,28 @@ fn startup_leaves_project_metadata_recovery_dormant() {
         .ready_on_file(BOOTED)
         .serve_binary(&rust_serve())
         .seed(move |context| {
-            let operator_key = seed(json!({}))(context)?;
+            let operator_key = seed_with_hook_route(json!({}), proxy_hooks)(context)?;
+            if !proxy_hooks {
+                let inbox = context.home.join("hooks/inbox");
+                let envelope = json!({
+                    "schema_version": 1,
+                    "enqueued_at": "2026-11-28T00:00:00Z",
+                    "critical": false,
+                    "response_capability": "hook-response.v1",
+                    "hook_type": "Notification",
+                    "source": "claude",
+                    "input_data": {"machine_id": MACHINE, "message": "metadata recovery fixture"},
+                    "headers": {},
+                });
+                fs::create_dir_all(&inbox)
+                    .and_then(|()| {
+                        fs::write(
+                            inbox.join("metadata-observation.json"),
+                            envelope.to_string(),
+                        )
+                    })
+                    .map_err(|error| format!("write the Native recovery envelope: {error}"))?;
+            }
             let checkout = context.project_dir.join(CHECKOUT);
             let metadata = checkout.join(".gobby");
             let journal = metadata.join(".project-update-recovery");
@@ -296,8 +343,34 @@ fn startup_leaves_project_metadata_recovery_dormant() {
         .expect("the daemon starts with pending project metadata");
 
     assert!(wait_until(RECOVERY_WAIT, || {
-        recovery_pending(&daemon) == Some(false) && first_op(&daemon, DRAIN).is_some()
+        recovery_pending(&daemon) == Some(false)
+            && if proxy_hooks {
+                first_op(&daemon, DRAIN).is_some()
+            } else {
+                home(&daemon)
+                    .join("hooks/inbox/processed")
+                    .read_dir()
+                    .is_ok_and(|entries| {
+                        entries.filter_map(Result::ok).any(|entry| {
+                            fs::read(entry.path())
+                                .ok()
+                                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                                .is_some_and(|marker| {
+                                    marker["envelope_id"] == "metadata-observation"
+                                        && marker["status"] == "processed"
+                                })
+                        })
+                    })
+            }
     }));
+    if !proxy_hooks {
+        assert!(first_op(&daemon, DRAIN).is_none());
+        assert!(
+            !home(&daemon)
+                .join("hooks/inbox/metadata-observation.json")
+                .exists()
+        );
+    }
     let metadata = daemon
         .run_root()
         .join("project")

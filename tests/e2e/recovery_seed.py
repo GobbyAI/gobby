@@ -462,7 +462,12 @@ def _inbox(home: Path) -> dict[str, Any]:
             return []
         return [path for path in directory.iterdir() if path.is_file()]
 
-    pending = sorted(by_id.get(path.stem, "unseeded") for path in files(inbox))
+    # Rust's persistent .drain.lock coordinates passes. Python uses an app-scoped
+    # lock and reads only envelopes or receipt claims (src/gobby/hooks/inbox.py,
+    # _get_hook_inbox_drain_lock, _iter_inbox_files, _restore_orphaned_receipt_claims).
+    pending = sorted(
+        by_id.get(path.stem, "unseeded") for path in files(inbox) if path.name != ".drain.lock"
+    )
     processed: dict[str, str] = {}
     for path in files(inbox / "processed"):
         try:
