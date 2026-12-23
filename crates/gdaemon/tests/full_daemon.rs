@@ -19,16 +19,21 @@ use gobby_test_support::full_daemon::{
     FullDaemon, FullDaemonError, SeedContext, TeardownStep, pid_alive, processes_in_run,
     test_hub_url_or_skip,
 };
+#[cfg(unix)]
+use gobby_test_support::http_sender::post_json;
 use gobby_test_support::http_sender::{
-    Credentials, agent, classify_response, get_status, post_json, send_case,
+    Credentials, agent, classify_response, get_status, send_case,
 };
-use gobby_test_support::hub_guard::{GuardMode, check_test_hub, maintenance_url, operator_home};
+#[cfg(unix)]
+use gobby_test_support::hub_guard::operator_home;
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, maintenance_url};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     WebSocketStream, tungstenite::Message, tungstenite::client::IntoClientRequest,
 };
 
+#[cfg(unix)]
 use super::common::rust_serve;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");

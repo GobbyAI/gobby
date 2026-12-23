@@ -32,9 +32,10 @@ use super::{BackendSupervisor, SupervisorExit, monitor::Pulse};
 #[cfg(unix)]
 use crate::admin_lifecycle::handlers::RestartTicket;
 use crate::admin_lifecycle::ports::{HandoffGuard, Notice, NoticePort};
+#[cfg(unix)]
+use crate::lifecycle::shutdown_intent::{Intent, IntentMarker};
 use crate::lifecycle::shutdown_intent::{
-    Intent, IntentMarker, MarkerIntent, MarkerSlot, Published, close_slot, open_slot,
-    publish_intent,
+    MarkerIntent, MarkerSlot, Published, close_slot, open_slot, publish_intent,
 };
 #[cfg(unix)]
 use crate::lifecycle::stop::budget::TEARDOWN_END;
@@ -46,6 +47,7 @@ use crate::lifecycle::stop::control::{
 use crate::lifecycle::stop::phase;
 #[cfg(unix)]
 use crate::lifecycle::worker_exchange::ExchangeDriver;
+#[cfg(unix)]
 use crate::startup::progress::shared;
 
 /// How long a stop with no worker waits for a writer its close found inside its renames. One
@@ -644,6 +646,7 @@ async fn release_handoff_guard(guard: HandoffGuard, deadline: Instant) {
 }
 
 /// The wall-clock second now, as markers stamp it.
+#[cfg(unix)]
 fn wall_seconds() -> Result<f64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64())
 }

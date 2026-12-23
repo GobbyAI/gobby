@@ -230,6 +230,7 @@ impl OwnerSnapshot {
         mapped
     }
 
+    #[cfg(unix)]
     pub(super) fn native_cron_handlers(&self) -> Vec<&'static str> {
         let mut handlers: Vec<_> = self
             .owners

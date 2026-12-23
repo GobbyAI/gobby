@@ -212,6 +212,7 @@ impl<'a> OwnerSessionEndReleases<'a> {
 
     /// The release owners for run `run_id` and its child session `session_id`, both read from
     /// the run's own row, under the preconditions of [`terminate_session_end_run`].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn for_run(
         pool: &'a Pool,
         scope: SessionEndScope,

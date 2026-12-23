@@ -21,6 +21,9 @@ use futures_util::stream;
 use gobby_core::admission::{
     Admission, AgentClaims, ApiKeyIdentity, AuthorityUnavailable, Caller, ClassBLookup,
     Confinement, NODE_ADMISSION_PATH, NodeAdmissionAuthority, NodeAdmissionReply,
+};
+#[cfg(unix)]
+use gobby_core::admission::{
     NodeAdmissionRequest, NodeAdmissionTransport, NodeCredential, NodeCredentialKind,
 };
 use gobby_core::api_key_format;
@@ -42,7 +45,9 @@ use gobby_daemon::front_door::auth::{
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
-use gobby_daemon::nodes::admission_api::{HubAdmissionTransport, HubNodeAdmission};
+#[cfg(unix)]
+use gobby_daemon::nodes::admission_api::HubAdmissionTransport;
+use gobby_daemon::nodes::admission_api::HubNodeAdmission;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_projects::{PROJECTS, ProjectsFamily};
 use serde_json::{Value, json};
