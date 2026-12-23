@@ -28,6 +28,9 @@ use crate::script_cache::blocking;
 
 const TOOL: &str = "materialize_skill_scripts";
 
+#[cfg(all(test, windows))]
+mod windows_tests;
+
 /// A shared run's answer: the tool reply, or a database failure's code and message.
 type Outcome = Result<Value, (String, String)>;
 type Reply = Pin<Box<dyn Future<Output = Result<Value, ToolError>> + Send>>;
