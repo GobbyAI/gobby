@@ -86,6 +86,7 @@ impl Door {
         }
         let scope = EpochScope::Local;
         let hook_type = envelope.hook_type.clone();
+        let source = envelope.source.clone();
         let critical = envelope.critical;
         let mut pending = match claim_detached(ledger, envelope_id, scope).await {
             Ok(Taken::Owned(mut pending)) => {
@@ -168,7 +169,7 @@ impl Door {
                 | AdapterExecutionError::Failed { message },
             ) => {
                 tracing::warn!(target: LOG, "replayed hook execution failed: {message}");
-                answer::exception(&hook_type, critical, &message)
+                answer::exception(&source, &hook_type, critical, &message)
             }
             Err(error) => {
                 tracing::warn!(target: LOG, "replayed hook left for the next pass: {error}");

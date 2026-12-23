@@ -134,7 +134,11 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     };
     if envelope.response_capability != RESPONSE_CAPABILITY {
         tracing::warn!(target: LOG, "rejecting hook below hook-response capability floor");
-        return answered(answer::graceful("hook-response capability below floor"));
+        return answered(answer::graceful(
+            &envelope.source,
+            &envelope.hook_type,
+            "hook-response capability below floor",
+        ));
     }
     let hub = read_machine_id_from_home(context.home());
     let caller = context.caller(&parts);
@@ -162,6 +166,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     };
 
     let hook_type = envelope.hook_type.clone();
+    let source = envelope.source.clone();
     let critical = envelope.critical;
     let ledger = Ledger::new(context.home().join("hooks/inbox"));
     let mut pending = match envelope_id {
@@ -180,7 +185,12 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             Ok(Taken::Duplicate { status, reason }) => return answer::duplicate(&status, reason),
             Err(error) => {
                 tracing::warn!(target: LOG, "hook envelope claim failed: {error}");
-                return answered(answer::exception(&hook_type, critical, &error.to_string()));
+                return answered(answer::exception(
+                    &source,
+                    &hook_type,
+                    critical,
+                    &error.to_string(),
+                ));
             }
         },
     };
@@ -259,7 +269,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         tracing::warn!(target: LOG, "retrying hook after adapter timeout");
         return answer::retry("adapter_timeout");
     };
-    settle(result, pending, critical, live.is_some()).await
+    settle(result, pending, &source, critical, live.is_some()).await
 }
 
 /// What a worker ends with. The claim's renewal comes back with the result, so it outlives the
@@ -402,6 +412,7 @@ impl Drop for Pending {
 async fn settle(
     result: Result<AdapterOutcome, AdapterExecutionError>,
     mut pending: Pending,
+    source: &str,
     critical: bool,
     live: bool,
 ) -> Response<Body> {
@@ -481,7 +492,7 @@ async fn settle(
             | AdapterExecutionError::Failed { message },
         ) => {
             tracing::warn!(target: LOG, "hook execution failed: {message}");
-            let failure = answer::exception(&pending.hook_type, critical, &message);
+            let failure = answer::exception(source, &pending.hook_type, critical, &message);
             processed(&mut pending, failure, None).await
         }
     }
