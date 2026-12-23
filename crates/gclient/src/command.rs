@@ -7,6 +7,7 @@ pub mod hooks;
 pub mod mcp_proxy;
 pub mod memory;
 pub mod operator;
+mod option_suggestion;
 mod refs;
 pub mod rules;
 pub mod sessions;

@@ -23,11 +23,11 @@ use crate::admin_lifecycle::ports::AdminLifecyclePorts;
 use crate::front_door::hook_execution::lanes::{DoorLifecycle, Interactions, LaneHandles};
 use crate::front_door::hook_runtime::gateway_slot;
 use crate::front_door::hook_runtime::hook_extensions::{
-    HookDoor, HookExtensionInputs, hook_extensions,
+    HookDoor, HookExtensionInputs, hook_extensions_with_backend,
 };
 use crate::front_door::hook_runtime::observer_host::ObserverHost;
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
-use crate::hook_inbox_drain::HubInboxDrain;
+use crate::hook_inbox_drain::{BARRIER_HARD_LIMIT, HubInboxDrain};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
@@ -102,27 +102,52 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
             status_sink(ctx),
         )
     });
-    let door = hook_extensions(inputs, &mut parts.extensions).await;
+    let backend = if parts
+        .extensions
+        .get::<gateway_slot::GatewaySlot>()
+        .is_some()
+    {
+        RouteBackend::Native
+    } else {
+        RouteBackend::Proxy
+    };
+    let door = hook_extensions_with_backend(inputs, &mut parts.extensions, backend).await;
     parts.extensions.insert_shared(wake_host);
-    let drain = recovery_steps(ctx, parts);
+    let mut lane_drain = None;
+    let served = bind_drain_consumers(ctx, parts, door, |_, _, drain| {
+        lane_drain = drain;
+    });
     let hold_open_interactions = interactions(ctx, parts).await;
     if let Some(handles) = handles {
         parts.extensions.insert(LaneHandles {
-            drain: drain.clone(),
+            drain: lane_drain,
             hold_open_interactions,
             ..handles
         });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         crate::unhealthy_ports::install(&mut parts.extensions);
     }
-    lifecycle_feeds(ctx, parts, &door);
+    if let Some(door) = &served.door {
+        lifecycle_feeds(ctx, parts, door);
+    }
     parts
         .extensions
-        .insert(HookDoorHandoff(Mutex::new(Some(ServedDoor {
-            door: Some(door),
-            drain,
-            dropped: false,
-        }))));
+        .insert(HookDoorHandoff(Mutex::new(Some(served))));
+}
+
+fn bind_drain_consumers(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    door: HookDoor,
+    publish_lane: impl FnOnce(&mut ContextParts, &HookDoor, Option<Arc<HubInboxDrain>>),
+) -> ServedDoor {
+    let drain = recovery_steps(ctx, parts, &door);
+    publish_lane(parts, &door, drain.clone());
+    ServedDoor {
+        door: Some(door),
+        drain,
+        dropped: false,
+    }
 }
 
 /// The composition's inputs from serve's handles, or None when one is missing.
@@ -212,6 +237,7 @@ fn lane_handles(
         "AdminLifecyclePorts",
     );
     Some(LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&inputs.pool),
         home: inputs.home.clone(),
         user_home: inputs.observer.user_home.clone(),
@@ -282,8 +308,12 @@ fn present<T>(value: Option<T>, unbound: &str, handle: &str) -> Option<T> {
 }
 
 /// The hub's recovery steps on the bound path. Unbound: no inbox drain.
-fn recovery_steps(_ctx: &FamilyContext, _parts: &mut ContextParts) -> Option<Arc<HubInboxDrain>> {
-    None
+fn recovery_steps(
+    _ctx: &FamilyContext,
+    _parts: &mut ContextParts,
+    door: &HookDoor,
+) -> Option<Arc<HubInboxDrain>> {
+    door.shared_drain()
 }
 
 /// The lifecycle feeds the bound door serves: the web-chat lifecycle port over the door's own
@@ -334,14 +364,20 @@ pub(super) async fn shutdown(served: Option<ServedDoor>) {
     };
     let drain = served.drain.take();
     if let Some(door) = served.door.take() {
-        let counts = door.shutdown(AUDIT_DRAIN_BOUND).await;
+        let counts = door.shutdown_audit(AUDIT_DRAIN_BOUND).await;
         tracing::info!(target: TARGET, ?counts, "hook door allow audit drained");
         stop_recovery(drain).await;
     }
 }
 
 /// Stops the hub inbox drain after the allow audit. Unbound: nothing to stop.
-async fn stop_recovery(_drain: Option<Arc<HubInboxDrain>>) {}
+async fn stop_recovery(drain: Option<Arc<HubInboxDrain>>) {
+    if let Some(drain) = drain
+        && let Err(error) = drain.stop(BARRIER_HARD_LIMIT).await
+    {
+        tracing::error!(target: TARGET, ?error, "hook inbox drain did not stop");
+    }
+}
 
 #[cfg(test)]
 mod tests;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::vector::code_symbols::store::CodeSymbolVectorStore;
 use serde_json::json;
 
 #[test]
@@ -11,24 +12,17 @@ fn clear_project_vectors_does_not_touch_memory_vector_collections() {
         (200, json!({"result": {"count": 3}})),
         (200, json!({"result": {"operation_id": 1}})),
     ]);
-    let mut lifecycle = CodeSymbolVectorLifecycle::new(
+    let store = CodeSymbolVectorStore::new(
         "project-1".to_string(),
         QdrantConfig {
             url: Some(qdrant_url),
             api_key: None,
         },
-        EmbeddingConfig {
-            api_base: "http://127.0.0.1:9/v1".to_string(),
-            model: "unused".to_string(),
-            api_key: None,
-            query_prefix: None,
-            timeout_seconds: 10,
-        },
-        CodeVectorSettings::with_vector_dim(Some(3)),
+        Some(3),
     )
-    .expect("lifecycle");
+    .expect("store");
 
-    let cleared = lifecycle.clear_project_vectors().expect("clear vectors");
+    let cleared = store.clear_project_vectors().expect("clear vectors");
     let requests = handle.join().expect("qdrant requests");
 
     assert_eq!(cleared.delete_operations_issued, 3);
@@ -144,26 +138,17 @@ fn global_prune_collection_discovery_lists_without_deleting() {
 #[test]
 fn drop_project_collection_deletes_the_collection_without_a_schema_probe() {
     let (qdrant_url, handle) = spawn_http_responses(vec![(200, json!({"result": true}))]);
-    let lifecycle = CodeSymbolVectorLifecycle::new(
+    let store = CodeSymbolVectorStore::new(
         "project-1".to_string(),
         QdrantConfig {
             url: Some(qdrant_url),
             api_key: None,
         },
-        EmbeddingConfig {
-            api_base: "http://127.0.0.1:9/v1".to_string(),
-            model: "unused".to_string(),
-            api_key: None,
-            query_prefix: None,
-            timeout_seconds: 10,
-        },
-        CodeVectorSettings::with_vector_dim(Some(3)),
+        Some(3),
     )
-    .expect("lifecycle");
+    .expect("store");
 
-    let dropped = lifecycle
-        .drop_project_collection()
-        .expect("drop collection");
+    let dropped = store.drop_project_collection().expect("drop collection");
     let requests = handle.join().expect("qdrant requests");
 
     assert_eq!(dropped.action, CodeSymbolVectorLifecycleAction::Clear);

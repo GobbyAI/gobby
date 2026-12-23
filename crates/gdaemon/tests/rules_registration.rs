@@ -21,9 +21,17 @@ const PREFIXES: [&str; 2] = ["/api/rules", "/api/variables"];
 const VARIABLES: &str = "/api/variables";
 
 #[tokio::test]
+async fn rules_family_default_relays_native() {
+    assert_eq!(
+        relay_for(None, RouteBackend::Native).await,
+        ["backend", AUTHORITY_REFUSED]
+    );
+}
+
+#[tokio::test]
 async fn rules_family_proxy_override_relays() {
     assert_eq!(
-        relay_for(None, RouteBackend::Proxy).await,
+        relay_for(Some(RouteBackend::Proxy), RouteBackend::Proxy).await,
         ["backend", "backend"]
     );
 }

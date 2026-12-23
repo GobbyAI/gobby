@@ -3,22 +3,28 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gobby_core::child::{
     ChildSpec, EnvPolicy, OwnedChild, OwnerLoss, ProviderEnvironment, StdioSpec, StopLadder,
     Watchdog,
 };
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_skills::script_cache::lock_root_async;
 use gobby_workflows::engine::external_commands::{
     CommandRequest, CommandResult, CommandRunner, CommandRunnerError, Stream,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::runtime::{Handle, RuntimeFlavor};
+
+use crate::front_door::hook_execution::replay::{replay_binding, replay_deadline};
 
 pub(super) struct Runner {
     pub(super) environment: ProviderEnvironment,
     pub(super) watchdog: PathBuf,
+    pub(super) pool: Arc<Pool>,
 }
 
 enum Failure {
@@ -31,11 +37,70 @@ impl CommandRunner for Runner {
         &self,
         request: CommandRequest,
     ) -> BoxFut<'_, Result<CommandResult, CommandRunnerError>> {
-        Box::pin(self.execute(request))
+        Box::pin(async move {
+            let Some(deadline) = replay_deadline() else {
+                // Background effects run in their own command-owner task.
+                return self.execute(request).await;
+            };
+            if let Some((session, scope)) = replay_binding() {
+                let admitted = self
+                    .pool
+                    .transaction::<_, anyhow::Error, _>(None, async |tx| {
+                        let row = tx
+                            .query_opt(
+                                "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2
+                                 AND project_id = $3",
+                                &[&session, &scope.machine_id, &scope.project_id],
+                            )
+                            .await?;
+                        Ok(row.is_some())
+                    })
+                    .await
+                    .map_err(|_| CommandRunnerError::SeamUnavailable)?;
+                if !admitted {
+                    return Err(CommandRunnerError::SeamUnavailable);
+                }
+            }
+            self.execute_owned(request, deadline)
+        })
     }
 }
 
 impl Runner {
+    /// A replay's future can be cancelled, but its foreground process must stop and be
+    /// reaped before that cancellation can release the inbox claim.
+    fn execute_owned(
+        &self,
+        mut request: CommandRequest,
+        deadline: Instant,
+    ) -> Result<CommandResult, CommandRunnerError> {
+        request.timeout = request
+            .timeout
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if request.timeout.is_zero() {
+            return Err(CommandRunnerError::TimedOut {
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+            });
+        }
+        let runtime = Handle::current();
+        match runtime.runtime_flavor() {
+            RuntimeFlavor::CurrentThread => std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|_| CommandRunnerError::SeamUnavailable)?;
+                        runtime.block_on(self.execute(request))
+                    })
+                    .join()
+                    .unwrap_or(Err(CommandRunnerError::SeamUnavailable))
+            }),
+            _ => tokio::task::block_in_place(|| runtime.block_on(self.execute(request))),
+        }
+    }
+
     async fn execute(&self, request: CommandRequest) -> Result<CommandResult, CommandRunnerError> {
         let mut owner = None;
         let mut stdout = Vec::new();

@@ -73,6 +73,9 @@ pub struct FrontDoorState {
     pub browser_testing: admission::browser::BrowserTesting,
     /// The CORS policy for preflights the front door owns and the responses it makes.
     pub cors: Arc<cors::CorsPolicy>,
+    /// How long a body a handler dropped unread may take to arrive and be discarded before
+    /// its connection closes.
+    pub body_drain: std::time::Duration,
     /// The class A `gobby_session` verifier; without one a class A cookie is refused as a
     /// lookup that cannot be made.
     pub session_cookies: Option<Arc<admission::cookie::SessionCookieVerifier>>,
@@ -105,6 +108,7 @@ impl FrontDoorState {
             context: Arc::new(FamilyContext::unconfigured()),
             browser_testing: admission::browser::BrowserTesting::Python,
             cors: Arc::new(cors::CorsPolicy::default()),
+            body_drain: crate::serve::drain::DEFAULT_BODY_DRAIN,
             session_cookies: None,
             credential_home: None,
             agent_authority: None,
@@ -229,6 +233,16 @@ impl FrontDoor {
                 state: Arc::new(state),
                 table: Arc::new(table),
             },
+        }
+    }
+
+    /// The bound on draining a body a handler dropped unread: the backend door's start
+    /// epoch value, and the default on a node door.
+    pub fn body_drain(&self) -> std::time::Duration {
+        match &self.door {
+            Door::Backend { state, .. } => state.body_drain,
+            #[cfg(any(unix, windows))]
+            Door::Node { .. } => crate::serve::drain::DEFAULT_BODY_DRAIN,
         }
     }
 

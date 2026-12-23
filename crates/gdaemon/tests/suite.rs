@@ -14,6 +14,7 @@ mod admin_lifecycle;
 #[path = "agent_workspace_maintenance.rs"]
 mod agent_workspace_maintenance;
 mod agent_workspaces;
+mod agent_workspaces_routed;
 mod fixture_database;
 mod hook_session_end_termination;
 
@@ -121,6 +122,8 @@ mod comms_activation_attachments;
 mod comms_activation_lifecycle;
 mod comms_activation_logging;
 mod comms_activation_operator;
+#[cfg(unix)]
+mod comms_activation_providers;
 #[cfg(unix)]
 mod comms_activation_telegram;
 #[cfg(unix)]

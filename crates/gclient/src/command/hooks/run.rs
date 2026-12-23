@@ -22,6 +22,10 @@ use crate::command::operator::{escape_terminal_text, OperatorOutput};
 #[path = "../../../tests/hooks_run_verb.rs"]
 mod tests;
 
+/// The long options `gobby hooks run` declares (src/gobby/cli/extensions.py:158-165), offered
+/// as suggestions.
+const LONG_OPTIONS: [&str; 4] = ["--dry-run", "--help", "--json", "--verbose"];
+
 const HELP: &str = "Usage: gobby hooks run [OPTIONS] {pre-commit|pre-push|pre-merge}
 
   Run verification commands for a git hook stage.
@@ -156,7 +160,10 @@ fn parse<'a>(arguments: &[&'a str]) -> Result<Options<'a>, OperatorOutput> {
                 "dry-run" => &mut options.dry_run,
                 "json" => &mut options.json,
                 "help" => &mut options.help,
-                _ => return Err(misused(HELP, &no_such_option(&format!("--{name}")))),
+                _ => {
+                    let option = format!("--{name}");
+                    return Err(misused(HELP, &no_such_option(&option, &LONG_OPTIONS)));
+                }
             };
             if value.is_some() {
                 return Err(bare(&format!("Option '--{name}' does not take a value.")));
@@ -165,7 +172,7 @@ fn parse<'a>(arguments: &[&'a str]) -> Result<Options<'a>, OperatorOutput> {
         } else {
             for letter in word.chars().skip(1) {
                 if letter != 'v' {
-                    return Err(misused(HELP, &no_such_option(&format!("-{letter}"))));
+                    return Err(misused(HELP, &no_such_option(&format!("-{letter}"), &[])));
                 }
                 options.verbose = true;
             }

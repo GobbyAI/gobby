@@ -9,7 +9,9 @@ use super::mock_daemon;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+#[cfg(unix)]
+use crossterm::event::MouseButton;
+use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
 use gobby_client::app::run_live_loop;
 use gobby_client::daemon::LiveDaemon;
 use gobby_client::teardown::TerminalGuard;
@@ -54,6 +56,7 @@ fn websocket_requests(mock: &MockDaemon, kind: &str) -> Vec<Value> {
 
 /// The attachment the last `terminal_focus` report for `terminal_id` names,
 /// while that report says the pane is focused.
+#[cfg(unix)]
 fn focused_attachment(mock: &MockDaemon, terminal_id: &str) -> Option<String> {
     websocket_requests(mock, "terminal_focus")
         .into_iter()

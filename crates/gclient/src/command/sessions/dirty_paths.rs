@@ -15,6 +15,7 @@ use super::{missing_value, no_value, option_parts, stdout, usage};
 use crate::command::operator::{
     escape_terminal_text, OperatorClient, OperatorOutput, OperatorReply,
 };
+use crate::command::option_suggestion::no_such_option;
 
 const SYNTAX: &str = "Usage: gobby sessions approve-dirty-paths [OPTIONS] SESSION_REF PATHS...";
 const COMMAND: &str = "sessions approve-dirty-paths";
@@ -112,7 +113,10 @@ fn parse<'a>(arguments: &'a [String], cwd: &Path) -> Result<Request<'a>, Operato
             "--help" => return Err(no_value(flag)),
             "--checkout" => (Param::Checkout, &mut checkout),
             "--reason" => (Param::Reason, &mut reason),
-            _ => return Err(invalid(&format!("No such option '{flag}'."))),
+            _ => {
+                let long_options = ["--checkout", "--help", "--reason"];
+                return Err(invalid(&no_such_option(flag, &long_options)));
+            }
         };
         let value = attached
             .or_else(|| remaining.next())

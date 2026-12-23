@@ -289,6 +289,7 @@ fn connect_bounded(
 enum TcpProbe {
     Reachable,
     Unreachable(String),
+    #[cfg(any(unix, test))]
     NotApplicable,
     Unknown(String),
 }
@@ -370,6 +371,7 @@ fn handshake_timeout_message(
             "reachable, stalled after TCP (TLS negotiation, startup or authentication)".to_string()
         }
         TcpProbe::Unreachable(error) => format!("unreachable ({error})"),
+        #[cfg(any(unix, test))]
         TcpProbe::NotApplicable => "not_applicable (unix socket)".to_string(),
         TcpProbe::Unknown(reason) => format!("unknown ({reason})"),
     };

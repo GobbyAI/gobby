@@ -1,16 +1,22 @@
 //! Dormant session-variable owner for native tool outcomes.
 
 use chrono::{DateTime, SecondsFormat};
+use gobby_core::json::Json;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::session_variables::{SessionVariableError, mutate_in};
-use gobby_core::tool_outcomes::hook_event_tool_outcome;
+use gobby_core::tool_error_text::{bounded_identity, extract_error_snippet};
+use gobby_core::tool_outcomes::{classify_raw_tool_result, hook_event_tool_outcome};
 use gobby_sessions::counted_calls::{already_counted, remember_counted};
 use gobby_sessions::open_tool_errors::{OpenToolError, normalize_open_tool_error_records};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
+use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::{ToolFailureObservation, is_wrapper_echo, observe_tool_failure};
+use super::{
+    OpenToolErrorIdentity, ToolFailureObservation, extract_target_key, is_wrapper_echo,
+    observe_tool_failure,
+};
 use crate::event::HookEvent;
 
 const OPEN_ERRORS: &str = "open_tool_errors";
@@ -48,6 +54,42 @@ pub async fn track_tool_outcome(
     .await
 }
 
+/// Track one authorized, executed gateway result. Caller and dispatched identities
+/// can differ after policy rewrite, and their record changes commit together.
+pub async fn track_executed_gateway_outcome(
+    pool: &Pool,
+    session: Uuid,
+    caller: (&str, &str, &Map<String, Value>),
+    dispatched: (&str, &str, &Map<String, Value>),
+    result: &Value,
+    deadline: Instant,
+) -> Result<(), SessionVariableError> {
+    let identity =
+        |(server, tool, arguments): (&str, &str, &Map<String, Value>)| OpenToolErrorIdentity {
+            tool: bounded_identity(&format!("{server}/{tool}")),
+            target: extract_target_key(
+                &Map::from_iter([("tool_name".into(), json!(tool))]),
+                arguments,
+            ),
+        };
+    let caller = identity(caller);
+    let final_call = identity(dispatched);
+    let prior = (caller != final_call).then_some(&caller);
+    let error = (classify_raw_tool_result(result).succeeded() == Some(false))
+        .then(|| extract_error_snippet(&Json::from(result)));
+    let now = OffsetDateTime::now_utc();
+    pool.transaction_until(deadline, None, async |txn| {
+        mutate_in(txn, session, &[OPEN_ERRORS], false, |variables| {
+            (
+                (),
+                apply(variables, &final_call, prior, error.as_deref(), now, None),
+            )
+        })
+        .await
+    })
+    .await
+}
+
 fn update(
     variables: &mut Map<String, Value>,
     data: &Value,
@@ -58,12 +100,31 @@ fn update(
     let Some(identity) = observation.identity() else {
         return false;
     };
+    let error = match &observation {
+        ToolFailureObservation::Failed { error, .. } => Some(error.expose()),
+        _ => None,
+    };
+    apply(variables, identity, None, error, occurred_at, call)
+}
+
+fn apply(
+    variables: &mut Map<String, Value>,
+    identity: &OpenToolErrorIdentity,
+    prior: Option<&OpenToolErrorIdentity>,
+    error: Option<&str>,
+    occurred_at: OffsetDateTime,
+    call: Option<&str>,
+) -> bool {
     let mut records =
         normalize_open_tool_error_records(variables.get(OPEN_ERRORS).unwrap_or(&Value::Null));
+    let count = records.len();
+    if let Some(prior) = prior {
+        records.retain(|record| record.tool != prior.tool || record.target_key != prior.target);
+    }
     let matches = |record: &OpenToolError| {
         record.tool == identity.tool && record.target_key == identity.target
     };
-    if let ToolFailureObservation::Failed { error, .. } = &observation {
+    if let Some(error) = error {
         if call.is_some_and(|call| already_counted(variables, COUNTED_CALLS, call)) {
             return false;
         }
@@ -72,7 +133,7 @@ fn update(
         };
         let timestamp = timestamp.to_rfc3339_opts(SecondsFormat::Secs, false);
         if let Some(record) = records.iter_mut().find(|record| matches(record)) {
-            record.error = error.expose().into();
+            record.error = error.into();
             if timestamp > record.last_at {
                 record.last_at = timestamp;
             }
@@ -81,7 +142,7 @@ fn update(
             records.extend(normalize_open_tool_error_records(&json!([{
                 "tool": identity.tool,
                 "target_key": identity.target,
-                "error": error.expose(),
+                "error": error,
                 "first_at": timestamp,
                 "last_at": timestamp,
                 "count": 1
@@ -92,7 +153,6 @@ fn update(
             remember_counted(variables, COUNTED_CALLS, call);
         }
     } else {
-        let count = records.len();
         records.retain(|record| !matches(record));
         if records.len() == count {
             return false;

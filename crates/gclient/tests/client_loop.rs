@@ -32,7 +32,9 @@ use gobby_client::frame_source::{
     FrameDelivery, FrameError, PaneFrameSource, ScriptedFrameSource, Transport,
 };
 use gobby_client::key_input::KeyInput;
-use gobby_client::prefs::{prefs_path, save_prefs};
+use gobby_client::prefs::prefs_path;
+#[cfg(unix)]
+use gobby_client::prefs::save_prefs;
 use gobby_client::startup::{initial_project, Ready};
 use gobby_client::teardown::{RecordingBackend, TerminalGuard};
 use gobby_client::ui::chrome::{Mode, RowState};
@@ -46,10 +48,13 @@ use gobby_client::ui::pane_layout::{metrics_for, pane_inner_rect, scrollbar_gutt
 use gobby_client::ui::scrollbar::{
     scrollbar_offset_from_drag_row, scrollbar_offset_from_row, scrollbar_thumb_grab_offset,
 };
+#[cfg(unix)]
 use gobby_client::ui::settings::{ClientPrefs, PassthroughModifier};
 use gobby_client::ui::sidebar::{terminal_rows, TERMINAL_ROW};
 use gobby_client::ui::status::{Toast, ToastKind};
-use gobby_client::ui::{render_workspace, Chrome, WorkspaceView};
+#[cfg(unix)]
+use gobby_client::ui::WorkspaceView;
+use gobby_client::ui::{render_workspace, Chrome};
 use gobby_client::Workspace;
 use gobby_terminal::input::TerminalKey;
 #[cfg(unix)]
@@ -219,6 +224,7 @@ async fn send_mouse(
         .expect("live loop mouse input");
 }
 
+#[cfg(unix)]
 async fn send_click(
     input: &mpsc::Sender<RawInputEvent>,
     (column, row): (u16, u16),
@@ -362,6 +368,7 @@ fn encoded_alternate_frame(text: &str) -> String {
 
 /// `semantic_frame` from a pane whose app tracks every motion with SGR
 /// reports.
+#[cfg(unix)]
 fn reporting_frame(text: &str) -> ServerMessage {
     let ServerMessage::Frame(mut frame) = semantic_frame(text) else {
         unreachable!("semantic_frame builds a frame");
@@ -11208,6 +11215,7 @@ fn focused_terminals(mock: &MockDaemon) -> Vec<String> {
 }
 
 /// The terminal of the first focused report: the pane focused at startup.
+#[cfg(unix)]
 fn first_focused_terminal(mock: &MockDaemon) -> String {
     websocket_requests(mock, "terminal_focus")
         .into_iter()

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_agents::workspaces::definition_binding::{
@@ -19,24 +20,24 @@ use crate::fixture_database::migrated_database;
 #[path = "agent_workspaces_persistent.rs"]
 mod persistent;
 
-const PROJECT: &str = "a1000000-0000-4000-8000-000000000001";
+pub(super) const PROJECT: &str = "a1000000-0000-4000-8000-000000000001";
 const OTHER_PROJECT: &str = "a1000000-0000-4000-8000-000000000002";
-const SESSION: &str = "a2000000-0000-4000-8000-000000000001";
-const OTHER_SESSION: &str = "a2000000-0000-4000-8000-000000000002";
-const NAME: &str = "_fixture-workspaces";
-const DEFINITION: &str = "fixture-editor.v2";
+pub(super) const SESSION: &str = "a2000000-0000-4000-8000-000000000001";
+pub(super) const OTHER_SESSION: &str = "a2000000-0000-4000-8000-000000000002";
+pub(super) const NAME: &str = "_fixture-workspaces";
+pub(super) const DEFINITION: &str = "fixture-editor.v2";
 
-struct Fixture {
-    pool: Pool,
+pub(super) struct Fixture {
+    pub(super) pool: Arc<Pool>,
     temp: TempDir,
 }
 
 impl Fixture {
-    fn root(&self) -> PathBuf {
+    pub(super) fn root(&self) -> PathBuf {
         self.temp.path().join("workspaces")
     }
 
-    async fn bind(
+    pub(super) async fn bind(
         &self,
         root: &Path,
         request: &DefinitionBindingRequest,
@@ -76,7 +77,7 @@ impl Fixture {
     }
 }
 
-fn fixture(test: impl AsyncFnOnce(Fixture)) {
+pub(super) fn fixture(test: impl AsyncFnOnce(Fixture)) {
     let url = database_url_for_tests().expect("isolated hub URL");
     let guard =
         check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None).expect("isolated hub");
@@ -97,7 +98,11 @@ fn fixture(test: impl AsyncFnOnce(Fixture)) {
         .expect("workspace fixture runtime")
         .block_on(async {
             seed(&pool).await;
-            test(Fixture { pool, temp }).await;
+            test(Fixture {
+                pool: Arc::new(pool),
+                temp,
+            })
+            .await;
         });
     database.teardown().expect("drop the workspace fixture");
 }
@@ -123,6 +128,7 @@ async fn seed(pool: &Pool) {
 fn request() -> DefinitionBindingRequest {
     DefinitionBindingRequest {
         session_id: SESSION.into(),
+        machine_id: String::new(),
         project_id: PROJECT.into(),
         seq_num: 7,
         definition: None,
@@ -130,7 +136,7 @@ fn request() -> DefinitionBindingRequest {
     }
 }
 
-fn named_request() -> DefinitionBindingRequest {
+pub(super) fn named_request() -> DefinitionBindingRequest {
     DefinitionBindingRequest {
         definition: Some(AgentDefinitionPin {
             identity: AgentDefinitionIdentity {

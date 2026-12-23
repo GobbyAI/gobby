@@ -4,9 +4,18 @@ use std::path::{Path, PathBuf};
 
 use gobby_ingress::seams::HandlerError;
 use gobby_workflows::event::{HookDecision, HookEvent, HookResponse};
+use tokio::runtime::{Handle, RuntimeFlavor};
 use uuid::Uuid;
 
 pub mod setup;
+
+/// Keep a blocking mutation with its owning task until the operation returns.
+pub(crate) fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::current().runtime_flavor() {
+        RuntimeFlavor::CurrentThread => work(),
+        _ => tokio::task::block_in_place(work),
+    }
+}
 
 /// Scope from verified ingress facts.
 #[derive(Clone, Copy)]

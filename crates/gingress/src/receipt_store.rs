@@ -12,8 +12,10 @@ use gobby_core::{
     postgres_pool::{Pool, Transaction},
     route_family::BoxFut,
 };
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::pipeline::{
     DispatchError,
@@ -28,6 +30,52 @@ pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 /// A `prepared` receipt younger than this still has its acknowledgement in flight
 /// (`HOOK_RECEIPT_REDELIVERY_GRACE`), so the next delivery does not presume it lost.
 const REDELIVERY_GRACE: TimeDelta = TimeDelta::seconds(15);
+
+#[derive(Clone, Copy)]
+enum ReceiptAuthority<'a> {
+    Verified(&'a VerifiedSession),
+    Replay(Uuid, HookMutationScope),
+}
+
+#[derive(Debug)]
+struct ReplayScopeChanged;
+
+impl std::fmt::Display for ReplayScopeChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the bound hook session changed before receipt preparation")
+    }
+}
+
+impl std::error::Error for ReplayScopeChanged {}
+
+impl ReceiptAuthority<'_> {
+    fn session(self) -> Uuid {
+        match self {
+            Self::Verified(identity) => identity.session_id(),
+            Self::Replay(session, _) => session,
+        }
+    }
+
+    async fn lock(self, tx: &Transaction<'_>) -> anyhow::Result<bool> {
+        match self {
+            Self::Verified(identity) => identity.lock_matching_row(tx).await,
+            Self::Replay(session, scope) => {
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM sessions WHERE id = $1 AND machine_id = $2
+                     AND project_id = $3 FOR UPDATE",
+                        &[&session, &scope.machine_id, &scope.project_id],
+                    )
+                    .await?
+                    .is_none()
+                {
+                    return Err(ReplayScopeChanged.into());
+                }
+                Ok(true)
+            }
+        }
+    }
+}
 
 /// Prepares delivery receipts in the hub's `hook_receipt_effects` and
 /// `hook_force_continue_budgets` tables.
@@ -50,31 +98,38 @@ impl HubReceiptPreparation {
         let Some(identity) = identity else {
             return Ok(None);
         };
-        self.prepare_request(request, Some(identity)).await
+        self.prepare_request(request, Some(ReceiptAuthority::Verified(identity)))
+            .await
     }
 
     async fn prepare_request(
         &self,
         request: ReceiptRequest<'_>,
-        verified: Option<&VerifiedSession>,
+        authority: Option<ReceiptAuthority<'_>>,
     ) -> Result<Option<PreparedReceipt>, DispatchError> {
         let Some(session_id) = receipt_session_id(request.session_id) else {
             return Ok(None);
         };
-        if let Some(identity) = verified
+        if let Some(identity) = authority
             && (request.scope != EpochScope::Local
                 || request.envelope_id.is_empty()
-                || session_id != identity.session_id().to_string())
+                || session_id != identity.session().to_string())
         {
+            if matches!(identity, ReceiptAuthority::Replay(..)) {
+                return Err(DispatchError::CallerScopeRefused);
+            }
             return Ok(None);
         }
 
         let now = (self.clock)();
         let stored = match self
-            .carry_forward(&session_id, request.envelope_id, now, verified)
+            .carry_forward(&session_id, request.envelope_id, now, authority)
             .await
         {
             Ok(stored) => stored,
+            Err(error) if error.is::<ReplayScopeChanged>() => {
+                return Err(DispatchError::CallerScopeRefused);
+            }
             Err(_) => {
                 tracing::warn!(
                     envelope_id = request.envelope_id,
@@ -99,7 +154,7 @@ impl HubReceiptPreparation {
             payload.as_deref(),
             request.execution_num,
             now,
-            verified,
+            authority,
         )
         .await
         .map_err(store_error)
@@ -112,7 +167,7 @@ impl HubReceiptPreparation {
         session_id: &str,
         envelope_id: &str,
         now: DateTime<Utc>,
-        verified: Option<&VerifiedSession>,
+        authority: Option<ReceiptAuthority<'_>>,
     ) -> anyhow::Result<Option<String>> {
         if envelope_id.starts_with("live-") {
             return Ok(None);
@@ -121,8 +176,8 @@ impl HubReceiptPreparation {
         let grace = timestamp(now - REDELIVERY_GRACE);
         self.pool
             .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
-                if let Some(identity) = verified
-                    && !identity.lock_matching_row(txn).await?
+                if let Some(identity) = authority
+                    && !identity.lock(txn).await?
                 {
                     return Ok(None);
                 }
@@ -188,14 +243,14 @@ impl HubReceiptPreparation {
         payload: Option<&str>,
         execution_num: Option<i64>,
         now: DateTime<Utc>,
-        verified: Option<&VerifiedSession>,
+        authority: Option<ReceiptAuthority<'_>>,
     ) -> anyhow::Result<Option<PreparedReceipt>> {
         let execution = execution_num.map(i32::try_from).transpose()?;
         let at = timestamp(now);
         self.pool
             .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
-                if let Some(identity) = verified
-                    && !identity.lock_matching_row(txn).await?
+                if let Some(identity) = authority
+                    && !identity.lock(txn).await?
                 {
                     return Ok(None);
                 }
@@ -291,6 +346,14 @@ impl ReceiptPreparation for HubReceiptPreparation {
     ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
         Box::pin(self.prepare_request(request, None))
     }
+
+    fn prepare_replay<'a>(
+        &'a self,
+        request: ReceiptRequest<'a>,
+        (session, scope): (Uuid, HookMutationScope),
+    ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
+        Box::pin(self.prepare_request(request, Some(ReceiptAuthority::Replay(session, scope))))
+    }
 }
 
 /// A receipt's session is a UUID in canonical form (`receipt_session_id`); a provider
@@ -358,6 +421,9 @@ fn receipt(
 }
 
 fn store_error(error: anyhow::Error) -> DispatchError {
+    if error.is::<ReplayScopeChanged>() {
+        return DispatchError::CallerScopeRefused;
+    }
     DispatchError::Handler(HandlerError::Handler {
         message: format!("hook receipt store: {error:#}"),
     })

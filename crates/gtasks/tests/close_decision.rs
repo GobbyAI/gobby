@@ -42,7 +42,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
-use support::{CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
+#[cfg(unix)]
+use support::FOREIGN;
+use support::{CHILD, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
 
 const WRITE_APP: &str = "gobby-gdaemon-task-close-test";
 const WRITE_TOKEN: &str = "task-close-test";

@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::{escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply};
+use crate::command::option_suggestion::no_such_option;
 use crate::command::CommandError;
 
 const GROUP_USAGE: &str = "Usage: gobby projects [OPTIONS] COMMAND [ARGS]...\n";
@@ -140,7 +141,20 @@ pub async fn run(
         "purge" => purge(rest, client).await,
         "rebind" => rebind(rest, cwd, gobby_home, client).await,
         "repair" => repair(rest, cwd, gobby_home, client).await,
-        option if option.starts_with('-') => return no_such_option(GROUP_USAGE, "", option),
+        option if option.starts_with('-') && option != "-" => {
+            let name = if option.starts_with("--") {
+                option.split_once('=').map_or(option, |(name, _)| name)
+            } else {
+                option
+                    .char_indices()
+                    .nth(2)
+                    .map_or(option, |(end, _)| &option[..end])
+            };
+            if name == "--help" {
+                return option_value_error(name, "does not take a value");
+            }
+            return unknown_option(GROUP_USAGE, "", name, &[]);
+        }
         name => return usage_error(GROUP_USAGE, "", &format!("No such command '{name}'.")),
     };
     result.unwrap_or_else(OperatorOutput::from_error)
@@ -764,10 +778,18 @@ impl<'a> Arguments<'a> {
             } else {
                 let (name, attached) = match argument.split_once('=') {
                     Some((name, value)) if name.starts_with("--") => (name, Some(value)),
-                    _ => (argument, None),
+                    _ if argument.starts_with("--") => (argument, None),
+                    // Click reports a short cluster by its first letter.
+                    _ => (
+                        argument
+                            .char_indices()
+                            .nth(2)
+                            .map_or(argument, |(end, _)| &argument[..end]),
+                        None,
+                    ),
                 };
                 if name != "--help" && !known.contains(&name) {
-                    return Err(no_such_option(usage, verb, name));
+                    return Err(unknown_option(usage, verb, name, known));
                 }
                 if name == "--confirm" {
                     parsed.confirm = attached.or_else(|| arguments.next());
@@ -796,8 +818,12 @@ fn help(usage: &str, body: &str) -> OperatorOutput {
     }
 }
 
-fn no_such_option(usage: &str, verb: &str, option: &str) -> OperatorOutput {
-    usage_error(usage, verb, &format!("No such option '{option}'."))
+/// `known` lists the verb's long options other than `--help`.
+fn unknown_option(usage: &str, verb: &str, option: &str, known: &[&str]) -> OperatorOutput {
+    let long_options: Vec<&str> = std::iter::once("--help")
+        .chain(known.iter().copied())
+        .collect();
+    usage_error(usage, verb, &no_such_option(option, &long_options))
 }
 
 /// Python prints these errors without the usage block.

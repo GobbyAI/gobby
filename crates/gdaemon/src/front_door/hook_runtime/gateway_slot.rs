@@ -12,6 +12,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_ingress::family::HOOKS_FAMILY;
 
 use crate::front_door::registry::{FAMILIES, activation_plan};
+use crate::mcp::completion::native_after::NativeAfter;
 use crate::mcp::dispatch::{
     CallContext, CanonicalCall, PolicyError, PolicyOutcome, PolicyStamp, PreDispatch,
     ToolScopeEvaluation,
@@ -21,12 +22,31 @@ use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 
 /// The hook door's gateway policy, filled once the door's rule pass is composed.
 #[derive(Default)]
-pub struct GatewaySlot(OnceLock<Arc<dyn PreDispatch>>);
+pub struct GatewaySlot(OnceLock<BoundGateway>);
+
+struct BoundGateway {
+    before: Arc<dyn PreDispatch>,
+    after: Option<Arc<dyn NativeAfter>>,
+}
 
 impl GatewaySlot {
     /// Fills the slot with the rule pass's gateway policy. The first fill stays.
     pub fn fill(&self, gateway: Arc<dyn PreDispatch>) {
-        let _ = self.0.set(gateway);
+        let _ = self.0.set(BoundGateway {
+            before: gateway,
+            after: None,
+        });
+    }
+
+    pub(super) fn fill_passes(&self, before: Arc<dyn PreDispatch>, after: Arc<dyn NativeAfter>) {
+        let _ = self.0.set(BoundGateway {
+            before,
+            after: Some(after),
+        });
+    }
+
+    pub(crate) fn native_after(&self) -> Option<Arc<dyn NativeAfter>> {
+        self.0.get()?.after.clone()
     }
 }
 
@@ -54,7 +74,7 @@ struct LateGateway(Arc<GatewaySlot>);
 
 impl LateGateway {
     fn bound(&self) -> Option<&dyn PreDispatch> {
-        self.0.0.get().map(Arc::as_ref)
+        self.0.0.get().map(|bound| bound.before.as_ref())
     }
 }
 

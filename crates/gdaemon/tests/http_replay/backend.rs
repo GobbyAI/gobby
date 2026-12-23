@@ -23,6 +23,7 @@ use gobby_daemon::front_door::admission::agent::AgentAuthority;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record, log_path};
 use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::request_path::DecodedPath;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::heartbeat::HeartbeatHost;
@@ -70,22 +71,26 @@ impl RouteFamily<FrontDoorState> for Probe {
 pub static PROBE: Probe = Probe;
 
 /// The `front_door.routes` map a listener reads: each named family's backend. A family the map
-/// does not name takes its `default_backend`, which is `Proxy` for every family but the two that
-/// [`Backends::all_proxied`] names.
+/// does not name takes its compiled `default_backend`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Backends(BTreeMap<String, RouteBackend>);
 
 impl Backends {
-    /// Every family proxied, with `family` named. The admin lifecycle and startup progress rows
-    /// follow the compiled runner default, so they are native unless the map names them. A case
-    /// of another family may still request one of their paths.
-    pub fn all_proxied(family: &str) -> Self {
+    /// Every family proxied, with `family` and `path_owner` named. A case may request a path
+    /// another family owns, so the family whose prefix owns the request path (see
+    /// [`Door::path_owner`]) is proxied too, whatever its compiled default. The admin lifecycle
+    /// and startup progress rows follow the compiled runner default, so they are native unless
+    /// the map names them.
+    pub fn all_proxied(family: &str, path_owner: Option<&str>) -> Self {
         let family = match family {
             "terminal_gap" => "terminal_ws",
             family => family,
         };
         Self::new(
-            [family, "admin_lifecycle", "startup_progress"].map(|name| (name, RouteBackend::Proxy)),
+            [family, "admin_lifecycle", "startup_progress"]
+                .into_iter()
+                .chain(path_owner)
+                .map(|name| (name, RouteBackend::Proxy)),
         )
     }
 
@@ -197,6 +202,33 @@ impl Door {
     /// The compiled route families over the default family context.
     pub fn compiled() -> Self {
         Self::of(FAMILIES)
+    }
+
+    /// The family of this door whose route prefix owns a case's recorded `path`: among the
+    /// door's families, a prefix owns the path itself and every path below it on a whole
+    /// segment, and the longest owning prefix wins. As the route table's prefix lookup does,
+    /// it reads the decoded path and ignores any query. It covers prefixes only: claim rows
+    /// and the door's pinned native surfaces are not consulted.
+    pub fn path_owner(&self, path: &str) -> Option<&'static str> {
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
+        let decoded = DecodedPath::decode(path);
+        let path = decoded.as_str();
+        self.families
+            .iter()
+            .filter_map(|family| {
+                family
+                    .prefixes()
+                    .iter()
+                    .filter(|prefix| {
+                        path.strip_prefix(**prefix)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    })
+                    .map(|prefix| prefix.len())
+                    .max()
+                    .map(|len| (len, family.name()))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, name)| name)
     }
 
     /// `families` over the default family context, presenting each case as recorded.

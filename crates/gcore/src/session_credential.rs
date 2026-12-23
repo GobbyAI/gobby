@@ -164,12 +164,14 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 fn owner_only_options() -> std::fs::OpenOptions {
-    let mut options = std::fs::OpenOptions::new();
+    let options = std::fs::OpenOptions::new();
     #[cfg(unix)]
-    {
+    let options = {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut options = options;
         options.mode(0o600);
-    }
+        options
+    };
     options
 }
 
