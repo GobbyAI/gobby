@@ -23,11 +23,11 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE,
-    FileBasicInfo, FileDispositionInfo, FileIdInfo, FileStandardInfo, FlushFileBuffers,
-    GetFileInformationByHandleEx, GetFullPathNameW, OPEN_EXISTING, SYNCHRONIZE,
-    SetFileInformationByHandle,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo, FileIdInfo, FileStandardInfo,
+    FlushFileBuffers, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW,
+    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_NONE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -140,6 +140,31 @@ pub(super) fn open_prefix(prefix: &[u16]) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+/// Opens a local volume root with security-read access and without delete sharing.
+pub(super) fn open_cache_prefix(prefix: &[u16]) -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
+    let mut path = prefix.to_vec();
+    path.push(0);
+    // SAFETY: `path` is NUL-terminated and outlives this call. The handle is noninheritable.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            DIRECTORY_ACCESS | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            SHARE_NO_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a valid handle uniquely owned here.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
 /// Opens `name` (one component; empty reopens `directory` itself) relative to `directory`,
 /// with reparse processing disabled.
 pub(crate) fn open_at(
@@ -244,6 +269,32 @@ pub(crate) fn open_at_with_security(
     nt_result(status)?;
     // SAFETY: a valid handle this function exclusively owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Compare the native long name of a pinned entry, independent of the spelling used to open it.
+pub(super) fn require_exact_leaf(handle: &impl AsRawHandle, name: &[u16]) -> io::Result<()> {
+    let mut path = vec![0u16; 32_768];
+    // SAFETY: the writable buffer is sized in UTF-16 units and is live through the call.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            handle.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_NONE,
+        )
+    } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= path.len()
+        || path[..len].rsplit(|&unit| unit == u16::from(b'\\')).next() != Some(name)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cache directory spelling differs",
+        ));
+    }
+    Ok(())
 }
 
 /// Reads one fixed-size information class of `handle`.
