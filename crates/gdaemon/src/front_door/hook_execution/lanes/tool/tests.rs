@@ -23,6 +23,8 @@ use gobby_workflows::seams::memory::ScriptedCheckout;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
+#[cfg(unix)]
+use super::super::tool_attribution::LaneShellLedger;
 use super::super::{TurnComposer, composer_without_worker};
 use super::*;
 use crate::front_door::hook_runtime::git_operation_ownership::{
@@ -627,7 +629,27 @@ async fn with_tools<T>(
     execution_id: Option<&str>,
     case: impl AsyncFnOnce(&NativeTools<'_, ScriptedCheckout, NoLedger>) -> T,
 ) -> T {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    with_tools_at(
+        pool,
+        turns,
+        binding,
+        execution_id,
+        Instant::now() + Duration::from_secs(30),
+        NoLedger,
+        case,
+    )
+    .await
+}
+
+async fn with_tools_at<T, L: ShellWriteLedger>(
+    pool: &Arc<Pool>,
+    turns: &dyn TurnComposer,
+    binding: Option<WakeBinding<'_>>,
+    execution_id: Option<&str>,
+    deadline: Instant,
+    ledger: L,
+    case: impl AsyncFnOnce(&NativeTools<'_, ScriptedCheckout, L>) -> T,
+) -> T {
     let edits = HookEditOwner::new(Arc::clone(pool), ScriptedCheckout::default, None);
     let reads = HookFactReads::new(
         Arc::clone(pool),
@@ -648,7 +670,7 @@ async fn with_tools<T>(
         deadline,
     );
     let services = services(pool, HUB);
-    let receipts = ShellReceiptOwner::new(Arc::clone(pool), NoLedger, owner().scope, HUB);
+    let receipts = ShellReceiptOwner::new(Arc::clone(pool), ledger, owner().scope, HUB);
     let tools = NativeTools {
         pool,
         turns,
@@ -899,6 +921,423 @@ fn a_tool_turn_without_its_admission_never_reaches_the_composer() -> anyhow::Res
             );
             assert_eq!(calls, [], "{turn:?}");
         }
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+const SHELL_CALL: &str = "deadline-call";
+#[cfg(unix)]
+const SHELL_TEST_CUTOFF: Duration = Duration::from_secs(3);
+#[cfg(unix)]
+const SHELL_TEST_CLEANUP: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum ShellWait {
+    Checkout,
+    Registration,
+    Defer,
+    Adoption,
+    Binding,
+}
+
+#[cfg(unix)]
+impl ShellWait {
+    async fn hold(
+        self,
+        holder: &tokio_postgres::Transaction<'_>,
+        root: &str,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Checkout => {
+                let key = format!("hook-shell:{HUB}:{PROJECT}:{root}");
+                holder
+                    .query_one(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        &[&key],
+                    )
+                    .await?;
+            }
+            Self::Registration => {
+                holder
+                    .query_one(
+                        "SELECT 1 FROM project_checkouts WHERE root_path = $1 FOR UPDATE",
+                        &[&root],
+                    )
+                    .await?;
+            }
+            Self::Defer | Self::Adoption | Self::Binding => {
+                let lock = gobby_core::session_variables::SessionVariableMutation {
+                    session_id: SESSION,
+                };
+                let keys = gobby_core::session_variables::advisory_lock_keys(&lock);
+                anyhow::ensure!(keys.len() == 1, "expected one session-variable key");
+                holder
+                    .query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&keys[0]])
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn waiting_lock(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Registration => ("transactionid", "ShareLock"),
+            Self::Checkout | Self::Defer | Self::Adoption | Self::Binding => {
+                ("advisory", "ExclusiveLock")
+            }
+        }
+    }
+
+    fn statement(self) -> &'static str {
+        match self {
+            Self::Checkout => "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            Self::Registration => {
+                "SELECT EXISTS (%FROM worktrees%FROM project_checkouts%FOR SHARE%FROM clones%"
+            }
+            Self::Defer | Self::Adoption | Self::Binding => {
+                "SELECT pg_advisory_xact_lock(hashtext($1))"
+            }
+        }
+    }
+
+    async fn invoke(self, pool: &Arc<Pool>, deadline: Instant) -> Result<(), HandlerError> {
+        let pending = matches!(self, Self::Defer);
+        let event = tool_event(
+            HookEventType::AfterTool,
+            json!({
+                "tool_name": "Bash",
+                "_verification_pending": pending,
+                "tool_result": pending.then_some("Command running in background with ID: task_1. Output is being written to: /tmp/shell-deadline-fixture.log."),
+            }),
+        );
+        let turns = RecordedTurns::default();
+        with_tools_at(
+            pool,
+            &turns,
+            Some(owner()),
+            Some(SHELL_CALL),
+            deadline,
+            LaneShellLedger,
+            async |tools| {
+                let session = SESSION.to_string();
+                match self {
+                    Self::Checkout | Self::Registration | Self::Defer => {
+                        tools
+                            .record_worktree_shell_writes(&event, &session, None)
+                            .await
+                    }
+                    Self::Adoption => tools.adopt_shell_writes(&event, &session, None).await,
+                    Self::Binding => tools.complete_task_bindings(&event, &session).await,
+                }
+            },
+        )
+        .await
+    }
+}
+
+#[cfg(unix)]
+fn shell_checkout() -> anyhow::Result<(tempfile::TempDir, String)> {
+    let temp = tempfile::tempdir()?;
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", "--template="])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .current_dir(temp.path())
+        .output()?;
+    anyhow::ensure!(init.status.success(), "git init failed: {:?}", init.stderr);
+    let root = temp.path().canonicalize()?.to_string_lossy().into_owned();
+    Ok((temp, root))
+}
+
+#[cfg(unix)]
+async fn shell_lock_witness(
+    holder: &tokio_postgres::Transaction<'_>,
+    phase: ShellWait,
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    let holder_pid: i32 = holder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let (lock_type, mode) = phase.waiting_lock();
+    let blocked_pid: i32 = loop {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "no blocker witness: no backend requested the expected {lock_type} {mode} behind the holder during the witness window"
+        );
+        let waiting = holder
+            .query_opt(
+                "SELECT DISTINCT waiting.pid FROM pg_locks AS waiting
+                 WHERE NOT waiting.granted AND waiting.locktype = $1 AND waiting.mode = $2
+                   AND $3 = ANY(pg_blocking_pids(waiting.pid))",
+                &[&lock_type, &mode, &holder_pid],
+            )
+            .await?;
+        if let Some(waiting) = waiting {
+            break waiting.get(0);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // The pool's runtime role can see the blocker graph, but not another backend's query text.
+    // Only this isolated fixture's holder/observer returns to its login role, until rollback.
+    holder
+        .batch_execute("SET LOCAL ROLE NONE; SELECT pg_stat_clear_snapshot()")
+        .await?;
+    let sample = holder
+        .query_opt(
+            "SELECT query LIKE $2 FROM pg_stat_activity
+         WHERE pid = $1 AND datname = current_database()",
+            &[&blocked_pid, &phase.statement()],
+        )
+        .await?;
+    anyhow::ensure!(
+        sample.and_then(|row| row.get::<_, Option<bool>>(0)) == Some(true),
+        "wrong or hidden phase: the blocked backend did not expose the expected settlement query"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn shell_wait_respects_cutoff(phase: ShellWait) -> anyhow::Result<()> {
+    let (checkout, root) = shell_checkout()?;
+    let started_at = OffsetDateTime::now_utc().unix_timestamp() as f64;
+    let seeded = json!({
+        "worktree_shell_calls": {SHELL_CALL: {
+            "root": &root, "started_at": started_at, "attributable": true,
+            "overlapped": false, "dirty": {}, "registration": Uuid::new_v4()
+        }},
+        "claimed_shell_snapshots": {SHELL_CALL: {"checkout_root": &root, "owned": {}}},
+        "task_tool_bindings": {format!("codex:{SHELL_CALL}"): {"tool_name": "Bash", "pending": true}},
+    });
+    with_pool(seeded, async |pool| {
+        pool.get().await?.execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&HUB, &PROJECT, &root],
+        ).await?;
+        std::fs::write(checkout.path().join("edited.txt"), "original shell edit\n")?;
+        if matches!(phase, ShellWait::Adoption) {
+            ShellWait::Checkout
+                .invoke(pool, Instant::now() + SHELL_TEST_CLEANUP)
+                .await
+                .map_err(|error| anyhow::anyhow!("pre-adoption settlement: {error:?}"))?;
+        }
+        let before = variables(pool).await?;
+        if matches!(phase, ShellWait::Adoption) {
+            assert!(before["worktree_shell_calls"][SHELL_CALL].is_null());
+            assert!(
+                before["session_unclaimed_edits"][&root]["edited.txt"].is_object(),
+                "{before}"
+            );
+        }
+
+        let mut client = pool.get().await?;
+        let holder = client.build_transaction().start().await?;
+        holder
+            .batch_execute("SET LOCAL statement_timeout = '5s'")
+            .await?;
+        phase.hold(&holder, &root).await?;
+        let deadline = Instant::now() + SHELL_TEST_CUTOFF;
+        let pool_for_call = Arc::clone(pool);
+        let mut contender =
+            tokio::spawn(async move { phase.invoke(&pool_for_call, deadline).await });
+        let witness = shell_lock_witness(&holder, phase, deadline).await;
+        // Taking a timeout on the join handle leaves the actual hook and its transaction alive.
+        let observed = tokio::time::timeout_at(
+            (deadline + Duration::from_millis(500)).into(),
+            &mut contender,
+        )
+        .await;
+        let released = holder.rollback().await;
+        drop(client);
+        let outcome = match observed {
+            Ok(joined) => Ok(joined?),
+            Err(elapsed) => {
+                match tokio::time::timeout(SHELL_TEST_CLEANUP, &mut contender).await {
+                    Ok(control) => assert_eq!(control?, Ok(()), "after releasing the fixture lock"),
+                    Err(error) => {
+                        contender.abort();
+                        let _ = contender.await;
+                        return Err(error.into());
+                    }
+                }
+                Err(elapsed)
+            }
+        };
+        released?;
+        witness?;
+        assert!(
+            matches!(&outcome, Ok(Err(HandlerError::SeamUnavailable { message })) if message == "Scoped tool hook owner unavailable"),
+            "the witnessed shell operation must return unavailable while its lock remains held: {outcome:?}"
+        );
+        let after = variables(pool).await?;
+        assert_eq!(
+            after, before,
+            "a deadline failure must preserve the recorded state"
+        );
+        if matches!(phase, ShellWait::Checkout) {
+            let retry_deadline = Instant::now() + SHELL_TEST_CLEANUP;
+            assert_eq!(phase.invoke(pool, retry_deadline).await, Ok(()));
+            let settled = variables(pool).await?;
+            assert!(settled["worktree_shell_calls"][SHELL_CALL].is_null());
+            assert!(
+                settled["session_unclaimed_edits"][&root]["edited.txt"].is_object(),
+                "{settled}"
+            );
+            assert_eq!(phase.invoke(pool, retry_deadline).await, Ok(()));
+            assert_eq!(variables(pool).await?, settled, "the receipt settled twice");
+        } else if matches!(phase, ShellWait::Defer) {
+            assert_eq!(
+                phase
+                    .invoke(pool, Instant::now() + SHELL_TEST_CLEANUP)
+                    .await,
+                Ok(())
+            );
+            let stored = variables(pool).await?;
+            let call = &stored["worktree_shell_calls"][SHELL_CALL];
+            assert_eq!(call["job_id"], "task_1");
+            assert_eq!(call["output_path"], "/tmp/shell-deadline-fixture.log");
+            assert_eq!(call["pending_receipt"], false);
+        }
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn after_tool_shell_checkout_lock_uses_delivery_cutoff() -> anyhow::Result<()> {
+    shell_wait_respects_cutoff(ShellWait::Checkout)
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_registration_read_respects_cutoff() -> anyhow::Result<()> {
+    shell_wait_respects_cutoff(ShellWait::Registration)
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_background_defer_respects_cutoff() -> anyhow::Result<()> {
+    shell_wait_respects_cutoff(ShellWait::Defer)
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_adoption_respects_cutoff_after_settlement() -> anyhow::Result<()> {
+    shell_wait_respects_cutoff(ShellWait::Adoption)
+}
+
+#[cfg(unix)]
+#[test]
+fn after_tool_bash_binding_respects_shell_cutoff() -> anyhow::Result<()> {
+    shell_wait_respects_cutoff(ShellWait::Binding)
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_claim_retry_exhaustion_under_outer_cutoff_keeps_receipt() -> anyhow::Result<()> {
+    use crate::hook_edit_owners::claim_retry_probe::{self, Progress};
+
+    let (checkout, root) = shell_checkout()?;
+    let task = Uuid::new_v4();
+    let started_at = OffsetDateTime::now_utc().unix_timestamp() as f64;
+    let seeded = json!({
+        "claimed_tasks": {(task.to_string()): "#1"},
+        "claimed_shell_snapshots": {SHELL_CALL: {"checkout_root": &root, "owned": {}}},
+        "task_selection_history": [{"epoch": "1970-01-01T00:01:40.000000", "task_id": task}],
+        "worktree_shell_calls": {SHELL_CALL: {
+            "root": &root, "started_at": started_at, "task_started_at": 120.0,
+            "attributable": true, "overlapped": false, "dirty": {}, "registration": Uuid::new_v4()
+        }},
+    });
+    with_pool(seeded, async |pool| {
+        let mut client = pool.get().await?;
+        client.execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&HUB, &PROJECT, &root],
+        ).await?;
+        client
+            .execute(
+                "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+             VALUES ($1, $2, 1, 'Selected shell claim', $3)",
+                &[&task, &PROJECT, &SESSION],
+            )
+            .await?;
+        std::fs::write(checkout.path().join("edited.txt"), "selected shell edit\n")?;
+        let before = variables(pool).await?;
+        let holder = client.build_transaction().start().await?;
+        holder
+            .batch_execute("SET LOCAL statement_timeout = '5s'")
+            .await?;
+        holder
+            .query_one("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", &[&task])
+            .await?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let pool_for_call = Arc::clone(pool);
+        let mut contender = tokio::spawn(async move {
+            claim_retry_probe::observe(
+                deadline,
+                ShellWait::Checkout.invoke(&pool_for_call, deadline),
+            )
+            .await
+        });
+        let observed =
+            tokio::time::timeout_at((deadline + SHELL_TEST_CLEANUP).into(), &mut contender).await;
+        let released = holder.rollback().await;
+        drop(client);
+        let (outcome, progress) = match observed {
+            Ok(result) => result?,
+            Err(error) => {
+                if tokio::time::timeout(SHELL_TEST_CLEANUP, &mut contender)
+                    .await
+                    .is_err()
+                {
+                    contender.abort();
+                    let _ = contender.await;
+                }
+                return Err(error.into());
+            }
+        };
+        released?;
+        assert_ne!(
+            progress,
+            Progress::Entry,
+            "the selected claim queries were not observed"
+        );
+        assert_eq!(
+            progress,
+            Progress::LastWindow,
+            "the selected claim did not reach retry exhaustion"
+        );
+        let after = variables(pool).await?;
+        if outcome.is_ok() {
+            assert!(
+                after["worktree_shell_calls"][SHELL_CALL].is_null(),
+                "legacy settlement did not retire the receipt"
+            );
+            assert!(
+                after["session_unclaimed_edits"][&root]["edited.txt"].is_object(),
+                "legacy settlement did not persist unclaimed credit"
+            );
+        }
+        assert!(
+            matches!(&outcome, Err(HandlerError::SeamUnavailable { message }) if message == "Scoped tool hook owner unavailable"),
+            "an exhausted outer cutoff cannot downgrade a selected edit to unclaimed: {outcome:?}"
+        );
+        assert_eq!(
+            after["claimed_shell_snapshots"][SHELL_CALL],
+            before["claimed_shell_snapshots"][SHELL_CALL]
+        );
+        assert_eq!(after, before);
+        let had_edits: bool = pool
+            .get()
+            .await?
+            .query_one("SELECT had_edits FROM sessions WHERE id = $1", &[&SESSION])
+            .await?
+            .get(0);
+        assert!(!had_edits);
         Ok(())
     })
 }

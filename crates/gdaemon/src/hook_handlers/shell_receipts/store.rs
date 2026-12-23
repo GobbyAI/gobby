@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    time::Instant,
 };
 
 use gobby_core::{
@@ -82,8 +83,8 @@ pub(super) fn waiting_trees(variables: &Value) -> BTreeMap<String, JobTree> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct StoppedCalls {
     pub(super) snapshots: Vec<String>,
-    /// Each call's id and checkout root.
-    pub(super) shell: Vec<(String, String)>,
+    /// Each call's id, checkout root and registration.
+    pub(super) shell: Vec<(String, String, Option<String>)>,
     pub(super) git: BTreeSet<String>,
 }
 
@@ -103,7 +104,10 @@ pub(super) fn stopped_calls(variables: &Value, stopped: &BTreeSet<String>) -> St
             .collect(),
         shell: waiting(CALLS)
             .filter(|(id, _)| stopped.contains(*id))
-            .filter_map(|(id, entry)| Some((id.clone(), entry["root"].as_str()?.to_owned())))
+            .filter_map(|(id, entry)| {
+                let root = entry["root"].as_str()?.to_owned();
+                Some((id.clone(), root, registration(entry)))
+            })
             .collect(),
         git: waiting(GIT_OPERATIONS)
             .filter(|(_, entry)| entry["pending"].as_bool() == Some(true))
@@ -167,42 +171,6 @@ impl Store<'_> {
             .await
     }
 
-    pub(super) async fn read(&self) -> anyhow::Result<ScopedState> {
-        let client = self.pool.get().await?;
-        let row = client
-            .query_opt(
-                "SELECT s.terminal_context, v.variables FROM sessions AS s
-             LEFT JOIN session_variables AS v ON v.session_id = s.id
-             WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3",
-                &[
-                    &self.session,
-                    &self.scope.machine_id,
-                    &self.scope.project_id,
-                ],
-            )
-            .await?
-            .ok_or_else(|| {
-                anyhow::anyhow!("Shell receipt session is outside the admitted scope")
-            })?;
-        Ok(ScopedState {
-            terminal: row.try_get::<_, Option<Value>>(0)?.unwrap_or_default(),
-            variables: row.try_get::<_, Option<Value>>(1)?.unwrap_or_default(),
-        })
-    }
-
-    pub(super) async fn registered(&self, root: &str) -> anyhow::Result<bool> {
-        Ok(self
-            .pool
-            .get()
-            .await?
-            .query_one(
-                HOLD_REGISTRATION,
-                &[&self.scope.machine_id, &self.scope.project_id, &root],
-            )
-            .await?
-            .try_get(0)?)
-    }
-
     pub(super) fn current_root(state: &ScopedState, call_id: &str) -> Option<String> {
         state
             .variables
@@ -211,6 +179,10 @@ impl Store<'_> {
             .get("root")?
             .as_str()
             .map(str::to_owned)
+    }
+
+    pub(super) fn current_registration(state: &ScopedState, call_id: &str) -> Option<String> {
+        registration(state.variables.get(CALLS)?.get(call_id)?)
     }
 
     pub(super) async fn snapshot<L: ShellWriteLedger>(
@@ -290,6 +262,7 @@ impl Store<'_> {
                             "overlapped": overlapped,
                             "dirty": before,
                             "task_started_at": binding.started_at,
+                            "registration": Uuid::new_v4().to_string(),
                         }),
                     );
                     ((), true)
@@ -300,58 +273,72 @@ impl Store<'_> {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn defer(
         &self,
         call_id: &str,
         receipt: Option<&BackgroundReceipt>,
         job_tree: Option<&JobTree>,
     ) -> anyhow::Result<()> {
+        self.defer_until(call_id, receipt, job_tree, None).await
+    }
+
+    pub(super) async fn defer_until(
+        &self,
+        call_id: &str,
+        receipt: Option<&BackgroundReceipt>,
+        job_tree: Option<&JobTree>,
+        cutoff: Option<Instant>,
+    ) -> anyhow::Result<()> {
         let lock = SessionVariableMutation {
             session_id: self.session,
         };
-        self.pool
-            .transaction(Some(&lock), async |txn| {
-                self.require_scope(txn).await?;
-                let root = txn
-                    .query_opt(
-                        "SELECT variables -> 'worktree_shell_calls' -> $2::text ->> 'root'
+        self.transaction_until(cutoff, Some(&lock), async |txn| {
+            self.require_scope(txn).await?;
+            let root = txn
+                .query_opt(
+                    "SELECT variables -> 'worktree_shell_calls' -> $2::text ->> 'root'
                      FROM session_variables WHERE session_id = $1",
-                        &[&self.session, &call_id],
-                    )
-                    .await?
-                    .and_then(|row| row.get::<_, Option<String>>(0));
-                let Some(root) = root else {
-                    return Ok(());
+                    &[&self.session, &call_id],
+                )
+                .await?
+                .and_then(|row| row.get::<_, Option<String>>(0));
+            let Some(root) = root else {
+                return Ok(());
+            };
+            if !self.hold_registration(txn, &root).await? {
+                return Ok(());
+            }
+            mutate_in(txn, self.session, &[CALLS], false, |variables| {
+                let Some(call) = variables
+                    .get_mut(CALLS)
+                    .and_then(|calls| calls.get_mut(call_id))
+                    .and_then(Value::as_object_mut)
+                else {
+                    return ((), false);
                 };
-                if !self.hold_registration(txn, &root).await? {
-                    return Ok(());
-                }
-                mutate_in(txn, self.session, &[CALLS], false, |variables| {
-                    let Some(call) = variables
-                        .get_mut(CALLS)
-                        .and_then(|calls| calls.get_mut(call_id))
-                        .and_then(Value::as_object_mut)
-                    else {
-                        return ((), false);
-                    };
-                    let info = receipt_fields(receipt, job_tree);
-                    call.extend(info);
-                    call.insert(
-                        "pending_receipt".into(),
-                        json!(
-                            receipt
-                                .and_then(|receipt| receipt.output_path.as_ref())
-                                .is_none()
-                        ),
-                    );
-                    ((), true)
-                })
-                .await?;
-                Ok(())
+                let info = receipt_fields(receipt, job_tree);
+                call.extend(info);
+                call.insert(
+                    "pending_receipt".into(),
+                    json!(
+                        receipt
+                            .and_then(|receipt| receipt.output_path.as_ref())
+                            .is_none()
+                    ),
+                );
+                ((), true)
             })
-            .await
+            .await?;
+            Ok(())
+        })
+        .await
     }
 
+    /// Settles one registered call. `rerun` is the registration a settlement whose claim budget
+    /// ran out read before its scan: the rerun records the edits unclaimed, and settles nothing
+    /// once that receipt is gone or registered again.
+    #[allow(clippy::too_many_arguments, reason = "one settlement's whole input")]
     pub(super) async fn settle_recorded<L: ShellWriteLedger>(
         &self,
         ledger: &L,
@@ -360,104 +347,107 @@ impl Store<'_> {
         after: Option<&Digests>,
         event: ShellEditTime,
         completion: Completion,
+        rerun: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.pool
-            .transaction(None, async |txn| {
-                self.lock_checkout(txn, root).await?;
-                let peers = self.overlaps(txn, root, event.now).await?;
-                let lock =
-                    SessionVariableTransfer::new(peers.keys().copied().chain([self.session]));
-                txn.acquire_lock(&lock).await?;
-                self.require_scope(txn).await?;
-                let registered = self.hold_registration(txn, root).await?;
-                if !registered && completion == Completion::Reported {
-                    return Ok(());
-                }
-                // Keep the registered receipt in flight until the scan is complete.
-                let state = txn
-                    .query_opt(
-                        "SELECT variables -> 'worktree_shell_calls' -> $2::text
+        self.transaction_until(event.cutoff, None, async |txn| {
+            self.lock_checkout(txn, root).await?;
+            let peers = self.overlaps(txn, root, event.now).await?;
+            let lock = SessionVariableTransfer::new(peers.keys().copied().chain([self.session]));
+            txn.acquire_lock(&lock).await?;
+            self.require_scope(txn).await?;
+            let registered = self.hold_registration(txn, root).await?;
+            if !registered && completion == Completion::Reported {
+                return Ok(());
+            }
+            // Keep the registered receipt in flight until the scan is complete.
+            let state = txn
+                .query_opt(
+                    "SELECT variables -> 'worktree_shell_calls' -> $2::text
                  FROM session_variables WHERE session_id = $1",
-                        &[&self.session, &call_id],
-                    )
-                    .await?
-                    .and_then(|row| row.get::<_, Option<Value>>(0));
-                let Some(call) = state.filter(|call| call["root"].as_str() == Some(root)) else {
-                    return Ok(());
-                };
-                // Pending/background calls can only be settled by a separate completion proof.
-                if completion == Completion::Reported
-                    && (call["pending_receipt"].as_bool() == Some(true)
-                        || call["output_path"].is_string())
-                {
-                    return Ok(());
+                    &[&self.session, &call_id],
+                )
+                .await?
+                .and_then(|row| row.get::<_, Option<Value>>(0));
+            let Some(call) = state.filter(|call| call["root"].as_str() == Some(root)) else {
+                return Ok(());
+            };
+            if rerun.is_some_and(|token| registration(&call).as_deref() != Some(token)) {
+                return Ok(());
+            }
+            // Pending/background calls can only be settled by a separate completion proof.
+            if completion == Completion::Reported
+                && (call["pending_receipt"].as_bool() == Some(true)
+                    || call["output_path"].is_string())
+            {
+                return Ok(());
+            }
+            let before: Option<Digests> = serde_json::from_value(call["dirty"].clone()).ok();
+            if before.is_none() && completion == Completion::Reported {
+                return Ok(());
+            }
+            // A stopped call never waits again: without a registered checkout and a readable
+            // first scan it settles with nothing attributed.
+            let after = after.filter(|_| registered && before.is_some());
+            let before = before.unwrap_or_default();
+            let peer_overlap = self
+                .mark_peers_overlapped(txn, peers, root, event.now)
+                .await?;
+            let overlap = peer_overlap || call["overlapped"].as_bool() == Some(true);
+            let checkout = self.checkout(root);
+            let settled = mutate_in(txn, self.session, &[CALLS, OVERLAPS], false, |variables| {
+                let settled = settle(
+                    &before,
+                    after,
+                    &overlap_paths(variables, root),
+                    overlap,
+                    call["attributable"].as_bool() == Some(true),
+                    &BTreeSet::new(),
+                );
+                let calls = map_at(variables, CALLS);
+                calls.remove(call_id);
+                if calls.is_empty() {
+                    variables.insert(CALLS.into(), Value::Null);
                 }
-                let before: Option<Digests> = serde_json::from_value(call["dirty"].clone()).ok();
-                if before.is_none() && completion == Completion::Reported {
-                    return Ok(());
+                let overlaps = map_at(variables, OVERLAPS);
+                if settled.overlaps.is_empty() {
+                    overlaps.remove(root);
+                } else {
+                    overlaps.insert(root.into(), json!(settled.overlaps));
                 }
-                // A stopped call never waits again: without a registered checkout and a readable
-                // first scan it settles with nothing attributed.
-                let after = after.filter(|_| registered && before.is_some());
-                let before = before.unwrap_or_default();
-                let peer_overlap = self
-                    .mark_peers_overlapped(txn, peers, root, event.now)
-                    .await?;
-                let overlap = peer_overlap || call["overlapped"].as_bool() == Some(true);
-                let checkout = self.checkout(root);
-                let settled =
-                    mutate_in(txn, self.session, &[CALLS, OVERLAPS], false, |variables| {
-                        let settled = settle(
-                            &before,
-                            after,
-                            &overlap_paths(variables, root),
-                            overlap,
-                            call["attributable"].as_bool() == Some(true),
-                            &BTreeSet::new(),
-                        );
-                        let calls = map_at(variables, CALLS);
-                        calls.remove(call_id);
-                        if calls.is_empty() {
-                            variables.insert(CALLS.into(), Value::Null);
-                        }
-                        let overlaps = map_at(variables, OVERLAPS);
-                        if settled.overlaps.is_empty() {
-                            overlaps.remove(root);
-                        } else {
-                            overlaps.insert(root.into(), json!(settled.overlaps));
-                        }
-                        if overlaps.is_empty() {
-                            variables.insert(OVERLAPS.into(), Value::Null);
-                        }
-                        (settled, true)
-                    })
-                    .await?;
-                if !settled.attributable_paths.is_empty() {
-                    let held = ledger
-                        .held_paths(txn, checkout, &settled.attributable_paths)
-                        .await?;
-                    let paths: BTreeSet<_> = settled
-                        .attributable_paths
-                        .difference(&held)
-                        .cloned()
-                        .collect();
-                    if !paths.is_empty() {
-                        ledger
-                            .record(
-                                txn,
-                                ShellEdits {
-                                    checkout,
-                                    paths: &paths,
-                                    task_started_at: call["task_started_at"].as_f64(),
-                                    edited_at: event.edited_at,
-                                },
-                            )
-                            .await?;
-                    }
+                if overlaps.is_empty() {
+                    variables.insert(OVERLAPS.into(), Value::Null);
                 }
-                Ok(())
+                (settled, true)
             })
-            .await
+            .await?;
+            if !settled.attributable_paths.is_empty() {
+                let held = ledger
+                    .held_paths(txn, checkout, &settled.attributable_paths)
+                    .await?;
+                let paths: BTreeSet<_> = settled
+                    .attributable_paths
+                    .difference(&held)
+                    .cloned()
+                    .collect();
+                if !paths.is_empty() {
+                    ledger
+                        .record(
+                            txn,
+                            ShellEdits {
+                                checkout,
+                                paths: &paths,
+                                task_started_at: call["task_started_at"].as_f64(),
+                                edited_at: event.edited_at,
+                                claim: rerun.is_none(),
+                                cutoff: event.cutoff,
+                            },
+                        )
+                        .await?;
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub(super) async fn adopt_snapshot(
@@ -466,86 +456,88 @@ impl Store<'_> {
         receipt: Option<&BackgroundReceipt>,
         job_tree: Option<&JobTree>,
         completion: Completion,
+        cutoff: Option<Instant>,
     ) -> anyhow::Result<()> {
-        self.pool
-            .transaction(None, async |txn| {
-                let claimed = self.claims(txn).await?;
-                txn.acquire_lock(&SessionVariableMutation {
-                    session_id: self.session,
-                })
-                .await?;
-                self.require_scope(txn).await?;
-                let entry = txn
-                    .query_opt(
-                        "SELECT variables -> 'claimed_shell_snapshots' -> $2::text
-                 FROM session_variables WHERE session_id = $1",
-                        &[&self.session, &call_id],
-                    )
-                    .await?
-                    .and_then(|row| row.get::<_, Option<Value>>(0));
-                let Some(root) = entry
-                    .as_ref()
-                    .and_then(|entry| entry["checkout_root"].as_str())
-                else {
-                    return Ok(());
-                };
-                let registered = self.hold_registration(txn, root).await?;
-                if !registered && completion == Completion::Reported {
-                    return Ok(());
-                }
-                mutate_in(
-                    txn,
-                    self.session,
-                    &[SNAPSHOTS, HASHES, OVERLAPS],
-                    false,
-                    |variables| {
-                        let overlaps = overlap_paths(variables, root);
-                        let snapshots = map_at(variables, SNAPSHOTS);
-                        let Some(mut snapshot) = snapshots
-                            .remove(call_id)
-                            .and_then(|entry| entry.as_object().cloned())
-                        else {
-                            return ((), false);
-                        };
-                        let mut owned: BTreeMap<String, OwnedPath> = snapshot
-                            .remove("owned")
-                            .and_then(|value| serde_json::from_value(value).ok())
-                            .unwrap_or_default();
-                        // The locked scan and the write are one observation of the claimed ledger.
-                        // An unregistered checkout is never read.
-                        let paths = owned
-                            .keys()
-                            .filter(|_| registered)
-                            .filter_map(|path| {
-                                Some((path.clone(), checkout_fingerprint(Path::new(root), path)?))
-                            })
-                            .collect();
-                        let adopted = adopt(&mut owned, &paths, &overlaps, &claimed);
-                        if receipt.is_some_and(|receipt| receipt.output_path.is_some()) {
-                            snapshot.insert("owned".into(), json!(owned));
-                            snapshot.extend(receipt_fields(receipt, job_tree));
-                            snapshots.insert(call_id.into(), Value::Object(snapshot));
-                        }
-                        if snapshots.is_empty() {
-                            variables.insert(SNAPSHOTS.into(), Value::Null);
-                        }
-                        for (task, digests) in adopted {
-                            let hashes = map_at(variables, HASHES);
-                            let task_hashes = map_at(hashes, &task);
-                            let root_hashes = map_at(task_hashes, root);
-                            root_hashes.extend(
-                                digests
-                                    .into_iter()
-                                    .map(|(path, digest)| (path, json!(digest))),
-                            );
-                        }
-                        ((), true)
-                    },
-                )
-                .await?;
-                Ok(())
+        self.transaction_until(cutoff, None, async |txn| {
+            let claimed = self.claims(txn).await?;
+            txn.acquire_lock(&SessionVariableMutation {
+                session_id: self.session,
             })
-            .await
+            .await?;
+            self.require_scope(txn).await?;
+            let entry = txn
+                .query_opt(
+                    "SELECT variables -> 'claimed_shell_snapshots' -> $2::text
+                 FROM session_variables WHERE session_id = $1",
+                    &[&self.session, &call_id],
+                )
+                .await?
+                .and_then(|row| row.get::<_, Option<Value>>(0));
+            let Some(root) = entry
+                .as_ref()
+                .and_then(|entry| entry["checkout_root"].as_str())
+            else {
+                return Ok(());
+            };
+            let registered = self.hold_registration(txn, root).await?;
+            if !registered && completion == Completion::Reported {
+                return Ok(());
+            }
+            mutate_in(
+                txn,
+                self.session,
+                &[SNAPSHOTS, HASHES, OVERLAPS],
+                false,
+                |variables| {
+                    let overlaps = overlap_paths(variables, root);
+                    let snapshots = map_at(variables, SNAPSHOTS);
+                    let Some(mut snapshot) = snapshots
+                        .remove(call_id)
+                        .and_then(|entry| entry.as_object().cloned())
+                    else {
+                        return (Ok(()), false);
+                    };
+                    let mut owned: BTreeMap<String, OwnedPath> = snapshot
+                        .remove("owned")
+                        .and_then(|value| serde_json::from_value(value).ok())
+                        .unwrap_or_default();
+                    // The locked scan and the write are one observation of the claimed ledger.
+                    // An unregistered checkout is never read.
+                    let mut paths = BTreeMap::new();
+                    for path in owned.keys().filter(|_| registered) {
+                        if let Err(error) = super::check_settlement_cutoff(cutoff) {
+                            return (Err(error), false);
+                        }
+                        if let Some(digest) = checkout_fingerprint(Path::new(root), path) {
+                            paths.insert(path.clone(), digest);
+                        }
+                    }
+                    let adopted = adopt(&mut owned, &paths, &overlaps, &claimed);
+                    if receipt.is_some_and(|receipt| receipt.output_path.is_some()) {
+                        snapshot.insert("owned".into(), json!(owned));
+                        snapshot.extend(receipt_fields(receipt, job_tree));
+                        snapshots.insert(call_id.into(), Value::Object(snapshot));
+                    }
+                    if snapshots.is_empty() {
+                        variables.insert(SNAPSHOTS.into(), Value::Null);
+                    }
+                    for (task, digests) in adopted {
+                        let hashes = map_at(variables, HASHES);
+                        let task_hashes = map_at(hashes, &task);
+                        let root_hashes = map_at(task_hashes, root);
+                        root_hashes.extend(
+                            digests
+                                .into_iter()
+                                .map(|(path, digest)| (path, json!(digest))),
+                        );
+                    }
+                    (Ok(()), true)
+                },
+            )
+            .await??;
+            Ok(())
+        })
+        .await
     }
 
     fn checkout<'a>(&self, root: &'a str) -> ShellCheckout<'a> {
@@ -680,9 +672,16 @@ pub(super) enum Completion {
     JobsStopped,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ShellEditTime {
     pub(super) now: f64,
     pub(super) edited_at: f64,
+    pub(super) cutoff: Option<Instant>,
+}
+
+/// The token a receipt got at registration, which no other registration of its call shares.
+fn registration(call: &Value) -> Option<String> {
+    call.get("registration")?.as_str().map(str::to_owned)
 }
 
 fn overlap_paths(variables: &Map<String, Value>, root: &str) -> BTreeSet<String> {

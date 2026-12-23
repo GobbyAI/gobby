@@ -176,6 +176,8 @@ impl Fixture {
                             paths: &paths,
                             task_started_at,
                             edited_at,
+                            claim: true,
+                            cutoff: None,
                         },
                     )
                     .await

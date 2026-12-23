@@ -230,6 +230,31 @@ impl RouteTable {
             ),
             refusal => refusal,
         };
+        if refusal.is_none()
+            && entry.backend == RouteBackend::Native
+            && entry.family.name() == gobby_ingress::family::HOOKS_FAMILY
+            && request.method() == Method::POST
+            && request.uri().path() == "/api/hooks/execute"
+        {
+            use crate::hold_open_interactions::IngressAuthority;
+            use gobby_ingress::adapter_execution::InteractionAuthority;
+
+            let authority = match &state.admission {
+                Some(handle) => Some(IngressAuthority::Worker(
+                    super::worker_admission::LegFence::capture(handle),
+                )),
+                None if !state.client.forwards() => {
+                    gobby_core::postgres_pool::FenceCapture::current().map(IngressAuthority::Native)
+                }
+                None => None,
+            };
+            request.extensions_mut().remove::<InteractionAuthority>();
+            if let Some(authority) = authority {
+                request
+                    .extensions_mut()
+                    .insert(InteractionAuthority::new(authority));
+            }
+        }
         let (parts, body) = request.into_parts();
         // Compare can claim an admitted operator after decoding the path. Native PATCH
         // requires the exact raw route, so an alias keeps its existing fallback.
@@ -823,7 +848,7 @@ mod tests {
         // The terminal default is paired with the host-mode assertion above.
         for family in FAMILIES {
             let expected = match family.name() {
-                "admin_lifecycle" | "startup_progress" => RouteBackend::Native,
+                "admin_lifecycle" | "rules" | "startup_progress" => RouteBackend::Native,
                 "terminal_ws" => continue,
                 _ => RouteBackend::Proxy,
             };

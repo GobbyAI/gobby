@@ -893,9 +893,12 @@ impl Scripts {
         let scripts = root.path().join("scripts");
         std::fs::create_dir_all(scripts.join("folder")).expect("scripts tree");
         std::fs::write(scripts.join("ok.sh"), "#!/bin/sh\n").expect("script");
-        std::fs::write(root.path().join("outside.sh"), "#!/bin/sh\n").expect("outside file");
-        std::os::unix::fs::symlink(root.path().join("outside.sh"), scripts.join("escape.sh"))
-            .expect("escaping symlink");
+        #[cfg(unix)]
+        {
+            std::fs::write(root.path().join("outside.sh"), "#!/bin/sh\n").expect("outside file");
+            std::os::unix::fs::symlink(root.path().join("outside.sh"), scripts.join("escape.sh"))
+                .expect("escaping symlink");
+        }
         Self(root)
     }
 
@@ -968,6 +971,7 @@ async fn an_unresolvable_skill_script_runs_nothing_and_audits_skill_resolution_e
     let cases = [
         ("missing.sh", Ok(materialized(scripts.dir(), &[]))),
         ("folder", Ok(materialized(scripts.dir(), &[]))),
+        #[cfg(unix)]
         ("escape.sh", Ok(materialized(scripts.dir(), &[]))),
         ("ok.sh", Ok(materialized(scripts.dir().join("absent"), &[]))),
         ("ok.sh", Err(MaterializeFailed)),

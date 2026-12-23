@@ -51,13 +51,17 @@ fn a_directory_in_another_projects_checkout_has_no_fallback() -> Result<()> {
     let own = folder(temp.path(), "own")?;
     let other = folder(temp.path(), "other")?;
     let rows = [checkout(OWN, &own), checkout(OTHER, &other)];
+    #[cfg(unix)]
     let linked = temp.path().join("linked");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&other, &linked)?;
 
     for cwd in [
         other.clone(),
         other.join("removed"),
+        #[cfg(unix)]
         linked.clone(),
+        #[cfg(unix)]
         linked.join("removed"),
     ] {
         assert_eq!(only_checkout(&cwd, &rows, OWN), None, "{}", cwd.display());

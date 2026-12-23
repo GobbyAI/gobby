@@ -100,14 +100,25 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             only_positionals = true;
             continue;
         }
+        if !argument.starts_with("--") {
+            // Click walks a short cluster one letter at a time (click/parser.py
+            // _match_short_opt); `-u` is the only short option and it is a flag.
+            for letter in argument.chars().skip(1) {
+                if letter != 'u' {
+                    return Err(usage(&no_such_option(&format!("-{letter}"), &[])));
+                }
+                uncommitted = true;
+            }
+            continue;
+        }
         let (flag, attached) = split_option(argument);
         match flag {
-            "--uncommitted" | "-u" | "--stats" | "--help" if attached.is_some() => {
+            "--uncommitted" | "--stats" | "--help" if attached.is_some() => {
                 return Err(click_error(&format!(
                     "Option '{flag}' does not take a value."
                 )));
             }
-            "--uncommitted" | "-u" => uncommitted = true,
+            "--uncommitted" => uncommitted = true,
             "--stats" => stats = true,
             "--help" => return Err(help()),
             _ => {

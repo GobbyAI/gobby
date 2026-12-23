@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.197"
+version = "0.4.198"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -125,6 +125,8 @@ tokio = { version = "1", features = ["test-util"] }
 ring = "0.17"
 gobby-test-support = { path = "../gtest-support" }
 gobby-workflows = { path = "../gworkflows", features = ["test-support"] }
+# Test support only: the bounded-scope park gate the claim-fence tests use.
+gobby-core = { path = "../gcore", features = ["bounded-scope-park"] }
 [[test]]
 name = "suite"
 path = "tests/suite.rs"

@@ -17,9 +17,13 @@
 
 mod acks;
 mod barrier;
+pub(crate) mod periodic;
 mod registration;
+mod replay_binding;
 
 pub use acks::AckWait;
+pub(crate) use periodic::record_dispatch_settled;
+pub(crate) use replay_binding::replay_target;
 
 use crate::{
     hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome},
@@ -31,15 +35,12 @@ use gobby_core::{
     family::{FamilyContext, lifecycle::HookError},
     hook_ledger::{EpochScope, Ledger, envelope_timestamp_ms_from_inbox_path},
     machine::read_machine_id_from_home,
-    postgres_pool::{Pool, TransactionError},
+    postgres_pool::Pool,
     recovery_step::{DrainFields, NativeRecoveryStep, StepInput, StepOutput},
     route_family::BoxFut,
 };
-use gobby_ingress::replay_decision::{ReplayRequest, decide_replay};
-use gobby_sessions::{
-    hook_rows::{HookMutationScope, HookRows},
-    mutate::StatusSink,
-};
+use gobby_ingress::replay_decision::{ReplayRequest, decide_admitted_replay};
+use gobby_sessions::hook_rows::HookMutationScope;
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -199,6 +200,7 @@ struct Core {
     /// it until the pass ends.
     pass: Arc<tokio::sync::Mutex<()>>,
     passes: Mutex<barrier::Passes>,
+    periodic: Mutex<periodic::PeriodicState>,
     /// The budgets of the barriers now waiting, renewed by each hook a pass settles.
     budgets: Mutex<Vec<Arc<barrier::Budget>>>,
     /// Set only when the recovery driver runs this step; `settle_acks` settles nothing before.
@@ -261,6 +263,7 @@ impl HubInboxDrain {
                 receipts,
                 pass: Arc::default(),
                 passes: Mutex::default(),
+                periodic: Mutex::default(),
                 budgets: Mutex::default(),
                 armed: AtomicBool::new(false),
             }),
@@ -268,27 +271,70 @@ impl HubInboxDrain {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DrainWindow<'a> {
+    Recovery(i64),
+    Periodic(&'a periodic::PeriodicAttempt),
+}
+
+impl DrainWindow<'_> {
+    fn keeps(self, path: &Path) -> bool {
+        match self {
+            Self::Recovery(horizon) => is_live(path, horizon),
+            Self::Periodic(attempt) => attempt.is_fresh(path),
+        }
+    }
+}
+
 impl Core {
+    fn check_periodic(&self, attempt: Option<&periodic::PeriodicAttempt>) -> Result<()> {
+        if let Some(attempt) = attempt {
+            if self.stopping() {
+                return Err(anyhow::anyhow!("the drain is stopping")).fatal();
+            }
+            attempt
+                .check_live(&self.pool)
+                .map_err(|error| anyhow::anyhow!("{error:?}"))
+                .fatal()?;
+        }
+        Ok(())
+    }
+
     /// One pass, run by the task that holds the pass lock. Each hook it settles or refuses
     /// for good adds to `own` and renews every waiting barrier's budget at that instant. A
     /// stopping drain starts no pass, and a pass stops before its next file.
-    async fn pass(&self, restart_horizon_ms: i64, own: &AtomicU64) -> Result<(), HookError> {
+    async fn pass(
+        self: &Arc<Self>,
+        window: DrainWindow<'_>,
+        own: &AtomicU64,
+    ) -> Result<(), HookError> {
+        hook_spool::require_drain_provider().map_err(ordinary)?;
         if self.stopping() {
             return Err(ordinary("the drain is stopping"));
         }
         // The hub is the home's machine, read before the pass touches the inbox.
         let hub = Hub::read(&self.gobby_home).await?;
-        let inbox = self.inbox.clone();
-        let lock = tokio::task::spawn_blocking(move || {
-            let lock = prepare_drain(&inbox)?;
-            if lock.is_some() {
-                restore_python_claims(&inbox)?;
+        let attempt = match window {
+            DrainWindow::Recovery(_) => None,
+            DrainWindow::Periodic(attempt) => {
+                attempt.preflight(&self.pool).await?;
+                Some(attempt)
             }
-            Ok::<_, io::Error>(lock)
+        };
+        let inbox = self.inbox.clone();
+        let check = attempt.cloned();
+        let core = Arc::clone(self);
+        let lock = tokio::task::spawn_blocking(move || {
+            core.check_periodic(check.as_ref()).map_err(ordinary)?;
+            let lock = prepare_drain(&inbox).map_err(ordinary)?;
+            if lock.is_some() {
+                core.check_periodic(check.as_ref()).map_err(ordinary)?;
+                restore_python_claims(&inbox).map_err(ordinary)?;
+            }
+            Ok::<_, HookError>(lock)
         })
         .await
-        .map_err(ordinary)?
-        .map_err(ordinary)?;
+        .map_err(ordinary)??;
         let Some(lock) = lock else {
             return Ok(());
         };
@@ -296,10 +342,17 @@ impl Core {
         let mut timed_out = HashSet::new();
         for path in self.listing().await? {
             if self.stopping() {
-                break;
+                return if attempt.is_some() {
+                    Err(ordinary("the drain is stopping"))
+                } else {
+                    Ok(())
+                };
+            }
+            if let Some(attempt) = attempt {
+                attempt.check_live(&self.pool)?;
             }
             match self
-                .drain_file(&hub, &path, restart_horizon_ms, &lock, &mut timed_out)
+                .drain_file(&hub, &path, window, &lock, &mut timed_out)
                 .await
             {
                 Ok(0) => (),
@@ -318,6 +371,13 @@ impl Core {
                     fault_text(&path, &error)
                 ),
             }
+        }
+        if let Some(attempt) = attempt {
+            if self.stopping() {
+                return Err(ordinary("the drain is stopping"));
+            }
+            attempt.check_live(&self.pool)?;
+            periodic::record_completed_periodic_pass();
         }
         Ok(())
     }
@@ -386,7 +446,7 @@ impl Core {
         &self,
         hub: &Hub,
         path: &Path,
-        horizon_ms: i64,
+        window: DrainWindow<'_>,
         lock: &Arc<FileLock>,
         timed_out: &mut HashSet<String>,
     ) -> Result<u64> {
@@ -394,6 +454,11 @@ impl Core {
         let (bytes, age, mut identity) =
             tokio::task::spawn_blocking(move || read_bytes(&owned)).await??;
         identity._drain_lock = Some(lock.clone());
+        let attempt = match window {
+            DrainWindow::Recovery(_) => None,
+            DrainWindow::Periodic(attempt) => Some(attempt),
+        };
+        self.check_periodic(attempt)?;
         let Ok(envelope) = serde_json::from_slice::<Value>(&bytes) else {
             quarantine(path, "invalid_json", &identity).await?;
             return Ok(0);
@@ -411,11 +476,18 @@ impl Core {
             generation,
         } = shape
         {
-            self.settle_receipt(hub, path, id, receipt_id, generation, &identity)
-                .await?;
+            self.settle_receipt_in_pass(
+                hub,
+                path,
+                id,
+                (receipt_id, generation),
+                &identity,
+                attempt,
+            )
+            .await?;
             return Ok(0);
         }
-        if is_live(path, horizon_ms) {
+        if window.keeps(path) {
             return Ok(0);
         }
         let map = envelope.as_object().context("envelope is an object")?;
@@ -429,32 +501,59 @@ impl Core {
             // The live door refused this hook's claim as another CLI's. It never runs; its
             // record is released only once the file has moved.
             let expected = self.ledger.marker(id).await.fatal()?;
+            self.check_periodic(attempt)?;
             if !quarantine(path, "session_claimant_mismatch", &identity).await? {
                 return Ok(0);
             }
+            self.check_periodic(attempt)?;
             self.ledger
                 .remove_spool_marker(id, expected, false, spool_gone(path))
                 .await
                 .fatal()?;
             return Ok(1);
         }
-        let disposition = self.decide(hub, id, map, age, processed, live).await;
-        if disposition != "execute" {
-            return self.apply(id, path, disposition, &identity).await;
-        }
-        if !hub.admits(text(
-            map.get("input_data")
-                .and_then(|data| data.get("machine_id")),
-        )) {
-            return Ok(quarantine(path, "hook_machine_mismatch", &identity)
-                .await?
-                .into());
-        }
-        let Some(binding) = self.binding_on_hub(hub, map).await else {
-            return Ok(0);
+        let binding = match self.binding_on_hub(hub, map).await {
+            Ok(binding) => binding,
+            Err(error) => {
+                tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
+                return Ok(0);
+            }
         };
-        self.ledger.clear_stale(id, None).await.fatal()?;
-        match self.dispatch.dispatch(id, &envelope, binding).await {
+        let outcome = match binding {
+            Ok(binding) => {
+                let request = ReplayRequest {
+                    envelope_id: id,
+                    envelope: map,
+                    age_seconds: age,
+                    processed,
+                    live,
+                };
+                let disposition =
+                    decide_admitted_replay(&self.pool, hub.id, request, binding.mutation_scope())
+                        .await
+                        .disposition;
+                if disposition != "execute" {
+                    return self.apply(id, path, disposition, &identity, attempt).await;
+                }
+                if hub.admits(text(
+                    map.get("input_data")
+                        .and_then(|data| data.get("machine_id")),
+                )) {
+                    self.check_periodic(attempt)?;
+                    self.ledger.clear_stale(id, None).await.fatal()?;
+                    self.check_periodic(attempt)?;
+                    self.dispatch.dispatch(id, &envelope, binding).await
+                } else {
+                    DispatchOutcome::MachineMismatch
+                }
+            }
+            Err(DispatchOutcome::AuthRejected | DispatchOutcome::MachineMismatch) if processed => {
+                return self.apply(id, path, "unlink", &identity, attempt).await;
+            }
+            Err(outcome) => outcome,
+        };
+        self.check_periodic(attempt)?;
+        match outcome {
             DispatchOutcome::Settled => {
                 // The dispatcher finalized the hook's marker, so a later pass finds it
                 // processed. A producer's replacement is kept by identity. A failed mark or
@@ -464,8 +563,21 @@ impl Core {
                     .mark_processed(id, None, text(map.get("hook_type")))
                     .await
                     .fatal()?;
-                let disposition = self.decide(hub, id, map, age, true, false).await;
-                match self.apply(id, path, disposition, &identity).await {
+                let disposition = decide_admitted_replay(
+                    &self.pool,
+                    hub.id,
+                    ReplayRequest {
+                        envelope_id: id,
+                        envelope: map,
+                        age_seconds: age,
+                        processed: true,
+                        live: false,
+                    },
+                    binding.ok().and_then(|binding| binding.mutation_scope()),
+                )
+                .await
+                .disposition;
+                match self.apply(id, path, disposition, &identity, attempt).await {
                     Err(error) if error.downcast_ref::<PassFault>().is_some() => Err(error),
                     Err(error) => {
                         tracing::warn!(
@@ -491,9 +603,11 @@ impl Core {
                 // Python order: quarantine, then release the processing claim by id once the
                 // file has moved; a file the dispatcher replaced keeps both.
                 let expected = self.ledger.marker(id).await.fatal()?;
+                self.check_periodic(attempt)?;
                 if !quarantine(path, "replay_auth_rejected", &identity).await? {
                     return Ok(0);
                 }
+                self.check_periodic(attempt)?;
                 self.ledger
                     .remove_spool_marker(id, expected, true, || Ok(true))
                     .await
@@ -508,31 +622,6 @@ impl Core {
         }
     }
 
-    async fn decide(
-        &self,
-        hub: &Hub,
-        id: &str,
-        envelope: &Map<String, Value>,
-        age_seconds: f64,
-        processed: bool,
-        live: bool,
-    ) -> &'static str {
-        decide_replay(
-            &self.pool,
-            hub.id,
-            hub.id,
-            ReplayRequest {
-                envelope_id: id,
-                envelope,
-                age_seconds,
-                processed,
-                live,
-            },
-        )
-        .await
-        .disposition
-    }
-
     /// Applies a non-execute decision; answers whether it counts as replay progress.
     async fn apply(
         &self,
@@ -540,7 +629,9 @@ impl Core {
         path: &Path,
         disposition: &str,
         identity: &SpoolIdentity,
+        attempt: Option<&periodic::PeriodicAttempt>,
     ) -> Result<u64> {
+        self.check_periodic(attempt)?;
         match disposition {
             "unlink" => {
                 unlink(path, identity).await.fatal()?;
@@ -548,7 +639,9 @@ impl Core {
             }
             "requeued" => {
                 let expected = self.ledger.marker(id).await.fatal()?;
+                self.check_periodic(attempt)?;
                 if unlink(path, identity).await.fatal()? {
+                    self.check_periodic(attempt)?;
                     self.ledger
                         .remove_spool_marker(id, expected, false, spool_gone(path))
                         .await
@@ -559,6 +652,7 @@ impl Core {
             "archived" => Ok(quarantine(path, "superseded_hook", identity).await?.into()),
             "below_floor" => {
                 self.release_claim(id, path, identity).await?;
+                self.check_periodic(attempt)?;
                 quarantine(path, "below_floor_response_capability", identity).await?;
                 Ok(1)
             }
@@ -575,101 +669,6 @@ impl Core {
             .fatal()?;
         Ok(())
     }
-
-    /// The replay fence admits a session it finds on another machine, and one that leaves
-    /// the hub after its match. This recheck reads the fence's session by id alone under a
-    /// row lock and compares its machine here, so a session that moved is retained. The
-    /// lock ends with the read; the dispatcher's mutation fence holds every effect to the
-    /// binding answered here. `None` retains, a failed read included. A named session with
-    /// no row is authorized absence and replays unbound: its provider id never finds a
-    /// different row, which could bind another session.
-    async fn binding_on_hub(
-        &self,
-        hub: &Hub,
-        envelope: &Map<String, Value>,
-    ) -> Option<ReplayBinding> {
-        match replay_target(&self.pool, hub.id, envelope).await {
-            Ok(Some(target)) => Self::bind(hub, target),
-            Ok(None) => Some(ReplayBinding {
-                hub_machine: hub.id,
-                session: None,
-            }),
-            Err(error) => {
-                tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
-                None
-            }
-        }
-    }
-
-    /// A binding for a session row on the hub; another machine's row has none.
-    fn bind(hub: &Hub, target: ReplayTarget) -> Option<ReplayBinding> {
-        (target.machine_id == hub.id).then_some(ReplayBinding {
-            hub_machine: hub.id,
-            session: Some(CheckedSession {
-                id: target.id,
-                project_id: target.project_id,
-            }),
-        })
-    }
-}
-
-/// The session row an envelope's replay targets, as its row stood at the read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ReplayTarget {
-    pub(crate) id: Uuid,
-    pub(crate) machine_id: Uuid,
-    pub(crate) project_id: Uuid,
-}
-
-/// The replay fence's session for `envelope` and its row's machine and project, read by id
-/// under a row lock: the named session, else the provider id's terminal session. `None` when
-/// no row answers; a named session with no row never falls back to its provider id, which
-/// could find a different row.
-pub(crate) async fn replay_target(
-    pool: &Arc<Pool>,
-    hub: Uuid,
-    envelope: &Map<String, Value>,
-) -> Result<Option<ReplayTarget>> {
-    if let Some(session) = named_session(envelope).and_then(|named| Uuid::try_parse(named).ok()) {
-        return owner_of(pool, session).await;
-    }
-    let (Some(external_id), Some(source)) = (
-        provider_session_id(envelope.get("input_data")),
-        text(envelope.get("source")),
-    ) else {
-        return Ok(None);
-    };
-    let status: StatusSink = Arc::new(|_| {});
-    let rows = HookRows::new(pool, &status, None, hub);
-    let Some(session) = rows
-        .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE), hub)
-        .await?
-    else {
-        return Ok(None);
-    };
-    owner_of(pool, session.id).await
-}
-
-/// The session row's machine and project, read under a row lock.
-async fn owner_of(pool: &Pool, session: Uuid) -> Result<Option<ReplayTarget>> {
-    Ok(pool
-        .transaction::<_, TransactionError, _>(None, async |tx| {
-            match tx
-                .query_opt(
-                    "SELECT machine_id, project_id FROM sessions WHERE id = $1 FOR SHARE",
-                    &[&session],
-                )
-                .await?
-            {
-                Some(row) => Ok(Some(ReplayTarget {
-                    id: session,
-                    machine_id: row.try_get(0)?,
-                    project_id: row.try_get(1)?,
-                })),
-                None => Ok(None),
-            }
-        })
-        .await?)
 }
 
 impl Core {
@@ -685,6 +684,19 @@ impl Core {
         generation: i64,
         identity: &SpoolIdentity,
     ) -> Result<bool> {
+        self.settle_receipt_in_pass(hub, path, id, (receipt_id, generation), identity, None)
+            .await
+    }
+
+    async fn settle_receipt_in_pass(
+        &self,
+        hub: &Hub,
+        path: &Path,
+        id: &str,
+        (receipt_id, generation): (&str, i64),
+        identity: &SpoolIdentity,
+        attempt: Option<&periodic::PeriodicAttempt>,
+    ) -> Result<bool> {
         let (Ok(receipt_id), Ok(generation)) =
             (Uuid::try_parse(receipt_id), i32::try_from(generation))
         else {
@@ -697,30 +709,23 @@ impl Core {
         else {
             return Ok(false);
         };
-        let carriers = match self
-            .receipts
-            .acknowledge(hub.id, receipt_id, generation, id)
-            .await
-        {
-            ReceiptAckOutcome::Committed {
-                carrying_envelope_ids,
-            } => Some(carrying_envelope_ids),
-            ReceiptAckOutcome::Stale | ReceiptAckOutcome::Absent => {
-                tracing::info!(target: "gobby.hooks", "hub hook drain consumed stale receipt {id}");
-                Some(Vec::new())
-            }
-            ReceiptAckOutcome::Unknown | ReceiptAckOutcome::Refused | ReceiptAckOutcome::Failed => {
-                None
-            }
-        };
-        let marked = match carriers {
-            Some(carriers) => self
-                .mark_acknowledged(&carriers, id)
-                .await
-                .fatal()
-                .map(|()| true),
-            None => Ok(false),
-        };
+        let marked = async {
+            self.check_periodic(attempt)?;
+            let carriers = match self.receipts.acknowledge(hub.id, receipt_id, generation, id).await {
+                ReceiptAckOutcome::Committed { carrying_envelope_ids } => carrying_envelope_ids,
+                ReceiptAckOutcome::Stale | ReceiptAckOutcome::Absent => {
+                    tracing::info!(target: "gobby.hooks", "hub hook drain consumed stale receipt {id}");
+                    Vec::new()
+                }
+                ReceiptAckOutcome::Unknown | ReceiptAckOutcome::Refused | ReceiptAckOutcome::Failed => {
+                    return Ok(false);
+                }
+            };
+            self.check_periodic(attempt)?;
+            self.mark_acknowledged(&carriers, id).await.fatal()?;
+            self.check_periodic(attempt)?;
+            Ok(true)
+        }.await;
         let consume = matches!(marked, Ok(true));
         // The claim's file work stays off the async threads. Dropping it restores the
         // receipt in place.
@@ -754,6 +759,7 @@ impl NativeRecoveryStep for HubInboxDrain {
     ) -> BoxFut<'a, Result<StepOutput, HookError>> {
         Box::pin(async move {
             // The driver runs this step only for the slot's owner, so this is the arm.
+            *barrier::locked(&self.core.periodic) = periodic::PeriodicState::default();
             self.core.armed.store(true, Ordering::Release);
             self.barrier(
                 input.restart_horizon_ms,

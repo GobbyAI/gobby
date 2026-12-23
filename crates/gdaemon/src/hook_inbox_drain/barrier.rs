@@ -10,8 +10,14 @@
 //! Python lets propagate, fails the barrier too (T-4). `stop` refuses new passes and ends the
 //! owned ones.
 
-use super::{Core, HubInboxDrain, SESSION_HEADER, header, nonempty, ordinary};
-use gobby_core::{family::lifecycle::HookError, recovery_step::DrainFields};
+use super::{
+    Core, DrainWindow, HubInboxDrain, SESSION_HEADER, header, nonempty, ordinary,
+    periodic::trace_pass,
+};
+use crate::hook_spool::require_drain_provider;
+use gobby_core::{
+    family::lifecycle::HookError, postgres_pool::FenceCapture, recovery_step::DrainFields,
+};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeSet,
@@ -125,17 +131,33 @@ impl Core {
         horizon_ms: i64,
         own: Arc<AtomicU64>,
     ) -> Result<oneshot::Receiver<Result<(), HookError>>, HookError> {
+        let core = self.clone();
+        self.spawn_work(guard, async move {
+            trace_pass(
+                "recovery",
+                core.pass(DrainWindow::Recovery(horizon_ms), &own),
+            )
+            .await
+        })
+    }
+
+    pub(super) fn spawn_work(
+        &self,
+        guard: OwnedMutexGuard<()>,
+        work: impl Future<Output = Result<(), HookError>> + Send + 'static,
+    ) -> Result<oneshot::Receiver<Result<(), HookError>>, HookError> {
         let mut passes = locked(&self.passes);
         if passes.stopping {
             return Err(ordinary("the drain is stopping"));
         }
         passes.tasks.retain(|task| !task.is_finished());
         let (sender, receiver) = oneshot::channel();
-        let core = self.clone();
-        passes.tasks.push(tokio::spawn(async move {
-            let _guard = guard;
-            let _ = sender.send(core.pass(horizon_ms, &own).await);
-        }));
+        passes
+            .tasks
+            .push(tokio::spawn(FenceCapture::carry(async move {
+                let _guard = guard;
+                let _ = sender.send(work.await);
+            })));
         Ok(receiver)
     }
 }
@@ -146,6 +168,7 @@ impl HubInboxDrain {
     /// drain lock the pass changes nothing and only reports what remains. The pass is the
     /// drain's own: dropping this call does not end it, and a stopping drain refuses it.
     pub async fn drain_once(&self, restart_horizon_ms: i64) -> Result<DrainFields, HookError> {
+        require_drain_provider().map_err(ordinary)?;
         let guard = self.core.pass.clone().lock_owned().await;
         let own = Arc::new(AtomicU64::new(0));
         let done = self
@@ -168,6 +191,7 @@ impl HubInboxDrain {
         hard: Duration,
         poll: Duration,
     ) -> Result<DrainFields, HookError> {
+        require_drain_provider().map_err(ordinary)?;
         let core = &self.core;
         let registered = core.register(budget, hard);
         let budget = &*registered.budget;
@@ -206,16 +230,22 @@ impl HubInboxDrain {
     /// means every pass task ended; a blocking file step or a dispatcher lease a pass started
     /// may still be finishing. A pass that has not ended is reported, never claimed.
     pub async fn stop(&self, timeout: Duration) -> Result<(), HookError> {
-        {
+        let tasks = {
             let mut passes = locked(&self.core.passes);
             passes.stopping = true;
-            passes.tasks.retain(|task| !task.is_finished());
-            for task in &passes.tasks {
-                task.abort();
-            }
+            std::mem::take(&mut passes.tasks)
+        };
+        for task in &tasks {
+            task.abort();
         }
-        match tokio::time::timeout(timeout, self.core.pass.lock()).await {
-            Ok(_ended) => Ok(()),
+        let quiesce = async {
+            for task in tasks {
+                let _ = task.await;
+            }
+            let _pass = self.core.pass.lock().await;
+        };
+        match tokio::time::timeout(timeout, quiesce).await {
+            Ok(()) => Ok(()),
             Err(_) => Err(ordinary(format!(
                 "a hub inbox pass did not end within {timeout:?}"
             ))),
@@ -268,11 +298,11 @@ pub(super) fn identities(
     );
 }
 
-fn ended(_: oneshot::error::RecvError) -> HookError {
+pub(super) fn ended(_: oneshot::error::RecvError) -> HookError {
     ordinary("the pass ended without an answer")
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

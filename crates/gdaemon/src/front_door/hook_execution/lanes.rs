@@ -70,6 +70,8 @@ mod hold_open;
 mod inline_mcp;
 mod observation;
 mod preparation;
+#[cfg(test)]
+pub(crate) use preparation::tests::handles as fixture_lane_handles;
 mod project_reads;
 mod prompt;
 mod queued_calls;
@@ -108,6 +110,8 @@ pub use worktree::WorktreeLane;
 /// once into [`Lanes::build`]. Each comes from serve's own handles; none is re-read from disk.
 #[derive(Clone)]
 pub struct LaneHandles {
+    /// The published native transcript attachment reader when communications owns it.
+    pub comms_mirror_read: Option<Arc<dyn gobby_core::comms_mirror_read::CommsMirrorRead>>,
     /// The serve pool.
     pub pool: Arc<Pool>,
     /// The Gobby home.
@@ -262,6 +266,9 @@ pub trait Interactions: Send + Sync {
         session: Uuid,
         source: &'a str,
         interaction: Interaction<'a>,
+        authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+        deadline: tokio::time::Instant,
+        write_timeout: std::time::Duration,
     ) -> BoxFut<'a, anyhow::Result<Value>>;
     fn terminal_question<'a>(
         &'a self,
@@ -293,6 +300,14 @@ pub trait CompactionDelivery: Send + Sync {
 /// caller logs it and the hook goes on (_agent.py:210-216).
 pub trait SummaryScheduler: Send + Sync {
     fn schedule(&self, target: CompactionTarget) -> Result<(), HandlerError>;
+
+    fn generate_owned(&self, _target: CompactionTarget) -> BoxFut<'_, Result<(), HandlerError>> {
+        Box::pin(async {
+            Err(HandlerError::SeamUnavailable {
+                message: "The owned summary service is not bound".into(),
+            })
+        })
+    }
 }
 
 /// Loads the help routing for one delivery. A failed read answers routing that leaves every
@@ -309,6 +324,8 @@ pub struct HoldInput<'a> {
     pub source: &'a str,
     pub payload: &'a Value,
     pub result: &'a Map<String, Value>,
+    pub authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+    pub write_timeout: std::time::Duration,
     pub translate: &'a (dyn Fn(HookResponse) -> Map<String, Value> + Sync),
 }
 

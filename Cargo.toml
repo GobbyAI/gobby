@@ -34,6 +34,9 @@ opt-level = "z"
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.dev.package."*"]
+debug = "none"
+
 # Every gterm host start hashes its own binary to pin it; unoptimized SHA-256
 # over a debug gterm adds seconds to each host integration test.
 [profile.dev.package.sha2]

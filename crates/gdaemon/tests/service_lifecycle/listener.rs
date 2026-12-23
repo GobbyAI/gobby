@@ -3,12 +3,15 @@
 //! opening its generation, and a stop does not replace the worker.
 
 use std::process::Command;
+use std::time::Instant;
 
-use serde_json::json;
+use gobby_test_support::full_daemon::{FullDaemon, pid_alive};
+use gobby_test_support::http_sender::{SendError, post_json};
+use serde_json::{Value, json};
 
 use super::{
-    BOOTS, Case, WAIT, admission_state, boots, gated, home_of, json_lines, op_records, post, start,
-    test_hub, wait_open, wait_until,
+    BOOTS, Case, WAIT, admission, admission_state, boots, gated, home_of, json_lines, op_records,
+    post, start, test_hub, wait_open, wait_until,
 };
 
 const DROP_LISTENER: &str = "service-drop-listener";
@@ -34,6 +37,38 @@ fn answered_reload(
     (0..=RELOAD_TIMEOUT_RETRIES).find_map(|_| reload(daemon))
 }
 
+/// The same first-generation requests, with bounded diagnostics for each result.
+fn first_reload_status(daemon: &FullDaemon) -> Option<u16> {
+    let url = format!("{}{RELOAD}", daemon.front_door());
+    let body_read_prefix = format!("{url}: reading the body: ");
+    (0..=RELOAD_TIMEOUT_RETRIES).find_map(|attempt| {
+        let started = Instant::now();
+        let reply = post_json(&url, Some(daemon.operator_key()), &json!({}));
+        let outcome = match &reply {
+            Ok(_) => "response",
+            Err(SendError::Transport(detail)) if detail.starts_with(&body_read_prefix) => {
+                "body-read-error"
+            }
+            Err(SendError::Transport(detail))
+                if detail.contains("timed out") || detail.contains("timeout") =>
+            {
+                "send-timeout"
+            }
+            Err(SendError::Transport(_)) => "send-error",
+            Err(SendError::Response(_)) => "body-decode-error",
+            Err(SendError::Case(_)) => "request-encode-error",
+            Err(SendError::MissingCredential(_)) => "missing-credential",
+        };
+        let status = reply.ok().map(|(status, _)| status);
+        eprintln!(
+            "listener reload attempt {}: {outcome}, status {status:?}, elapsed {:?}",
+            attempt + 1,
+            started.elapsed()
+        );
+        status
+    })
+}
+
 /// The pid of the first worker the supervisor spawned.
 fn first_worker_pid(home: &std::path::Path) -> serde_json::Value {
     json_lines(home, BOOTS)
@@ -48,15 +83,43 @@ fn first_worker_pid(home: &std::path::Path) -> serde_json::Value {
 #[test]
 fn a_lost_listener_replaces_the_worker_and_writes_resume_after_the_new_open() {
     let Some(_url) = test_hub() else { return };
-    let daemon = start(Case {
+    let mut daemon = start(Case {
         directives: json!({"drop_listener": true}),
         ..Case::default()
     });
     let home = home_of(&daemon);
     assert!(wait_open(&daemon), "the first generation opened");
-    let before = answered_reload(&daemon);
+    let before = first_reload_status(&daemon);
+    if before != Some(200) {
+        let retention = if daemon.retain_run_root() {
+            format!("retained artifacts {}", daemon.home().display())
+        } else {
+            "artifact retention unavailable".to_owned()
+        };
+        let snapshot = admission(&daemon).unwrap_or(Value::Null);
+        let state = match snapshot["state"].as_str() {
+            Some("open") => "open",
+            Some("pending") => "pending",
+            Some(_) => "other",
+            None => "unavailable",
+        };
+        let pid = first_worker_pid(&home);
+        let bound = op_records(&home, "start_http_serve")
+            .iter()
+            .any(|record| record["pid"] == pid && record["result"]["result"]["bound"] == true);
+        eprintln!(
+            "listener reload fixture: admission {state}, generation {:?}, boots {}, first listener \
+             bound {bound}, first worker live {:?}, daemon live {}, {retention}",
+            snapshot["generation"].as_u64(),
+            boots(&home),
+            pid.as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .map(pid_alive),
+            pid_alive(daemon.daemon_pid())
+        );
+    }
     assert_eq!(
-        before.as_ref().map(|(status, _)| *status),
+        before,
         Some(200),
         "a write is served while the first generation is open: {before:?}"
     );

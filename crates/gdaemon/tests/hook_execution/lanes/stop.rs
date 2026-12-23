@@ -43,6 +43,7 @@ const SWEEP_FAILED: &str = "Pending delivery-receipt sweep failed";
 fn handles(hub: &Hub, drain: Option<Arc<HubInboxDrain>>) -> Result<LaneHandles> {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Ok(LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
         user_home: hub.home.clone(),

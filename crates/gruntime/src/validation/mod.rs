@@ -152,7 +152,8 @@ impl Spec {
 }
 
 /// A key's spec and decoded placeholders.
-pub(crate) type Resolved = (&'static Spec, HashMap<&'static str, String>);
+pub(crate) type Resolved = BorrowedResolved<'static>;
+type BorrowedResolved<'a> = (&'a Spec, HashMap<&'a str, String>);
 
 impl Carrier {
     fn load(source: &str) -> Result<Self, SchemaError> {
@@ -243,10 +244,7 @@ impl Carrier {
     }
 
     /// `ConfigRegistry.resolve`: the exact spec, else the one pattern that matches.
-    pub(crate) fn resolve<'a>(
-        &'a self,
-        key: &str,
-    ) -> Result<(&'a Spec, HashMap<&'a str, String>), ValueError> {
+    pub(crate) fn resolve<'a>(&'a self, key: &str) -> Result<BorrowedResolved<'a>, ValueError> {
         if let Some(&index) = self.exact.get(key) {
             return Ok((&self.specs[index], HashMap::new()));
         }
@@ -305,8 +303,11 @@ pub enum ValueError {
 /// `ConfigMutations._validate_value(spec, key, value)`: the value to store for `key`,
 /// or the refusal with Python's message (`_validation_detail` form for pydantic errors).
 pub fn validate_value(key: &str, value: &Json) -> Result<Json, ValueError> {
-    let carrier = carrier();
-    let (spec, matched) = carrier.resolve(key)?;
+    validate_value_in(carrier(), key, value)
+}
+
+fn validate_value_in(registry: &Carrier, key: &str, value: &Json) -> Result<Json, ValueError> {
+    let (spec, matched) = registry.resolve(key)?;
     let schema = spec.schema_for(key, &matched)?;
     if !finite(value) {
         return Err(ValueError::NonFinite(key.to_string()));

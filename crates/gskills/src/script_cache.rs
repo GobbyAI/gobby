@@ -94,6 +94,10 @@ fn root_lock_site(root: &Path) -> io::Result<LockSite> {
 
 /// A `.{target}.lock` sidecar at `<cache>/<child>/`, the path `exclusive_export_file_lock`
 /// and the Python writer use for the same target.
+#[cfg_attr(
+    not(unix),
+    expect(dead_code, reason = "only Unix opens the validated lock site")
+)]
 struct LockSite {
     cache: PathBuf,
     child: String,

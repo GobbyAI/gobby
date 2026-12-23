@@ -141,7 +141,7 @@ pub async fn run(
         "purge" => purge(rest, client).await,
         "rebind" => rebind(rest, cwd, gobby_home, client).await,
         "repair" => repair(rest, cwd, gobby_home, client).await,
-        option if option.starts_with('-') => {
+        option if option.starts_with('-') && option != "-" => {
             let name = if option.starts_with("--") {
                 option.split_once('=').map_or(option, |(name, _)| name)
             } else {

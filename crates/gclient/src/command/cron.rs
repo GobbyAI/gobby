@@ -89,7 +89,7 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
                 .unwrap_or_else(OperatorOutput::from_error),
             Err(output) => output,
         },
-        option if option.starts_with('-') => match split_option(option) {
+        option if option.starts_with('-') && option != "-" => match split_option(option) {
             ("--help", Some(_)) => {
                 refused("Error: Option '--help' does not take a value.\n".into())
             }

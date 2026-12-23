@@ -13,23 +13,41 @@
 //! without its turn write.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::Utc;
 use gobby_agents::turn::{TurnEvidence, TurnReducer, WaitKind, WaitResolution};
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, LockTarget, Pool, TransactionError};
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
+use tokio::time::{Instant, timeout_at};
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
+
+use super::IngressAuthority;
 
 /// Python's `max_retries` for a create that races another create of the same session and kind.
 const CREATE_TRIES: u32 = 3;
 /// Python's back-off unit: the retry after attempt `n` (from 1) waits `n` times this.
 const CREATE_BACKOFF: Duration = Duration::from_millis(50);
+
+pub(super) const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(26);
+
+struct PendingInteractionsLock;
+
+impl LockTarget for PendingInteractionsLock {
+    fn priority(&self) -> i32 {
+        0
+    }
+
+    fn keys(&self) -> Vec<String> {
+        vec!["pending_interactions".to_owned()]
+    }
+}
 
 const SUPERSEDE: &str = "UPDATE pending_interactions SET status = 'expired', \
     decision = 'timeout', resolved_at = CURRENT_TIMESTAMP \
@@ -278,6 +296,7 @@ pub struct PendingInteractionStore {
     live: Mutex<Live>,
     /// Held from before a row statement until its turn write and waiter wake are done.
     gate: tokio::sync::Mutex<()>,
+    withdrawn: AtomicBool,
     #[cfg(test)]
     contenders: std::sync::atomic::AtomicUsize,
 }
@@ -289,6 +308,7 @@ impl PendingInteractionStore {
             turns,
             live: Mutex::new(Live::default()),
             gate: tokio::sync::Mutex::new(()),
+            withdrawn: AtomicBool::new(false),
             #[cfg(test)]
             contenders: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -364,19 +384,81 @@ impl PendingInteractionStore {
     /// (Python's figures). The work runs in its own task, so it completes whatever becomes of
     /// the caller; a [`Held`] the caller never receives forgets its waiter.
     pub async fn create(self: &Arc<Self>, request: NewInteraction<'_>) -> anyhow::Result<Held> {
-        let request = Request::from(request);
-        let store = Arc::clone(self);
-        tokio::spawn(async move { store.create_gated(request).await })
-            .await
-            .map_err(|_| anyhow::anyhow!("pending interaction create stopped"))?
+        self.create_owned(
+            request,
+            None,
+            Instant::now() + DEFAULT_WRITE_TIMEOUT,
+            DEFAULT_WRITE_TIMEOUT,
+        )
+        .await
     }
 
-    async fn create_gated(self: Arc<Self>, request: Request) -> anyhow::Result<Held> {
+    pub(super) async fn create_admitted(
+        self: &Arc<Self>,
+        request: NewInteraction<'_>,
+        authority: IngressAuthority,
+        deadline: Instant,
+        write_timeout: Duration,
+    ) -> anyhow::Result<Held> {
+        self.create_owned(request, Some(authority), deadline, write_timeout)
+            .await
+    }
+
+    pub(super) fn available(&self) -> bool {
+        !self.withdrawn.load(Ordering::Acquire)
+    }
+
+    async fn create_owned(
+        self: &Arc<Self>,
+        request: NewInteraction<'_>,
+        authority: Option<IngressAuthority>,
+        deadline: Instant,
+        write_timeout: Duration,
+    ) -> anyhow::Result<Held> {
+        let request = Request::from(request);
+        let store = Arc::clone(self);
+        let captured_fence = match &authority {
+            Some(IngressAuthority::Native(capture)) => Some(capture.clone()),
+            Some(IngressAuthority::Worker(_)) | None => FenceCapture::current(),
+        };
+        let work = async move {
+            store
+                .create_gated(request, authority, deadline, write_timeout)
+                .await
+        };
+        tokio::spawn(async move {
+            match captured_fence {
+                Some(capture) => capture.scope(work).await,
+                None => work.await,
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("pending interaction create stopped"))?
+    }
+
+    async fn create_gated(
+        self: Arc<Self>,
+        request: Request,
+        authority: Option<IngressAuthority>,
+        deadline: Instant,
+        write_timeout: Duration,
+    ) -> anyhow::Result<Held> {
         let id = Uuid::new_v4();
         let timeout_seconds =
             i32::try_from(request.timeout_seconds).context("interaction timeout out of range")?;
-        let _gate = self.enter_gate().await;
-        // Registered before the row exists, so no answer can precede its waiter.
+        let _gate = timeout_at(deadline, self.enter_gate()).await?;
+        anyhow::ensure!(self.available(), "pending interaction store withdrawn");
+        let superseded = self
+            .insert(
+                id,
+                &request,
+                timeout_seconds,
+                authority.as_ref(),
+                deadline,
+                write_timeout,
+            )
+            .await?;
+        // The gate keeps a concurrent settlement from preceding this waiter.
         let (wake, answer) = oneshot::channel();
         self.live().waiters.insert(
             id,
@@ -385,13 +467,6 @@ impl PendingInteractionStore {
                 answer: Some(answer),
             },
         );
-        let superseded = match self.insert(id, &request, timeout_seconds).await {
-            Ok(superseded) => superseded,
-            Err(error) => {
-                self.live().waiters.remove(&id);
-                return Err(error);
-            }
-        };
         for (previous, session_id, provider) in superseded {
             self.resolve_turn(session_id, previous, &provider, WaitResolution::Abandoned)
                 .await;
@@ -441,45 +516,91 @@ impl PendingInteractionStore {
         id: Uuid,
         request: &Request,
         timeout_seconds: i32,
+        authority: Option<&IngressAuthority>,
+        deadline: Instant,
+        write_timeout: Duration,
     ) -> anyhow::Result<Vec<(Uuid, Uuid, String)>> {
+        let worker = match authority {
+            Some(IngressAuthority::Worker(worker)) => Some(worker),
+            Some(IngressAuthority::Native(capture)) => {
+                anyhow::ensure!(
+                    capture.is_armed_for(&self.pool),
+                    "pending interaction lease unavailable"
+                );
+                None
+            }
+            None => None,
+        };
         let mut attempt = 1;
         loop {
             let outcome = self
                 .pool
-                .transaction(None, async |txn| {
-                    let superseded = txn
-                        .query(SUPERSEDE, &[&request.session_id, &request.kind])
-                        .await?
-                        .iter()
-                        .map(
-                            |row| -> Result<(Uuid, Uuid, String), tokio_postgres::Error> {
-                                Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
-                            },
+                .transaction_finalizing_until(
+                    deadline,
+                    write_timeout,
+                    Some(&PendingInteractionsLock),
+                    authority.is_some(),
+                    async |txn| {
+                        require_worker(worker)?;
+                        let superseded = txn
+                            .query(SUPERSEDE, &[&request.session_id, &request.kind])
+                            .await?
+                            .iter()
+                            .map(
+                                |row| -> Result<(Uuid, Uuid, String), tokio_postgres::Error> {
+                                    Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
+                                },
+                            )
+                            .collect::<Result<Vec<_>, _>>()?;
+                        require_worker(worker)?;
+                        txn.execute(
+                            INSERT,
+                            &[
+                                &id,
+                                &request.session_id,
+                                &request.kind,
+                                &request.provider,
+                                &request.tool_name,
+                                &request.payload,
+                                &timeout_seconds,
+                            ],
                         )
-                        .collect::<Result<Vec<_>, _>>()?;
-                    txn.execute(
-                        INSERT,
-                        &[
-                            &id,
-                            &request.session_id,
-                            &request.kind,
-                            &request.provider,
-                            &request.tool_name,
-                            &request.payload,
-                            &timeout_seconds,
-                        ],
-                    )
-                    .await?;
-                    Ok::<_, TransactionError>(superseded)
-                })
+                        .await?;
+                        let permit = match worker {
+                            Some(worker) => {
+                                Some(worker.finalize_interaction(deadline).await.context(
+                                    "pending interaction worker finalization unavailable",
+                                )?)
+                            }
+                            None => None,
+                        };
+                        Ok::<_, anyhow::Error>((superseded, permit))
+                    },
+                )
                 .await;
             match outcome {
-                Ok(superseded) => return Ok(superseded),
-                Err(error) if unique_violation(&error) && attempt < CREATE_TRIES => {
-                    tokio::time::sleep(CREATE_BACKOFF * attempt).await;
+                Ok((superseded, _permit)) => return Ok(superseded),
+                Err(error)
+                    if error
+                        .downcast_ref::<TransactionError>()
+                        .is_some_and(unique_violation)
+                        && attempt < CREATE_TRIES =>
+                {
+                    timeout_at(deadline, tokio::time::sleep(CREATE_BACKOFF * attempt)).await?;
                     attempt += 1;
                 }
-                Err(error) => return Err(error).context("pending interaction insert failed"),
+                Err(error) => {
+                    if matches!(
+                        error.downcast_ref(),
+                        Some(
+                            TransactionError::IndeterminateCommit(_)
+                                | TransactionError::IndeterminateCommitTimeout
+                        )
+                    ) {
+                        self.withdrawn.store(true, Ordering::Release);
+                    }
+                    return Err(error).context("pending interaction insert failed");
+                }
             }
         }
     }
@@ -688,10 +809,25 @@ impl PendingInteractionStore {
     /// then wakes every in-memory waiter with `{"decision": "timeout"}`, stops every timeout
     /// task, and answers the rows it expired.
     pub async fn expire_all_pending(&self) -> anyhow::Result<Vec<PendingContext>> {
-        let _gate = self.enter_gate().await;
+        self.expire_all_pending_within(DEFAULT_WRITE_TIMEOUT).await
+    }
+
+    pub(super) async fn expire_all_pending_within(
+        &self,
+        write_timeout: Duration,
+    ) -> anyhow::Result<Vec<PendingContext>> {
+        let deadline = Instant::now() + write_timeout;
+        let _gate = timeout_at(deadline, self.enter_gate()).await?;
+        anyhow::ensure!(self.available(), "pending interaction store withdrawn");
         let rows = self
             .pool
-            .transaction(None, async |txn| txn.query(EXPIRE_ALL, &[]).await)
+            .transaction_finalizing_until(
+                deadline,
+                write_timeout,
+                Some(&PendingInteractionsLock),
+                false,
+                async |txn| Ok(txn.query(EXPIRE_ALL, &[]).await?),
+            )
             .await
             .context("pending interaction startup expiry failed")?;
         let expired = rows
@@ -725,4 +861,14 @@ impl PendingInteractionStore {
     pub fn cleanup(&self) {
         self.live().settle_all(&deny("daemon_shutdown"));
     }
+}
+
+fn require_worker(
+    worker: Option<&crate::front_door::worker_admission::LegFence>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        worker.is_none_or(|worker| worker.allows_interaction()),
+        "pending interaction worker unavailable"
+    );
+    Ok(())
 }

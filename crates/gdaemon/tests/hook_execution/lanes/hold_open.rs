@@ -52,6 +52,7 @@ fn handles(
     let (_publisher, config) = config_channel(config);
     let broker = BroadcastBroker::default();
     Ok(LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
         user_home: hub.home.clone(),
@@ -205,6 +206,8 @@ fn hold_with(
         source: call.source,
         payload: &call.payload,
         result: &call.result,
+        authority: None,
+        write_timeout: std::time::Duration::from_secs(26),
         translate: &translate,
     }));
     Ok(held.map(|held| held.map(Value::Object)))
@@ -411,6 +414,9 @@ impl Interactions for Scripted {
         session: Uuid,
         source: &'a str,
         interaction: Interaction<'a>,
+        _: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+        _: tokio::time::Instant,
+        _: std::time::Duration,
     ) -> BoxFut<'a, Result<Value>> {
         self.record(match interaction {
             Interaction::Tool { name, arguments } => {

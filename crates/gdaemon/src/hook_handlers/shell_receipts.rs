@@ -9,7 +9,7 @@ use std::{
 use gobby_core::{
     deployment::resolve_links,
     hook_ledger::EpochScope,
-    postgres_pool::{Pool, Transaction},
+    postgres_pool::{LockTarget, Pool, Transaction, TransactionError},
     process_identity::{process_birth_identity, process_matches_record},
 };
 use gobby_sessions::hook_rows::HookMutationScope;
@@ -21,6 +21,8 @@ use gobby_workflows::{
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::hook_edit_owners::pause;
 use crate::{
     front_door::{
         hook_execution::UnboundCheckoutBackend,
@@ -28,6 +30,7 @@ use crate::{
             GitOperationOwnership, GitOperationScope, HubGitOperationHost,
         },
     },
+    hook_edit_owners::ClaimSpent,
     hook_fact_reads::HookFactReads,
 };
 
@@ -59,6 +62,10 @@ pub struct ShellEdits<'a> {
     pub paths: &'a BTreeSet<String>,
     pub task_started_at: Option<f64>,
     pub edited_at: f64,
+    pub cutoff: Option<Instant>,
+    /// False for the rerun of a settlement whose claim budget ran out: the ledger then records
+    /// the edits unclaimed, with no task row read.
+    pub claim: bool,
 }
 
 /// Access the existing task edit ledger inside the shell receipt transaction.
@@ -89,6 +96,7 @@ pub struct ShellReceiptOwner<L> {
     ledger: L,
     scope: HookMutationScope,
     local_machine: Uuid,
+    cutoff: Option<Instant>,
 }
 
 impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
@@ -98,7 +106,17 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             ledger,
             scope,
             local_machine,
+            cutoff: None,
         }
+    }
+
+    pub(crate) fn with_cutoff(mut self, cutoff: Option<Instant>) -> Self {
+        self.cutoff = cutoff;
+        self
+    }
+
+    pub(crate) fn cutoff(&self, delivery_deadline: Instant) -> Instant {
+        self.cutoff.unwrap_or(delivery_deadline)
     }
 
     fn store(&self, session: Uuid) -> Option<store::Store<'_>> {
@@ -147,10 +165,20 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         }
     }
 
+    #[cfg(test)]
     pub async fn receipt_job_tree(
         &self,
         event: &HookEvent,
         session: &Uuid,
+    ) -> anyhow::Result<Option<JobTree>> {
+        self.receipt_job_tree_until(event, session, None).await
+    }
+
+    pub(crate) async fn receipt_job_tree_until(
+        &self,
+        event: &HookEvent,
+        session: &Uuid,
+        cutoff: Option<Instant>,
     ) -> anyhow::Result<Option<JobTree>> {
         let (Some(store), Some(output)) = (
             self.store(*session),
@@ -158,7 +186,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         ) else {
             return Ok(None);
         };
-        let terminal = store.read().await?.terminal;
+        let terminal = store.read_until(cutoff).await?.terminal;
         Ok(tokio::task::spawn_blocking(move || {
             let pid = terminal_pid(&terminal)?;
             let owner = process_birth_identity(pid)?;
@@ -179,17 +207,31 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         .await?)
     }
 
+    #[cfg(test)]
     pub async fn record_worktree_shell_writes(
         &self,
         event: &HookEvent,
         session: &Uuid,
         job_tree: Option<&JobTree>,
     ) -> anyhow::Result<()> {
+        self.record_worktree_shell_writes_until(event, session, job_tree, None)
+            .await
+    }
+
+    pub(crate) async fn record_worktree_shell_writes_until(
+        &self,
+        event: &HookEvent,
+        session: &Uuid,
+        job_tree: Option<&JobTree>,
+        cutoff: Option<Instant>,
+    ) -> anyhow::Result<()> {
         let (Some(store), Some(call_id)) = (self.store(*session), event_call_id(event)) else {
             return Ok(());
         };
-        let state = store.read().await?;
+        let state = store.read_until(cutoff).await?;
         let root = store::Store::current_root(&state, call_id);
+        // Read before the scan, so a rerun never settles a receipt registered after it.
+        let registration = store::Store::current_registration(&state, call_id);
         let receipt = event_receipt(event);
         let pending = event
             .data
@@ -201,34 +243,53 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             root,
         ) {
             (store::Record::Defer, Some(_)) => {
-                store.defer(call_id, receipt.as_ref(), job_tree).await
-            }
-            (store::Record::Settle, Some(root)) if store.registered(&root).await? => {
-                let after = dirty_digests(root.clone()).await?;
-                let edited_at = event.timestamp.unix_timestamp_nanos() as f64 / 1_000_000_000.0;
                 store
-                    .settle_recorded(
-                        &self.ledger,
-                        &root,
-                        call_id,
-                        after.as_ref(),
-                        store::ShellEditTime {
-                            now: now(),
-                            edited_at,
-                        },
-                        store::Completion::Reported,
-                    )
+                    .defer_until(call_id, receipt.as_ref(), job_tree, cutoff)
                     .await
+            }
+            (store::Record::Settle, Some(root))
+                if store.registered_until(&root, cutoff).await? =>
+            {
+                let after = dirty_digests_until(root.clone(), cutoff).await?;
+                #[cfg(test)]
+                pause::at(pause::Point::Scanned).await;
+                let edited_at = event.timestamp.unix_timestamp_nanos() as f64 / 1_000_000_000.0;
+                let time = store::ShellEditTime {
+                    now: now(),
+                    edited_at,
+                    cutoff,
+                };
+                self.settle(
+                    &store,
+                    &root,
+                    (call_id, registration.as_deref()),
+                    after.as_ref(),
+                    time,
+                    store::Completion::Reported,
+                )
+                .await
             }
             _ => Ok(()),
         }
     }
 
+    #[cfg(test)]
     pub async fn adopt_shell_writes(
         &self,
         event: &HookEvent,
         session: &Uuid,
         job_tree: Option<&JobTree>,
+    ) -> anyhow::Result<()> {
+        self.adopt_shell_writes_until(event, session, job_tree, None)
+            .await
+    }
+
+    pub(crate) async fn adopt_shell_writes_until(
+        &self,
+        event: &HookEvent,
+        session: &Uuid,
+        job_tree: Option<&JobTree>,
+        cutoff: Option<Instant>,
     ) -> anyhow::Result<()> {
         if event
             .data
@@ -247,6 +308,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                 event_receipt(event).as_ref(),
                 job_tree,
                 store::Completion::Reported,
+                cutoff,
             )
             .await
     }
@@ -279,13 +341,16 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         for call_id in &calls.snapshots {
             failed += usize::from(
                 store
-                    .adopt_snapshot(call_id, None, None, store::Completion::JobsStopped)
+                    .adopt_snapshot(call_id, None, None, store::Completion::JobsStopped, None)
                     .await
                     .is_err(),
             );
         }
-        for (call_id, root) in &calls.shell {
-            failed += usize::from(self.settle_shell(store, call_id, root).await.is_err());
+        for (call_id, root, registration) in &calls.shell {
+            let settled = self
+                .settle_shell(store, call_id, root, registration.as_deref())
+                .await;
+            failed += usize::from(settled.is_err());
         }
         for call_id in &calls.git {
             failed += usize::from(self.finish_git(store.session, call_id).await.is_err());
@@ -299,6 +364,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         store: &store::Store<'_>,
         call_id: &str,
         root: &str,
+        registration: Option<&str>,
     ) -> anyhow::Result<()> {
         let started = now();
         // A checkout that is no longer registered is never read; its call still settles.
@@ -307,19 +373,49 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         } else {
             None
         };
-        store
-            .settle_recorded(
-                &self.ledger,
-                root,
-                call_id,
-                after.as_ref(),
-                store::ShellEditTime {
-                    now: started,
-                    edited_at: now(),
-                },
-                store::Completion::JobsStopped,
-            )
-            .await
+        let time = store::ShellEditTime {
+            now: started,
+            edited_at: now(),
+            cutoff: None,
+        };
+        self.settle(
+            store,
+            root,
+            (call_id, registration),
+            after.as_ref(),
+            time,
+            store::Completion::JobsStopped,
+        )
+        .await
+    }
+
+    /// Settles `call`, an id and the registration read before its scan, and once more as a rerun
+    /// of that registration when its claim budget ran out. The first settlement then rolled back,
+    /// so it held and wrote nothing. A receipt registered without a token has no rerun, and its
+    /// edit is lost with the error.
+    async fn settle(
+        &self,
+        store: &store::Store<'_>,
+        root: &str,
+        (call_id, registration): (&str, Option<&str>),
+        after: Option<&store::Digests>,
+        time: store::ShellEditTime,
+        completion: store::Completion,
+    ) -> anyhow::Result<()> {
+        let mut rerun = None;
+        loop {
+            let settled = store
+                .settle_recorded(&self.ledger, root, call_id, after, time, completion, rerun)
+                .await;
+            match (settled, registration) {
+                (Err(error), Some(token)) if rerun.is_none() && error.is::<ClaimSpent>() => {
+                    #[cfg(test)]
+                    pause::at(pause::Point::Rerun).await;
+                    rerun = Some(token);
+                }
+                (settled, _) => return settled,
+            }
+        }
     }
 
     /// The store admits only this machine's sessions, so the checkout reads are local.
@@ -479,6 +575,15 @@ fn checkout_root(path: &Path) -> Option<PathBuf> {
 /// all be read.
 #[cfg(unix)]
 pub(crate) async fn dirty_digests(root: String) -> anyhow::Result<Option<store::Digests>> {
+    dirty_digests_until(root, None).await
+}
+
+#[cfg(unix)]
+async fn dirty_digests_until(
+    root: String,
+    cutoff: Option<Instant>,
+) -> anyhow::Result<Option<store::Digests>> {
+    check_settlement_cutoff(cutoff)?;
     let Ok(checkout) = gobby_core::git_checkout::Checkout::open(Path::new(&root)).await else {
         return Ok(None);
     };
@@ -486,21 +591,36 @@ pub(crate) async fn dirty_digests(root: String) -> anyhow::Result<Option<store::
         return Ok(None);
     };
     Ok(tokio::task::spawn_blocking(move || {
-        let fd = std::os::fd::OwnedFd::from(held.try_clone().ok()?);
-        let digests = paths
-            .into_iter()
-            .map(|path| {
-                let digest = store::held_fingerprint(&fd, &path)?;
-                Some((path, digest))
-            })
-            .collect::<Option<_>>()?;
-        gobby_core::held_directory::still_names(Path::new(&root), &held).then_some(digests)
+        let Ok(fd) = held.try_clone() else {
+            return Ok(None);
+        };
+        let fd = std::os::fd::OwnedFd::from(fd);
+        let mut digests = store::Digests::new();
+        for path in paths {
+            check_settlement_cutoff(cutoff)?;
+            let Some(digest) = store::held_fingerprint(&fd, &path) else {
+                return Ok(None);
+            };
+            digests.insert(path, digest);
+        }
+        Ok::<_, TransactionError>(
+            gobby_core::held_directory::still_names(Path::new(&root), &held).then_some(digests),
+        )
     })
-    .await?)
+    .await??)
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn dirty_digests(_root: String) -> anyhow::Result<Option<store::Digests>> {
+pub(crate) async fn dirty_digests(root: String) -> anyhow::Result<Option<store::Digests>> {
+    dirty_digests_until(root, None).await
+}
+
+#[cfg(not(unix))]
+async fn dirty_digests_until(
+    _root: String,
+    cutoff: Option<Instant>,
+) -> anyhow::Result<Option<store::Digests>> {
+    check_settlement_cutoff(cutoff)?;
     Ok(None)
 }
 
@@ -529,5 +649,82 @@ fn select_checkout<'a>(
         }
         Some(_) => None,
         None => literal_root.or(cwd_root),
+    }
+}
+
+/// File scans keep their existing execution context. Do not start another read after expiry.
+pub(crate) fn check_settlement_cutoff(cutoff: Option<Instant>) -> Result<(), TransactionError> {
+    match cutoff {
+        Some(cutoff) if Instant::now() >= cutoff => Err(TransactionError::DeadlinePassed),
+        _ => Ok(()),
+    }
+}
+
+impl store::Store<'_> {
+    async fn transaction_until<T>(
+        &self,
+        cutoff: Option<Instant>,
+        lock: Option<&dyn LockTarget>,
+        work: impl AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        check_settlement_cutoff(cutoff)?;
+        match cutoff {
+            Some(cutoff) => self.pool.transaction_until(cutoff.into(), lock, work).await,
+            None => self.pool.transaction(lock, work).await,
+        }
+    }
+
+    async fn read(&self) -> anyhow::Result<store::ScopedState> {
+        self.read_until(None).await
+    }
+
+    async fn read_until(&self, cutoff: Option<Instant>) -> anyhow::Result<store::ScopedState> {
+        let sql = "SELECT s.terminal_context, v.variables FROM sessions AS s
+             LEFT JOIN session_variables AS v ON v.session_id = s.id
+             WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3";
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [
+            &self.session,
+            &self.scope.machine_id,
+            &self.scope.project_id,
+        ];
+        let row = match cutoff {
+            Some(cutoff) => {
+                self.transaction_until(Some(cutoff), None, async |txn| {
+                    Ok(txn.query_opt(sql, &params).await?)
+                })
+                .await?
+            }
+            None => self.pool.get().await?.query_opt(sql, &params).await?,
+        }
+        .ok_or_else(|| anyhow::anyhow!("Shell receipt session is outside the admitted scope"))?;
+        Ok(store::ScopedState {
+            terminal: row.try_get::<_, Option<Value>>(0)?.unwrap_or_default(),
+            variables: row.try_get::<_, Option<Value>>(1)?.unwrap_or_default(),
+        })
+    }
+
+    async fn registered(&self, root: &str) -> anyhow::Result<bool> {
+        self.registered_until(root, None).await
+    }
+
+    async fn registered_until(&self, root: &str, cutoff: Option<Instant>) -> anyhow::Result<bool> {
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
+            [&self.scope.machine_id, &self.scope.project_id, &root];
+        let row = match cutoff {
+            Some(cutoff) => {
+                self.transaction_until(Some(cutoff), None, async |txn| {
+                    Ok(txn.query_one(HOLD_REGISTRATION, &params).await?)
+                })
+                .await?
+            }
+            None => {
+                self.pool
+                    .get()
+                    .await?
+                    .query_one(HOLD_REGISTRATION, &params)
+                    .await?
+            }
+        };
+        Ok(row.try_get(0)?)
     }
 }

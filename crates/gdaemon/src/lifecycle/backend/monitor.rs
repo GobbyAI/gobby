@@ -3,9 +3,9 @@
 //!
 //! This lives apart from `backend.rs` to keep that file under the 1,000-line ceiling.
 
-use super::BackendSupervisor;
 #[cfg(unix)]
-use super::{SupervisorExit, shutdown_signal};
+use super::shutdown_signal;
+use super::{BackendSupervisor, SupervisorExit};
 use crate::lease::standby::RECOVERY_TIMEOUT;
 #[cfg(unix)]
 use crate::lifecycle::shutdown_intent::ExitReadHold;

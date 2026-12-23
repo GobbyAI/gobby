@@ -11,7 +11,10 @@ use gobby_ingress::handlers::skill_interceptor::{ROUTER, load_catalog};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_templates::bundled_skill_files;
-use gobby_workflows::event::{HookEvent, HookEventType, HookResponse};
+use gobby_workflows::{
+    engine::eval_context::RuleConfig,
+    event::{HookEvent, HookEventType, HookResponse},
+};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -90,6 +93,10 @@ impl Lanes {
         };
         let reads = fact_reads(pool, handles.hub, delivery);
         let git = git_host(pool, &reads, handles.hub, delivery);
+        let cutoff = (event.event_type == HookEventType::AfterTool).then(|| {
+            shell_settlement_cutoff(delivery.deadline, &handles.config.borrow().active_values)
+        });
+        let receipts = receipts.with_cutoff(cutoff);
         let tools = NativeTools {
             pool,
             turns: self.turns(),
@@ -118,6 +125,13 @@ impl Lanes {
 }
 
 /// The delivery's own reads: its session, project and machine, within its deadline.
+fn shell_settlement_cutoff(delivery_deadline: Instant, values: &Map<String, Value>) -> Instant {
+    let reserve = RuleConfig::from_values(values).blocking_call_reserve;
+    delivery_deadline
+        .checked_sub(reserve)
+        .unwrap_or_else(Instant::now)
+}
+
 fn fact_reads(
     pool: &Arc<Pool>,
     hub: Uuid,

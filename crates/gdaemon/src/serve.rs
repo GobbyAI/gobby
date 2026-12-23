@@ -7,8 +7,6 @@ pub use embedding_generation::{ServingConsumer, ServingSource};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
-#[cfg(all(test, unix))]
-use std::time::Duration;
 use std::{net::SocketAddr, path::Path};
 
 use anyhow::{Context, Result};
@@ -281,36 +279,49 @@ async fn serve_with_runtime(
         ws_listener,
     } in listeners
     {
-        let mut state = FrontDoorState {
-            admission: shared.admission.clone(),
-            #[cfg(any(unix, windows))]
-            runtime: shared.runtime.clone(),
-            native: shared.native.clone(),
-            compare_log: shared.compare_log.clone(),
-            ws_listener,
-            session_cookies: shared.session_cookies.clone(),
-            credential_home: shared.credential_home.clone(),
-            agent_authority: shared.agent_authority.clone(),
-            browser_testing: shared.browser_testing.clone(),
-            ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
-        };
-        if let Some(native_ws) = &shared.native_ws {
-            state.native_ws = native_ws.clone();
-        }
-        if let Some(context) = &shared.context {
-            state.context = Arc::clone(context);
-            // CORS is restart-bound, so the door reads it once, from the epoch at its start.
-            let epoch = context.config_epoch();
-            let policy = crate::front_door::cors::CorsPolicy::from_values(&epoch.active_values);
-            state = state.with_cors(policy);
-        }
-        if let Some(form) = shared.start_form {
-            state.client = crate::front_door::proxy::client_for(form);
-        }
+        let state = door_state(&shared, backend, ws_listener, &auth);
         let table = RouteTable::new(shared.families, routes, &state);
         doors.push((listener, FrontDoor::new(state, table)));
     }
     serve_doors(doors, tls, crate::heartbeat::HeartbeatHost::new(), shutdown).await
+}
+
+/// One backend door's state at its start, from what every listener shares.
+fn door_state(
+    shared: &ListenerShared,
+    backend: SocketAddr,
+    ws_listener: bool,
+    auth: &Arc<AuthState>,
+) -> FrontDoorState {
+    let mut state = FrontDoorState {
+        admission: shared.admission.clone(),
+        #[cfg(any(unix, windows))]
+        runtime: shared.runtime.clone(),
+        native: shared.native.clone(),
+        compare_log: shared.compare_log.clone(),
+        ws_listener,
+        session_cookies: shared.session_cookies.clone(),
+        credential_home: shared.credential_home.clone(),
+        agent_authority: shared.agent_authority.clone(),
+        browser_testing: shared.browser_testing.clone(),
+        ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
+    };
+    if let Some(native_ws) = &shared.native_ws {
+        state.native_ws = native_ws.clone();
+    }
+    if let Some(context) = &shared.context {
+        state.context = Arc::clone(context);
+        // CORS and the body drain bound are restart-bound, so the door reads them once,
+        // from the epoch at its start.
+        let epoch = context.config_epoch();
+        let policy = crate::front_door::cors::CorsPolicy::from_values(&epoch.active_values);
+        state.body_drain = drain::body_drain_from_values(&epoch.active_values);
+        state = state.with_cors(policy);
+    }
+    if let Some(form) = shared.start_form {
+        state.client = crate::front_door::proxy::client_for(form);
+    }
+    state
 }
 
 #[cfg(any(unix, windows))]
@@ -318,6 +329,7 @@ mod admin_ports;
 #[cfg(any(unix, windows))]
 mod ai;
 mod doors;
+pub(crate) mod drain;
 #[cfg(any(unix, windows))]
 pub(crate) mod ending;
 mod entry;

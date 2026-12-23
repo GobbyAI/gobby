@@ -1,7 +1,9 @@
 //! Admitted delivery receipt preparation; storage and adapter filtering are owner ports.
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
+use uuid::Uuid;
 
 use super::DispatchError;
 
@@ -34,6 +36,15 @@ pub trait ReceiptPreparation: Send + Sync {
         &'a self,
         request: ReceiptRequest<'a>,
     ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>>;
+
+    /// Prepare a detached receipt while the admitted session still owns its original scope.
+    fn prepare_replay<'a>(
+        &'a self,
+        _request: ReceiptRequest<'a>,
+        _binding: (Uuid, HookMutationScope),
+    ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
+        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    }
 }
 
 /// Dormant binding. The delivery remains usable without a durable receipt.

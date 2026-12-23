@@ -11,6 +11,7 @@ use gobby_core::deployment::resolve_user_path;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::read_isolation_marker;
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::hook_rows::HookMutationScope;
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
@@ -18,6 +19,7 @@ use uuid::Uuid;
 use crate::agent_effects::cargo_target::{build_root, cleanup_checkout_cargo_target_dir};
 use crate::checkout_create_effects::CheckoutCreateEffects;
 use crate::front_door::admission::agent::{ACTIVE_AGENT_RUN_STATUSES, LIVE_SESSION_STATUSES};
+use crate::front_door::hook_execution::replay::{replay_binding, replay_binding_changed};
 use crate::hook_handlers::composer::worktree_ports::WorktreeServices;
 use crate::hook_handlers::worktree::native::{self, Owner, Registry};
 use crate::hook_handlers::worktree::{
@@ -152,6 +154,7 @@ const INSERT_ROW: &str = "INSERT INTO worktrees (id, project_id, machine_id, tas
 enum Adoption {
     Refused(&'static str),
     Failed(TransactionError),
+    BindingChanged,
 }
 
 impl From<TransactionError> for Adoption {
@@ -199,18 +202,64 @@ fn read_record(row: &tokio_postgres::Row) -> Effect<Record> {
 
 /// `delete` (`storage/worktrees.py:512`): every session bound to the row's path loses that
 /// binding, then the row goes.
-async fn delete_row(txn: &Transaction<'_>, hub: Uuid, id: Uuid) -> Result<(), TransactionError> {
+async fn lock_replay_owner(
+    txn: &Transaction<'_>,
+    binding: Option<(Uuid, HookMutationScope)>,
+    hub: Uuid,
+    owner: Option<Owner>,
+) -> Result<Option<Uuid>, Adoption> {
+    let Some((session, scope)) = binding else {
+        return Ok(None);
+    };
+    if scope.machine_id != hub
+        || owner.is_some_and(|owner| {
+            owner.session != Some(session)
+                || owner.machine != hub
+                || owner.project != scope.project_id
+        })
+    {
+        return Err(Adoption::BindingChanged);
+    }
+    let current = txn.query_opt(
+        "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3 FOR NO KEY UPDATE",
+        &[&session, &hub, &scope.project_id],
+    ).await?;
+    current
+        .map(|_| Some(scope.project_id))
+        .ok_or(Adoption::BindingChanged)
+}
+
+fn write_failure(error: Adoption) -> WorktreeFailure {
+    match error {
+        Adoption::Refused(why) => WorktreeFailure(why.into()),
+        Adoption::Failed(error) => unavailable(error),
+        Adoption::BindingChanged => {
+            replay_binding_changed();
+            WorktreeFailure("The replayed session's worktree scope changed".into())
+        }
+    }
+}
+
+async fn delete_row(
+    txn: &Transaction<'_>,
+    hub: Uuid,
+    id: Uuid,
+    project: Option<Uuid>,
+) -> Result<(), TransactionError> {
     txn.execute(
         "UPDATE sessions SET workspace_path = NULL,
                 workspace_generation = workspace_generation + 1, updated_at = NOW()
          WHERE workspace_path = (SELECT worktree_path FROM worktrees
-                                 WHERE id = $1 AND machine_id = $2)",
-        &[&id, &hub],
+                                 WHERE id = $1 AND machine_id = $2
+                                   AND ($3::uuid IS NULL OR project_id = $3))
+           AND ($3::uuid IS NULL OR (project_id = $3 AND machine_id = $2))",
+        &[&id, &hub, &project],
     )
     .await?;
     txn.execute(
-        "DELETE FROM worktrees WHERE id = $1 AND machine_id = $2",
-        &[&id, &hub],
+        "DELETE FROM worktrees WHERE id = $1 AND machine_id = $2
+           AND ($3::uuid IS NULL OR project_id = $3)",
+        &[&id, &hub, &project],
     )
     .await?;
     Ok(())
@@ -302,9 +351,11 @@ impl Registry for PgWorktreeRegistry {
         }
         let id = Uuid::new_v4();
         let path = text(request.path)?;
+        let binding = replay_binding();
         wait(self.pool.transaction(None, async |txn| {
+            let project = lock_replay_owner(txn, binding, self.hub, Some(owner)).await?;
             if let Some(record) = existing {
-                delete_row(txn, self.hub, record.id).await?;
+                delete_row(txn, self.hub, record.id, project).await?;
             }
             txn.execute(
                 INSERT_ROW,
@@ -318,9 +369,9 @@ impl Registry for PgWorktreeRegistry {
                 ],
             )
             .await?;
-            Ok::<_, TransactionError>(id)
+            Ok::<_, Adoption>(id)
         }))
-        .map_err(unavailable)
+        .map_err(write_failure)
     }
 
     /// One transaction: no row of another machine at the path, none of this machine, and no
@@ -334,7 +385,9 @@ impl Registry for PgWorktreeRegistry {
         }
         let id = Uuid::new_v4();
         let path = text(request.path)?;
+        let binding = replay_binding();
         let adopted = wait(self.pool.transaction(None, async |txn| {
+            lock_replay_owner(txn, binding, self.hub, Some(owner)).await?;
             let foreign: bool = txn
                 .query_one(
                     "SELECT EXISTS (SELECT 1 FROM worktrees
@@ -393,10 +446,7 @@ impl Registry for PgWorktreeRegistry {
                 Err(error) => Err(error.into()),
             }
         }));
-        adopted.map_err(|refusal| match refusal {
-            Adoption::Refused(why) => WorktreeFailure(why.into()),
-            Adoption::Failed(error) => unavailable(error),
-        })
+        adopted.map_err(write_failure)
     }
 }
 
@@ -455,11 +505,16 @@ impl WorktreeServices for PgWorktreeRegistry {
     }
 
     fn delete(&self, id: Uuid) -> BoxFut<'_, Effect<()>> {
+        let binding = replay_binding();
         Box::pin(async move {
             self.pool
-                .transaction(None, async |txn| delete_row(txn, self.hub, id).await)
+                .transaction(None, async |txn| {
+                    let project = lock_replay_owner(txn, binding, self.hub, None).await?;
+                    delete_row(txn, self.hub, id, project).await?;
+                    Ok::<_, Adoption>(())
+                })
                 .await
-                .map_err(unavailable)
+                .map_err(write_failure)
         })
     }
 

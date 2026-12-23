@@ -221,6 +221,7 @@ impl TelegramAdapter {
         secrets: &dyn SecretLookup,
         callback_mode: CallbackMode,
     ) -> Result<(), AdapterError> {
+        let webhook_secret = resolve_webhook_setting(channel.webhook_secret.as_deref(), secrets)?;
         let config = &channel.config_json;
         let token = match config.get("bot_token") {
             Some(Value::String(reference)) if !reference.is_empty() => {
@@ -277,12 +278,6 @@ impl TelegramAdapter {
             }
         }
 
-        let webhook_secret = channel
-            .webhook_secret
-            .as_deref()
-            .filter(|secret| !secret.is_empty())
-            .and_then(|secret| resolve_reference(secret, secrets))
-            .filter(|secret| !secret.is_empty());
         match config.get("webhook_base_url") {
             Some(Value::String(base)) if !base.is_empty() => {
                 let mut payload = json!({
@@ -742,6 +737,24 @@ pub(crate) fn resolve_reference(value: &str, secrets: &dyn SecretLookup) -> Opti
     } else {
         Some(value.to_owned())
     }
+}
+
+fn resolve_webhook_setting(
+    configured: Option<&str>,
+    secrets: &dyn SecretLookup,
+) -> Result<Option<String>, AdapterError> {
+    let Some(configured) = configured else {
+        return Ok(None);
+    };
+    let name = configured
+        .strip_prefix(SECRET_PREFIX)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| config_error("Telegram webhook secret must be a secret-store reference"))?;
+    let secret = secrets
+        .resolve(name)
+        .filter(|secret| !secret.is_empty())
+        .ok_or_else(|| config_error("Could not resolve Telegram webhook secret"))?;
+    Ok(Some(secret))
 }
 
 /// The bot's username and user id from `getMe`'s result.

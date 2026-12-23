@@ -21,6 +21,9 @@ mod daemon_down;
 #[path = "contract/live_decisions.rs"]
 mod live_decisions;
 
+#[path = "contract/stop_timeout.rs"]
+mod stop_timeout;
+
 #[path = "contract/unreadable_body.rs"]
 mod unreadable_body;
 

@@ -654,6 +654,7 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     if let Some(handles) = handles {
         let status = parts.status.unwrap_or_else(|| Arc::clone(&handles.status));
         let handles = LaneHandles {
+            comms_mirror_read: None,
             status,
             config: config.clone(),
             publisher: Arc::new(BroadcastBrokerPublisher::new(parts.broker.clone())),
@@ -808,6 +809,7 @@ impl Delivery {
             key_machine: self.key_machine.clone(),
             agent_run: self.agent_run,
             replayed: false,
+            interaction_authority: None,
             peer: self.peer.clone(),
             scope: self.scope,
             hub: self.hub,

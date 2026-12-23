@@ -4,24 +4,39 @@
 //! on the tree. `gobby.worktrees.removal_lock` takes the same lock on the same path, so a removal
 //! that finds the lock busy keeps its record instead of reading a half-removed tree as dirty.
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
+#[cfg(unix)]
+use anyhow::{Context, bail};
+#[cfg(unix)]
 use gobby_core::durable_file::FileLock;
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 /// Holds one tree's removal lock until dropped. Dropping it, including when its removal is
 /// cancelled, releases the lock.
 #[derive(Debug)]
 pub struct RemovalLock {
+    #[cfg(unix)]
     tree: PathBuf,
     /// The lock file and its held lock; `None` when the tree's parent does not exist, so no
     /// removal can race for the tree.
+    #[cfg(unix)]
     held: Option<(PathBuf, FileLock)>,
+    #[cfg(not(unix))]
+    _unavailable: std::convert::Infallible,
 }
 
 impl RemovalLock {
+    pub(crate) const fn supported() -> bool {
+        cfg!(unix)
+    }
+
     /// Takes the tree's lock, or returns `Ok(None)` when another remover holds it.
+    #[cfg(unix)]
     pub fn acquire(tree: &Path) -> Result<Option<Self>> {
         let parent = tree
             .parent()
@@ -52,8 +67,18 @@ impl RemovalLock {
             held: Some((lock_path, lock)),
         }))
     }
+
+    #[cfg(not(unix))]
+    pub fn acquire(_tree: &Path) -> Result<Option<Self>> {
+        Err(std::io::Error::new(
+            ErrorKind::Unsupported,
+            "Checkout removal locking is unavailable on this platform",
+        )
+        .into())
+    }
 }
 
+#[cfg(unix)]
 impl Drop for RemovalLock {
     fn drop(&mut self) {
         let Some((lock_path, lock)) = self.held.take() else {
@@ -70,6 +95,7 @@ impl Drop for RemovalLock {
 }
 
 /// Opens and locks the lock file, or returns `Ok(None)` when another remover holds it.
+#[cfg(unix)]
 fn lock_current(lock_path: &Path) -> Result<Option<FileLock>> {
     loop {
         let file = OpenOptions::new()
@@ -112,22 +138,11 @@ fn try_lock(file: &File) -> std::io::Result<bool> {
     }
 }
 
-// Advisory locks are taken on POSIX only, where node mode runs.
-#[cfg(not(unix))]
-fn try_lock(_file: &File) -> std::io::Result<bool> {
-    Ok(true)
-}
-
 #[cfg(unix)]
 fn same_file(current: &fs::Metadata, file: &File) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let held = file.metadata().context("stat held removal lock")?;
     Ok((current.dev(), current.ino()) == (held.dev(), held.ino()))
-}
-
-#[cfg(not(unix))]
-fn same_file(_current: &fs::Metadata, _file: &File) -> Result<bool> {
-    Ok(true)
 }
 
 #[cfg(all(test, unix))]
@@ -154,4 +169,25 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn unsupported_lock_provider_leaves_no_lock_file() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let tree = directory.path().join("checkout");
+    std::fs::create_dir(&tree)?;
+    let marker = tree.join("preserve.txt");
+    std::fs::write(&marker, b"preserve the checkout\n")?;
+
+    let error = RemovalLock::acquire(&tree).expect_err("unsupported provider must refuse");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(ErrorKind::Unsupported)
+    );
+    assert!(!directory.path().join(".checkout.removal.lock").exists());
+    assert_eq!(std::fs::read(marker)?, b"preserve the checkout\n");
+    Ok(())
 }

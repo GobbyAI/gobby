@@ -62,7 +62,6 @@ pub(crate) const DROID_HOOK_NAMES: [&str; 9] = [
     "SessionEnd",
 ];
 const GOBBY_OWNED: &str = "--gobby-owned";
-#[cfg(unix)]
 const HOOK_PLACEHOLDER: &str = "__GOBBY_HOOK_COMMAND__";
 
 /// Runs the five repair steps for `provider` in `path`, copying hooks from

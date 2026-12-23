@@ -44,6 +44,7 @@ enum Reply {
     /// A marked archive body under a chosen status.
     Status(u16, Vec<u8>),
     /// A marked 200 that sends half its body and then never finishes.
+    #[cfg(unix)]
     Stalled(Vec<u8>),
     /// A JSON answer from the restore-all route; `marked` adds the batch header.
     Batch(u16, Value, bool),
@@ -57,7 +58,16 @@ impl Reply {
                 let length = body.len();
                 (*status, "application/json", "", body, length)
             }
+            #[cfg(unix)]
             Self::Raced(bytes, _) | Self::Stalled(bytes) => (
+                200,
+                "application/x-ndjson",
+                "x-gobby-transcript-source: archive\r\n",
+                bytes.clone(),
+                bytes.len(),
+            ),
+            #[cfg(not(unix))]
+            Self::Raced(bytes, _) => (
                 200,
                 "application/x-ndjson",
                 "x-gobby-transcript-source: archive\r\n",
@@ -145,6 +155,7 @@ impl RawDaemon {
                     std::fs::write(path, "theirs\n").expect("racing writer");
                 }
                 let wire = reply.wire();
+                #[cfg(unix)]
                 if let Reply::Stalled(bytes) = &reply {
                     let sent = wire.len() - bytes.len() / 2;
                     let _ = stream.write_all(&wire[..sent]).await;

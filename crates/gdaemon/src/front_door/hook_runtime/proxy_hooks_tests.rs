@@ -280,15 +280,18 @@ fn an_unclassifiable_checkout_keeps_bare_git() -> std::io::Result<()> {
         .join("lane");
     fs::create_dir_all(&admin)?;
     let gitdir = format!("gitdir: {}\n", admin.display());
-    let target = root.path().join("gitdir-target");
-    fs::write(&target, &gitdir)?;
-
     let plain = root.path().join("plain");
     fs::create_dir_all(&plain)?;
     fs::write(plain.join(".git"), &gitdir)?;
-    let linked = root.path().join("linked");
-    fs::create_dir_all(&linked)?;
-    std::os::unix::fs::symlink(&target, linked.join(".git"))?;
+    #[cfg(unix)]
+    let linked = {
+        let target = root.path().join("gitdir-target");
+        fs::write(&target, &gitdir)?;
+        let linked = root.path().join("linked");
+        fs::create_dir_all(&linked)?;
+        std::os::unix::fs::symlink(&target, linked.join(".git"))?;
+        linked
+    };
     let oversized = root.path().join("oversized");
     fs::create_dir_all(&oversized)?;
     fs::write(
@@ -300,7 +303,11 @@ fn an_unclassifiable_checkout_keeps_bare_git() -> std::io::Result<()> {
         !is_refused_worktree_git_rewrite(SessionSource::Claude, Some(&plain), "rtk git status"),
         "a plain gitdir file outside .git/worktrees lets the rewrite apply"
     );
-    for cwd in [&linked, &oversized] {
+    for cwd in [
+        #[cfg(unix)]
+        &linked,
+        &oversized,
+    ] {
         assert!(
             is_refused_worktree_git_rewrite(SessionSource::Claude, Some(cwd), "rtk git status"),
             "{cwd:?} cannot be classified, so bare git stays"

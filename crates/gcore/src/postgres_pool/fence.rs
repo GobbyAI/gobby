@@ -64,7 +64,7 @@ pub struct FenceCapture {
 }
 
 impl FenceCapture {
-    pub(crate) fn is_armed_for(&self, pool: &Pool) -> bool {
+    pub fn is_armed_for(&self, pool: &Pool) -> bool {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
     }
 
@@ -77,6 +77,15 @@ impl FenceCapture {
     /// The capture in force on this task, for work it hands to a spawned task.
     pub fn current() -> Option<Self> {
         CAPTURED.try_with(Clone::clone).ok()
+    }
+
+    /// Returns the current task's capture only if it belongs to this exact pool.
+    /// The captured binding and refusal flag are preserved regardless of liveness.
+    pub fn current_for(pool: &Pool) -> Option<Self> {
+        CAPTURED
+            .try_with(|capture| Arc::ptr_eq(&capture.slot, &pool.fence).then(|| capture.clone()))
+            .ok()
+            .flatten()
     }
 
     /// Whether a transaction bound by this capture, or by a clone of it, was refused because its

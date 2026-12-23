@@ -4,9 +4,18 @@ use std::path::{Path, PathBuf};
 
 use gobby_ingress::seams::HandlerError;
 use gobby_workflows::event::{HookDecision, HookEvent, HookResponse};
+use tokio::runtime::{Handle, RuntimeFlavor};
 use uuid::Uuid;
 
 pub mod setup;
+
+/// Keep a blocking mutation with its owning task until the operation returns.
+pub(crate) fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    match Handle::current().runtime_flavor() {
+        RuntimeFlavor::CurrentThread => work(),
+        _ => tokio::task::block_in_place(work),
+    }
+}
 
 /// Scope from verified ingress facts.
 #[derive(Clone, Copy)]
@@ -15,13 +24,13 @@ pub enum HookScope {
     Node,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateProject {
     pub repo: PathBuf,
     pub project_id: Option<Uuid>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedBase {
     pub branch: String,
     pub commit: String,
@@ -36,7 +45,7 @@ pub struct Record {
     pub base_branch: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BranchMode {
     Create,
     Reuse,
@@ -200,6 +209,15 @@ pub trait WorktreePorts: Sync {
         &self,
         request: &RemoveCheckout<'_>,
     ) -> impl Future<Output = Effect<()>> + Send;
+    /// Wait for an in-flight checkout operation before a detached retry inspects its state.
+    fn wait_for_checkout(
+        &self,
+        _project: &CreateProject,
+        _name: &str,
+    ) -> impl Future<Output = Effect<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// Create the checkout, publishing a recovery witness for a keyed delivery.
     fn create_witnessed_checkout(
         &self,
@@ -272,6 +290,12 @@ pub async fn worktree_create_recovering(
             return Ok(HookResponse::default());
         }
     };
+    if recovery.is_some_and(|recovery| recovery.detached_replay) {
+        ports
+            .wait_for_checkout(&project, name)
+            .await
+            .map_err(|WorktreeFailure(message)| HandlerError::Handler { message })?;
+    }
     let base = match ports.select_base(&project).await {
         Ok(base) => base,
         Err(error) => return Ok(block(format!("Cannot create branch '{name}': {error}"))),

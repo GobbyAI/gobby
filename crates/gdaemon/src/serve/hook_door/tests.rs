@@ -1,13 +1,902 @@
-use std::path::Path;
+use std::fs::{self, FileTimes};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
+use anyhow::{Context, Result, ensure};
+use gobby_core::family::lifecycle::SpawnKind;
 use gobby_core::family::{ConfigEpoch, config_channel};
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::hook_ledger::Ledger;
+use gobby_core::periodic::{AttemptContext, NativeOutcome, NativeStop};
+use gobby_core::postgres_pool::{FenceCapture, Pool, PoolSettings, TransactionError};
+use gobby_core::recovery_step::{
+    NativeRecoveryStep, RecoveryRegistry, RecoverySlot, Registration, StepInput, StepOutput,
+    StepTiming,
+};
+use gobby_core::write_fence::WriteFence;
+use gobby_ingress::SessionAdmission;
+use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
+use serde_json::{Value, json};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::*;
+use crate::front_door::hook_execution::replay::InboxReplay;
+use crate::front_door::hook_runtime::hook_extensions::{
+    hook_extensions, hook_extensions_for_backend,
+};
+use crate::front_door::worker_admission::{AdmissionState, AdmissionWriter, admit};
+use crate::hook_handlers::test_support::with_hook_database;
+use crate::hook_inbox_drain::periodic::trace_pass;
+use crate::hook_inbox_drain::{DispatchOutcome, ReplayBinding};
+use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
+use crate::periodic::registry::{BoundStep, Registry};
 
-/// A composed door over a pool that reaches no database.
-async fn served(home: &Path) -> ServedDoor {
+mod replay;
+
+async fn inbox_registration_fixture(
+    inputs: HookExtensionInputs,
+    backend: RouteBackend,
+) -> (
+    ServedDoor,
+    RecoveryRegistry,
+    Option<Arc<HubInboxDrain>>,
+    ContextParts,
+) {
+    let home = inputs.home.clone();
+    let pool = Arc::clone(&inputs.pool);
+    let mut extensions = Extensions::default();
+    let door = hook_extensions_for_backend(inputs, &mut extensions, None, backend).await;
+    let ctx = FamilyContext::unconfigured();
+    let registry = RecoveryRegistry::default();
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut parts = ContextParts {
+        publisher: ctx.publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(pool),
+        config,
+        home,
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    };
+    parts.extensions.insert(registry.clone());
+    let mut lane_drain = None;
+    let served = bind_drain_consumers(&ctx, &mut parts, door, |_, _, drain| {
+        lane_drain = drain;
+    });
+    (served, registry, lane_drain, parts)
+}
+
+#[tokio::test]
+async fn native_hook_door_registers_its_shared_recovery_drain() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (served, registry, lane, parts) =
+        inbox_registration_fixture(test_inputs(home.path()), RouteBackend::Native).await;
+    let registration = registry
+        .freeze()
+        .into_iter()
+        .find(|entry| entry.slot == RecoverySlot::HookInboxDrain)
+        .context("the native hook door must register its recovery drain")?;
+    ensure!(registration.family == "hooks");
+    ensure!(registration.timing == StepTiming::EveryStart);
+    let lane = lane.context("the hook lane must receive the shared native drain")?;
+    let periodic = parts
+        .extensions
+        .get::<HubInboxDrain>()
+        .context("the periodic constructors must receive the shared native drain")?;
+    ensure!(std::ptr::eq(periodic.as_ref(), lane.as_ref()));
+    let recovery: Arc<dyn NativeRecoveryStep> = lane;
+    ensure!(Arc::ptr_eq(&recovery, &registration.step));
+    shutdown(Some(served)).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxy_hook_door_leaves_recovery_inbox_unregistered() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (served, registry, lane, parts) =
+        inbox_registration_fixture(test_inputs(home.path()), RouteBackend::Proxy).await;
+    ensure!(registry.freeze().is_empty());
+    ensure!(lane.is_none());
+    ensure!(parts.extensions.get::<HubInboxDrain>().is_none());
+    shutdown(Some(served)).await;
+    Ok(())
+}
+
+const DRAIN: &str = "hook-inbox-drain";
+const PRUNE: &str = "hook-inbox-prune";
+const QUARANTINE: &str = "hook-quarantine-retention";
+const DEPLOYMENT: &str = "hook-inbox-periodic-fixture";
+const HOUR: Duration = Duration::from_secs(3_600);
+const EXPIRED_MARKER: &str = "expired-inbox-fixture-marker";
+
+struct PeriodicInboxFixture {
+    served: ServedDoor,
+    family: FamilyContext,
+    registry: Registry,
+    recovery: Vec<Registration>,
+    inbox: PathBuf,
+    hub: Uuid,
+}
+
+impl PeriodicInboxFixture {
+    async fn new(home: &Path, pool: Arc<Pool>) -> Result<Self> {
+        Self::new_for_group(home, pool, DRAIN).await
+    }
+
+    async fn new_for_group(home: &Path, pool: Arc<Pool>, group: &str) -> Result<Self> {
+        let fence = WriteFence::new(DEPLOYMENT, 1);
+        pool.transaction::<_, TransactionError, _>(None, async |tx| {
+            tx.execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'fixture')",
+                &[&DEPLOYMENT],
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+        pool.rebind_fence(fence.clone());
+        let inputs = test_inputs_on(home, pool);
+        let hub = inputs.hub;
+        fs::write(home.join("machine_id"), hub.to_string())?;
+        let inbox = home.join("hooks/inbox");
+        fs::create_dir_all(&inbox)?;
+        let (served, recovery, lane_drain, parts) =
+            inbox_registration_fixture(inputs, RouteBackend::Native).await;
+        let family = inbox_family_with_lanes(parts, hub, lane_drain)?;
+        served
+            .door
+            .as_ref()
+            .context("the hook door was built")?
+            .bind(&family);
+        let groups = crate::periodic::steps::groups()
+            .into_iter()
+            .filter(|row| row.group == group)
+            .collect();
+        let registry = Registry::new(groups);
+        let native_families = ["hooks"].into_iter().collect();
+        let context = NativeContext {
+            database_url: "",
+            home,
+            fence: Some(&fence),
+            family: Some(&family),
+            native_families: Some(&native_families),
+            clock: None,
+        };
+        let members = NATIVE_STEPS
+            .iter()
+            .filter(|entry| entry.group == group)
+            .map(|entry| (entry.construct)(&context).map(|bound| (entry.step, bound)))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        if group == DRAIN {
+            if members.len() == 2 {
+                ensure!(registry.bind_cohort(DRAIN, members));
+            }
+        } else if let [(step, bound)] = members.as_slice() {
+            ensure!(registry.bind_native(step, Arc::clone(bound)).is_ok());
+        }
+        Ok(Self {
+            served,
+            family,
+            registry,
+            recovery: recovery.freeze(),
+            inbox,
+            hub,
+        })
+    }
+
+    fn recovery(&self) -> Result<&Registration> {
+        self.recovery
+            .iter()
+            .find(|entry| entry.slot == RecoverySlot::HookInboxDrain)
+            .context("the native hook door must register its recovery drain")
+    }
+
+    fn steps(&self) -> Result<(BoundStep, BoundStep)> {
+        Ok((
+            self.registry
+                .native(DRAIN)
+                .context("the native periodic inbox drain must bind")?,
+            self.registry
+                .native(PRUNE)
+                .context("the native periodic inbox prune must bind")?,
+        ))
+    }
+
+    async fn old_files(&self, anchor: SystemTime) -> Result<PathBuf> {
+        Ledger::new(self.inbox.clone())
+            .mark_processed(EXPIRED_MARKER, None, Some("Notification"))
+            .await?;
+        let temp = self.inbox.join("old-inbox-fixture.tmp");
+        put_temp(&temp, anchor - HOUR - Duration::from_secs(1))?;
+        Ok(temp)
+    }
+
+    fn put_envelope(&self, id: &str) -> Result<PathBuf> {
+        let path = self.inbox.join(format!("{id}.json"));
+        fs::write(&path, serde_json::to_vec(&self.envelope())?)?;
+        Ok(path)
+    }
+
+    fn envelope(&self) -> Value {
+        json!({
+            "schema_version": 1,
+            "enqueued_at": "2026-11-28T00:00:00Z",
+            "critical": false,
+            "response_capability": "hook-response.v1",
+            "hook_type": "Notification",
+            "source": "claude",
+            "input_data": {"machine_id": self.hub, "message": "native inbox fixture"},
+            "headers": {},
+        })
+    }
+
+    fn adapter(&self, pool: Arc<Pool>) -> InboxReplay {
+        InboxReplay::new(
+            pool,
+            Arc::new(SessionAdmission::default()),
+            self.inbox.clone(),
+            Arc::default(),
+        )
+    }
+
+    fn binding(&self) -> ReplayBinding {
+        ReplayBinding {
+            hub_machine: self.hub,
+            session: None,
+        }
+    }
+
+    async fn shutdown(self) {
+        shutdown(Some(self.served)).await;
+    }
+}
+
+fn put_temp(path: &Path, modified: SystemTime) -> Result<()> {
+    fs::File::create_new(path)?.set_times(FileTimes::new().set_modified(modified))?;
+    Ok(())
+}
+
+fn retention_anchor() -> Result<SystemTime> {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+    Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(now.as_secs()) + HOUR * 48)
+}
+
+async fn run_inbox_step(step: &BoundStep, anchor: SystemTime, stopped: bool) -> NativeOutcome {
+    let (_send, stop) = watch::channel(stopped);
+    step.run(
+        NativeStop(stop),
+        Some(&AttemptContext {
+            epoch: ConfigEpoch::unpublished(),
+            utc_anchor: anchor,
+        }),
+        None,
+    )
+    .await
+}
+
+fn inbox_step_ok(outcome: NativeOutcome) -> Result<()> {
+    ensure!(outcome.ok, "native inbox step failed: {outcome:?}");
+    Ok(())
+}
+
+fn inbox_dispatch_count(trace: &str, envelope: &str, phase: &str) -> usize {
+    trace
+        .lines()
+        .filter(|line| {
+            line.contains("hook_inbox_dispatch_settled")
+                && line.contains(envelope)
+                && line.contains(&format!("phase={phase}"))
+        })
+        .count()
+}
+
+#[test]
+fn native_inbox_barrier_then_periodic_dispatches_each_envelope_once() -> Result<()> {
+    let log_home = tempfile::tempdir()?;
+    let log = log_home.path().join("fixture-hooks.log");
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(Mutex::new(fs::File::create_new(&log)?))
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture = PeriodicInboxFixture::new(home.path(), pool).await?;
+        let recovery = fixture.recovery()?;
+        let (drain, _) = fixture.steps()?;
+        let horizon_ms = 1_800_000_000_000_i64;
+        let before = "n-1799999999999-before-bind";
+        let after = "n-1800000000001-after-bind";
+        let before_path = fixture.put_envelope(before)?;
+        let (writer, admission) = AdmissionWriter::new();
+        writer.reset(2);
+        writer.bound(2);
+        let headers = axum::http::HeaderMap::new();
+        let refused = admit(
+            Some(&admission),
+            &axum::http::Method::POST,
+            "/api/hooks/execute",
+            &headers,
+        );
+        ensure!(matches!(refused, Err(snapshot) if snapshot.state == AdmissionState::Pending));
+        let after_path = fixture.put_envelope(after)?;
+        let output = recovery
+            .step
+            .run(
+                &fixture.family,
+                StepInput {
+                    spawn: SpawnKind::Respawn,
+                    restart_horizon_ms: horizon_ms,
+                    drain: None,
+                    outcome: None,
+                    barrier: None,
+                    barrier_complete: None,
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("inbox recovery failed: {error:?}"))?;
+        ensure!(
+            matches!(&output, StepOutput::Drain(fields) if fields.replayed == 1),
+            "expected recovery to replay one envelope, got {output:?}"
+        );
+        let ledger = Ledger::new(fixture.inbox.clone());
+        ensure!(!before_path.exists() && ledger.is_processed(before).await?);
+        ensure!(after_path.exists() && !ledger.is_processed(after).await?);
+        let pending_trace = fs::read_to_string(&log)?;
+        ensure!(inbox_dispatch_count(&pending_trace, before, "recovery") == 1);
+        ensure!(
+            !pending_trace
+                .lines()
+                .any(|line| line.contains("hook_inbox_dispatch_settled") && line.contains(after))
+        );
+
+        writer.carry_set(2, true, None);
+        ensure!(writer.slot_ok(2, RecoverySlot::WakeReplayOpen));
+        ensure!(writer.worker_serving(2));
+        ensure!(admission.is_open());
+        let anchor = SystemTime::UNIX_EPOCH + Duration::from_millis(1_800_000_000_101);
+        inbox_step_ok(run_inbox_step(&drain, anchor, false).await)?;
+        ensure!(
+            after_path.exists(),
+            "a fresh post-bind envelope stays queued"
+        );
+        let aged = anchor + Duration::from_secs(120);
+        inbox_step_ok(run_inbox_step(&drain, aged, false).await)?;
+        ensure!(!after_path.exists() && ledger.is_processed(after).await?);
+        let opened_trace = fs::read_to_string(&log)?;
+        ensure!(inbox_dispatch_count(&opened_trace, after, "periodic") == 1);
+        let duplicate = fixture.put_envelope(after)?;
+        inbox_step_ok(run_inbox_step(&drain, aged + Duration::from_secs(60), false).await)?;
+        ensure!(
+            !duplicate.exists(),
+            "the answered duplicate is removed without dispatch"
+        );
+        let final_trace = fs::read_to_string(&log)?;
+        let latest = final_trace
+            .strip_prefix(&opened_trace)
+            .context("the log preserves earlier events")?;
+        ensure!(
+            latest
+                .lines()
+                .any(|line| line.contains("hook_inbox_periodic_pass_completed")
+                    && line.contains("wins=0"))
+        );
+        ensure!(inbox_dispatch_count(&final_trace, before, "recovery") == 1);
+        ensure!(inbox_dispatch_count(&final_trace, after, "periodic") == 1);
+        ensure!(!latest.contains("hook_inbox_dispatch_settled"));
+        fixture.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn first_attempt_and_hourly_prune_follow_the_worker_cadence() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture = PeriodicInboxFixture::new(home.path(), pool).await?;
+        let (drain, prune) = fixture.steps()?;
+        let anchor = retention_anchor()?;
+        let temp = fixture.old_files(anchor).await?;
+
+        let machine = home.path().join("machine_id");
+        fs::remove_file(&machine)?;
+        ensure!(
+            !run_inbox_step(&drain, anchor, false).await.ok,
+            "the first drain must fail without machine identity"
+        );
+        fs::write(&machine, fixture.hub.to_string())?;
+        inbox_step_ok(run_inbox_step(&drain, anchor, false).await)?;
+        inbox_step_ok(run_inbox_step(&prune, anchor, false).await)?;
+        ensure!(
+            !temp.exists(),
+            "the next successful drain allows the first due prune"
+        );
+
+        put_temp(&temp, anchor - HOUR - Duration::from_secs(1))?;
+        inbox_step_ok(run_inbox_step(&drain, anchor, false).await)?;
+        inbox_step_ok(run_inbox_step(&prune, anchor, false).await)?;
+        ensure!(temp.exists(), "the prune deadline is hourly");
+        tokio::time::pause();
+        tokio::time::advance(HOUR).await;
+        tokio::time::resume();
+        inbox_step_ok(run_inbox_step(&drain, anchor + HOUR, false).await)?;
+        inbox_step_ok(run_inbox_step(&prune, anchor + HOUR, false).await)?;
+        ensure!(!temp.exists(), "the following hourly prune ran");
+        fixture.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn periodic_maintenance_preserves_fresh_and_claimed_entries() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture = PeriodicInboxFixture::new(home.path(), pool).await?;
+        let (drain, prune) = fixture.steps()?;
+        let anchor = retention_anchor()?;
+        let temp = fixture.old_files(anchor).await?;
+        let cutoff = fixture.inbox.join("inbox-cutoff.tmp");
+        let claimed = fixture.inbox.join("inbox-fixture.claimed.tmp");
+        put_temp(&cutoff, anchor - HOUR)?;
+        inbox_step_ok(run_inbox_step(&drain, anchor, false).await)?;
+        inbox_step_ok(run_inbox_step(&prune, anchor, false).await)?;
+        ensure!(temp.exists(), "the first pass skips prune");
+        inbox_step_ok(run_inbox_step(&drain, anchor, false).await)?;
+        put_temp(&claimed, anchor - HOUR * 2)?;
+        inbox_step_ok(run_inbox_step(&prune, anchor, false).await)?;
+        ensure!(!temp.exists());
+        ensure!(
+            cutoff.exists(),
+            "an exact one-hour temp survives the strict cutoff"
+        );
+        ensure!(claimed.exists(), "a receipt claim survives a due prune");
+        ensure!(
+            Ledger::new(fixture.inbox.clone())
+                .marker(EXPIRED_MARKER)
+                .await?
+                .is_none()
+        );
+        fixture.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn revoked_inbox_maintenance_preserves_expired_files() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture = PeriodicInboxFixture::new(home.path(), Arc::clone(&pool)).await?;
+        let (drain, prune) = fixture.steps()?;
+        let log = home.path().join("stopped-drain.log");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Mutex::new(fs::File::create_new(&log)?))
+            .finish();
+        let _trace = tracing::subscriber::set_default(subscriber);
+        let anchor = retention_anchor()?;
+        let temp = fixture.old_files(anchor).await?;
+        inbox_step_ok(run_inbox_step(&drain, anchor, false).await)?;
+        inbox_step_ok(run_inbox_step(&drain, anchor, false).await)?;
+
+        ensure!(
+            read_inbox_fence(&pool).await,
+            "the current fence admits reads"
+        );
+        let completed = |trace: &str| {
+            trace
+                .lines()
+                .filter(|line| line.contains("hook_inbox_periodic_pass_completed"))
+                .count()
+        };
+        let completed_before = completed(&fs::read_to_string(&log)?);
+        ensure!(completed_before > 0, "the trace observes an admitted pass");
+        let stranded = fixture
+            .inbox
+            .join("n-1800000000000-stopped.json.test.claimed.tmp");
+        put_temp(&stranded, anchor - HOUR * 2)?;
+        ensure!(!run_inbox_step(&drain, anchor, true).await.ok);
+        ensure!(
+            stranded.exists(),
+            "a stopped drain does not restore the claim"
+        );
+        ensure!(
+            completed(&fs::read_to_string(&log)?) == completed_before,
+            "a stopped drain does not report a completed scan"
+        );
+
+        pool.revoke_fence();
+        let refused = run_inbox_step(&prune, anchor, false).await;
+        ensure!(
+            !refused.ok,
+            "revoked prune must refuse before mutating the spool"
+        );
+        ensure!(temp.exists(), "expired temp survives the revoked prune");
+        ensure!(
+            Ledger::new(fixture.inbox.clone())
+                .marker(EXPIRED_MARKER)
+                .await?
+                .is_some()
+        );
+        fixture.shutdown().await;
+        Ok(())
+    })
+}
+
+async fn read_inbox_fence(pool: &Pool) -> bool {
+    pool.transaction::<_, TransactionError, _>(None, async |tx| {
+        tx.query_one("SELECT 1", &[]).await?;
+        Ok(())
+    })
+    .await
+    .is_ok()
+}
+
+async fn fixture_epoch(pool: &Pool, epoch: i64) -> Result<()> {
+    update_fixture_epoch(pool, epoch).await?;
+    pool.rebind_fence(WriteFence::new(DEPLOYMENT, epoch));
+    Ok(())
+}
+
+async fn update_fixture_epoch(pool: &Pool, epoch: i64) -> Result<()> {
+    pool.transaction::<_, TransactionError, _>(None, async |tx| {
+        tx.execute(
+            "UPDATE deployment_runtime SET fencing_epoch = $1 WHERE deployment_token = $2",
+            &[&epoch, &DEPLOYMENT],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+fn quarantine_anchor() -> Result<SystemTime> {
+    Ok(chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")?.into())
+}
+
+fn write_quarantine_file(path: &Path, value: &Value, modified: SystemTime) -> Result<()> {
+    let file = fs::File::create_new(path)?;
+    serde_json::to_writer(&file, value)?;
+    file.set_times(FileTimes::new().set_modified(modified))?;
+    Ok(())
+}
+
+fn quarantine_pair(
+    dir: &Path,
+    name: &str,
+    timestamp: &str,
+    payload_mtime: SystemTime,
+    sidecar_mtime: SystemTime,
+) -> Result<[PathBuf; 2]> {
+    let payload = dir.join(format!("{name}.json"));
+    let sidecar = dir.join(format!("{name}.json.meta.json"));
+    write_quarantine_file(&payload, &json!({}), payload_mtime)?;
+    write_quarantine_file(
+        &sidecar,
+        &json!({"quarantined_at": timestamp}),
+        sidecar_mtime,
+    )?;
+    Ok([payload, sidecar])
+}
+
+fn expired_quarantine_pair(dir: &Path, name: &str, anchor: SystemTime) -> Result<[PathBuf; 2]> {
+    quarantine_pair(dir, name, "2026-01-30T23:59:59Z", anchor, anchor)
+}
+
+#[test]
+fn native_quarantine_prunes_only_expired_entries_in_its_spool() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture = PeriodicInboxFixture::new_for_group(home.path(), pool, QUARANTINE).await?;
+        let quarantine = fixture.inbox.join("quarantine");
+        fs::create_dir(&quarantine)?;
+        let anchor = quarantine_anchor()?;
+        let cutoff = anchor - Duration::from_secs(86_400);
+        let old = cutoff - Duration::from_secs(1);
+        let expired = expired_quarantine_pair(&quarantine, "expired-timestamp", anchor)?;
+        let boundary = quarantine_pair(&quarantine, "cutoff", "2026-01-31T00:00:00Z", old, old)?;
+        let fresh = quarantine_pair(&quarantine, "fresh", "2026-01-31T00:00:01Z", old, old)?;
+        let expired_payload = quarantine_pair(&quarantine, "expired-payload", "bad", old, anchor)?;
+        let fresh_payload = quarantine_pair(&quarantine, "fresh-payload", "bad", anchor, old)?;
+        let orphan_sidecar = quarantine.join("orphan-sidecar.json.meta.json");
+        let orphan_payload = quarantine.join("orphan-payload.json");
+        write_quarantine_file(&orphan_sidecar, &json!({"quarantined_at": "bad"}), old)?;
+        write_quarantine_file(&orphan_payload, &json!({}), old)?;
+        let outside = expired_quarantine_pair(&fixture.inbox, "outside", anchor)?;
+        let claimed = fixture
+            .inbox
+            .join("n-1800000000000-held.json.test.claimed.tmp");
+        put_temp(&claimed, old)?;
+
+        let step = fixture
+            .registry
+            .native(QUARANTINE)
+            .context("native hook quarantine retention must bind")?;
+        inbox_step_ok(run_inbox_step(&step, anchor, false).await)?;
+        for path in expired
+            .into_iter()
+            .chain(expired_payload)
+            .chain([orphan_sidecar, orphan_payload])
+        {
+            ensure!(
+                !path.exists(),
+                "expired quarantine entry survives: {}",
+                path.display()
+            );
+        }
+        for path in boundary
+            .into_iter()
+            .chain(fresh)
+            .chain(fresh_payload)
+            .chain(outside)
+            .chain([claimed])
+        {
+            ensure!(
+                path.is_file(),
+                "quarantine changed a retained entry: {}",
+                path.display()
+            );
+        }
+        fixture.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn revoked_quarantine_attempt_preserves_expired_pair() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture =
+            PeriodicInboxFixture::new_for_group(home.path(), Arc::clone(&pool), QUARANTINE).await?;
+        let quarantine = fixture.inbox.join("quarantine");
+        fs::create_dir(&quarantine)?;
+        let anchor = quarantine_anchor()?;
+        let live = expired_quarantine_pair(&quarantine, "live", anchor)?;
+        ensure!(
+            read_inbox_fence(&pool).await,
+            "the current DB fence permits the pass"
+        );
+        let step = fixture
+            .registry
+            .native(QUARANTINE)
+            .context("native hook quarantine retention must bind")?;
+        inbox_step_ok(run_inbox_step(&step, anchor, false).await)?;
+        ensure!(live.iter().all(|path| !path.exists()));
+
+        let stopped = expired_quarantine_pair(&quarantine, "stopped", anchor)?;
+        ensure!(
+            !run_inbox_step(&step, anchor, true).await.ok,
+            "stop must refuse the pass"
+        );
+        ensure!(stopped.iter().all(|path| path.is_file()));
+
+        let superseded = expired_quarantine_pair(&quarantine, "superseded", anchor)?;
+        update_fixture_epoch(&pool, 2).await?;
+        ensure!(
+            pool.capture_fence_for(&WriteFence::new(DEPLOYMENT, 1))
+                .is_some()
+        );
+        ensure!(
+            !read_inbox_fence(&pool).await,
+            "the old fence cannot read after DB supersession"
+        );
+        ensure!(
+            !run_inbox_step(&step, anchor, false).await.ok,
+            "DB supersession must refuse the pass"
+        );
+        ensure!(superseded.iter().chain(&stopped).all(|path| path.is_file()));
+        fixture.shutdown().await;
+        Ok(())
+    })?;
+
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture =
+            PeriodicInboxFixture::new_for_group(home.path(), Arc::clone(&pool), QUARANTINE).await?;
+        let quarantine = fixture.inbox.join("quarantine");
+        fs::create_dir(&quarantine)?;
+        let anchor = quarantine_anchor()?;
+        let expired = expired_quarantine_pair(&quarantine, "locally-revoked", anchor)?;
+        let step = fixture
+            .registry
+            .native(QUARANTINE)
+            .context("native hook quarantine retention must bind")?;
+        ensure!(read_inbox_fence(&pool).await);
+        pool.revoke_fence();
+        ensure!(
+            !run_inbox_step(&step, anchor, false).await.ok,
+            "local revoke must refuse the pass"
+        );
+        ensure!(expired.iter().all(|path| path.is_file()));
+        fixture.shutdown().await;
+        Ok(())
+    })
+}
+
+async fn observe_replay_capture(
+    fixture: &PeriodicInboxFixture,
+    pool: Arc<Pool>,
+    envelope_id: &str,
+) -> Result<(bool, bool, bool)> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let adapter = fixture.adapter(Arc::clone(&pool));
+    let envelope = fixture.envelope();
+    adapter
+        .replay_with(envelope_id, &envelope, fixture.binding(), move |_, _| {
+            Box::pin(async move {
+                let admitted = read_inbox_fence(&pool).await;
+                let _ = send.send((
+                    admitted,
+                    FenceCapture::current_refused(),
+                    FenceCapture::current_for(&pool).is_some(),
+                ));
+                Err(AdapterExecutionError::DaemonNotReady {
+                    reason: "fixture completed its read-only probe".to_owned(),
+                })
+            })
+        })
+        .await;
+    receive
+        .await
+        .context("the replay adapter must reach its read-only fence probe")
+}
+
+#[test]
+fn replay_keeps_an_original_same_pool_capture() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture = PeriodicInboxFixture::new(home.path(), Arc::clone(&pool)).await?;
+        let capture = pool.capture_fence();
+        pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+        ensure!(
+            !read_inbox_fence(&pool).await,
+            "a fresh capture would observe the non-authoritative epoch"
+        );
+        let observed = capture
+            .scope(observe_replay_capture(
+                &fixture,
+                pool,
+                "n-1800000000000-same-pool",
+            ))
+            .await?;
+        ensure!(
+            observed.0,
+            "bound replay must keep the authoritative original same-pool epoch"
+        );
+        ensure!(!observed.1, "the read-only probe had no authority refusal");
+        ensure!(observed.2, "the probe keeps the exact pool's capture");
+        fixture.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn stale_replay_capture_does_not_acquire_the_replacement_epoch() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture = PeriodicInboxFixture::new(home.path(), Arc::clone(&pool)).await?;
+        let capture = pool.capture_fence();
+        fixture_epoch(&pool, 2).await?;
+        let scoped = capture
+            .scope(observe_replay_capture(
+                &fixture,
+                Arc::clone(&pool),
+                "n-1800000000000-old-scope",
+            ))
+            .await?;
+        ensure!(
+            !scoped.0,
+            "a stale bound replay capture must refuse the read-only preflight"
+        );
+        ensure!(scoped.1, "the original authority reports the refusal");
+        ensure!(scoped.2, "the stale probe keeps the exact pool's capture");
+        let direct =
+            observe_replay_capture(&fixture, Arc::clone(&pool), "n-1800000000000-uncaptured")
+                .await?;
+        ensure!(
+            direct == (true, false, true),
+            "uncaptured replay uses the current pool fence"
+        );
+        let foreign = test_inputs(home.path()).pool.capture_fence();
+        let fallback = foreign
+            .scope(observe_replay_capture(
+                &fixture,
+                pool,
+                "n-1800000000000-other-pool",
+            ))
+            .await?;
+        ensure!(
+            fallback == (true, false, true),
+            "a different pool's capture is replaced by the replay pool's current fence"
+        );
+        fixture.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn replay_already_answered_and_exception_paths_keep_settled_outcomes() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let log = home.path().join("replay-settlement.log");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Mutex::new(fs::File::create_new(&log)?))
+            .finish();
+        let _trace = tracing::subscriber::set_default(subscriber);
+        let fixture = PeriodicInboxFixture::new(home.path(), Arc::clone(&pool)).await?;
+        let adapter = fixture.adapter(pool);
+        let envelope = fixture.envelope();
+        let (first_send, first_receive) = tokio::sync::oneshot::channel();
+        let id = "n-1800000000000-answered-control";
+        let first = trace_pass(
+            "periodic",
+            adapter.replay_with(id, &envelope, fixture.binding(), move |_, _| {
+                Box::pin(async move {
+                    let _ = first_send.send(());
+                    Ok(AdapterOutcome {
+                        response: Default::default(),
+                        evaluated: true,
+                        credential: None,
+                        hold: None,
+                    })
+                })
+            }),
+        )
+        .await;
+        ensure!(first == DispatchOutcome::Settled);
+        first_receive
+            .await
+            .context("the first settlement invokes the adapter")?;
+        let (repeat_send, repeat_receive) = tokio::sync::oneshot::channel();
+        let repeat = trace_pass(
+            "periodic",
+            adapter.replay_with(id, &envelope, fixture.binding(), move |_, _| {
+                Box::pin(async move {
+                    let _ = repeat_send.send(());
+                    Err(AdapterExecutionError::Failed {
+                        message: "unexpected repeat adapter call".to_owned(),
+                    })
+                })
+            }),
+        )
+        .await;
+        ensure!(repeat == DispatchOutcome::Settled && repeat_receive.await.is_err());
+        let exception_id = "n-1800000000000-exception-control";
+        let exception = trace_pass(
+            "periodic",
+            adapter.replay_with(exception_id, &envelope, fixture.binding(), |_, _| {
+                Box::pin(async {
+                    Err(AdapterExecutionError::Failed {
+                        message: "fixture adapter error".to_owned(),
+                    })
+                })
+            }),
+        )
+        .await;
+        ensure!(
+            exception == DispatchOutcome::Settled,
+            "the exception answer still settles"
+        );
+        let events = fs::read_to_string(&log)?;
+        ensure!(inbox_dispatch_count(&events, id, "periodic") == 1);
+        ensure!(inbox_dispatch_count(&events, exception_id, "periodic") == 0);
+        fixture.shutdown().await;
+        Ok(())
+    })
+}
+
+/// Composition inputs over a lazy pool with no reachable database.
+fn test_inputs(home: &Path) -> HookExtensionInputs {
     let pool = Arc::new(
         Pool::build(
             "postgresql://test@127.0.0.1:1/test",
@@ -19,36 +908,98 @@ async fn served(home: &Path) -> ServedDoor {
         )
         .expect("a lazy pool"),
     );
+    test_inputs_on(home, pool)
+}
+
+fn test_inputs_on(home: &Path, pool: Arc<Pool>) -> HookExtensionInputs {
     let transcripts = TranscriptHost::new(Arc::clone(&pool), home.to_path_buf());
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let user_home = home.join("user-home");
-    let door = hook_extensions(
-        HookExtensionInputs {
-            pool,
-            hub: Uuid::from_u128(1),
-            home: home.to_path_buf(),
-            user_home: Some(user_home.clone()),
-            environment: Vec::new(),
-            observer: ObserverHost {
-                user_home,
-                archive_dir: transcripts.archive_root(None),
-                transcript_permits: Arc::clone(transcripts.permits()),
-                config,
-                native_failures: Default::default(),
-            },
-            tools: NativeToolsSlot::default(),
-            coordinator: Arc::new(
-                gobby_ingress::sessions::coordinator::SessionCoordinator::default(),
-            ),
+    HookExtensionInputs {
+        pool,
+        hub: Uuid::from_u128(1),
+        home: home.to_path_buf(),
+        user_home: Some(user_home.clone()),
+        environment: Vec::new(),
+        observer: ObserverHost {
+            user_home,
+            archive_dir: transcripts.archive_root(None),
+            transcript_permits: Arc::clone(transcripts.permits()),
+            config,
+            native_failures: Default::default(),
         },
-        &mut Extensions::default(),
-    )
-    .await;
+        tools: NativeToolsSlot::default(),
+        coordinator: Arc::new(SessionCoordinator::default()),
+    }
+}
+
+async fn served(home: &Path) -> ServedDoor {
+    let door = hook_extensions(test_inputs(home), &mut Extensions::default()).await;
     ServedDoor {
         door: Some(door),
         drain: None,
         dropped: false,
     }
+}
+
+#[tokio::test]
+async fn native_hook_door_builds_one_shared_drain() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let door = hook_extensions_for_backend(
+        test_inputs(home.path()),
+        &mut Extensions::default(),
+        None,
+        RouteBackend::Native,
+    )
+    .await;
+
+    let ctx = FamilyContext::unconfigured();
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut parts = ContextParts {
+        publisher: ctx.publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: home.path().to_path_buf(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Extensions::default(),
+    };
+    let mut lane_drain = None;
+    let served = bind_drain_consumers(&ctx, &mut parts, door, |_, _, drain| {
+        lane_drain = drain;
+    });
+    let lifecycle_drain = served
+        .door
+        .as_ref()
+        .and_then(HookDoor::inbox_drain)
+        .expect("Native builds an inbox drain");
+    let lane_drain = lane_drain.as_deref().expect("lane receives the drain");
+    let shutdown_drain = served
+        .drain
+        .as_deref()
+        .expect("shutdown receives the drain");
+    assert!(std::ptr::eq(lifecycle_drain, lane_drain));
+    assert!(std::ptr::eq(lifecycle_drain, shutdown_drain));
+    shutdown(Some(served)).await;
+}
+
+#[tokio::test]
+async fn proxy_hook_door_builds_no_drain() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let door = hook_extensions_for_backend(
+        test_inputs(home.path()),
+        &mut Extensions::default(),
+        None,
+        RouteBackend::Proxy,
+    )
+    .await;
+
+    assert!(door.inbox_drain().is_none(), "Proxy has no inbox drain");
+    door.shutdown(AUDIT_DRAIN_BOUND).await;
 }
 
 /// A stopped runtime drops the spawned shutdown unrun, with the door still inside it. Without
@@ -62,5 +1013,28 @@ fn a_door_dropped_on_a_stopped_runtime_spawns_one_shutdown() {
     drop(runtime);
 
     let _entered = stopped.enter();
-    drop(door);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(door))).is_ok());
+}
+
+fn inbox_family_with_lanes(
+    mut parts: ContextParts,
+    hub: Uuid,
+    drain: Option<Arc<HubInboxDrain>>,
+) -> Result<FamilyContext> {
+    use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
+
+    let pool = parts
+        .serve_pool
+        .clone()
+        .context("fixture has a serve pool")?;
+    parts.extensions.insert(LaneHandles {
+        transcripts: Arc::new(TranscriptHost::new(Arc::clone(&pool), parts.home.clone())),
+        home: parts.home.clone(),
+        user_home: parts.home.join("user-home"),
+        hub,
+        config: parts.config.clone(),
+        drain,
+        ..fixture_handles(pool, Arc::clone(&parts.publisher))
+    });
+    Ok(FamilyContext::new(parts))
 }
