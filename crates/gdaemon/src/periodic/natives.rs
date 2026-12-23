@@ -495,6 +495,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         hook_retention::retire_effects,
     )
     .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
+        "session-expire",
+        hook_retention::PRUNE_STARTUP_MARKS,
+        Some("hooks"),
+        true,
+        hook_retention::startup_marks,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
     expiry(sessions_jobs::empty_sessions, "expire-empty-sessions"),
     expiry(sessions_jobs::prune_empty, "prune-empty-sessions"),
     NativeEntry::existing(
