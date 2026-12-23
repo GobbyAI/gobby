@@ -5,6 +5,8 @@
 //! `tests/fixtures/recovery_worker.py`. Tests print the skip line and return when `DATABASE_URL`
 //! is unset.
 
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -231,6 +233,84 @@ fn a_whole_start_drains_with_the_bind_instant() {
     );
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
+}
+
+fn spool_notification(inbox: &Path, id: &str, enqueued_ms: i64) -> io::Result<()> {
+    let envelope = json!({
+        "schema_version": 1,
+        "enqueued_at": chrono::DateTime::from_timestamp_millis(enqueued_ms)
+            .expect("a current epoch timestamp")
+            .to_rfc3339(),
+        "critical": false,
+        "response_capability": "hook-response.v1",
+        "hook_type": "Notification",
+        "source": "claude",
+        "input_data": {
+            "machine_id": "21000000-0000-4000-8000-000000000002",
+            "message": "bind horizon fixture",
+        },
+        "headers": {},
+    });
+    fs::create_dir_all(inbox)?;
+    let staged = inbox.join(format!("{id}.json.tmp"));
+    fs::write(&staged, envelope.to_string())?;
+    fs::rename(staged, inbox.join(format!("{id}.json")))
+}
+
+#[test]
+fn a_whole_native_start_drains_only_pre_bind_residue() {
+    let Some(_url) = test_hub() else { return };
+    let before_ms = now_ms();
+    let before = format!("n-{before_ms}-before-bind");
+    let seed_id = before.clone();
+    let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .backend_script(FIXTURE_WORKER)
+        .ready_on_file(BOOTED)
+        .serve_binary(&rust_serve())
+        .seed(move |context| {
+            let key = seed_with_hook_route(json!({"park_create": true}), false)(context)?;
+            spool_notification(&context.home.join("hooks/inbox"), &seed_id, before_ms)
+                .map_err(|error| format!("seed the pre-bind envelope: {error}"))?;
+            Ok(key)
+        })
+        .start()
+        .expect("the Native recovery fixture starts");
+    let home = home(&daemon);
+    let inbox = home.join("hooks/inbox");
+    assert!(wait_until(RECOVERY_WAIT, || {
+        home.join("create-parked").exists() && recovery_pending(&daemon) == Some(true)
+    }));
+    assert!(inbox.join(format!("{before}.json")).is_file());
+    let after_ms = now_ms();
+    let after = format!("n-{after_ms}-after-bind");
+    spool_notification(&inbox, &after, after_ms).expect("spool after the listener answered");
+    // The runtime-services reply must fall on the far side of the second envelope.
+    assert!(wait_until(RECOVERY_WAIT, || now_ms() > after_ms));
+    fs::write(home.join("create-release"), "").expect("release runtime-services creation");
+    assert!(wait_until(RECOVERY_WAIT, || recovery_pending(&daemon) == Some(false)));
+
+    let log = fs::read_to_string(home.join("logs/hooks.log")).expect("read the Native hook log");
+    let recovery_replayed = |id: &str| {
+        log.lines().any(|line| {
+            line.contains("hook_inbox_dispatch_settled")
+                && line.contains(id)
+                && line.contains("phase=recovery")
+        })
+    };
+    assert!(
+        recovery_replayed(&before),
+        "Native recovery settles pre-bind residue"
+    );
+    assert!(!inbox.join(format!("{before}.json")).exists());
+    assert!(
+        !recovery_replayed(&after),
+        "Native recovery skips the post-bind envelope"
+    );
+    assert!(
+        first_op(&daemon, DRAIN).is_none(),
+        "the worker never drains the inbox"
+    );
+    assert!(!daemon.teardown().expect("teardown").processes_alive_at_drop);
 }
 
 #[cfg(unix)]
