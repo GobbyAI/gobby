@@ -47,7 +47,9 @@ use super::{
     DriverError, Replay, Transports, classify, expanded, mcp_session, no_waivers, observe,
     open_window, v3_case,
 };
+#[cfg(unix)]
 use crate::common::gw2_harness::{GatewayHarness, HarnessOptions};
+#[cfg(unix)]
 use crate::mcp_gw2_stdio::unbound_answer;
 
 /// The session id the backend issues in its `initialize` answer.
@@ -450,6 +452,7 @@ async fn an_unbound_stdio_mcp_case_replays_without_daemon_discovery() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http() {
     let harness = Arc::new(GatewayHarness::start(HarnessOptions::default()));
     let gmcp = harness.gmcp_stdio();

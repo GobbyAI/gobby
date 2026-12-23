@@ -335,6 +335,7 @@ fn the_sandbox_root_itself_is_outside_the_home_and_cwd() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_symlink_under_the_home_that_leaves_it_is_refused() {
     let roots = roots();
     let outside = tempfile::tempdir().expect("outside");
