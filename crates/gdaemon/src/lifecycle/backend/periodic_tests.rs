@@ -17,6 +17,8 @@ mod cron_ownership;
 mod skills_retention;
 #[path = "periodic_tests/unhealthy_runs.rs"]
 mod unhealthy_runs;
+#[path = "periodic_tests/workflow_audit_retention.rs"]
+mod workflow_audit_retention;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
