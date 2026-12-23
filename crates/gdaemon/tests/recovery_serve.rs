@@ -53,11 +53,7 @@ fn now_ms() -> i64 {
     i64::try_from(now.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Seed the installed user and fixture script, then route startup progress to Rust.
-fn seed(script: Value) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
-    seed_with_hook_route(script, false)
-}
-
+/// Seed the fixture, route startup progress to Rust, and optionally pin the Python hook drain.
 fn seed_with_hook_route(
     script: Value,
     proxy_hooks: bool,
@@ -97,7 +93,7 @@ fn start(script: Value) -> FullDaemon {
         .backend_script(FIXTURE_WORKER)
         .ready_on_file(BOOTED)
         .serve_binary(&rust_serve())
-        .seed(seed(script))
+        .seed(seed_with_hook_route(script, true))
         .start()
         .expect("the daemon starts with the fixture worker")
 }
