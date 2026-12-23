@@ -23,6 +23,8 @@ use super::{Pool, PoolError};
 use crate::write_fence::{self, StaleAuthority, WriteFence};
 
 mod bounded_scope;
+#[cfg(feature = "bounded-scope-park")]
+pub mod park;
 
 pub use bounded_scope::BoundedScope;
 

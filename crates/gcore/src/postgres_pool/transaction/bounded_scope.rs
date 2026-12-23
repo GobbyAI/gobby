@@ -45,6 +45,8 @@ impl BoundedScope<'_, '_> {
         // `Transaction::bounded`'s two stages, each also under any stricter saved timeout.
         let bounds = self.bounds(saved)?;
         let prepared = self.txn.prepare_bounded(&bounds, statement).await?;
+        #[cfg(feature = "bounded-scope-park")]
+        super::park::at(super::park::Phase::Prepare).await;
         let bounds = self.bounds(saved)?;
         let (bounded, row) = tokio::join!(
             self.txn.inner.batch_execute(&bounds),
@@ -62,6 +64,8 @@ impl BoundedScope<'_, '_> {
         let row = timeout_at(self.deadline, self.txn.inner.query_one(SAVE, &[]))
             .await
             .map_err(|_| TransactionError::DeadlinePassed)??;
+        #[cfg(feature = "bounded-scope-park")]
+        super::park::at(super::park::Phase::Save).await;
         Ok([0, 1].map(|column| row.get(column)))
     }
 

@@ -3,11 +3,15 @@
 
 use std::{
     cell::Cell,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
-use gobby_core::postgres_pool::TransactionError;
-use tokio_postgres::{IsolationLevel, error::SqlState};
+use gobby_core::postgres_pool::{
+    Transaction, TransactionError,
+    park::{self, Phase},
+};
+use tokio_postgres::IsolationLevel;
 
 use super::*;
 
@@ -28,6 +32,42 @@ const ROW_LOCK_TRIED: &str = "SELECT EXISTS (
 
 /// Far above the settlement's own limit; only a wait on the row lock reaches it.
 const HUNG: Duration = Duration::from_secs(5);
+
+/// More than the claim budget, and less than any other limit on the settlement's path.
+const PAST_THE_CLAIM_BUDGET: Duration = Duration::from_secs(1);
+
+/// Moves the runtime clock, which the transaction's deadline checks read, past the claim budget,
+/// and leaves the wall clock, which the claim loop reads, where it is. The budget then runs out
+/// inside a try, at its first check, as when a loaded host stalls a try.
+async fn spend_the_claim_budget_inside_a_try() {
+    tokio::time::pause();
+    tokio::time::advance(PAST_THE_CLAIM_BUDGET).await;
+    tokio::time::resume();
+}
+
+/// Runs `settle` with its claim scope parked after `phase`'s round trip until the claim budget is
+/// spent, so the try refuses at its next deadline check with nothing in flight. Answers whether
+/// the scope parked, and the settlement's result.
+async fn settle_parked_at(
+    phase: Phase,
+    settle: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<(bool, anyhow::Result<()>)> {
+    let (gate, park::Handle { parked, release }) = park::arm(phase);
+    let drive = async {
+        let reached = parked.await.is_ok();
+        if reached {
+            tokio::time::sleep(PAST_THE_CLAIM_BUDGET).await;
+        }
+        drop(release);
+        reached
+    };
+    let (settled, reached) = tokio::time::timeout(HUNG, async {
+        tokio::join!(park::scope(gate, settle), drive)
+    })
+    .await
+    .context("the settlement waited")?;
+    Ok((reached, settled))
+}
 
 /// A registered shell call of `OWNER` under `TASK` that has written `ours.rs`.
 async fn written_call(fixture: &Fixture, lanes: &Lanes) -> anyhow::Result<HookEvent> {
@@ -93,13 +133,21 @@ fn assert_unclaimed(stored: &Value, root: &str) {
         "task_edited_checkout_hashes",
         "task_edited_checkout_times",
     ] {
-        assert!(stored[ledger][&task].is_null(), "{ledger}: {stored}");
+        assert!(
+            stored[ledger][&task].is_null(),
+            "{ledger}: {}",
+            stored[ledger]
+        );
     }
     assert_eq!(
         stored["session_unclaimed_edits"][root]["ours.rs"],
         json!({"digest": blob("shell output"), "edited_at": 150.0})
     );
-    assert!(stored["worktree_shell_calls"].is_null(), "{stored}");
+    assert!(
+        stored["worktree_shell_calls"].is_null(),
+        "{}",
+        stored["worktree_shell_calls"]
+    );
 }
 
 #[tokio::test]
@@ -128,6 +176,38 @@ async fn a_release_left_open_never_blocks_the_settlement_or_credits_the_task() -
     // The release is still open here.
     let stored = fixture.variables(OWNER).await?;
     release.commit().await?;
+    assert_unclaimed(&stored, fixture.root()?);
+    Ok(())
+}
+
+/// A claim budget that runs out inside a try means what one that runs out between tries means:
+/// the edit loses its task, and the settlement still completes.
+#[tokio::test]
+async fn a_claim_budget_spent_inside_a_try_records_the_edit_unclaimed() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let lanes = lanes(&fixture, None);
+    let event = written_call(&fixture, &lanes).await?;
+    let receipts = receipts(&lanes, LOCAL);
+    let mut client = fixture.pool.get().await?;
+    let release = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await?;
+    assert_eq!(release.execute(ESCALATE, &[&TASK]).await?, 1);
+
+    spend_the_claim_budget_inside_a_try().await;
+    let settled = tokio::time::timeout(
+        HUNG,
+        receipts.record_worktree_shell_writes(&event, &OWNER, None),
+    )
+    .await
+    .context("the settlement waited")?;
+
+    // The release is still open here.
+    let stored = fixture.variables(OWNER).await?;
+    release.commit().await?;
+    settled.context("the settlement failed when its claim budget ran out inside a try")?;
     assert_unclaimed(&stored, fixture.root()?);
     Ok(())
 }
@@ -214,10 +294,10 @@ async fn a_harmless_update_during_the_settlement_keeps_the_task() -> anyhow::Res
     Ok(())
 }
 
-/// `SKIP LOCKED` skips a locked row, but still waits for a locked table.
+/// `SKIP LOCKED` skips a locked row, but still waits for a locked table, until the claim budget
+/// cancels it on the server. The edit then loses its task, and is still recorded.
 #[tokio::test]
-async fn a_claim_query_that_cannot_run_ends_the_settlement_and_stores_nothing() -> anyhow::Result<()>
-{
+async fn a_claim_query_that_cannot_run_records_the_edit_unclaimed() -> anyhow::Result<()> {
     let fixture = Fixture::new().await?;
     let lanes = lanes(&fixture, None);
     let event = written_call(&fixture, &lanes).await?;
@@ -231,34 +311,159 @@ async fn a_claim_query_that_cannot_run_ends_the_settlement_and_stores_nothing() 
             .await?
             .get(0))
     };
-    let before = (fixture.variables(OWNER).await?, had_edits().await?);
+    let before = had_edits().await?;
     let mut client = fixture.pool.get().await?;
     let blocker = client.transaction().await?;
     blocker
         .batch_execute("LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE")
         .await?;
 
-    let error = tokio::time::timeout(
+    let settled = tokio::time::timeout(
         HUNG,
         receipts.record_worktree_shell_writes(&event, &OWNER, None),
     )
     .await
-    .context("the settlement waited for the table")?
-    .expect_err("the settlement recorded an edit without reading the claim");
+    .context("the settlement waited for the table")?;
 
     // The table is still locked here.
-    let after = (fixture.variables(OWNER).await?, had_edits().await?);
+    let stored = fixture.variables(OWNER).await?;
+    let after = had_edits().await?;
     blocker.rollback().await?;
-    let code = match error.downcast_ref() {
-        Some(TransactionError::Server(error)) => error.code(),
-        _ => None,
+    settled.context("the settlement failed when the claim query could not run")?;
+    assert_unclaimed(&stored, fixture.root()?);
+    assert_eq!(after, before, "the flag needs a read of the locked table");
+    Ok(())
+}
+
+/// The claim budget runs out while the first query's read of the timeouts in force is answered.
+#[tokio::test]
+async fn a_claim_budget_spent_during_the_timeout_read_records_the_edit_unclaimed()
+-> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let lanes = lanes(&fixture, None);
+    let event = written_call(&fixture, &lanes).await?;
+    let receipts = receipts(&lanes, LOCAL);
+
+    let (parked, settled) = settle_parked_at(
+        Phase::Save,
+        receipts.record_worktree_shell_writes(&event, &OWNER, None),
+    )
+    .await?;
+
+    assert!(parked, "the claim scope never read the timeouts in force");
+    settled.context("the settlement failed when its claim budget ran out after the read")?;
+    assert_unclaimed(&fixture.variables(OWNER).await?, fixture.root()?);
+    Ok(())
+}
+
+/// The claim budget runs out while a claim query's bounds and parse are answered.
+#[tokio::test]
+async fn a_claim_budget_spent_during_the_parse_records_the_edit_unclaimed() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let lanes = lanes(&fixture, None);
+    let event = written_call(&fixture, &lanes).await?;
+    let receipts = receipts(&lanes, LOCAL);
+
+    let (parked, settled) = settle_parked_at(
+        Phase::Prepare,
+        receipts.record_worktree_shell_writes(&event, &OWNER, None),
+    )
+    .await?;
+
+    assert!(parked, "the claim scope never parsed a claim query");
+    settled.context("the settlement failed when its claim budget ran out after the parse")?;
+    assert_unclaimed(&fixture.variables(OWNER).await?, fixture.root()?);
+    Ok(())
+}
+
+/// The task ledger, failing each record with an error that is not the claim budget's.
+struct RefusingLedger {
+    records: AtomicUsize,
+}
+
+impl ShellWriteLedger for &RefusingLedger {
+    async fn claimed_paths(
+        &self,
+        txn: &Transaction<'_>,
+        checkout: ShellCheckout<'_>,
+    ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
+        LaneShellLedger.claimed_paths(txn, checkout).await
+    }
+
+    async fn held_paths(
+        &self,
+        txn: &Transaction<'_>,
+        checkout: ShellCheckout<'_>,
+        paths: &BTreeSet<String>,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        LaneShellLedger.held_paths(txn, checkout, paths).await
+    }
+
+    async fn record(&self, _: &Transaction<'_>, _: ShellEdits<'_>) -> anyhow::Result<()> {
+        self.records.fetch_add(1, Ordering::Relaxed);
+        Err(TransactionError::Aborted.into())
+    }
+}
+
+/// Only the claim budget earns a second settlement; any other failure ends it once.
+#[tokio::test]
+async fn a_settlement_that_fails_for_another_reason_is_not_retried() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let lanes = lanes(&fixture, None);
+    let event = written_call(&fixture, &lanes).await?;
+    let ledger = RefusingLedger {
+        records: AtomicUsize::new(0),
     };
+    let receipts = ShellReceiptOwner::new(Arc::clone(&fixture.pool), &ledger, LOCAL, MACHINE);
+    let before = fixture.variables(OWNER).await?;
+
+    let settled = tokio::time::timeout(
+        HUNG,
+        receipts.record_worktree_shell_writes(&event, &OWNER, None),
+    )
+    .await
+    .context("the settlement waited")?;
+
+    let error = settled.expect_err("the refused record settled");
     assert!(
-        [&SqlState::LOCK_NOT_AVAILABLE, &SqlState::QUERY_CANCELED]
-            .map(Some)
-            .contains(&code),
+        matches!(error.downcast_ref(), Some(TransactionError::Aborted)),
         "{error:#}"
     );
-    assert_eq!(after, before);
+    assert_eq!(ledger.records.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.variables(OWNER).await?, before);
+    Ok(())
+}
+
+/// Two settlements of one call record its edit once.
+#[tokio::test]
+async fn two_settlements_of_one_call_record_its_edit_once() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let lanes = lanes(&fixture, None);
+    let event = written_call(&fixture, &lanes).await?;
+    let receipts = receipts(&lanes, LOCAL);
+
+    let (first, second) = tokio::time::timeout(HUNG, async {
+        tokio::join!(
+            receipts.record_worktree_shell_writes(&event, &OWNER, None),
+            receipts.record_worktree_shell_writes(&event, &OWNER, None),
+        )
+    })
+    .await
+    .context("the settlements waited")?;
+
+    first?;
+    second?;
+    let stored = fixture.variables(OWNER).await?;
+    assert_eq!(
+        stored["task_edited_files"][TASK.to_string()],
+        json!(["ours.rs"]),
+        "{}",
+        stored["task_edited_files"]
+    );
+    assert!(
+        stored["worktree_shell_calls"].is_null(),
+        "{}",
+        stored["worktree_shell_calls"]
+    );
     Ok(())
 }

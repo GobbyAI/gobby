@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::park::{self, Phase};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::session_variables::SessionVariableMutation;
@@ -31,6 +32,17 @@ const TASK: Uuid = Uuid::from_u128(20507);
 const OTHER_TASK: Uuid = Uuid::from_u128(20508);
 const CALLS: &str = "worktree_shell_calls";
 const OVERLAPS: &str = "worktree_shell_overlaps";
+/// More than the claim budget, and less than any other limit on the mutation's path.
+const PAST_THE_CLAIM_BUDGET: Duration = Duration::from_secs(1);
+
+/// Moves the runtime clock, which the transaction's deadline checks read, past the claim budget,
+/// and leaves the wall clock, which the claim loop reads, where it is. The budget then runs out
+/// inside a try, at its first check, as when a loaded host stalls a try.
+async fn spend_the_claim_budget_inside_a_try() {
+    tokio::time::pause();
+    tokio::time::advance(PAST_THE_CLAIM_BUDGET).await;
+    tokio::time::resume();
+}
 
 struct UnavailableNode;
 
@@ -807,6 +819,204 @@ async fn mutation_during_an_open_claim_release_keeps_every_path_unclaimed() -> R
             "ours.rs": {"digest": gobby_sessions::git_blob_sha1(b"ours"), "edited_at": 120.0},
         })
     );
+    Ok(())
+}
+
+/// `SESSION`, claiming `TASK` for the fixture checkout, has edited `ours.rs` in a structured call.
+async fn claimed_edit(fixture: &Fixture) -> Result<HookEvent> {
+    let root = fixture.root();
+    let task = TASK.to_string();
+    fs::write(fixture.worktree.join("ours.rs"), b"ours")?;
+    fixture
+        .seed(
+            SESSION,
+            &json!({
+                "claimed_tasks": {(&task): true},
+                "task_tool_bindings": {"codex:call": {
+                    "started_at": 100, "task_id": task, "checkout_tasks": {(root): task}
+                }},
+            }),
+        )
+        .await?;
+    Ok(event(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        Some("call"),
+        json!({
+            "tool_name": "Edit", "canonical_structured_mutation": true,
+            "canonical_edit_file_paths": ["ours.rs"],
+        }),
+    ))
+}
+
+/// The edit of [`claimed_edit`] is recorded for the session and gives the task nothing.
+fn assert_path_unclaimed(stored: &Value, root: &str) {
+    let task = TASK.to_string();
+    assert!(
+        stored["task_edited_files"][&task].is_null(),
+        "{}",
+        stored["task_edited_files"]
+    );
+    assert_eq!(
+        stored["session_unclaimed_edits"][root],
+        json!({
+            "ours.rs": {"digest": gobby_sessions::git_blob_sha1(b"ours"), "edited_at": 120.0},
+        })
+    );
+}
+
+/// Runs `record` with its claim scope parked after `phase`'s round trip until the claim budget is
+/// spent, so the try refuses at its next deadline check with nothing in flight. Answers whether
+/// the scope parked, and the mutation's result.
+async fn record_parked_at<E>(
+    phase: Phase,
+    record: impl Future<Output = std::result::Result<(), E>>,
+) -> Result<(bool, std::result::Result<(), E>)> {
+    let (gate, park::Handle { parked, release }) = park::arm(phase);
+    let drive = async {
+        let reached = parked.await.is_ok();
+        if reached {
+            tokio::time::sleep(PAST_THE_CLAIM_BUDGET).await;
+        }
+        drop(release);
+        reached
+    };
+    let (recorded, reached) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(park::scope(gate, record), drive)
+    })
+    .await
+    .context("the mutation waited")?;
+    Ok((reached, recorded))
+}
+
+/// A claim budget that runs out inside a try means what one that runs out between tries means:
+/// the edit loses its task, and the mutation is still recorded.
+#[tokio::test]
+async fn a_claim_budget_spent_inside_a_try_keeps_the_path_unclaimed() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root();
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let hook = claimed_edit(&fixture).await?;
+    let mut client = fixture.pool.get().await?;
+    let release = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await?;
+    let released = release
+        .execute(
+            "UPDATE tasks SET claimed_by_session_id = NULL WHERE id = $1",
+            &[&TASK],
+        )
+        .await?;
+    assert_eq!(released, 1);
+
+    spend_the_claim_budget_inside_a_try().await;
+    let recorded = tokio::time::timeout(
+        Duration::from_secs(10),
+        owner.record_file_mutation(fixture.scope(), &hook, true),
+    )
+    .await
+    .context("the mutation waited")?;
+
+    // The release is still open here.
+    let stored = fixture.variables(SESSION).await?;
+    release.commit().await?;
+    recorded.context("the mutation failed when its claim budget ran out inside a try")?;
+    assert_path_unclaimed(&stored, root);
+    Ok(())
+}
+
+/// The claim budget runs out while the first query's read of the timeouts in force is answered.
+#[tokio::test]
+async fn a_claim_budget_spent_during_the_timeout_read_keeps_the_path_unclaimed() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let hook = claimed_edit(&fixture).await?;
+
+    let (parked, recorded) = record_parked_at(
+        Phase::Save,
+        owner.record_file_mutation(fixture.scope(), &hook, true),
+    )
+    .await?;
+
+    assert!(parked, "the claim scope never read the timeouts in force");
+    recorded.context("the mutation failed when its claim budget ran out after the read")?;
+    assert_path_unclaimed(&fixture.variables(SESSION).await?, fixture.root());
+    Ok(())
+}
+
+/// The claim budget runs out while a claim query's bounds and parse are answered.
+#[tokio::test]
+async fn a_claim_budget_spent_during_the_parse_keeps_the_path_unclaimed() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let hook = claimed_edit(&fixture).await?;
+
+    let (parked, recorded) = record_parked_at(
+        Phase::Prepare,
+        owner.record_file_mutation(fixture.scope(), &hook, true),
+    )
+    .await?;
+
+    assert!(parked, "the claim scope never parsed a claim query");
+    recorded.context("the mutation failed when its claim budget ran out after the parse")?;
+    assert_path_unclaimed(&fixture.variables(SESSION).await?, fixture.root());
+    Ok(())
+}
+
+/// Under a hook deadline shorter than the claim budget, a spent claim scope is the hook's own
+/// deadline, so the mutation fails and records nothing. When the claim scope is reached before
+/// that deadline it parks there; otherwise the deadline ends the mutation before the claim.
+#[tokio::test]
+async fn a_hook_deadline_inside_the_claim_budget_still_fails_the_mutation() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let hook = claimed_edit(&fixture).await?;
+    let before = fixture.variables(SESSION).await?;
+    let scope = HookEditScope {
+        deadline: Instant::now() + Duration::from_millis(240),
+        ..fixture.scope()
+    };
+
+    let (_, recorded) =
+        record_parked_at(Phase::Save, owner.record_file_mutation(scope, &hook, true)).await?;
+
+    recorded.expect_err("the mutation outlived its hook deadline");
+    assert_eq!(fixture.variables(SESSION).await?, before);
+    Ok(())
+}
+
+/// The direct path reads the claim under the hook deadline before its claim scope, so a locked
+/// table ends the mutation on that deadline, and nothing is recorded.
+#[tokio::test]
+async fn a_locked_task_table_fails_the_mutation_on_its_hook_deadline() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let hook = claimed_edit(&fixture).await?;
+    let before = fixture.variables(SESSION).await?;
+    let scope = HookEditScope {
+        deadline: Instant::now() + Duration::from_secs(1),
+        ..fixture.scope()
+    };
+    let mut client = fixture.pool.get().await?;
+    let blocker = client.transaction().await?;
+    blocker
+        .batch_execute("LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE")
+        .await?;
+
+    let recorded = tokio::time::timeout(
+        Duration::from_secs(10),
+        owner.record_file_mutation(scope, &hook, true),
+    )
+    .await
+    .context("the mutation waited for the table")?;
+
+    // The table is still locked here.
+    let stored = fixture.variables(SESSION).await?;
+    blocker.rollback().await?;
+    recorded.expect_err("the mutation recorded an edit without reading the claim");
+    assert_eq!(stored, before);
     Ok(())
 }
 
