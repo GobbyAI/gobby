@@ -21,6 +21,7 @@ use crate::lifecycle::worker_ops::WorkerOps;
 mod selection_tests;
 
 /// Notice delivery available at the selected activation stage.
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug)]
 pub enum DaemonNoticeMode {
     Legacy,
@@ -29,6 +30,7 @@ pub enum DaemonNoticeMode {
 }
 
 /// Lifecycle point that owns one daemon announcement.
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug)]
 pub enum DaemonNoticeEvent {
     Hold { worker_stopping: bool },
@@ -36,6 +38,7 @@ pub enum DaemonNoticeEvent {
 }
 
 /// The sole route that persists and attempts to wake recipients of a notice.
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DaemonNoticeRoute {
     PythonShutdown,
@@ -47,6 +50,7 @@ pub enum DaemonNoticeRoute {
 /// Select HOLD and BACK together so activation assigns each notice one producer.
 /// Before native wake, a stopping worker sends HOLD from its existing shutdown
 /// sequence. The stop fence has already closed its operation channel.
+#[cfg(any(unix, test))]
 pub fn select_daemon_notice(mode: DaemonNoticeMode, event: DaemonNoticeEvent) -> DaemonNoticeRoute {
     match (mode, event) {
         (
@@ -94,6 +98,7 @@ impl MailboxNotices {
 }
 
 impl MailboxNotices {
+    #[cfg(unix)]
     pub(crate) async fn send_back(
         &self,
         deadline: Instant,

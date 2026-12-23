@@ -1,4 +1,6 @@
-use std::{fs, sync::Mutex};
+#[cfg(unix)]
+use std::fs;
+use std::sync::Mutex;
 
 use gobby_core::process_identity::{ProcessBirthIdentity, table::ProcessFacts};
 use gobby_ingress::sessions::{

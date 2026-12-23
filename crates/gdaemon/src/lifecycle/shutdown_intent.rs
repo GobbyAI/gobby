@@ -58,6 +58,7 @@ impl IntentMarker {
     }
 
     /// Sets a test's hold on the read after each exit; None keeps the read unheld.
+    #[cfg(unix)]
     pub(crate) fn with_hold(mut self, hold: Option<ExitReadHold>) -> Self {
         self.hold = hold;
         self
@@ -70,6 +71,7 @@ impl IntentMarker {
     }
 
     /// What `before_spawn` read, for the clear once this spawn's listener is bound.
+    #[cfg(unix)]
     pub(crate) fn at_spawn(&self, slot: Arc<MarkerSlot>) -> SpawnMarker {
         SpawnMarker {
             path: self.path.clone(),
@@ -80,12 +82,14 @@ impl IntentMarker {
 }
 
 /// The active marker as one spawn found it.
+#[cfg(unix)]
 pub(crate) struct SpawnMarker {
     path: PathBuf,
     bytes: Option<Vec<u8>>,
     slot: Arc<MarkerSlot>,
 }
 
+#[cfg(unix)]
 impl SpawnMarker {
     /// Removes the active marker once the spawn's listener is bound, as Python's own listen
     /// does, but only while it still holds the bytes it had before the spawn: a marker written
@@ -312,14 +316,14 @@ impl MarkerSlot {
     }
 
     /// Holds the publish lock, as a writer inside its renames does, until the guard drops.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn hold(&self) -> std::sync::MutexGuard<'_, SlotState> {
         self.lock()
     }
 
     /// Holds the lock as `stop_id`'s writer inside its renames does, past its revocation
     /// check, until the returned guards drop.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn hold_publishing(
         &self,
         stop_id: u64,
@@ -329,7 +333,7 @@ impl MarkerSlot {
     }
 
     /// Whether `stop_id`'s close has revoked its writer.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn revoked(&self, stop_id: u64) -> bool {
         self.revoked.load(SeqCst) == stop_id
     }

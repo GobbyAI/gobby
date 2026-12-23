@@ -466,6 +466,7 @@ impl Env {
 
     /// A worktree of `project` on `machine` with `status`, registered at `registered` (a path
     /// under the base); `real` is the folder its files live in.
+    #[cfg(unix)]
     async fn worktree(
         &self,
         registered: &str,

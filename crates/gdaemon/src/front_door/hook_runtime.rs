@@ -3,7 +3,7 @@
 
 pub mod allow_audit;
 mod command_effects;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use command_effects::command_host as test_command_host;
 mod gateway;
 pub mod gateway_slot;
