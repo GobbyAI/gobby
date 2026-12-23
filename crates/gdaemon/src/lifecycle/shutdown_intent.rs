@@ -370,6 +370,11 @@ pub fn close_slot(slot: &MarkerSlot, stop_id: u64) -> bool {
 const ACTIVE_MARKER: &str = "shutdown_intent_active.json";
 const SOURCE_MARKER: &str = "shutdown_source.json";
 
+#[cfg(windows)]
+fn flush_windows_marker(file: &std::fs::File) -> io::Result<()> {
+    file.sync_all()
+}
+
 /// One staged `.<name>.<uuid>.tmp` sibling. Dropped, it removes the temp; after its rename the
 /// removal finds nothing. Its bytes are flushed with plain fsync, as Python's `os.fsync` does
 /// (src/gobby/shutdown_intent.py:177), not with a full drive-cache flush.
@@ -388,7 +393,10 @@ impl Staged {
         #[cfg(unix)]
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         file.write_all(bytes)?;
+        #[cfg(unix)]
         rustix::fs::fsync(&file)?;
+        #[cfg(windows)]
+        flush_windows_marker(&file)?;
         Ok(staged)
     }
 }

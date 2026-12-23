@@ -16,6 +16,7 @@ use gobby_core::{
     deployment::resolve_user_path,
     git_child::{GitExit, GitOutput},
 };
+#[cfg(unix)]
 use rustix::fs::{Access, access};
 use uuid::Uuid;
 
@@ -276,6 +277,20 @@ impl<'a, R: Registry> LocalWorktrees<'a, R> {
         self.scope.check_repo(self.scope.repository)?;
         self.scope.check_path(&record.path)
     }
+
+    /// The checkout's Git registration holds the request's branch at its commit, unlocked.
+    fn check_registration(&self, request: &CreateCheckout<'_>) -> Effect<()> {
+        let repo = self.scope.repository;
+        let expected = branch_ref(repo, request.name)?;
+        let entry = registration(repo, request.path)?
+            .ok_or_else(|| refusal("Checkout registration unavailable"))?;
+        if entry.branch.as_deref() != Some(expected.as_str())
+            || checkout_head(repo, request.path, &entry)? != request.base.commit
+        {
+            return Err(refusal("Checkout does not match its pinned branch"));
+        }
+        Ok(())
+    }
 }
 
 impl LocalScope<'_> {
@@ -288,6 +303,7 @@ impl LocalScope<'_> {
     }
 
     pub(crate) fn lock_for_create(&self, request: &CreateCheckout<'_>) -> Effect<RemovalLock> {
+        require_checkout_lock_provider()?;
         self.check_create_scope(request)?;
         // A missing parent gives RemovalLock no file to hold. Create it before reserving
         // the checkout so the worker owns a real lock even on the very first create.
@@ -365,6 +381,16 @@ impl LocalScope<'_> {
             Ok(()) => error,
             Err(cleanup) => WorktreeFailure(format!("{error}; cleanup failed: {cleanup}")),
         })
+    }
+
+    fn verify_created(repo: &Path, request: &CreateCheckout<'_>, reference: &str) -> Effect<()> {
+        let created = registration(repo, request.path)?
+            .ok_or_else(|| refusal("Created checkout registration is unavailable"))?;
+        let head = checkout_head(repo, request.path, &created)?;
+        if created.branch.as_deref() != Some(reference) || head != request.base.commit {
+            return Err(refusal("Created checkout differs from selected commit"));
+        }
+        Ok(())
     }
 
     /// Python's plain removal of a checkout whose create failed its own check
@@ -474,7 +500,15 @@ fn checkout_lock(path: &Path) -> Effect<RemovalLock> {
 }
 
 fn try_checkout_lock(path: &Path) -> Effect<Option<RemovalLock>> {
+    require_checkout_lock_provider()?;
     RemovalLock::acquire(path).map_err(|_| refusal("Checkout lock unavailable"))
+}
+
+fn require_checkout_lock_provider() -> Effect<()> {
+    if !RemovalLock::supported() {
+        return Err(refusal("Checkout locking is unavailable on this platform"));
+    }
+    Ok(())
 }
 
 /// Python bounds `git worktree add` at 60 s (`worktrees/git/_lifecycle.py:179`).
@@ -706,6 +740,7 @@ fn refuse_unmerged(repo: &Path, branch: &str, base: Option<&str>) -> Effect<()> 
 
 /// Refuse a folder that cannot be emptied before Git drops its registration
 /// (`_lifecycle.py:338-355`). Links are never followed.
+#[cfg(unix)]
 fn check_removable(checkout: &Path) -> std::io::Result<()> {
     if !checkout.exists() {
         return Ok(());
@@ -732,6 +767,14 @@ fn check_removable(checkout: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn check_removable(_checkout: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        ErrorKind::Unsupported,
+        "Cannot verify checkout write and search permissions on this platform",
+    ))
 }
 
 /// Python's forced removal and its fallback (`_lifecycle.py:488-546`): when Git fails and the
@@ -923,7 +966,8 @@ fn remove_registration(repo: &Path, path: &Path, deadline: Duration) -> Effect<(
     Ok(())
 }
 
-#[path = "native/recovery.rs"]
+#[cfg_attr(unix, path = "native/recovery.rs")]
+#[cfg_attr(windows, path = "native/recovery_unavailable.rs")]
 pub mod recovery;
 
 #[cfg(test)]

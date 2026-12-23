@@ -78,6 +78,7 @@ pub(crate) fn quarantine(context: &NativeContext<'_>) -> io::Result<Arc<dyn Nati
 }
 
 fn build(context: &NativeContext<'_>, step: Step) -> io::Result<Arc<dyn NativeStep>> {
+    crate::hook_spool::require_drain_provider()?;
     let fence = context
         .fence
         .ok_or_else(|| io::Error::other("hook inbox requires a lease fence"))?;

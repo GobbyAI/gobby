@@ -76,9 +76,13 @@ pub(crate) struct MailboxNotices {
 
 impl MailboxNotices {
     pub(crate) fn new(pool: Arc<Pool>, machine_id: Uuid, worker_ops: WorkerOps) -> Self {
+        #[cfg(windows)]
+        let _ = worker_ops;
         let wake = WorkerWake {
             pool: Arc::clone(&pool),
+            #[cfg(unix)]
             worker_ops,
+            #[cfg(unix)]
             notice: true,
         };
         let mailbox = Arc::new(Mailbox::new(Arc::clone(&pool), Arc::new(wake)));

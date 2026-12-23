@@ -308,6 +308,7 @@ impl Core {
         window: DrainWindow<'_>,
         own: &AtomicU64,
     ) -> Result<(), HookError> {
+        hook_spool::require_drain_provider().map_err(ordinary)?;
         if self.stopping() {
             return Err(ordinary("the drain is stopping"));
         }
