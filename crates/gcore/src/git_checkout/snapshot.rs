@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use super::Checkout;
+use super::{Checkout, CheckoutIdentity};
 use crate::files_home::Identity;
 use crate::files_home::sys::{
     DIRECTORY_FLAGS, c_name, fstat, identity, kind, list_directory, open_at, stat_at,
@@ -32,14 +32,14 @@ fn refused() -> io::Error {
 }
 
 /// Verifies the checkout at `root_path` and writes its snapshot.
-pub(super) fn take(root_path: PathBuf) -> io::Result<Checkout> {
+pub(super) fn take(root_path: PathBuf, verified: Option<CheckoutIdentity>) -> io::Result<Checkout> {
     let root = crate::held_directory::open(&root_path)?;
-    let marker = stat_at(root.as_raw_fd(), c".git")?;
-    let metadata = match kind(&marker) {
-        libc::S_IFDIR => main_metadata(&root, &root_path)?,
-        libc::S_IFREG => linked_metadata(&root, &marker)?,
-        _ => return Err(refused()),
-    };
+    let (marker, metadata) = checkout_metadata(&root_path, &root)?;
+    if let Some(expected) = &verified
+        && &metadata.observation(&root_path, &root, &marker)? != expected
+    {
+        return Err(refused());
+    }
     let objects_dir = open_at(metadata.common.as_raw_fd(), c"objects", DIRECTORY_FLAGS, 0)?;
     if holds_alternates(&objects_dir)? {
         return Err(refused());
@@ -72,7 +72,12 @@ pub(super) fn take(root_path: PathBuf) -> io::Result<Checkout> {
     link_objects(&objects, &directory.join("objects"))?;
 
     // The copies came from the metadata verified above only if it is still in place.
-    if marker_identity(&root)? != identity(&marker) || metadata.recheck(&root, &marker).is_err() {
+    if marker_identity(&root)? != identity(&marker)
+        || metadata.recheck(&root, &marker).is_err()
+        || verified
+            .as_ref()
+            .is_some_and(|expected| observe(&root_path, &root).ok().as_ref() != Some(expected))
+    {
         return Err(refused());
     }
     Ok(Checkout {
@@ -81,11 +86,34 @@ pub(super) fn take(root_path: PathBuf) -> io::Result<Checkout> {
         marker: identity(&marker),
         objects,
         objects_identity,
+        verified,
         snapshot,
         current_branch,
         holds_gitlink,
         oid_hex_len: hex,
     })
+}
+
+fn checkout_metadata(root_path: &Path, root: &File) -> io::Result<(libc::stat, Metadata)> {
+    let marker = stat_at(root.as_raw_fd(), c".git")?;
+    let metadata = match kind(&marker) {
+        libc::S_IFDIR => main_metadata(root, root_path)?,
+        libc::S_IFREG => linked_metadata(root, &marker)?,
+        _ => return Err(refused()),
+    };
+    Ok((marker, metadata))
+}
+
+pub(super) fn observe(root_path: &Path, root: &File) -> io::Result<CheckoutIdentity> {
+    let (marker, metadata) = checkout_metadata(root_path, root)?;
+    let observation = metadata.observation(root_path, root, &marker)?;
+    if !crate::held_directory::still_names(root_path, root)
+        || marker_identity(root)? != observation.marker
+    {
+        return Err(refused());
+    }
+    metadata.recheck(root, &marker)?;
+    Ok(observation)
 }
 
 /// The identity of the held root's `.git` entry itself.
@@ -111,6 +139,22 @@ struct Metadata {
 }
 
 impl Metadata {
+    fn observation(
+        &self,
+        root_path: &Path,
+        root: &File,
+        marker: &libc::stat,
+    ) -> io::Result<CheckoutIdentity> {
+        Ok(CheckoutIdentity {
+            root_path: root_path.to_owned(),
+            root: identity(&fstat(root.as_fd())?),
+            marker: identity(marker),
+            own: identity(&fstat(self.own.as_fd())?),
+            common: identity(&fstat(self.common.as_fd())?),
+            linked: self.linked.is_some(),
+        })
+    }
+
     /// A linked worktree's registration still holds; a main checkout needs nothing more.
     fn recheck(&self, root: &File, marker: &libc::stat) -> io::Result<()> {
         match &self.linked {

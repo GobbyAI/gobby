@@ -14,7 +14,10 @@ use gobby_test_support::http_sender::post_json;
 use serde_json::{Value, json};
 
 use super::late_marker::write_restart_marker;
-use super::{Drain, EXIT_WAIT, OPEN_WAIT, case, listener, node_dir, start, test_hub, wait_until};
+use super::{
+    Drain, EXIT_WAIT, OPEN_WAIT, PARK_WAIT, PARKED, case, listener, node_dir, start, test_hub,
+    wait_until,
+};
 
 /// What a test's failures equal when it has none.
 const NONE: Vec<String> = Vec::new();
@@ -32,6 +35,7 @@ const STALLED_FRAME: Duration = Duration::from_secs(3);
 /// The end of every committed stop, from its commit.
 const TEARDOWN_END: Duration = Duration::from_millis(31_500);
 const LOG_POLL: Duration = Duration::from_millis(2);
+const BACK_PARK_ARM: &str = "recovery-arm-back-park.json";
 
 /// The text of every log file under the test home.
 fn logs(home: &Path) -> String {
@@ -86,15 +90,155 @@ fn entry_failure(written: Instant, entered: Instant, bound: Duration) -> Option<
     (took > bound).then(|| format!("shutdown was entered {took:?} after SIGTERM, over {bound:?}"))
 }
 
-/// A started Rust-leg drain parked in its BACK notice, or the start's failure.
+#[derive(Debug, Default)]
+struct BackParkProgress {
+    listener_eligible: Option<bool>,
+    arm_published: bool,
+    arm_consumed: bool,
+    proof_matched: bool,
+}
+
+/// Starts a Rust-leg drain and returns any failure to reach the BACK notice park.
 fn parked(name: &str, drain: Value) -> (Drain, Vec<String>) {
     let spec = case(name, listener(), &["sessions", "session_inbox"], drain);
     let drain = start(&spec).expect("start");
-    let mut failures = Vec::new();
-    if let Err(failure) = drain.wait_parked("the BACK notice") {
-        failures.push(failure);
-    }
+    let mut progress = BackParkProgress::default();
+    let failures = match arm_back_park(&drain, &mut progress) {
+        Ok(()) => {
+            eprintln!("BACK park verified for {name} on periodic.poll");
+            Vec::new()
+        }
+        Err(phase) => {
+            let native_notice_frame = drain.frames().iter().any(|frame| {
+                frame["op"] == "submit_notice_wakes" || frame["op"] == "restart_notice"
+            });
+            let notice_log = logs(&drain.home);
+            let notice_warning = [
+                "Daemon notice refused",
+                "Daemon notice failed",
+                "Daemon notice reached its deadline",
+            ]
+            .iter()
+            .any(|message| notice_log.contains(*message));
+            vec![format!(
+                "BACK park did not reach {phase} within {PARK_WAIT:?}: admission {:?}, \
+                 recovery pending {:?}, progress {progress:?}, park present {}, native notice frame {}, \
+                 daemon notice warning {}{}",
+                drain.admission(),
+                drain.row_pending(),
+                drain.home.join(PARKED).is_file(),
+                native_notice_frame,
+                notice_warning,
+                drain.notes()
+            )]
+        }
+    };
     (drain, failures)
+}
+
+fn arm_back_park(drain: &Drain, progress: &mut BackParkProgress) -> Result<(), &'static str> {
+    let deadline = Instant::now() + PARK_WAIT;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    if !wait_until(remaining(), || {
+        drain.admission().as_deref() == Some("open")
+            && drain.row_pending() == Some(false)
+            && !remaining().is_zero()
+    }) {
+        return Err("open admission and completed recovery");
+    }
+
+    let recipient = drain.session_ids["listener"]
+        .as_str()
+        .ok_or("seeded listener identity")?;
+    let machine = drain
+        .machine_id
+        .as_str()
+        .ok_or("fixture machine identity")?;
+    let listener_is_local_and_active =
+        listener_eligible(&drain.database_url, recipient, machine, deadline)?;
+    progress.listener_eligible = Some(listener_is_local_and_active);
+    if !listener_is_local_and_active || remaining().is_zero() {
+        return Err("active listener on the fixture machine");
+    }
+
+    let attempt = uuid::Uuid::new_v4().to_string();
+    let arm = drain.home.join(BACK_PARK_ARM);
+    let draft = arm.with_extension("tmp");
+    std::fs::write(
+        &draft,
+        json!({"attempt": attempt, "listener": recipient}).to_string(),
+    )
+    .and_then(|()| std::fs::rename(&draft, &arm))
+    .map_err(|_| "arm publication")?;
+    progress.arm_published = true;
+    let marker = drain.home.join(PARKED);
+    let proof = json!({"attempt": attempt, "carrier": "periodic.poll"});
+    if !wait_until(remaining(), || {
+        progress.arm_consumed = !arm.exists();
+        progress.proof_matched = std::fs::read(&marker)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+            .as_ref()
+            == Some(&proof);
+        progress.arm_consumed && progress.proof_matched && !remaining().is_zero()
+    }) {
+        return Err("consumed arm and matching periodic.poll park proof");
+    }
+    // The serve loop awaits each frame before reading another, and the recorder appends
+    // its answer before returning. The parked poll must still be the last record.
+    if !drain.frames().last().is_some_and(|frame| {
+        frame["command"] == "invoke" && frame["op"] == "periodic.poll" && frame["stopping"] == false
+    }) || remaining().is_zero()
+    {
+        return Err("live periodic.poll frame at park entry");
+    }
+    Ok(())
+}
+
+fn listener_eligible(
+    database_url: &str,
+    recipient: &str,
+    machine: &str,
+    deadline: Instant,
+) -> Result<bool, &'static str> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "isolated listener lookup runtime")?;
+    runtime.block_on(async {
+        tokio::time::timeout_at(deadline.into(), async {
+            let (database, connection) =
+                tokio_postgres::connect(database_url, tokio_postgres::NoTls)
+                    .await
+                    .map_err(|_| "isolated listener database connection")?;
+            tokio::spawn(connection);
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            if remaining_ms == 0 {
+                return Err("isolated listener lookup deadline");
+            }
+            // Also release a server-side lock wait if the client deadline closes the socket.
+            database
+                .query_one(
+                    "SELECT set_config('statement_timeout', $1, false)",
+                    &[&remaining_ms.to_string()],
+                )
+                .await
+                .map_err(|_| "isolated listener statement timeout")?;
+            let row = database
+                .query_opt(
+                    "SELECT status = 'active' AND machine_id::text = $2
+                     FROM sessions WHERE id::text = $1",
+                    &[&recipient, &machine],
+                )
+                .await
+                .map_err(|_| "isolated listener lookup")?;
+            Ok(row.is_some_and(|row| row.get::<_, Option<bool>>(0) == Some(true)))
+        })
+        .await
+        .map_err(|_| "isolated listener lookup deadline")?
+    })
 }
 
 fn post(drain: &Drain, path: &str) -> Result<(), String> {

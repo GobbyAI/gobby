@@ -22,6 +22,7 @@ use gobby_comms::runtime::{
 };
 use gobby_comms::telegram_decisions::DecisionLocks;
 use gobby_comms::webhook_ingress::BASE_URL_KEY;
+use gobby_core::comms_mirror_read::CommsMirrorRead;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -126,6 +127,11 @@ impl CommsActivation {
     /// Returns the operator port when it is available in the native composition.
     pub fn operator_io(&self) -> Option<&dyn OperatorIo> {
         Some(self.operator.as_ref())
+    }
+
+    /// The attachment reader owned by this activation.
+    pub fn mirror_read(&self) -> Arc<dyn CommsMirrorRead> {
+        self.operator.clone()
     }
 
     fn compose_inner(
