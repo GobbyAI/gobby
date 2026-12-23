@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use gobby_core::agent_build::{AGENT_BUILD_ROOT_KEY, validate_build_root};
+use gobby_core::config::embedding_keys;
 use regex::Regex;
 
 use super::interpret::{self, Refusal};
@@ -553,7 +554,7 @@ fn refused_tree(
 pub fn secret_name(key: &str) -> String {
     match key {
         "databases.falkordb.password" => return "falkordb_password".to_string(),
-        "ai.embeddings.api_key" => return "embeddings_api_key".to_string(),
+        embedding_keys::AI_API_KEY => return "embeddings_api_key".to_string(),
         _ => {}
     }
     static OUTSIDE: LazyLock<Regex> =
