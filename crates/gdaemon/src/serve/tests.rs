@@ -1,8 +1,12 @@
 //! `gdaemon serve` tests: bootstrap loading, bind addresses, the accept loop and the fd limit.
 
-use super::doors::{AcceptSource, accept};
+#[cfg(unix)]
+use super::doors::AcceptSource;
+use super::doors::accept;
 use super::*;
+#[cfg(unix)]
 use gobby_core::family::Extensions;
+use std::time::Duration;
 use tokio::net::TcpStream;
 
 mod serving_owner {

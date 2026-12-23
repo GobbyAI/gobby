@@ -7,8 +7,6 @@ pub use embedding_generation::{ServingConsumer, ServingSource};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
-#[cfg(all(test, unix))]
-use std::time::Duration;
 use std::{net::SocketAddr, path::Path};
 
 use anyhow::{Context, Result};
