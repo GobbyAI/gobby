@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::DirBuilder;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,7 @@ pub enum Fetch {
     MoveStaging(PathBuf),
     WriteThenFail,
     PolicyRefused,
+    #[cfg(unix)]
     Symlink(PathBuf),
     Directory,
 }
@@ -130,6 +132,7 @@ impl ChannelAdapter for Adapter {
                 Fetch::PolicyRefused => {
                     return Err(AdapterError::Platform("fixture cap refusal".into()));
                 }
+                #[cfg(unix)]
                 Fetch::Symlink(target) => {
                     std::os::unix::fs::symlink(target, into).unwrap();
                     "text/plain"
@@ -747,8 +750,14 @@ impl Fixture {
         transcriber: Option<Arc<dyn Transcriber>>,
     ) -> Self {
         let files_home = tempfile::tempdir().unwrap();
-        DirBuilder::new()
-            .mode(0o700)
+        let builder = DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        builder
             .create(files_home.path().join("comms_attachments"))
             .unwrap();
         let channel = ChannelConfig {
