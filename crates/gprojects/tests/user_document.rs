@@ -17,8 +17,11 @@ use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
     PublishRefused, config_channel,
 };
-use gobby_core::route_family::{ProxiedCheck, RouteFamily};
+#[cfg(unix)]
+use gobby_core::route_family::ProxiedCheck;
+use gobby_core::route_family::RouteFamily;
 use gobby_projects::ProjectsFamily;
+#[cfg(unix)]
 use gobby_projects::user_document::read_user_profile;
 use serde_json::{Value, json};
 use tempfile::TempDir;
