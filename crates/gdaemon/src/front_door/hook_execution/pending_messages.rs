@@ -69,20 +69,15 @@ pub(super) fn open(context: &FamilyContext) -> bool {
 
 fn eligible(event: &HookEvent) -> bool {
     let grok = event.source == SessionSource::Grok;
-    (matches!(
+    matches!(
         event.event_type,
         HookEventType::BeforeAgent | HookEventType::BeforeTool | HookEventType::AfterTool
-    ) || (grok
-        && matches!(
-            event.event_type,
-            HookEventType::Stop | HookEventType::SubagentStop
-        )))
-        && !(event.source == SessionSource::Claude
-            && event
-                .data
-                .get("agent_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.trim().is_empty()))
+    ) && !(event.source == SessionSource::Claude
+        && event
+            .data
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty()))
         && !(event.event_type == HookEventType::BeforeAgent
             && event
                 .data
@@ -217,10 +212,7 @@ impl<'a> Delivery<'a> {
                 .enqueue_mailbox(session_id, components, &|| open(context))
                 .await
                 .ok()?;
-            if matches!(
-                event.event_type,
-                HookEventType::BeforeTool | HookEventType::Stop | HookEventType::SubagentStop
-            ) {
+            if event.event_type == HookEventType::BeforeTool {
                 for component in selected {
                     if !delivery.context.is_empty() {
                         delivery.context.push_str("\n\n");

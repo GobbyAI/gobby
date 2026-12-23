@@ -109,6 +109,7 @@ fn seed(client: &mut postgres::Client, skip_readiness: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn ungated_native_hook_carries_mail_once_before_acknowledgement() -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;

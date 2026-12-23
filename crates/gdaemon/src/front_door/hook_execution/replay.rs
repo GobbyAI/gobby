@@ -257,14 +257,84 @@ pub(super) async fn prepare_receipt(
         return port
             .prepare_replay(request, scope)
             .await
-            .map_err(|error| match error {
-                DispatchError::CallerScopeRefused => AdapterExecutionError::Forbidden {
-                    code: BINDING_CHANGED,
-                },
-                error => unavailable(error.to_string()),
-            });
+            .map_err(receipt_error);
     }
     Ok(prepare_delivery_receipt(port, request).await)
+}
+
+pub(super) async fn prepare_mailbox_receipt(
+    port: &dyn ReceiptPreparation,
+    request: ReceiptRequest<'_>,
+    binding: (Uuid, HookMutationScope),
+    open: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<(Option<PreparedReceipt>, bool), AdapterExecutionError> {
+    port.prepare_mailbox(request, binding, open)
+        .await
+        .map_err(receipt_error)
+}
+
+fn receipt_error(error: DispatchError) -> AdapterExecutionError {
+    match error {
+        DispatchError::CallerScopeRefused => AdapterExecutionError::Forbidden {
+            code: BINDING_CHANGED,
+        },
+        error => unavailable(error.to_string()),
+    }
+}
+
+#[tokio::test]
+async fn mailbox_caller_scope_refused_keeps_the_binding_changed_answer() {
+    struct RefusesMailbox;
+
+    impl ReceiptPreparation for RefusesMailbox {
+        fn prepare<'a>(
+            &'a self,
+            _request: ReceiptRequest<'a>,
+        ) -> gobby_core::route_family::BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>>
+        {
+            Box::pin(std::future::ready(Ok(None)))
+        }
+
+        fn prepare_mailbox<'a>(
+            &'a self,
+            _request: ReceiptRequest<'a>,
+            _binding: (Uuid, HookMutationScope),
+            _open: &'a (dyn Fn() -> bool + Send + Sync),
+        ) -> gobby_core::route_family::BoxFut<
+            'a,
+            Result<(Option<PreparedReceipt>, bool), DispatchError>,
+        > {
+            Box::pin(std::future::ready(Err(DispatchError::CallerScopeRefused)))
+        }
+    }
+
+    let id = Uuid::from_u128(1);
+    let effects = Default::default();
+    assert!(matches!(
+        prepare_mailbox_receipt(
+            &RefusesMailbox,
+            ReceiptRequest {
+                scope: EpochScope::Local,
+                session_id: &id.to_string(),
+                envelope_id: "mailbox-refusal",
+                execution_num: None,
+                staged_effects: &effects,
+                skip_empty_receipt: false,
+            },
+            (
+                id,
+                HookMutationScope {
+                    machine_id: id,
+                    project_id: id
+                }
+            ),
+            &|| true,
+        )
+        .await,
+        Err(AdapterExecutionError::Forbidden {
+            code: BINDING_CHANGED
+        })
+    ));
 }
 
 impl HookExecution {

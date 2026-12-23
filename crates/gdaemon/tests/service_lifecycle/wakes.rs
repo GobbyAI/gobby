@@ -353,8 +353,6 @@ fn a_won_receipt_marks_its_message_once_and_a_later_generation_marks_nothing() {
     assert!(!report.processes_alive_at_drop);
 }
 
-/// An acknowledgement written while the replacement's gate is shut stays in the inbox; after the
-/// open the first receipted hook's sweep consumes it and marks the message.
 #[test]
 fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowledged() {
     let Some(_url) = test_hub() else { return };
@@ -380,6 +378,22 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
     let briefing = || seed_command(&daemon, &["grok-briefing", session])["ids"].clone();
     let mut tool = pre_tool_use(&daemon, &credentials.external_id);
     tool["source"] = json!("grok");
+    let mut stop = tool.clone();
+    stop["hook_type"] = json!("Stop");
+    stop["input_data"]["hook_event_name"] = json!("Stop");
+    let id = envelope_id(now_ms());
+    let (status, response) = post_hook_for_session(&daemon, &id, &stop, Some(&credentials))
+        .expect("Grok's stop hook answered");
+    assert_eq!(status, 200);
+    assert!(response["hookSpecificOutput"]["additionalContext"].is_null());
+    assert_eq!(
+        briefing(),
+        json!([]),
+        "Stop never queues fresh mailbox entries"
+    );
+    for message in &messages {
+        assert!(delivered_at(&daemon, message).is_null());
+    }
     let mut prompt = tool.clone();
     prompt["hook_type"] = json!("UserPromptSubmit");
     prompt["input_data"]["hook_event_name"] = json!("UserPromptSubmit");
@@ -486,6 +500,8 @@ fn native_mail_overlap_keeps_the_older_receipt_and_preserves_the_regular_receipt
     assert!(!report.processes_alive_at_drop);
 }
 
+/// An acknowledgement written while the replacement's gate is shut stays in the inbox; after the
+/// open the first receipted hook's sweep consumes it and marks the message.
 #[test]
 fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
     let Some(_url) = test_hub() else { return };

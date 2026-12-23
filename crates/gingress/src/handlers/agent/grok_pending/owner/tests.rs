@@ -229,6 +229,108 @@ fn grok_pending_owner_preserves_briefing_until_receipt() -> anyhow::Result<()> {
 
 const DIRECTIVE: &str = "Load the fixture plan guide.";
 
+fn mailbox_component(id: Uuid) -> PendingComponent {
+    PendingComponent {
+        id: mailbox_component_id(&id.to_string()),
+        text: "Mailbox fixture".into(),
+        message_ids: vec![id.to_string()],
+        parts: Vec::new(),
+        staged_effects: Map::new(),
+        plan_directive: None,
+    }
+}
+
+#[test]
+fn grok_stop_with_only_pending_mail_keeps_its_response_context() -> anyhow::Result<()> {
+    let mut state = PendingState::default();
+    state
+        .briefing
+        .enqueue(mailbox_component(Uuid::from_u128(1)));
+    let mut variables = Map::new();
+    state.write_variables(&mut variables)?;
+    let mut response = HookResponse {
+        context: Some("Stop context".into()),
+        context_parts: vec![("stop".into(), "Stop context".into())],
+        ..HookResponse::default()
+    };
+    let changed = prepare_response(
+        &mut variables,
+        &event(
+            HookEventType::Stop,
+            "1740000000000-00000000-0000-4000-8000-000000000001",
+        ),
+        &mut response,
+        Uuid::parse_str(SESSION)?,
+        false,
+        &[],
+    )?;
+    assert!(!changed);
+    assert_eq!(response.context.as_deref(), Some("Stop context"));
+    assert_eq!(
+        response.context_parts,
+        [("stop".to_owned(), "Stop context".to_owned())]
+    );
+    Ok(())
+}
+
+#[test]
+fn grok_mailbox_prunes_delivered_and_missing_entries_before_the_cap() -> anyhow::Result<()> {
+    let database = database()?;
+    let session = Uuid::parse_str(SESSION)?;
+    let delivered = Uuid::from_u128(1);
+    let fresh = Uuid::from_u128(2);
+    let mut state = PendingState::default();
+    state.briefing.enqueue(mailbox_component(delivered));
+    for id in (100_u128..).take(BRIEFING_MAX_COMPONENTS - 1) {
+        state
+            .briefing
+            .enqueue(mailbox_component(Uuid::from_u128(id)));
+    }
+    let mut queued = Map::new();
+    state.write_variables(&mut queued)?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.execute(
+        "UPDATE session_variables SET variables = variables || $2 WHERE session_id = $1",
+        &[&session, &Value::Object(queued)],
+    )?;
+    client.execute(
+        "INSERT INTO inter_session_messages (id, from_session, to_session, content, sent_at, delivered_at)
+         VALUES ($1, $3, $3, 'Delivered fixture', now(), now()),
+                ($2, $3, $3, 'Fresh fixture', now(), NULL)",
+        &[&delivered, &fresh, &session],
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-grok-mailbox-prune-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        let fresh = mailbox_component(fresh);
+        let selected = GrokPendingOwner::new(&pool)
+            .enqueue_mailbox(
+                session,
+                vec![mailbox_component(delivered), fresh.clone()],
+                &|| true,
+            )
+            .await?;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, fresh.id);
+        let stored = variables(&pool).await?;
+        let briefing = stored[BRIEFING_VARIABLE]
+            .as_array()
+            .expect("briefing queue");
+        assert_eq!(briefing.len(), 1);
+        assert_eq!(briefing[0]["id"], fresh.id);
+        Ok(())
+    })
+}
+
 #[test]
 fn grok_plan_filter_preserves_other_contributors_and_effects() -> anyhow::Result<()> {
     let database = database()?;
@@ -341,7 +443,8 @@ fn grok_plan_filter_rechecks_final_effect_after_directive_page_ack() -> anyhow::
             &tool,
             &mut response,
             session,
-            false
+            false,
+            &[],
         )?);
         let effects = &response.metadata[STAGED_EFFECTS];
         assert_eq!(effects["grok_context_ids"], json!(["page:6:prompt:2:2"]));

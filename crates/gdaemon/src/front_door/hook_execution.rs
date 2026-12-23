@@ -496,6 +496,7 @@ impl HookExecution {
         let recipient = carrier.zip(row.as_ref()).filter(|(session, row)| {
             !replayed
                 && mode == SweepMode::Live
+                && scope == EpochScope::Local
                 && *session == row.id
                 && (verified_agent.as_ref().is_some_and(|agent| {
                     Uuid::parse_str(&agent.machine_id).ok() == Some(row.machine_id)
@@ -582,9 +583,10 @@ impl HookExecution {
                         project_id: row.project_id,
                     },
                 );
-                port.prepare_mailbox(request, binding, &|| pending_messages::open(&self.context))
-                    .await
-                    .unwrap_or((None, false))
+                replay::prepare_mailbox_receipt(port, request, binding, &|| {
+                    pending_messages::open(&self.context)
+                })
+                .await?
             }
             (request, _, _) => (
                 replay::prepare_receipt(port, request, mutation_scope).await?,

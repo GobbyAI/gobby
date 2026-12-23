@@ -1,6 +1,9 @@
 //! Dormant handler binding for Grok pending context.
 
-use gobby_core::postgres_pool::Pool;
+use std::collections::HashSet;
+
+use gobby_agents::messaging::mailbox::pending_ids_in;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::mutate_in;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
@@ -16,6 +19,7 @@ use super::paging::{
 };
 use super::state::{
     BRIEFING_VARIABLE, DELIVERY_VARIABLE, PendingState, QueueCodecError, TURN_CONTEXT_VARIABLE,
+    read_queue,
 };
 use super::{PendingComponent, PendingQueue};
 use crate::envelope::python_strip;
@@ -57,11 +61,22 @@ impl<'a> GrokPendingOwner<'a> {
     pub async fn enqueue_mailbox(
         &self,
         session: Uuid,
-        components: Vec<PendingComponent>,
+        mut components: Vec<PendingComponent>,
         open: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Vec<PendingComponent>, PendingContextError> {
         self.pool
             .transaction(None, async |tx| {
+                if !open() {
+                    return Ok(Ok(Vec::new()));
+                }
+                let (stale, pending) =
+                    match check_mailbox_components(tx, session, &components).await {
+                        Ok(state) => state,
+                        Err(error) => return Ok(Err(error)),
+                    };
+                components.retain(|component| {
+                    mailbox_id(component).is_some_and(|id| pending.contains(&id))
+                });
                 mutate_in(tx, session, RESPONSE_KEYS, false, |variables| {
                     let queued = || {
                         if !open() {
@@ -69,6 +84,7 @@ impl<'a> GrokPendingOwner<'a> {
                         }
                         let mut state =
                             PendingState::from_variables(variables).map_err(codec_error)?;
+                        let pruned = state.briefing.acknowledge(&stale);
                         let before = state.briefing.pending().len();
                         for component in &components {
                             if state.briefing.pending().len() >= BRIEFING_MAX_COMPONENTS {
@@ -95,7 +111,7 @@ impl<'a> GrokPendingOwner<'a> {
                                 state.briefing.enqueue(component.clone());
                             }
                         }
-                        let changed = state.briefing.pending().len() != before;
+                        let changed = pruned || state.briefing.pending().len() != before;
                         if changed {
                             state.write_variables(variables).map_err(codec_error)?;
                         }
@@ -139,6 +155,10 @@ impl<'a> GrokPendingOwner<'a> {
         let mut next_response = response.clone();
         self.pool
             .transaction(None, async |tx| {
+                let stale = match check_mailbox_components(tx, session, &[]).await {
+                    Ok((stale, _)) => stale,
+                    Err(error) => return Ok(Err(error)),
+                };
                 mutate_in(
                     tx,
                     session,
@@ -150,6 +170,7 @@ impl<'a> GrokPendingOwner<'a> {
                         &mut next_response,
                         session,
                         stash,
+                        &stale,
                     ) {
                         Ok(changed) => (Ok(()), changed),
                         Err(error) => (Err(error), false),
@@ -229,6 +250,46 @@ fn codec_error(_: QueueCodecError) -> PendingContextError {
     storage_error("invalid pending context state")
 }
 
+fn mailbox_id(component: &PendingComponent) -> Option<Uuid> {
+    Uuid::parse_str(component.id.strip_prefix(MAILBOX_PREFIX)?).ok()
+}
+
+async fn check_mailbox_components(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    incoming: &[PendingComponent],
+) -> Result<(Vec<String>, HashSet<Uuid>), PendingContextError> {
+    // Both reads and the update share the session variables advisory lock.
+    let briefing = mutate_in(tx, session, &[BRIEFING_VARIABLE], false, |variables| {
+        (read_queue(variables.get(BRIEFING_VARIABLE)), false)
+    })
+    .await
+    .map_err(|_| storage_error("mailbox briefing read failed"))?
+    .map_err(codec_error)?;
+    let mailbox = briefing
+        .pending()
+        .iter()
+        .filter(|component| is_mailbox_component(&component.id))
+        .map(|component| (&component.id, mailbox_id(component)))
+        .collect::<Vec<_>>();
+    let ids = mailbox
+        .iter()
+        .filter_map(|(_, id)| *id)
+        .chain(incoming.iter().filter_map(mailbox_id))
+        .collect::<Vec<_>>();
+    let pending = pending_ids_in(tx, session, &ids)
+        .await
+        .map_err(|_| storage_error("mailbox pending ID read failed"))?
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let stale = mailbox
+        .into_iter()
+        .filter(|(_, id)| id.is_none_or(|id| !pending.contains(&id)))
+        .map(|(component, _)| component.clone())
+        .collect();
+    Ok((stale, pending))
+}
+
 fn bound_grok(event: &HookEvent) -> Result<Option<Uuid>, PendingContextError> {
     if event.source != SessionSource::Grok {
         return Ok(None);
@@ -248,9 +309,11 @@ fn prepare_response(
     response: &mut HookResponse,
     session: Uuid,
     stash: bool,
+    stale_mailbox: &[String],
 ) -> Result<bool, PendingContextError> {
     let mut state = PendingState::from_variables(variables).map_err(codec_error)?;
-    let mut changed = stash && stash_response(&mut state, event, response, session);
+    let mut changed = state.briefing.acknowledge(stale_mailbox);
+    changed |= stash && stash_response(&mut state, event, response, session);
     if state.delivery.is_none() {
         let needs_plan = variables.get(PLAN_MODE).and_then(Value::as_bool) == Some(true)
             && variables.get(PLAN_DELIVERED).and_then(Value::as_bool) != Some(true);
@@ -280,8 +343,10 @@ fn prepare_response(
             prepared
                 .represented
                 .retain(|component| !is_mailbox_component(&component.id));
-            apply_prepared(response, prepared, session)?;
-            changed = true;
+            if !prepared.represented.is_empty() {
+                apply_prepared(response, prepared, session)?;
+                changed = true;
+            }
         }
     }
     if changed {

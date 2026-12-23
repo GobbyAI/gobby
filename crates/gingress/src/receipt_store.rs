@@ -118,8 +118,7 @@ impl HubReceiptPreparation {
             return Ok((None, false));
         };
         if let Some(identity) = authority
-            && ((!matches!(identity, ReceiptAuthority::Mailbox(..))
-                && request.scope != EpochScope::Local)
+            && (request.scope != EpochScope::Local
                 || request.envelope_id.is_empty()
                 || session_id != identity.session().to_string())
         {
