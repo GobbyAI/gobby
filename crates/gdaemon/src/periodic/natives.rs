@@ -3,6 +3,7 @@
 mod comms_retention;
 mod hook_retention;
 mod skills_retention;
+mod workflow_audit_retention;
 
 use std::io;
 use std::sync::Arc;
@@ -459,6 +460,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         claim_sweep::step,
     )
     .cut(CLAIM_SWEEP_CUT, claim_sweep::cut_active),
+    NativeEntry::existing(
+        workflow_audit_retention::GROUP,
+        workflow_audit_retention::STEP,
+        Some("hooks"),
+        true,
+        workflow_audit_retention::step,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
     NativeEntry::existing(
         LOOP_PROGRESS_CLEANUP,
         LOOP_PROGRESS_CLEANUP,

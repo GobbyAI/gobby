@@ -180,6 +180,14 @@ fn workflow_audit_retention_uses_captured_cutoff() -> Result<()> {
             assert!(outcome.ok, "{outcome:?}");
             assert_eq!(survivors(admin)?, [2, 3]);
         }
+        seed_old(admin)?;
+        admin
+            .batch_execute("ALTER TABLE workflow_audit_log RENAME TO parked_workflow_audit_log")?;
+        let outcome = execute(runtime, &step, Some(json!(3)));
+        admin
+            .batch_execute("ALTER TABLE parked_workflow_audit_log RENAME TO workflow_audit_log")?;
+        assert!(outcome.ok && outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(survivors(admin)?, [1, 2, 3]);
         Ok(())
     })
 }
