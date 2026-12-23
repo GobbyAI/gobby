@@ -23,8 +23,8 @@ use gobby_core::mcp::{
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_core::schema::SchemaRunner;
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -1438,20 +1438,18 @@ impl Hub {
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("the test hub guard admits the URL");
         let run = tokio::task::spawn_blocking(move || {
-            let run = start_run_database(&guard).expect("a run database");
-            let mut connection =
-                connect_readwrite_without_grant(run.url()).expect("a schema connection");
-            SchemaRunner::new(&mut connection, "public")
-                .and_then(|runner| {
-                    runner
-                        .with_catalog_lock_wait(
-                            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                        )
-                        .apply()
-                })
-                .expect("the schema applies");
-            run
+            let identity = schema_identity();
+            start_migrated_run_database(
+                &guard,
+                identity.runner_protocol_version,
+                &identity.root_hash,
+                |url| {
+                    let mut client = connect_readwrite_without_grant(url)?;
+                    SchemaRunner::new(&mut client, "public")?.apply()?;
+                    Ok(())
+                },
+            )
+            .expect("a migrated run database")
         })
         .await
         .expect("the run database task");

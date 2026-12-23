@@ -204,7 +204,8 @@ test-group = 'recovery-crash-points'
 [[profile.default.overrides]]
 # Full-daemon and loopback tests each start gdaemon and a Python worker on their
 # own database. One at a time keeps the shared test hub's tmpfs and ports bounded.
-filter = 'binary(suite) & (test(/^full_daemon(_hook_claims|_session_token)?::/) | test(/^loopback_network::/) | test(/^recovery_serve::/) | test(/^recovery_crash_points::/) | test(/^service_lifecycle::/) | test(/^service_drain::/))'
+# The gw2 rows start a full daemon each too; run in parallel, 18 of them stalled together.
+filter = 'binary(suite) & (test(/^full_daemon(_hook_claims|_session_token)?::/) | test(/^loopback_network::/) | test(/^recovery_serve::/) | test(/^recovery_crash_points::/) | test(/^service_lifecycle::/) | test(/^service_drain::/) | test(/^mcp_gw2_(agent|harness|native)::/))'
 test-group = 'harness-full-daemon'
 
 [[profile.default.overrides]]

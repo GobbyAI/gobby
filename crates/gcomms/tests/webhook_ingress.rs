@@ -241,6 +241,7 @@ impl SecretLookup for Secrets {
     fn resolve(&self, name: &str) -> Option<String> {
         match name {
             "slack_signing" => Some(SLACK_SECRET.to_owned()),
+            "tg_hook" => Some(TELEGRAM_SECRET.to_owned()),
             "twilio_token" => Some(TWILIO_TOKEN.to_owned()),
             "teams_app" => teams_fixture()["app_id"].as_str().map(str::to_owned),
             _ => None,
@@ -418,7 +419,7 @@ impl Harness {
                 Some("$secret:slack_signing"),
                 slack_binding.clone(),
             ),
-            channel("telegram", Some(TELEGRAM_SECRET), json!({})),
+            channel("telegram", Some("$secret:tg_hook"), json!({})),
             channel(
                 "discord",
                 Some(&discord_key),
@@ -502,6 +503,157 @@ impl Harness {
     async fn post(&self, channel: &str, headers: &Headers, body: impl Into<Body>) -> Result<Reply> {
         send(&self.router, post(channel, headers, body)?).await
     }
+}
+
+#[tokio::test]
+async fn telegram_plaintext_configuration_never_becomes_active() -> Result<()> {
+    use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, PollingManager};
+    use gobby_comms::runtime::{ActivationError, AdapterFactory, ChannelRuntime, RetryPolicy};
+    use gobby_comms::telegram_adapter::{ChannelConfigWriter, TelegramAdapter};
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    struct Writer;
+
+    impl ChannelConfigWriter for Writer {
+        fn update(
+            &self,
+            _channel_id: Uuid,
+            _values: Map<String, Value>,
+        ) -> BoxFut<'_, Result<(), AdapterError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct TelegramFactory(Arc<TelegramAdapter>);
+
+    impl AdapterFactory for TelegramFactory {
+        fn adapter(&self, channel_type: &str) -> Option<Arc<dyn ChannelAdapter>> {
+            (channel_type == "telegram").then(|| Arc::clone(&self.0) as Arc<dyn ChannelAdapter>)
+        }
+
+        fn webhook_base_url(&self) -> String {
+            "https://hooks.test".into()
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let root = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let body = r#"{"ok":true,"result":{"id":17,"username":"fixture_bot"}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        for _ in 0..3 {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            let mut content_length = 0;
+            loop {
+                line.clear();
+                if socket.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse()?;
+                }
+            }
+            tokio::io::copy(
+                &mut (&mut socket).take(content_length),
+                &mut tokio::io::sink(),
+            )
+            .await?;
+            socket.get_mut().write_all(response.as_bytes()).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let adapter = Arc::new(TelegramAdapter::with_api_root(&root, Arc::new(Writer)));
+    let sink = Arc::new(FakeSink::default());
+    let policy = RetryPolicy::default();
+    let runtime = Arc::new(ChannelRuntime::new(
+        Arc::new(Pool::build(
+            "postgresql://fixture@127.0.0.1:1/fixture",
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-telegram-activation-fixture".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )?),
+        Arc::new(TelegramFactory(adapter)),
+        Arc::new(Secrets),
+        policy,
+        Arc::new(PollingManager::new(
+            sink.clone(),
+            DEFAULT_POLL_INTERVAL,
+            policy,
+        )),
+    ));
+    let mut channel = ChannelConfig {
+        id: Uuid::new_v4(),
+        channel_type: "telegram".into(),
+        name: "telegram-fixture".into(),
+        enabled: true,
+        config_json: Map::from_iter([("bot_token".into(), json!("17:fake"))]),
+        webhook_secret: Some("fixture-setting".into()),
+    };
+    let activation = runtime.activate(&channel).await;
+    assert!(
+        !runtime.is_active(&channel.name),
+        "an invalid webhook setting must not publish an active channel"
+    );
+    assert!(
+        matches!(activation, Err(ActivationError::Adapter(AdapterError::Config(text)))
+        if text == "Telegram webhook secret must be a secret-store reference")
+    );
+
+    let (_publisher, config) = config_channel(epoch(1, &[]));
+    let ingress = Arc::new(WebhookIngress::new(
+        runtime.clone(),
+        sink.clone(),
+        Arc::new(Secrets),
+        Arc::new(Keys::default()),
+        teams_time,
+    ));
+    let router = webhook_router(Some(ingress), config);
+    let reply = send(&router, post(&channel.name, &Vec::new(), "{}")?).await?;
+    assert_detail(
+        &reply,
+        StatusCode::BAD_REQUEST,
+        "Channel 'telegram-fixture' not found or not active",
+    );
+    assert!(sink.batches.lock().expect("batches").is_empty());
+
+    channel.webhook_secret = Some("$secret:tg_hook".into());
+    let activation = runtime.activate(&channel).await;
+    server.abort();
+    match server.await {
+        Ok(result) => result?,
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => return Err(error.into()),
+    }
+    activation?;
+    assert!(runtime.is_active(&channel.name));
+
+    let body = json!({
+        "update_id": 24,
+        "message": {
+            "message_id": 9,
+            "from": {"id": 42, "first_name": "Fixture"},
+            "chat": {"id": 42, "type": "private"},
+            "text": "fixture hello"
+        }
+    });
+    let reply = send(
+        &router,
+        post(&channel.name, &telegram_headers(), body.to_string())?,
+    )
+    .await?;
+    assert_stored(&reply, 1);
+    assert_eq!(*sink.batches.lock().expect("batches"), [(channel.name, 1)]);
+    Ok(())
 }
 
 #[tokio::test]

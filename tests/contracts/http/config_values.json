@@ -25,6 +25,7 @@
           "https://localhost:*"
         ],
         "daemon_health_check_interval": 10.0,
+        "http_body_drain_timeout_ms": 1000,
         "max_active_agents": 20,
         "mcp_allowed_hosts": [],
         "runtime_grant_lifetime_seconds": 3600,
@@ -1199,6 +1200,7 @@
           "https://localhost:*"
         ],
         "daemon_health_check_interval": 10.0,
+        "http_body_drain_timeout_ms": 1000,
         "max_active_agents": 20,
         "mcp_allowed_hosts": [],
         "runtime_grant_lifetime_seconds": 3600,

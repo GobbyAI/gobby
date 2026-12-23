@@ -146,6 +146,7 @@ pub trait ActiveStepRead: Send + Sync {
 pub struct StepCompletion {
     pub changes: Map<String, Value>,
     pub notice: Option<String>,
+    pub processed: bool,
 }
 
 /// Agent then step tool enforcement on the current input (core.py:541-602, :746-781).
@@ -402,7 +403,7 @@ impl NativeLifecycle {
             }
         }
 
-        let step_notice = current_step::complete(
+        let (step_notice, step_processed) = current_step::complete(
             self.active_step.as_deref(),
             &context,
             &data,
@@ -571,7 +572,10 @@ impl NativeLifecycle {
         } else if let Some(notice) = step_notice {
             response.add_context([("step_transition".into(), notice)], true);
         }
-        Ok(outcome(response, state, result))
+        let mut outcome = outcome(response, state, result);
+        outcome.staged_effects.direct_step_processed =
+            step_processed && current_step::direct_after_tool(event);
+        Ok(outcome)
     }
 }
 

@@ -38,6 +38,10 @@ struct RawCases {
     read: Vec<ReadCase>,
     suffix: Vec<SuffixCase>,
     archive: Vec<ArchiveCase>,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "shared receipt field asserted only on Unix")
+    )]
     unreadable: String,
 }
 
@@ -362,12 +366,24 @@ struct ReferenceCases {
     missing_archive_open_error: String,
     unreadable_open_error: String,
     unreadable_archive_open_error: String,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "shared receipt field asserted only on Unix")
+    )]
     unreadable_archive_stat_error: String,
     foreign_no_path_error: String,
     foreign_outside_error: String,
     no_transcript_resolves_to: Option<PathBuf>,
     direct_path_within_roots: bool,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "shared receipt field asserted only on Unix")
+    )]
     linked_primary_within_roots: bool,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "shared receipt field asserted only on Unix")
+    )]
     linked_supplemental_within_roots: bool,
     archive_id_admitted: Vec<(String, bool)>,
     window_guard: WindowGuard,

@@ -447,3 +447,6 @@ fn native_http_create_refuses_missing_admission_closed_parent_and_priority_overf
         Ok(())
     })
 }
+
+#[path = "tasks_write/closure_binding.rs"]
+mod closure_binding;

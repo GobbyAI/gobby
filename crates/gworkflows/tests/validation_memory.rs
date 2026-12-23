@@ -7,6 +7,7 @@
 //! one trivial template. The workspace forbids `unsafe`, so no counting allocator is used: the
 //! peak comes from `/usr/bin/time -l` (macOS), which re-runs this binary on one witness.
 
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use gobby_workflows::rule_validation::{RuleValidationReport, ValidationContext, validate_rule};
@@ -14,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 /// The most a witness's peak may exceed the baseline's: a tenth of what a budget of 100,000
 /// fuel would allow at the regex crate's default program limit.
+#[cfg(target_os = "macos")]
 const PEAK_GROWTH_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// The smallest program size class, the 256-fuel floor.
@@ -32,6 +34,7 @@ const SCAN_PAIRS: usize = 5_800;
 
 const WORK_LIMIT: &str = "template work limit exceeded";
 
+#[cfg(target_os = "macos")]
 const WITNESSES: [&str; 3] = [
     "linear_programs_witness",
     "fallback_programs_witness",
@@ -133,6 +136,7 @@ async fn scan_witness() {
 }
 
 /// The peak resident set, in bytes, of this binary running the witness `name` alone.
+#[cfg(target_os = "macos")]
 fn peak_of(name: &str) -> u64 {
     let binary = std::env::current_exe().expect("test binary path");
     let output = Command::new("/usr/bin/time")

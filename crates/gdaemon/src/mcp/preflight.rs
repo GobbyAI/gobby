@@ -265,6 +265,9 @@ pub struct AfterReply {
     pub after_error: Option<String>,
     pub tracked: bool,
     pub refused: Option<String>,
+    /// Whether the after phase recorded the call's step completion; an older worker's reply,
+    /// which omits it, reads as false.
+    pub direct_completion: bool,
 }
 
 impl AfterReply {
@@ -275,6 +278,10 @@ impl AfterReply {
             after_error: optional_text(reply, "after_error")?,
             tracked: reply.get("tracked")?.as_bool()?,
             refused: optional_text(reply, "refused")?,
+            direct_completion: match reply.get("direct_completion") {
+                None | Some(Json::Null) => false,
+                Some(flag) => flag.as_bool()?,
+            },
         })
     }
 }
