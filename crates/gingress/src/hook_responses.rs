@@ -300,3 +300,6 @@ fn object(value: Value) -> Map<String, Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fail_safe_tests;
