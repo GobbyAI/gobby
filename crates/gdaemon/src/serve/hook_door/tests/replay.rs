@@ -52,6 +52,7 @@ fn detached_foreground_command_exits_before_the_claim_is_released() -> Result<()
         foreground_command(
             "printf '%s' \"$$\" > command.pid; until [ -f update.done ]; do sleep 0.01; done",
             DispatchOutcome::Settled,
+            Some(Duration::from_secs(180)),
         )?,
         DispatchOutcome::Settled
     );
@@ -65,6 +66,7 @@ fn detached_foreground_timeout_reaps_the_command_before_releasing_the_claim() ->
         foreground_command(
             "printf '%s' \"$$\" > command.pid; exec /bin/sleep 60",
             DispatchOutcome::AdapterTimeout,
+            None,
         )?,
         DispatchOutcome::AdapterTimeout
     );
@@ -72,7 +74,15 @@ fn detached_foreground_timeout_reaps_the_command_before_releasing_the_claim() ->
 }
 
 #[cfg(unix)]
-fn foreground_command(command: &'static str, expected: DispatchOutcome) -> Result<DispatchOutcome> {
+#[expect(
+    clippy::print_stderr,
+    reason = "the run reports the watchdog warm-up apart from the row's own timing"
+)]
+fn foreground_command(
+    command: &'static str,
+    expected: DispatchOutcome,
+    completion_budget: Option<Duration>,
+) -> Result<DispatchOutcome> {
     use gobby_core::{child::ProviderEnvironment, process_identity::process_info};
     use gobby_workflows::engine::external_commands::CommandRequest;
 
@@ -87,16 +97,36 @@ fn foreground_command(command: &'static str, expected: DispatchOutcome) -> Resul
                 .context("locate the candidate's Cargo binary directory")?
                 .join("gdaemon");
             assert!(watchdog.is_file(), "build the candidate's gdaemon binary");
+            // Exec the freshly linked watchdog once before the window opens: its first exec can
+            // stall on the OS's assessment of a new binary. With no endpoint the watchdog refuses
+            // before it reads anything, so this launches nothing. `status` spawns synchronously, so
+            // the timeout bounds only the exit wait after the spawn; the runner bounds the spawn.
+            let warm_started = std::time::Instant::now();
+            let mut warm_up = tokio::process::Command::new(&watchdog);
+            warm_up
+                .arg(gobby_core::child::WATCHDOG_ARG)
+                .env_clear()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let warm = tokio::time::timeout(Duration::from_secs(60), warm_up.status())
+                .await
+                .context("the gdaemon warm-up did not exit within 60 s of its spawn")?
+                .context("warm the candidate's gdaemon binary")?;
+            eprintln!("watchdog warm-up: {warm} in {:?}", warm_started.elapsed());
+            assert_eq!(warm.code(), Some(gobby_core::child::WATCHDOG_REFUSED));
             let cwd = fixture.home.path().to_owned();
             let pid_file = cwd.join("command.pid");
+            let replay_budget = completion_budget.unwrap_or(BARRIER_BUDGET);
             let update = (expected == DispatchOutcome::Settled).then(|| {
                 let pid_file = pid_file.clone();
                 let release = cwd.join("update.done");
                 let ledger = Ledger::new(fixture.inbox.clone());
                 let pool = Arc::clone(&fixture.pool);
-                // The window closes a second before the replay deadline (BARRIER_BUDGET from
-                // delivery) clamps the command, so a slow update fails with its own step.
-                let window = tokio::time::Instant::now() + BARRIER_BUDGET - Duration::from_secs(1);
+                // Leave a second for the command to exit after the update. The completion
+                // fixture also budgets for first startup of the candidate's watchdog.
+                let window = tokio::time::Instant::now() + replay_budget - Duration::from_secs(1);
                 tokio::spawn(async move {
                     tokio::time::timeout_at(window, async {
                         while !pid_file.exists() {
@@ -124,7 +154,7 @@ fn foreground_command(command: &'static str, expected: DispatchOutcome) -> Resul
                 cwd: cwd.clone(),
                 env: Default::default(),
                 stdin: Vec::new(),
-                timeout: Duration::from_secs(60),
+                timeout: completion_budget.unwrap_or(Duration::from_secs(60)),
                 stdout_limit: 1024,
                 stderr_limit: 1024,
                 script: None,
@@ -136,8 +166,12 @@ fn foreground_command(command: &'static str, expected: DispatchOutcome) -> Resul
                 watchdog,
             )
             .runner();
-            let outcome = fixture
-                .adapter()
+            let adapter = fixture.adapter();
+            let adapter = match completion_budget {
+                Some(budget) => adapter.with_test_budget(budget),
+                None => adapter,
+            };
+            let outcome = adapter
                 .replay_with(ENVELOPE, &envelope(), binding(), move |_, _| {
                     Box::pin(async move {
                         let _ = completed.send(runner.run(request).await);

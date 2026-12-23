@@ -10,8 +10,13 @@
 //! Python lets propagate, fails the barrier too (T-4). `stop` refuses new passes and ends the
 //! owned ones.
 
-use super::{Core, HubInboxDrain, SESSION_HEADER, header, nonempty, ordinary};
-use gobby_core::{family::lifecycle::HookError, recovery_step::DrainFields};
+use super::{
+    Core, DrainWindow, HubInboxDrain, SESSION_HEADER, header, nonempty, ordinary,
+    periodic::trace_pass,
+};
+use gobby_core::{
+    family::lifecycle::HookError, postgres_pool::FenceCapture, recovery_step::DrainFields,
+};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeSet,
@@ -125,17 +130,33 @@ impl Core {
         horizon_ms: i64,
         own: Arc<AtomicU64>,
     ) -> Result<oneshot::Receiver<Result<(), HookError>>, HookError> {
+        let core = self.clone();
+        self.spawn_work(guard, async move {
+            trace_pass(
+                "recovery",
+                core.pass(DrainWindow::Recovery(horizon_ms), &own),
+            )
+            .await
+        })
+    }
+
+    pub(super) fn spawn_work(
+        &self,
+        guard: OwnedMutexGuard<()>,
+        work: impl Future<Output = Result<(), HookError>> + Send + 'static,
+    ) -> Result<oneshot::Receiver<Result<(), HookError>>, HookError> {
         let mut passes = locked(&self.passes);
         if passes.stopping {
             return Err(ordinary("the drain is stopping"));
         }
         passes.tasks.retain(|task| !task.is_finished());
         let (sender, receiver) = oneshot::channel();
-        let core = self.clone();
-        passes.tasks.push(tokio::spawn(async move {
-            let _guard = guard;
-            let _ = sender.send(core.pass(horizon_ms, &own).await);
-        }));
+        passes
+            .tasks
+            .push(tokio::spawn(FenceCapture::carry(async move {
+                let _guard = guard;
+                let _ = sender.send(work.await);
+            })));
         Ok(receiver)
     }
 }
@@ -274,11 +295,11 @@ pub(super) fn identities(
     );
 }
 
-fn ended(_: oneshot::error::RecvError) -> HookError {
+pub(super) fn ended(_: oneshot::error::RecvError) -> HookError {
     ordinary("the pass ended without an answer")
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
