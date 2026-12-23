@@ -59,6 +59,8 @@ mod answer_hold;
 mod delivery_facts;
 #[path = "hooks_ingress/door_composition.rs"]
 mod door_composition;
+#[path = "hooks_ingress/fail_safe_door.rs"]
+mod fail_safe_door;
 #[path = "hooks_ingress/fence_carry.rs"]
 mod fence_carry;
 #[path = "hooks_ingress/replay.rs"]

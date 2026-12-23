@@ -1,14 +1,14 @@
 //! The door's own answers: refusals, retry envelopes and the fail-safe and graceful
 //! bodies it builds without the adapter (Python's `hook_responses.py`).
 //!
-//! The graceful body renders in the provider's grammar, as Python's does. The block body
-//! keeps the route's provider-neutral shape (`_hook_block_response` without an adapter).
+//! The graceful and fail-safe block bodies render in the provider's grammar, as Python's do.
+//! A failure before the adapter exists keeps the route's provider-neutral block.
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use gobby_core::hook_ledger::{EpochScope, HookMachineMismatch};
 use gobby_core::telemetry::Telemetry;
-use gobby_workflows::event::HookResponse;
+use gobby_workflows::event::{HookDecision, HookResponse};
 use gobby_workflows::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
@@ -24,6 +24,7 @@ use crate::adapters::codex::{
 };
 use crate::adapters::degradation::{AdapterDegradation, AdapterDegradationKind};
 use crate::adapters::droid::DroidAdapter;
+use crate::adapters::git::GitAdapter;
 use crate::adapters::grok::GrokAdapter;
 use crate::adapters::help_routing::{HelpRouting, SkillExpansion};
 use crate::pipeline::response::record_adapter_degradation;
@@ -143,36 +144,51 @@ fn graceful_recorded(
         }
     };
     // A provider translation that renders nothing falls to Claude's, then to the Claude
-    // contract's shape (hook_responses.py:68-118).
+    // contract's shape (hook_responses.py:68-118). Git renders as Claude here.
+    let routed = if provider == "git" {
+        None
+    } else {
+        translate(provider, hook_type, response.clone())
+    };
+    routed
+        .or_else(|| translate("claude", hook_type, response))
+        .unwrap_or_else(|| claude_contract_fallback(hook_type, message))
+}
+
+/// `response` in `provider`'s grammar for `hook_type`; `None` for a provider with no adapter
+/// here or a translation that fails.
+fn translate(
+    provider: &str,
+    hook_type: &str,
+    response: HookResponse,
+) -> Option<Map<String, Value>> {
     let scope = EpochScope::Local;
-    let translated = match provider {
+    let (local, mut node) = (LocalCheckout::default(), NoNode);
+    match provider {
         "droid" => DroidAdapter::new(scope, &NoHelp)
-            .translate_response(hook_type, response.clone())
+            .translate_response(hook_type, response)
             .ok(),
         "agy" => AgyAdapter::new(scope, AgyAdmission::default(), &NoHelp)
-            .translate_response(hook_type, response.clone())
+            .translate_response(hook_type, response)
             .ok(),
         "codex" => {
-            let (local, mut node) = (LocalCheckout::default(), NoNode);
             let mut checkout = CheckoutReads::new(scope, "", &local, &mut node);
             CodexAdapter::new(hook_type, scope, &mut checkout, &NoObservations)
-                .translate_from_hook_response(response.clone())
+                .translate_from_hook_response(response)
                 .ok()
         }
         "grok" => GrokAdapter::new(scope)
-            .translate_response(hook_type, response.clone())
+            .translate_response(hook_type, response)
             .ok(),
-        _ => None,
-    };
-    translated
-        .or_else(|| {
-            let (local, mut node) = (LocalCheckout::default(), NoNode);
+        "claude" => {
             let mut checkout = CheckoutReads::new(scope, "", &local, &mut node);
             ClaudeAdapter::new(hook_type, scope, &mut checkout)
                 .translate_from_hook_response(response)
                 .ok()
-        })
-        .unwrap_or_else(|| claude_contract_fallback(hook_type, message))
+        }
+        "git" => GitAdapter.translate_from_hook_response(response).ok(),
+        _ => None,
+    }
 }
 
 /// `{"continue": true}`, with the text as additional context where Claude's contract for
@@ -243,8 +259,20 @@ impl HelpRouting for NoHelp {
     }
 }
 
-/// A fail-safe block (`_hook_block_response` without a translating adapter).
-pub fn block(reason: &str) -> Map<String, Value> {
+/// A fail-safe block in `source`'s grammar for `hook_type` (`_hook_block_response`). A source
+/// with no adapter, or a failed translation, answers the neutral block, as Python's does. An
+/// empty translation is sent as is, as Python sends it.
+pub fn block(source: &str, hook_type: &str, reason: &str) -> Map<String, Value> {
+    let response = HookResponse {
+        decision: HookDecision::Block,
+        reason: Some(reason.to_owned()),
+        ..HookResponse::default()
+    };
+    translate(source, hook_type, response).unwrap_or_else(|| neutral_block(reason))
+}
+
+/// The route's provider-neutral block (`_hook_block_response` without an adapter).
+fn neutral_block(reason: &str) -> Map<String, Value> {
     object(json!({"continue": false, "decision": "block", "reason": reason}))
 }
 
@@ -253,15 +281,34 @@ pub fn is_fail_safe(hook_type: &str, critical: bool) -> bool {
     critical || hook_type.to_lowercase() == FAIL_SAFE_HOOK_TYPE
 }
 
-/// The answer to an adapter failure (`_hook_exception_response`).
+/// The answer to an adapter failure (`_hook_exception_response`): a fail-safe hook blocks in
+/// `source`'s grammar.
 pub fn exception(source: &str, hook_type: &str, critical: bool, error: &str) -> Map<String, Value> {
     if !is_fail_safe(hook_type, critical) {
         return graceful(source, hook_type, error);
     }
-    block(&format!(
+    block(source, hook_type, &exception_reason(error))
+}
+
+/// [`exception`] for a failure before the adapter exists, such as a failed claim: a fail-safe
+/// hook gets the neutral block (hooks.py:247, `_hook_block_response` with no adapter).
+pub fn exception_before_adapter(
+    source: &str,
+    hook_type: &str,
+    critical: bool,
+    error: &str,
+) -> Map<String, Value> {
+    if !is_fail_safe(hook_type, critical) {
+        return graceful(source, hook_type, error);
+    }
+    neutral_block(&exception_reason(error))
+}
+
+fn exception_reason(error: &str) -> String {
+    format!(
         "Gobby hook evaluation failed: {error}; blocking this critical hook for safety. \
          Try again after the daemon recovers."
-    ))
+    )
 }
 
 /// Whether an adapter result already denies the operation (`_result_encodes_denial`).
@@ -300,3 +347,6 @@ fn object(value: Value) -> Map<String, Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fail_safe_tests;

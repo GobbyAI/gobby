@@ -136,8 +136,8 @@ fn graceful_records_one_graceful_error_degradation() {
     }
 }
 
-/// A non-fail-safe failure degrades in the provider's grammar; a fail-safe one still blocks
-/// in the route's shape (hook_responses.py:178-192).
+/// A non-fail-safe failure degrades in the provider's grammar; a fail-safe one blocks in the
+/// provider's grammar too, through its adapter (hook_responses.py:132-158, :178-192).
 #[test]
 fn exception_degrades_in_the_provider_grammar_and_blocks_fail_safe_hooks() {
     let message = "Gobby hook error (non-fatal): boom. Tool execution will proceed normally.";
@@ -148,7 +148,7 @@ fn exception_degrades_in_the_provider_grammar_and_blocks_fail_safe_hooks() {
     );
     assert_eq!(
         Value::Object(exception("claude", "Stop", false, "boom")),
-        json!({"continue": false, "decision": "block", "reason":
+        json!({"continue": true, "decision": "block", "reason":
             "Gobby hook evaluation failed: boom; blocking this critical hook for safety. \
              Try again after the daemon recovers."})
     );

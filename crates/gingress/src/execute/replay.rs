@@ -162,7 +162,7 @@ impl Door {
         let response = match result {
             // A minted credential has no caller to go to, so it ends here.
             Ok(outcome) if outcome.hold.is_some() && !answer::encodes_denial(&outcome.response) => {
-                answer::block(REPLAYED_HOLD_REASON)
+                answer::block(&source, &hook_type, REPLAYED_HOLD_REASON)
             }
             Ok(outcome) => outcome.response,
             Err(
