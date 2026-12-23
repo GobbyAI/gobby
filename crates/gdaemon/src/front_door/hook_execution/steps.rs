@@ -10,6 +10,7 @@ use std::sync::Arc;
 use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::telemetry::Telemetry;
 use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission, AgyDispatches, render_hook};
 use gobby_ingress::adapters::capabilities::provider_capabilities;
@@ -17,7 +18,8 @@ use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::CodexAdapter;
 use gobby_ingress::adapters::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
 use gobby_ingress::adapters::degradation::{
-    ContextEffect, ContextError, ContextPiece, carried_context, carried_context_variable,
+    AdapterDegradation, ContextEffect, ContextError, ContextPiece, carried_context,
+    carried_context_variable,
 };
 use gobby_ingress::adapters::droid::DroidAdapter;
 use gobby_ingress::adapters::grok::{GrokAdapter, GrokSpillReader};
@@ -25,6 +27,7 @@ use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::adapters::{Adapter, AdapterKind};
 use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::{AdapterDelivery, Envelope};
+use gobby_ingress::pipeline::response::count_adapter_degradation;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::variables::stored_or_default;
 use gobby_workflows::engine::driver::SessionBinding;
@@ -178,6 +181,8 @@ pub(super) struct Translator {
     /// The delivery's checked session row, when it has one.
     pub(super) row: Option<SessionRow>,
     pub(super) caller: DeliveryCaller,
+    /// Where the adapters count the degradations they report.
+    pub(super) telemetry: &'static Telemetry,
 }
 
 impl Translator {
@@ -366,12 +371,28 @@ impl Translator {
         let local = LocalCheckout::default();
         let mut backend = UnboundCheckoutBackend;
         let mut reads = CheckoutReads::new(self.scope, cwd, &local, &mut backend);
+        // Every adapter counts through this one sink. A hook its provider does not declare
+        // counts as `unknown`, and no detail reaches the counter.
+        let record = |degradation: AdapterDegradation<'_>| {
+            let hook_type = provider_capabilities(degradation.provider)
+                .and_then(|provider| provider.get_hook(degradation.hook_type))
+                .map_or("unknown", |hook| hook.hook_name);
+            count_adapter_degradation(
+                self.telemetry,
+                AdapterDegradation {
+                    hook_type,
+                    detail: None,
+                    ..degradation
+                },
+            );
+        };
         let result = match &self.codex {
             Some(codex) => {
                 let observations =
                     (codex.port.0)(self.scope, self.hub, self.row.as_ref(), codex.limits);
                 step(
-                    &CodexAdapter::new(hook_type, self.scope, &mut reads, observations.as_ref()),
+                    &CodexAdapter::new(hook_type, self.scope, &mut reads, observations.as_ref())
+                        .with_degradation_recorder(&record),
                     &delivery,
                 )
             }
@@ -382,6 +403,7 @@ impl Translator {
                         scope: self.scope,
                         overflow: self.overflow.as_ref(),
                         reads: RefCell::new(&mut reads),
+                        record: &record,
                     },
                     &delivery,
                 ),
@@ -391,6 +413,7 @@ impl Translator {
                         scope: self.scope,
                         transcript: self.transcript.as_ref(),
                         reads: RefCell::new(&mut reads),
+                        record: &record,
                     },
                     &delivery,
                 ),
@@ -400,16 +423,17 @@ impl Translator {
                         scope: self.scope,
                         transcript: self.transcript.as_ref(),
                         reads: RefCell::new(&mut reads),
+                        record: &record,
                     },
                     &delivery,
                 ),
                 _ => step(
-                    &ClaudeAdapter::new(hook_type, self.scope, &mut reads).with_spill_reader(
-                        &|_| match &self.saved_result {
+                    &ClaudeAdapter::new(hook_type, self.scope, &mut reads)
+                        .with_spill_reader(&|_| match &self.saved_result {
                             Ok(text) => Ok(text.clone()),
                             Err(error) => Err(error.kind().into()),
-                        },
-                    ),
+                        })
+                        .with_degradation_recorder(&record),
                     &delivery,
                 ),
             },
@@ -467,6 +491,7 @@ struct GrokStep<'a, 'checkout> {
     scope: EpochScope,
     overflow: Option<&'a GrokOverflow>,
     reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+    record: &'a dyn Fn(AdapterDegradation<'_>),
 }
 
 impl Native for GrokStep<'_, '_> {
@@ -475,7 +500,9 @@ impl Native for GrokStep<'_, '_> {
         let reader = self
             .overflow
             .and_then(|overflow| GrokSpillReader::new(&overflow.root, &overflow.session).ok());
-        Ok(GrokAdapter::new(self.scope).translate_event(delivery, &mut reads, reader.as_ref())?)
+        Ok(GrokAdapter::new(self.scope)
+            .with_degradation_recorder(self.record)
+            .translate_event(delivery, &mut reads, reader.as_ref())?)
     }
 
     fn to_native(
@@ -484,13 +511,15 @@ impl Native for GrokStep<'_, '_> {
         pending: Option<Vec<ContextPiece>>,
         effects: &mut ContextEffects<'_>,
     ) -> Result<Map<String, Value>, NativeError> {
-        Ok(GrokAdapter::new(self.scope).render_with_context(
-            self.hook_type,
-            &response,
-            pending,
-            ADDITIONAL_CONTEXT_LIMIT,
-            effects,
-        )?)
+        Ok(GrokAdapter::new(self.scope)
+            .with_degradation_recorder(self.record)
+            .render_with_context(
+                self.hook_type,
+                &response,
+                pending,
+                ADDITIONAL_CONTEXT_LIMIT,
+                effects,
+            )?)
     }
 }
 
@@ -500,17 +529,16 @@ struct DroidStep<'a, 'checkout> {
     scope: EpochScope,
     transcript: Option<&'a TranscriptRead>,
     reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+    record: &'a dyn Fn(AdapterDegradation<'_>),
 }
 
 impl Native for DroidStep<'_, '_> {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
         let mut reads = self.reads.borrow_mut();
         let mut transcript = self.transcript.map(Transcript::new);
-        let event = DroidAdapter::new(self.scope, &UnboundHelp).translate_event(
-            delivery,
-            &mut reads,
-            transcript.as_mut(),
-        )?;
+        let event = DroidAdapter::new(self.scope, &UnboundHelp)
+            .with_degradation_recorder(self.record)
+            .translate_event(delivery, &mut reads, transcript.as_mut())?;
         // droid.py:131-138, key names only.
         if let Some(event) = &event
             && event.event_type == HookEventType::SessionStart
@@ -534,15 +562,15 @@ impl Native for DroidStep<'_, '_> {
         pending: Option<Vec<ContextPiece>>,
         effects: &mut ContextEffects<'_>,
     ) -> Result<Map<String, Value>, NativeError> {
-        Ok(
-            DroidAdapter::new(self.scope, &UnboundHelp).render_with_context(
+        Ok(DroidAdapter::new(self.scope, &UnboundHelp)
+            .with_degradation_recorder(self.record)
+            .render_with_context(
                 self.hook_type,
                 &response,
                 pending,
                 ADDITIONAL_CONTEXT_LIMIT,
                 effects,
-            )?,
-        )
+            )?)
     }
 }
 
@@ -553,6 +581,7 @@ struct AgyStep<'a, 'checkout> {
     scope: EpochScope,
     transcript: Option<&'a TranscriptRead>,
     reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+    record: &'a dyn Fn(AdapterDegradation<'_>),
 }
 
 impl Native for AgyStep<'_, '_> {
@@ -560,11 +589,9 @@ impl Native for AgyStep<'_, '_> {
         let mut reads = self.reads.borrow_mut();
         let mut transcript = self.transcript.map(Transcript::new);
         Ok(
-            AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp).translate_event(
-                delivery,
-                &mut reads,
-                transcript.as_mut(),
-            )?,
+            AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp)
+                .with_degradation_recorder(self.record)
+                .translate_event(delivery, &mut reads, transcript.as_mut())?,
         )
     }
 
@@ -576,6 +603,7 @@ impl Native for AgyStep<'_, '_> {
     ) -> Result<Map<String, Value>, NativeError> {
         Ok(
             AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp)
+                .with_degradation_recorder(self.record)
                 .render_with_context(
                     self.hook,
                     &response,
@@ -604,3 +632,7 @@ impl HelpRouting for UnboundHelp {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "steps_tests.rs"]
+mod tests;

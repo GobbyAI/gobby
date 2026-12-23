@@ -15,6 +15,7 @@ use gobby_core::family::FamilyContext;
 use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::telemetry::Telemetry;
 use gobby_ingress::adapter_execution::{
     AdapterExecutionError, AdapterOutcome, AdmittedDelivery, AnswerHold, InteractionAuthority,
     PendingHold,
@@ -416,6 +417,7 @@ impl HookExecution {
             hub,
             row: codex_row,
             caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref()),
+            telemetry: Telemetry::global(),
         });
         let empty = AdapterOutcome {
             response: Map::new(),
