@@ -361,6 +361,9 @@ where
             mcp::serve_policy(policy_worker()),
             &mut extensions,
         );
+        let reader = reader.with_native_gateway(
+            extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
+        );
         let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(
             registry,

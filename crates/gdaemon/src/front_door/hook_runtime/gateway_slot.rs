@@ -20,9 +20,14 @@ use crate::mcp::dispatch::{
 use crate::mcp::in_process::VerifiedScopeCaller;
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 
+use super::pre_dispatch_failure::FailureWriter;
+
 /// The hook door's gateway policy, filled once the door's rule pass is composed.
 #[derive(Default)]
-pub struct GatewaySlot(OnceLock<BoundGateway>);
+pub struct GatewaySlot {
+    bound: OnceLock<BoundGateway>,
+    pub(crate) failure_writer: OnceLock<Arc<FailureWriter>>,
+}
 
 struct BoundGateway {
     before: Arc<dyn PreDispatch>,
@@ -32,21 +37,21 @@ struct BoundGateway {
 impl GatewaySlot {
     /// Fills the slot with the rule pass's gateway policy. The first fill stays.
     pub fn fill(&self, gateway: Arc<dyn PreDispatch>) {
-        let _ = self.0.set(BoundGateway {
+        let _ = self.bound.set(BoundGateway {
             before: gateway,
             after: None,
         });
     }
 
     pub(super) fn fill_passes(&self, before: Arc<dyn PreDispatch>, after: Arc<dyn NativeAfter>) {
-        let _ = self.0.set(BoundGateway {
+        let _ = self.bound.set(BoundGateway {
             before,
             after: Some(after),
         });
     }
 
     pub(crate) fn native_after(&self) -> Option<Arc<dyn NativeAfter>> {
-        self.0.get()?.after.clone()
+        self.bound.get()?.after.clone()
     }
 }
 
@@ -74,7 +79,7 @@ struct LateGateway(Arc<GatewaySlot>);
 
 impl LateGateway {
     fn bound(&self) -> Option<&dyn PreDispatch> {
-        self.0.0.get().map(|bound| bound.before.as_ref())
+        self.0.bound.get().map(|bound| bound.before.as_ref())
     }
 }
 
@@ -89,8 +94,13 @@ impl PreDispatch for LateGateway {
         ctx: &'a CallContext,
         call: &'a CanonicalCall,
     ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
-        match self.bound() {
-            Some(policy) => policy.before(ctx, call),
+        match self.0.bound.get() {
+            Some(bound) => {
+                if let Some(writer) = self.0.failure_writer.get() {
+                    ctx.bind_failure_writer(Arc::clone(writer));
+                }
+                bound.before.before(ctx, call)
+            }
             None => Box::pin(async { Err(PolicyError::Unavailable) }),
         }
     }

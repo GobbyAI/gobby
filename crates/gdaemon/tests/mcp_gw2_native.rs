@@ -32,12 +32,24 @@ const GET_FILES: &str = "get_affected_files";
 const TASK: &str = "7e000000-0000-4000-8000-000000000b01";
 const OTHER_TASK: &str = "7e000000-0000-4000-8000-000000000b02";
 const TASK_REF: &str = "#1";
+const NATIVE_HITS: &str = "fixture_native_gateway_hits";
+const NATIVE_PROJECT: &str = "fixture_native_gateway_project";
+
+#[path = "mcp_gw2_native_deadline.rs"]
+mod native_deadline;
 
 /// A harness on the native mount with [`GET_TASK`] and [`GET_FILES`] compiled Native.
 fn native_harness() -> GatewayHarness {
-    GatewayHarness::start_with_native_tools(
+    gateway_harness(false)
+}
+
+fn gateway_harness(proxy_hooks: bool) -> GatewayHarness {
+    let harness = GatewayHarness::start_with_native_tools(
         HarnessOptions {
-            configure: Some(Box::new(|context| {
+            configure: Some(Box::new(move |context| {
+                if proxy_hooks {
+                    crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
+                }
                 seed_project(context, OTHER_PROJECT, "fixture-other")
             })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
@@ -48,7 +60,23 @@ fn native_harness() -> GatewayHarness {
             &format!("{TASKS}:{GET_TASK}"),
             &format!("{OPS}:{GET_FILES}"),
         ],
-    )
+    );
+    if !proxy_hooks {
+        create_rule(
+            &harness,
+            "fixture-native-gateway-witness",
+            json!({
+                "event": "before_tool",
+                "when": "event.metadata.get('_mcp_proxy_direct_before_tool') is True",
+                "effects": [
+                    {"type": "set_variable", "variable": NATIVE_HITS,
+                     "value": format!("variables.get('{NATIVE_HITS}', 0) + 1")},
+                    {"type": "set_variable", "variable": NATIVE_PROJECT, "value": "project.get('id')"},
+                ],
+            }),
+        );
+    }
+    harness
 }
 
 /// Seeds [`TASK`] and [`OTHER_TASK`]. Each description is over the offload threshold, so a
@@ -114,14 +142,39 @@ struct Before {
     policy: Mark,
     metrics: usize,
     python: usize,
+    native_hits: Option<i64>,
 }
 
 fn before(harness: &GatewayHarness) -> Before {
+    before_with_hits(harness, Some(native_hits(harness)))
+}
+
+fn before_with_hits(harness: &GatewayHarness, native_hits: Option<i64>) -> Before {
     Before {
         policy: mark(harness),
         metrics: metrics(harness).len(),
         python: python_runs(harness),
+        native_hits,
     }
+}
+
+fn native_hits(harness: &GatewayHarness) -> i64 {
+    harness.query(
+        "SELECT COALESCE(sum((variables->>$1)::bigint), 0)::bigint FROM session_variables",
+        &[&NATIVE_HITS],
+    )[0]
+    .get(0)
+}
+
+fn native_pass_delta(harness: &GatewayHarness, before: &Before) -> usize {
+    assert!(
+        events(harness, &before.policy, "op").is_empty(),
+        "a worker policy op ran"
+    );
+    let baseline = before
+        .native_hits
+        .expect("Native before-tool counter baseline");
+    usize::try_from(native_hits(harness) - baseline).expect("the Native counter did not decrease")
 }
 
 /// Asserts what the one request since `before` did: `expected` of the gateway's and Python's
@@ -133,7 +186,11 @@ fn assert_did(
     runs: &[Run],
     case: &str,
 ) {
-    assert_eq!(&counts(harness, &before.policy), expected, "{case}");
+    let mut observed = counts(harness, &before.policy);
+    if before.native_hits.is_some() {
+        observed = observed.with_policy_passes(native_pass_delta(harness, before));
+    }
+    assert_eq!(&observed, expected, "{case}");
     assert_eq!(
         metrics(harness)[before.metrics..],
         *runs,
@@ -442,9 +499,9 @@ fn a_foreign_project_in_a_native_call_leaves_the_handler_in_the_agents_project()
         &[run(GET_TASK, &agent.session_id)],
         "the call naming another project",
     );
-    let decided: Vec<Value> = events(&harness, &start.policy, "op_reply")
-        .iter()
-        .map(|reply| reply["dispatch_project_id"].clone())
+    let decided: Vec<Value> = harness
+        .stored_variable(&agent.session_id, NATIVE_PROJECT)
+        .into_iter()
         .collect();
     assert_eq!(decided, [json!(SEED_PROJECT_ID)], "the decided project");
     let stored: Vec<(String, Option<String>)> = harness
@@ -515,7 +572,7 @@ fn a_break_glass_call_of_a_native_tool_is_run_by_python_once() {
 /// call and a wrapper's call meet them, the wrapper's even when it also claims to be
 /// CLI-internal, and no blocked call reaches the handler.
 #[test]
-fn an_agents_cli_internal_native_call_skips_only_the_discovery_rules() {
+fn an_agents_cli_internal_native_call_exempts_only_the_guarded_schema_gate() {
     const GATE: &str = "fixture-native-schema-gate";
     const OTHER_RULE: &str = "fixture-refuse-task";
     let harness = native_harness();
@@ -525,9 +582,9 @@ fn an_agents_cli_internal_native_call_skips_only_the_discovery_rules() {
         GATE,
         json!({
             "event": "before_tool",
-            "group": "progressive-discovery",
             "when": format!(
-                "tool_input.get('server_name') == '{OPS}' and \
+                "event.metadata.get('_cli_internal_request') is not True and \
+                 tool_input.get('server_name') == '{OPS}' and \
                  '{OPS}:{GET_FILES}' not in variables.get('unlocked_tools', [])"
             ),
             "effects": [{"type": "block", "reason": "Fetch the schema first"}],
@@ -600,15 +657,78 @@ fn an_agents_cli_internal_native_call_skips_only_the_discovery_rules() {
     harness.teardown();
 }
 
+#[test]
+fn a_native_hook_ignores_client_supplied_origin_metadata() {
+    const RULE: &str = "fixture-external-tool-deny";
+    const EXPLANATION: &str = "Fixture external tool denied";
+    let harness = native_harness();
+    let checkout = tempfile::tempdir().expect("fixture checkout");
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let external = format!("external-{}", agent.session_id);
+    create_rule(
+        &harness,
+        RULE,
+        json!({
+            "event": "before_tool",
+            "when": "event.metadata.get('_cli_internal_request') is not True and event.data.get('tool_name') == 'Bash'",
+            "effects": [{"type": "block", "reason": EXPLANATION}],
+        }),
+    );
+    let header = format!("Rule enforced by Gobby: [{RULE}]");
+    let deny_reason = |label: &str, metadata: Value| {
+        let body = crate::hooks_ingress::delivery(
+            "codex",
+            "PreToolUse",
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": external,
+                "cwd": checkout.path(),
+                "machine_id": crate::common::gw2_harness::SEED_MACHINE_ID,
+                "turn_id": "fixture-external-turn",
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo fixture"},
+                "tool_use_id": format!("fixture-{label}"),
+                "metadata": metadata,
+            }),
+        );
+        let (status, reply) = post(
+            &harness,
+            "/api/hooks/execute",
+            &[
+                (
+                    "x-gobby-envelope-id",
+                    format!("n-1767225600000-fixture-{label}"),
+                ),
+                ("x-gobby-break-glass", harness.break_glass()),
+            ],
+            &body,
+        );
+        assert_eq!(
+            (status, &reply["decision"]),
+            (200, &json!("block")),
+            "{label}: {reply}"
+        );
+        let reason = reply["reason"].as_str().expect("block has a reason");
+        assert!(reason.starts_with(&header), "{label}: {reason}");
+        reason.to_owned()
+    };
+    let ordinary = deny_reason("ordinary", json!({}));
+    assert_eq!(ordinary, format!("{header}\n{EXPLANATION}"));
+    let repeated = deny_reason("ordinary-repeat", json!({}));
+    assert_ne!(repeated, ordinary);
+    let marked = deny_reason("client-marked", json!({"_cli_internal_request": true}));
+    assert_eq!(marked, repeated);
+    harness.teardown();
+}
+
 // ---------------------------------------------------------------------------------------
 // A policy write that lands after its call was answered.
 
-/// The Native column of the late write `mcp_gw2_agent` describes: a pass held past the
-/// gateway's deadline answers that no policy could be evaluated, and neither at the deadline
-/// nor after the held write is released does the handler run.
+/// On the Native MCP mount, the Proxy hooks worker records the failure after the gateway
+/// deadline. The handler stays idle at the deadline and after the held write is released.
 #[test]
-fn a_pass_held_past_the_deadline_records_one_failure_without_running_the_native_handler() {
-    let harness = native_harness();
+fn a_proxy_hooks_pass_held_past_the_deadline_records_one_failure_without_native_dispatch() {
+    let harness = gateway_harness(true);
     seed_tasks(&harness);
     create_counting_rule(&harness);
     let agent = harness.agent_session(SEED_PROJECT_ID);
@@ -649,7 +769,7 @@ fn a_pass_held_past_the_deadline_records_one_failure_without_running_the_native_
         .expect("lock the session's variable row");
     let holder_pid = backend_pid(&mut holder);
 
-    let start = before(&harness);
+    let start = before_with_hits(&harness, None);
     let sent = Instant::now();
     let (blocked, answered) = std::thread::scope(|scope| {
         let called = scope.spawn(|| call(&harness, &agent, "held-write", (TASKS, GET_TASK)));
@@ -821,7 +941,7 @@ fn the_recorded_calls_of_a_native_tool_replay_with_one_native_dispatch_each() {
     assert_eq!(
         (
             python_runs(&harness),
-            events(&harness, &start.policy, "op").len(),
+            native_pass_delta(&harness, &start),
             events(&harness, &start.policy, "call_request").len(),
         ),
         (start.python, 1, 0),

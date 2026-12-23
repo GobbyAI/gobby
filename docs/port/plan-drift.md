@@ -291,6 +291,12 @@ Where a family plan or task card disagrees with the map, the map wins. These are
 | .gobby/plans/tasks-family.md (row added 2026-12-09, B0-READ Found Work) | front-door registration (:1838-1843) | B0-READ registers the Tasks family in the front door's FAMILIES. | Registering a live router and claims under the Proxy default breaks the dormant-family contracts, so B0-READ leaves `FAMILIES` unchanged and its suite mounts the family locally. The activation commit owes three items: the `&TASKS` line in `crates/gdaemon/src/front_door/registry.rs` `FAMILIES`; the tasks GET rows in `SERVED_TO_CONFINED_BY_PYTHON` (`crates/gdaemon/tests/admission_isolation.rs:776`); and the HEAD/OPTIONS browser scope, following the health HEAD-405 precedent. | coordinator ruling ee08d226; red e6a0b4d3b755; green 1eea95f7046e. |
 | AG-2 lane plan (#26002) | the REC-SESSIONS-AGENTS row | AG-2 records its own corpus and does not depend on that chunk's fixtures. | AG-2's oracle replays REC-SESSIONS-AGENTS' run lifecycle, watchdog, capture, cancel and stop vectors. | docs/port/map-v2.md:1358, 1365. |
 
+## HOOK-3 activation lane C (#27147)
+
+| Plan | Section | Plan says | Actual disposition | Evidence |
+| --- | --- | --- | --- | --- |
+| HOOK-3 activation lane C | M2-P and P3r | The Native pre-dispatch failure writer can run its configured jobs concurrently. | The setting counts active jobs, including jobs waiting for a permit. The writer uses the existing serve pool and shares one semaphore across its workers. The semaphore limits writer checkouts to the pool maximum minus one, leaving capacity for the gateway and its audit. Native readiness refuses a serve pool smaller than two before binding HookDoor. Permit acquisition uses each job's original acceptance deadline and happens before checkout. The permit stays held until the fenced transaction returns its connection. The pool count, pool budget, and job deadline stay the same. An ordinary reply can wait for its own job up to its original reply cutoff and returns the same published result at that cutoff. Gateway audit, elapsed, cutoff, and queue-cap replies do not wait for writer settlement. | Lead rulings `6bf36c9a`, `86c58213`, `730aca84`, `73f8fd5b` |
+
 ## Found Work — RULE-1B (#26020)
 
 | Plan | Section | Plan says | Actual disposition | Evidence |

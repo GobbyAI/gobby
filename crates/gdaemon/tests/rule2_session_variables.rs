@@ -644,10 +644,6 @@ async fn variable_shortcuts_refuse_confined_browser_at_all_four_ingresses() -> R
 #[cfg(unix)]
 #[tokio::test]
 async fn native_variable_shortcuts_apply_ingress_policy_once() -> Result<()> {
-    use crate::common::gw2_harness::POLICY_PROBE_BOOTSTRAP;
-    use crate::mcp_gw2_agent::{events, mark};
-    use crate::mcp_gw2_harness::create_rule;
-
     // The daemon accepts native overrides only for registered tools. Until the
     // shortcuts are registered, send the same requests through the existing route.
     let fixture = Fixture::open().await?;
@@ -659,91 +655,134 @@ async fn native_variable_shortcuts_apply_ingress_policy_once() -> Result<()> {
     drop(fixture);
 
     tokio::task::spawn_blocking(move || {
-        const NAME: &str = "fixture_policy_variable";
-        const REFUSAL: &str = "Fixture policy paused access to this variable";
         let native_tools: Vec<&str> = native_tools.iter().map(String::as_str).collect();
-        let harness = std::sync::Arc::new(GatewayHarness::start_with_native_tools(
-            HarnessOptions {
-                backend_script: Some(POLICY_PROBE_BOOTSTRAP),
-                native_mount: true,
-                ..HarnessOptions::default()
-            },
-            &native_tools,
-        ));
-        let binding = harness
-            .gmcp_stdio()
-            .bound_session_in("fixture-variable-policy");
-        let target = binding.credential.session_id;
-        let session = harness.mcp_session();
-        let created = harness.mcp_tool(
-            &session,
-            SET,
-            json!({"session_id": target, "name": NAME, "value": "original"}),
-        );
-        assert_eq!(created["structuredContent"]["success"], true, "{created}");
-        assert_eq!(
-            harness.stored_variable(&target, NAME),
-            Some(json!("original"))
-        );
+        check_variable_shortcut_policy(&native_tools, false);
+        check_variable_shortcut_policy(&native_tools, true);
+    })
+    .await?;
+    Ok(())
+}
 
-        for (tool, value_condition) in [
-            (GET, "tool_input.get('value') is None"),
-            (SET, "tool_input.get('value') == 'updated'"),
-        ] {
-            create_rule(
-                &harness,
-                &format!("fixture-variable-ingress-policy-{tool}"),
-                json!({
-                    "event": "before_tool",
-                    "when": format!("tool_input.get('name') == '{NAME}' and {value_condition}"),
-                    "effects": [{"type": "block", "reason": REFUSAL}],
-                }),
-            );
-        }
-        for (tool, arguments) in [
-            (GET, json!({"session_id": target, "name": NAME})),
-            (
-                SET,
-                json!({"session_id": target, "name": NAME, "value": "updated"}),
-            ),
-        ] {
-            let start = mark(&harness);
-            let answer = harness.mcp_tool(&session, tool, arguments);
-            let passes = events(&harness, &start, "op");
+#[cfg(unix)]
+fn check_variable_shortcut_policy(native_tools: &[&str], proxy_hooks: bool) {
+    use crate::common::gw2_harness::POLICY_PROBE_BOOTSTRAP;
+    use crate::mcp_gw2_agent::{events, mark};
+    use crate::mcp_gw2_harness::create_rule;
+    use crate::mcp_gw2_stdio::configure_proxy_hooks;
+
+    const NAME: &str = "fixture_policy_variable";
+    const HITS: &str = "fixture_native_variable_rule_hits";
+    const REFUSAL: &str = "Fixture policy paused access to this variable";
+    let harness = std::sync::Arc::new(GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            configure: Some(Box::new(move |context| {
+                if proxy_hooks {
+                    configure_proxy_hooks(context.home)?;
+                }
+                Ok(())
+            })),
+            ..HarnessOptions::default()
+        },
+        native_tools,
+    ));
+    let binding = harness
+        .gmcp_stdio()
+        .bound_session_in("fixture-variable-policy");
+    let target = binding.credential.session_id;
+    let session = harness.mcp_session();
+    let created = harness.mcp_tool(
+        &session,
+        SET,
+        json!({"session_id": target, "name": NAME, "value": "original"}),
+    );
+    assert_eq!(created["structuredContent"]["success"], true, "{created}");
+    assert_eq!(
+        harness.stored_variable(&target, NAME),
+        Some(json!("original"))
+    );
+
+    let mut effects = Vec::new();
+    if !proxy_hooks {
+        effects.push(json!({
+            "type": "set_variable", "variable": HITS,
+            "value": format!("variables.get('{HITS}', 0) + 1"),
+        }));
+    }
+    effects.push(json!({"type": "block", "reason": REFUSAL}));
+    for (tool, value_condition) in [
+        (GET, "tool_input.get('value') is None"),
+        (SET, "tool_input.get('value') == 'updated'"),
+    ] {
+        create_rule(
+            &harness,
+            &format!("fixture-variable-ingress-policy-{tool}"),
+            json!({
+                "event": "before_tool",
+                "when": format!("tool_input.get('name') == '{NAME}' and {value_condition}"),
+                "effects": effects,
+            }),
+        );
+    }
+    let hits = || {
+        harness
+            .stored_variable(&target, HITS)
+            .map_or(0, |value| value.as_u64().expect("native hit count"))
+    };
+    for (tool, arguments) in [
+        (GET, json!({"session_id": target, "name": NAME})),
+        (
+            SET,
+            json!({"session_id": target, "name": NAME, "value": "updated"}),
+        ),
+    ] {
+        let start = mark(&harness);
+        let before = (!proxy_hooks).then(&hits);
+        let answer = harness.mcp_tool(&session, tool, arguments);
+        let passes = events(&harness, &start, "op");
+        let decisions = events(&harness, &start, "op_reply");
+        if proxy_hooks {
             assert_eq!(passes.len(), 1, "{tool} policy passes: {passes:?}");
             assert_eq!(passes[0]["tool_name"], tool);
-            let decisions = events(&harness, &start, "op_reply");
             assert_eq!(decisions.len(), 1, "{tool} policy decisions: {decisions:?}");
             assert_eq!(decisions[0]["phase"], "before");
             assert_eq!(decisions[0]["tool_name"], tool);
             assert_eq!(decisions[0]["decision"], "deny");
-            assert_eq!(answer["isError"], true, "{tool} policy response: {answer}");
-            let text = answer["content"][0]["text"]
-                .as_str()
-                .expect("the policy denial has text content");
-            let denial: Value = serde_json::from_str(text).expect("the policy denial is JSON");
-            assert_eq!(
-                denial["error"]
-                    .as_str()
-                    .and_then(|reason| reason.lines().last()),
-                Some(REFUSAL),
-                "{tool} policy denial: {denial}"
-            );
+        } else {
+            assert!(passes.is_empty(), "{tool} worker policy passes: {passes:?}");
             assert!(
-                events(&harness, &start, "call_request").is_empty(),
-                "{tool}"
-            );
-            assert_eq!(
-                harness.stored_variable(&target, NAME),
-                Some(json!("original"))
+                decisions.is_empty(),
+                "{tool} worker policy decisions: {decisions:?}"
             );
         }
-        std::sync::Arc::into_inner(harness)
-            .expect("release the fixture harness")
-            .teardown();
-    })
-    .await?;
-    Ok(())
+        assert_eq!(answer["isError"], true, "{tool} policy response: {answer}");
+        let text = answer["content"][0]["text"]
+            .as_str()
+            .expect("the policy denial has text content");
+        let denial: Value = serde_json::from_str(text).expect("the policy denial is JSON");
+        assert_eq!(
+            denial["error"]
+                .as_str()
+                .and_then(|reason| reason.lines().last()),
+            Some(REFUSAL),
+            "{tool} policy denial: {denial}"
+        );
+        assert!(
+            events(&harness, &start, "call_request").is_empty(),
+            "{tool}"
+        );
+        assert_eq!(
+            harness.stored_variable(&target, NAME),
+            Some(json!("original"))
+        );
+        if let Some(before) = before {
+            assert_eq!(hits(), before + 1, "{tool} native blocking rule hits");
+        }
+    }
+    std::sync::Arc::into_inner(harness)
+        .expect("release the fixture harness")
+        .teardown();
 }
 
 fn normalized_variable_schema(mut schema: Value) -> Value {
