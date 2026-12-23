@@ -240,7 +240,8 @@ fn prune_startup_marks_preserves_rows_after_lease_loss() -> Result<()> {
         seed_old(admin)?;
         let before = survivors(admin)?;
         pool.revoke_fence();
-        let outcome = execute(runtime, &step);
+        let (outcome, log) = execute_with_log(runtime, &step)?;
+        assert!(!log.contains("WARN"), "{log}");
         assert!(
             !outcome.ok,
             "revoked authority must fail the attempt: {outcome:?}"
@@ -264,6 +265,22 @@ impl Write for LogWriter {
     }
 }
 
+fn execute_with_log(
+    runtime: &tokio::runtime::Runtime,
+    step: &BoundStep,
+) -> Result<(NativeOutcome, String)> {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Arc::clone(&log);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || LogWriter(Arc::clone(&writer)))
+        .finish();
+    let outcome = tracing::subscriber::with_default(subscriber, || execute(runtime, step));
+    let bytes = log.lock().unwrap();
+    Ok((outcome, std::str::from_utf8(&bytes)?.to_owned()))
+}
+
 #[test]
 fn prune_startup_marks_warns_and_continues_after_store_failure() -> Result<()> {
     with_bound_pruner(|admin, runtime, registry, _| {
@@ -277,20 +294,14 @@ fn prune_startup_marks_warns_and_continues_after_store_failure() -> Result<()> {
              CREATE TRIGGER reject_prune BEFORE DELETE ON session_startup_marks
                  FOR EACH STATEMENT EXECUTE FUNCTION reject_prune();",
         )?;
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let writer = Arc::clone(&log);
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || LogWriter(Arc::clone(&writer)))
-            .finish();
-        let outcome = tracing::subscriber::with_default(subscriber, || execute(runtime, &step));
+        let (outcome, log) = execute_with_log(runtime, &step)?;
         assert!(outcome.ok, "{outcome:?}");
         assert!(outcome.error.is_none(), "{outcome:?}");
+        assert!(outcome.count.is_none(), "{outcome:?}");
         assert_eq!(survivors(admin)?, before);
-        let bytes = log.lock().unwrap();
-        let log = std::str::from_utf8(&bytes)?;
         assert!(log.contains("WARN"), "{log}");
+        assert!(!log.contains("postgres://"), "{log}");
+        assert!(!log.contains("postgresql://"), "{log}");
         assert!(
             log.contains("Failed to prune unconsumed session startup marks"),
             "{log}"
