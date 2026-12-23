@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
 use uuid::Uuid;
@@ -324,13 +325,70 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
         blocking(|| local.remove_checkout(request))
     }
 
+    async fn wait_for_checkout(&self, project: &CreateProject, name: &str) -> Effect<()> {
+        let scope = self.scope.ok_or_else(unavailable)?;
+        let path = self.create_path(project, name);
+        loop {
+            if !blocking(|| scope.checkout_busy(&path))? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     async fn create_witnessed_checkout(
         &self,
         request: &CreateCheckout<'_>,
         recovery: Option<&Recovery<'_>>,
     ) -> Effect<()> {
-        let local = self.local()?;
-        blocking(|| local.create_witnessed_checkout(request, recovery))
+        let scope = self.scope.ok_or_else(unavailable)?;
+        let lock = blocking(|| scope.lock_for_create(request))?;
+        let owner = scope.owner;
+        let repository = scope.repository.to_owned();
+        let checkout_root = scope.checkout_root.to_owned();
+        let project = request.project.clone();
+        let name = request.name.to_owned();
+        let path = request.path.to_owned();
+        let base = request.base.clone();
+        let mode = request.mode;
+        let recovery = recovery.map(|recovery| {
+            (
+                recovery.spool_key.to_owned(),
+                recovery.detached_replay,
+                recovery.witnesses.to_owned(),
+            )
+        });
+
+        // The replay can expire while Git runs. The worker owns the checkout lock and
+        // filesystem work only. Registry, setup and pinning are downstream of this await.
+        tokio::task::spawn_blocking(move || {
+            let scope = LocalScope {
+                owner,
+                repository: &repository,
+                checkout_root: &checkout_root,
+            };
+            let request = CreateCheckout {
+                project: &project,
+                name: &name,
+                path: &path,
+                base: &base,
+                mode,
+            };
+            let recovery = recovery
+                .as_ref()
+                .map(|(spool_key, detached_replay, witnesses)| Recovery {
+                    spool_key,
+                    detached_replay: *detached_replay,
+                    witnesses,
+                });
+            let result = scope.create_witnessed_checkout(&request, recovery.as_ref(), lock);
+            if result.is_err() {
+                tracing::warn!(target: "gobby.hooks", "WORKTREE_CREATE checkout worker failed");
+            }
+            result
+        })
+        .await
+        .map_err(|_| WorktreeFailure("Worktree checkout worker did not complete".into()))?
     }
 
     async fn record_witness(
