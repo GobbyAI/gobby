@@ -1,7 +1,7 @@
 //! The door's handlers for one delivery. SessionStart, the stop family, the agent family
-//! (BeforeAgent and the subagent start and stop), the two worktree hooks, the two tool hooks and
-//! the observation arm (the neutral events, the model reports and the permission events) run their
-//! native handlers; every other family answers as [`UnboundHandlers`] until its lane binds it.
+//! (BeforeAgent, AfterAgent and the subagent start and stop), the two worktree hooks, the two tool
+//! hooks and the observation arm (the neutral events, the model reports and the permission events)
+//! run their native handlers; every other family answers as [`UnboundHandlers`] until its lane binds it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -31,6 +31,7 @@ use super::super::tool_attribution::ToolDelivery;
 use super::super::{Lanes, effects};
 use super::chain::{PinnedProject, UnboundHandlers};
 use super::refusal::refusal;
+use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_dispatch_composition::registered_checkout;
 use crate::hook_handlers::agent::{self, AgentPorts};
 use crate::hook_handlers::composer::agent_ports::{NativeAgent, NativeAgentHost};
@@ -221,9 +222,15 @@ impl DoorHandlers<'_> {
             stop: &stop,
             services: &*self.lanes.agent_host,
         };
-        let prompts = self.lanes.agent_prompts().await;
-        let skills = self.lanes.skill_hints();
-        let instructions = self.lanes.agent_instructions();
+        let (prompts, skills, instructions) = if event.event_type == HookEventType::AfterAgent {
+            (HubAgentPrompts::new(Arc::clone(pool), None), None, None)
+        } else {
+            (
+                self.lanes.agent_prompts().await,
+                Some(self.lanes.skill_hints()),
+                Some(self.lanes.agent_instructions()),
+            )
+        };
         let ports = AgentPorts {
             session: self.row(),
             project: Some(self.project),
@@ -231,12 +238,13 @@ impl DoorHandlers<'_> {
             host: &host,
             turns: &agent,
             prompts: &prompts,
-            skills: Some(&*skills),
-            instructions: Some(&*instructions),
+            skills: skills.as_deref(),
+            instructions: instructions.as_deref(),
             debug_echo_enabled: stop.debug_echo,
             shutting_down: self.shutting_down,
         };
         match event.event_type {
+            HookEventType::AfterAgent => return agent::after_agent(event, &ports).await,
             HookEventType::SubagentStart => return agent::subagent_start(event, &ports).await,
             HookEventType::SubagentStop => return agent::subagent_stop(event, &ports).await,
             _ => {}
@@ -531,10 +539,10 @@ impl HookHandlers for DoorHandlers<'_> {
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
         Box::pin(async move {
             use HookEventType::{
-                AfterModel, AfterTool, BeforeAgent, BeforeModel, BeforeTool, BeforeToolSelection,
-                ConfigChange, CwdChanged, DirectoryAdded, Elicitation, ElicitationResult,
-                FileChanged, InstructionsLoaded, Interrupt, MessageDisplay, Notification,
-                PermissionDenied, PermissionRequest, PostModelSwitch, PostToolBatch,
+                AfterAgent, AfterModel, AfterTool, BeforeAgent, BeforeModel, BeforeTool,
+                BeforeToolSelection, ConfigChange, CwdChanged, DirectoryAdded, Elicitation,
+                ElicitationResult, FileChanged, InstructionsLoaded, Interrupt, MessageDisplay,
+                Notification, PermissionDenied, PermissionRequest, PostModelSwitch, PostToolBatch,
                 PreModelSwitch, Setup, Stop, StopFailure, SubagentStart, SubagentStop,
                 TaskCompleted, TaskCreated, TeammateIdle, UserPromptExpansion, WorktreeCreate,
                 WorktreeRemove,
@@ -546,7 +554,9 @@ impl HookHandlers for DoorHandlers<'_> {
                 Stop => stop::stop(event, &self.stop()?).await,
                 Interrupt => stop::interrupt(event, &self.stop()?).await,
                 StopFailure => stop::stop_failure(event, &self.stop()?).await,
-                BeforeAgent | SubagentStart | SubagentStop => self.agent_hook(event).await,
+                BeforeAgent | AfterAgent | SubagentStart | SubagentStop => {
+                    self.agent_hook(event).await
+                }
                 WorktreeCreate | WorktreeRemove => self.worktree(event).await,
                 BeforeTool | AfterTool => {
                     let delivery = ToolDelivery {
