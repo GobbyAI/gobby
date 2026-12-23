@@ -6,6 +6,7 @@
 //! backend, `down` against `common::refused_addr`, which refuses connections at once.
 
 use super::common;
+use super::http_replay::Door;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -471,7 +472,18 @@ async fn replay_in_declared_backend_state(
         BTreeMap::new()
     } else {
         let backend = parity(family_field(manifest, family, "parity"));
-        BTreeMap::from([(family.to_owned(), backend)])
+        // A proxy family forwards every request unchanged, so the live family whose prefix
+        // owns the request path is proxied with it, whatever its compiled default (#27132).
+        let owner = (backend == RouteBackend::Proxy)
+            .then(|| {
+                Door::compiled().path_owner(case["request"]["path"].as_str().expect("request path"))
+            })
+            .flatten();
+        [Some(family), owner]
+            .into_iter()
+            .flatten()
+            .map(|name| (name.to_owned(), backend))
+            .collect()
     };
     let front_door = start_front_door(backend_addr, routes).await;
 
