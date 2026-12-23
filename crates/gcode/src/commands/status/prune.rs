@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use crate::cli_error::CliError;
@@ -163,6 +164,10 @@ fn check_prune_failures(stale: &ReconcileTotals, content: &ContentGcTotals) -> a
 }
 
 fn prune_global(force: bool, quiet: bool, retention_days: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        force || std::io::stdin().is_terminal(),
+        "global gcode prune requires --force when stdin is not a terminal"
+    );
     prune_global_with(
         force,
         quiet,
