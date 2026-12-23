@@ -266,6 +266,20 @@ pub(crate) fn door_over(
     resolver: Arc<RemoteKey>,
     context: Arc<FamilyContext>,
 ) -> FrontDoor {
+    door_over_form(
+        home,
+        resolver,
+        context,
+        gobby_core::family::StartForm::Worker,
+    )
+}
+
+pub(crate) fn door_over_form(
+    home: &Path,
+    resolver: Arc<RemoteKey>,
+    context: Arc<FamilyContext>,
+    form: gobby_core::family::StartForm,
+) -> FrontDoor {
     let auth = Arc::new(
         AuthState::new(
             "synthetic-secret".into(),
@@ -278,6 +292,7 @@ pub(crate) fn door_over(
     let mut state = FrontDoorState::new(backend, BackendState::Down, auth)
         .with_credential_home(home.to_path_buf())
         .with_agent_authority(Arc::new(LiveSessions));
+    state.client = gobby_daemon::front_door::proxy::client_for(form);
     state.context = context;
     let families = selectable(None, home);
     let routes = BTreeMap::from([("hooks".to_owned(), RouteBackend::Native)]);

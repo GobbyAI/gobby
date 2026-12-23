@@ -196,6 +196,10 @@ impl BackendSupervisor {
                     at: sigterm_at,
                 };
                 drain_from_sigterm(backend, exchange, in_flight, sigterm, budget, pulse, || {
+                    #[cfg(test)]
+                    if let Some(entered) = &self.shutdown_retirement_entered {
+                        entered.notify_one();
+                    }
                     self.close_admission_at_exit();
                 })
                 .await

@@ -466,3 +466,350 @@ fn an_envelope_stays_claimed_until_its_question_is_answered() -> Result<()> {
         Ok(())
     })
 }
+
+#[derive(Clone, Copy)]
+enum LeaseCapture {
+    Absent,
+    Unarmed,
+    WrongPool,
+    Current,
+    Replaced,
+    WorkerMissing,
+}
+
+enum HoldRequest {
+    Approval,
+    Lookalike,
+    NonHold,
+    AdapterDeny,
+}
+
+struct PendingFrame(mpsc::UnboundedSender<Value>);
+
+struct PausedAdapter {
+    inner: gobby_daemon::front_door::hook_execution::HookExecution,
+    arrived: tokio::sync::Notify,
+    proceed: tokio::sync::Notify,
+}
+
+impl gobby_ingress::adapter_execution::AdapterExecution for PausedAdapter {
+    fn execute(
+        &self,
+        delivery: gobby_ingress::adapter_execution::AdmittedDelivery,
+    ) -> BoxFut<
+        '_,
+        std::result::Result<
+            gobby_ingress::adapter_execution::AdapterOutcome,
+            gobby_ingress::adapter_execution::AdapterExecutionError,
+        >,
+    > {
+        Box::pin(async move {
+            self.arrived.notify_one();
+            self.proceed.notified().await;
+            self.inner.execute(delivery).await
+        })
+    }
+}
+
+impl gobby_daemon::hold_open_interactions::ConnectionFrames for PendingFrame {
+    fn publish_where(
+        &self,
+        frame: String,
+        _: &dyn Fn(gobby_core::family::websocket::WsConnectionId) -> bool,
+    ) -> std::result::Result<(), gobby_core::family::PublishRefused> {
+        self.0
+            .send(serde_json::from_str(&frame).expect("pending frame JSON"))
+            .expect("pending frame receiver remains live");
+        Ok(())
+    }
+}
+
+impl gobby_daemon::hold_open_interactions::ConversationLookup for PendingFrame {
+    fn conversation(&self, _: gobby_core::family::websocket::WsConnectionId) -> Option<String> {
+        None
+    }
+}
+
+fn native_hold_with_lease(capture: LeaseCapture, hook: HoldRequest) -> Result<()> {
+    use crate::hooks_ingress::{DoorParts, context, door_over_form, unkeyed_resolver};
+    use gobby_agents::turn::DatabaseTurnReducer;
+    use gobby_core::family::{Extensions, StartForm};
+    use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
+    use gobby_core::write_fence::WriteFence;
+    use gobby_daemon::hold_open_interactions::{
+        NativeInteractions, PendingInteractionStore, PendingToolFrames,
+    };
+    use gobby_ingress::adapter_execution::AdapterExecutionPort;
+
+    const DEPLOYMENT: &str = "approvalcapture01";
+    let world = World::new("web_chat")?;
+    let mut admin = connect_readwrite_without_grant(world.hub.database.url())?;
+    admin.execute(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) \
+         VALUES ($1, 1, 'fixture-signing-placeholder')",
+        &[&DEPLOYMENT],
+    )?;
+    let session = Uuid::parse_str(SESSION)?;
+    admin.execute(
+        "UPDATE sessions SET status = 'active' WHERE id = $1",
+        &[&session],
+    )?;
+    drop(admin);
+    let make_pool = || {
+        Pool::build(
+            world.hub.database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-test-native-approval".to_owned(),
+                acquire_timeout: STEP,
+            },
+        )
+    };
+    let fence = WriteFence::new(DEPLOYMENT, 1);
+    let pool = Arc::clone(&world.hub.pool);
+    if matches!(
+        capture,
+        LeaseCapture::WrongPool
+            | LeaseCapture::Current
+            | LeaseCapture::Replaced
+            | LeaseCapture::WorkerMissing
+    ) {
+        pool.rebind_fence(fence.clone());
+    }
+    let serve_pool = match capture {
+        LeaseCapture::Absent => None,
+        LeaseCapture::WrongPool => Some(Arc::new(make_pool()?.with_fence(fence.clone()))),
+        LeaseCapture::Unarmed
+        | LeaseCapture::Current
+        | LeaseCapture::Replaced
+        | LeaseCapture::WorkerMissing => Some(Arc::clone(&pool)),
+    };
+    let turns = Arc::new(DatabaseTurnReducer::new(
+        make_pool()?.with_fence(fence),
+        Arc::new(|_| {}),
+    ));
+    let store = PendingInteractionStore::new(Arc::clone(&pool), turns);
+    let (frames, mut seen) = mpsc::unbounded_channel();
+    let frames = Arc::new(PendingFrame(frames));
+    let interactions = Arc::new(NativeInteractions::new(
+        Arc::clone(&store),
+        PendingToolFrames::new(frames.clone(), Some(frames)),
+    ));
+    let adapter_reply: Reply = if matches!(hook, HoldRequest::AdapterDeny) {
+        deny
+    } else {
+        allow
+    };
+    let parts = Parts {
+        interactions: Some(interactions),
+        ..Parts::with(&Recorder::releasing(adapter_reply))
+    };
+    let mut extensions = Extensions::new();
+    let execution = binding(&world.hub, parts);
+    let paused = if matches!(capture, LeaseCapture::Replaced) {
+        let paused = Arc::new(PausedAdapter {
+            inner: execution,
+            arrived: tokio::sync::Notify::new(),
+            proceed: tokio::sync::Notify::new(),
+        });
+        extensions.insert(AdapterExecutionPort(paused.clone()));
+        Some(paused)
+    } else {
+        extensions.insert(AdapterExecutionPort(Arc::new(execution)));
+        None
+    };
+    let context = context(
+        &world.home.path,
+        DoorParts {
+            extensions,
+            serve_pool,
+            ..DoorParts::default()
+        },
+    );
+    let form = if matches!(capture, LeaseCapture::WorkerMissing) {
+        StartForm::Worker
+    } else {
+        StartForm::NoWorker
+    };
+    let door = door_over_form(
+        &world.home.path,
+        unkeyed_resolver(),
+        Arc::new(context),
+        form,
+    );
+    let envelope = "n-1767225600000-native-lease";
+    let request = match hook {
+        HoldRequest::Lookalike => {
+            let mut request = session_post(
+                envelope,
+                &delivery(
+                    "claude",
+                    "pre-tool-use",
+                    json!({
+                        "session_id": EXTERNAL,
+                        "cwd": world.hub.project_dir,
+                        "machine_id": HUB,
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Edit",
+                        "tool_input": {},
+                        "worker_generation": 1,
+                    }),
+                ),
+                SESSION,
+            );
+            request
+                .headers_mut()
+                .insert("x-gobby-worker-generation", "1".parse()?);
+            request
+        }
+        HoldRequest::NonHold => world.post(envelope, "post-tool-use", "PostToolUse", "Read"),
+        HoldRequest::Approval | HoldRequest::AdapterDeny => {
+            world.post(envelope, "pre-tool-use", "PreToolUse", "Edit")
+        }
+    };
+    block_on(async {
+        let rows_and_waits = || {
+            pool.read_snapshot(async |tx| -> Result<_, TransactionError> {
+            let rows = tx.query("SELECT id FROM pending_interactions WHERE session_id = $1", &[&session]).await?;
+            let row = tx.query_one(
+                "SELECT COALESCE((SELECT (payload->'turn_lifecycle'->'outstanding_wait_tokens')::text \
+                 FROM attention_states WHERE entry_id = $1), '[]')",
+                &[&format!("session:{session}")],
+            ).await?;
+            let ids: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
+            let waits: String = row.get(0);
+            Ok((ids, waits))
+        })
+        };
+        let mut reply = Box::pin(world.send(&door, request));
+        if let Some(paused) = paused {
+            tokio::select! {
+                reply = &mut reply => bail!("hook returned before the admission barrier: {reply}"),
+                arrived = timeout(STEP, paused.arrived.notified()) => arrived?,
+            }
+            let connection: tokio_postgres::Config = world.hub.database.url().parse()?;
+            let (admin, task) = connection.connect(tokio_postgres::NoTls).await?;
+            tokio::spawn(async move {
+                let _ = task.await;
+            });
+            let changed = admin
+                .execute(
+                    "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                    &[&DEPLOYMENT],
+                )
+                .await?;
+            assert_eq!(changed, 1);
+            pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+            paused.proceed.notify_one();
+        }
+        if matches!(capture, LeaseCapture::Current) {
+            let frame = tokio::select! {
+                reply = &mut reply => bail!("current lease must hold the approval, got {reply}"),
+                frame = timeout(STEP, seen.recv()) => frame?.context("one pending frame")?,
+            };
+            let (rows, waits) = rows_and_waits().await?;
+            assert_eq!(rows.len(), 1);
+            let id = rows[0];
+            assert_eq!(frame["status"], "pending_approval");
+            assert_eq!(frame["tool_call_id"], id.to_string());
+            let waits: Value = serde_json::from_str(&waits)?;
+            assert_eq!(waits.as_array().context("wait array")?.len(), 1);
+            assert_eq!(waits[0]["token"], id.to_string());
+            assert!(store.resolve(id, "approve", None).await?);
+            let result = timeout(STEP, reply).await?;
+            assert_eq!(
+                result,
+                rendered(
+                    "pre-tool-use",
+                    HookResponse {
+                        decision: HookDecision::Allow,
+                        permission_decision: Some(PermissionDecision::Allow),
+                        ..HookResponse::default()
+                    },
+                    json!({})
+                )
+            );
+        } else {
+            let result = tokio::select! {
+                reply = timeout(STEP, &mut reply) => reply?,
+                frame = seen.recv() => panic!("refused authority published a pending frame: {frame:?}"),
+            };
+            match hook {
+                HoldRequest::NonHold => assert_eq!(result, proceeds("post-tool-use")),
+                HoldRequest::AdapterDeny => assert_eq!(
+                    result,
+                    rendered(
+                        "pre-tool-use",
+                        HookResponse {
+                            decision: HookDecision::Deny,
+                            reason: Some(DENY_REASON.to_owned()),
+                            ..HookResponse::default()
+                        },
+                        json!({})
+                    )
+                ),
+                HoldRequest::Approval | HoldRequest::Lookalike => {
+                    assert_eq!(result["status"], 200);
+                    assert_eq!(
+                        result["body"]["hookSpecificOutput"],
+                        json!({
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": "Hold-open approval authority is unavailable.",
+                        })
+                    );
+                }
+            }
+            let (rows, waits) = rows_and_waits().await?;
+            assert!(rows.is_empty());
+            assert_eq!(waits, "[]");
+        }
+        assert!(seen.try_recv().is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn real_hold_denies_an_absent_lease_capture() -> Result<()> {
+    native_hold_with_lease(LeaseCapture::Absent, HoldRequest::Approval)
+}
+
+#[test]
+fn real_hold_denies_an_unarmed_lease_capture() -> Result<()> {
+    native_hold_with_lease(LeaseCapture::Unarmed, HoldRequest::Approval)
+}
+
+#[test]
+fn real_hold_denies_a_lease_capture_from_another_pool() -> Result<()> {
+    native_hold_with_lease(LeaseCapture::WrongPool, HoldRequest::Approval)
+}
+
+#[test]
+fn real_hold_with_a_current_native_capture_creates_one_row_frame_and_wait() -> Result<()> {
+    native_hold_with_lease(LeaseCapture::Current, HoldRequest::Approval)
+}
+
+#[test]
+fn real_hold_denies_a_lease_replaced_after_ingress() -> Result<()> {
+    native_hold_with_lease(LeaseCapture::Replaced, HoldRequest::Approval)
+}
+
+#[test]
+fn real_hold_denies_missing_worker_authority_even_with_an_armed_lease() -> Result<()> {
+    native_hold_with_lease(LeaseCapture::WorkerMissing, HoldRequest::Approval)
+}
+
+#[test]
+fn real_hold_ignores_a_caller_supplied_authority_lookalike() -> Result<()> {
+    native_hold_with_lease(LeaseCapture::WorkerMissing, HoldRequest::Lookalike)
+}
+
+#[test]
+fn non_hold_runs_without_hold_authority() -> Result<()> {
+    native_hold_with_lease(LeaseCapture::Absent, HoldRequest::NonHold)
+}
+
+#[test]
+fn an_adapter_denial_survives_missing_hold_authority() -> Result<()> {
+    native_hold_with_lease(LeaseCapture::Absent, HoldRequest::AdapterDeny)
+}

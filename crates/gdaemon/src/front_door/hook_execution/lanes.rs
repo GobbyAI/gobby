@@ -70,6 +70,8 @@ mod hold_open;
 mod inline_mcp;
 mod observation;
 mod preparation;
+#[cfg(test)]
+pub(crate) use preparation::tests::handles as fixture_lane_handles;
 mod project_reads;
 mod prompt;
 mod queued_calls;
