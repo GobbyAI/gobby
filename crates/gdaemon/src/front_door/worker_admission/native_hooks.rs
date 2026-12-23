@@ -22,9 +22,8 @@ use gobby_core::route_family::{
 use gobby_ingress::family::HOOKS_FAMILY;
 use gobby_ingress::node_hooks::{RECEIPTS_PATH, REPLAY_PATH};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Notify};
-use tokio::time::{Duration, Instant, timeout};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use super::{Worker, open};
 use crate::front_door::routes::RouteTable;
@@ -327,7 +326,7 @@ async fn bytes(door: &FrontDoor, request: Request<Body>) -> (StatusCode, axum::b
 }
 
 #[tokio::test]
-async fn only_a_dispatched_stop_selects_live_execute_and_keeps_auth_and_replay() {
+async fn committed_stop_keeps_native_execute_auth_and_replay() {
     let _counter = COUNTER_SCOPE.lock().await;
     let key = api_key_format::encode(&[7; 32]);
     let known = format!("Bearer {key}");
@@ -336,10 +335,13 @@ async fn only_a_dispatched_stop_selects_live_execute_and_keeps_auth_and_replay()
     let marked: &[(&str, &str)] = &[("authorization", &known), (MARKER, "1")];
     let mut worker = keyed_worker(&key).await;
     open(&worker.writer, 1);
+    let (ordinary_writer, ordinary_admission) = super::AdmissionWriter::new();
+    open(&ordinary_writer, 1);
+    let stopping_admission = worker.state.admission.replace(ordinary_admission);
     let ordinary = door(&worker, RouteBackend::Native);
+    worker.state.admission = stopping_admission;
     let (control, mut requests) = StopControl::new();
-    control.attach_worker(StopFlag::new(), 1);
-    worker.state.worker_stop = Some(control.worker_stop_view());
+    control.attach(StopFlag::new());
     let stopping = door(&worker, RouteBackend::Native);
 
     let reserve = control.begin(Instant::now()).expect("reserve");
@@ -371,6 +373,7 @@ async fn only_a_dispatched_stop_selects_live_execute_and_keeps_auth_and_replay()
     let reserve = control.begin(Instant::now()).expect("reserve again");
     assert!(reserve.hand_off(stop_request(StopIntent::Stop)).is_ok());
     assert!(requests.try_recv().is_some());
+    worker.writer.commit_stop();
     for headers in [&[][..], &[("authorization", invalid.as_str())][..]] {
         let before = bytes(&ordinary, request(Method::POST, EXECUTE, headers)).await;
         assert_eq!(before.0, StatusCode::UNAUTHORIZED);
@@ -389,13 +392,15 @@ async fn only_a_dispatched_stop_selects_live_execute_and_keeps_auth_and_replay()
     assert_eq!(served(), native_count + 3);
     worker.assert_no_connections();
 
-    let forwarded = answer(&stopping, request(Method::POST, EXECUTE, keyed)).await;
-    assert_eq!(forwarded, (StatusCode::OK, json!({"status": "ok"})));
-    assert_eq!(served(), native_count + 3);
-    assert_eq!(worker.writes.load(Ordering::SeqCst), 1);
+    let live = answer(&stopping, request(Method::POST, EXECUTE, keyed)).await;
+    assert_eq!(worker.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(live, (StatusCode::OK, Value::Null));
+    assert_eq!(served(), native_count + 4);
 
     worker.writer.worker_exited(1);
     worker.writer.reset(1);
+    ordinary_writer.worker_exited(1);
+    ordinary_writer.reset(1);
     assert_eq!(
         answer(&stopping, request(Method::POST, EXECUTE, keyed)).await,
         shutdown_reply()
@@ -413,89 +418,29 @@ async fn only_a_dispatched_stop_selects_live_execute_and_keeps_auth_and_replay()
             before
         );
     }
-    assert_eq!(worker.writes.load(Ordering::SeqCst), 1);
-    assert_eq!(served(), native_count + 3);
-}
+    assert_eq!(worker.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(served(), native_count + 4);
 
-#[tokio::test]
-async fn stopping_hook_response_cannot_outlive_exit_or_replacement() {
-    let _counter = COUNTER_SCOPE.lock().await;
-    for intent in [StopIntent::Stop, StopIntent::Restart] {
-        let key = api_key_format::encode(&[7; 32]);
-        let known = format!("Bearer {key}");
-        let keyed: &[(&str, &str)] = &[("authorization", &known)];
-        let mut worker = keyed_worker(&key).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind worker");
-        worker.state.target = listener.local_addr().expect("worker address");
-        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let router = Router::new().route(
-            EXECUTE,
-            any({
-                let (entered, release, hits) = (entered.clone(), release.clone(), hits.clone());
-                move || {
-                    let (entered, release, hits) = (entered.clone(), release.clone(), hits.clone());
-                    async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        entered.notify_one();
-                        release.notified().await;
-                        StatusCode::OK
-                    }
-                }
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await });
-        open(&worker.writer, 1);
-        let (control, mut requests) = StopControl::new();
-        control.attach_worker(StopFlag::new(), 1);
-        worker.state.worker_stop = Some(control.worker_stop_view());
-        let reserve = control.begin(Instant::now()).expect("reserve stop");
-        assert!(reserve.hand_off(stop_request(intent)).is_ok());
-        assert!(requests.try_recv().is_some());
-        let native_count = served();
-        let stopping = door(&worker, RouteBackend::Native);
-        let old_request = request(Method::POST, EXECUTE, keyed);
-        let old = tokio::spawn(async move { answer(&stopping, old_request).await });
-        timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .expect("old worker dispatches once");
-        worker.writer.worker_exited(1);
-        worker.writer.reset(1);
-        let fresh = door(&worker, RouteBackend::Native);
-        if intent == StopIntent::Restart {
-            let gap = answer(&fresh, request(Method::POST, EXECUTE, keyed)).await;
-            assert_eq!(gap.0, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(gap.1["status"], "unavailable");
-            requests.finish_generation();
-            control.attach_worker(StopFlag::new(), 2);
-            open(&worker.writer, 2);
-            assert_eq!(
-                answer(&fresh, request(Method::POST, EXECUTE, keyed))
-                    .await
-                    .0,
-                StatusCode::OK
-            );
-            assert_eq!(served(), native_count + 1);
-        } else {
-            assert_eq!(
-                answer(&fresh, request(Method::POST, EXECUTE, keyed)).await,
-                shutdown_reply()
-            );
-            assert_eq!(served(), native_count);
-        }
-        release.notify_one();
-        assert_eq!(
-            timeout(Duration::from_secs(5), old)
-                .await
-                .expect("old answer")
-                .expect("request task"),
-            shutdown_reply()
-        );
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "only the old request dispatched"
-        );
-        server.abort();
-    }
+    requests.finish_generation();
+    control.attach(StopFlag::new());
+    worker.writer.reset(2);
+    worker.writer.bound(2);
+    worker.writer.carry_set(2, true, None);
+    assert!(
+        worker
+            .writer
+            .slot_ok(2, super::RecoverySlot::DeadHandoffResume)
+    );
+    assert_eq!(
+        answer(&stopping, request(Method::POST, EXECUTE, keyed)).await,
+        shutdown_reply()
+    );
+    assert_eq!(served(), native_count + 4);
+    assert!(worker.writer.worker_serving(2));
+    assert_eq!(
+        answer(&stopping, request(Method::POST, EXECUTE, keyed)).await,
+        (StatusCode::OK, Value::Null)
+    );
+    assert_eq!(served(), native_count + 5);
+    assert_eq!(worker.writes.load(Ordering::SeqCst), 0);
 }

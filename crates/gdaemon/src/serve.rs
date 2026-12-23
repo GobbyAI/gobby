@@ -242,7 +242,6 @@ pub async fn serve(
 struct ListenerShared {
     /// The worker's admission generation; `None` where no Rust-managed worker serves.
     admission: Option<crate::front_door::worker_admission::AdmissionHandle>,
-    worker_stop: Option<crate::lifecycle::stop::control::WorkerStopView>,
     #[cfg(any(unix, windows))]
     runtime: Option<Arc<crate::state::RuntimeState>>,
     native: NativeRoutes,
@@ -298,7 +297,6 @@ fn door_state(
 ) -> FrontDoorState {
     let mut state = FrontDoorState {
         admission: shared.admission.clone(),
-        worker_stop: shared.worker_stop.clone(),
         #[cfg(any(unix, windows))]
         runtime: shared.runtime.clone(),
         native: shared.native.clone(),

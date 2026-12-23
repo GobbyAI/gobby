@@ -930,12 +930,11 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     - #26362 inventories existing hardcoded cross-project access limits after the port so they
       can move into agent definitions and rules.
 
-## Temporary activation divergences
+## Native hooks during a committed worker stop
 
-The Native hooks family forwards worker-form live POST `/api/hooks/execute` to the stopping
-Python worker only while its committed-stop generation owns that request. Python owns hook
-evaluation through Stop grace and the HTTP admission close. Requests that lose the selected
-generation receive the same `503 shutdown_in_progress` refusal. Replacement restores ordinary
-Native ownership for new requests. Ruling SHA256
-`b2612a93893433634a43ac713d54595b932d4f2f66d313ebdfd4549d9c8e4b9d`.
-Remove this branch when the Python worker is deleted.
+On 2026-12-23 at 9:50 AM Central, Josh ruled, “No, we're removing python”. The Native hooks
+family evaluates worker-form live POST `/api/hooks/execute` throughout the stopping generation's
+Open interval, including Stop grace. From that generation's close until a replacement opens,
+every such request receives HTTP 503 with body
+`{"error":"Daemon is shutting down","code":"shutdown_in_progress"}`. Ordinary Native handling
+and credential checks resume when the replacement opens.

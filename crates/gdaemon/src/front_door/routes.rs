@@ -181,6 +181,26 @@ impl RouteTable {
         Self { entries, websocket }
     }
 
+    /// Answer live Native hook requests during a committed admission gap, before auth.
+    pub(super) fn hook_shutdown_refusal(
+        &self,
+        state: &FrontDoorState,
+        request: &Request,
+    ) -> Option<Response<Body>> {
+        (!state.ws_listener
+            && super::worker_admission::hook_shutdown_gap(
+                state.admission.as_ref(),
+                request.method(),
+                request.uri().path(),
+                request.headers(),
+            )
+            && self.lookup(request.uri().path()).is_some_and(|entry| {
+                entry.backend == RouteBackend::Native
+                    && entry.family.name() == gobby_ingress::family::HOOKS_FAMILY
+            }))
+        .then(crate::admin_lifecycle::bodies::shutdown_in_progress)
+    }
+
     /// Serve one non-upgrade request.
     pub async fn dispatch(&self, state: &FrontDoorState, mut request: Request) -> Response<Body> {
         self.mark_screen(&mut request);
@@ -204,33 +224,22 @@ impl RouteTable {
         let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
             return unclaimed(state, request, entry.is_some()).await;
         };
-        let stopping_hook = (entry.backend == RouteBackend::Native)
-            .then(|| {
-                super::worker_admission::stopping_hook_fence(
-                    state,
-                    entry.family.name(),
-                    request.method(),
-                    request.uri().path(),
-                    request.headers(),
-                )
-            })
-            .flatten();
-        if stopping_hook.is_none() {
-            let hook_admission = super::worker_admission::hooks_admission(
-                state,
-                entry.family.name(),
-                request.method(),
-                request.uri().path(),
-                request.headers(),
-            );
-            let Ok(open) = hook_admission else {
-                return state.backend_unavailable();
-            };
-            if entry.backend == RouteBackend::Native
-                && let Some(open) = open
-            {
-                request.extensions_mut().insert(open);
-            }
+        if let Some(refusal) = self.hook_shutdown_refusal(state, &request) {
+            return refusal;
+        }
+        let Ok(open) = super::worker_admission::hooks_admission(
+            state,
+            entry.family.name(),
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+        ) else {
+            return state.backend_unavailable();
+        };
+        if entry.backend == RouteBackend::Native
+            && let Some(open) = open
+        {
+            request.extensions_mut().insert(open);
         }
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy
@@ -269,10 +278,7 @@ impl RouteTable {
         let request = Request::from_parts(parts, body);
         match (entry.backend, claimed, refusal) {
             (RouteBackend::Native, true, Some(refusal)) => refusal.into_response(),
-            (RouteBackend::Native, true, None) => match stopping_hook {
-                Some(fence) => proxy::forward_stopping_hook(state, request, fence).await,
-                None => call(&entry.router, request).await,
-            },
+            (RouteBackend::Native, true, None) => call(&entry.router, request).await,
             (RouteBackend::Native, false, Some(refusal)) if config_patch => refusal.into_response(),
             (RouteBackend::Compare, true, refusal) => {
                 let mut request = request;

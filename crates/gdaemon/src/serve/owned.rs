@@ -65,11 +65,6 @@ pub(super) async fn serve_owned(
         delivery,
     } = owner;
     let stop_control = supervisor.stop_control();
-    let worker_stop = doors
-        .shared
-        .admission
-        .as_ref()
-        .map(|_| stop_control.worker_stop_view());
     let (stop, shutdown) = watch::channel(false);
     let runtime = Some(Arc::clone(&state));
     let native_ws = doors.shared.native_ws.clone();
@@ -108,7 +103,6 @@ pub(super) async fn serve_owned(
         ListenerShared {
             runtime,
             context,
-            worker_stop,
             ..doors.shared
         },
         async {
