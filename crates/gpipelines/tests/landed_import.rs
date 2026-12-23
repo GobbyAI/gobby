@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -75,6 +76,7 @@ fn plans_four_kinds_and_keeps_grouped_rules_together() {
     assert_eq!(plan.files()[0].body["group"], "sample");
 }
 
+#[cfg(unix)]
 #[test]
 fn escaping_files_are_refused_and_cannot_authorize_retirement() {
     let checkout = Scratch::new();
@@ -113,16 +115,20 @@ fn unavailable_or_unresolved_roots_differ_from_a_complete_empty_scan() {
     assert!(empty.files().is_empty());
     assert!(empty.issues().is_empty());
 
-    symlink("missing", checkout.0.join(".gobby/workflows")).unwrap();
-    let unresolved = scan_landed(&checkout.0, Some(PROJECT));
-    assert_eq!(unresolved.state(), ScanState::Incomplete);
-    assert!(unresolved.files().is_empty());
-    assert_eq!(unresolved.issues().len(), 1);
-    assert!(unresolved.issues()[0].path.ends_with("workflows"));
+    #[cfg(unix)]
+    {
+        symlink("missing", checkout.0.join(".gobby/workflows")).unwrap();
+        let unresolved = scan_landed(&checkout.0, Some(PROJECT));
+        assert_eq!(unresolved.state(), ScanState::Incomplete);
+        assert!(unresolved.files().is_empty());
+        assert_eq!(unresolved.issues().len(), 1);
+        assert!(unresolved.issues()[0].path.ends_with("workflows"));
+    }
 }
 
-#[test]
-fn pipeline_persistence_refuses_invalid_replacement_and_retires_only_owned_rows() {
+fn pipeline_database(
+    test: impl FnOnce(&mut postgres::Client, &PipelineStore, &tokio::runtime::Runtime),
+) {
     use gobby_core::schema::{SchemaRunner, schema_identity};
 
     let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
@@ -145,7 +151,6 @@ fn pipeline_persistence_refuses_invalid_replacement_and_retires_only_owned_rows(
         &[&PROJECT],
     )
     .unwrap();
-    db.execute("INSERT INTO pipeline_definitions (id, name, project_id, definition_json, source) VALUES (gen_random_uuid(), 'custom-pipeline', $1, '{}', 'custom'), (gen_random_uuid(), 'global-pipeline', NULL, '{}', 'installed')", &[&PROJECT]).unwrap();
     let store = PipelineStore::new(
         Pool::build(
             database.url(),
@@ -161,45 +166,52 @@ fn pipeline_persistence_refuses_invalid_replacement_and_retires_only_owned_rows(
         .enable_all()
         .build()
         .unwrap();
-    let checkout = Scratch::new();
-    let file = ".gobby/workflows/pipelines/definition.yml";
-    checkout.write(file, PIPELINE);
-    let apply = |path: &Path| {
-        let plan = scan_landed(path, Some(PROJECT));
-        runtime
-            .block_on(apply_pipeline_plan(&store, &plan))
-            .unwrap()
-    };
-
-    let first = apply(&checkout.0);
-    assert_eq!(first.upserted, 1);
-    let select = "SELECT id, definition_json, deleted_at IS NULL FROM pipeline_definitions WHERE name = 'removed-pipeline' AND project_id = $1";
-    let before = db.query_one(select, &[&PROJECT]).unwrap();
-    checkout.write(
-        file,
-        "type: pipeline\nname: removed-pipeline\nsteps: invalid\n",
-    );
-    let refused = apply(&checkout.0);
-    assert_eq!(
-        (refused.upserted, refused.retired, refused.issues.len()),
-        (0, 0, 1)
-    );
-    let after = db.query_one(select, &[&PROJECT]).unwrap();
-    assert_eq!(before.get::<_, Uuid>(0), after.get::<_, Uuid>(0));
-    assert_eq!(
-        before.get::<_, serde_json::Value>(1),
-        after.get::<_, serde_json::Value>(1)
-    );
-    assert!(after.get::<_, bool>(2));
-
-    assert_eq!(apply(&checkout.0.join("gone")).retired, 0);
-    fs::remove_file(checkout.0.join(file)).unwrap();
-    assert_eq!(apply(&checkout.0).retired, 1);
-    assert!(!db.query_one(select, &[&PROJECT]).unwrap().get::<_, bool>(2));
-    let untouched: i64 = db.query_one("SELECT count(*) FROM pipeline_definitions WHERE name IN ('custom-pipeline', 'global-pipeline') AND deleted_at IS NULL", &[]).unwrap().get(0);
-    assert_eq!(untouched, 2);
+    test(&mut db, &store, &runtime);
 }
 
+#[test]
+fn pipeline_persistence_refuses_invalid_replacement_and_retires_only_owned_rows() {
+    pipeline_database(|db, store, runtime| {
+        db.execute("INSERT INTO pipeline_definitions (id, name, project_id, definition_json, source) VALUES (gen_random_uuid(), 'custom-pipeline', $1, '{}', 'custom'), (gen_random_uuid(), 'global-pipeline', NULL, '{}', 'installed')", &[&PROJECT]).unwrap();
+        let checkout = Scratch::new();
+        let file = ".gobby/workflows/pipelines/definition.yml";
+        checkout.write(file, PIPELINE);
+        let apply = |path: &Path| {
+            let plan = scan_landed(path, Some(PROJECT));
+            runtime.block_on(apply_pipeline_plan(store, &plan)).unwrap()
+        };
+
+        let first = apply(&checkout.0);
+        assert_eq!(first.upserted, 1);
+        let select = "SELECT id, definition_json, deleted_at IS NULL FROM pipeline_definitions WHERE name = 'removed-pipeline' AND project_id = $1";
+        let before = db.query_one(select, &[&PROJECT]).unwrap();
+        checkout.write(
+            file,
+            "type: pipeline\nname: removed-pipeline\nsteps: invalid\n",
+        );
+        let refused = apply(&checkout.0);
+        assert_eq!(
+            (refused.upserted, refused.retired, refused.issues.len()),
+            (0, 0, 1)
+        );
+        let after = db.query_one(select, &[&PROJECT]).unwrap();
+        assert_eq!(before.get::<_, Uuid>(0), after.get::<_, Uuid>(0));
+        assert_eq!(
+            before.get::<_, serde_json::Value>(1),
+            after.get::<_, serde_json::Value>(1)
+        );
+        assert!(after.get::<_, bool>(2));
+
+        assert_eq!(apply(&checkout.0.join("gone")).retired, 0);
+        fs::remove_file(checkout.0.join(file)).unwrap();
+        assert_eq!(apply(&checkout.0).retired, 1);
+        assert!(!db.query_one(select, &[&PROJECT]).unwrap().get::<_, bool>(2));
+        let untouched: i64 = db.query_one("SELECT count(*) FROM pipeline_definitions WHERE name IN ('custom-pipeline', 'global-pipeline') AND deleted_at IS NULL", &[]).unwrap().get(0);
+        assert_eq!(untouched, 2);
+    });
+}
+
+#[cfg(unix)]
 #[test]
 fn a_yaml_link_to_a_file_inside_the_checkout_is_imported() {
     let checkout = Scratch::new();
@@ -213,4 +225,51 @@ fn a_yaml_link_to_a_file_inside_the_checkout_is_imported() {
     assert!(plan.issues().is_empty());
     assert_eq!(plan.files().len(), 1);
     assert_eq!(plan.files()[0].names, ["removed-pipeline"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_confined_import_refuses_reparse_subtree() {
+    let checkout = Scratch::new();
+    let outside = Scratch::new();
+    checkout.write(".gobby/workflows/pipelines/inside.yml", PIPELINE);
+    outside.write(
+        "outside.yml",
+        &PIPELINE.replace("removed-pipeline", "outside-pipeline"),
+    );
+    let ordinary = scan_landed(&checkout.0, Some(PROJECT));
+    assert_eq!(ordinary.state(), ScanState::Complete);
+    assert_eq!(ordinary.files().len(), 1);
+    assert_eq!(ordinary.files()[0].names, ["removed-pipeline"]);
+
+    pipeline_database(|db, store, runtime| {
+        let initial = runtime
+            .block_on(apply_pipeline_plan(store, &ordinary))
+            .unwrap();
+        assert_eq!((initial.upserted, initial.retired), (1, 0));
+        let live_pipeline = "SELECT id FROM pipeline_definitions
+            WHERE project_id = $1 AND name = 'removed-pipeline' AND deleted_at IS NULL";
+        let original: Uuid = db.query_one(live_pipeline, &[&PROJECT]).unwrap().get(0);
+
+        let junction = checkout.0.join(".gobby/workflows/pipelines");
+        fs::remove_dir_all(&junction).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside.0)
+            .status()
+            .expect("run junction fixture command");
+        assert!(status.success(), "create junction fixture");
+        let guarded = scan_landed(&checkout.0, Some(PROJECT));
+        let refused = runtime.block_on(apply_pipeline_plan(store, &guarded));
+        fs::remove_dir(junction).unwrap();
+        assert_eq!(guarded.state(), ScanState::Incomplete);
+        assert!(guarded.files().is_empty());
+        assert_eq!(guarded.issues().len(), 1);
+        assert!(guarded.issues()[0].path.ends_with("pipelines"));
+        let refused = refused.unwrap();
+        assert_eq!((refused.upserted, refused.retired), (0, 0));
+        let retained: Uuid = db.query_one(live_pipeline, &[&PROJECT]).unwrap().get(0);
+        assert_eq!(retained, original);
+    });
 }

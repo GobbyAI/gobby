@@ -477,8 +477,9 @@ pub fn plan_file_candidate_fragments(
     pool: Arc<Pool>,
     current_machine: Uuid,
     connect: HubConnector,
+    config: watch::Receiver<ConfigEpoch>,
 ) -> Vec<Fragment> {
-    vec![ops_plan::fragment(pool, current_machine, connect)]
+    vec![ops_plan::fragment(pool, current_machine, connect, config)]
 }
 
 /// The dormant `set_landing_freeze` candidate on `gobby-tasks-ops`, separate from the production

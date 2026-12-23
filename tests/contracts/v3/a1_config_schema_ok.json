@@ -3133,6 +3133,16 @@
           "default": 120,
           "description": "Provider hook timeout in seconds emitted by supported installers."
         },
+        "http_body_drain_timeout_ms": {
+          "type": "integer",
+          "namespace": "http_body_drain_timeout_ms",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 1000,
+          "description": "Milliseconds the front door waits to discard a request body its handler answered without reading, so the connection stays open for the next request. A body still arriving after this is dropped and its connection closed. Read at daemon start."
+        },
         "import_mcp_server.candidates": {
           "type": [
             "string"

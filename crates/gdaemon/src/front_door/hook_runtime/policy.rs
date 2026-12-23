@@ -203,10 +203,26 @@ pub trait PendingToolContexts: Send + Sync {
 pub struct RulePasses {
     pub hook: RulePass,
     pub gateway: Arc<dyn PreDispatch>,
+    native_after: Arc<GatewayPolicy>,
     /// The writer of both passes' allow audit lines. Its owner drains it at shutdown.
     pub allow_audit: AllowAudit,
     /// The per-session admission the gateway pass takes, shared with the hook door.
     pub admission: Arc<SessionAdmission>,
+}
+
+impl RulePasses {
+    pub fn bind_gateway(&self, slot: &super::gateway_slot::GatewaySlot) {
+        slot.fill_passes(Arc::clone(&self.gateway), self.native_after.clone());
+    }
+
+    pub fn direct_completion_count(
+        &self,
+        scope: gobby_ingress::pending_tool_context::ContextScope,
+    ) -> usize {
+        self.native_after
+            .provider_contexts
+            .direct_completion_count(scope)
+    }
 }
 
 /// The rule passes over the hub at `pool`, reading projects as the hub machine `hub` sees
@@ -308,19 +324,21 @@ pub(super) fn rule_pass_with_commands(
         audit: allow_audit.clone(),
     });
     let admission = Arc::new(SessionAdmission::default());
+    let gateway = Arc::new(GatewayPolicy {
+        driver: Arc::clone(&driver),
+        tools: Arc::clone(&registrations),
+        pending: pending_tool_contexts,
+        provider_contexts: pending,
+        activation: Arc::clone(&activation),
+        admission: Arc::clone(&admission),
+        scope,
+        pool,
+        hub,
+    });
     RulePasses {
         allow_audit,
-        gateway: Arc::new(GatewayPolicy {
-            driver: Arc::clone(&driver),
-            tools: Arc::clone(&registrations),
-            pending: pending_tool_contexts,
-            provider_contexts: pending,
-            activation: Arc::clone(&activation),
-            admission: Arc::clone(&admission),
-            scope,
-            pool,
-            hub,
-        }),
+        gateway: gateway.clone(),
+        native_after: gateway,
         admission,
         hook: RulePass {
             driver,
