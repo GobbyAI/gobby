@@ -22,8 +22,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
-    LocalWorktrees, Registry, branch_ref, checkout_head, checkout_lock, launch_git, path_text,
-    refusal, registration,
+    LocalScope, LocalWorktrees, Registry, branch_ref, checkout_head, checkout_lock, launch_git,
+    path_text, refusal, registration,
 };
 use crate::hook_handlers::worktree::{
     CreateCheckout, Effect, Recovery, Stage, WitnessUpdate, WorktreeFailure,
@@ -462,22 +462,23 @@ impl Recovering {
     }
 }
 
-impl<R: Registry> LocalWorktrees<'_, R> {
+impl LocalScope<'_> {
     /// Create the checkout. For a keyed delivery with a bound session, publish its witness
     /// under the same checkout lock once Git has verified the add. A failed publication that
     /// left no witness is logged and the create goes on unwitnessed, so a retry refuses as
     /// before. An uncertain publication fails the create closed: Git's add is undone, so a
     /// witness that may remain names a checkout instance that no longer exists, and every later
     /// locked access refuses it.
-    pub fn create_witnessed_checkout(
+    pub(crate) fn create_witnessed_checkout(
         &self,
         request: &CreateCheckout<'_>,
         recovery: Option<&Recovery<'_>>,
+        _lock: RemovalLock,
     ) -> Effect<()> {
         self.create_publishing(request, recovery, Folder::sync, Folder::remove)
     }
 
-    pub(super) fn create_publishing(
+    fn create_publishing(
         &self,
         request: &CreateCheckout<'_>,
         recovery: Option<&Recovery<'_>>,
@@ -497,8 +498,8 @@ impl<R: Registry> LocalWorktrees<'_, R> {
             };
             match self.publish(request, recovery, sync, withdraw) {
                 Ok(()) => Ok(()),
-                Err(Unpublished::Absent(error)) => {
-                    tracing::warn!(target: "gobby.hooks", %error, "WORKTREE_CREATE recovery witness was not published");
+                Err(Unpublished::Absent(_error)) => {
+                    tracing::warn!(target: "gobby.hooks", "WORKTREE_CREATE recovery witness was not published");
                     Ok(())
                 }
                 Err(Unpublished::Uncertain(error)) => {
@@ -535,16 +536,16 @@ impl<R: Registry> LocalWorktrees<'_, R> {
         sync: impl FnOnce(&Folder) -> Effect<()>,
         withdraw: impl FnOnce(&Folder, &str) -> Effect<()>,
     ) -> Result<(), Unpublished> {
-        let Some(session) = self.scope.owner.session else {
+        let Some(session) = self.owner.session else {
             return Ok(());
         };
         let witness = Witness {
             version: VERSION,
             spool_key: recovery.spool_key.to_owned(),
-            machine: self.scope.owner.machine,
-            project: self.scope.owner.project,
+            machine: self.owner.machine,
+            project: self.owner.project,
             session,
-            repo: self.scope.repository.to_owned(),
+            repo: self.repository.to_owned(),
             path: request.path.to_owned(),
             branch: request.name.to_owned(),
             commit: request.base.commit.clone(),
@@ -559,6 +560,31 @@ impl<R: Registry> LocalWorktrees<'_, R> {
             .map_err(Unpublished::Absent)?;
         let name = witness_name(request.path).map_err(Unpublished::Absent)?;
         folder.publish_witness(&name, &witness, sync, withdraw)
+    }
+}
+
+impl<R: Registry> LocalWorktrees<'_, R> {
+    pub fn create_witnessed_checkout(
+        &self,
+        request: &CreateCheckout<'_>,
+        recovery: Option<&Recovery<'_>>,
+    ) -> Effect<()> {
+        let lock = self.scope.lock_for_create(request)?;
+        self.scope
+            .create_witnessed_checkout(request, recovery, lock)
+    }
+
+    #[cfg(test)]
+    pub(super) fn create_publishing(
+        &self,
+        request: &CreateCheckout<'_>,
+        recovery: Option<&Recovery<'_>>,
+        sync: impl FnOnce(&Folder) -> Effect<()>,
+        withdraw: impl FnOnce(&Folder, &str) -> Effect<()>,
+    ) -> Effect<()> {
+        let _lock = self.scope.lock_for_create(request)?;
+        self.scope
+            .create_publishing(request, recovery, sync, withdraw)
     }
 
     /// Record a first run's finished step on its own witness, consuming it once every step
@@ -608,7 +634,7 @@ impl<R: Registry> LocalWorktrees<'_, R> {
         if !recovery.detached_replay || self.scope.owner.session.is_none() {
             return Ok(None);
         }
-        self.check_create_request(request)?;
+        self.scope.check_create_request(request)?;
         let lock = checkout_lock(request.path)?;
         let Some(folder) = Folder::open(recovery.witnesses, false)? else {
             return Ok(None);
