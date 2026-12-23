@@ -185,7 +185,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             Ok(Taken::Duplicate { status, reason }) => return answer::duplicate(&status, reason),
             Err(error) => {
                 tracing::warn!(target: LOG, "hook envelope claim failed: {error}");
-                return answered(answer::exception(
+                return answered(answer::exception_before_adapter(
                     &source,
                     &hook_type,
                     critical,
