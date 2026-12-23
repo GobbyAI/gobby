@@ -33,6 +33,8 @@ use super::{
     RelName, RelPath, Unlinked, Untrusted,
 };
 
+mod cache;
+pub use cache::{WindowsCacheDir, WindowsCacheStage, cache_component};
 pub(super) mod held;
 pub(crate) mod nt;
 mod tree;

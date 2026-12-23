@@ -31,6 +31,8 @@ use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
 
+pub(crate) mod cache_authority;
+
 const OWNER_ONLY_SDDL: &str = "D:P(A;;GA;;;OW)";
 
 /// A security descriptor that `LocalFree` releases: one from `GetSecurityInfo` or from

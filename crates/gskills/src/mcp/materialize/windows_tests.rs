@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use gobby_core::files_home::WindowsCacheDir;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 
 use crate::runtime::{ChildCommand, ChildRun};
@@ -46,8 +47,7 @@ impl ChildRunner for ProbeRunner {
     }
 }
 
-#[tokio::test]
-async fn windows_reports_published_scripts_through_prepare() -> Result<()> {
+fn prepare_fixture() -> Result<(Home, ScriptMaterializer<ProbeRunner>)> {
     let path = std::env::temp_dir().join(format!("gobby-windows-prepare-{}", Uuid::new_v4()));
     fs::create_dir(&path)?;
     let home = Home(path);
@@ -65,21 +65,32 @@ async fn windows_reports_published_scripts_through_prepare() -> Result<()> {
         home.0.clone(),
         ProbeRunner::default(),
     );
+    Ok((home, materializer))
+}
+
+fn report_skill() -> StoredSkill {
+    let payload = "print('hello')\n";
+    StoredSkill {
+        id: Uuid::new_v4().to_string(),
+        name: "report".to_owned(),
+        content: "# Report".to_owned(),
+        source_type: None,
+        metadata: None,
+        files: vec![StoredScript {
+            path: Some("scripts/report.py".to_owned()),
+            content: Some(payload.to_owned()),
+            content_hash: Some(sha256_hex(payload)),
+        }],
+    }
+}
+
+#[tokio::test]
+async fn windows_reports_published_scripts_through_prepare() -> Result<()> {
+    let (_home, materializer) = prepare_fixture()?;
     let payload = "print('hello')\n";
     let reply = materializer
         .inner
-        .prepare(StoredSkill {
-            id: Uuid::new_v4().to_string(),
-            name: "report".to_owned(),
-            content: "# Report".to_owned(),
-            source_type: None,
-            metadata: None,
-            files: vec![StoredScript {
-                path: Some("scripts/report.py".to_owned()),
-                content: Some(payload.to_owned()),
-                content_hash: Some(sha256_hex(payload)),
-            }],
-        })
+        .prepare(report_skill())
         .await
         .unwrap_or_else(|error| panic!("ordinary Windows prepare refused publication: {error}"));
 
@@ -94,5 +105,43 @@ async fn windows_reports_published_scripts_through_prepare() -> Result<()> {
     assert_eq!(reply["parser_deps"]["installed"], false);
     assert_eq!(reply["browser"]["ready"], false);
     assert_eq!(materializer.inner.runner.probes.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn windows_refuses_changed_published_identity_before_probe_or_report() -> Result<()> {
+    for fail_on_check in [1, 2] {
+        let (home, materializer) = prepare_fixture()?;
+        let wrong = WindowsCacheDir::hold_home(&home.0)?.root_identity();
+        let skill = report_skill();
+        let id = skill.id.clone();
+        let mut checks = 0;
+        let error = materializer
+            .inner
+            .prepare_with(skill, |publication| {
+                checks += 1;
+                if checks == fail_on_check {
+                    publication.replace_expected_identity(wrong);
+                }
+            })
+            .await
+            .expect_err("mismatched identity must not return a scripts path");
+        assert!(
+            error.contains("Unsafe skill script path"),
+            "unexpected refusal: {error}"
+        );
+        assert_eq!(checks, fail_on_check);
+        assert_eq!(
+            materializer.inner.runner.probes.load(Ordering::Relaxed),
+            fail_on_check - 1
+        );
+        assert!(
+            home.0
+                .join("cache/skill-scripts")
+                .join(id)
+                .join("owner.json")
+                .is_file()
+        );
+    }
     Ok(())
 }

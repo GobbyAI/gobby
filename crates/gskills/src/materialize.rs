@@ -16,10 +16,18 @@ use uuid::Uuid;
 
 use crate::parser::validate_runtime_metadata;
 use crate::scanner::{ScanFile, Scanner, Severity};
+#[cfg(not(windows))]
+use crate::script_cache::ScriptsOwner;
 use crate::script_cache::{
-    self as cache, ScriptsOwner, StageState, create_private_dir, create_private_dirs, exists,
-    remove_entry,
+    self as cache, StageState, create_private_dir, create_private_dirs, exists, remove_entry,
 };
+
+#[cfg(windows)]
+mod windows;
+#[cfg(all(test, windows))]
+pub(crate) use windows::PinnedPublishedScripts;
+#[cfg(windows)]
+pub(crate) use windows::publish_pinned;
 
 pub(crate) const SCRIPTS_DIR: &str = "scripts";
 const SCRIPTS_PREFIX: &str = "scripts/";
@@ -137,7 +145,27 @@ pub fn publish_scripts(
     home: &Path,
     snapshot: &ScriptSnapshot<'_>,
 ) -> Result<PublishedScripts, MaterializeError> {
-    refuse_native_windows()?;
+    #[cfg(windows)]
+    {
+        Ok(publish_pinned(home, snapshot)?.published)
+    }
+    #[cfg(not(windows))]
+    {
+        refuse_native_windows()?;
+        publish_path(home, snapshot, prepare_publication(snapshot)?)
+    }
+}
+
+struct PreparedPublication<'a> {
+    payloads: Vec<Payload<'a>>,
+    runtime: RuntimeSpec,
+    digest: String,
+    provenance: Json,
+}
+
+fn prepare_publication<'a>(
+    snapshot: &ScriptSnapshot<'a>,
+) -> Result<PreparedPublication<'a>, MaterializeError> {
     let payloads = payloads(snapshot.files)?;
     if snapshot.external {
         scan(snapshot.body, snapshot.files)?;
@@ -146,10 +174,7 @@ pub fn publish_scripts(
         return Err(MaterializeError::UnsafePath(snapshot.skill_id.to_owned()));
     }
     let runtime = runtime_spec(snapshot.metadata);
-    let namespace = cache::scripts_namespace(home);
-    let root = namespace.join(snapshot.skill_id);
     let digest = generation_digest(&payloads, &runtime.normalized, snapshot.external)?;
-    let generation = root.join(&digest);
     let provenance = Json::Object(vec![
         ("external_source".into(), Json::Bool(snapshot.external)),
         ("files".into(), file_hashes(&payloads)),
@@ -167,6 +192,29 @@ pub fn publish_scripts(
                 .map_or(Json::Null, |kind| Json::Str(kind.to_owned())),
         ),
     ]);
+    Ok(PreparedPublication {
+        payloads,
+        runtime,
+        digest,
+        provenance,
+    })
+}
+
+#[cfg(not(windows))]
+fn publish_path(
+    home: &Path,
+    snapshot: &ScriptSnapshot<'_>,
+    prepared: PreparedPublication<'_>,
+) -> Result<PublishedScripts, MaterializeError> {
+    let PreparedPublication {
+        payloads,
+        runtime,
+        digest,
+        provenance,
+    } = prepared;
+    let namespace = cache::scripts_namespace(home);
+    let root = namespace.join(snapshot.skill_id);
+    let generation = root.join(&digest);
     let unsafe_path = |path: &Path| MaterializeError::UnsafePath(path.display().to_string());
     if !cache::prepare_cache_dir(&home.join("cache"), cache::SCRIPTS_NAMESPACE)? {
         return Err(unsafe_path(&namespace));
@@ -258,9 +306,7 @@ struct Payload<'a> {
     hash: String,
 }
 
-/// Python's `_validate_script_path` over `PurePosixPath` parts.
-/// Native Windows publication is refused until its pathname, device-name and reparse-point
-/// handling is proven on Windows; the cache locks there are unsupported too.
+/// Literal path callbacks require the Unix pathname transaction.
 fn refuse_native_windows() -> Result<(), MaterializeError> {
     if cfg!(unix) {
         Ok(())
@@ -464,6 +510,7 @@ fn write_generation(
 /// A generation is complete when its provenance parses to the expected fields and every script,
 /// reached only through real directories, carries its hash. Fields are compared parsed, since
 /// another legitimate writer may format the same provenance differently.
+#[cfg(not(windows))]
 fn generation_complete(generation: &Path, payloads: &[Payload<'_>], provenance: &Json) -> bool {
     let parse = |text: &[u8]| serde_json::from_slice::<Value>(text).ok();
     let expected = json::dumps(provenance, json::CANONICAL)
