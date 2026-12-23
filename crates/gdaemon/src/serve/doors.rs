@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::body::Body;
 use gobby_core::bootstrap::TlsMode;
+use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -19,7 +20,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
-use super::TARGET;
+use super::{TARGET, drain};
 use crate::front_door::FrontDoor;
 #[cfg(any(unix, windows))]
 use crate::lifecycle::stop::control::StopControl;
@@ -249,9 +250,20 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let Connection { peer, local } = connection;
-    let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+    let deadline = front_door.body_drain();
+    // HTTP/1 reads no next request until the previous body is done, so one slot holds
+    // every body this connection can have waiting.
+    let (unread, mut dropped) = tokio::sync::mpsc::channel::<Incoming>(1);
+    let service = service_fn(move |request: hyper::Request<Incoming>| {
         let front_door = front_door.clone();
-        let mut request = request.map(Body::new);
+        let expects_continue = request.headers().contains_key(hyper::header::EXPECT);
+        let mut request = request.map(|body| {
+            if drain::drains(&body, expects_continue) {
+                Body::new(drain::DrainOnDrop::new(body, unread.clone()))
+            } else {
+                Body::new(body)
+            }
+        });
         if let Some(local) = local {
             request
                 .extensions_mut()
@@ -259,10 +271,21 @@ where
         }
         async move { Ok::<_, Infallible>(front_door.handle(request, peer, https).await) }
     });
-    let _ = http1::Builder::new()
+    let connection = http1::Builder::new()
         .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await;
+        .with_upgrades();
+    // A dropped body is read here, beside the connection: hyper keeps reading it only
+    // while this task polls it, and both end when the connection does.
+    let drains = async move {
+        while let Some(body) = dropped.recv().await {
+            drain::discard(body, deadline).await;
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        _ = connection => {}
+        () = drains => {}
+    }
 }
 
 /// Resolves on SIGTERM or SIGINT, and on SIGHUP under the Rust runner. Every handler is

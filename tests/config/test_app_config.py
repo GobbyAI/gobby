@@ -1583,3 +1583,19 @@ class TestAllConfigClassesInstantiate:
         assert len(configs) == 24
         for config in configs:
             assert config is not None
+
+
+class TestHttpBodyDrainTimeout:
+    """The front door's bound on discarding a body its handler left unread."""
+
+    def test_default_is_one_second(self) -> None:
+        assert DaemonConfig().http_body_drain_timeout_ms == 1000
+
+    @pytest.mark.parametrize("value", [1, 2000])
+    def test_accepts_its_bounds(self, value: int) -> None:
+        assert DaemonConfig(http_body_drain_timeout_ms=value).http_body_drain_timeout_ms == value
+
+    @pytest.mark.parametrize("value", [0, -1, 2001, "1000", 1000.0, True])
+    def test_rejects_out_of_range_and_non_integer_values(self, value: object) -> None:
+        with pytest.raises(ValidationError, match="http_body_drain_timeout_ms"):
+            DaemonConfig.model_validate({"http_body_drain_timeout_ms": value})
