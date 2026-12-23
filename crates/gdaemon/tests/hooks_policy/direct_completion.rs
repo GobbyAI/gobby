@@ -1,6 +1,9 @@
 //! A gateway call whose after phase recorded the step completion marks the CLI's own AfterTool
 //! for the same call a duplicate, so the native step completion does not run a second time.
 
+#[path = "direct_completion/native_gateway_after.rs"]
+mod native_gateway_after;
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
