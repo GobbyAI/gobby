@@ -561,8 +561,23 @@ async fn a_definition_the_parser_refuses_lists_only_its_public_fields() -> Resul
                 }],
             }),
         ),
-        // Python reads the definition through dict(): a list of key/value pairs becomes an
-        // object and parses, keeping only its typed public fields.
+        // Python's storage decodes a string that encodes an object; its public fields list.
+        (
+            "raw-json-string",
+            json!(
+                json!({
+                    "description": "Encoded",
+                    "params": [{
+                        "name": "s",
+                        "secret": true,
+                        "default_secret": "$secret:fixture_encoded",
+                    }],
+                })
+                .to_string()
+            ),
+        ),
+        // Python's storage refuses a list, pairs included, and fails the whole listing; here
+        // the row lists empty public metadata (a named difference).
         (
             "raw-pairs",
             json!([
@@ -577,8 +592,15 @@ async fn a_definition_the_parser_refuses_lists_only_its_public_fields() -> Resul
                 }]],
             ]),
         ),
-        // Any other definition that is no object lists empty public metadata; Python fails the
-        // whole listing on it (a named difference).
+        // Any other definition that is no object, a string that encodes none included, lists
+        // empty public metadata and keeps its row; Python fails the whole listing on a non-object
+        // row (a named difference). Strict decoding refuses the encoded NaN below, so its row
+        // lists empty public metadata, where Python's json.loads accepts NaN and its fallback
+        // lists the description "fixture-nan" with empty params (a separate named difference).
+        (
+            "raw-nan-string",
+            json!(r#"{"description": "fixture-nan", "x": NaN}"#),
+        ),
         ("raw-array-definition", json!(["fixture-entry"])),
         ("raw-number-definition", json!(7)),
         ("raw-string-definition", json!("fixture-definition")),
@@ -616,6 +638,7 @@ async fn a_definition_the_parser_refuses_lists_only_its_public_fields() -> Resul
         entry("raw-empty", "", json!([])),
         entry("raw-float", "", json!([defaults("p")])),
         entry("raw-float-version", "Float version", json!([secret("q")])),
+        entry("raw-json-string", "Encoded", json!([secret("s")])),
         entry(
             "raw-listed",
             "Raw text",
@@ -630,10 +653,11 @@ async fn a_definition_the_parser_refuses_lists_only_its_public_fields() -> Resul
             }]),
         ),
         entry("raw-malformed", "", json!([defaults("typed")])),
+        entry("raw-nan-string", "", json!([])),
         entry("raw-number", "", json!([])),
         entry("raw-number-definition", "", json!([])),
         entry("raw-object-params", "", json!([])),
-        entry("raw-pairs", "Paired", json!([secret("pk")])),
+        entry("raw-pairs", "", json!([])),
         entry("raw-string-definition", "", json!([])),
         entry("raw-string-params", "d", json!([])),
     ]));
@@ -649,6 +673,9 @@ async fn a_definition_the_parser_refuses_lists_only_its_public_fields() -> Resul
         "fixture_float",
         "fixture-float-env",
         "fixture_pairs",
+        "fixture_encoded",
+        "fixture-nan",
+        "Paired",
         "weight",
     ] {
         assert!(!body.contains(needle), "{needle} left the daemon: {body}");
@@ -832,7 +859,9 @@ async fn a_failing_hub_answers_as_python_does() {
         // The existence check fails closed, as Python's does.
         answered(&pool, Some(&explicit), &[]).await,
         answered(&pool, Some("project_id=not-a-uuid"), &[]).await,
-        // Python sends the header to Postgres, which refuses it.
+        // A header Postgres would refuse is checked before any pool checkout, so it answers
+        // the fixed 500 even while the hub is out of reach (Python, whose checkout fails
+        // first, answers 503 then: a named difference).
         answered(&pool, None, &[(CALLER, "not-a-uuid")]).await,
         // A listing the hub fails.
         answered(&pool, None, &[]).await,

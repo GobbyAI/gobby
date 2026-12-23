@@ -9,6 +9,8 @@
 //! Each path also has an upgrade-only row, which wins over its other rows. The front door
 //! carries a refused admission on an upgrade to that row, and the surface passes every
 //! upgrade on to the fallback's splice, so an upgrade answers as it does without the mount.
+//! The one exception is a `GET` on the template list that the native answer owns: the
+//! surface refuses it (see [`template_list`]), since Python could serve it as a plain `GET`.
 //! On a request that is not an upgrade the front door answers a refused or unauthenticated
 //! admission before the surface runs, so the surface sees only admitted requests. It gives
 //! three answers of its own: the cancel route's (see [`cancel`]), the MCP SDK's 413 for a
@@ -153,7 +155,8 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
                 .collect()
         })
     }
-    /// A confined browser caller is served GET on the two tool lists and nothing else.
+    /// A confined browser caller is served GET on the two tool lists and on the template
+    /// list, which relays, and nothing else.
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {
         Some(&GatewayScope)
     }
@@ -169,9 +172,13 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
             // An upgrade is passed on, admitted or not, to the fallback's splice, with its
-            // raw target restored, exactly as the WebSocket surface passes it on.
+            // raw target restored, exactly as the WebSocket surface passes it on. A bound
+            // template listing is refused instead: Python could serve it as a plain `GET`.
             if ws::is_upgrade(request.headers()) {
-                return Ok(request);
+                return match template_list::refused_upgrade(state, &request) {
+                    Some(refusal) => Err(refusal),
+                    None => Ok(request),
+                };
             }
             Err(serve(state, request).await)
         })

@@ -7,7 +7,8 @@
 //! reports. Every row reaches the answer through the gcore guard ([`admitted`]), which
 //! serves the caller's own project's rows and the global rows and nothing else. The front
 //! door refuses a foreign project selector before the route runs, and [`GatewayScope`]
-//! serves a confined caller GET on the two lists and no other gateway route.
+//! serves a confined caller GET on the two lists and on the template list, which relays to
+//! Python, and no other gateway route.
 
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use gobby_core::admission::{
 use gobby_core::route_family::{BoxFut, Kind, PathMatch};
 use serde_json::{Value, json};
 
+use super::registry::template_list::TEMPLATES_PATH;
 use super::rest::{REST_CLAIMS, SERVER_TOOLS_TEMPLATE, TOOLS_PATH};
 use super::rest_shapes;
 use super::runtime::NativeRuntime;
@@ -89,14 +91,20 @@ pub async fn admitted(
 }
 
 /// The gateway's browser scope: GET on the two tool lists, as objects whose project
-/// [`admitted`] resolves. Every other gateway route refuses a confined caller, HEAD on the
-/// lists and every `/mcp` row included.
+/// [`admitted`] resolves, and GET on the template list, whose project selector the front
+/// door checks before the request relays to Python. Every other gateway route refuses a
+/// confined caller, HEAD on the lists and every `/mcp` row included.
 pub struct GatewayScope;
 
 impl BrowserScope for GatewayScope {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        (method == Method::GET && is_list(method, path))
-            .then_some(ObjectScope::Object { kind: OBJECT_KIND })
+        if method != Method::GET {
+            return None;
+        }
+        if path == TEMPLATES_PATH {
+            return Some(ObjectScope::ProjectSelector);
+        }
+        is_list(method, path).then_some(ObjectScope::Object { kind: OBJECT_KIND })
     }
 }
 

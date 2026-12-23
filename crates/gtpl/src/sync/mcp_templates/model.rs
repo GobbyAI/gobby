@@ -65,32 +65,6 @@ pub enum LaunchConfigSource<'a> {
     Path(&'a str),
 }
 
-/// The public face of a stored template definition, as a template listing shows it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TemplateView {
-    pub description: String,
-    pub params: Vec<ParamView>,
-}
-
-/// The public fields of one declared parameter. Defaults and per-choice values stay out.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParamView {
-    pub name: String,
-    pub required: bool,
-    pub secret: bool,
-    pub env: Option<String>,
-    pub arg_flag: Option<String>,
-    pub choices: Vec<String>,
-    pub description: String,
-}
-
-/// Parses `definition` as a stored template is parsed and returns its public view, or the
-/// parse failure.
-pub fn template_view(definition: &Value) -> Result<TemplateView, String> {
-    let _ = definition;
-    Err("template_view is not implemented".to_owned())
-}
-
 /// Reads a stored `runtime_launch` declaration without performing launch or file I/O.
 pub fn runtime_launch_config(
     declaration: Option<&Value>,
