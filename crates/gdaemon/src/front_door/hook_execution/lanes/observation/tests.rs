@@ -633,3 +633,109 @@ fn serial_db_binding_reads_report_database_failures_without_binding() -> anyhow:
         Ok(())
     })
 }
+
+#[test]
+fn serial_db_legacy_hook_rows_debug_carries_no_raw_error() -> anyhow::Result<()> {
+    use std::io::{Read, Seek};
+    use std::panic::{AssertUnwindSafe, resume_unwind};
+
+    use futures_util::FutureExt;
+    use gobby_sessions::hook_rows::HookExternalSession;
+    use tracing_subscriber::filter::filter_fn;
+    use tracing_subscriber::prelude::*;
+
+    run(async |pool| {
+        let admin = pool.get().await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, HUB);
+        let query = HookExternalSession {
+            external_id: "legacy-debug-uncached-fixture",
+            source: "claude",
+            project_id: Some(PROJECT),
+            session_type: Some("terminal"),
+        };
+        let mut captured = tempfile::tempfile()?;
+        let writer = captured.try_clone()?;
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.try_clone().expect("clone fixture log writer"))
+                .with_filter(filter_fn(|metadata| {
+                    metadata.target() == "gobby_sessions::hook_rows"
+                        && *metadata.level() == tracing::Level::DEBUG
+                })),
+        );
+        // Keep another dispatcher registered so parallel tests cannot cache these sites as off.
+        let _rebuild_all = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        // Restore the fixture relation even if the rename or a faulted read fails or panics.
+        let outcome = AssertUnwindSafe(async {
+            admin
+                .batch_execute(
+                    "RESET ROLE; ALTER TABLE sessions RENAME TO unavailable_sessions; \
+                     SET ROLE gobby_daemon_runtime",
+                )
+                .await?;
+            let fault = rows.get(SESSION).await;
+            let lookup = rows.lookup_session_id(query).await;
+            let recovered = rows.recover_session(query).await;
+            Ok::<_, anyhow::Error>((fault, lookup, recovered))
+        })
+        .catch_unwind()
+        .await;
+        let restore = admin
+            .batch_execute(
+                "RESET ROLE; ALTER TABLE IF EXISTS unavailable_sessions RENAME TO sessions; \
+                 SET ROLE gobby_daemon_runtime",
+            )
+            .await;
+        drop(guard);
+        restore?;
+        let (fault, lookup, recovered) = match outcome {
+            Ok(result) => result?,
+            Err(panic) => resume_unwind(panic),
+        };
+
+        let Err(raw_error) = fault else {
+            anyhow::bail!("the isolated fixture did not fail its session read");
+        };
+        assert!(matches!(lookup, Ok(None)), "failed lookup returns Ok(None)");
+        assert!(
+            matches!(recovered, Ok(None)),
+            "failed recovery returns Ok(None)"
+        );
+        captured.rewind()?;
+        let mut logs = String::new();
+        captured.read_to_string(&mut logs)?;
+        let payloads: Vec<_> = logs
+            .lines()
+            .map(|line| {
+                line.trim_start()
+                    .strip_prefix("DEBUG gobby_sessions::hook_rows: ")
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert!(
+            payloads.iter().all(|payload| !payload.contains("error=")),
+            "legacy hook row DEBUG diagnostics must omit the error field"
+        );
+        let raw_display = raw_error.to_string();
+        for private in [raw_display.as_str(), "sessions", "does not exist", "SELECT"] {
+            assert!(
+                payloads.iter().all(|payload| !payload.contains(private)),
+                "legacy hook row DEBUG diagnostics must omit database details"
+            );
+        }
+        assert!(
+            payloads
+                == [
+                    "Failed to look up hook session ID",
+                    "Failed to recover hook session ID across sources",
+                ],
+            "both legacy hook row DEBUG diagnostics must carry only the fixed messages"
+        );
+        Ok(())
+    })
+}
