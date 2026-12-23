@@ -119,6 +119,7 @@ impl ShellWriteLedger for LaneShellLedger {
                 digests: &digests,
                 started_at: edits.task_started_at,
                 edited_at: edits.edited_at,
+                claim: edits.claim,
             },
         )
         .await

@@ -82,8 +82,8 @@ pub(super) fn waiting_trees(variables: &Value) -> BTreeMap<String, JobTree> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct StoppedCalls {
     pub(super) snapshots: Vec<String>,
-    /// Each call's id and checkout root.
-    pub(super) shell: Vec<(String, String)>,
+    /// Each call's id, checkout root and registration.
+    pub(super) shell: Vec<(String, String, Option<String>)>,
     pub(super) git: BTreeSet<String>,
 }
 
@@ -103,7 +103,10 @@ pub(super) fn stopped_calls(variables: &Value, stopped: &BTreeSet<String>) -> St
             .collect(),
         shell: waiting(CALLS)
             .filter(|(id, _)| stopped.contains(*id))
-            .filter_map(|(id, entry)| Some((id.clone(), entry["root"].as_str()?.to_owned())))
+            .filter_map(|(id, entry)| {
+                let root = entry["root"].as_str()?.to_owned();
+                Some((id.clone(), root, registration(entry)))
+            })
             .collect(),
         git: waiting(GIT_OPERATIONS)
             .filter(|(_, entry)| entry["pending"].as_bool() == Some(true))
@@ -213,6 +216,10 @@ impl Store<'_> {
             .map(str::to_owned)
     }
 
+    pub(super) fn current_registration(state: &ScopedState, call_id: &str) -> Option<String> {
+        registration(state.variables.get(CALLS)?.get(call_id)?)
+    }
+
     pub(super) async fn snapshot<L: ShellWriteLedger>(
         &self,
         ledger: &L,
@@ -290,6 +297,7 @@ impl Store<'_> {
                             "overlapped": overlapped,
                             "dirty": before,
                             "task_started_at": binding.started_at,
+                            "registration": Uuid::new_v4().to_string(),
                         }),
                     );
                     ((), true)
@@ -352,6 +360,10 @@ impl Store<'_> {
             .await
     }
 
+    /// Settles one registered call. `rerun` is the registration a settlement whose claim budget
+    /// ran out read before its scan: the rerun records the edits unclaimed, and settles nothing
+    /// once that receipt is gone or registered again.
+    #[allow(clippy::too_many_arguments, reason = "one settlement's whole input")]
     pub(super) async fn settle_recorded<L: ShellWriteLedger>(
         &self,
         ledger: &L,
@@ -360,6 +372,7 @@ impl Store<'_> {
         after: Option<&Digests>,
         event: ShellEditTime,
         completion: Completion,
+        rerun: Option<&str>,
     ) -> anyhow::Result<()> {
         self.pool
             .transaction(None, async |txn| {
@@ -385,6 +398,9 @@ impl Store<'_> {
                 let Some(call) = state.filter(|call| call["root"].as_str() == Some(root)) else {
                     return Ok(());
                 };
+                if rerun.is_some_and(|token| registration(&call).as_deref() != Some(token)) {
+                    return Ok(());
+                }
                 // Pending/background calls can only be settled by a separate completion proof.
                 if completion == Completion::Reported
                     && (call["pending_receipt"].as_bool() == Some(true)
@@ -450,6 +466,7 @@ impl Store<'_> {
                                     paths: &paths,
                                     task_started_at: call["task_started_at"].as_f64(),
                                     edited_at: event.edited_at,
+                                    claim: rerun.is_none(),
                                 },
                             )
                             .await?;
@@ -680,9 +697,15 @@ pub(super) enum Completion {
     JobsStopped,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ShellEditTime {
     pub(super) now: f64,
     pub(super) edited_at: f64,
+}
+
+/// The token a receipt got at registration, which no other registration of its call shares.
+fn registration(call: &Value) -> Option<String> {
+    call.get("registration")?.as_str().map(str::to_owned)
 }
 
 fn overlap_paths(variables: &Map<String, Value>, root: &str) -> BTreeSet<String> {

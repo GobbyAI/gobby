@@ -19,7 +19,10 @@ pub use row::{FromRow, RowError};
 pub use session::DedicatedSession;
 #[cfg(feature = "bounded-scope-park")]
 pub use transaction::park;
-pub use transaction::{BoundedScope, LockTarget, Savepoint, Transaction, TransactionError};
+pub use transaction::{
+    Armed, BoundedError, BoundedScope, LockTarget, Origin, Refusal, Savepoint, Stage, Transaction,
+    TransactionError,
+};
 
 use std::sync::Arc;
 #[cfg(test)]

@@ -1020,6 +1020,152 @@ async fn a_locked_task_table_fails_the_mutation_on_its_hook_deadline() -> Result
     Ok(())
 }
 
+/// Records `hook` with its claim budget spent inside a try, and runs `change` between the
+/// rolled-back first attempt and the unclaimed rerun. Answers the mutation's result.
+async fn record_changed_before_the_rerun(
+    fixture: &Fixture,
+    hook: &HookEvent,
+    change: impl Future<Output = Result<()>>,
+) -> Result<Result<()>> {
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    spend_the_claim_budget_inside_a_try().await;
+    let record = owner.record_file_mutation(fixture.scope(), hook, true);
+    let (parked, recorded) = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::pause::while_parked(super::pause::Point::Rerun, record, change),
+    )
+    .await
+    .context("the mutation waited")??;
+    ensure!(parked, "the mutation never reran");
+    Ok(recorded)
+}
+
+/// The rerun admits the session again, so a session that no longer matches records nothing.
+#[tokio::test]
+async fn a_rerun_for_a_session_that_changed_records_nothing() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let hook = claimed_edit(&fixture).await?;
+    let before = fixture.variables(SESSION).await?;
+    let recorded = record_changed_before_the_rerun(&fixture, &hook, async {
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET source = 'claude' WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        Ok(())
+    })
+    .await?;
+
+    recorded.expect_err("the rerun admitted a session that no longer matches");
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored["session_unclaimed_edits"],
+        before["session_unclaimed_edits"]
+    );
+    assert_eq!(stored["task_edited_files"], before["task_edited_files"]);
+    Ok(())
+}
+
+/// The rerun records only content the first attempt read, so a path written since then gets
+/// nothing and keeps the overlap marked with that write; an unchanged path of the same edit is
+/// recorded, and its overlap cleared.
+#[tokio::test]
+async fn a_rerun_records_no_path_written_after_the_first_attempt() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root();
+    let mut hook = claimed_edit(&fixture).await?;
+    fs::write(fixture.worktree.join("kept.rs"), b"kept")?;
+    hook.data.insert(
+        "canonical_edit_file_paths".into(),
+        json!(["ours.rs", "kept.rs"]),
+    );
+    let recorded = record_changed_before_the_rerun(&fixture, &hook, async {
+        fs::write(fixture.worktree.join("ours.rs"), b"rewritten")?;
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE session_variables
+                 SET variables = jsonb_set(variables, ARRAY[$3], jsonb_build_object($2::text,
+                     '[\"ours.rs\", \"kept.rs\"]'::jsonb))
+                 WHERE session_id = $1",
+                &[&SESSION, &root, &OVERLAPS],
+            )
+            .await?;
+        Ok(())
+    })
+    .await?;
+
+    recorded.context("the rerun failed")?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored["session_unclaimed_edits"][root],
+        json!({"kept.rs": {"digest": gobby_sessions::git_blob_sha1(b"kept"), "edited_at": 120.0}}),
+        "the changed path was recorded, or the unchanged one was not"
+    );
+    assert_eq!(
+        stored[OVERLAPS][root],
+        json!(["ours.rs"]),
+        "the rerun cleared an overlap newer than its edit, or kept one it recorded"
+    );
+    assert!(
+        stored["task_edited_files"].is_null(),
+        "{}",
+        stored["task_edited_files"]
+    );
+    Ok(())
+}
+
+/// A rerun that records no path leaves the overlaps exactly as it found them, entries it
+/// cannot read included, and records no edit.
+#[tokio::test]
+async fn a_rerun_that_records_nothing_leaves_the_overlaps_untouched() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root();
+    let hook = claimed_edit(&fixture).await?;
+    let before = fixture.variables(SESSION).await?;
+    let recorded = record_changed_before_the_rerun(&fixture, &hook, async {
+        fs::write(fixture.worktree.join("ours.rs"), b"rewritten")?;
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE session_variables
+                 SET variables = jsonb_set(variables, ARRAY[$3], jsonb_build_object($2::text,
+                     '[\"ours.rs\", 7]'::jsonb))
+                 WHERE session_id = $1",
+                &[&SESSION, &root, &OVERLAPS],
+            )
+            .await?;
+        Ok(())
+    })
+    .await?;
+
+    recorded.context("the rerun failed")?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored[OVERLAPS],
+        json!({root: ["ours.rs", 7]}),
+        "a rerun that recorded nothing changed the overlaps"
+    );
+    assert_eq!(
+        stored["session_unclaimed_edits"],
+        before["session_unclaimed_edits"]
+    );
+    assert!(
+        stored["task_edited_files"].is_null(),
+        "{}",
+        stored["task_edited_files"]
+    );
+    Ok(())
+}
+
 /// A query sent under the spent budget would fail, so the answer also shows that none was.
 #[tokio::test]
 async fn a_spent_claim_budget_answers_unclaimed_without_a_query() -> Result<()> {
@@ -1030,7 +1176,7 @@ async fn a_spent_claim_budget_answers_unclaimed_without_a_query() -> Result<()> 
             .pool
             .transaction(None, async |tx| {
                 tx.bounded_scope(until.into(), async |claims| {
-                    super::hold_claim(claims, SESSION, PROJECT, &task, until).await
+                    super::hold_claim(claims, SESSION, PROJECT, &task, until, true).await
                 })
                 .await
             })

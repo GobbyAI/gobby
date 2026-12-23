@@ -21,6 +21,8 @@ use gobby_workflows::{
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::hook_edit_owners::pause;
 use crate::{
     front_door::{
         hook_execution::UnboundCheckoutBackend,
@@ -28,6 +30,7 @@ use crate::{
             GitOperationOwnership, GitOperationScope, HubGitOperationHost,
         },
     },
+    hook_edit_owners::ClaimSpent,
     hook_fact_reads::HookFactReads,
 };
 
@@ -59,6 +62,9 @@ pub struct ShellEdits<'a> {
     pub paths: &'a BTreeSet<String>,
     pub task_started_at: Option<f64>,
     pub edited_at: f64,
+    /// False for the rerun of a settlement whose claim budget ran out: the ledger then records
+    /// the edits unclaimed, with no task row read.
+    pub claim: bool,
 }
 
 /// Access the existing task edit ledger inside the shell receipt transaction.
@@ -190,6 +196,8 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         };
         let state = store.read().await?;
         let root = store::Store::current_root(&state, call_id);
+        // Read before the scan, so a rerun never settles a receipt registered after it.
+        let registration = store::Store::current_registration(&state, call_id);
         let receipt = event_receipt(event);
         let pending = event
             .data
@@ -205,20 +213,22 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             }
             (store::Record::Settle, Some(root)) if store.registered(&root).await? => {
                 let after = dirty_digests(root.clone()).await?;
+                #[cfg(test)]
+                pause::at(pause::Point::Scanned).await;
                 let edited_at = event.timestamp.unix_timestamp_nanos() as f64 / 1_000_000_000.0;
-                store
-                    .settle_recorded(
-                        &self.ledger,
-                        &root,
-                        call_id,
-                        after.as_ref(),
-                        store::ShellEditTime {
-                            now: now(),
-                            edited_at,
-                        },
-                        store::Completion::Reported,
-                    )
-                    .await
+                let time = store::ShellEditTime {
+                    now: now(),
+                    edited_at,
+                };
+                self.settle(
+                    &store,
+                    &root,
+                    (call_id, registration.as_deref()),
+                    after.as_ref(),
+                    time,
+                    store::Completion::Reported,
+                )
+                .await
             }
             _ => Ok(()),
         }
@@ -284,8 +294,11 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                     .is_err(),
             );
         }
-        for (call_id, root) in &calls.shell {
-            failed += usize::from(self.settle_shell(store, call_id, root).await.is_err());
+        for (call_id, root, registration) in &calls.shell {
+            let settled = self
+                .settle_shell(store, call_id, root, registration.as_deref())
+                .await;
+            failed += usize::from(settled.is_err());
         }
         for call_id in &calls.git {
             failed += usize::from(self.finish_git(store.session, call_id).await.is_err());
@@ -299,6 +312,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         store: &store::Store<'_>,
         call_id: &str,
         root: &str,
+        registration: Option<&str>,
     ) -> anyhow::Result<()> {
         let started = now();
         // A checkout that is no longer registered is never read; its call still settles.
@@ -307,19 +321,48 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         } else {
             None
         };
-        store
-            .settle_recorded(
-                &self.ledger,
-                root,
-                call_id,
-                after.as_ref(),
-                store::ShellEditTime {
-                    now: started,
-                    edited_at: now(),
-                },
-                store::Completion::JobsStopped,
-            )
-            .await
+        let time = store::ShellEditTime {
+            now: started,
+            edited_at: now(),
+        };
+        self.settle(
+            store,
+            root,
+            (call_id, registration),
+            after.as_ref(),
+            time,
+            store::Completion::JobsStopped,
+        )
+        .await
+    }
+
+    /// Settles `call`, an id and the registration read before its scan, and once more as a rerun
+    /// of that registration when its claim budget ran out. The first settlement then rolled back,
+    /// so it held and wrote nothing. A receipt registered without a token has no rerun, and its
+    /// edit is lost with the error.
+    async fn settle(
+        &self,
+        store: &store::Store<'_>,
+        root: &str,
+        (call_id, registration): (&str, Option<&str>),
+        after: Option<&store::Digests>,
+        time: store::ShellEditTime,
+        completion: store::Completion,
+    ) -> anyhow::Result<()> {
+        let mut rerun = None;
+        loop {
+            let settled = store
+                .settle_recorded(&self.ledger, root, call_id, after, time, completion, rerun)
+                .await;
+            match (settled, registration) {
+                (Err(error), Some(token)) if rerun.is_none() && error.is::<ClaimSpent>() => {
+                    #[cfg(test)]
+                    pause::at(pause::Point::Rerun).await;
+                    rerun = Some(token);
+                }
+                (settled, _) => return settled,
+            }
+        }
     }
 
     /// The store admits only this machine's sessions, so the checkout reads are local.

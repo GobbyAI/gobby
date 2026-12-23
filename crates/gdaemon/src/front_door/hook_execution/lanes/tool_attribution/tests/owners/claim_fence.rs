@@ -14,6 +14,10 @@ use gobby_core::postgres_pool::{
 use tokio_postgres::IsolationLevel;
 
 use super::*;
+use crate::hook_edit_owners::{
+    ClaimSpent,
+    pause::{self, Point},
+};
 
 /// The claim release of `escalate_in` (gtasks write/transitions.rs), which takes no
 /// session-variable lock.
@@ -245,6 +249,7 @@ async fn a_credited_settlement_holds_only_its_task_row_until_commit() -> anyhow:
                         paths: &paths,
                         task_started_at: Some(120.0),
                         edited_at: 150.0,
+                        claim: true,
                     },
                 )
                 .await?;
@@ -465,5 +470,169 @@ async fn two_settlements_of_one_call_record_its_edit_once() -> anyhow::Result<()
         "{}",
         stored["worktree_shell_calls"]
     );
+    Ok(())
+}
+
+/// The task ledger, failing its first record as a spent claim budget does and recording after.
+struct SpentOnce {
+    records: AtomicUsize,
+}
+
+impl ShellWriteLedger for &SpentOnce {
+    async fn claimed_paths(
+        &self,
+        txn: &Transaction<'_>,
+        checkout: ShellCheckout<'_>,
+    ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
+        LaneShellLedger.claimed_paths(txn, checkout).await
+    }
+
+    async fn held_paths(
+        &self,
+        txn: &Transaction<'_>,
+        checkout: ShellCheckout<'_>,
+        paths: &BTreeSet<String>,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        LaneShellLedger.held_paths(txn, checkout, paths).await
+    }
+
+    async fn record(&self, txn: &Transaction<'_>, edits: ShellEdits<'_>) -> anyhow::Result<()> {
+        if self.records.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(ClaimSpent.into());
+        }
+        LaneShellLedger.record(txn, edits).await
+    }
+}
+
+/// Settles [`written_call`] through [`SpentOnce`], and runs `change` on a connection of its own
+/// while the settlement is parked at `point`. Answers the records made, and the result.
+async fn settle_spent_once(
+    fixture: &Fixture,
+    point: Point,
+    change: Option<&str>,
+) -> anyhow::Result<(usize, anyhow::Result<()>)> {
+    let lanes = lanes(fixture, None);
+    let event = written_call(fixture, &lanes).await?;
+    let ledger = SpentOnce {
+        records: AtomicUsize::new(0),
+    };
+    let receipts = ShellReceiptOwner::new(Arc::clone(&fixture.pool), &ledger, LOCAL, MACHINE);
+    let during = async {
+        if let Some(change) = change {
+            let change = change.replace("$session", &OWNER.to_string());
+            fixture.pool.get().await?.batch_execute(&change).await?;
+        }
+        Ok(())
+    };
+    let settle = receipts.record_worktree_shell_writes(&event, &OWNER, None);
+    let (parked, settled) = tokio::time::timeout(HUNG, pause::while_parked(point, settle, during))
+        .await
+        .context("the settlement waited")??;
+    anyhow::ensure!(parked, "the settlement never reached {point:?}");
+    Ok((ledger.records.load(Ordering::Relaxed), settled))
+}
+
+/// The stored receipt of [`written_call`].
+fn receipt(stored: &Value) -> &Value {
+    &stored["worktree_shell_calls"][CALL]
+}
+
+const REREGISTER: &str = "UPDATE session_variables SET variables = jsonb_set(variables,
+     '{worktree_shell_calls,call-1,registration}', to_jsonb(gen_random_uuid()::text))
+     WHERE session_id = '$session'";
+
+/// A spent claim budget earns the settlement one rerun, which records the edit unclaimed.
+#[tokio::test]
+async fn a_spent_claim_budget_reruns_the_settlement_once_unclaimed() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let (records, settled) = settle_spent_once(&fixture, Point::Rerun, None).await?;
+
+    settled.context("the rerun failed")?;
+    assert_eq!(records, 2);
+    assert_unclaimed(&fixture.variables(OWNER).await?, fixture.root()?);
+    Ok(())
+}
+
+/// A receipt registered again before the rerun belongs to a later call, so the rerun settles
+/// nothing and leaves it waiting.
+#[tokio::test]
+async fn a_rerun_settles_nothing_for_a_receipt_registered_again() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let (records, settled) = settle_spent_once(&fixture, Point::Rerun, Some(REREGISTER)).await?;
+
+    settled.context("the rerun failed")?;
+    assert_eq!(records, 1);
+    let stored = fixture.variables(OWNER).await?;
+    assert!(stored["session_unclaimed_edits"].is_null(), "{stored}");
+    assert!(receipt(&stored).is_object(), "{stored}");
+    Ok(())
+}
+
+/// The rerun is bound to the registration read before the scan, so a receipt registered again
+/// during the scan is never settled by it.
+#[tokio::test]
+async fn a_receipt_registered_again_during_the_scan_gets_no_rerun() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let (records, settled) = settle_spent_once(&fixture, Point::Scanned, Some(REREGISTER)).await?;
+
+    settled.context("the rerun failed")?;
+    assert_eq!(records, 1);
+    let stored = fixture.variables(OWNER).await?;
+    assert!(stored["session_unclaimed_edits"].is_null(), "{stored}");
+    assert!(receipt(&stored).is_object(), "{stored}");
+    Ok(())
+}
+
+/// A receipt settled by someone else before the rerun is not settled again.
+#[tokio::test]
+async fn a_rerun_settles_nothing_for_a_receipt_already_gone() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let consume = "UPDATE session_variables
+         SET variables = variables #- '{worktree_shell_calls,call-1}'
+         WHERE session_id = '$session'";
+    let (records, settled) = settle_spent_once(&fixture, Point::Rerun, Some(consume)).await?;
+
+    settled.context("the rerun failed")?;
+    assert_eq!(records, 1);
+    let stored = fixture.variables(OWNER).await?;
+    assert!(stored["session_unclaimed_edits"].is_null(), "{stored}");
+    assert!(stored["session_edited_files"].is_null(), "{stored}");
+    Ok(())
+}
+
+/// The rerun reads the receipt again, so an overlap marked since the first attempt still keeps
+/// the edit out of every ledger.
+#[tokio::test]
+async fn a_rerun_honours_an_overlap_marked_before_it() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let overlap = "UPDATE session_variables SET variables = jsonb_set(variables,
+         '{worktree_shell_calls,call-1,overlapped}', 'true')
+         WHERE session_id = '$session'";
+    let (records, settled) = settle_spent_once(&fixture, Point::Rerun, Some(overlap)).await?;
+
+    settled.context("the rerun failed")?;
+    assert_eq!(records, 1);
+    let stored = fixture.variables(OWNER).await?;
+    assert_eq!(
+        stored["worktree_shell_overlaps"][fixture.root()?],
+        json!(["ours.rs"])
+    );
+    assert!(stored["session_unclaimed_edits"].is_null(), "{stored}");
+    assert!(stored["worktree_shell_calls"].is_null(), "{stored}");
+    Ok(())
+}
+
+/// A checkout no longer registered when the rerun starts is never settled by it.
+#[tokio::test]
+async fn a_rerun_settles_nothing_in_a_checkout_no_longer_registered() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let unregister = "DELETE FROM project_checkouts";
+    let (records, settled) = settle_spent_once(&fixture, Point::Rerun, Some(unregister)).await?;
+
+    settled.context("the rerun failed")?;
+    assert_eq!(records, 1);
+    let stored = fixture.variables(OWNER).await?;
+    assert!(stored["session_unclaimed_edits"].is_null(), "{stored}");
+    assert!(receipt(&stored).is_object(), "{stored}");
     Ok(())
 }
