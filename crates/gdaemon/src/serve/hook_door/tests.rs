@@ -27,6 +27,7 @@ use crate::front_door::hook_runtime::hook_extensions::{
 };
 use crate::front_door::worker_admission::{AdmissionState, AdmissionWriter, admit};
 use crate::hook_handlers::test_support::with_hook_database;
+use crate::hook_inbox_drain::periodic::trace_pass;
 use crate::hook_inbox_drain::{DispatchOutcome, ReplayBinding};
 use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::registry::{BoundStep, Registry};
@@ -140,9 +141,9 @@ impl PeriodicInboxFixture {
         fs::write(home.join("machine_id"), hub.to_string())?;
         let inbox = home.join("hooks/inbox");
         fs::create_dir_all(&inbox)?;
-        let (served, recovery, _, parts) =
+        let (served, recovery, lane_drain, parts) =
             inbox_registration_fixture(inputs, RouteBackend::Native).await;
-        let family = FamilyContext::new(parts);
+        let family = inbox_family_with_lanes(parts, hub, lane_drain)?;
         served
             .door
             .as_ref()
@@ -332,7 +333,10 @@ fn native_inbox_barrier_then_periodic_dispatches_each_envelope_once() -> Result<
             )
             .await
             .map_err(|error| anyhow::anyhow!("inbox recovery failed: {error:?}"))?;
-        ensure!(matches!(output, StepOutput::Drain(fields) if fields.replayed == 1));
+        ensure!(
+            matches!(&output, StepOutput::Drain(fields) if fields.replayed == 1),
+            "expected recovery to replay one envelope, got {output:?}"
+        );
         let ledger = Ledger::new(fixture.inbox.clone());
         ensure!(!before_path.exists() && ledger.is_processed(before).await?);
         ensure!(after_path.exists() && !ledger.is_processed(after).await?);
@@ -544,7 +548,7 @@ async fn observe_replay_capture(
     fixture: &PeriodicInboxFixture,
     pool: Arc<Pool>,
     envelope_id: &str,
-) -> Result<(bool, bool)> {
+) -> Result<(bool, bool, bool)> {
     let (send, receive) = tokio::sync::oneshot::channel();
     let adapter = fixture.adapter(Arc::clone(&pool));
     let envelope = fixture.envelope();
@@ -552,7 +556,11 @@ async fn observe_replay_capture(
         .replay_with(envelope_id, &envelope, fixture.binding(), move |_, _| {
             Box::pin(async move {
                 let admitted = read_inbox_fence(&pool).await;
-                let _ = send.send((admitted, FenceCapture::current_refused()));
+                let _ = send.send((
+                    admitted,
+                    FenceCapture::current_refused(),
+                    FenceCapture::current_for(&pool).is_some(),
+                ));
                 Err(AdapterExecutionError::DaemonNotReady {
                     reason: "fixture completed its read-only probe".to_owned(),
                 })
@@ -587,6 +595,7 @@ fn replay_keeps_an_original_same_pool_capture() -> Result<()> {
             "bound replay must keep the authoritative original same-pool epoch"
         );
         ensure!(!observed.1, "the read-only probe had no authority refusal");
+        ensure!(observed.2, "the probe keeps the exact pool's capture");
         fixture.shutdown().await;
         Ok(())
     })
@@ -611,10 +620,25 @@ fn stale_replay_capture_does_not_acquire_the_replacement_epoch() -> Result<()> {
             "a stale bound replay capture must refuse the read-only preflight"
         );
         ensure!(scoped.1, "the original authority reports the refusal");
-        let direct = observe_replay_capture(&fixture, pool, "n-1800000000000-uncaptured").await?;
+        ensure!(scoped.2, "the stale probe keeps the exact pool's capture");
+        let direct =
+            observe_replay_capture(&fixture, Arc::clone(&pool), "n-1800000000000-uncaptured")
+                .await?;
         ensure!(
-            direct == (true, false),
+            direct == (true, false, true),
             "uncaptured replay uses the current pool fence"
+        );
+        let foreign = test_inputs(home.path()).pool.capture_fence();
+        let fallback = foreign
+            .scope(observe_replay_capture(
+                &fixture,
+                pool,
+                "n-1800000000000-other-pool",
+            ))
+            .await?;
+        ensure!(
+            fallback == (true, false, true),
+            "a different pool's capture is replaced by the replay pool's current fence"
         );
         fixture.shutdown().await;
         Ok(())
@@ -625,13 +649,21 @@ fn stale_replay_capture_does_not_acquire_the_replacement_epoch() -> Result<()> {
 fn replay_already_answered_and_exception_paths_keep_settled_outcomes() -> Result<()> {
     with_hook_database(async |pool| {
         let home = tempfile::tempdir()?;
+        let log = home.path().join("replay-settlement.log");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Mutex::new(fs::File::create_new(&log)?))
+            .finish();
+        let _trace = tracing::subscriber::set_default(subscriber);
         let fixture = PeriodicInboxFixture::new(home.path(), Arc::clone(&pool)).await?;
         let adapter = fixture.adapter(pool);
         let envelope = fixture.envelope();
         let (first_send, first_receive) = tokio::sync::oneshot::channel();
         let id = "n-1800000000000-answered-control";
-        let first = adapter
-            .replay_with(id, &envelope, fixture.binding(), move |_, _| {
+        let first = trace_pass(
+            "periodic",
+            adapter.replay_with(id, &envelope, fixture.binding(), move |_, _| {
                 Box::pin(async move {
                     let _ = first_send.send(());
                     Ok(AdapterOutcome {
@@ -641,42 +673,46 @@ fn replay_already_answered_and_exception_paths_keep_settled_outcomes() -> Result
                         hold: None,
                     })
                 })
-            })
-            .await;
+            }),
+        )
+        .await;
         ensure!(first == DispatchOutcome::Settled);
         first_receive
             .await
             .context("the first settlement invokes the adapter")?;
         let (repeat_send, repeat_receive) = tokio::sync::oneshot::channel();
-        let repeat = adapter
-            .replay_with(id, &envelope, fixture.binding(), move |_, _| {
+        let repeat = trace_pass(
+            "periodic",
+            adapter.replay_with(id, &envelope, fixture.binding(), move |_, _| {
                 Box::pin(async move {
                     let _ = repeat_send.send(());
                     Err(AdapterExecutionError::Failed {
                         message: "unexpected repeat adapter call".to_owned(),
                     })
                 })
-            })
-            .await;
+            }),
+        )
+        .await;
         ensure!(repeat == DispatchOutcome::Settled && repeat_receive.await.is_err());
-        let exception = adapter
-            .replay_with(
-                "n-1800000000000-exception-control",
-                &envelope,
-                fixture.binding(),
-                |_, _| {
-                    Box::pin(async {
-                        Err(AdapterExecutionError::Failed {
-                            message: "fixture adapter error".to_owned(),
-                        })
+        let exception_id = "n-1800000000000-exception-control";
+        let exception = trace_pass(
+            "periodic",
+            adapter.replay_with(exception_id, &envelope, fixture.binding(), |_, _| {
+                Box::pin(async {
+                    Err(AdapterExecutionError::Failed {
+                        message: "fixture adapter error".to_owned(),
                     })
-                },
-            )
-            .await;
+                })
+            }),
+        )
+        .await;
         ensure!(
             exception == DispatchOutcome::Settled,
             "the exception answer still settles"
         );
+        let events = fs::read_to_string(&log)?;
+        ensure!(inbox_dispatch_count(&events, id, "periodic") == 1);
+        ensure!(inbox_dispatch_count(&events, exception_id, "periodic") == 0);
         fixture.shutdown().await;
         Ok(())
     })
@@ -801,4 +837,27 @@ fn a_door_dropped_on_a_stopped_runtime_spawns_one_shutdown() {
 
     let _entered = stopped.enter();
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(door))).is_ok());
+}
+
+fn inbox_family_with_lanes(
+    mut parts: ContextParts,
+    hub: Uuid,
+    drain: Option<Arc<HubInboxDrain>>,
+) -> Result<FamilyContext> {
+    use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
+
+    let pool = parts
+        .serve_pool
+        .clone()
+        .context("fixture has a serve pool")?;
+    parts.extensions.insert(LaneHandles {
+        transcripts: Arc::new(TranscriptHost::new(Arc::clone(&pool), parts.home.clone())),
+        home: parts.home.clone(),
+        user_home: parts.home.join("user-home"),
+        hub,
+        config: parts.config.clone(),
+        drain,
+        ..fixture_handles(pool, Arc::clone(&parts.publisher))
+    });
+    Ok(FamilyContext::new(parts))
 }
