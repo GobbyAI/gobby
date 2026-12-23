@@ -3505,6 +3505,18 @@
       "visibility": "public"
     },
     {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 1000,
+      "description": "Milliseconds the front door waits to discard a request body its handler answered without reading, so the connection stays open for the next request. A body still arriving after this is dropped and its connection closed. Read at daemon start.",
+      "key": "http_body_drain_timeout_ms",
+      "machineExport": false,
+      "namespace": "http_body_drain_timeout_ms",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
       "activation": "live",
       "daemonKey": true,
       "default": [

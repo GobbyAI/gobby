@@ -1611,3 +1611,90 @@ mod refused_body {
         Ok(())
     }
 }
+
+/// The drain bound a door reads from its start epoch's `http_body_drain_timeout_ms`.
+mod body_drain_setting {
+    use std::time::Duration;
+
+    use serde_json::{Map, Value, json};
+
+    use crate::serve::drain::{DEFAULT_BODY_DRAIN, body_drain_from_values};
+
+    fn values(value: Value) -> Map<String, Value> {
+        let Value::Object(values) = value else {
+            panic!("fixture values must be an object");
+        };
+        values
+    }
+
+    #[test]
+    fn an_absent_or_unreadable_bound_reads_as_the_default() {
+        for (label, fixture) in [
+            ("absent", json!({})),
+            ("null", json!({ "http_body_drain_timeout_ms": null })),
+            ("string", json!({ "http_body_drain_timeout_ms": "1500" })),
+            ("float", json!({ "http_body_drain_timeout_ms": 1.5 })),
+        ] {
+            assert_eq!(
+                body_drain_from_values(&values(fixture)),
+                DEFAULT_BODY_DRAIN,
+                "{label}"
+            );
+        }
+        assert_eq!(DEFAULT_BODY_DRAIN, Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn a_configured_bound_is_read_and_clamped_into_its_range() {
+        for (configured, expected) in [(250, 250), (2000, 2000), (0, 1), (-5, 1), (60_000, 2000)] {
+            assert_eq!(
+                body_drain_from_values(&values(
+                    json!({ "http_body_drain_timeout_ms": configured })
+                )),
+                Duration::from_millis(expected),
+                "configured {configured}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_door_reads_its_bound_from_the_start_epoch_and_defaults_without_a_context()
+    -> anyhow::Result<()> {
+        use std::sync::Arc;
+
+        use super::{AuthState, FamilyContext, ListenerShared, door_state};
+
+        let context = Arc::new(FamilyContext::unconfigured());
+        context
+            .config_publisher()
+            .reload(|| async {
+                anyhow::Ok(gobby_core::family::ConfigEpoch {
+                    revision: 1,
+                    active_values: Arc::new(values(json!({ "http_body_drain_timeout_ms": 250 }))),
+                })
+            })
+            .await?;
+        let auth = Arc::new(AuthState::new(
+            "test-secret".into(),
+            None,
+            Default::default(),
+        )?);
+        let backend = "127.0.0.1:1".parse()?;
+        let mut observed = Vec::new();
+        for (label, door_context) in [("start epoch", Some(context)), ("no context", None)] {
+            let shared = ListenerShared {
+                context: door_context,
+                ..ListenerShared::default()
+            };
+            observed.push((label, door_state(&shared, backend, false, &auth).body_drain));
+        }
+        assert_eq!(
+            observed,
+            [
+                ("start epoch", Duration::from_millis(250)),
+                ("no context", DEFAULT_BODY_DRAIN),
+            ]
+        );
+        Ok(())
+    }
+}
