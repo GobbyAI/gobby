@@ -516,3 +516,120 @@ fn a_blank_project_name_falls_back_to_the_project_id() -> anyhow::Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn serial_db_binding_reads_report_database_failures_without_binding() -> anyhow::Result<()> {
+    use std::io::{Read, Seek};
+
+    use gobby_core::hook_ledger::EpochScope;
+    use gobby_ingress::project::HookProjectReads;
+
+    use crate::front_door::hook_execution::binding_reads::{
+        BindingReads, bound_session, proven_row, trusted_row,
+    };
+
+    run(async |pool| {
+        let admin = pool.get().await?;
+        admin
+            .execute(
+                "UPDATE sessions SET session_type = 'terminal' WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, HUB);
+        let reads = BindingReads {
+            rows: &rows,
+            pool: &pool,
+        };
+        let mut captured = tempfile::tempfile()?;
+        let writer = captured.try_clone()?;
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().expect("clone fixture log writer"))
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let read_paths = async |id: Uuid, external: &str| {
+            let id_text = id.to_string();
+            [
+                trusted_row(&rows, EpochScope::Local, id, HUB, SessionSource::Claude)
+                    .await
+                    .is_some(),
+                bound_session(&rows, Some(&id_text), HUB, external, SessionSource::Claude)
+                    .await
+                    .is_some(),
+                proven_row(&rows, Some(&id_text), HUB).await.is_some(),
+                reads.session(&id_text).await.is_some(),
+                reads.active_session(external, "claude").await.is_some(),
+                reads.recover_session(external, "claude").await.is_some(),
+            ]
+        };
+        assert_eq!(read_paths(SESSION, EXTERNAL).await, [true; 6]);
+        assert_eq!(read_paths(Uuid::nil(), "absent-external").await, [false; 6]);
+        assert_eq!(
+            captured.metadata()?.len(),
+            0,
+            "ordinary reads emit no diagnostic"
+        );
+
+        // The test owns the migrated run database. Reset to its login role for DDL.
+        admin.batch_execute("RESET ROLE; ALTER TABLE sessions RENAME TO unavailable_sessions; SET ROLE gobby_daemon_runtime").await?;
+        let fault = rows.get(SESSION).await;
+        let bound = read_paths(SESSION, EXTERNAL).await;
+        admin.batch_execute("RESET ROLE; ALTER TABLE unavailable_sessions RENAME TO sessions; SET ROLE gobby_daemon_runtime").await?;
+        drop(guard);
+
+        let Err(raw_error) = fault else {
+            anyhow::bail!("the isolated fixture did not fail its session read");
+        };
+        assert_eq!(bound, [false; 6], "failed reads bind no session");
+        captured.rewind()?;
+        let mut logs = String::new();
+        captured.read_to_string(&mut logs)?;
+        for private in [
+            raw_error.to_string(),
+            "sessions".to_owned(),
+            "does not exist".to_owned(),
+            "SELECT".to_owned(),
+            "postgresql://".to_owned(),
+            SESSION.to_string(),
+            HUB.to_string(),
+            EXTERNAL.to_owned(),
+        ] {
+            assert!(
+                !logs.contains(&private),
+                "binding diagnostics must omit private context"
+            );
+        }
+
+        let observations: Vec<_> = logs
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let (_, message) = line.strip_prefix("WARN ")?.split_once(": ")?;
+                Some(message)
+            })
+            .collect();
+        let expected = [
+            "hook binding read failed: trusted_row",
+            "hook binding read failed: bound_session",
+            "hook binding read failed: proven_row",
+            "hook binding read failed: session",
+            "hook binding read failed: active_session",
+            "hook binding read failed: recover_session",
+        ];
+        let counts = expected.map(|message| {
+            observations
+                .iter()
+                .filter(|observed| **observed == message)
+                .count()
+        });
+        assert_eq!(
+            counts, [1; 6],
+            "one fixed WARN per path, in this order: {expected:?}"
+        );
+        assert_eq!(observations.len(), expected.len(), "no additional warnings");
+        Ok(())
+    })
+}
