@@ -256,6 +256,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             .ok()
             .and_then(|id| uuid::Uuid::parse_str(id).ok()),
         deadline: deadline.into_std(),
+        interaction_authority: parts.extensions.get().cloned(),
         admission: Box::new(AdmissionHandle::of(slot.as_ref())),
     };
     let execution = async move { port.execute(delivery).await };
@@ -582,7 +583,7 @@ fn python_str(value: &Value) -> String {
     }
 }
 
-fn adapter_timeout(context: &FamilyContext) -> Duration {
+pub fn adapter_timeout(context: &FamilyContext) -> Duration {
     let seconds = context
         .config_epoch()
         .active_values

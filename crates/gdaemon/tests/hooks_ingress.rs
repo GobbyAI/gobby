@@ -70,6 +70,163 @@ mod session_admission;
 #[path = "hooks_ingress/session_credential.rs"]
 mod session_credential;
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_unix_only_hook_effects_refuse_before_mutation() -> anyhow::Result<()> {
+    use crate::node_support::fake_hub::FakeHub;
+    use gobby_daemon::{
+        front_door::{hook_runtime::path_host::HubPathFacts, relay::HubRelay},
+        nodes::{
+            agents::{NodeAgents, launch::LaunchContext, sandbox::runtime::SrtInstallation},
+            hooks::{drain::drain_once, ledger::Ledger},
+        },
+        state::NodeServices,
+    };
+
+    let hub = FakeHub::start().await?;
+    let home = tempfile::tempdir()?;
+    let node = NodeServices {
+        bootstrap_path: home.path().join("bootstrap.yaml"),
+        relay: HubRelay::new(&hub.origin, None)?,
+        serves_attachments: false,
+        serves_chat_history: false,
+        hook_ledger: Ledger::new(home.path().join("hooks/inbox")),
+        agents: Arc::new(NodeAgents::open(home.path())?),
+        launch: Arc::new(LaunchContext {
+            installation: SrtInstallation {
+                root: Default::default(),
+                node: Default::default(),
+                runner: Default::default(),
+            },
+            front_door_url: hub.origin.clone(),
+            home: home.path().to_path_buf(),
+            path_env: String::new(),
+            ambient: Default::default(),
+            cache_env: Default::default(),
+            daemon_port: 0,
+            websocket_port: 0,
+            platform: "windows".to_owned(),
+        }),
+    };
+    let ledger = &node.hook_ledger;
+    std::fs::create_dir_all(&ledger.inbox)?;
+    let pending = ledger.inbox.join("pending.json");
+    let bytes = b"preserve the pending hook bytes";
+    std::fs::write(&pending, bytes)?;
+    let before = std::fs::read_dir(&ledger.inbox)?.count();
+
+    let error = drain_once(&node, ledger)
+        .await
+        .expect_err("Windows must refuse the POSIX spool drain");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::Unsupported)
+    );
+    assert_eq!(std::fs::read(pending)?, bytes);
+    assert_eq!(std::fs::read_dir(&ledger.inbox)?.count(), before);
+    assert!(!ledger.inbox.join(".drain.lock").exists());
+    assert!(!ledger.inbox.join(".drain-claims").exists());
+    assert!(hub.requests().is_empty());
+    assert!(HubPathFacts::from_process().is_none());
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unsupported_file_effects_preserve_unowned_paths() -> anyhow::Result<()> {
+    use gobby_agents::effects::{
+        LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
+        WorkspaceMode,
+    };
+    use gobby_daemon::{
+        agent_effects::AgentEffects, checkout_cargo_link::link_checkout_cargo_target,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let worktree = home.join("worktrees/project/recovery");
+    let clone = home.join("clones/project/ordinary");
+    let source = home.join("source");
+    let git_info = source.join(".git/info");
+    let checkout_git_info = worktree.join(".git/info");
+    std::fs::create_dir_all(&checkout_git_info)?;
+    std::fs::create_dir_all(&git_info)?;
+    std::fs::create_dir_all(&clone)?;
+    let generated = worktree.join("Cargo.toml");
+    let cloned_file = clone.join("preserve.txt");
+    let exclude = git_info.join("exclude");
+    let checkout_exclude = checkout_git_info.join("exclude");
+    let receipt_root = home.join("cargo-cache");
+    let worktree_lock = home.join("worktrees/project/.recovery.removal.lock");
+    let clone_lock = home.join("clones/project/.ordinary.removal.lock");
+    std::fs::write(&generated, b"[workspace]\n")?;
+    std::fs::write(&cloned_file, b"preserve the clone\n")?;
+    std::fs::write(&exclude, b"# existing exclusion\n")?;
+    std::fs::write(&checkout_exclude, b"# existing checkout exclusion\n")?;
+
+    // This pool is constructed but never opened by the refused operation.
+    let pool = run_pool("postgresql://127.0.0.1:9/unused");
+    let effects = AgentEffects::new(home, None, pool);
+    let project_id = Uuid::parse_str(PROJECT_ID)?;
+    for (path, branch, mode, surface) in [
+        (
+            &worktree,
+            Some("recovery"),
+            WorkspaceMode::Worktree,
+            LocalRemovalSurface::Recovery,
+        ),
+        (
+            &worktree,
+            Some("recovery"),
+            WorkspaceMode::Worktree,
+            LocalRemovalSurface::Http,
+        ),
+        (&clone, None, WorkspaceMode::Clone, LocalRemovalSurface::Mcp),
+    ] {
+        let outcome = effects
+            .local_workspace_remove(LocalWorkspaceRemove {
+                project_id,
+                mode,
+                path: path.clone(),
+                branch_name: branch.map(str::to_owned),
+                source_root: source.clone(),
+                base_branch: None,
+                force: false,
+                force_delete_branch: false,
+                merged_into: None,
+                surface,
+            })
+            .await;
+        assert!(
+            matches!(
+                &outcome,
+                LocalRemoveOutcome::Refused { error_code: Some(code), .. } if code == "unsupported_platform"
+            ),
+            "{mode:?} via {surface:?}: {outcome:?}"
+        );
+    }
+    assert!(!worktree_lock.exists());
+    assert!(!clone_lock.exists());
+    assert_eq!(std::fs::read(cloned_file)?, b"preserve the clone\n");
+    assert!(!link_checkout_cargo_target(
+        &receipt_root,
+        &worktree,
+        PROJECT_ID
+    ));
+    assert!(!receipt_root.exists());
+    assert!(!worktree.join("target").exists());
+    assert_eq!(std::fs::read(generated)?, b"[workspace]\n");
+    assert_eq!(std::fs::read(exclude)?, b"# existing exclusion\n");
+    assert_eq!(
+        std::fs::read(checkout_exclude)?,
+        b"# existing checkout exclusion\n"
+    );
+    Ok(())
+}
+
 const HOOK_PATH: &str = "/api/hooks/execute";
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
 pub(crate) const PEER: &str = "127.0.0.1:4100";
@@ -266,6 +423,20 @@ pub(crate) fn door_over(
     resolver: Arc<RemoteKey>,
     context: Arc<FamilyContext>,
 ) -> FrontDoor {
+    door_over_form(
+        home,
+        resolver,
+        context,
+        gobby_core::family::StartForm::Worker,
+    )
+}
+
+pub(crate) fn door_over_form(
+    home: &Path,
+    resolver: Arc<RemoteKey>,
+    context: Arc<FamilyContext>,
+    form: gobby_core::family::StartForm,
+) -> FrontDoor {
     let auth = Arc::new(
         AuthState::new(
             "synthetic-secret".into(),
@@ -278,6 +449,7 @@ pub(crate) fn door_over(
     let mut state = FrontDoorState::new(backend, BackendState::Down, auth)
         .with_credential_home(home.to_path_buf())
         .with_agent_authority(Arc::new(LiveSessions));
+    state.client = gobby_daemon::front_door::proxy::client_for(form);
     state.context = context;
     let families = selectable(None, home);
     let routes = BTreeMap::from([("hooks".to_owned(), RouteBackend::Native)]);

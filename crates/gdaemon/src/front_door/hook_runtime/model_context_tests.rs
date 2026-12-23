@@ -230,6 +230,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
             key_machine: None,
             agent_run: false,
             replayed: false,
+            interaction_authority: None,
             peer: None,
             scope: EpochScope::Local,
             hub: Some(hub),

@@ -3,6 +3,7 @@
 mod comms_retention;
 mod hook_retention;
 mod skills_retention;
+mod workflow_audit_retention;
 
 use std::io;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use gobby_core::family::{ConfigEpoch, FamilyContext};
 pub use gobby_core::periodic::NativeContext;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 
+#[cfg(not(windows))]
 use crate::hook_inbox_drain::periodic as hook_inbox;
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
@@ -460,6 +462,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cut(CLAIM_SWEEP_CUT, claim_sweep::cut_active),
     NativeEntry::existing(
+        workflow_audit_retention::GROUP,
+        workflow_audit_retention::STEP,
+        Some("hooks"),
+        true,
+        workflow_audit_retention::step,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
         LOOP_PROGRESS_CLEANUP,
         LOOP_PROGRESS_CLEANUP,
         Some("sessions"),
@@ -484,6 +494,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         Some("hooks"),
         true,
         hook_retention::retire_effects,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
+        "session-expire",
+        hook_retention::PRUNE_STARTUP_MARKS,
+        Some("hooks"),
+        true,
+        hook_retention::startup_marks,
     )
     .cut(hook_retention::CUT, hook_retention::cut_active),
     expiry(sessions_jobs::empty_sessions, "expire-empty-sessions"),
@@ -530,6 +548,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         hook_retention::receipt_retention,
     )
     .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
     NativeEntry::existing(
         hook_inbox::DRAIN,
         hook_inbox::DRAIN,
@@ -540,6 +559,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     .atomic_row()
     .cadence(hook_inbox::cadence)
     .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
     NativeEntry::existing(
         hook_inbox::DRAIN,
         hook_inbox::PRUNE,
@@ -548,6 +568,15 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         hook_inbox::prune,
     )
     .atomic_row()
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
+    NativeEntry::existing(
+        hook_inbox::QUARANTINE,
+        hook_inbox::QUARANTINE,
+        Some("hooks"),
+        false,
+        hook_inbox::quarantine,
+    )
     .cut(hook_retention::CUT, hook_retention::cut_active),
     NativeEntry::existing(
         comms_retention::GROUP,

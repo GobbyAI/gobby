@@ -851,7 +851,6 @@ fn invalid_payload(request_id: &str, error: &serde_json::Error) -> Value {
     )
 }
 
-#[cfg(unix)]
 fn reply_ok(request_id: &str, result: Value) -> Value {
     json!({
         "type": "reply",

@@ -20,6 +20,9 @@ acp-client = ["child-process", "dep:tokio-tungstenite", "dep:futures-util"]
 # Test support: the shared fake child driver consumers' tests launch in place of a provider CLI.
 # Only test targets and dev-dependency edges turn it on; it is not part of `full`.
 fake-child = ["child-process"]
+# Test support: parks a bounded scope after one round trip, so a consumer's test can spend the
+# scope's deadline there. Only dev-dependency edges turn it on; it is not part of `full`.
+bounded-scope-park = ["postgres-pool"]
 postgres = ["dep:postgres", "dep:postgres-openssl", "dep:scrypt"]
 postgres-pool = ["postgres", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio"]
 falkor = ["dep:redis"]

@@ -2,12 +2,15 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::http::{HeaderMap, Method, header::UPGRADE};
 use gobby_core::recovery_step::RecoverySlot;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock, RwLockWriteGuard, watch};
+use tokio::time::{Instant, timeout_at};
 
 const HOOK_EXECUTE: &str = "/api/hooks/execute";
 const HOOK_REPLAY: &str = "x-gobby-hook-replay";
@@ -65,6 +68,10 @@ impl Admission {
             && self.opened_generation == Some(generation)
     }
 
+    fn retires_on_same_generation_reset(self) -> bool {
+        self.retired || self.state != AdmissionState::Unbound
+    }
+
     pub(crate) fn report(self) -> Value {
         let state = match self.state {
             AdmissionState::Unbound => "unbound",
@@ -84,13 +91,20 @@ impl Admission {
 
 /// Read access to the generation seen by the front-door gate.
 #[derive(Clone, Debug)]
-pub struct AdmissionHandle(watch::Receiver<Admission>);
+pub struct AdmissionHandle(watch::Receiver<Admission>, Arc<InteractionCommits>);
 
 /// The requested generation ended before the waiter could observe it open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Superseded;
 
 impl AdmissionHandle {
+    #[cfg(test)]
+    pub(crate) async fn lock_interaction_finalization(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.1.gate.write().await
+    }
+
     pub fn snapshot(&self) -> Admission {
         *self.0.borrow()
     }
@@ -114,25 +128,87 @@ impl AdmissionHandle {
 }
 
 #[derive(Clone)]
-pub struct AdmissionWriter(watch::Sender<Admission>);
+pub struct AdmissionWriter(watch::Sender<Admission>, Arc<InteractionCommits>);
+
+#[derive(Debug, Default)]
+struct InteractionCommits {
+    closed_through: AtomicU64,
+    gate: Arc<RwLock<()>>,
+}
 
 impl AdmissionWriter {
     pub(crate) fn new() -> (Self, AdmissionHandle) {
         let (tx, rx) = watch::channel(Admission::default());
-        (Self(tx), AdmissionHandle(rx))
+        let commits = Arc::new(InteractionCommits::default());
+        (Self(tx, Arc::clone(&commits)), AdmissionHandle(rx, commits))
     }
 
     pub(crate) fn handle(&self) -> AdmissionHandle {
-        AdmissionHandle(self.0.subscribe())
+        AdmissionHandle(self.0.subscribe(), Arc::clone(&self.1))
     }
 
     pub(crate) fn reset(&self, generation: u64) {
+        self.close_for_reset(generation);
+        self.transition(move |writer| writer.publish_reset(generation));
+    }
+
+    pub(crate) async fn reset_after_commits(&self, generation: u64, deadline: Instant) {
+        self.close_for_reset(generation);
+        let _exclusive = self.exclusive_until(deadline).await;
+        self.publish_reset(generation);
+    }
+
+    pub(crate) fn close_interaction_finalization(&self, generation: u64) {
+        self.1
+            .closed_through
+            .fetch_max(generation, Ordering::SeqCst);
+    }
+
+    fn close_for_reset(&self, generation: u64) {
+        let current = *self.0.borrow();
+        if generation > current.generation
+            || (generation == current.generation && current.retires_on_same_generation_reset())
+        {
+            self.close_interaction_finalization(current.generation);
+        }
+    }
+
+    fn transition(&self, publish: impl FnOnce(&Self) + Send + 'static) {
+        if let Ok(_exclusive) = self.1.gate.try_write() {
+            publish(self);
+        } else {
+            let writer = self.clone();
+            let deadline = Instant::now() + crate::lifecycle::stop::budget::TEARDOWN_END;
+            tokio::spawn(async move {
+                let _exclusive = writer.exclusive_until(deadline).await;
+                publish(&writer);
+            });
+        }
+    }
+
+    async fn exclusive_until(&self, deadline: Instant) -> Option<RwLockWriteGuard<'_, ()>> {
+        match timeout_at(deadline, self.1.gate.write()).await {
+            Ok(permit) if Instant::now() < deadline => Some(permit),
+            _ => {
+                // Withdraw interaction finalization before publishing retirement without a permit.
+                self.close_interaction_finalization(u64::MAX);
+                tracing::warn!(target: "gobby.lifecycle", "interaction finalization did not drain before retirement cutoff");
+                None
+            }
+        }
+    }
+
+    fn publish_reset(&self, generation: u64) {
         self.0.send_if_modified(|state| {
             if generation < state.generation {
                 return false;
             }
-            let retired = generation == state.generation
-                && (state.retired || state.state != AdmissionState::Unbound);
+            let retired =
+                generation == state.generation && state.retires_on_same_generation_reset();
+            if generation > state.generation || retired {
+                // A deferred reset may see a different state than the early latch did.
+                self.close_interaction_finalization(state.generation);
+            }
             *state = Admission {
                 generation,
                 state: AdmissionState::Unbound,
@@ -221,13 +297,21 @@ impl AdmissionWriter {
     /// The supervisor reaped the worker of `generation`. Only the exit of the worker this
     /// supervisor opened clears `opened_worker_live`; any other exit leaves it as it is.
     pub(crate) fn worker_exited(&self, generation: u64) {
-        self.0.send_if_modified(|state| {
-            if state.opened_generation != Some(generation) {
-                return false;
-            }
-            state.opened_generation = None;
-            state.opened_worker_live = false;
-            true
+        if self.0.borrow().opened_generation != Some(generation) {
+            return;
+        }
+        self.1
+            .closed_through
+            .fetch_max(generation, Ordering::SeqCst);
+        self.transition(move |writer| {
+            writer.0.send_if_modified(|state| {
+                if state.opened_generation != Some(generation) {
+                    return false;
+                }
+                state.opened_generation = None;
+                state.opened_worker_live = false;
+                true
+            });
         });
     }
 }
@@ -245,6 +329,31 @@ pub(crate) struct LegFence {
 }
 
 impl LegFence {
+    pub(super) fn capture(handle: &AdmissionHandle) -> Self {
+        Self {
+            handle: handle.clone(),
+            generation: handle.snapshot().generation,
+        }
+    }
+
+    pub(crate) fn allows_interaction(&self) -> bool {
+        let now = self.handle.snapshot();
+        now.generation == self.generation
+            && now.is_open()
+            && now.opened_worker_live
+            && self.generation > self.handle.1.closed_through.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn finalize_interaction(
+        &self,
+        deadline: Instant,
+    ) -> Option<OwnedRwLockReadGuard<()>> {
+        let permit = timeout_at(deadline, Arc::clone(&self.handle.1.gate).read_owned())
+            .await
+            .ok()?;
+        self.allows_interaction().then_some(permit)
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }

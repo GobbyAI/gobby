@@ -14,6 +14,7 @@ use super::{
     Core, DrainWindow, HubInboxDrain, SESSION_HEADER, header, nonempty, ordinary,
     periodic::trace_pass,
 };
+use crate::hook_spool::require_drain_provider;
 use gobby_core::{
     family::lifecycle::HookError, postgres_pool::FenceCapture, recovery_step::DrainFields,
 };
@@ -167,6 +168,7 @@ impl HubInboxDrain {
     /// drain lock the pass changes nothing and only reports what remains. The pass is the
     /// drain's own: dropping this call does not end it, and a stopping drain refuses it.
     pub async fn drain_once(&self, restart_horizon_ms: i64) -> Result<DrainFields, HookError> {
+        require_drain_provider().map_err(ordinary)?;
         let guard = self.core.pass.clone().lock_owned().await;
         let own = Arc::new(AtomicU64::new(0));
         let done = self
@@ -189,6 +191,7 @@ impl HubInboxDrain {
         hard: Duration,
         poll: Duration,
     ) -> Result<DrainFields, HookError> {
+        require_drain_provider().map_err(ordinary)?;
         let core = &self.core;
         let registered = core.register(budget, hard);
         let budget = &*registered.budget;

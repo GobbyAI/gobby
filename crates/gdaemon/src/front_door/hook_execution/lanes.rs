@@ -70,6 +70,8 @@ mod hold_open;
 mod inline_mcp;
 mod observation;
 mod preparation;
+#[cfg(test)]
+pub(crate) use preparation::tests::handles as fixture_lane_handles;
 mod project_reads;
 mod prompt;
 mod queued_calls;
@@ -264,6 +266,9 @@ pub trait Interactions: Send + Sync {
         session: Uuid,
         source: &'a str,
         interaction: Interaction<'a>,
+        authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+        deadline: tokio::time::Instant,
+        write_timeout: std::time::Duration,
     ) -> BoxFut<'a, anyhow::Result<Value>>;
     fn terminal_question<'a>(
         &'a self,
@@ -319,6 +324,8 @@ pub struct HoldInput<'a> {
     pub source: &'a str,
     pub payload: &'a Value,
     pub result: &'a Map<String, Value>,
+    pub authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+    pub write_timeout: std::time::Duration,
     pub translate: &'a (dyn Fn(HookResponse) -> Map<String, Value> + Sync),
 }
 

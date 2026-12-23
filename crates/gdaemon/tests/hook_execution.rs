@@ -809,6 +809,7 @@ impl Delivery {
             key_machine: self.key_machine.clone(),
             agent_run: self.agent_run,
             replayed: false,
+            interaction_authority: None,
             peer: self.peer.clone(),
             scope: self.scope,
             hub: self.hub,

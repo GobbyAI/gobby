@@ -73,6 +73,13 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "hooks",
         cut: hook_inbox_cut,
     },
+    OwnerRow {
+        keys: &[OwnerKey::PeriodicStep(
+            crate::hook_inbox_drain::periodic::QUARANTINE,
+        )],
+        family: "hooks",
+        cut: hook_inbox_cut,
+    },
 ];
 
 /// CP-WAVE3-CUT has not flipped at this head.
@@ -81,7 +88,7 @@ fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {
 }
 
 fn hook_inbox_cut(_ctx: &FamilyContext) -> bool {
-    true
+    !cfg!(windows)
 }
 
 /// Failure to resolve the ownership declarations.

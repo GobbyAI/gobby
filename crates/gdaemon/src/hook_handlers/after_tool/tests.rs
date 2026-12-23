@@ -396,7 +396,11 @@ async fn guarded_step_failures_continue_the_body() {
         let response = after_tool(&mut bash_event(), &ports).await;
 
         assert_plain_allow(response);
-        assert_eq!(ports.calls(), BASH_ORDER, "{step}");
+        let mut expected = BASH_ORDER.to_vec();
+        if step == "shell_writes" {
+            expected.retain(|call| *call != "adopt Some(\"fixture-tree\")");
+        }
+        assert_eq!(ports.calls(), expected, "{step}");
     }
 }
 

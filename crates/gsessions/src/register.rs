@@ -614,7 +614,8 @@ pub(crate) async fn revive_registered(
     revive_terminal(pool, session, false, None, &sink).await
 }
 
-pub(crate) fn past_revival_horizon(session: &SessionRow, now: DateTime<Utc>) -> bool {
+/// Whether an expired terminal is too old for automatic revival.
+pub fn past_revival_horizon(session: &SessionRow, now: DateTime<Utc>) -> bool {
     session.session_type == TERMINAL
         && session.status.as_deref() == Some("expired")
         && session.updated_at < now - chrono::Duration::hours(24)

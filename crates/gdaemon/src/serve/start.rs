@@ -348,6 +348,7 @@ where
             pool: Arc::clone(&pool),
             services: &mut extensions,
             composer_release,
+            #[cfg(unix)]
             worker_ops: supervisor.worker_ops(),
         };
         let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;

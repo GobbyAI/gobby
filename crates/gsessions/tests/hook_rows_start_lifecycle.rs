@@ -12,7 +12,8 @@ use gobby_sessions::clear_lineage::{
     ClearSuccessorClaims, VerifiedClearSuccessor, bind_verified_clear_successor,
 };
 use gobby_sessions::hook_rows::{
-    CompactRecovery, HookMutationScope, HookRows, HookStartRefresh, StartRefreshKind,
+    CompactRecovery, CompactSelection, HookMutationScope, HookRows, HookStartRefresh,
+    StartRefreshKind,
     start_refresh::{CompactRefresh, HookStartTarget, StartFact},
 };
 use gobby_sessions::model::SessionRow;
@@ -63,6 +64,26 @@ async fn snapshot(pool: &Pool) -> Result<Value> {
             Ok(row.try_get(0)?)
         })
         .await?)
+}
+
+async fn seed_aged_compact_session(pool: &Pool, hours: i32) -> Result<Value> {
+    set_up_terminal(pool).await?;
+    let ledger = json!({"/fixture": {"gone.rs": {"digest": null, "edited_at": 1.0}}});
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            "UPDATE sessions SET updated_at = now() - make_interval(hours => $2) WHERE id = $1",
+            &[&SESSION, &hours],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE session_variables SET variables = variables || $2 WHERE session_id = $1",
+            &[&SESSION, &json!({"session_unclaimed_edits": ledger})],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    snapshot(pool).await
 }
 
 #[derive(Clone, Copy)]
@@ -340,6 +361,121 @@ fn compact_recovery_retains_an_unclaimed_edit_sibling() -> Result<()> {
         );
         assert_eq!(snapshot(&pool).await?, before);
         assert_unclaimed_edit_sibling(&pool, &ledger).await
+    })
+}
+
+#[test]
+fn compact_recovery_refuses_a_marked_session_past_the_revival_horizon() -> Result<()> {
+    with_session("expired", async |pool| {
+        let before = seed_aged_compact_session(&pool, 25).await?;
+        let context = before["session"]["terminal_context"]
+            .as_object()
+            .expect("fixture terminal context");
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+
+        let result = rows
+            .recover_compact_in_scope(SESSION, SCOPE, TARGET.source, context)
+            .await?;
+
+        assert!(
+            matches!(result, CompactRecovery::Changed),
+            "stale compact recovery must refuse activation"
+        );
+        assert_eq!(snapshot(&pool).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn compact_recovery_revives_a_marked_session_within_the_revival_horizon() -> Result<()> {
+    with_session("expired", async |pool| {
+        let before = seed_aged_compact_session(&pool, 23).await?;
+        let context = before["session"]["terminal_context"]
+            .as_object()
+            .expect("fixture terminal context");
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+
+        let selected = rows
+            .compact_preparation_row(MACHINE, PROJECT, TARGET.source, context)
+            .await?;
+        assert!(matches!(selected, CompactSelection::Candidate(row) if row.id == SESSION));
+        let result = rows
+            .recover_compact_in_scope(SESSION, SCOPE, TARGET.source, context)
+            .await?;
+        assert!(matches!(result, CompactRecovery::Recovered(external) if external == EXTERNAL));
+        let after = snapshot(&pool).await?;
+        assert_eq!(after["session"]["status"], "active");
+        assert_eq!(after["variables"], before["variables"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn compact_preparation_misses_a_marked_session_past_the_revival_horizon() -> Result<()> {
+    with_session("expired", async |pool| {
+        let before = seed_aged_compact_session(&pool, 25).await?;
+        let context = before["session"]["terminal_context"]
+            .as_object()
+            .expect("fixture terminal context");
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+
+        let selected = rows
+            .compact_preparation_row(MACHINE, PROJECT, TARGET.source, context)
+            .await?;
+
+        assert!(
+            matches!(selected, CompactSelection::Miss),
+            "stale compact preparation must miss the marked row"
+        );
+        assert_eq!(snapshot(&pool).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn canonical_compact_refresh_refuses_a_marked_session_past_the_revival_horizon() -> Result<()> {
+    with_session("expired", async |pool| {
+        let before = seed_aged_compact_session(&pool, 25).await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+
+        let result = rows
+            .refresh_compact_start(start_target(TARGET), None)
+            .await?;
+
+        assert!(
+            matches!(result, CompactRefresh::Unreconciled),
+            "stale canonical compact refresh must refuse activation"
+        );
+        assert_eq!(snapshot(&pool).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn canonical_compact_refresh_revives_a_marked_session_within_the_revival_horizon() -> Result<()> {
+    with_session("expired", async |pool| {
+        let before = seed_aged_compact_session(&pool, 23).await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&pool, &status, None, MACHINE);
+
+        let result = rows
+            .refresh_compact_start(start_target(TARGET), None)
+            .await?;
+
+        assert!(matches!(result, CompactRefresh::Activated(row) if row.id == SESSION));
+        let after = snapshot(&pool).await?;
+        assert_eq!(after["session"]["status"], "active");
+        let mut expected = before["variables"].clone();
+        expected
+            .as_object_mut()
+            .expect("fixture session variables")
+            .remove("handoff_source");
+        assert_eq!(after["variables"], expected);
+        Ok(())
     })
 }
 

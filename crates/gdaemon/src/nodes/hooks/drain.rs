@@ -7,7 +7,7 @@ use super::{
     },
     receipts,
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::hook_spool::DrainClaim;
 use crate::{
     heartbeat::HeartbeatHost,
@@ -30,7 +30,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::{
     fs::{File, OpenOptions},
     os::fd::AsRawFd,
@@ -101,11 +101,14 @@ pub async fn prune(ledger: &Ledger) -> Result<()> {
 }
 
 pub fn register_jobs(host: &mut HeartbeatHost, node: Arc<NodeServices>) -> Result<()> {
-    let drain_node = node.clone();
-    host.register("node-hook-drain", Duration::from_secs(60), move || {
-        let node = drain_node.clone();
-        async move { drain_once(&node, &node.hook_ledger).await }
-    })?;
+    #[cfg(unix)]
+    {
+        let drain_node = node.clone();
+        host.register("node-hook-drain", Duration::from_secs(60), move || {
+            let node = drain_node.clone();
+            async move { drain_once(&node, &node.hook_ledger).await }
+        })?;
+    }
     host.register("node-hook-prune", Duration::from_secs(3600), move || {
         let ledger = node.hook_ledger.clone();
         async move { prune(&ledger).await }
@@ -189,7 +192,7 @@ async fn release_claim(
     identity: &SpoolIdentity,
 ) -> Result<()> {
     let expected = ledger.marker(id).await?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     tests::at_boundary(&ledger.inbox.join(format!("{id}.json")), "release");
     let (path, identity) = (path.to_owned(), identity.clone());
     ledger
@@ -224,7 +227,7 @@ async fn apply(
         Disposition::Requeued => {
             let expected = ledger.marker(id).await?;
             if unlink(path, identity).await? {
-                #[cfg(test)]
+                #[cfg(all(test, unix))]
                 tests::at_boundary(path, "forget");
                 let path = path.to_owned();
                 ledger
@@ -310,7 +313,7 @@ async fn replay(
 
 /// The shared spool mechanics call this at each I/O boundary a test races.
 fn boundary(_path: &Path, _boundary: &'static str) {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     tests::at_boundary(_path, _boundary);
 }
 
@@ -324,6 +327,6 @@ async fn quarantine(path: &Path, reason: &'static str, identity: &SpoolIdentity)
         .map(|_| ())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "drain/tests.rs"]
 mod tests;

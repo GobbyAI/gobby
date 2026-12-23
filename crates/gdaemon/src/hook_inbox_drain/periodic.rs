@@ -1,4 +1,4 @@
-//! The worker-backed native inbox row. Drain and prune share the recovery drain's ownership.
+//! Worker-backed native inbox maintenance on the recovery drain's spool.
 
 use std::cell::Cell;
 use std::future::Future;
@@ -12,6 +12,8 @@ use gobby_core::periodic::{
 };
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::write_fence::WriteFence;
+use gobby_ingress::inbox::retention::QUARANTINE_PRUNE_MAX_ENTRIES;
+use gobby_ingress::maintenance::prune_quarantine;
 use rand::Rng;
 use time::OffsetDateTime;
 use tokio::time::Instant;
@@ -21,6 +23,7 @@ use super::{Core, HubInboxDrain, ordinary, prepare_drain};
 
 pub(crate) const DRAIN: &str = "hook-inbox-drain";
 pub(crate) const PRUNE: &str = "hook-inbox-prune";
+pub(crate) const QUARANTINE: &str = "hook-quarantine-retention";
 const FRESH_SECONDS: f64 = 120.0;
 const MARKER_RETENTION_SECONDS: f64 = 86_400.0;
 const PRUNE_LIMIT: usize = 100_000;
@@ -59,6 +62,7 @@ impl PeriodicState {
 enum Step {
     Drain,
     Prune,
+    Quarantine,
 }
 
 pub(crate) fn drain(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
@@ -69,7 +73,12 @@ pub(crate) fn prune(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeSte
     build(context, Step::Prune)
 }
 
+pub(crate) fn quarantine(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    build(context, Step::Quarantine)
+}
+
 fn build(context: &NativeContext<'_>, step: Step) -> io::Result<Arc<dyn NativeStep>> {
+    crate::hook_spool::require_drain_provider()?;
     let fence = context
         .fence
         .ok_or_else(|| io::Error::other("hook inbox requires a lease fence"))?;
@@ -189,6 +198,7 @@ impl Core {
                     .await
                 }
                 Step::Prune => core.prune_periodic(attempt).await,
+                Step::Quarantine => core.prune_quarantine_periodic(attempt).await,
             }
         })?;
         done.await.map_err(super::barrier::ended)?
@@ -228,6 +238,33 @@ impl Core {
             let _lock = lock;
             core.check_periodic(Some(&attempt)).map_err(ordinary)?;
             gobby_ingress::maintenance::prune_inbox_temps(&inbox, attempt.anchor, PRUNE_LIMIT);
+            Ok(())
+        })
+        .await
+        .map_err(ordinary)?
+    }
+
+    async fn prune_quarantine_periodic(
+        self: &Arc<Self>,
+        attempt: PeriodicAttempt,
+    ) -> Result<(), HookError> {
+        attempt.preflight(&self.pool).await?;
+        let quarantine = self.inbox.join("quarantine");
+        let core = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            core.check_periodic(Some(&attempt)).map_err(ordinary)?;
+            let result =
+                prune_quarantine(&quarantine, attempt.anchor, QUARANTINE_PRUNE_MAX_ENTRIES);
+            if result.deleted > 0 {
+                tracing::info!(
+                    target: "gobby.hooks",
+                    event = "hook_quarantine_pruned",
+                    examined = result.examined,
+                    deleted = result.deleted,
+                    backlog_remaining = result.truncated,
+                    "Pruned expired hook quarantine files"
+                );
+            }
             Ok(())
         })
         .await

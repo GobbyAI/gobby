@@ -45,17 +45,83 @@ impl NativeInteractions {
         Self { store, frames }
     }
 
-    async fn create(&self, request: NewInteraction<'_>) -> anyhow::Result<Held> {
-        self.store
-            .create(request)
-            .await
-            .map_err(|_| anyhow!("pending interaction could not be stored"))
+    async fn create(
+        &self,
+        request: NewInteraction<'_>,
+        admitted: Option<(
+            &super::IngressAuthority,
+            tokio::time::Instant,
+            std::time::Duration,
+        )>,
+    ) -> anyhow::Result<Held> {
+        match admitted {
+            Some((proof, deadline, write_timeout)) => {
+                self.store
+                    .create_admitted(request, proof.clone(), deadline, write_timeout)
+                    .await
+            }
+            None => self.store.create(request).await,
+        }
+        .map_err(|_| anyhow!("pending interaction could not be stored"))
+    }
+
+    pub(super) async fn resolve_with(
+        &self,
+        session: Uuid,
+        source: &str,
+        interaction: Interaction<'_>,
+        admitted: Option<(
+            &super::IngressAuthority,
+            tokio::time::Instant,
+            std::time::Duration,
+        )>,
+    ) -> anyhow::Result<Value> {
+        let held = match interaction {
+            Interaction::Tool { name, arguments } => {
+                let payload = json!({"tool_name": name, "arguments": arguments});
+                let held = self
+                    .create(
+                        NewInteraction {
+                            session_id: session,
+                            kind: "tool",
+                            provider: source,
+                            tool_name: Some(name),
+                            payload: &payload,
+                            timeout_seconds: TIMEOUT_SECONDS,
+                        },
+                        admitted,
+                    )
+                    .await?;
+                let frame = pending_tool_frame(session, held.id(), name, arguments);
+                self.frames.publish(session, &frame);
+                held
+            }
+            Interaction::Question { question } => {
+                let payload = json!({"question": question});
+                self.create(
+                    NewInteraction {
+                        session_id: session,
+                        kind: "ask_user",
+                        provider: source,
+                        tool_name: None,
+                        payload: &payload,
+                        timeout_seconds: TIMEOUT_SECONDS,
+                    },
+                    admitted,
+                )
+                .await?
+            }
+        };
+        Ok(held.wait().await)
     }
 }
 
 impl Interactions for NativeInteractions {
     fn pending_count(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<usize>> {
         Box::pin(async move {
+            if !self.store.available() {
+                return Err(super::HoldAuthorityUnavailable.into());
+            }
             let count = self
                 .store
                 .count_pending(session)
@@ -70,39 +136,22 @@ impl Interactions for NativeInteractions {
         session: Uuid,
         source: &'a str,
         interaction: Interaction<'a>,
+        authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+        deadline: tokio::time::Instant,
+        write_timeout: std::time::Duration,
     ) -> BoxFut<'a, anyhow::Result<Value>> {
         Box::pin(async move {
-            let held = match interaction {
-                Interaction::Tool { name, arguments } => {
-                    let payload = json!({"tool_name": name, "arguments": arguments});
-                    let held = self
-                        .create(NewInteraction {
-                            session_id: session,
-                            kind: "tool",
-                            provider: source,
-                            tool_name: Some(name),
-                            payload: &payload,
-                            timeout_seconds: TIMEOUT_SECONDS,
-                        })
-                        .await?;
-                    let frame = pending_tool_frame(session, held.id(), name, arguments);
-                    self.frames.publish(session, &frame);
-                    held
-                }
-                Interaction::Question { question } => {
-                    let payload = json!({"question": question});
-                    self.create(NewInteraction {
-                        session_id: session,
-                        kind: "ask_user",
-                        provider: source,
-                        tool_name: None,
-                        payload: &payload,
-                        timeout_seconds: TIMEOUT_SECONDS,
-                    })
-                    .await?
-                }
-            };
-            Ok(held.wait().await)
+            let proof = authority
+                .and_then(|authority| authority.proof::<super::IngressAuthority>())
+                .ok_or(super::HoldAuthorityUnavailable)?;
+            self.resolve_with(
+                session,
+                source,
+                interaction,
+                Some((proof, deadline, write_timeout)),
+            )
+            .await
+            .map_err(|_| super::HoldAuthorityUnavailable.into())
         })
     }
 
@@ -144,14 +193,36 @@ pub async fn bind(
     turns: Arc<dyn TurnReducer>,
     extensions: &mut Extensions,
 ) -> Result<Option<Bound>, StartupExpiryFailed> {
+    bind_within(
+        pool,
+        connections,
+        lookup,
+        turns,
+        extensions,
+        super::store::DEFAULT_WRITE_TIMEOUT,
+    )
+    .await
+}
+
+pub(super) async fn bind_within(
+    pool: Arc<Pool>,
+    connections: Arc<dyn ConnectionFrames>,
+    lookup: Option<Arc<dyn ConversationLookup>>,
+    turns: Arc<dyn TurnReducer>,
+    extensions: &mut Extensions,
+    write_timeout: std::time::Duration,
+) -> Result<Option<Bound>, StartupExpiryFailed> {
     let Some(lookup) = lookup else {
         return Ok(None);
     };
     let store = PendingInteractionStore::new(pool, turns);
-    let expired = store.expire_all_pending().await.map_err(|_| {
-        tracing::warn!("pending interactions could not be expired at startup");
-        StartupExpiryFailed
-    })?;
+    let expired = store
+        .expire_all_pending_within(write_timeout)
+        .await
+        .map_err(|_| {
+            tracing::warn!("pending interactions could not be expired at startup");
+            StartupExpiryFailed
+        })?;
     extensions.insert_shared(Arc::clone(&store));
     let frames = PendingToolFrames::new(connections, Some(lookup));
     Ok(Some(Bound {
