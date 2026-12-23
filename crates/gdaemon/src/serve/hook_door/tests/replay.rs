@@ -242,26 +242,34 @@ exit 1
             let drain = door.inbox_drain().context("Native inbox drain")?;
             let spool = fixture.spool(&worktree_create(&repository))?;
             let ledger = Ledger::new(fixture.inbox.clone());
-            let pool = Arc::clone(&fixture.pool);
-            let update = tokio::spawn(async move {
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    ready
-                        .async_io(Interest::READABLE, |mut pipe| pipe.read_exact(&mut [0]))
-                        .await?;
-                    assert!(ledger.is_active(ENVELOPE, None).await?);
-                    move_session(&pool, OTHER_PROJECT).await?;
-                    fs::write(repository.join(".git/replay-update-done"), "")?;
-                    Ok::<(), anyhow::Error>(())
-                })
-                .await
-                .context("the live session update completed while Git was running")?
-            });
-            let first = drain
-                .drain_once(HORIZON)
-                .await
-                .expect("first Native drain pass");
+            // Git runs on a blocking worker, so this task polls the byte while the drain
+            // waits. The 3 s window starts only once the hook has written its byte, and
+            // `ready` stays open until the drain returns.
+            let first = drain.drain_once(HORIZON);
+            tokio::pin!(first);
+            let byte = ready.async_io(Interest::READABLE, |mut pipe| pipe.read_exact(&mut [0]));
+            tokio::pin!(byte);
+            let first = tokio::select! {
+                biased;
+                read = &mut byte => {
+                    read.context("read the post-checkout start signal")?;
+                    let update = tokio::time::timeout(Duration::from_secs(3), async {
+                        assert!(ledger.is_active(ENVELOPE, None).await?);
+                        move_session(&fixture.pool, OTHER_PROJECT).await?;
+                        fs::write(repository.join(".git/replay-update-done"), "")?;
+                        Ok::<(), anyhow::Error>(())
+                    });
+                    let (first, update) = tokio::join!(&mut first, update);
+                    update.context("the live session update completed while Git was running")??;
+                    first
+                }
+                early = &mut first => anyhow::bail!(
+                    "drain finished before the test observed the hook byte: {:?}",
+                    early.map(|fields| fields.replayed)
+                ),
+            };
+            let first = first.map_err(|err| anyhow::anyhow!("first Native drain pass: {err:?}"))?;
             assert_eq!(first.replayed, 0);
-            update.await??;
             let ledger = Ledger::new(fixture.inbox.clone());
             assert!(spool.exists());
             assert!(!ledger.is_active(ENVELOPE, None).await?);
