@@ -21,6 +21,7 @@ mod auth;
 mod census;
 mod cron_gate;
 mod listener;
+mod native_drain;
 mod native_ws;
 mod serving;
 mod wakes;

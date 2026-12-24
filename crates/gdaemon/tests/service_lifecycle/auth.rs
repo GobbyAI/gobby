@@ -404,7 +404,7 @@ struct RustLeg {
 
 /// A dedicated fixture connection owns the row lock. Dropping it closes the transaction on
 /// any early return, including a panic before the observed wait can be released explicitly.
-struct DrainLatch {
+pub(super) struct DrainLatch {
     locker: postgres::Client,
     witness: postgres::Client,
     locker_pid: i32,
@@ -412,12 +412,41 @@ struct DrainLatch {
 }
 
 impl DrainLatch {
-    fn seed(context: &SeedContext<'_>) -> Result<Self, String> {
+    pub(super) fn seed(context: &SeedContext<'_>) -> Result<Self, String> {
+        Self::arm(
+            context.python,
+            context.home,
+            context.database_url,
+            context.project_dir,
+        )
+    }
+
+    /// Arms the latch against a running daemon. The envelope's stamp is now, so only a
+    /// generation that binds after this call counts it as pre-bind residue.
+    pub(super) fn after_start(daemon: &FullDaemon) -> Self {
+        let home = home_of(daemon);
+        let database_url = std::fs::read_to_string(home.join(super::DATABASE_URL_FILE))
+            .expect("read the fixture's database URL");
+        Self::arm(
+            &checkout_python(),
+            &home,
+            database_url.trim(),
+            &daemon.home().join("project"),
+        )
+        .expect("arm the fixture drain latch")
+    }
+
+    fn arm(
+        python: &Path,
+        home: &Path,
+        database_url: &str,
+        project_dir: &Path,
+    ) -> Result<Self, String> {
         let external = uuid::Uuid::new_v4().to_string();
-        let seeded = run_wake_seed(context.python, context.home, &["session", &external])?;
+        let seeded = run_wake_seed(python, home, &["session", &external])?;
         let session = text(&seeded, "session_id");
         let connect = || {
-            gobby_core::postgres::connect_readwrite_without_grant(context.database_url)
+            gobby_core::postgres::connect_readwrite_without_grant(database_url)
                 .map_err(|_| "connect to the isolated fixture database".to_owned())
         };
         let mut locker = connect()?;
@@ -436,12 +465,12 @@ impl DrainLatch {
             )
             .map_err(|_| "lock the fixture's session row".to_owned())?;
         let id = envelope_id(now_ms());
-        let mut envelope = notification(context.home);
+        let mut envelope = notification(home);
         envelope["enqueued_at"] = json!(chrono::Utc::now().to_rfc3339());
         envelope["input_data"]["session_id"] = json!(external);
-        envelope["input_data"]["cwd"] = json!(context.project_dir);
+        envelope["input_data"]["cwd"] = json!(project_dir);
         envelope["headers"]["X-Gobby-Session-Id"] = json!(session);
-        enqueue(context.home, &id, &envelope);
+        enqueue(home, &id, &envelope);
         Ok(Self {
             locker,
             witness,
@@ -450,7 +479,8 @@ impl DrainLatch {
         })
     }
 
-    fn wait_and_release(mut self, daemon: &FullDaemon) -> String {
+    /// Whether a drain waited on the latched row while the latch's hook was still spooled.
+    pub(super) fn parked(&mut self, daemon: &FullDaemon) -> bool {
         let waited = wait_until(WAIT, || {
             self.witness
                 .query_one(
@@ -463,17 +493,27 @@ impl DrainLatch {
         let spooled = home_of(daemon)
             .join("hooks/inbox")
             .join(format!("{}.json", self.id));
-        let was_spooled = spooled.exists();
+        waited && spooled.exists()
+    }
+
+    /// Ends the lock transaction; the latched drain goes on.
+    pub(super) fn release(mut self) {
         self.locker
             .batch_execute("ROLLBACK")
             .expect("release the fixture row");
+    }
+
+    fn wait_and_release(mut self, daemon: &FullDaemon) -> String {
+        let parked = self.parked(daemon);
+        let id = self.id.clone();
+        self.release();
         let state = admission_state(daemon);
         assert!(
-            waited && was_spooled,
+            parked,
             "the Native barrier waited on the spooled hook's row"
         );
         assert_eq!(state.as_deref(), Some("pending"));
-        self.id
+        id
     }
 }
 
