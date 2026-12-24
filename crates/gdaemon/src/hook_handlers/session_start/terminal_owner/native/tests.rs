@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -702,11 +704,11 @@ fn a_committed_rebind_announces_the_cleared_pane_once() -> anyhow::Result<()> {
             })
             .await?;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            announced.try_recv().is_err(),
-            "only the committed clear is announced, once"
-        );
+        drop(store);
+        let next = tokio::time::timeout(Duration::from_secs(5), announced.recv())
+            .await
+            .expect("the announcement channel closes after dropping the store");
+        assert_eq!(next, None, "only the committed clear is announced, once");
         Ok(())
     })
 }
