@@ -25,10 +25,20 @@ impl NativeAfter for GatewayPolicy {
                 .and_then(|id| Uuid::parse_str(id).ok())
                 .ok_or(NativeAfterFailure::Authority)?;
             let row = self.after_row(session, deadline).await?;
-            if row.project_id != project
-                || !scope
-                    .authority()
-                    .binds(row.id, row.project_id, row.machine_id)
+            if row.project_id != project {
+                return Err(NativeAfterFailure::Authority);
+            }
+            let authority = scope.authority();
+            let stored = (row.id, row.project_id, row.machine_id);
+            // After a `/clear` the pane's token still names its predecessor; the run's
+            // recorded successor is the session it now speaks for.
+            if !authority.binds(row.id, row.project_id, row.machine_id)
+                && !timeout_at(
+                    deadline,
+                    authority.binds_run_successor(&self.pool, stored, project),
+                )
+                .await
+                .map_err(|_| NativeAfterFailure::Deadline)?
             {
                 return Err(NativeAfterFailure::Authority);
             }
