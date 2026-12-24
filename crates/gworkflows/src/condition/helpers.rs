@@ -495,16 +495,19 @@ pub(crate) fn call_checkout_write_paths_match<B: NodeCheckoutBackend>(
         .filter(|root| root.is_absolute())
     {
         Some(root) => Some(root),
-        None if pattern_text.starts_with("./") => {
-            let project = project_id.ok_or(HelperError::Exception)?;
-            Some(
+        // An admitted project anchors `./` at its own checkout. A projectless delivery leaves
+        // `project_path` unset, so `./` anchors at `current_project_root` over the delivery cwd
+        // and no root is a non-match, as Python's is (condition_helpers_paths.py:86-90,
+        // _path_scope.py:125-139).
+        None => match project_id {
+            Some(project) if pattern_text.starts_with("./") => Some(
                 reads
                     .admitted_project_root(project)
                     .map_err(Fault::from)?
                     .ok_or(HelperError::Exception)?,
-            )
-        }
-        None => None,
+            ),
+            _ => None,
+        },
     };
     for (key, value) in [
         ("cwd", reads.delivery_cwd()),

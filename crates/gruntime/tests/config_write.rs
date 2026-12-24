@@ -530,6 +530,30 @@ async fn no_op_at_max_revision_succeeds() -> Result<()> {
     .await
 }
 
+/// A stored value outside its key's caps never refuses the patch that repairs it (#27173 F3b).
+#[tokio::test]
+async fn a_valid_write_repairs_a_stored_value_outside_its_caps() -> Result<()> {
+    database_case(async |db| {
+        let key = "codex_hook_observations.pending_record_retries";
+        let hub = Hub::at_revision(db, 1).await?;
+        hub.seed(key, "6").await?;
+
+        let written = hub.user(&patch(&[(key, "3")], &[])?, 1).await?;
+
+        assert_eq!(written.revision, 2);
+        assert_eq!(written.changed, strings(&[key]));
+        let stored: Vec<(String, String)> = hub
+            .rows()
+            .await?
+            .into_iter()
+            .map(|row| (row.0, row.1))
+            .collect();
+        assert_eq!(stored, [(key.to_owned(), "3".to_owned())]);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn exhausted_only_on_a_change_at_max() -> Result<()> {
     database_case(async |db| {

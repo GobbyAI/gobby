@@ -216,6 +216,56 @@ async fn a_bound_turn_end_without_stop_analysis_fails_closed() {
     );
 }
 
+// --- F6: wait facts on a turn end ------------------------------------------------------
+
+const WAIT_GATE: &str = "not has_durable_stop_wait() or _has_active_agent_wait \
+     or _has_active_coordination_wait or _active_coordination_wait_count";
+
+/// A turn end with no session reads Python's four wait defaults (core.py:351-354, :396-399):
+/// the synthetic gate evaluates without error, so its negated wait helper blocks on the
+/// default False rather than failing closed on an unknown.
+#[tokio::test]
+async fn an_unbound_turn_end_reads_the_wait_defaults() {
+    for kind in [HookEventType::Stop, HookEventType::AfterAgent] {
+        let (outcome, log) = logged_delivery(
+            turn_end(kind, None),
+            vec![rule("fixture-wait", "turn_end", WAIT_GATE, REASON)],
+        )
+        .await;
+        assert!(
+            blocked_with_reason(&outcome),
+            "{kind:?}: {:?}",
+            outcome.response.reason
+        );
+        assert!(
+            !log.contains("rule condition failed"),
+            "{kind:?} without a session binds the wait defaults: {log}"
+        );
+    }
+}
+
+/// A bound turn end with no lent host keeps the wait facts unknown, so a block rule that reads
+/// them fails closed.
+#[tokio::test]
+async fn a_bound_turn_end_without_the_wait_host_fails_closed() {
+    let (outcome, log) = logged_delivery(
+        turn_end(HookEventType::Stop, Some(SESSION)),
+        vec![rule(
+            "fixture-wait",
+            "turn_end",
+            "has_durable_stop_wait()",
+            REASON,
+        )],
+    )
+    .await;
+    assert!(
+        blocked_with_reason(&outcome),
+        "{:?}",
+        outcome.response.reason
+    );
+    assert!(log.contains("rule condition failed"), "{log}");
+}
+
 // --- E4: source ------------------------------------------------------------------------
 
 #[tokio::test]
@@ -309,6 +359,16 @@ impl CapturedLog {
 }
 
 async fn logged(rules: Vec<StoredRule>) -> (DriverOutcome, String) {
+    let delivery = Delivery::tool(
+        SessionSource::Claude,
+        json!({"tool_name": "fixture-tool", "tool_input": {"command": INPUT_SENTINEL}}),
+        json!({"fixture_variable": VARIABLE_SENTINEL}),
+    );
+    logged_delivery(delivery, rules).await
+}
+
+/// One delivery under a captured subscriber, with the log text it wrote.
+async fn logged_delivery(delivery: Delivery, rules: Vec<StoredRule>) -> (DriverOutcome, String) {
     let log = CapturedLog::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -318,13 +378,7 @@ async fn logged(rules: Vec<StoredRule>) -> (DriverOutcome, String) {
         .with_writer(move || writer.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    let outcome = Delivery::tool(
-        SessionSource::Claude,
-        json!({"tool_name": "fixture-tool", "tool_input": {"command": INPUT_SENTINEL}}),
-        json!({"fixture_variable": VARIABLE_SENTINEL}),
-    )
-    .deliver(rules)
-    .await;
+    let outcome = delivery.deliver(rules).await;
     (outcome, log.text())
 }
 

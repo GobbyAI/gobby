@@ -1,14 +1,23 @@
 //! Every bundled rule, delivered alone through the native driver on each hook event its
 //! trigger maps to, evaluates without a condition or template error in every context a seat
 //! reaches (#27173 criterion P3). The walk is generic (AGENTS.md rule 16): each rule's YAML is
-//! read from the embedded catalog, forced enabled and mandatory, and stripped of `agent_scope`
-//! and `audience`, so every rule runs whichever seat it targets. Triggers that no hook event
-//! delivers (task close, task land, config patch authorization) go through other evaluators.
+//! read from the embedded catalog and built into its stored row by the installer's own chain,
+//! then forced mandatory and stripped of `agent_scope` and `audience`, so every rule runs
+//! whichever seat it targets. Triggers that no hook event delivers (task close, task land,
+//! config patch authorization) go through other evaluators.
 //!
 //! The pass names a failed condition or template in its log: target `gobby.workflows.rules`,
 //! message `rule condition failed` or `rule template failed`, fields `rule=` and `kind=`. It
-//! traces `rule evaluated` when a selected rule's condition is about to run. A synthetic
-//! control rule proves the contract before the walk is trusted.
+//! traces `rule evaluated` when a selected rule's condition is about to run. A row the rule
+//! cache refuses is warned on the same target as `rule <name>: <detail>`, and the walk counts
+//! that as an error. A synthetic control rule proves the contract before the walk is trusted.
+//!
+//! Two exemptions exist, both only for a bound turn end delivered without its host, where
+//! native keeps the conservative unknown, and each exempt delivery must still block. G1: a rule
+//! whose `when` names a found-work fact may log a `kind=Binding` error. F6: a rule whose `when`
+//! names a wait fact or helper may log a `kind=Binding` or `kind=Helper` condition error, plus
+//! that same delivery's template error, raised when the fail-closed reason renders over the
+//! unbound name. Neither exemption lowers the evaluated count or hides a rule never evaluated.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -16,6 +25,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use gobby_assets::BUNDLED;
+use gobby_templates::rule_digest::resolve_sync_placeholders;
+use gobby_templates::rule_normalization::{
+    normalize_rule_yaml_entry, prepare_rule_definition_for_persist,
+};
 use gobby_workflows::condition::helpers::paths::PathHost;
 use gobby_workflows::definitions::StoredRule;
 use gobby_workflows::engine::driver::{DriverInput, PassProject, StopAnalysisHost};
@@ -28,7 +41,11 @@ use uuid::Uuid;
 use crate::driver_cases::{Admission, Probe, event, input, note_row, subject};
 use crate::lifecycle_rewrite::{Seams, subject as lifecycle};
 use crate::ownership_release::fixture_fact_reads;
+use crate::stored_seat::StoredSeat;
 
+/// The fixture `workspaces_root()`, lent with a session reader so the workspace helpers
+/// answer (rule pass dispatch, engine/pass.rs:771-775).
+const WORKSPACES: &str = "/fixture/home/.gobby/agents_workspaces";
 const SESSION: Uuid = Uuid::from_u128(0x0c0_2717_0003);
 const LOG_TARGET: &str = "gobby.workflows.rules";
 const FAILED: [&str; 2] = ["rule condition failed", "rule template failed"];
@@ -41,6 +58,14 @@ const FOUND_WORK_FACTS: [&str; 6] = [
     "terminal_validation_failure_commands",
     "unclaimed_found_work",
     "unclaimed_found_work_tasks",
+];
+/// The wait facts and helpers a bound turn end leaves unknown without its host (core.py:351-399).
+/// Each underscored fact name contains its helper's name.
+const WAIT_NAMES: [&str; 4] = [
+    "has_active_agent_wait",
+    "has_active_coordination_wait",
+    "has_durable_stop_wait",
+    "_active_coordination_wait_count",
 ];
 /// The non-shell tools the walk's payloads name.
 const PAYLOAD_TOOLS: [&str; 3] = ["Write", "Read", "Edit"];
@@ -159,6 +184,8 @@ struct Bundled {
     trigger: String,
     /// Its `when` text names a found-work fact (G1).
     names_found_work: bool,
+    /// Its `when` text names a wait fact or helper (F6).
+    names_wait: bool,
     /// It declares a block effect, so a fail-closed condition must still block.
     blocks: bool,
     /// Why no walk payload can reach any of its effects, if none can.
@@ -229,6 +256,33 @@ fn unreached(trigger: &str, effects: &[Map<String, Value>]) -> Option<&'static s
     }
 }
 
+/// A rule's stored body and priority, built as the installer builds them (`prepare_for_sync`,
+/// gtpl sync/rules.rs:376-412): the row-column keys (description, enabled, priority, tags)
+/// leave the body, a singular `effect` becomes `effects`, and sync placeholders resolve.
+fn installed(
+    label: &str,
+    name: &str,
+    entry: &Map<String, Value>,
+    defaults: &Map<String, Value>,
+) -> (Map<String, Value>, i32) {
+    let normalized = normalize_rule_yaml_entry(entry, defaults)
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+    let priority = normalized
+        .metadata
+        .get("priority")
+        .and_then(Value::as_i64)
+        .map_or(100, |priority| {
+            i32::try_from(priority).unwrap_or_else(|error| panic!("{label}: {error}"))
+        });
+    let resolved = resolve_sync_placeholders(&Value::Object(normalized.body).to_string())
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+    let body: Map<String, Value> =
+        serde_json::from_str(&resolved).unwrap_or_else(|error| panic!("{label}: {error}"));
+    let body = prepare_rule_definition_for_persist(name, body)
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+    (body, priority)
+}
+
 /// Every bundled rule, read from the embedded catalog.
 fn bundled_rules() -> Vec<Bundled> {
     let mut rules = Vec::new();
@@ -243,9 +297,16 @@ fn bundled_rules() -> Vec<Bundled> {
         let Some(entries) = doc.get("rules").and_then(Value::as_object) else {
             continue;
         };
+        let defaults: Map<String, Value> = doc
+            .get("group")
+            .filter(|group| group.is_string())
+            .map(|group| ("group".to_owned(), group.clone()))
+            .into_iter()
+            .collect();
         for (key, body) in entries {
-            let mut definition = body.as_object().cloned().unwrap_or_default();
-            definition.insert("enabled".into(), json!(true));
+            let label = format!("{path}:{key}");
+            let entry = body.as_object().cloned().unwrap_or_default();
+            let (mut definition, priority) = installed(&label, key, &entry, &defaults);
             definition.insert("mandatory".into(), json!(true));
             definition.remove("agent_scope");
             definition.remove("audience");
@@ -260,8 +321,9 @@ fn bundled_rules() -> Vec<Bundled> {
                 .unwrap_or_default();
             let effects = effects(&definition);
             rules.push(Bundled {
-                label: format!("{path}:{key}"),
+                label,
                 names_found_work: FOUND_WORK_FACTS.iter().any(|fact| when.contains(fact)),
+                names_wait: WAIT_NAMES.iter().any(|name| when.contains(name)),
                 blocks: effects
                     .iter()
                     .any(|effect| effect.get("type").and_then(Value::as_str) == Some("block")),
@@ -269,6 +331,7 @@ fn bundled_rules() -> Vec<Bundled> {
                 trigger,
                 row: StoredRule {
                     name: key.clone(),
+                    priority,
                     definition: Some(Value::Object(definition)),
                     ..note_row()
                 },
@@ -282,6 +345,7 @@ fn path_host() -> PathHost {
     PathHost {
         resolved_home: PathBuf::from("/fixture/home"),
         temp_roots: vec![PathBuf::from("/fixture/scratch")],
+        workspaces_root: Some(PathBuf::from(WORKSPACES)),
         ..PathHost::default()
     }
 }
@@ -301,6 +365,18 @@ async fn deliver(
     data: &Value,
     context: Context,
 ) -> Delivery {
+    deliver_with(rule, kind, data, context, &context.variables()).await
+}
+
+/// Deliver one rule alone over the given session variables. The session reader is the
+/// stored-seat fixture, lent through `DriverInput::session_queries` (engine/driver.rs:63-65).
+async fn deliver_with(
+    rule: StoredRule,
+    kind: HookEventType,
+    data: &Value,
+    context: Context,
+    variables: &Value,
+) -> Delivery {
     let log = CapturedLog::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -312,25 +388,29 @@ async fn deliver(
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let probe = Arc::new(Probe::default());
-    if let Some(variables) = context.variables().as_object() {
+    if let Some(variables) = variables.as_object() {
         probe
             .persisted
             .lock()
             .expect("fixture variables")
             .extend(variables.clone());
     }
+    // The rule cache warns a refused row as `rule <name>: <detail>` (engine/compiled.rs:327).
+    let refused = format!("rule {}: ", rule.name);
     let driver = subject(vec![rule], probe, Arc::new(lifecycle(Seams::default())));
     let mut hook = event(SessionSource::Claude);
     hook.event_type = kind;
     hook.data = data.as_object().cloned().unwrap_or_default();
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut admission = Admission::default();
+    let mut seat = StoredSeat::operator();
     let input = DriverInput {
         project: PassProject::GlobalOnly,
+        session_queries: Some(&mut seat),
         ..input(&mut hook, context.session(), &classes, &mut admission)
     };
     let reads = fixture_fact_reads(None, false);
-    let stop = context.lends_stop_analysis().then(|| StopAnalysisHost {
+    let stop = context.lends_stop_analysis().then_some(StopAnalysisHost {
         reads: &reads,
         project_path: None,
         execution_home: None,
@@ -341,7 +421,9 @@ async fn deliver(
     let lines = log.lines();
     let mut failures: Vec<String> = lines
         .iter()
-        .filter(|line| FAILED.iter().any(|message| line.contains(message)))
+        .filter(|line| {
+            line.contains(&refused) || FAILED.iter().any(|message| line.contains(message))
+        })
         .cloned()
         .collect();
     let blocked = match &result {
@@ -392,6 +474,79 @@ async fn a_failing_control_rule_reports_through_the_log_contract() {
     );
 }
 
+/// The lent workspace reader still refuses: a synthetic write-scope rule, delivered as the walk
+/// delivers, allows a write into the seat's own folder and blocks one into another session's
+/// folder under the same root, each with no condition error.
+#[tokio::test]
+async fn the_lent_workspace_reader_refuses_a_write_outside_the_seat_folder() {
+    let own = format!("{WORKSPACES}/fixture-project/fixture-definition/session-own");
+    let variables = json!({"is_spawned_agent": true, "_agent_workspace_dir": own});
+    let scope = StoredRule {
+        name: "fixture-workspace-scope".into(),
+        definition: Some(json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "when": "agent_workspace_write_violation(event.data, tool_input, variables, None)",
+            "effects": [{"type": "block", "reason": "Fixture workspace scope"}],
+        })),
+        ..note_row()
+    };
+    let write = |path: String| json!({"tool_name": "Write", "tool_input": {"file_path": path, "content": "fixture"}});
+    let inside = write(format!("{own}/note.md"));
+    let outside = write(format!(
+        "{WORKSPACES}/fixture-project/fixture-definition/session-other/note.md"
+    ));
+    for (data, refused) in [(inside, false), (outside, true)] {
+        let delivery = deliver_with(
+            scope.clone(),
+            HookEventType::BeforeTool,
+            &data,
+            Context::Spawned,
+            &variables,
+        )
+        .await;
+        assert!(delivery.evaluated, "the workspace rule was not evaluated");
+        assert!(
+            delivery.failures.is_empty(),
+            "workspace rule failures: {:?}",
+            delivery.failures
+        );
+        assert_eq!(delivery.blocked, refused, "{data}");
+    }
+}
+
+/// A projectless delivery with no cwd has no project root, so a `./` write pattern is a
+/// non-match with no condition error, as Python's `write_paths_match` answers False
+/// (condition_helpers_paths.py:86-90): the negated form blocks and the plain form does not.
+#[tokio::test]
+async fn a_projectless_dot_pattern_is_a_non_match() {
+    let write = json!({
+        "tool_name": "Write",
+        "tool_input": {"file_path": "/fixture/checkout/note.md", "content": "fixture"},
+    });
+    let call = "write_paths_match(event.data, tool_input, './note[.]md')";
+    for (when, blocks) in [(format!("not {call}"), true), (call.to_owned(), false)] {
+        let rule = StoredRule {
+            name: "fixture-dot-pattern".into(),
+            definition: Some(json!({
+                "event": "before_tool",
+                "mandatory": true,
+                "when": when,
+                "effects": [{"type": "block", "reason": "Fixture dot pattern"}],
+            })),
+            ..note_row()
+        };
+        let delivery = deliver(rule, HookEventType::BeforeTool, &write, Context::Plain).await;
+        assert!(delivery.evaluated, "{when}: not evaluated");
+        assert!(
+            delivery.failures.is_empty(),
+            "{when}: {:?}",
+            delivery.failures
+        );
+        assert_eq!(delivery.blocked, blocks, "{when}");
+    }
+}
+
 #[tokio::test]
 async fn every_bundled_rule_evaluates_cleanly_in_every_context() {
     let rules = bundled_rules();
@@ -410,17 +565,28 @@ async fn every_bundled_rule_evaluates_cleanly_in_every_context() {
                     evaluated += 1;
                     rule_evaluated = true;
                 }
-                for line in delivery.failures {
-                    // G1: the only exemption, and the delivery must still fail closed.
-                    if context == Context::BoundTurnEndWithoutHost
-                        && rule.names_found_work
-                        && line.contains("kind=Binding")
-                    {
+                // The two exemptions, both only in BoundTurnEndWithoutHost, and each exempt
+                // delivery must still fail closed. G1: a found-work fact's Binding error. F6: a
+                // wait fact's Binding or Helper condition error, and that same delivery's
+                // template error from the fail-closed reason rendering over the unbound name.
+                let bound = context == Context::BoundTurnEndWithoutHost;
+                let wait_condition = |line: &str| {
+                    bound
+                        && rule.names_wait
+                        && line.contains("rule condition failed")
+                        && (line.contains("kind=Binding") || line.contains("kind=Helper"))
+                };
+                let wait_failed = delivery.failures.iter().any(|line| wait_condition(line));
+                for line in &delivery.failures {
+                    let found_work =
+                        bound && rule.names_found_work && line.contains("kind=Binding");
+                    let wait_template = wait_failed && line.contains("rule template failed");
+                    if found_work || wait_condition(line) || wait_template {
                         exempted += 1;
                         rule_exempted = true;
                         if rule.blocks && !delivery.blocked {
                             errors.push(format!(
-                                "{} {kind:?} {context:?}: an exempt Binding error did not block",
+                                "{} {kind:?} {context:?}: an exempt error did not block: {line}",
                                 rule.label
                             ));
                         }
@@ -441,8 +607,9 @@ async fn every_bundled_rule_evaluates_cleanly_in_every_context() {
     }
     println!(
         "bundled walk: {} rules, {delivered} (rule, event, context) triples delivered, \
-         {evaluated} evaluated; {exempted} exempt kind=Binding lines over {exempted_rules} \
-         rules, all in BoundTurnEndWithoutHost; unreached rules by kind: {unreached:?}",
+         {evaluated} evaluated; {exempted} exempt lines (G1 found-work, F6 wait facts) over \
+         {exempted_rules} rules, all in BoundTurnEndWithoutHost; unreached rules by kind: \
+         {unreached:?}",
         rules.len()
     );
     assert!(evaluated > 0, "no delivered rule was evaluated");

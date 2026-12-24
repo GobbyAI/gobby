@@ -48,6 +48,8 @@ mod stop_analysis;
 mod stop_refusal;
 #[path = "driver_hub/stop_wait.rs"]
 mod stop_wait;
+#[path = "support/stored_seat.rs"]
+pub mod stored_seat;
 mod support;
 #[path = "driver_hub/tool_error_replay.rs"]
 mod tool_error_replay;
