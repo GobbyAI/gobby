@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use gobby_core::bootstrap::RouteBackend;
 use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_skip};
 use gobby_test_support::http_sender::{agent, post_json};
 use serde_json::{Value, json};
@@ -60,7 +61,10 @@ from gobby.config.bootstrap_io import update_bootstrap_yaml
 
 
 def route_row(data):
-    data.setdefault("front_door", {}).setdefault("routes", {})["startup_progress"] = sys.argv[2]
+    routes = data.setdefault("front_door", {}).setdefault("routes", {})
+    routes["startup_progress"] = "native"
+    if len(sys.argv) > 2:
+        routes["hooks"] = sys.argv[2]
 
 
 update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", route_row)
@@ -82,6 +86,8 @@ struct Case {
     park: Value,
     /// Commands of the wake seed script, each run against the home before launch.
     seed_commands: Vec<Vec<&'static str>>,
+    /// Omit the hooks override to exercise the daemon's default backend.
+    hooks_backend: Option<RouteBackend>,
 }
 
 /// Runs `tests/e2e/service_wake_seed.py <command> <home> <args...>` and parses its JSON line.
@@ -130,11 +136,16 @@ fn seed(case: Case) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
         for command in &case.seed_commands {
             run_wake_seed(context.python, context.home, command)?;
         }
+        let hooks_backend = case.hooks_backend.map(|backend| match backend {
+            RouteBackend::Proxy => "proxy",
+            RouteBackend::Native => "native",
+            RouteBackend::Compare => "compare",
+        });
         let output = Command::new(context.python)
             .arg("-c")
             .arg(ROUTE_OVERRIDE)
             .arg(context.home)
-            .arg("native")
+            .args(hooks_backend)
             .current_dir(context.repo_root)
             .env("GOBBY_HOME", context.home)
             .env("GOBBY_TEST_PROTECT", "1")

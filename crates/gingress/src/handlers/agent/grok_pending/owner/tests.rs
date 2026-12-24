@@ -307,7 +307,7 @@ fn grok_mailbox_prunes_delivered_and_missing_entries_before_the_cap() -> anyhow:
             database.url(),
             PoolSettings {
                 max_size: 2,
-                application_name: "gobby-grok-mailbox-prune-test".into(),
+                application_name: "gobby-gdaemon-ingress-grok-mailbox-prune-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
         )?;
