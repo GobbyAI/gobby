@@ -892,8 +892,6 @@ pub(crate) mod test_fixtures {
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::fs::OpenOptionsExt as _;
-
     use super::test_fixtures::{dir_with_dacl, file_with_dacl, foreign_owned_dir, user_sid};
     use super::*;
 
