@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use super::*;
 use crate::adapters::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
 use crate::adapters::grok::GrokAdapter;
-use crate::handlers::agent::grok_pending::state::BRIEFING_VARIABLE;
+use crate::handlers::agent::grok_pending::state::{BRIEFING_VARIABLE, PendingDelivery};
 use crate::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
 
 const MACHINE: &str = "7b300000-0000-4000-8000-000000000002";
@@ -273,6 +273,131 @@ fn grok_stop_with_only_pending_mail_keeps_its_response_context() -> anyhow::Resu
     Ok(())
 }
 
+fn mailbox_cap_database(
+    session: Uuid,
+    [first, second, third]: [Uuid; 3],
+) -> anyhow::Result<RunDatabase> {
+    let database = database()?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.execute(
+        "INSERT INTO inter_session_messages (id, from_session, to_session, content, sent_at)
+         VALUES ($1, $4, $4, 'First fixture', now()),
+                ($2, $4, $4, 'Second fixture', now()),
+                ($3, $4, $4, 'Third fixture', now())",
+        &[&first, &second, &third, &session],
+    )?;
+    Ok(database)
+}
+
+#[test]
+fn grok_mailbox_cap_counts_queued_unacknowledged_messages() -> anyhow::Result<()> {
+    let session = Uuid::parse_str(SESSION)?;
+    let [first, second, third] = [1, 2, 3].map(Uuid::from_u128);
+    let database = mailbox_cap_database(session, [first, second, third])?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-ingress-grok-mailbox-cap-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        let owner = GrokPendingOwner::new(&pool);
+        let expected = [
+            mailbox_component_id(&first.to_string()),
+            mailbox_component_id(&second.to_string()),
+        ];
+        let selected = owner
+            .enqueue_mailbox(
+                session,
+                vec![mailbox_component(first), mailbox_component(second)],
+                2,
+                &|| true,
+            )
+            .await?;
+        assert_eq!(
+            selected.into_iter().map(|item| item.id).collect::<Vec<_>>(),
+            expected
+        );
+
+        let selected = owner
+            .enqueue_mailbox(session, vec![mailbox_component(third)], 2, &|| true)
+            .await?;
+
+        let stored = variables(&pool).await?;
+        let briefing = stored[BRIEFING_VARIABLE]
+            .as_array()
+            .expect("briefing queue");
+        assert_eq!(
+            briefing
+                .iter()
+                .map(|item| item["id"].as_str().expect("briefing component ID"))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(selected.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn grok_mailbox_cap_counts_in_flight_delivery() -> anyhow::Result<()> {
+    let session = Uuid::parse_str(SESSION)?;
+    let [first, second, third] = [1, 2, 3].map(Uuid::from_u128);
+    let database = mailbox_cap_database(session, [first, second, third])?;
+    let mut components = PendingQueue::default();
+    components.enqueue(mailbox_component(first));
+    components.enqueue(mailbox_component(second));
+    let state = PendingState {
+        delivery: Some(PendingDelivery {
+            envelope_id: "in-flight".into(),
+            components,
+        }),
+        ..PendingState::default()
+    };
+    let mut queued = Map::new();
+    state.write_variables(&mut queued)?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.execute(
+        "UPDATE session_variables SET variables = variables || $2 WHERE session_id = $1",
+        &[&session, &Value::Object(queued)],
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-ingress-grok-mailbox-in-flight-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        let selected = GrokPendingOwner::new(&pool)
+            .enqueue_mailbox(session, vec![mailbox_component(third)], 2, &|| true)
+            .await?;
+        let stored = variables(&pool).await?;
+        let state = PendingState::from_variables(stored.as_object().expect("session variables"))?;
+        assert!(state.briefing.pending().is_empty());
+        assert_eq!(
+            state
+                .delivery
+                .expect("in-flight delivery")
+                .components
+                .pending()
+                .len(),
+            2
+        );
+        assert!(selected.is_empty());
+        Ok(())
+    })
+}
+
 #[test]
 fn grok_mailbox_prunes_delivered_and_missing_entries_before_the_cap() -> anyhow::Result<()> {
     let database = database()?;
@@ -316,6 +441,7 @@ fn grok_mailbox_prunes_delivered_and_missing_entries_before_the_cap() -> anyhow:
             .enqueue_mailbox(
                 session,
                 vec![mailbox_component(delivered), fresh.clone()],
+                2,
                 &|| true,
             )
             .await?;

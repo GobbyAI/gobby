@@ -62,6 +62,7 @@ impl<'a> GrokPendingOwner<'a> {
         &self,
         session: Uuid,
         mut components: Vec<PendingComponent>,
+        selection_limit: usize,
         open: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Vec<PendingComponent>, PendingContextError> {
         self.pool
@@ -86,8 +87,22 @@ impl<'a> GrokPendingOwner<'a> {
                             PendingState::from_variables(variables).map_err(codec_error)?;
                         let pruned = state.briefing.acknowledge(&stale);
                         let before = state.briefing.pending().len();
+                        let mut queued_mail = state
+                            .briefing
+                            .pending()
+                            .iter()
+                            .chain(
+                                state
+                                    .delivery
+                                    .iter()
+                                    .flat_map(|delivery| delivery.components.pending()),
+                            )
+                            .filter(|component| is_mailbox_component(&component.id))
+                            .count();
                         for component in &components {
-                            if state.briefing.pending().len() >= BRIEFING_MAX_COMPONENTS {
+                            if queued_mail >= selection_limit
+                                || state.briefing.pending().len() >= BRIEFING_MAX_COMPONENTS
+                            {
                                 break;
                             }
                             let already_queued = state
@@ -109,6 +124,7 @@ impl<'a> GrokPendingOwner<'a> {
                                 });
                             if !already_queued {
                                 state.briefing.enqueue(component.clone());
+                                queued_mail += 1;
                             }
                         }
                         let changed = pruned || state.briefing.pending().len() != before;

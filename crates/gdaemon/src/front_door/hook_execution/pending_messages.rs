@@ -209,7 +209,9 @@ impl<'a> Delivery<'a> {
         }
         if !components.is_empty() && open(context) {
             let selected = GrokPendingOwner::new(pool)
-                .enqueue_mailbox(session_id, components, &|| open(context))
+                .enqueue_mailbox(session_id, components, limits.grok_selection, &|| {
+                    open(context)
+                })
                 .await
                 .ok()?;
             if event.event_type == HookEventType::BeforeTool {
