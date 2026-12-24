@@ -182,7 +182,7 @@ fn hook_post(
 #[test]
 fn native_a_parked_drain_keeps_a_sealed_barrier_pending_and_a_forced_stop_takes_the_signal_path() {
     let Some(_url) = test_hub() else { return };
-    let (daemon, _) = repeating_sealed_barrier(json!({}), Vec::new());
+    let (daemon, _) = repeating_sealed_barrier(json!({}), Vec::new(), None);
     let home = home_of(&daemon);
     assert_native(&home);
     let state = a_worker_unbound(&daemon);
@@ -372,7 +372,8 @@ fn native_a_hook_refused_at_ingress_after_bind_is_settled_once_after_the_open() 
     let first = first.expect("the first settlement");
     assert_eq!(
         first.phase, PERIODIC,
-        "the barrier's Native drain left the after-bind hook to the periodic drain: {first:?}"
+        "the refused hook, spooled after the barrier's pass, was settled by the periodic drain: \
+         {first:?}"
     );
     assert!(
         a_later_periodic_pass(&home, &first),
@@ -410,11 +411,16 @@ fn native_a_tool_decision_refused_at_ingress_after_bind_is_discarded_after_the_o
         wait_until(WAIT, || periodic_passes_from(&home, gone).len() >= 2),
         "a periodic Native pass ran after the discard"
     );
-    assert!(
-        !home
-            .join("hooks/inbox/quarantine")
-            .join(format!("{id}.json"))
-            .exists(),
+    // Native quarantine writes `{id}-{uuid}.json` and `.meta.json`; Python writes `{id}.json`.
+    let quarantined: Vec<String> = std::fs::read_dir(home.join("hooks/inbox/quarantine"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with(&format!("{id}-")) || name.starts_with(&format!("{id}.")))
+        .collect();
+    assert_eq!(
+        quarantined,
+        Vec::<String>::new(),
         "the refused tool decision was not quarantined"
     );
     assert_eq!(
@@ -441,6 +447,7 @@ fn native_inbound_polling_waits_for_the_open_and_stores_one_message() {
         directives: json!({"inbound": {"channel_type": CHANNEL_TYPE}}),
         park: raise_once_at_classification(),
         seed_commands: vec![vec!["channel", CHANNEL_TYPE, CHANNEL]],
+        ..Case::default()
     });
     let home = home_of(&daemon);
     assert_native(&home);
