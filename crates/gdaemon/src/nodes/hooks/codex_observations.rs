@@ -1,12 +1,12 @@
 //! Codex observations for an admitted hook session.
 
 use std::collections::HashMap;
-use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use gobby_core::admission::py_strip;
 use gobby_core::deployment::resolve_links;
-use gobby_core::files_home::{FilesHomeError, ReadOnlyFilesHome, RelPath, Untrusted};
+use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::adapters::codex::{CodexObservations, CommandExecutionResult, PendingShell};
 use gobby_sessions::execution_chain::{
@@ -26,6 +26,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+pub(crate) mod held_read;
+use held_read::{HeldRead, ReadWindow, read_snapshot};
+
 /// Names why a cell blocks the proof without echoing its command text (Python
 /// `hooks_adapter._UNREADABLE_CELL`).
 const UNREADABLE_CELL: &str = "unattributed pending call blocks every proof: a pending \
@@ -37,6 +40,9 @@ const UNREADABLE_CELL: &str = "unattributed pending call blocks every proof: a p
 pub struct CodexObservationLimits {
     pending_bytes: u64,
     tail_bytes: u64,
+    /// Re-reads of a rollout whose pending record may still be mid-write (hooks_adapter.py:79-80).
+    pending_record_retries: u64,
+    pending_record_retry_interval_ms: u64,
 }
 
 impl Default for CodexObservationLimits {
@@ -44,6 +50,8 @@ impl Default for CodexObservationLimits {
         Self {
             pending_bytes: 16 * 1024 * 1024,
             tail_bytes: 1024 * 1024,
+            pending_record_retries: 2,
+            pending_record_retry_interval_ms: 200,
         }
     }
 }
@@ -57,11 +65,24 @@ impl CodexObservationLimits {
                 .and_then(Value::as_u64)
                 .filter(|value| *value > 0)
         };
+        let capped = |key, cap: u64| {
+            values
+                .get(key)
+                .and_then(Value::as_u64)
+                .filter(|value| *value <= cap)
+        };
         Self {
             pending_bytes: positive("codex_hook_observations.pending_bytes")
                 .unwrap_or(defaults.pending_bytes),
             tail_bytes: positive("codex_hook_observations.tail_bytes")
                 .unwrap_or(defaults.tail_bytes),
+            pending_record_retries: capped("codex_hook_observations.pending_record_retries", 5)
+                .unwrap_or(defaults.pending_record_retries),
+            pending_record_retry_interval_ms: capped(
+                "codex_hook_observations.pending_record_retry_interval_ms",
+                1000,
+            )
+            .unwrap_or(defaults.pending_record_retry_interval_ms),
         }
     }
 }
@@ -110,20 +131,27 @@ impl SessionCodexObservations {
         self
     }
 
-    fn complete_records(&self) -> Option<Vec<String>> {
-        let (bytes, _) = self
-            .session
-            .as_ref()?
-            .read_rollout(ReadWindow::Complete(self.limits.pending_bytes))?;
-        let transcript = read_transcript(bytes.as_slice()).ok()?;
-        (!transcript.has_partial_tail).then_some(transcript.lines)
+    fn complete_records(&self) -> Snapshot {
+        let Some(session) = &self.session else {
+            return Snapshot::Refused;
+        };
+        match session.read_rollout(ReadWindow::Complete(self.limits.pending_bytes)) {
+            Ok((bytes, _)) => match read_transcript(bytes.as_slice()) {
+                Ok(transcript) if transcript.has_partial_tail => Snapshot::Changing,
+                Ok(transcript) => Snapshot::Records(transcript.lines),
+                Err(_) => Snapshot::Refused,
+            },
+            Err(HeldRead::Changing) => Snapshot::Changing,
+            Err(HeldRead::Refused) => Snapshot::Refused,
+        }
     }
 
     fn tail(&self) -> Option<Vec<u8>> {
         let (mut bytes, offset) = self
             .session
             .as_ref()?
-            .read_rollout(ReadWindow::Tail(self.limits.tail_bytes))?;
+            .read_rollout(ReadWindow::Tail(self.limits.tail_bytes))
+            .ok()?;
         let end = bytes.iter().rposition(|byte| *byte == b'\n')? + 1;
         bytes.truncate(end);
         if offset > 0 {
@@ -134,14 +162,18 @@ impl SessionCodexObservations {
     }
 }
 
-pub(crate) enum ReadWindow {
-    Complete(u64),
-    Tail(u64),
+/// One complete read of the rollout: its records, a snapshot still being written (it changed
+/// during the read, or its last record is incomplete), or a refusal that a re-read cannot
+/// change (hooks_adapter.py:187, :191).
+enum Snapshot {
+    Records(Vec<String>),
+    Changing,
+    Refused,
 }
 
 impl LocalSession {
-    fn read_rollout(&self, window: ReadWindow) -> Option<(Vec<u8>, u64)> {
-        let (root, relative) = self.transcript_roots.iter().find_map(|root| {
+    fn read_rollout(&self, window: ReadWindow) -> Result<(Vec<u8>, u64), HeldRead> {
+        let held = self.transcript_roots.iter().find_map(|root| {
             if !root.is_absolute() {
                 return None;
             }
@@ -155,58 +187,9 @@ impl LocalSession {
                 .collect::<Option<_>>()?;
             let relative = RelPath::new(&parts.join("/")).ok()?;
             Some((root, relative))
-        })?;
-        read_held(root, relative, window, false)
-    }
-}
-
-/// The `window` of the file at `relative` below the held `root`, and its start offset in the
-/// file. No part may be a link; the file must be regular with one link and must not change
-/// during the read. A `readable` root may be open to group and other reads and is held in
-/// place; a private one may climb to its private parent.
-pub(crate) fn read_held(
-    root: &Path,
-    relative: RelPath,
-    window: ReadWindow,
-    readable: bool,
-) -> Option<(Vec<u8>, u64)> {
-    let (home, relative) = if readable {
-        (ReadOnlyFilesHome::hold_readable(root).ok()?, relative)
-    } else {
-        hold_rollout_root(root, relative)?
-    };
-    let file = home.open_read(&relative).ok()?;
-    let before = file.get().metadata().ok()?;
-    let length = file.len();
-    if before.len() != length {
-        return None;
-    }
-    let offset = match window {
-        ReadWindow::Complete(limit) if length <= limit => 0,
-        ReadWindow::Complete(_) => return None,
-        ReadWindow::Tail(limit) => length.saturating_sub(limit),
-    };
-    let mut bytes = Vec::new();
-    home.read_range(&file, offset..length, &mut bytes).ok()?;
-    let after = home.open_read(&relative).ok()?;
-    if file.identity() != after.identity() || !same_snapshot(&before, &after.get().metadata().ok()?)
-    {
-        return None;
-    }
-    Some((bytes, offset))
-}
-
-fn hold_rollout_root(root: &Path, relative: RelPath) -> Option<(ReadOnlyFilesHome, RelPath)> {
-    match ReadOnlyFilesHome::hold(root) {
-        Ok(home) => Some((home, relative)),
-        // Codex can make its sessions directory readable inside a private home.
-        // Keep that directory as the first component of every admitted read.
-        Err(FilesHomeError::Untrusted(Untrusted::RootMode)) => {
-            let name = root.file_name()?.to_str()?;
-            let relative = RelPath::new(&format!("{name}/{}", relative.as_str())).ok()?;
-            Some((ReadOnlyFilesHome::hold(root.parent()?).ok()?, relative))
-        }
-        Err(_) => None,
+        });
+        let (root, relative) = held.ok_or(HeldRead::Refused)?;
+        read_snapshot(root, relative, window, false)
     }
 }
 
@@ -223,13 +206,32 @@ impl CodexObservations for SessionCodexObservations {
         _data: &Map<String, Value>,
         command: &str,
     ) -> Option<PendingShell> {
-        Some(
-            pending_shell(&self.complete_records()?, command).unwrap_or_else(|| {
-                PendingShell::Refused {
-                    reason: "rollout has no unique, proven pending workdir".into(),
-                }
-            }),
-        )
+        self.session.as_ref()?;
+        let refused = || PendingShell::Refused {
+            reason: "rollout has no unique, proven pending workdir".into(),
+        };
+        // Python re-reads only a rollout that changed during the lookup, an incomplete record
+        // and no matching pending call (hooks_adapter.py:187, :191, :268; loop :322-327). Every
+        // other refusal answers at once; once the budget is spent the last answer stands.
+        let mut retries = self.limits.pending_record_retries;
+        loop {
+            let unproven = match self.complete_records() {
+                Snapshot::Records(lines) => match pending_shell(&lines, command) {
+                    Some(Lookup::Settled(shell)) => return Some(shell),
+                    None => return Some(refused()),
+                    Some(Lookup::Unmatched) => Some(refused()),
+                },
+                Snapshot::Changing => None,
+                Snapshot::Refused => return None,
+            };
+            if retries == 0 {
+                return unproven;
+            }
+            retries -= 1;
+            std::thread::sleep(Duration::from_millis(
+                self.limits.pending_record_retry_interval_ms,
+            ));
+        }
     }
 
     fn command_execution_result(
@@ -264,36 +266,6 @@ impl CodexObservations for SessionCodexObservations {
     }
 }
 
-fn same_snapshot(before: &Metadata, after: &Metadata) -> bool {
-    if before.len() != after.len()
-        || before
-            .modified()
-            .ok()
-            .zip(after.modified().ok())
-            .is_none_or(|(left, right)| left != right)
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (
-            before.dev(),
-            before.ino(),
-            before.ctime(),
-            before.ctime_nsec(),
-        ) == (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
-    }
-    #[cfg(not(unix))]
-    {
-        before
-            .created()
-            .ok()
-            .zip(after.created().ok())
-            .is_some_and(|(left, right)| left == right)
-    }
-}
-
 #[derive(Deserialize)]
 struct PendingSnapshot {
     calls: HashMap<String, PendingExecution>,
@@ -310,7 +282,14 @@ struct CallInput {
     cwd: Option<String>,
 }
 
-fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
+/// One complete snapshot's answer. `None` from `pending_shell` refuses without a retry.
+enum Lookup {
+    Settled(PendingShell),
+    /// No pending call runs the command yet; its record may still be unflushed.
+    Unmatched,
+}
+
+fn pending_shell(lines: &[String], command: &str) -> Option<Lookup> {
     let mut parser = TranscriptParser::new(CliFormat::Codex, None, None, || {
         chrono::DateTime::UNIX_EPOCH
     });
@@ -396,9 +375,9 @@ fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
             })
         });
     if unreadable_cell {
-        return Some(PendingShell::Refused {
+        return Some(Lookup::Settled(PendingShell::Refused {
             reason: UNREADABLE_CELL.into(),
-        });
+        }));
     }
     if !unreadable_sessions.is_empty() {
         return None;
@@ -424,7 +403,7 @@ fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
             });
         }
     }
-    matching
+    Some(matching.map_or(Lookup::Unmatched, Lookup::Settled))
 }
 
 fn pending_invocations(
@@ -487,6 +466,9 @@ mod tests {
     use std::path::Path;
 
     const MACHINE: Uuid = Uuid::from_u128(1);
+
+    #[path = "retry_tests.rs"]
+    mod retry_tests;
 
     fn private_directory() -> std::io::Result<tempfile::TempDir> {
         let directory = tempfile::tempdir()?;
@@ -837,7 +819,10 @@ mod tests {
         };
         assert!(observations(&control).tail().is_some());
         assert!(observations(&linked).tail().is_none());
-        assert!(observations(&linked).complete_records().is_none());
+        assert!(matches!(
+            observations(&linked).complete_records(),
+            Snapshot::Refused
+        ));
         Ok(())
     }
 
@@ -920,7 +905,7 @@ mod tests {
         let observations =
             SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots)
                 .with_limits(CodexObservationLimits::from_values(&values));
-        assert!(observations.complete_records().is_none());
+        assert!(matches!(observations.complete_records(), Snapshot::Refused));
         let data = Map::from_iter([("tool_use_id".into(), Value::from("tail-command"))]);
         let result = observations.command_execution_result(&data);
         let effort = observations.observed_reasoning_effort(&Map::new());

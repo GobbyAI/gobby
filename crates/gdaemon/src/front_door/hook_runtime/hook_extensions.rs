@@ -29,6 +29,7 @@ use super::allow_audit::AllowAuditCounts;
 use super::command_effects::command_host;
 use super::gateway_slot::GatewaySlot;
 use super::observer_host::ObserverHost;
+use super::path_host::HubPathFacts;
 use super::policy::{
     PolicySeams, UnboundPendingContexts, UnboundRunTermination, rule_pass_with_commands,
 };
@@ -227,11 +228,16 @@ pub(crate) async fn hook_extensions_for_backend(
             watchdog,
         )
     });
+    // Without the hub's path facts no path host is lent, and path helpers fail closed.
+    let hub_paths = HubPathFacts::from_process();
+    if hub_paths.is_none() {
+        tracing::error!("Hook door could not read the hub path facts; path helpers fail closed");
+    }
     let passes = rule_pass_with_commands(
         Arc::clone(&pool),
         hub,
         PolicySeams {
-            hub_paths: None,
+            hub_paths,
             // RTK resolves from the daemon's environment and the managed install under the
             // user's home.
             proxies: native_proxy_hooks(

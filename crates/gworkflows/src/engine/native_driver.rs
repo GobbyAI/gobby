@@ -592,6 +592,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let mut runner = Runner {
             driver: self,
             hook_type: event.event_type.as_str(),
+            session_source: event.source.as_str(),
             metadata: &prepared.metadata,
             classes: tool_classes,
             project,
@@ -755,6 +756,8 @@ struct Runner<'d, S, T> {
     driver: &'d NativeRuleDriver<S, T>,
     /// The hook's own event type, which every rule of the pass reads (evaluation.py:580).
     hook_type: &'static str,
+    /// The admitting adapter's session source (`HookEvent.source`), read as `source`.
+    session_source: &'static str,
     metadata: &'d Map<String, Value>,
     classes: &'d ToolClassPolicy,
     project: PassProject,

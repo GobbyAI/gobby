@@ -17,6 +17,8 @@ mod normalize_support;
 mod mcp_wrapper;
 #[path = "../../tests/normalize_support/pair6.rs"]
 mod normalize_pair6;
+#[path = "tests/null_cwd_read_only.rs"]
+mod null_cwd_read_only;
 #[path = "tests/pair10.rs"]
 mod pair10;
 #[path = "tests/pair6.rs"]

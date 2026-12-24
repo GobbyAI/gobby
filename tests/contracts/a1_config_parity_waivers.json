@@ -168,6 +168,13 @@
       "behaviour": "Python serves its in-memory snapshot when the database cannot be read.",
       "decision": "#25968",
       "replacement": "The redacted 503 or 500 body."
+    },
+    {
+      "id": "a1-config.per-key.field-limits",
+      "surface": "HTTP PATCH /api/config/values",
+      "behaviour": "Python's per-key path validates the registry's bare field type, so it stores a value the DaemonConfig field's own limits (ge, le, gt) refuse.",
+      "decision": "#27173",
+      "replacement": "The 422 refusal those field limits derive, in the ConfigMutations._validation_detail form. One way only: the waiver covers a value Python stores and the field limits refuse, never a value native accepts and Python refuses (F3 ruling; #27173 fix list r4 addendum 2)."
     }
   ]
 }

@@ -284,6 +284,8 @@
         },
         "codex_hook_observations": {
           "pending_bytes": 16777216,
+          "pending_record_retries": 2,
+          "pending_record_retry_interval_ms": 200,
           "tail_bytes": 1048576
         },
         "communications": {
@@ -1465,6 +1467,8 @@
         },
         "codex_hook_observations": {
           "pending_bytes": 16777216,
+          "pending_record_retries": 2,
+          "pending_record_retry_interval_ms": 200,
           "tail_bytes": 1048576
         },
         "communications": {

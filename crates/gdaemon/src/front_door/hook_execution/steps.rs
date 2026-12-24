@@ -40,7 +40,8 @@ use uuid::Uuid;
 
 use super::replay_evidence::DeliveryCaller;
 use super::{CodexObservationsPort, UnboundCheckoutBackend, failed};
-use crate::nodes::hooks::codex_observations::{CodexObservationLimits, ReadWindow, read_held};
+use crate::nodes::hooks::codex_observations::CodexObservationLimits;
+use crate::nodes::hooks::codex_observations::held_read::{ReadWindow, read_held};
 
 type NativeError = Box<dyn Error + Send + Sync>;
 type ContextEffects<'a> = dyn FnMut(ContextEffect) -> Result<(), String> + 'a;

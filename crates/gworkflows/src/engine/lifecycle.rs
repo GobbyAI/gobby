@@ -19,7 +19,7 @@ mod repeat_reason;
 mod response;
 mod review_facts;
 mod rewrite;
-mod state;
+pub(in crate::engine) mod state;
 mod stop_accounting;
 mod stop_analysis;
 mod stop_refusal;
@@ -428,18 +428,21 @@ impl NativeLifecycle {
         let anchored = dirty_facts::anchored(&context, pass);
         dirty_facts::write(&context, anchored, &data, &state.vars, target, &mut facts);
         stop_analysis::supply(&context, pass, &data, &mut state, &mut facts).await;
-        let stop_wait = match (pass.stop_analysis_host(), context.session_id) {
+        let looked_up = match (pass.stop_analysis_host(), context.session_id) {
             (Some(host), Some(session_id)) => Some(
                 stop_wait_facts(host.reads, turn_end, &session_id.to_string(), &state.vars).await,
             ),
-            (Some(_), None) if !turn_end => Some(StopWaitFacts::default()),
             _ => None,
         };
-        if let Some(stop_wait) = &stop_wait {
+        // core.py:351-354 and :396-399: Python binds the four wait defaults on every pass, and
+        // only a turn end with a session looks them up. A bound turn end without the host
+        // stays unknown, so a blocking rule that reads them fails closed.
+        let defaults = (!turn_end || context.session_id.is_none()).then(StopWaitFacts::default);
+        if let Some(stop_wait) = looked_up.as_ref().or(defaults.as_ref()) {
             stop_wait.write_facts(&mut facts);
         }
         unclaimed_work::write_facts(unclaimed, &mut facts);
-        if turn_end && let Some(stop_wait) = &stop_wait {
+        if turn_end && let Some(stop_wait) = &looked_up {
             stop_accounting::charge(&mut state, stop_wait.has_durable_stop_wait);
         }
         let first = pass

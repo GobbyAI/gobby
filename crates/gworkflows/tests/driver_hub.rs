@@ -1,5 +1,7 @@
 #[path = "driver_hub/base_merge_authority.rs"]
 mod base_merge_authority;
+#[path = "driver_hub/bundled_bindings.rs"]
+mod bundled_bindings;
 #[path = "driver_hub/checkout_roots.rs"]
 mod checkout_roots;
 #[path = "driver_hub/claim_binding.rs"]
@@ -32,6 +34,8 @@ mod path_host;
 mod release_bounds;
 #[path = "driver_hub/review_facts.rs"]
 mod review_facts;
+#[path = "driver_hub/rule_bindings.rs"]
+mod rule_bindings;
 #[path = "driver_hub/step_completion.rs"]
 mod step_completion;
 #[path = "support/step_state_fixtures.rs"]
@@ -44,6 +48,8 @@ mod stop_analysis;
 mod stop_refusal;
 #[path = "driver_hub/stop_wait.rs"]
 mod stop_wait;
+#[path = "support/stored_seat.rs"]
+pub mod stored_seat;
 mod support;
 #[path = "driver_hub/tool_error_replay.rs"]
 mod tool_error_replay;

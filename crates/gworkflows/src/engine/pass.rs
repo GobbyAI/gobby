@@ -9,7 +9,7 @@ use serde_json::{Map, Value as Json, json};
 use uuid::Uuid;
 
 use crate::condition::helpers::{
-    self, CHECKOUT_WRITE_PATHS_MATCH,
+    self, CHECKOUT_WRITE_PATHS_MATCH, ProjectlessDotAnchor,
     assistant_response::assistant_response_text,
     sessions::{HelperQueries, Reads},
 };
@@ -20,20 +20,18 @@ use crate::condition::{Args, ConditionError, HelperError, HelperFuture, Scope};
 use crate::definitions::{Delivery, EffectType, RuleEffect, RuleTriggerEvent, ToolScope};
 use crate::event::{ContextPart, HookDecision, HookEventType, HookResponse};
 use crate::matching::selectors::Selection;
-use crate::normalize::{normalize_tool_fields, rule_tool_input_error};
+use crate::normalize::normalize_tool_fields;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
-use crate::templates::RenderError;
 
 use super::PassError;
 use super::agent_tools::is_reserved;
 use super::compiled::{
-    CompiledCondition, CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource,
-    CompiledRules,
+    CompiledEffect, CompiledLoad, CompiledRule, CompiledRuleSource, CompiledRules,
 };
 use super::mcp_injection_cache::InlineMcp;
 use super::selection::{effect_matches_event, selected};
 use super::tool_class::ToolClassPolicy;
-use context::{context_map, named, rule_input};
+use context::{named, rule_input};
 
 #[path = "pass/config_patch.rs"]
 pub(super) mod config_patch;
@@ -56,6 +54,7 @@ mod wait_facts_tests;
 
 #[path = "pass/context.rs"]
 mod context;
+mod rule_eval;
 
 pub mod tool_scope;
 
@@ -82,7 +81,8 @@ pub(super) fn is_checkout_helper(name: &str) -> bool {
 
 impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
     /// A handler can fill the first argument from text the agent wrote, so that argument supplies
-    /// no directory: they are the delivery's.
+    /// no directory: they are the delivery's. A `./` write pattern with no verified project root
+    /// raises, where Python anchors it at that argument (#27173 fix list r4 addendum c1679fcd).
     fn call(
         &mut self,
         project_id: Option<Uuid>,
@@ -134,9 +134,13 @@ impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
             _ => {}
         }
         match name {
-            CHECKOUT_WRITE_PATHS_MATCH => {
-                helpers::call_checkout_write_paths_match(self, project_id, None, &args)
-            }
+            CHECKOUT_WRITE_PATHS_MATCH => helpers::call_checkout_write_paths_match(
+                self,
+                project_id,
+                None,
+                ProjectlessDotAnchor::NoAnchor,
+                &args,
+            ),
             NAVIGATION_REQUIRES_INDEX => {
                 helpers::navigation::navigation_requires_index(self, variables, &args)
             }
@@ -278,6 +282,9 @@ pub(super) struct LoopScope<'q, 't> {
     pub(super) aggregate_blocks: bool,
     pub(super) session_queries: Option<&'q mut (dyn HelperQueries + Send + 'q)>,
     pub(super) task_queries: Option<&'t mut (dyn TaskQueries + Send + 't)>,
+    /// The session source the admitting adapter set on the event (`HookEvent.source`), which
+    /// rules read as `source` and `event.source`; never read from the payload.
+    pub(super) source: Option<&'static str>,
 }
 
 /// The compiled-rule cache and the pass over it.
@@ -322,6 +329,7 @@ impl PassDriver {
             aggregate_blocks: true,
             session_queries,
             task_queries,
+            source: None,
         };
         self.evaluate_normalized(source, input, &Map::new(), reads, scope, None)
             .await
@@ -358,6 +366,8 @@ impl PassDriver {
             proxy_hooks: Vec::new(),
             tool_scope: None,
             inline_blocks: Vec::new(),
+            rule_name: String::new(),
+            source: scope.source,
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -427,6 +437,9 @@ pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     pub(super) tool_scope: Option<ToolScope>,
     /// Block reasons from inline `mcp_call` outcomes, made gates by the rule loop.
     pub(super) inline_blocks: Vec<String>,
+    /// The rule being evaluated, named by a failed condition or template's log line.
+    rule_name: String,
+    source: Option<&'static str>,
 }
 
 impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, B> {
@@ -452,6 +465,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         {
             return Ok(false);
         }
+        self.select_rule(&rule.name);
         let fail_closed = rule.effects.iter().any(is_block);
         if !self.condition(rule.when.as_ref(), fail_closed).await? {
             return Ok(false);
@@ -595,42 +609,6 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
         })
     }
 
-    /// A rule or effect condition. An absent condition holds; a failed one holds only when
-    /// `fail_closed`; a deadline or cancellation ends the pass.
-    pub(super) async fn condition(
-        &mut self,
-        condition: Option<&CompiledCondition>,
-        fail_closed: bool,
-    ) -> Result<bool, PassError> {
-        let Some(condition) = condition else {
-            return Ok(true);
-        };
-        let Ok(condition) = condition else {
-            return Ok(fail_closed);
-        };
-        match self.evaluate(condition).await {
-            Ok(value) => Ok(truthy(&value)),
-            Err(ConditionError::Deadline | ConditionError::Cancelled) => {
-                Err(PassError::DeadlineExceeded)
-            }
-            Err(ConditionError::Deterministic(_)) => Ok(fail_closed),
-        }
-    }
-
-    /// Evaluate an expression the pass compiles at run time (`set_variable` values).
-    pub(super) async fn expression(&mut self, source: &str) -> Result<Option<Json>, PassError> {
-        let Ok(condition) = self.rules.compile_condition(source) else {
-            return Ok(None);
-        };
-        match self.evaluate(&condition).await {
-            Ok(value) => Ok(Some(value.to_json())),
-            Err(ConditionError::Deadline | ConditionError::Cancelled) => {
-                Err(PassError::DeadlineExceeded)
-            }
-            Err(ConditionError::Deterministic(_)) => Ok(None),
-        }
-    }
-
     async fn evaluate(
         &mut self,
         condition: &crate::condition::Condition,
@@ -646,6 +624,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
             reads: self.reads,
             session_queries: self.session_queries.as_deref_mut(),
             task_queries: self.task_queries.as_deref_mut(),
+            source: self.source,
         }
     }
 
@@ -653,29 +632,6 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
     /// block-only replay never reaches it.
     pub(super) fn inline_port(&self) -> Option<&'i dyn InlineMcp> {
         self.input.host.inline_mcp()
-    }
-
-    /// Render a rule template; text without template syntax is returned as is. A render
-    /// failure other than a deadline yields the source text, as the rule environment does.
-    pub(super) async fn render(&mut self, source: &str) -> Result<String, PassError> {
-        if !source.contains("{{") && !source.contains("{%") {
-            return Ok(source.to_owned());
-        }
-        let context = context_map(self.input, self.facts, &self.variables);
-        let templates = self.rules.shared_templates();
-        match templates
-            .render_rule_with_scope(
-                source,
-                context,
-                rule_tool_input_error(self.input.data),
-                &mut self.scope(),
-            )
-            .await
-        {
-            Ok(text) => Ok(text),
-            Err(RenderError::DeadlineExceeded) => Err(PassError::DeadlineExceeded),
-            Err(_) => Ok(source.to_owned()),
-        }
     }
 
     pub(super) fn data(&self) -> &Map<String, Json> {
@@ -717,6 +673,7 @@ struct PassScope<'s, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     reads: &'s mut CheckoutReads<'c, B>,
     session_queries: Option<&'s mut (dyn HelperQueries + Send + 'q)>,
     task_queries: Option<&'s mut (dyn TaskQueries + Send + 't)>,
+    source: Option<&'static str>,
 }
 
 const IS_OPERATOR_TOOL: &str = "is_operator_tool";
@@ -742,7 +699,7 @@ const NAVIGATION_REQUIRES_INDEX: &str = "navigation_requires_index";
 
 impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
     fn variable(&self, name: &str) -> Option<Value> {
-        let json = named(self.input, self.facts, self.variables, name)?;
+        let json = named(self.input, self.facts, self.variables, self.source, name)?;
         Value::from_json(&json).ok()
     }
 
@@ -761,6 +718,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
                 self.reads,
                 self.input.project_id,
                 self.input.project_path,
+                ProjectlessDotAnchor::DeliveryCwd,
                 &args,
             );
             return Box::pin(async move { result });

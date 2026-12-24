@@ -9,12 +9,13 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import pydantic
 import pydantic_core
 import yaml
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
+from pydantic.fields import FieldInfo
 from pydantic_core import SchemaValidator, to_jsonable_python
 
 from gobby.config.app import DaemonConfig
@@ -23,6 +24,7 @@ from gobby.config.registry import (
     _REMOVED_STORED_KEYS,
     _REMOVED_STORED_SECTIONS,
     CONFIG_REGISTRY,
+    ConfigKeySpec,
     ConfigPatternSpec,
     ConfigVisibility,
     RegistrySpec,
@@ -359,6 +361,47 @@ class CarrierSerializer:
         return SchemaValidator(cast(Any, wrapped)).title
 
 
+def _nested_model(annotation: object) -> type[BaseModel] | None:
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    for argument in getattr(annotation, "__args__", ()):
+        if isinstance(argument, type) and issubclass(argument, BaseModel):
+            return argument
+    return None
+
+
+def _model_field(source_path: str | None) -> FieldInfo | None:
+    """The DaemonConfig field an exact key's source path names, if it resolves.
+
+    Supplemental daemon-owned keys have no model source path.
+    """
+    if source_path is None:
+        return None
+    model: type[BaseModel] | None = DaemonConfig
+    field: FieldInfo | None = None
+    for segment in source_path.split("."):
+        if model is None or segment not in model.model_fields:
+            return None
+        field = model.model_fields[segment]
+        model = _nested_model(field.annotation)
+    return field
+
+
+def _validated_annotation(spec: RegistrySpec) -> object:
+    """An exact key's annotation with its model field's constraints (ge, le, gt, ...).
+
+    The registry carries the bare field type, so the per-key spec would drop the
+    constraints the full DaemonConfig load enforces. Pattern keys keep their mapping
+    value type, whose own constraints already travel inside it.
+    """
+    if not isinstance(spec, ConfigKeySpec):
+        return spec.annotation
+    field = _model_field(spec.source_path)
+    if field is None or not field.metadata:
+        return spec.annotation
+    return Annotated[(spec.annotation, *field.metadata)]
+
+
 def _carrier_spec(spec: RegistrySpec) -> dict[str, Any]:
     serializer = CarrierSerializer()
     entry: dict[str, Any] = {
@@ -370,7 +413,7 @@ def _carrier_spec(spec: RegistrySpec) -> dict[str, Any]:
         "sourcePath": spec.source_path,
         "placeholders": list(spec.placeholders) if isinstance(spec, ConfigPatternSpec) else [],
         "referenceFields": [field.name for field in config_structured_reference_fields(spec)],
-        "schema": serializer.schema(TypeAdapter(spec.annotation).core_schema),
+        "schema": serializer.schema(TypeAdapter(_validated_annotation(spec)).core_schema),
         "fields": [
             {
                 "name": field.name,
