@@ -23,6 +23,7 @@ use gobby_ingress::pipeline::receipt::{PreparedReceipt, ReceiptPreparation, Rece
 use gobby_ingress::receipt_delivery::VerifiedReceiptDelivery;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_ingress::sessions::verified_identity::VerifiedSession;
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::engine::{driver::AdmissionRelease, receipt_effects::StagedEffects};
@@ -36,6 +37,34 @@ const SESSION: &str = "00000000-0000-4000-8000-0000000000a1";
 const OTHER_SESSION: &str = "00000000-0000-4000-8000-0000000000a2";
 const RECEIPT_HUB: Uuid = Uuid::from_u128(0x8f694154_ff34_4a95_b42e_4d9130226b20);
 const RECEIPT_PROJECT: Uuid = Uuid::from_u128(0x752ec477_1cca_4460_92fb_32dbec1b06de);
+
+#[test]
+fn a_non_local_mailbox_prepare_is_refused() -> Result<()> {
+    let fixture = fixture(SESSION_OWNERSHIP_SEED)?;
+    let effects = StagedEffects::default();
+    let (receipt, shown) = fixture.runtime.block_on(fixture.port.prepare_mailbox(
+        ReceiptRequest {
+            scope: EpochScope::Remote(RECEIPT_HUB),
+            session_id: SESSION,
+            envelope_id: "non-local-mailbox",
+            execution_num: None,
+            staged_effects: &effects,
+            skip_empty_receipt: false,
+        },
+        (
+            Uuid::parse_str(SESSION)?,
+            HookMutationScope {
+                machine_id: RECEIPT_HUB,
+                project_id: RECEIPT_PROJECT,
+            },
+        ),
+        &|| true,
+    ))?;
+    assert!(receipt.is_none());
+    assert!(!shown);
+    assert!(fixture.receipts()?.is_empty());
+    Ok(())
+}
 
 // Minimal session ownership projection for the same isolated run database as the receipt tests.
 const SESSION_OWNERSHIP_SEED: &str = "

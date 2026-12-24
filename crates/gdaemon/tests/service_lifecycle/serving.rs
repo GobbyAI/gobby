@@ -4,6 +4,7 @@
 
 use std::time::Instant;
 
+use gobby_core::bootstrap::RouteBackend;
 use serde_json::{Value, json};
 
 use super::{
@@ -173,6 +174,7 @@ fn the_barrier_degraded_mark_names_only_the_incomplete_generation() {
     let daemon = start(Case {
         directives: json!({"hold": {"step": HELD_STEP, "boots": [2]}}),
         park: raise_at_classification(true),
+        hooks_backend: Some(RouteBackend::Proxy),
         ..Case::default()
     });
     let home = home_of(&daemon);
@@ -290,11 +292,13 @@ fn printed_incomplete(text: &str) -> Option<u64> {
 fn repeating_sealed_barrier(
     directives: Value,
     seed_commands: Vec<Vec<&'static str>>,
+    hooks_backend: Option<RouteBackend>,
 ) -> (gobby_test_support::full_daemon::FullDaemon, Value) {
     let daemon = start(Case {
         directives,
         park: raise_at_classification(false),
         seed_commands,
+        hooks_backend,
     });
     let block = two_incomplete_generations(&daemon);
     let home = home_of(&daemon);
@@ -389,6 +393,7 @@ fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_s
     let (daemon, _) = repeating_sealed_barrier(
         json!({"hold": {"step": HELD_STEP, "armed": ARMED}}),
         Vec::new(),
+        Some(RouteBackend::Proxy),
     );
     let state = a_worker_unbound(&daemon);
     assert_eq!(
@@ -468,6 +473,7 @@ fn a_bound_pending_worker_answers_the_protected_run_probe_so_a_plain_stop_goes_t
     let (daemon, _) = repeating_sealed_barrier(
         json!({"hold": {"step": HELD_STEP, "armed": ARMED}}),
         Vec::new(),
+        Some(RouteBackend::Proxy),
     );
     let health = an_armed_worker_pending(&daemon);
     assert_eq!(
@@ -505,6 +511,7 @@ fn a_repeating_sealed_barrier_refuses_a_plain_restart_and_a_forced_restart_compl
             "agent_sandbox.enabled=false",
             "web_chat_sandbox.enabled=false",
         ]],
+        None,
     );
     let home = home_of(&daemon);
     let bootstrap = read_json(&home.join("bootstrap.yaml"));

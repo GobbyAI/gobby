@@ -2164,6 +2164,30 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.grok_pending_message_selection",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.pending_message_context_budget",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.pending_message_inline_limit",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.provider_timeout",
       "public": "plain",
       "removed": false

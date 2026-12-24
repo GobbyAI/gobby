@@ -1,6 +1,7 @@
 //! Dormant dispatch boundaries; concrete bindings belong to composition.
 
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -19,7 +20,7 @@ use gobby_workflows::{
         correlate_hook_lifecycle,
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -728,8 +729,39 @@ async fn route_unsettled(
     }
 
     response.add_context(discovery_context, false);
-    let response =
+    let grok_carrier = admitted_session
+        .filter(|_| carried && !preserve_original && event.source == SessionSource::Grok);
+    // The Grok owner's completed payload includes the handler's staged effects.
+    // Carry it when the owner updates the key with represented context.
+    let before_completion = grok_carrier
+        .and_then(|_| response.metadata.get(HANDLER_STAGED_EFFECTS))
+        .cloned();
+    let mut response =
         complete_response(ports, event, response, rule, preserve_original, false).await?;
+    if let Some(session) = grok_carrier
+        && response.decision == HookDecision::Allow
+        && let Some(effects) = response.metadata.get(HANDLER_STAGED_EFFECTS)
+        && Some(effects) != before_completion.as_ref()
+        && effects
+            .get("grok_context_ids")
+            .and_then(Value::as_array)
+            .is_some_and(|ids| !ids.is_empty())
+    {
+        let mut owner = take_handler_staged_effects(&mut response)?;
+        owned_by(&owner, session)?;
+        let mut seen = HashSet::new();
+        let ids = startup
+            .grok_context_ids
+            .iter()
+            .chain(owner.grok_context_ids.iter())
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| seen.insert(*id))
+            .collect::<Vec<_>>();
+        owner.grok_context_ids = Some(json!(ids));
+        *startup = startup.merge(&owner);
+    }
     Ok((response, prepared))
 }
 

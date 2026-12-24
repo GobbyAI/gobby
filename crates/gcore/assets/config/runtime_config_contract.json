@@ -3531,6 +3531,42 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 16,
+      "description": "Maximum pending inter-session messages considered for one Native Grok briefing.",
+      "key": "hooks.grok_pending_message_selection",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 6500,
+      "description": "Maximum characters of pending inter-session messages in a Native hook answer.",
+      "key": "hooks.pending_message_context_budget",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 2000,
+      "description": "Maximum characters of a pending message body before a Native hook uses a reference.",
+      "key": "hooks.pending_message_inline_limit",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 120,
       "description": "Provider hook timeout in seconds emitted by supported installers.",
       "key": "hooks.provider_timeout",

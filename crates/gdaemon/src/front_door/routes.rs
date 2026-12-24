@@ -216,7 +216,7 @@ impl RouteTable {
         // The class B step runs before any forward, so under the native owner a failing
         // candidate is refused even where no entry, or a Proxy entry, would proxy it.
         // Under the Python owner the step declines every candidate, which is forwarded.
-        let request = match browser_testing::step(state, request).await {
+        let mut request = match browser_testing::step(state, request).await {
             Step::Proceed(request) => request,
             Step::Decline(request) => return unclaimed(state, request, false).await,
             Step::Answer(response) => return response,
@@ -224,16 +224,22 @@ impl RouteTable {
         let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
             return unclaimed(state, request, entry.is_some()).await;
         };
-        if let Some(refusal) = self.hook_shutdown_refusal(state, &request).or_else(|| {
-            super::worker_admission::hooks_refusal(
-                state,
-                entry.family.name(),
-                request.method(),
-                request.uri().path(),
-                request.headers(),
-            )
-        }) {
+        if let Some(refusal) = self.hook_shutdown_refusal(state, &request) {
             return refusal;
+        }
+        let Ok(open) = super::worker_admission::hooks_admission(
+            state,
+            entry.family.name(),
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+        ) else {
+            return state.backend_unavailable();
+        };
+        if entry.backend == RouteBackend::Native
+            && let Some(open) = open
+        {
+            request.extensions_mut().insert(open);
         }
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy

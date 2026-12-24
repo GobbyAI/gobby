@@ -406,18 +406,27 @@ pub(crate) fn admit(
         return Ok(None);
     };
     let snapshot = handle.snapshot();
-    let fence = Some(LegFence {
+    check_admission(snapshot, method, raw_path, headers)?;
+    Ok(Some(LegFence {
         handle: handle.clone(),
         generation: snapshot.generation,
-    });
+    }))
+}
+
+fn check_admission(
+    snapshot: Admission,
+    method: &Method,
+    raw_path: &str,
+    headers: &HeaderMap,
+) -> Result<(), Admission> {
     if snapshot.is_open() {
-        return Ok(fence);
+        return Ok(());
     }
     if snapshot.state == AdmissionState::Unbound || headers.contains_key(UPGRADE) {
         return Err(snapshot);
     }
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        return Ok(fence);
+        return Ok(());
     }
     if snapshot.state == AdmissionState::Pending
         && *method == Method::POST
@@ -425,7 +434,7 @@ pub(crate) fn admit(
     {
         let mut marker = headers.get_all(HOOK_REPLAY).iter();
         if marker.next().is_some_and(|value| value.as_bytes() == b"1") && marker.next().is_none() {
-            return Ok(fence);
+            return Ok(());
         }
     }
     Err(snapshot)
@@ -460,7 +469,29 @@ pub(crate) fn hooks_refusal(
     raw_path: &str,
     headers: &HeaderMap,
 ) -> Option<axum::http::Response<axum::body::Body>> {
-    (family == gobby_ingress::family::HOOKS_FAMILY
-        && admit(state.admission.as_ref(), method, raw_path, headers).is_err())
-    .then(|| state.backend_unavailable())
+    hooks_admission(state, family, method, raw_path, headers)
+        .err()
+        .map(|_| state.backend_unavailable())
+}
+
+pub(super) fn hooks_admission(
+    state: &super::FrontDoorState,
+    family: &str,
+    method: &Method,
+    raw_path: &str,
+    headers: &HeaderMap,
+) -> Result<Option<gobby_ingress::adapter_execution::OpenHookAdmission>, Admission> {
+    use gobby_ingress::adapter_execution::OpenHookAdmission;
+
+    if family != gobby_ingress::family::HOOKS_FAMILY {
+        return Ok(None);
+    }
+    let Some(handle) = state.admission.as_ref() else {
+        return Ok(Some(OpenHookAdmission::Ungated));
+    };
+    let snapshot = handle.snapshot();
+    check_admission(snapshot, method, raw_path, headers)?;
+    Ok(snapshot
+        .is_open()
+        .then_some(OpenHookAdmission::Generation(snapshot.generation)))
 }
