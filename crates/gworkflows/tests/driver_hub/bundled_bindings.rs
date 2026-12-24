@@ -36,7 +36,10 @@ struct CapturedLog(Arc<Mutex<Vec<u8>>>);
 
 impl Write for CapturedLog {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("captured log").extend_from_slice(bytes);
+        self.0
+            .lock()
+            .expect("captured log")
+            .extend_from_slice(bytes);
         Ok(bytes.len())
     }
 

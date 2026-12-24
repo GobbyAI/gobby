@@ -38,12 +38,14 @@ const READ_ONLY: [&str; 4] = [
     "gcode grep -F \"canonical_read_only\" -m 5",
 ];
 
-const NOT_READ_ONLY: [&str; 7] = [
+const NOT_READ_ONLY: [&str; 9] = [
     "touch x",
     "date; rm x",
     "date && touch x",
+    "date || touch x",
     "date > f",
     "echo $(rm x)",
+    "echo `rm x`",
     "date | tee f",
     "rm -rf build",
 ];

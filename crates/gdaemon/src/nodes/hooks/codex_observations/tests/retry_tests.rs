@@ -77,12 +77,19 @@ impl Rollout {
 #[test]
 fn a_record_completed_inside_the_retry_budget_is_proven() -> std::io::Result<()> {
     let rollout = Rollout::new("")?;
-    let complete = format!("{}\n", pending_call("pending-1", "printf late", &rollout.workdir));
+    let complete = format!(
+        "{}\n",
+        pending_call("pending-1", "printf late", &rollout.workdir)
+    );
     std::fs::write(&rollout.path, &complete[..complete.len() / 2])?;
     let writer = rollout.flush_later(Duration::from_millis(100), complete);
     let observed = rollout.observe(limits(2, 200), "printf late");
     writer.join().expect("writer thread");
-    assert_eq!(observed, rollout.proven(), "an incomplete record is retryable");
+    assert_eq!(
+        observed,
+        rollout.proven(),
+        "an incomplete record is retryable"
+    );
     Ok(())
 }
 
@@ -92,10 +99,7 @@ fn a_record_written_inside_the_retry_budget_is_proven() -> std::io::Result<()> {
     let other = pending_call("other-1", "printf other", &rollout.workdir);
     std::fs::write(&rollout.path, format!("{other}\n"))?;
     let late = pending_call("pending-1", "printf late", &rollout.workdir);
-    let writer = rollout.flush_later(
-        Duration::from_millis(100),
-        format!("{other}\n{late}\n"),
-    );
+    let writer = rollout.flush_later(Duration::from_millis(100), format!("{other}\n{late}\n"));
     let observed = rollout.observe(limits(2, 200), "printf late");
     writer.join().expect("writer thread");
     assert_eq!(
@@ -109,12 +113,19 @@ fn a_record_written_inside_the_retry_budget_is_proven() -> std::io::Result<()> {
 #[test]
 fn an_exhausted_budget_stays_unproven_after_waiting_it_out() -> std::io::Result<()> {
     let rollout = Rollout::new("")?;
-    let complete = format!("{}\n", pending_call("pending-1", "printf never", &rollout.workdir));
+    let complete = format!(
+        "{}\n",
+        pending_call("pending-1", "printf never", &rollout.workdir)
+    );
     std::fs::write(&rollout.path, &complete[..complete.len() / 2])?;
     let started = Instant::now();
     let observed = rollout.observe(limits(2, 50), "printf never");
     let waited = started.elapsed();
-    assert_ne!(observed, rollout.proven(), "a partial record is never trusted");
+    assert_ne!(
+        observed,
+        rollout.proven(),
+        "a partial record is never trusted"
+    );
     assert!(
         waited >= Duration::from_millis(100),
         "two retries of 50 ms each, waited {waited:?}"

@@ -81,8 +81,15 @@ fn tool_data() -> Value {
     json!({"tool_name": "fixture-tool", "tool_input": {"command": "fixture"}})
 }
 
-fn decision(outcome: &DriverOutcome) -> (HookDecision, Option<String>) {
-    (outcome.response.decision, outcome.response.reason.clone())
+/// Whether the delivery blocked with the fixture reason. Production prefixes every block
+/// reason with the header `Rule enforced by Gobby: [<rule>]`, so only the tail is compared.
+fn blocked_with_reason(outcome: &DriverOutcome) -> bool {
+    outcome.response.decision == HookDecision::Block
+        && outcome
+            .response
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.ends_with(REASON))
 }
 
 // --- D1: block_state -------------------------------------------------------------------
@@ -91,7 +98,14 @@ const BLOCK_STATE_GATE: &str = "block_state.get('consecutive_tool_blocks', 0) >=
 
 #[tokio::test]
 async fn block_state_reads_the_session_block_scope() {
-    let gate = || rule("fixture-block-state", "before_tool", BLOCK_STATE_GATE, REASON);
+    let gate = || {
+        rule(
+            "fixture-block-state",
+            "before_tool",
+            BLOCK_STATE_GATE,
+            REASON,
+        )
+    };
     let repeated = Delivery::tool(
         SessionSource::Claude,
         tool_data(),
@@ -99,7 +113,11 @@ async fn block_state_reads_the_session_block_scope() {
     )
     .deliver(vec![gate()])
     .await;
-    assert_eq!(decision(&repeated), (HookDecision::Block, Some(REASON.into())));
+    assert!(
+        blocked_with_reason(&repeated),
+        "blocked with the fixture reason: {:?}",
+        repeated.response.reason
+    );
 
     let fresh = Delivery::tool(
         SessionSource::Claude,
@@ -144,8 +162,7 @@ async fn a_session_variable_cannot_shadow_the_bound_block_state() {
 
 // --- D2: found-work facts on a turn end -----------------------------------------------
 
-const FOUND_WORK_GATE: &str =
-    "found_work_shirk or found_work_shirk_confirmed or terminal_validation_failure \
+const FOUND_WORK_GATE: &str = "found_work_shirk or found_work_shirk_confirmed or terminal_validation_failure \
      or terminal_validation_failure_commands or unclaimed_found_work \
      or unclaimed_found_work_tasks";
 
@@ -163,7 +180,12 @@ fn turn_end(kind: HookEventType, session: Option<Uuid>) -> Delivery {
 async fn an_unbound_turn_end_reads_the_found_work_defaults() {
     for kind in [HookEventType::Stop, HookEventType::AfterAgent] {
         let outcome = turn_end(kind, None)
-            .deliver(vec![rule("fixture-found-work", "turn_end", FOUND_WORK_GATE, REASON)])
+            .deliver(vec![rule(
+                "fixture-found-work",
+                "turn_end",
+                FOUND_WORK_GATE,
+                REASON,
+            )])
             .await;
         assert_eq!(
             outcome.response.decision,
@@ -180,9 +202,18 @@ async fn an_unbound_turn_end_reads_the_found_work_defaults() {
 #[tokio::test]
 async fn a_bound_turn_end_without_stop_analysis_fails_closed() {
     let outcome = turn_end(HookEventType::Stop, Some(SESSION))
-        .deliver(vec![rule("fixture-found-work", "turn_end", FOUND_WORK_GATE, REASON)])
+        .deliver(vec![rule(
+            "fixture-found-work",
+            "turn_end",
+            FOUND_WORK_GATE,
+            REASON,
+        )])
         .await;
-    assert_eq!(decision(&outcome), (HookDecision::Block, Some(REASON.into())));
+    assert!(
+        blocked_with_reason(&outcome),
+        "blocked with the fixture reason: {:?}",
+        outcome.response.reason
+    );
 }
 
 // --- E4: source ------------------------------------------------------------------------
@@ -197,7 +228,10 @@ async fn source_and_event_source_bind_the_admitted_session_source() {
     for (when, expected) in [
         ("source != 'claude'", HookDecision::Allow),
         ("event.source != 'claude'", HookDecision::Allow),
-        ("source == 'claude' and event.source == 'claude'", HookDecision::Block),
+        (
+            "source == 'claude' and event.source == 'claude'",
+            HookDecision::Block,
+        ),
     ] {
         let outcome = Delivery::tool(SessionSource::Claude, claims_pipeline.clone(), json!({}))
             .deliver(vec![rule("fixture-source", "before_tool", when, REASON)])
@@ -212,7 +246,14 @@ async fn source_and_event_source_bind_the_admitted_session_source() {
 
 #[tokio::test]
 async fn only_an_admitted_pipeline_session_takes_the_pipeline_exemption() {
-    let gate = || rule("fixture-pipeline-exempt", "before_tool", "source != 'pipeline'", REASON);
+    let gate = || {
+        rule(
+            "fixture-pipeline-exempt",
+            "before_tool",
+            "source != 'pipeline'",
+            REASON,
+        )
+    };
     let pipeline = Delivery::tool(SessionSource::Pipeline, tool_data(), json!({}))
         .deliver(vec![gate()])
         .await;
@@ -232,7 +273,11 @@ async fn only_an_admitted_pipeline_session_takes_the_pipeline_exemption() {
     let spoofed = Delivery::tool(SessionSource::Claude, claimed, json!({}))
         .deliver(vec![gate()])
         .await;
-    assert_eq!(decision(&spoofed), (HookDecision::Block, Some(REASON.into())));
+    assert!(
+        blocked_with_reason(&spoofed),
+        "a claimed source is blocked with the fixture reason: {:?}",
+        spoofed.response.reason
+    );
 }
 
 // --- Criterion 3: failed conditions and templates name their rule ----------------------
@@ -245,7 +290,10 @@ struct CapturedLog(Arc<Mutex<Vec<u8>>>);
 
 impl Write for CapturedLog {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("captured log").extend_from_slice(bytes);
+        self.0
+            .lock()
+            .expect("captured log")
+            .extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -304,8 +352,9 @@ async fn a_failed_condition_logs_its_rule_name_and_kind() {
     );
     assert_names_rule_only(&log, "fixture-failing-condition");
     assert!(
-        log.lines()
-            .any(|line| line.contains("fixture-failing-condition") && line.contains("UnknownMethod")),
+        log.lines().any(
+            |line| line.contains("fixture-failing-condition") && line.contains("UnknownMethod")
+        ),
         "the line names the error kind:\n{log}"
     );
 }
@@ -321,4 +370,9 @@ async fn a_failed_template_logs_its_rule_name() {
     .await;
     assert_eq!(outcome.response.decision, HookDecision::Block);
     assert_names_rule_only(&log, "fixture-failing-template");
+    assert!(
+        log.lines()
+            .any(|line| line.contains("fixture-failing-template") && line.contains("kind=")),
+        "the line names the error kind:\n{log}"
+    );
 }

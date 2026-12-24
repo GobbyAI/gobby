@@ -32,10 +32,10 @@ mod ownership_release;
 mod path_host;
 #[path = "driver_hub/release_bounds.rs"]
 mod release_bounds;
-#[path = "driver_hub/rule_bindings.rs"]
-mod rule_bindings;
 #[path = "driver_hub/review_facts.rs"]
 mod review_facts;
+#[path = "driver_hub/rule_bindings.rs"]
+mod rule_bindings;
 #[path = "driver_hub/step_completion.rs"]
 mod step_completion;
 #[path = "support/step_state_fixtures.rs"]

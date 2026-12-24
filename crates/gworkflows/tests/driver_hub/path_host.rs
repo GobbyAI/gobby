@@ -421,12 +421,13 @@ async fn unbound_session_reads_the_same_lent_host() {
 
 // --- Path helpers that really evaluate keep denying (ruling addendum r1, A2 and A3) -------
 
-const GOBBY_HOME: &str = "/fixture/gobby-home";
+/// The lent credential root. Its value carries a sentinel, so an expanded `$GOBBY_HOME`
+/// is recognizable wherever it might leak.
+const GOBBY_HOME: &str = "/fixture/gobby-home-sentinel-7f3a";
+const SENTINEL: &str = "sentinel-7f3a";
 const USER_HOME: &str = "/fixture/home";
 const ALLOWED: &str = "/fixture/checkout/allowed/";
 const DENIED: &str = "Fixture path policy denied the call";
-const SENTINEL_NAME: &str = "FIXTURE_SENTINEL_ROOT";
-const SENTINEL_VALUE: &str = "/fixture/gobby-home/sentinel-7f3a";
 
 fn credential_host() -> PathHost {
     PathHost {
@@ -434,7 +435,6 @@ fn credential_host() -> PathHost {
         environment: HostEnvironment::new([
             ("HOME".into(), USER_HOME.into()),
             ("GOBBY_HOME".into(), GOBBY_HOME.into()),
-            (SENTINEL_NAME.into(), SENTINEL_VALUE.into()),
         ]),
         credential_roots: vec![
             PathBuf::from(GOBBY_HOME),
@@ -462,7 +462,10 @@ struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for CapturedLog {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("captured log").extend_from_slice(bytes);
+        self.0
+            .lock()
+            .expect("captured log")
+            .extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -536,13 +539,26 @@ async fn credential_file_access_denies_credential_reads_and_writes() {
     assert_decisions(
         "credential_file_access(event.data, tool_input)",
         &[
-            ("Read", json!({"file_path": format!("{GOBBY_HOME}/bootstrap.yaml")}), HookDecision::Block),
             (
-                "Write",
-                json!({"file_path": format!("{USER_HOME}/.gobby/.secret_fixture"), "content": "x"}),
+                "Read",
+                json!({"file_path": format!("{GOBBY_HOME}/bootstrap.yaml")}),
                 HookDecision::Block,
             ),
-            ("Read", json!({"file_path": format!("{CHECKOUT}/src/main.rs")}), HookDecision::Allow),
+            (
+                "Read",
+                json!({"file_path": format!("{USER_HOME}/.gobby/.secret_salt")}),
+                HookDecision::Block,
+            ),
+            (
+                "Write",
+                json!({"file_path": format!("{USER_HOME}/.gobby/.secret_salt"), "content": "x"}),
+                HookDecision::Block,
+            ),
+            (
+                "Read",
+                json!({"file_path": format!("{CHECKOUT}/src/main.rs")}),
+                HookDecision::Allow,
+            ),
         ],
     )
     .await;
@@ -589,21 +605,42 @@ async fn plan_write_paths_allowed_denies_a_write_outside_the_plan_artifacts() {
 }
 
 /// A tool path naming a hub environment variable expands for the policy check only; the
-/// expanded value reaches no refusal, rendered reason or log line.
+/// expanded value reaches no refusal, rendered reason or log line. The name is top-level
+/// only, so the block depends on the expansion: the same name under an unexpanded path that
+/// is no credential root is allowed.
 #[tokio::test]
 async fn an_expanded_environment_path_never_reaches_refusals_or_logs() {
     let host = credential_host();
+    let when = "credential_file_access(event.data, tool_input)";
     let (outcome, log) = deliver_tool(
-        denial("credential_file_access(event.data, tool_input)"),
+        denial(when),
         "Read",
-        json!({"file_path": format!("${SENTINEL_NAME}/.secret_fixture")}),
+        json!({"file_path": "$GOBBY_HOME/bootstrap.yaml"}),
         &host,
     )
     .await;
-    assert_eq!(outcome.response.decision, HookDecision::Block);
+    assert_eq!(
+        outcome.response.decision,
+        HookDecision::Block,
+        "the expanded root's top-level credential is denied: {:?}",
+        outcome.response.reason
+    );
     let reason = outcome.response.reason.unwrap_or_default();
     for text in [reason.as_str(), log.as_str()] {
-        assert!(!text.contains(SENTINEL_VALUE), "expanded path leaked:\n{text}");
-        assert!(!text.contains("sentinel-7f3a"), "expanded path leaked:\n{text}");
+        assert!(!text.contains(SENTINEL), "expanded path leaked:\n{text}");
     }
+
+    let (control, _) = deliver_tool(
+        denial(when),
+        "Read",
+        json!({"file_path": "/fixture/elsewhere/bootstrap.yaml"}),
+        &host,
+    )
+    .await;
+    assert_eq!(
+        control.response.decision,
+        HookDecision::Allow,
+        "a top-level name outside every credential root is allowed: {:?}",
+        control.response.reason
+    );
 }
