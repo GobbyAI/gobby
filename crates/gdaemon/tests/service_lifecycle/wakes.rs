@@ -983,12 +983,12 @@ fn the_replacement_barrier_drains_only_envelopes_from_before_its_bind() {
     assert!(!report.processes_alive_at_drop);
 }
 
-const CHANNEL_TYPE: &str = "service_lifecycle_synthetic";
-const CHANNEL: &str = "service-lifecycle-inbound";
-const FETCHES: &str = "service-inbound-fetches.jsonl";
-const INBOUND_EVENTS: &str = "service-inbound-events.jsonl";
-const INBOUND_OPEN: &str = "communications_inbound_open";
-const RECEIVED: &str = "comms.message_received";
+pub(super) const CHANNEL_TYPE: &str = "service_lifecycle_synthetic";
+pub(super) const CHANNEL: &str = "service-lifecycle-inbound";
+pub(super) const FETCHES: &str = "service-inbound-fetches.jsonl";
+pub(super) const INBOUND_EVENTS: &str = "service-inbound-events.jsonl";
+pub(super) const INBOUND_OPEN: &str = "communications_inbound_open";
+pub(super) const RECEIVED: &str = "comms.message_received";
 
 /// Inbound communications wait for the open: the polling adapter fetches nothing and nothing is
 /// stored or fanned out while the barrier is held or in a generation sealed incomplete; the

@@ -34,7 +34,9 @@ fn raise_at_classification(once: bool) -> Value {
     json!({"step": CLASSIFICATION, "action": "raise", "once": once})
 }
 
-fn degraded(daemon: &gobby_test_support::full_daemon::FullDaemon) -> Option<Vec<String>> {
+pub(super) fn degraded(
+    daemon: &gobby_test_support::full_daemon::FullDaemon,
+) -> Option<Vec<String>> {
     let (_, body) = get(daemon, "/api/health")?;
     let names = body["gdaemon"]["degraded"].as_array()?;
     Some(
@@ -234,7 +236,7 @@ fn two_incomplete_generations(daemon: &gobby_test_support::full_daemon::FullDaem
 
 /// The parts of a plain stop or restart refusal on a gate that never opened: the explanation
 /// that a worker an earlier supervisor started cannot be ruled out, and the override flag.
-fn refused_for_an_earlier_worker(output: &std::process::Output) -> bool {
+pub(super) fn refused_for_an_earlier_worker(output: &std::process::Output) -> bool {
     let text = output_text(output);
     !output.status.success() && text.contains("earlier supervisor") && text.contains("--force")
 }
@@ -280,7 +282,7 @@ fn port_is_free(port: u64) -> bool {
 }
 
 /// The incomplete-generation count `gobby status` prints in its admission line.
-fn printed_incomplete(text: &str) -> Option<u64> {
+pub(super) fn printed_incomplete(text: &str) -> Option<u64> {
     let line = text
         .lines()
         .find(|line| line.contains("Worker admission"))?;
@@ -289,7 +291,7 @@ fn printed_incomplete(text: &str) -> Option<u64> {
 }
 
 /// Seeds a home whose barrier fails in every generation and waits for two incomplete ones.
-fn repeating_sealed_barrier(
+pub(super) fn repeating_sealed_barrier(
     directives: Value,
     seed_commands: Vec<Vec<&'static str>>,
     hooks_backend: Option<RouteBackend>,
@@ -313,7 +315,9 @@ fn repeating_sealed_barrier(
 
 /// Waits until a respawned worker's generation is unbound, the window in which the gate answers
 /// the protected-run probe itself.
-fn a_worker_unbound(daemon: &gobby_test_support::full_daemon::FullDaemon) -> Option<String> {
+pub(super) fn a_worker_unbound(
+    daemon: &gobby_test_support::full_daemon::FullDaemon,
+) -> Option<String> {
     let mut state = None;
     wait_until(WAIT, || {
         state = admission_state(daemon);
@@ -345,7 +349,7 @@ fn an_armed_worker_pending(
 /// Asserts that the stop sent its shutdown request, which got the gate's 503, then took the
 /// signal path, that the daemon stopped on its SIGTERM with no kill, and that its front door now
 /// refuses connections.
-fn assert_stopped_on_the_signal_path(
+pub(super) fn assert_stopped_on_the_signal_path(
     daemon: &gobby_test_support::full_daemon::FullDaemon,
     stop: &std::process::Output,
 ) {
