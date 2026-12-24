@@ -64,6 +64,7 @@ OPS = "service-ops.jsonl"
 MONITOR_PASSES = "service-monitor-passes.jsonl"
 HELD = "service-held"
 RELEASE = "service-release"
+CLASSIFICATION_STEP = "hook_barrier_classification"
 ENTRY_FAILED = "service-entry-failed"
 DROP_LISTENER = "service-drop-listener"
 LISTENER_DROPPED = "service-listener-dropped"
@@ -231,6 +232,11 @@ def _held(home: Path, boot: int, step: str) -> Callable[[Any], Any]:
 
             @functools.wraps(original)
             async def held_async(*args: Any, **kwargs: Any) -> Any:
+                if step == CLASSIFICATION_STEP:
+                    result = args[1]
+                    (home / f"service-held-classification-input-{boot}.json").write_text(
+                        json.dumps({"timed_out": result.timed_out, "replayed": result.replayed})
+                    )
                 if _claim(home, held_name):
                     while not release.exists():
                         await asyncio.sleep(POLL_SECONDS)

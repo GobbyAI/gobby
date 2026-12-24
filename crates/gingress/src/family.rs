@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{Method, Response};
 use axum::routing::post;
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
@@ -41,7 +42,7 @@ const fn node_claim(path: &'static str) -> RouteClaim {
 static CLAIMS: [RouteClaim; 2] = [node_claim(REPLAY_PATH), node_claim(RECEIPTS_PATH)];
 
 /// The Hooks family, with access to the request's existing context. Its default backend
-/// is Proxy until the checkpoint's activation commit.
+/// is Native.
 pub struct HooksFamily<S> {
     context: fn(&S) -> &FamilyContext,
 }
@@ -60,6 +61,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for HooksFamily<S> {
 
     fn prefixes(&self) -> &'static [&'static str] {
         &["/api/hooks"]
+    }
+
+    /// Hook ingress, the node replay and receipt rows, and the gateway's rule pass serve
+    /// natively unless `front_door.routes` names the family.
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
     }
 
     /// Serves through the context's door, whose admission its inbox replays share, or else

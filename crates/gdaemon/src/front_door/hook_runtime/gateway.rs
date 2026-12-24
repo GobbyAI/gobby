@@ -122,6 +122,11 @@ impl GatewayPolicy {
         session_id: Uuid,
         project: Option<Uuid>,
     ) -> Result<PolicyOutcome, PolicyError> {
+        let failure_fence = ctx.failure_attempt.get().map(|_| {
+            gobby_core::postgres_pool::FenceCapture::current_for(&self.pool)
+                .unwrap_or_else(|| self.pool.capture_fence())
+                .with_own_flag()
+        });
         // One project for the event and the rule pass: the caller's, else its session's.
         let row = self.session(session_id).await;
         let project = project.or(row.as_ref().map(|row| row.project_id));
@@ -242,6 +247,30 @@ impl GatewayPolicy {
                 hook_definition_reads(Arc::clone(&self.pool))(),
             )
         });
+        if let (Some(attempt), Some(fence), Some(row)) = (
+            ctx.failure_attempt.get(),
+            failure_fence,
+            row.as_ref().filter(|row| project == Some(row.project_id)),
+        ) && ctx
+            .effect_authority
+            .as_ref()
+            .is_some_and(|authority| authority.binds(row.id, row.project_id, row.machine_id))
+            && let Ok(created_at) = time::OffsetDateTime::from_unix_timestamp(
+                row.created_at.timestamp(),
+            )
+            .and_then(|time| time.replace_nanosecond(row.created_at.timestamp_subsec_nanos()))
+        {
+            attempt
+                .receipt
+                .arm(super::pre_dispatch_failure::AdmittedFailure {
+                    fence,
+                    session: row.id,
+                    project: row.project_id,
+                    machine: row.machine_id,
+                    created_at,
+                    identity: ctx.failure_identity(call),
+                });
+        }
         let evaluated = self
             .driver
             .evaluate(DriverInput {
@@ -262,7 +291,13 @@ impl GatewayPolicy {
             .await;
         let response = match evaluated {
             Ok(outcome) => outcome.response,
-            Err(error) => return Ok(self.failed(session_id, call, error).await),
+            Err(error) => {
+                let outcome = self.failed(session_id, call, error).await;
+                if let Some(attempt) = ctx.failure_attempt.get() {
+                    let _ = attempt.evaluation_error.set(error);
+                }
+                return Ok(outcome);
+            }
         };
         if response.decision != HookDecision::Allow {
             let reason = response

@@ -69,6 +69,7 @@ pub struct HookDoor {
     /// The bound execution. Dropping the `HookDoor` drops it, and the port answers 503 again.
     bound: OnceLock<Arc<HookExecution>>,
     lifecycle: HookFlipLifecycle,
+    failure_writer: Option<Arc<super::pre_dispatch_failure::FailureWriter>>,
 }
 
 impl HookDoor {
@@ -113,9 +114,12 @@ impl HookDoor {
 
     pub(crate) async fn shutdown_audit(&self, bound: Duration) -> AllowAuditCounts {
         let audit = &self.lifecycle.passes().allow_audit;
-        tokio::time::timeout(bound, audit.shutdown())
-            .await
-            .unwrap_or_else(|_| audit.counts())
+        let (counts, ()) = tokio::join!(tokio::time::timeout(bound, audit.shutdown()), async {
+            if let Some(writer) = &self.failure_writer {
+                writer.shutdown(tokio::time::Instant::now() + bound).await;
+            }
+        },);
+        counts.unwrap_or_else(|_| audit.counts())
     }
 }
 
@@ -248,9 +252,10 @@ pub(crate) async fn hook_extensions_for_backend(
     let admission = Arc::clone(&passes.admission);
     extensions.insert(Door::new(Arc::clone(&admission)));
     // Serve published the slot when hooks resolve Native; the gateway answers through it.
-    if let Some(gateway) = extensions.get::<GatewaySlot>() {
+    let failure_writer = extensions.get::<GatewaySlot>().and_then(|gateway| {
         passes.bind_gateway(&gateway);
-    }
+        gateway.failure_writer.get().cloned()
+    });
     extensions.insert(RulePass {
         driver: Arc::clone(&passes.hook.driver),
         tools: Arc::clone(&passes.hook.tools),
@@ -280,5 +285,6 @@ pub(crate) async fn hook_extensions_for_backend(
         slot,
         bound: OnceLock::new(),
         lifecycle,
+        failure_writer,
     }
 }

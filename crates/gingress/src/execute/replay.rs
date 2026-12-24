@@ -86,6 +86,7 @@ impl Door {
         }
         let scope = EpochScope::Local;
         let hook_type = envelope.hook_type.clone();
+        let source = envelope.source.clone();
         let critical = envelope.critical;
         let mut pending = match claim_detached(ledger, envelope_id, scope).await {
             Ok(Taken::Owned(mut pending)) => {
@@ -161,7 +162,7 @@ impl Door {
         let response = match result {
             // A minted credential has no caller to go to, so it ends here.
             Ok(outcome) if outcome.hold.is_some() && !answer::encodes_denial(&outcome.response) => {
-                answer::block(REPLAYED_HOLD_REASON)
+                answer::block(&source, &hook_type, REPLAYED_HOLD_REASON)
             }
             Ok(outcome) => outcome.response,
             Err(
@@ -169,7 +170,7 @@ impl Door {
                 | AdapterExecutionError::Failed { message },
             ) => {
                 tracing::warn!(target: LOG, "replayed hook execution failed: {message}");
-                answer::exception(&hook_type, critical, &message)
+                answer::exception(&source, &hook_type, critical, &message)
             }
             Err(error) => {
                 tracing::warn!(target: LOG, "replayed hook left for the next pass: {error}");

@@ -117,16 +117,12 @@ def _is_finite_number(value: object) -> TypeGuard[int | float]:
 
 
 def _validate_engine_path_keys(case_id: str, case: dict[str, Any]) -> None:
-    """Refuse a malformed seed, POSIX marker, proxy opt-in, skip-group label or inline input."""
+    """Refuse a malformed seed, POSIX marker, proxy opt-in, partner ID or inline input."""
     rules_seed.validate_seed(case_id, case.get("seed"))
     if "posix_only" in case and not isinstance(case["posix_only"], bool):
         raise ValueError(f"{case_id}: posix_only must be a bool, got {case['posix_only']!r}")
     if "proxy" in case and case["proxy"] != {"rtk": RTK_FAKE}:
         raise ValueError(f"{case_id}: proxy must be {{'rtk': {RTK_FAKE!r}}}, got {case['proxy']!r}")
-    if "engine_skip_group" in case:
-        label = case["engine_skip_group"]
-        if not isinstance(label, str) or not label:
-            raise ValueError(f"{case_id}: engine_skip_group must be a non-empty string")
     if "pairs_with" in case and not isinstance(case["pairs_with"], str):
         raise ValueError(f"{case_id}: pairs_with must name a case id")
     spec = case.get("input")

@@ -3,8 +3,8 @@
 use chrono::{DateTime, SecondsFormat};
 use gobby_core::json::Json;
 use gobby_core::postgres_pool::Pool;
-use gobby_core::session_variables::{SessionVariableError, mutate_in};
-use gobby_core::tool_error_text::{bounded_identity, extract_error_snippet};
+use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
+use gobby_core::tool_error_text::extract_error_snippet;
 use gobby_core::tool_outcomes::{classify_raw_tool_result, hook_event_tool_outcome};
 use gobby_sessions::counted_calls::{already_counted, remember_counted};
 use gobby_sessions::open_tool_errors::{OpenToolError, normalize_open_tool_error_records};
@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
-    OpenToolErrorIdentity, ToolFailureObservation, extract_target_key, is_wrapper_echo,
+    OpenToolErrorIdentity, ToolFailureObservation, gateway_identity, is_wrapper_echo,
     observe_tool_failure,
 };
 use crate::event::HookEvent;
@@ -64,16 +64,8 @@ pub async fn track_executed_gateway_outcome(
     result: &Value,
     deadline: Instant,
 ) -> Result<(), SessionVariableError> {
-    let identity =
-        |(server, tool, arguments): (&str, &str, &Map<String, Value>)| OpenToolErrorIdentity {
-            tool: bounded_identity(&format!("{server}/{tool}")),
-            target: extract_target_key(
-                &Map::from_iter([("tool_name".into(), json!(tool))]),
-                arguments,
-            ),
-        };
-    let caller = identity(caller);
-    let final_call = identity(dispatched);
+    let caller = gateway_identity(caller.0, caller.1, caller.2);
+    let final_call = gateway_identity(dispatched.0, dispatched.1, dispatched.2);
     let prior = (caller != final_call).then_some(&caller);
     let error = (classify_raw_tool_result(result).succeeded() == Some(false))
         .then(|| extract_error_snippet(&Json::from(result)));
@@ -83,6 +75,46 @@ pub async fn track_executed_gateway_outcome(
             (
                 (),
                 apply(variables, &final_call, prior, error.as_deref(), now, None),
+            )
+        })
+        .await
+    })
+    .await
+}
+
+/// Revalidate the admitted caller under the variable mutation lock and update its exact
+/// tool/target evidence within the caller's captured write fence.
+pub async fn track_pre_dispatch_failure(
+    pool: &Pool,
+    caller: (Uuid, Uuid, Uuid, OffsetDateTime),
+    identity: &OpenToolErrorIdentity,
+    message: &str,
+    deadline: Instant,
+) -> Result<bool, SessionVariableError> {
+    let (session_id, project, machine, created_at) = caller;
+    let Some(created_at) =
+        DateTime::from_timestamp(created_at.unix_timestamp(), created_at.nanosecond())
+    else {
+        return Ok(false);
+    };
+    let now = OffsetDateTime::now_utc();
+    pool.transaction_until(deadline, None, async |txn| {
+        txn.acquire_lock(&SessionVariableMutation { session_id })
+            .await?;
+        let bound = txn
+            .query_opt(
+                "SELECT 1 FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3
+             AND created_at = $4 FOR SHARE",
+                &[&session_id, &project, &machine, &created_at],
+            )
+            .await?;
+        if bound.is_none() {
+            return Ok(false);
+        }
+        mutate_in(txn, session_id, &[OPEN_ERRORS], false, |variables| {
+            (
+                true,
+                apply(variables, identity, None, Some(message), now, None),
             )
         })
         .await

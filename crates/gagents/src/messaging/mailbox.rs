@@ -180,10 +180,7 @@ impl Mailbox {
     }
 
     pub async fn pending(&self, session_id: Uuid) -> Result<Vec<Message>, DomainError> {
-        self.pool
-            .transaction(None, async |tx| pending_in(tx, session_id).await)
-            .await
-            .map_err(DomainError::internal)
+        read_pending(&self.pool, session_id).await
     }
 
     pub async fn pending_count(&self, session_id: Uuid) -> Result<u64, DomainError> {
@@ -672,6 +669,32 @@ pub(crate) async fn get_in(
         &[&id],
     )
     .await
+}
+
+/// Read the recipient's pending mailbox without acknowledging its messages.
+pub async fn read_pending(pool: &Pool, session_id: Uuid) -> Result<Vec<Message>, DomainError> {
+    pool.transaction(None, async |tx| pending_in(tx, session_id).await)
+        .await
+        .map_err(DomainError::internal)
+}
+
+/// Return the supplied IDs that still belong to the recipient's pending mailbox.
+pub async fn pending_ids_in(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>, TransactionError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = tx
+        .query(
+            "SELECT id FROM inter_session_messages
+             WHERE to_session = $1 AND delivered_at IS NULL AND id = ANY($2::uuid[])",
+            &[&session_id, &ids],
+        )
+        .await?;
+    Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 
 /// Pending mailbox in send order, with ID breaking equal timestamps.

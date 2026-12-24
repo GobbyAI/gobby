@@ -319,6 +319,11 @@ impl PendingInteractionStore {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(test)]
+    pub(super) fn timeout_handle(&self, id: Uuid) -> Option<AbortHandle> {
+        self.live().timeouts.get(&id).cloned()
+    }
+
     async fn enter_gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
         #[cfg(test)]
         let _queued = Queued::new(&self.contenders);

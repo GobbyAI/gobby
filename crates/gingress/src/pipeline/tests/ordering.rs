@@ -93,6 +93,7 @@ struct Script {
     startup_staged: Option<Value>,
     /// The delivery's own rule pass stages these.
     rule_staged: StagedEffects,
+    grok_rendered_ids: Option<Value>,
     /// The rule driver runs the pass for no session, clearing the event's binding as the door's
     /// admission does for a session it does not admit.
     rule_unbinds: bool,
@@ -134,6 +135,7 @@ impl Script {
             activate_deferred: false,
             startup_staged: None,
             rule_staged: StagedEffects::default(),
+            grok_rendered_ids: None,
             rule_unbinds: false,
             held_startup_staged: None,
             post_activation_response: None,
@@ -435,11 +437,19 @@ impl GrokPendingContext for Script {
     }
     fn process_response<'a>(
         &'a self,
-        _event: &'a mut HookEvent,
-        _response: &'a mut HookResponse,
+        event: &'a mut HookEvent,
+        response: &'a mut HookResponse,
     ) -> BoxFut<'a, Result<(), PendingContextError>> {
-        Box::pin(async {
+        Box::pin(async move {
             self.call(Action::Process);
+            if let Some(ids) = &self.grok_rendered_ids {
+                let effects = response
+                    .metadata
+                    .entry("_gobby_staged_effects")
+                    .or_insert_with(|| json!({}));
+                effects["session_id"] = event.metadata["_platform_session_id"].clone();
+                effects["grok_context_ids"] = ids.clone();
+            }
             Ok(())
         })
     }
@@ -1893,6 +1903,114 @@ fn a_delivery_without_a_handler_keeps_startup_staged_effects_in_the_receipt() {
     assert!(response.metadata.contains_key("_gobby_delivery_receipt"));
     let staged = staged.expect("a handlerless delivery prepares its receipt");
     assert_eq!(staged.session_variables, Some(json!({"started": true})));
+}
+
+fn carrying_grok_response_script() -> Script {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Reconcile,
+        ToolClasses,
+        Rule,
+        BlockingWebhook,
+        Handle,
+        Enrich,
+        Process,
+        Broadcast,
+        Webhook,
+    ]);
+    script.rule_staged.grok_context_ids = Some(json!(["turn:delivery", "turn:shared"]));
+    script.grok_rendered_ids = Some(json!(["turn:owner", "turn:shared", "turn:owner"]));
+    script
+}
+
+#[test]
+fn carrying_grok_response_appends_owner_context_to_delivery_context() {
+    let script = carrying_grok_response_script();
+    let mut event = event(HookEventType::BeforeTool);
+    event.source = SessionSource::Grok;
+
+    let (result, carried, prepared) = carried_delivery(&script, &mut event);
+
+    let response = result.expect("the Grok response is carried");
+    script.finished();
+    assert_eq!(
+        carried.grok_context_ids,
+        Some(json!(["turn:delivery", "turn:shared", "turn:owner"]))
+    );
+    assert!(!response.metadata.contains_key("_gobby_staged_effects"));
+    assert!(prepared.is_none());
+}
+
+#[test]
+fn carrying_blocked_grok_response_leaves_owner_context_unconsumed() {
+    let mut script = carrying_grok_response_script();
+    script.handler_response = Ok(HookResponse {
+        decision: HookDecision::Block,
+        ..HookResponse::default()
+    });
+    let mut event = event(HookEventType::BeforeTool);
+    event.source = SessionSource::Grok;
+
+    let (result, carried, prepared) = carried_delivery(&script, &mut event);
+
+    let response = result.expect("the blocked Grok response is carried");
+    script.finished();
+    assert_eq!(response.decision, HookDecision::Block);
+    assert_eq!(
+        carried.grok_context_ids,
+        script.rule_staged.grok_context_ids
+    );
+    assert_eq!(
+        response.metadata["_gobby_staged_effects"]["grok_context_ids"],
+        script.grok_rendered_ids.expect("owner context IDs")
+    );
+    assert!(prepared.is_none());
+}
+
+#[test]
+fn carrying_completed_grok_payload_keeps_handler_effects_and_checks_their_owner() {
+    for foreign in [false, true] {
+        let mut script = carrying_grok_response_script();
+        let mut handler = json!({"session_variables": {"handler": true}});
+        if foreign {
+            handler["pending_message_session_id"] = json!(Uuid::nil());
+        }
+        script.handler_response = Ok(HookResponse {
+            metadata: serde_json::Map::from_iter([("_gobby_staged_effects".into(), handler)]),
+            ..HookResponse::default()
+        });
+        let mut event = event(HookEventType::BeforeTool);
+        event.source = SessionSource::Grok;
+
+        let (result, carried, prepared) = carried_delivery(&script, &mut event);
+
+        script.finished();
+        assert!(prepared.is_none());
+        if foreign {
+            assert!(matches!(
+                result,
+                Err(DispatchError::Rule(DriverError::InputUnavailable))
+            ));
+        } else {
+            let response = result.expect("the completed Grok payload is carried");
+            assert_eq!(carried.session_variables, Some(json!({"handler": true})));
+            assert_eq!(
+                carried.grok_context_ids,
+                Some(json!(["turn:delivery", "turn:shared", "turn:owner"]))
+            );
+            assert!(!response.metadata.contains_key("_gobby_staged_effects"));
+        }
+    }
 }
 
 #[test]

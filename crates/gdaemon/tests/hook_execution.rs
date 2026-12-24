@@ -2511,11 +2511,16 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             "decision": {"behavior": "deny", "message": DENY_REASON},
         },
     });
+    // The graceful answer renders in the provider's grammar: Claude's PreToolUse has a context
+    // channel, so the message is its additionalContext (hook_responses.py:57-68).
     let proceeds = json!({
         "continue": true,
-        "systemMessage": "Gobby hook error (non-fatal): cannot carry context without a readable \
-                          queue: response.context (page 1/2), response.context (page 2/2). Tool \
-                          execution will proceed normally.",
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": "Gobby hook error (non-fatal): cannot carry context without a \
+                                  readable queue: response.context (page 1/2), response.context \
+                                  (page 2/2). Tool execution will proceed normally.",
+        },
     });
 
     let claude_tool = ("claude", "pre-tool-use", "PreToolUse");

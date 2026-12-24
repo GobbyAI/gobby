@@ -11,12 +11,14 @@ use gobby_core::route_family::BoxFut;
 use gobby_ingress::pending_tool_context::{ContextScope, PendingToolContexts};
 use gobby_workflows::definitions::ToolScope;
 use gobby_workflows::engine::pass::PassDriver;
+use gobby_workflows::evidence::tool_errors::{OpenToolErrorIdentity, gateway_identity};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::authority::{AuthorizedScope, EffectAuthority};
 use super::completion::CompletionInput;
 use super::in_process::VerifiedScopeCaller;
+use crate::front_door::hook_runtime::pre_dispatch_failure::{FailureAttempt, FailureWriter};
 
 mod installed_scope;
 
@@ -43,6 +45,8 @@ pub struct CallContext {
     /// Where completion records the call's gateway step completion, set by an allowing hook
     /// door policy pass whose authority binds the caller's session row.
     direct_completion: OnceLock<DirectCompletionTarget>,
+    pub(crate) failure_attempt: OnceLock<Arc<FailureAttempt>>,
+    original_failure_identity: OnceLock<OpenToolErrorIdentity>,
 }
 
 /// The provider-context store and verified scope a gateway step completion is recorded in,
@@ -94,6 +98,8 @@ impl CallContext {
             native_rewrite_stamp: OnceLock::new(),
             authorized_scope: OnceLock::new(),
             direct_completion: OnceLock::new(),
+            failure_attempt: OnceLock::new(),
+            original_failure_identity: OnceLock::new(),
         }
     }
 
@@ -106,6 +112,27 @@ impl CallContext {
     /// Where completion records this call's step completion, if the policy pass offered one.
     pub(crate) fn direct_completion(&self) -> Option<&DirectCompletionTarget> {
         self.direct_completion.get()
+    }
+
+    pub(crate) fn bind_failure_writer(&self, writer: Arc<FailureWriter>) {
+        let attempt = self
+            .failure_attempt
+            .get_or_init(|| Arc::new(FailureAttempt::new(writer)));
+        if let Some(budget) = &self.request_budget {
+            let _ = budget.failure_attempt.set(Arc::clone(attempt));
+        }
+    }
+
+    pub(super) fn preserve_failure_identity(&self, call: &CanonicalCall) {
+        self.original_failure_identity
+            .get_or_init(|| gateway_identity(&call.server, &call.tool, &call.arguments));
+    }
+
+    pub(crate) fn failure_identity(&self, call: &CanonicalCall) -> OpenToolErrorIdentity {
+        self.original_failure_identity
+            .get()
+            .cloned()
+            .unwrap_or_else(|| gateway_identity(&call.server, &call.tool, &call.arguments))
     }
 
     pub(super) fn policy_deadline(&self, limit: std::time::Duration) -> tokio::time::Instant {

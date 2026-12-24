@@ -383,6 +383,26 @@ async fn a_replayed_hold_is_denied_and_asks_nobody() {
     assert!(!text.contains("not answered yet"), "{answer}");
 }
 
+/// #27148 (FAIL at RED, where the denial is the neutral `continue: false` block). A replayed
+/// hold's denial takes its source's block shape, a declared native choice: a Claude Stop stores
+/// Claude's block, whose `continue` stays true, with exactly the replayed-hold reason.
+#[tokio::test]
+async fn a_replayed_hold_denial_takes_its_sources_block_shape() {
+    let hold = Arc::new(Broken::default());
+    let shared = Shared::new([Step::Outcome(waiting_on(&hold))], 5.0);
+    let body = envelope(HUB_MACHINE_ID, json!("Stop"));
+
+    let outcome = ended(shared.scripted(body, BOUND)).await;
+
+    assert_eq!(outcome, ReplayOutcome::Settled);
+    assert_eq!(hold.asked.load(Ordering::SeqCst), 0, "nobody is asked");
+    let marker = shared.marker().await.expect("the stored answer");
+    assert_eq!(
+        marker["response"],
+        json!({"continue": true, "decision": "block", "reason": REPLAYED_HOLD_REASON})
+    );
+}
+
 /// A live hook waits behind the replay its session is running.
 #[tokio::test]
 async fn a_live_hook_waits_for_its_sessions_replay() {

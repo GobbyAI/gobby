@@ -322,9 +322,19 @@ async fn serial_db_timeout_expires_an_unanswered_row() -> Result<()> {
 #[tokio::test]
 async fn serial_db_resolve_stops_the_timeout() -> Result<()> {
     let db = Fixture::new().await?;
-    let id = db.create(SESSION, "tool", 1).await?;
+    let id = db.create(SESSION, "tool", 60).await?;
+    let timeout = db.store.timeout_handle(id).expect("created timeout task");
+    assert!(
+        !timeout.is_finished(),
+        "timeout task must be live before resolve"
+    );
     assert!(db.store.resolve(id, "approve", None).await?);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !timeout.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     assert_eq!(
         db.row(id).await?,
         ("resolved".into(), Some("approve".into()), None, true)
@@ -1054,13 +1064,24 @@ mod worker_creation {
     }
 
     async fn blocked_writer(db: &WorkerDb, committing: bool) -> Result<i32> {
+        blocked_writer_on(&db.admin, db.admin_pid, committing).await
+    }
+
+    async fn blocked_writer_on(
+        admin: &impl tokio_postgres::GenericClient,
+        admin_pid: i32,
+        committing: bool,
+    ) -> Result<i32> {
         loop {
-            if let Some(row) = db.admin.query_opt(
+            admin
+                .execute("SELECT pg_stat_clear_snapshot()", &[])
+                .await?;
+            if let Some(row) = admin.query_opt(
                 "SELECT locks.pid FROM pg_locks locks JOIN pg_stat_activity activity USING (pid) \
                  WHERE locks.locktype = 'advisory' AND NOT locks.granted \
                    AND $1 = ANY(pg_blocking_pids(locks.pid)) \
                    AND (activity.query = 'COMMIT') = $2",
-                &[&db.admin_pid, &committing],
+                &[&admin_pid, &committing],
             ).await? {
                 return Ok(row.get(0));
             }
@@ -1627,6 +1648,74 @@ mod worker_creation {
                 "permissionDecisionReason": "Hold-open approval authority is unavailable.",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn serial_db_epoch_rise_after_admission_creates_no_hold() -> Result<()> {
+        let mut db = WorkerDb::new().await?;
+        let fence = WriteFence::new(DEPLOYMENT, 1);
+        let capture = db.pool.capture_fence();
+        assert!(capture.is_armed_for(&db.pool));
+        let admin_pid = db.admin_pid;
+        let epoch_change = db.admin.transaction().await?;
+        epoch_change
+            .query_one("SELECT pg_advisory_xact_lock($1)", &[&fence.key()])
+            .await?;
+        let payload = json!({});
+        let create = db.store.create_admitted(
+            NewInteraction {
+                session_id: SESSION,
+                kind: "tool",
+                provider: "claude",
+                tool_name: None,
+                payload: &payload,
+                timeout_seconds: 30,
+            },
+            super::super::IngressAuthority::Native(capture),
+            tokio::time::Instant::now() + BOUND + BOUND,
+            BOUND + BOUND,
+        );
+        tokio::pin!(create);
+        tokio::select! {
+            result = &mut create => {
+                anyhow::bail!("creation finished before the epoch rose (success={})", result.is_ok());
+            }
+            observed = timeout(BOUND, blocked_writer_on(&epoch_change, admin_pid, false)) => {
+                observed.context("epoch-rise probe: blocked writer not seen")??;
+            }
+        }
+        let updated = epoch_change
+            .execute(
+                "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                &[&DEPLOYMENT],
+            )
+            .await?;
+        assert_eq!(updated, 1);
+        epoch_change.commit().await?;
+
+        let creation = timeout(BOUND, &mut create)
+            .await
+            .context("epoch-rise create: no result after the epoch commit")?;
+        let Err(error) = creation else {
+            anyhow::bail!("creation admitted under the old epoch succeeded");
+        };
+        assert!(error.chain().any(|cause| {
+            cause.to_string() == "stale deployment authority: the write was bound to epoch Some(1), the hub holds Some(2)"
+        }), "the create must refuse the stale epoch");
+        let count: i64 = db
+            .admin
+            .query_one(
+                "SELECT count(*) FROM pending_interactions WHERE session_id = $1",
+                &[&SESSION],
+            )
+            .await?
+            .get(0);
+        assert_eq!(count, 0, "refused creation leaves no interaction row");
+        assert!(
+            db.turns.calls().is_empty(),
+            "refused creation enters no turn wait"
+        );
+        Ok(())
     }
 
     #[tokio::test]

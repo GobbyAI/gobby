@@ -81,18 +81,18 @@ async fn the_exchange_is_native_only_when_hooks_is() {
     let state = default_state().await;
     let default_table = RouteTable::new(&[HOOKS], &BTreeMap::new(), &state);
     assert!(
-        !default_table.native_path(&state, &Method::POST, THREAD_CREDENTIAL_PATH, false),
-        "under the compiled default the exchange is proxied"
+        default_table.native_path(&state, &Method::POST, THREAD_CREDENTIAL_PATH, false),
+        "under the compiled default the exchange is native"
     );
-    let native = BTreeMap::from([("hooks".to_string(), RouteBackend::Native)]);
+    let proxy = BTreeMap::from([("hooks".to_string(), RouteBackend::Proxy)]);
     assert!(
-        RouteTable::new(&[HOOKS], &native, &state).native_path(
+        !RouteTable::new(&[HOOKS], &proxy, &state).native_path(
             &state,
             &Method::POST,
             THREAD_CREDENTIAL_PATH,
             false
         ),
-        "with hooks Native the exchange is native"
+        "with hooks Proxy the exchange is proxied"
     );
 
     let peer: SocketAddr = PEER.parse().expect("the peer address");

@@ -234,6 +234,12 @@ impl RecoveryDriver {
         }
     }
 
+    pub(crate) fn commit_stop(&self) {
+        if let Some(writer) = &self.admission {
+            writer.commit_stop();
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn startup_entries(
         &self,

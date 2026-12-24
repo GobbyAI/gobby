@@ -105,6 +105,9 @@ DRAIN_LOG = "recovery-drain.jsonl"
 FRAMES = "recovery-frames.jsonl"
 RELEASE = "recovery-release"
 REQUESTS = "recovery-requests.jsonl"
+REPLACEMENT_ARM = "recovery-arm-replacement"
+REPLACEMENT_PARKED = "recovery-replacement-parked"
+REPLACEMENT_RELEASE = "recovery-release-replacement"
 ROUTES_TARGET = ("gobby.servers._app_routes", "register_routes")
 HOOKS = "recovery-hooks.jsonl"
 STOP_HOOK_TARGET = ("gobby.hooks.event_handlers._agent", "AgentEventHandlerMixin.handle_stop")
@@ -804,6 +807,27 @@ class _RequestLog:
         await self.app(scope, receive, send)
 
 
+def _park_replacement(home: Path) -> Callable[[Any], Any]:
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        async def parked(*args: Any, **kwargs: Any) -> Any:
+            arm = home / REPLACEMENT_ARM
+            if arm.exists():
+                arm.unlink()
+                _signal(home, REPLACEMENT_PARKED)
+                try:
+                    async with asyncio.timeout(90.0):
+                        while not (home / REPLACEMENT_RELEASE).exists():
+                            await asyncio.sleep(0.1)
+                except TimeoutError as exc:
+                    raise RuntimeError("replacement start_op park exceeded 90 seconds") from exc
+            return await original(*args, **kwargs)
+
+        return parked
+
+    return wrap
+
+
 def install_drain(home: Path, drain: dict[str, Any]) -> None:
     """Record the stop's signal, shutdown entry, clean exit and frames; park one drain point."""
     atexit.register(_drain_event, home, "exit")
@@ -826,6 +850,8 @@ def install_drain(home: Path, drain: dict[str, Any]) -> None:
     requests = drain.get("requests")
     if requests is not None:
         replace(*ROUTES_TARGET, _record_requests(home, str(requests)))
+    if drain.get("park_replacement") is True:
+        replace(*DRAIN_TARGETS["start_op"], _park_replacement(home))
     park = drain.get("park")
     if park is None:
         return
