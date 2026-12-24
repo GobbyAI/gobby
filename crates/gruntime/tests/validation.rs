@@ -280,6 +280,10 @@ fn timezone_accepts_exactly_tzdata_zones() -> Result<()> {
     Ok(())
 }
 
+/// The one-way waiver for a value Python's per-key path stores and the DaemonConfig field's own
+/// limits refuse (#27173 fix list r4 addendum 2, security W1).
+const FIELD_LIMIT_WAIVER: &str = "a1-config.per-key.field-limits";
+
 #[test]
 fn per_key_core_cases_match_python() -> Result<()> {
     let corpus = corpus()?;
@@ -288,8 +292,11 @@ fn per_key_core_cases_match_python() -> Result<()> {
         let key = text(case, "key")?;
         let input = parse(text(case, "input")?)?;
         let answer = validate_value(key, &input);
+        let field_limited = case.get("waiver").and_then(Value::as_str) == Some(FIELD_LIMIT_WAIVER);
         let matched = match (case.get("stored").and_then(Value::as_str), &answer) {
-            (Some(stored), Ok(value)) => json::dumps(value) == stored,
+            // A waived case must refuse with exactly the derived text; Ok is a failure.
+            (Some(_), Err(error)) if field_limited => error.to_string() == text(case, "error")?,
+            (Some(stored), Ok(value)) if !field_limited => json::dumps(value) == stored,
             (None, Err(error)) => error.to_string() == text(case, "error")?,
             _ => false,
         };

@@ -9,7 +9,7 @@ use serde_json::{Map, Value as Json, json};
 use uuid::Uuid;
 
 use crate::condition::helpers::{
-    self, CHECKOUT_WRITE_PATHS_MATCH,
+    self, CHECKOUT_WRITE_PATHS_MATCH, ProjectlessDotAnchor,
     assistant_response::assistant_response_text,
     sessions::{HelperQueries, Reads},
 };
@@ -81,7 +81,8 @@ pub(super) fn is_checkout_helper(name: &str) -> bool {
 
 impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
     /// A handler can fill the first argument from text the agent wrote, so that argument supplies
-    /// no directory: they are the delivery's.
+    /// no directory: they are the delivery's. A `./` write pattern with no verified project root
+    /// raises, where Python anchors it at that argument (#27173 fix list r4 addendum c1679fcd).
     fn call(
         &mut self,
         project_id: Option<Uuid>,
@@ -133,9 +134,13 @@ impl<B: NodeCheckoutBackend + Send> CheckoutHelpers for CheckoutReads<'_, B> {
             _ => {}
         }
         match name {
-            CHECKOUT_WRITE_PATHS_MATCH => {
-                helpers::call_checkout_write_paths_match(self, project_id, None, &args)
-            }
+            CHECKOUT_WRITE_PATHS_MATCH => helpers::call_checkout_write_paths_match(
+                self,
+                project_id,
+                None,
+                ProjectlessDotAnchor::NoAnchor,
+                &args,
+            ),
             NAVIGATION_REQUIRES_INDEX => {
                 helpers::navigation::navigation_requires_index(self, variables, &args)
             }
@@ -713,6 +718,7 @@ impl<B: NodeCheckoutBackend + Send> Scope for PassScope<'_, '_, '_, '_, '_, B> {
                 self.reads,
                 self.input.project_id,
                 self.input.project_path,
+                ProjectlessDotAnchor::DeliveryCwd,
                 &args,
             );
             return Box::pin(async move { result });

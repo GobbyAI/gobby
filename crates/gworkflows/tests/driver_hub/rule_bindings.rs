@@ -218,29 +218,36 @@ async fn a_bound_turn_end_without_stop_analysis_fails_closed() {
 
 // --- F6: wait facts on a turn end ------------------------------------------------------
 
-const WAIT_GATE: &str = "not has_durable_stop_wait() or _has_active_agent_wait \
-     or _has_active_coordination_wait or _active_coordination_wait_count";
+/// One gate per wait fact, each true only on that fact's default (False, False, False, None).
+const WAIT_GATES: [&str; 4] = [
+    "not has_durable_stop_wait()",
+    "_has_active_agent_wait == False",
+    "_has_active_coordination_wait == False",
+    "_active_coordination_wait_count is None",
+];
 
-/// A turn end with no session reads Python's four wait defaults (core.py:351-354, :396-399):
-/// the synthetic gate evaluates without error, so its negated wait helper blocks on the
-/// default False rather than failing closed on an unknown.
+/// A turn end with no session reads Python's four wait defaults (core.py:351-354, :396-399).
+/// Each fact gets its own delivery, so no `or` short-circuit hides an unbound one: every gate
+/// evaluates without error and blocks on its default rather than failing closed on an unknown.
 #[tokio::test]
 async fn an_unbound_turn_end_reads_the_wait_defaults() {
     for kind in [HookEventType::Stop, HookEventType::AfterAgent] {
-        let (outcome, log) = logged_delivery(
-            turn_end(kind, None),
-            vec![rule("fixture-wait", "turn_end", WAIT_GATE, REASON)],
-        )
-        .await;
-        assert!(
-            blocked_with_reason(&outcome),
-            "{kind:?}: {:?}",
-            outcome.response.reason
-        );
-        assert!(
-            !log.contains("rule condition failed"),
-            "{kind:?} without a session binds the wait defaults: {log}"
-        );
+        for gate in WAIT_GATES {
+            let (outcome, log) = logged_delivery(
+                turn_end(kind, None),
+                vec![rule("fixture-wait", "turn_end", gate, REASON)],
+            )
+            .await;
+            assert!(
+                blocked_with_reason(&outcome),
+                "{kind:?} {gate}: {:?}",
+                outcome.response.reason
+            );
+            assert!(
+                !log.contains("rule condition failed"),
+                "{kind:?} without a session binds `{gate}` to its default: {log}"
+            );
+        }
     }
 }
 

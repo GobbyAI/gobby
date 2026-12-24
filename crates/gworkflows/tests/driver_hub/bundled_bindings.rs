@@ -365,17 +365,18 @@ async fn deliver(
     data: &Value,
     context: Context,
 ) -> Delivery {
-    deliver_with(rule, kind, data, context, &context.variables()).await
+    deliver_with(rule, kind, data, context, &context.variables(), None).await
 }
 
-/// Deliver one rule alone over the given session variables. The session reader is the
-/// stored-seat fixture, lent through `DriverInput::session_queries` (engine/driver.rs:63-65).
+/// Deliver one rule alone over the given session variables and delivery cwd. The session reader
+/// is the stored-seat fixture, lent through `DriverInput::session_queries` (engine/driver.rs:63-65).
 async fn deliver_with(
     rule: StoredRule,
     kind: HookEventType,
     data: &Value,
     context: Context,
     variables: &Value,
+    cwd: Option<&str>,
 ) -> Delivery {
     let log = CapturedLog::default();
     let writer = log.clone();
@@ -401,6 +402,9 @@ async fn deliver_with(
     let mut hook = event(SessionSource::Claude);
     hook.event_type = kind;
     hook.data = data.as_object().cloned().unwrap_or_default();
+    if let Some(cwd) = cwd {
+        hook.cwd = Some(cwd.to_owned());
+    }
     let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
     let mut admission = Admission::default();
     let mut seat = StoredSeat::operator();
@@ -503,6 +507,7 @@ async fn the_lent_workspace_reader_refuses_a_write_outside_the_seat_folder() {
             &data,
             Context::Spawned,
             &variables,
+            None,
         )
         .await;
         assert!(delivery.evaluated, "the workspace rule was not evaluated");
@@ -537,6 +542,55 @@ async fn a_projectless_dot_pattern_is_a_non_match() {
             ..note_row()
         };
         let delivery = deliver(rule, HookEventType::BeforeTool, &write, Context::Plain).await;
+        assert!(delivery.evaluated, "{when}: not evaluated");
+        assert!(
+            delivery.failures.is_empty(),
+            "{when}: {:?}",
+            delivery.failures
+        );
+        assert_eq!(delivery.blocked, blocks, "{when}");
+    }
+}
+
+/// A projectless delivery whose trusted cwd is inside a checkout anchors a `./` write pattern at
+/// `current_project_root` over that cwd, as Python's does (condition_helpers_paths.py:86-90,
+/// _path_scope.py:125-139): `./docs/.*` matches `docs/a.md`, so the plain form blocks and the
+/// negated form does not. The step-handler arm keeps no such anchor (#27173 fix list r4 addendum
+/// c1679fcd); step_tools.rs proves that side.
+#[tokio::test]
+async fn a_projectless_dot_pattern_anchors_at_the_delivery_cwd_checkout() {
+    let dir = tempfile::tempdir().expect("temporary checkout");
+    let root = dir.path().canonicalize().expect("absolute checkout path");
+    std::fs::create_dir(root.join(".gobby")).expect("marker directory");
+    let marker = json!({"id": Uuid::new_v4().to_string()}).to_string();
+    std::fs::write(root.join(".gobby/project.json"), marker).expect("project marker");
+    let cwd = root.to_str().expect("UTF-8 checkout path");
+    let write = json!({
+        "tool_name": "Write",
+        "tool_input": {"file_path": format!("{cwd}/docs/a.md"), "content": "fixture"},
+    });
+    let call = "write_paths_match(event.data, tool_input, './docs/.*')";
+    for (when, blocks) in [(call.to_owned(), true), (format!("not {call}"), false)] {
+        let rule = StoredRule {
+            name: "fixture-dot-pattern".into(),
+            definition: Some(json!({
+                "event": "before_tool",
+                "mandatory": true,
+                "when": when,
+                "effects": [{"type": "block", "reason": "Fixture dot pattern"}],
+            })),
+            ..note_row()
+        };
+        let context = Context::Plain;
+        let delivery = deliver_with(
+            rule,
+            HookEventType::BeforeTool,
+            &write,
+            context,
+            &context.variables(),
+            Some(cwd),
+        )
+        .await;
         assert!(delivery.evaluated, "{when}: not evaluated");
         assert!(
             delivery.failures.is_empty(),
