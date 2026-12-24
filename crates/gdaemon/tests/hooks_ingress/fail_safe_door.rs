@@ -5,11 +5,14 @@
 //! keeps the neutral block (hooks.py:247).
 
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use gobby_ingress::adapter_execution::AdapterExecutionError;
-use serde_json::{Value, json};
+#[cfg(unix)]
+use serde_json::Value;
+use serde_json::json;
 
 use super::{
     HUB_MACHINE_ID, Home, PEER, ScriptedAdapter, Step, envelope, hook_post, observe_with_calls,
@@ -47,6 +50,7 @@ async fn an_adapter_failure_on_a_claude_stop_answers_claudes_block() {
 
 /// CONTROL (PASS at RED and after GREEN). A claim failure on a Claude Stop runs no adapter and
 /// keeps the neutral block. The marker folder is read-only, so the claim cannot be written.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_claim_failure_on_a_claude_stop_keeps_the_neutral_block() {
     let home = Home::new(Some(HUB_MACHINE_ID));
