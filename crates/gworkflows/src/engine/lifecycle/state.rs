@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 /// block_batching.py:30.
-const BLOCK_SCOPES: &str = "_last_blocked_scopes";
+pub(in crate::engine) const BLOCK_SCOPES: &str = "_last_blocked_scopes";
 /// block_batching.py:27.
 const AGENT_CONTEXT_KEYS: [&str; 2] = ["agent_id", "subagent_id"];
 

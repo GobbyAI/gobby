@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use gobby_core::admission::py_strip;
 use gobby_core::deployment::resolve_links;
@@ -37,6 +38,9 @@ const UNREADABLE_CELL: &str = "unattributed pending call blocks every proof: a p
 pub struct CodexObservationLimits {
     pending_bytes: u64,
     tail_bytes: u64,
+    /// Re-reads of a rollout whose pending record may still be mid-write (hooks_adapter.py:79-80).
+    pending_record_retries: u64,
+    pending_record_retry_interval_ms: u64,
 }
 
 impl Default for CodexObservationLimits {
@@ -44,6 +48,8 @@ impl Default for CodexObservationLimits {
         Self {
             pending_bytes: 16 * 1024 * 1024,
             tail_bytes: 1024 * 1024,
+            pending_record_retries: 2,
+            pending_record_retry_interval_ms: 200,
         }
     }
 }
@@ -57,11 +63,24 @@ impl CodexObservationLimits {
                 .and_then(Value::as_u64)
                 .filter(|value| *value > 0)
         };
+        let capped = |key, cap: u64| {
+            values
+                .get(key)
+                .and_then(Value::as_u64)
+                .filter(|value| *value <= cap)
+        };
         Self {
             pending_bytes: positive("codex_hook_observations.pending_bytes")
                 .unwrap_or(defaults.pending_bytes),
             tail_bytes: positive("codex_hook_observations.tail_bytes")
                 .unwrap_or(defaults.tail_bytes),
+            pending_record_retries: capped("codex_hook_observations.pending_record_retries", 5)
+                .unwrap_or(defaults.pending_record_retries),
+            pending_record_retry_interval_ms: capped(
+                "codex_hook_observations.pending_record_retry_interval_ms",
+                1000,
+            )
+            .unwrap_or(defaults.pending_record_retry_interval_ms),
         }
     }
 }
@@ -223,13 +242,31 @@ impl CodexObservations for SessionCodexObservations {
         _data: &Map<String, Value>,
         command: &str,
     ) -> Option<PendingShell> {
-        Some(
-            pending_shell(&self.complete_records()?, command).unwrap_or_else(|| {
-                PendingShell::Refused {
-                    reason: "rollout has no unique, proven pending workdir".into(),
-                }
-            }),
-        )
+        self.session.as_ref()?;
+        let refused = || PendingShell::Refused {
+            reason: "rollout has no unique, proven pending workdir".into(),
+        };
+        // hooks_adapter.py:322-327: only an unreadable or changing rollout, an incomplete
+        // record, and no matching pending call re-read; the last answer stands once spent.
+        let mut retries = self.limits.pending_record_retries;
+        loop {
+            let unproven = match self
+                .complete_records()
+                .map(|lines| pending_shell(&lines, command))
+            {
+                Some(Some(Lookup::Settled(shell))) => return Some(shell),
+                Some(None) => return Some(refused()),
+                Some(Some(Lookup::Unmatched)) => Some(refused()),
+                None => None,
+            };
+            if retries == 0 {
+                return unproven;
+            }
+            retries -= 1;
+            std::thread::sleep(Duration::from_millis(
+                self.limits.pending_record_retry_interval_ms,
+            ));
+        }
     }
 
     fn command_execution_result(
@@ -310,7 +347,14 @@ struct CallInput {
     cwd: Option<String>,
 }
 
-fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
+/// One complete snapshot's answer. `None` from `pending_shell` refuses without a retry.
+enum Lookup {
+    Settled(PendingShell),
+    /// No pending call runs the command yet; its record may still be unflushed.
+    Unmatched,
+}
+
+fn pending_shell(lines: &[String], command: &str) -> Option<Lookup> {
     let mut parser = TranscriptParser::new(CliFormat::Codex, None, None, || {
         chrono::DateTime::UNIX_EPOCH
     });
@@ -396,9 +440,9 @@ fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
             })
         });
     if unreadable_cell {
-        return Some(PendingShell::Refused {
+        return Some(Lookup::Settled(PendingShell::Refused {
             reason: UNREADABLE_CELL.into(),
-        });
+        }));
     }
     if !unreadable_sessions.is_empty() {
         return None;
@@ -424,7 +468,7 @@ fn pending_shell(lines: &[String], command: &str) -> Option<PendingShell> {
             });
         }
     }
-    matching
+    Some(matching.map_or(Lookup::Unmatched, Lookup::Settled))
 }
 
 fn pending_invocations(

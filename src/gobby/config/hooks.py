@@ -23,6 +23,18 @@ class CodexHookObservationConfig(BaseModel):
         gt=0,
         description="Maximum rollout tail size for completed commands and reasoning effort",
     )
+    pending_record_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description="Re-reads of a rollout whose pending shell record may still be mid-write",
+    )
+    pending_record_retry_interval_ms: int = Field(
+        default=200,
+        ge=0,
+        le=1000,
+        description="Milliseconds between pending shell record re-reads",
+    )
 
 
 def _require_context_limit_floor(value: int) -> int:

@@ -19,7 +19,7 @@ mod repeat_reason;
 mod response;
 mod review_facts;
 mod rewrite;
-mod state;
+pub(in crate::engine) mod state;
 mod stop_accounting;
 mod stop_analysis;
 mod stop_refusal;

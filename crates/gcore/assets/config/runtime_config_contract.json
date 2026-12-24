@@ -2238,6 +2238,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 2,
+      "description": "Re-reads of a rollout whose pending shell record may still be mid-write",
+      "key": "codex_hook_observations.pending_record_retries",
+      "machineExport": false,
+      "namespace": "codex_hook_observations",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 200,
+      "description": "Milliseconds between pending shell record re-reads",
+      "key": "codex_hook_observations.pending_record_retry_interval_ms",
+      "machineExport": false,
+      "namespace": "codex_hook_observations",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 1048576,
       "description": "Maximum rollout tail size for completed commands and reasoning effort",
       "key": "codex_hook_observations.tail_bytes",

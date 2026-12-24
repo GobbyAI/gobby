@@ -352,9 +352,8 @@ async fn a_failed_condition_logs_its_rule_name_and_kind() {
     );
     assert_names_rule_only(&log, "fixture-failing-condition");
     assert!(
-        log.lines().any(
-            |line| line.contains("fixture-failing-condition") && line.contains("UnknownMethod")
-        ),
+        log.lines()
+            .any(|line| line.contains("fixture-failing-condition") && line.contains("kind=Subset")),
         "the line names the error kind:\n{log}"
     );
 }

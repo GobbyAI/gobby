@@ -105,6 +105,7 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
                         .as_deref_mut()
                         .map(|queries| queries as &mut (dyn HelperQueries + Send)),
                     task_queries: None,
+                    source: Some(self.session_source),
                 },
                 Some(&mut self.observations),
             )
