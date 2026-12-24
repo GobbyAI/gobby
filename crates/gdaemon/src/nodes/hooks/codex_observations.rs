@@ -488,6 +488,9 @@ mod tests {
 
     const MACHINE: Uuid = Uuid::from_u128(1);
 
+    #[path = "retry_tests.rs"]
+    mod retry_tests;
+
     fn private_directory() -> std::io::Result<tempfile::TempDir> {
         let directory = tempfile::tempdir()?;
         #[cfg(unix)]

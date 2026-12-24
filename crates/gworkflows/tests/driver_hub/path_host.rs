@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use gobby_workflows::condition::helpers::paths::PathHost;
+use gobby_workflows::condition::helpers::read_path_patterns::HostEnvironment;
 use gobby_workflows::definitions::StoredRule;
 use gobby_workflows::engine::driver::{
     DeliveryOwnership, DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver,
@@ -416,4 +417,193 @@ async fn unbound_session_reads_the_same_lent_host() {
 
     let unhosted = deliver(vec![scratch_gate()], &inside, None, global, None).await;
     assert!(blocked_by(&unhosted, SCRATCH_REASON));
+}
+
+// --- Path helpers that really evaluate keep denying (ruling addendum r1, A2 and A3) -------
+
+const GOBBY_HOME: &str = "/fixture/gobby-home";
+const USER_HOME: &str = "/fixture/home";
+const ALLOWED: &str = "/fixture/checkout/allowed/";
+const DENIED: &str = "Fixture path policy denied the call";
+const SENTINEL_NAME: &str = "FIXTURE_SENTINEL_ROOT";
+const SENTINEL_VALUE: &str = "/fixture/gobby-home/sentinel-7f3a";
+
+fn credential_host() -> PathHost {
+    PathHost {
+        resolved_home: PathBuf::from(USER_HOME),
+        environment: HostEnvironment::new([
+            ("HOME".into(), USER_HOME.into()),
+            ("GOBBY_HOME".into(), GOBBY_HOME.into()),
+            (SENTINEL_NAME.into(), SENTINEL_VALUE.into()),
+        ]),
+        credential_roots: vec![
+            PathBuf::from(GOBBY_HOME),
+            PathBuf::from(format!("{USER_HOME}/.gobby")),
+        ],
+        ..scratch_host()
+    }
+}
+
+fn denial(when: &str) -> StoredRule {
+    rule(
+        915,
+        "fixture-path-denial",
+        json!({
+            "event": "before_tool",
+            "mandatory": true,
+            "when": when,
+            "effects": [{"type": "block", "reason": DENIED}],
+        }),
+    )
+}
+
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("captured log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One delivery of `tool` with a lent host and the admitted checkout, with its captured log.
+async fn deliver_tool(
+    rule: StoredRule,
+    tool: &str,
+    tool_input: Value,
+    host: &PathHost,
+) -> (DriverOutcome, String) {
+    let log = CapturedLog::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let reads = fixture_fact_reads(None, false);
+    let probe = Arc::new(Probe::default());
+    let driver = subject_with_store(
+        vec![rule],
+        probe.clone(),
+        Arc::new(lifecycle(Seams::default())),
+        CheckoutStore(ProbeStore(probe)),
+    );
+    let mut hook = event(SessionSource::Claude);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data = Map::from_iter([
+        ("tool_name".to_owned(), json!(tool)),
+        ("tool_input".to_owned(), tool_input),
+    ]);
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut admission = Admission::default();
+    let input = DriverInput {
+        project: PassProject::Project(PROJECT),
+        ownership: Some(DeliveryOwnership {
+            reads: &reads,
+            project_path: CHECKOUT.to_owned(),
+        }),
+        ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+    };
+    let outcome = driver
+        .evaluate_with_path_host(input, host, None)
+        .await
+        .expect("complete the admitted fixture delivery");
+    let text = String::from_utf8_lossy(&log.0.lock().expect("captured log")).into_owned();
+    (outcome, text)
+}
+
+async fn assert_decisions(when: &str, rows: &[(&str, Value, HookDecision)]) {
+    let host = credential_host();
+    for (tool, tool_input, expected) in rows {
+        let (outcome, _) = deliver_tool(denial(when), tool, tool_input.clone(), &host).await;
+        assert_eq!(
+            outcome.response.decision, *expected,
+            "{when} for {tool} {tool_input}: {:?}",
+            outcome.response.reason
+        );
+    }
+}
+
+#[tokio::test]
+async fn credential_file_access_denies_credential_reads_and_writes() {
+    assert_decisions(
+        "credential_file_access(event.data, tool_input)",
+        &[
+            ("Read", json!({"file_path": format!("{GOBBY_HOME}/bootstrap.yaml")}), HookDecision::Block),
+            (
+                "Write",
+                json!({"file_path": format!("{USER_HOME}/.gobby/.secret_fixture"), "content": "x"}),
+                HookDecision::Block,
+            ),
+            ("Read", json!({"file_path": format!("{CHECKOUT}/src/main.rs")}), HookDecision::Allow),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn write_paths_within_denies_a_write_outside_its_directories() {
+    assert_decisions(
+        &format!("not write_paths_within(event.data, tool_input, ['{ALLOWED}'])"),
+        &[
+            (
+                "Write",
+                json!({"file_path": format!("{ALLOWED}note.md"), "content": "x"}),
+                HookDecision::Allow,
+            ),
+            (
+                "Write",
+                json!({"file_path": format!("{CHECKOUT}/src/main.rs"), "content": "x"}),
+                HookDecision::Block,
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn plan_write_paths_allowed_denies_a_write_outside_the_plan_artifacts() {
+    assert_decisions(
+        "not plan_write_paths_allowed(tool_input, source)",
+        &[
+            (
+                "Write",
+                json!({"file_path": format!("{CHECKOUT}/.gobby/plans/fixture.md"), "content": "x"}),
+                HookDecision::Allow,
+            ),
+            (
+                "Write",
+                json!({"file_path": format!("{CHECKOUT}/src/main.rs"), "content": "x"}),
+                HookDecision::Block,
+            ),
+        ],
+    )
+    .await;
+}
+
+/// A tool path naming a hub environment variable expands for the policy check only; the
+/// expanded value reaches no refusal, rendered reason or log line.
+#[tokio::test]
+async fn an_expanded_environment_path_never_reaches_refusals_or_logs() {
+    let host = credential_host();
+    let (outcome, log) = deliver_tool(
+        denial("credential_file_access(event.data, tool_input)"),
+        "Read",
+        json!({"file_path": format!("${SENTINEL_NAME}/.secret_fixture")}),
+        &host,
+    )
+    .await;
+    assert_eq!(outcome.response.decision, HookDecision::Block);
+    let reason = outcome.response.reason.unwrap_or_default();
+    for text in [reason.as_str(), log.as_str()] {
+        assert!(!text.contains(SENTINEL_VALUE), "expanded path leaked:\n{text}");
+        assert!(!text.contains("sentinel-7f3a"), "expanded path leaked:\n{text}");
+    }
 }

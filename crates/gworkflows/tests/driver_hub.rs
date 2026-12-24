@@ -1,5 +1,7 @@
 #[path = "driver_hub/base_merge_authority.rs"]
 mod base_merge_authority;
+#[path = "driver_hub/bundled_bindings.rs"]
+mod bundled_bindings;
 #[path = "driver_hub/checkout_roots.rs"]
 mod checkout_roots;
 #[path = "driver_hub/claim_binding.rs"]
@@ -30,6 +32,8 @@ mod ownership_release;
 mod path_host;
 #[path = "driver_hub/release_bounds.rs"]
 mod release_bounds;
+#[path = "driver_hub/rule_bindings.rs"]
+mod rule_bindings;
 #[path = "driver_hub/review_facts.rs"]
 mod review_facts;
 #[path = "driver_hub/step_completion.rs"]
