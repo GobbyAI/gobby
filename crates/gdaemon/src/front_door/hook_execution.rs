@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::io::{self, ErrorKind};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -26,42 +26,36 @@ use gobby_ingress::adapters::agy::{
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::{is_post_tool, spill_path};
-use gobby_ingress::adapters::codex::CodexObservations;
 use gobby_ingress::adapters::droid;
 use gobby_ingress::adapters::grok::names_overflow;
 use gobby_ingress::adapters::{AdapterKind, select};
-use gobby_ingress::cwd_marker_checkout::{CheckoutRegistrationError, CwdMarkerCheckoutPort};
 use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::Envelope;
 use gobby_ingress::handlers::agent::messages::PendingMessageReservations;
 use gobby_ingress::pipeline::ordering::HookManager;
 use gobby_ingress::pipeline::receipt::{ReceiptPreparation, UnboundReceiptPreparation};
-use gobby_ingress::project::ProjectError;
-use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::transcript_service::TranscriptHost;
-use gobby_sessions::transcripts::raw_read::TranscriptRoots;
-use gobby_workflows::engine::driver::{AdmissionRelease, DriverError, RuleDriver};
-use gobby_workflows::engine::lifecycle::tool_identity;
-use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
+use gobby_workflows::engine::driver::AdmissionRelease;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
-use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
+use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
-use super::hook_runtime::policy::{RegisteredTools, SessionActivation, status_sink};
+use super::hook_runtime::policy::status_sink;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
-use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
+use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 
 mod answer;
 mod binding_reads;
+mod failures;
 pub mod lanes;
 mod lifecycle_route;
 mod origin;
 mod pending_messages;
+mod ports;
 pub(crate) mod replay;
 mod replay_evidence;
 mod session_claim;
@@ -70,130 +64,18 @@ mod steps;
 use crate::hook_inbox_drain::ReplayBinding;
 use answer::{LaneHold, broadcast};
 use binding_reads::{bound_session, proven_session};
+pub use failures::project_error;
+use failures::{failed, failed_pass, registration_error, unavailable};
 use lanes::{LaneHandles, Lanes, SweepMode};
+pub use ports::{
+    AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsFactory, CodexObservationsPort,
+    CwdMarkerCheckouts, DroidSessionsRoot, GrokSessionsRoot, ReceiptStore, RulePass,
+    UnboundCheckoutBackend, agy_brain_root, claude_projects_root, droid_sessions_root,
+    grok_sessions_root, receipt_store, session_codex_observations,
+};
 use session_claim::{Attribution, HookCaller, ProvenClaim, attributed_session, claim};
 pub(super) use steps::row_binding;
 use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continue};
-
-/// The rule pass a delivery runs through. The driver owns audit records and session
-/// variables, and derives whether it may rewrite tool input from the event's source.
-pub struct RulePass {
-    pub driver: Arc<dyn RuleDriver>,
-    pub tools: Arc<dyn RegisteredTools>,
-    pub activation: Arc<dyn SessionActivation>,
-}
-
-/// Builds the Codex observations for one delivery from its admitted scope, this hub's
-/// machine id, its checked session row and the active configuration's read limits. Without
-/// a row they must observe nothing. No delivery is passed, because a path in a hook is not
-/// a trusted file location.
-pub type CodexObservationsFactory = dyn Fn(EpochScope, Uuid, Option<&SessionRow>, CodexObservationLimits) -> Box<dyn CodexObservations>
-    + Send
-    + Sync;
-
-/// The Codex observations factory, as a context extension.
-pub struct CodexObservationsPort(pub Arc<CodexObservationsFactory>);
-
-/// The production factory. It trusts only Codex's sessions directory under the OS `home`
-/// (Python's `CODEX_SESSIONS_DIR`, codex_impl/client.py:35); without a home it observes nothing.
-pub fn session_codex_observations(home: Option<&Path>) -> CodexObservationsPort {
-    let trusted: Vec<PathBuf> = home
-        .map(|home| home.join(".codex/sessions"))
-        .into_iter()
-        .collect();
-    CodexObservationsPort(Arc::new(move |scope, hub, row, limits| {
-        let roots = TranscriptRoots {
-            transcript_roots: &trusted,
-            // The observations never read the archive.
-            archive_dir: Path::new(""),
-        };
-        Box::new(
-            SessionCodexObservations::from_session(scope, hub, row, &roots).with_limits(limits),
-        )
-    }))
-}
-
-/// The one directory a Claude saved result may be read back under, as a context extension.
-/// While none is bound, every saved result's notice stays as it arrived.
-pub struct ClaudeProjectsRoot(pub Option<PathBuf>);
-
-/// The production root: Claude's projects directory under the OS `home`. A delivery never
-/// names it; without a home no saved result is read.
-pub fn claude_projects_root(home: Option<&Path>) -> ClaudeProjectsRoot {
-    ClaudeProjectsRoot(home.map(|home| home.join(".claude/projects")))
-}
-
-/// The one directory a Grok overflow file may be read back under, as a context extension.
-/// While none is bound, every truncated Grok result stays as it arrived.
-pub struct GrokSessionsRoot(pub Option<PathBuf>);
-
-/// The production root: Grok's sessions directory under the OS `home`. A delivery never
-/// names it; without a home no overflow file is read.
-pub fn grok_sessions_root(home: Option<&Path>) -> GrokSessionsRoot {
-    GrokSessionsRoot(home.map(|home| home.join(".grok/sessions")))
-}
-
-/// The one directory a Droid session's transcript may be read under, as a context extension.
-/// While none is bound, no Droid transcript is read.
-pub struct DroidSessionsRoot(pub Option<PathBuf>);
-
-/// The production root: Droid's sessions directory under the OS `home`. A delivery never
-/// names it; without a home no transcript is read.
-pub fn droid_sessions_root(home: Option<&Path>) -> DroidSessionsRoot {
-    DroidSessionsRoot(home.map(|home| home.join(".factory/sessions")))
-}
-
-/// The one directory an AGY conversation's transcript may be read under, as a context
-/// extension. While none is bound, no AGY transcript is read.
-pub struct AgyBrainRoot(pub Option<PathBuf>);
-
-/// The production root: AGY's brain directory under the OS `home`. A delivery never names
-/// it; without a home no transcript is read.
-pub fn agy_brain_root(home: Option<&Path>) -> AgyBrainRoot {
-    AgyBrainRoot(home.map(|home| home.join(".gemini/antigravity-cli/brain")))
-}
-
-/// The projects domain's cwd-marker checkout writer, as a context extension.
-pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
-
-/// The hub's delivery receipt preparation, as a context extension.
-pub struct ReceiptStore(pub Arc<dyn ReceiptPreparation>);
-
-/// The production receipt store: the hub's own `hook_receipt_effects` over `pool`, the armed
-/// serve pool, on the wall clock. Nothing binds it yet.
-pub fn receipt_store(pool: Arc<Pool>) -> ReceiptStore {
-    ReceiptStore(Arc::new(HubReceiptPreparation::new(
-        pool,
-        Arc::new(chrono::Utc::now),
-    )))
-}
-
-/// The node checkout transport, until the node hook transport binds it. Every node read
-/// fails closed as a closed channel.
-pub struct UnboundCheckoutBackend;
-
-impl NodeCheckoutBackend for UnboundCheckoutBackend {
-    fn read(
-        &mut self,
-        _machine_id: Uuid,
-        _request: NodeRequest,
-    ) -> Result<NodeReply, NodeReadError> {
-        Err(NodeReadError::TransportClosed)
-    }
-}
-
-/// The door's answer for a project the hook could not resolve: a refused request for a
-/// project nothing names (hooks.py:730), a failed hook for a failed read (hooks.py:863).
-pub fn project_error(error: &ProjectError) -> AdapterExecutionError {
-    match error {
-        ProjectError::NoCheckoutRow { .. } | ProjectError::NoProjectJson(_) => {
-            AdapterExecutionError::InvalidRequest {
-                message: error.to_string(),
-            }
-        }
-        ProjectError::ReadUnavailable(_) => failed(error.to_string()),
-    }
-}
 
 /// The adapter execution binding over the daemon's handles.
 pub struct HookExecution {
@@ -901,86 +783,6 @@ impl AdmissionRelease for Held {
 /// The answer that leaves a saved result's notice as it arrived.
 fn refused_read() -> io::Error {
     ErrorKind::PermissionDenied.into()
-}
-
-/// Python's answer to a failed rule pass (rule_evaluator.py:185-203): a timeout is retried
-/// except on Stop and StopFailure, any other failure blocks a tool decision, and every other
-/// hook continues. Stop blocks when its session variables cannot be read
-/// (workflows/hooks.py:389-405). A block is audited under the bound session.
-async fn failed_pass(
-    pool: &Pool,
-    event: &HookEvent,
-    session_id: Option<Uuid>,
-    error: DriverError,
-) -> Result<HookResponse, AdapterExecutionError> {
-    let kind = event.event_type;
-    let stopping = matches!(kind, HookEventType::Stop | HookEventType::StopFailure);
-    if error == DriverError::DeadlineExceeded && !stopping {
-        return Err(AdapterExecutionError::EvaluationTimedOut {
-            message: format!("{error:?}"),
-        });
-    }
-    tracing::warn!("Workflow evaluation failed: {error:?}");
-    let (rule_name, reason) = if error == DriverError::StopLoadFailure {
-        (
-            "variable-load-failure",
-            "Could not load session state. Try again.".to_owned(),
-        )
-    } else if matches!(
-        kind,
-        HookEventType::BeforeTool | HookEventType::PermissionRequest
-    ) {
-        (
-            "hook-before-tool-safety",
-            format!("Workflow evaluation failed; blocking tool call for safety: {error:?}"),
-        )
-    } else {
-        return Ok(HookResponse::default());
-    };
-    if let Some(session_id) = session_id {
-        let tool = tool_identity(&event.data);
-        let row = BlockAuditRow {
-            rule_name,
-            condition: None,
-            reason: &reason,
-        };
-        HubDriverStore::new(pool)
-            .audit(
-                session_id,
-                "-",
-                if tool.is_empty() { "-" } else { &tool },
-                &[row],
-            )
-            .await;
-    }
-    Ok(HookResponse {
-        decision: HookDecision::Block,
-        reason: Some(reason),
-        ..HookResponse::default()
-    })
-}
-
-/// The door's answer for a writer's typed refusal (hooks.py:730 and :863).
-fn registration_error(refusal: &CheckoutRegistrationError) -> AdapterExecutionError {
-    if refusal.is_runtime() {
-        failed(refusal.to_string())
-    } else {
-        AdapterExecutionError::InvalidRequest {
-            message: refusal.to_string(),
-        }
-    }
-}
-
-fn unavailable(message: impl Into<String>) -> AdapterExecutionError {
-    AdapterExecutionError::Unavailable {
-        message: message.into(),
-    }
-}
-
-fn failed(message: impl Into<String>) -> AdapterExecutionError {
-    AdapterExecutionError::Failed {
-        message: message.into(),
-    }
 }
 
 #[cfg(test)]
