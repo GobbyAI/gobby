@@ -14,8 +14,8 @@ use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
-    AgentSession, GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_PROJECT_ID,
-    seed_project,
+    AgentSession, GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_MACHINE_ID,
+    SEED_PROJECT_ID, seed_project,
 };
 use crate::mcp_gw2_agent::{
     CALL_PATH, Counts, MARKS, Mark, NOTHING, OPEN_ERRORS, OTHER_PROJECT, assert_blocked, cancel,
@@ -475,6 +475,137 @@ fn a_cleared_panes_native_call_runs_as_its_runs_successor_session() {
         [successor],
         "no other session has a row"
     );
+    harness.teardown();
+}
+
+/// The answer a caller authority the gateway refuses gets, as Python's refusal reaches the
+/// caller (mcp_policy.py:56, :204, :213): its reason code stays inside the policy op.
+fn authority_refused() -> Value {
+    json!({"success": false, "error": "policy evaluation refused"})
+}
+
+/// How many results the Native handler stored; a [`GET_TASK`] that ran leaves one.
+fn stored_results(harness: &GatewayHarness) -> i64 {
+    harness.query("SELECT count(*) FROM tool_results", &[])[0].get(0)
+}
+
+/// Asserts that `called` was refused and that no tool ran for it: no Native dispatch, no
+/// stored result and no run by Python.
+fn assert_refused_with_no_tool_run(
+    harness: &GatewayHarness,
+    start: &Before,
+    called: &(u16, Value),
+    case: &str,
+) {
+    assert_ne!(called.1["success"], json!(true), "{case}: {}", called.1);
+    assert_eq!(
+        metrics(harness)[start.metrics..],
+        [],
+        "the Native dispatches: {case}"
+    );
+    assert_eq!(stored_results(harness), 0, "no stored result: {case}");
+    assert_eq!(
+        python_runs(harness),
+        start.python,
+        "Python ran neither tool: {case}"
+    );
+}
+
+/// Clears `agent`'s pane, then moves the run's successor session to another machine.
+fn clear_onto_another_machine(harness: &GatewayHarness, agent: &AgentSession) -> String {
+    const OTHER_MACHINE: &str = "21000000-0000-4000-8000-0000000000f2";
+    let successor = harness.clear(agent);
+    harness.execute(
+        "INSERT INTO machines (id, hostname, owner_user_id)
+         SELECT $1::text::uuid, 'fixture-other-machine', owner_user_id
+         FROM machines WHERE id = $2::text::uuid",
+        &[&OTHER_MACHINE, &SEED_MACHINE_ID],
+    );
+    harness.execute(
+        "UPDATE sessions SET machine_id = $1::text::uuid WHERE id = $2::text::uuid",
+        &[&OTHER_MACHINE, &successor],
+    );
+    successor
+}
+
+/// A token can speak only for its own session or its run's recorded successor: naming an
+/// unrelated session runs nothing.
+#[test]
+fn a_native_call_naming_an_unrelated_session_is_refused_and_runs_no_tool() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let other = harness.agent_session(SEED_PROJECT_ID);
+    let headers = with(
+        with(agent.headers(), "x-gobby-call-id", "unrelated"),
+        "x-gobby-session-id",
+        &other.session_id,
+    );
+
+    let start = before(&harness);
+    let called = post(
+        &harness,
+        CALL_PATH,
+        &headers,
+        &call_body(TASKS, GET_TASK, TASK_REF),
+    );
+    assert_refused_with_no_tool_run(&harness, &start, &called, "an unrelated session");
+    harness.teardown();
+}
+
+/// A run's successor on another machine is not the run's: the token's machine binds it.
+#[test]
+fn a_cleared_panes_native_call_whose_successor_is_on_another_machine_runs_no_tool() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    clear_onto_another_machine(&harness, &agent);
+
+    let start = before(&harness);
+    let called = call(&harness, &agent, "other-machine", (TASKS, GET_TASK));
+    assert_refused_with_no_tool_run(&harness, &start, &called, "a successor on another machine");
+    harness.teardown();
+}
+
+/// Only a live run with a mutual link names a successor: a finished run, or a successor that
+/// does not name the run, runs nothing.
+#[test]
+fn a_cleared_panes_native_call_without_a_live_mutual_link_runs_no_tool() {
+    let breaks: [(&str, &str); 2] = [
+        (
+            "a finished run",
+            "UPDATE agent_runs SET status = 'completed' WHERE child_session_id = $1::text::uuid",
+        ),
+        (
+            "a successor that does not name the run",
+            "UPDATE sessions SET agent_run_id = NULL WHERE id = $1::text::uuid",
+        ),
+    ];
+    for (case, statement) in breaks {
+        let harness = native_harness();
+        seed_tasks(&harness);
+        let agent = harness.agent_session(SEED_PROJECT_ID);
+        let successor = harness.clear(&agent);
+        harness.execute(statement, &[&successor]);
+
+        let start = before(&harness);
+        let called = call(&harness, &agent, "no-link", (TASKS, GET_TASK));
+        assert_refused_with_no_tool_run(&harness, &start, &called, case);
+        harness.teardown();
+    }
+}
+
+/// The refusal is made before the handler, so it never says the call ran, and it carries no
+/// session, project or token.
+#[test]
+fn a_refused_successor_gets_the_fixed_pre_dispatch_refusal() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    clear_onto_another_machine(&harness, &agent);
+
+    let called = call(&harness, &agent, "fixed-refusal", (TASKS, GET_TASK));
+    assert_eq!(called, (200, authority_refused()));
     harness.teardown();
 }
 
