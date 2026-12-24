@@ -934,6 +934,7 @@ struct WaitingReplay {
     adapter: InboxReplay,
     entered: Arc<Notify>,
     dropped: Arc<AtomicBool>,
+    release: Option<Arc<Notify>>,
 }
 
 impl ReplayDispatch for WaitingReplay {
@@ -945,13 +946,24 @@ impl ReplayDispatch for WaitingReplay {
     ) -> BoxFut<'a, DispatchOutcome> {
         let entered = Arc::clone(&self.entered);
         let dropped = Arc::clone(&self.dropped);
+        let release = self.release.clone();
         Box::pin(
             self.adapter
                 .replay_with(id, envelope, binding, move |_, _| {
                     Box::pin(async move {
                         let _drop = CallbackDrop(dropped);
                         entered.notify_one();
-                        std::future::pending().await
+                        if let Some(release) = release {
+                            release.notified().await;
+                            Ok(AdapterOutcome {
+                                response: Map::new(),
+                                evaluated: false,
+                                credential: None,
+                                hold: None,
+                            })
+                        } else {
+                            std::future::pending().await
+                        }
                     })
                 }),
         )
@@ -969,6 +981,7 @@ fn native_drain_stops_before_serve_resources_close() -> Result<()> {
             adapter: fixture.adapter(),
             entered: Arc::clone(&entered),
             dropped: Arc::clone(&dropped),
+            release: None,
         })));
         let pass = Arc::clone(&drain);
         let pass = tokio::spawn(async move { pass.drain_once(HORIZON).await });
@@ -991,6 +1004,163 @@ fn native_drain_stops_before_serve_resources_close() -> Result<()> {
             })
             .await?;
         Ok(())
+    })
+}
+
+#[test]
+fn startup_progress_answers_while_the_native_drain_is_parked() -> Result<()> {
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+
+    use crate::front_door::{
+        FrontDoor, FrontDoorState, auth::AuthState, health::BackendState, routes::RouteTable,
+    };
+    use crate::lifecycle::{
+        recovery::{SlotOwner, SlotSpec, driver::RecoveryDriver},
+        test_channel::ScriptedChannel,
+        worker_handshake::{RunnerMode, WorkerSession},
+    };
+    use crate::startup::{family::StartupProgressFamily, progress::shared};
+    use axum::{Router, extract::ConnectInfo, routing::any};
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::recovery_step::{BarrierOutcome, RecoveryProgress};
+
+    const fn slot(slot: RecoverySlot, python_op: Option<&'static str>) -> SlotSpec {
+        SlotSpec {
+            slot,
+            python_op,
+            owner: SlotOwner::R3,
+            census: &[],
+            hub_only: false,
+            node_only: false,
+        }
+    }
+    const CLASSIFY: &str = "recovery.hook_barrier_classification";
+    const READY: &str = "recovery.restart_recovery_ready";
+    const ORDER: &[SlotSpec] = &[
+        slot(RecoverySlot::HookInboxDrain, None),
+        slot(RecoverySlot::HookBarrierClassification, Some(CLASSIFY)),
+        slot(RecoverySlot::RecoveryReady, Some(READY)),
+    ];
+    with_hook_database(async |pool| {
+        let fixture = Fixture::new(pool).await?;
+        let spool = fixture.spool(&envelope())?;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drain = fixture.drain(fixture.dispatch(Arc::new(WaitingReplay {
+            adapter: fixture.adapter(),
+            entered: Arc::clone(&entered),
+            dropped: Arc::clone(&dropped),
+            release: Some(Arc::clone(&release)),
+        })));
+        let driver = RecoveryDriver::new(
+            ORDER,
+            vec![Registration {
+                slot: RecoverySlot::HookInboxDrain,
+                family: "hooks",
+                timing: StepTiming::EveryStart,
+                step: drain,
+            }],
+            Vec::new(),
+            FamilyContext::unconfigured(),
+            RecoveryProgress::new(),
+            RunMode::Standalone,
+            HORIZON,
+        );
+        // This focused order has no periodic monitors. Its registered drain still runs natively.
+        driver.monitor_readiness.set_runner_mode(RunnerMode::Python);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let state = FrontDoorState::new(
+            address,
+            BackendState::Starting,
+            Arc::new(AuthState::new(
+                "test-secret".into(),
+                None,
+                Default::default(),
+            )?),
+        );
+        let table = RouteTable::new(
+            &[&StartupProgressFamily],
+            &BTreeMap::from([("startup_progress".into(), RouteBackend::Native)]),
+            &state,
+        );
+        let door = Arc::new(FrontDoor::new(state, table));
+        let app = Router::new().fallback(any(
+            move |ConnectInfo(peer): ConnectInfo<SocketAddr>, request| {
+                let door = Arc::clone(&door);
+                async move { door.handle(request, peer, false).await }
+            },
+        ));
+        let server = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        );
+
+        let row = shared();
+        let round = driver.begin_round(row.as_ref());
+        let mut session = WorkerSession::new(round.n).expect("nonzero fixture generation");
+        let classified = serde_json::to_value(BarrierOutcome {
+            settled: true,
+            session_recovery_safe: true,
+            excluded_session_ids: Vec::new(),
+            queued_run_ids: Vec::new(),
+            queued_session_ids: Vec::new(),
+        })?;
+        let mut channel =
+            ScriptedChannel::replying([classified, json!(true)].into_iter().enumerate().map(
+                |(index, result)| {
+                    Ok(json!({
+                        "protocol_version": 1,
+                        "generation": round.n,
+                        "operation_id": format!("{}:{}", round.n, index + 1),
+                        "result": result,
+                    })
+                    .to_string()
+                    .into_bytes())
+                },
+            ));
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let progress = || async {
+            let response = client
+                .get(format!("http://{address}/api/admin/startup-progress"))
+                .send()
+                .await?;
+            ensure!(response.status() == reqwest::StatusCode::OK);
+            let body: Value = serde_json::from_slice(&response.bytes().await?)?;
+            Ok::<_, anyhow::Error>(body["restart_recovery_pending"].clone())
+        };
+        let exercise = async {
+            let order = driver.run_order(&mut channel, &mut session, round, HORIZON, row.as_ref());
+            tokio::pin!(order);
+            tokio::select! {
+                () = entered.notified() => {}
+                result = &mut order => anyhow::bail!("the order ended before replay entered: {result:?}"),
+            }
+            let pending = tokio::select! {
+                result = progress() => result?,
+                result = &mut order => anyhow::bail!("the order ended during parked HTTP: {result:?}"),
+            };
+            assert_eq!(pending, json!(true));
+            assert!(
+                !dropped.load(Ordering::Acquire),
+                "the callback is still suspended"
+            );
+            assert!(spool.exists(), "the dispatched envelope is still held");
+            release.notify_one();
+            let report = order
+                .await
+                .map_err(|error| anyhow::anyhow!("recovery failed: {error:?}"))?;
+            assert!(report.failed.is_empty(), "{report:?}");
+            assert_eq!(progress().await?, json!(false));
+            assert!(!spool.exists(), "the envelope settled after release");
+            Ok(())
+        };
+        tokio::select! {
+            result = tokio::time::timeout(BARRIER_HARD_LIMIT, exercise) => result?,
+            result = server => anyhow::bail!("the startup-progress listener stopped: {result:?}"),
+        }
     })
 }
 

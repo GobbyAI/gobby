@@ -535,13 +535,16 @@ fn first_boot_on_empty_hub_applies_finds_personal_and_refuses_no_user() -> Resul
     assert_no_authority(&root, &run)
 }
 
-fn wait_for_embedded_publication(boot: &mut Boot, root: &FixtureRoot) -> Result<()> {
+fn wait_for_embedded_publication(boot: &mut Boot, root: &FixtureRoot, name: &str) -> Result<()> {
     let completed = root.path().join("embedded-publication-complete");
     let started = Instant::now();
     while !completed.exists() {
+        let elapsed = started.elapsed();
+        let exit = boot.exited();
         assert!(
-            started.elapsed() < BOOT_WAIT && boot.exited().is_none(),
-            "the isolated boot did not finish embedded publication:\n{}",
+            elapsed < BOOT_WAIT && exit.is_none(),
+            "isolated boot {name} did not finish embedded publication after {elapsed:?} \
+             (wait limit {BOOT_WAIT:?}, child exit {exit:?}):\n{}",
             boot.stderr()
         );
         std::thread::sleep(Duration::from_millis(100));
@@ -583,7 +586,7 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
             command.arg("--publish-embedded-templates");
         });
         assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
-        wait_for_embedded_publication(&mut boot, &root)?;
+        wait_for_embedded_publication(&mut boot, &root, name)?;
         Ok(boot)
     };
     let mut first = start("templates-first")?;

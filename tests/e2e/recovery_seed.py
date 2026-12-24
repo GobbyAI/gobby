@@ -462,7 +462,11 @@ def _inbox(home: Path) -> dict[str, Any]:
             return []
         return [path for path in directory.iterdir() if path.is_file()]
 
-    pending = sorted(by_id.get(path.stem, "unseeded") for path in files(inbox))
+    # Both drains enumerate regular JSON envelopes. The lock and the fixture's
+    # obstruction at the processed ledger path are not envelopes.
+    pending = sorted(
+        by_id.get(path.stem, "unseeded") for path in files(inbox) if path.suffix == ".json"
+    )
     processed: dict[str, str] = {}
     for path in files(inbox / "processed"):
         try:
