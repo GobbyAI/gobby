@@ -138,6 +138,34 @@ fn an_exhausted_budget_stays_unproven_after_waiting_it_out() -> std::io::Result<
 }
 
 #[test]
+fn an_over_cap_rollout_refuses_without_retrying() -> std::io::Result<()> {
+    let rollout = Rollout::new("")?;
+    let complete = format!(
+        "{}\n",
+        pending_call("pending-1", "printf large", &rollout.workdir)
+    );
+    std::fs::write(&rollout.path, &complete)?;
+    let limits = CodexObservationLimits::from_values(&Map::from_iter([
+        (RETRIES.to_owned(), json!(5)),
+        (INTERVAL.to_owned(), json!(1000)),
+        (
+            "codex_hook_observations.pending_bytes".to_owned(),
+            json!(16),
+        ),
+    ]));
+    let started = Instant::now();
+    let observed = rollout.observe(limits, "printf large");
+    let waited = started.elapsed();
+    assert_eq!(observed, None, "an over-cap rollout proves nothing");
+    assert!(
+        waited < Duration::from_millis(1000),
+        "a refusal a re-read cannot change answers at once, not after the 5 s budget; \
+         waited {waited:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn an_ambiguous_match_refuses_without_retrying() -> std::io::Result<()> {
     let rollout = Rollout::new("")?;
     let first = pending_call("pending-1", "printf twice", &rollout.workdir);
