@@ -182,6 +182,7 @@ fn ungated_native_hook_carries_mail_once_before_acknowledgement() -> Result<()> 
         "hook_type": "PreToolUse",
         "input_data": {
             "hook_event_name": "PreToolUse", "session_id": field("external_id"),
+            "machine_id": field("machine_id"),
             "cwd": checkout, "tool_name": "Read", "tool_input": {"file_path": checkout.join("README.md")},
         },
     });
@@ -195,8 +196,23 @@ fn ungated_native_hook_carries_mail_once_before_acknowledgement() -> Result<()> 
             .set("X-Gobby-Agent-Run-Id", field("run_id"))
             .set("X-Gobby-Envelope-Id", id)
             .set("Content-Type", "application/json")
-            .send_string(&envelope.to_string())?;
-        Ok(serde_json::from_str(&answer.into_string()?)?)
+            .send_string(&envelope.to_string());
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) => {
+                let failure = error.to_string();
+                error
+                    .into_response()
+                    .ok_or_else(|| anyhow::anyhow!(failure))?
+            }
+        };
+        let status = answer.status();
+        let body = answer.into_string()?;
+        anyhow::ensure!(
+            (200..300).contains(&status),
+            "native hook returned HTTP {status}: {body}"
+        );
+        Ok(serde_json::from_str(&body)?)
     };
     let envelope_id = || {
         let now = std::time::SystemTime::now()

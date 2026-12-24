@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gobby_core::bootstrap::RouteBackend;
 use gobby_test_support::full_daemon::FullDaemon;
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
@@ -96,7 +97,7 @@ pub(super) fn enqueue(home: &Path, id: &str, envelope: &Value) {
 
 /// Overwrites the delivered envelope's inbox file with its delivery acknowledgement, as ghook
 /// does once the hook output is flushed.
-fn acknowledge(home: &Path, receipt: &Value) {
+fn acknowledge(home: &Path, carrier: &str, receipt: &Value) {
     let original = receipt["original_envelope_id"]
         .as_str()
         .expect("the receipt names its envelope");
@@ -110,7 +111,7 @@ fn acknowledge(home: &Path, receipt: &Value) {
     });
     let dir = inbox(home);
     std::fs::create_dir_all(&dir).expect("create the hook inbox");
-    std::fs::write(dir.join(format!("{original}.json")), ack.to_string()).expect("acknowledge");
+    std::fs::write(dir.join(format!("{carrier}.json")), ack.to_string()).expect("acknowledge");
 }
 
 /// A live hook delivery from the provider session `external_id`: the envelope is enqueued, then
@@ -132,7 +133,7 @@ pub(super) fn deliver_for_session(
         .map(|(_, body)| body[RECEIPT_FIELD].clone())
         .filter(|receipt| !receipt.is_null());
     match (&answer, &receipt) {
-        (_, Some(receipt)) => acknowledge(&home, receipt),
+        (_, Some(receipt)) => acknowledge(&home, &id, receipt),
         (Some((200, _)), None) => {
             let _ = std::fs::remove_file(inbox(&home).join(format!("{id}.json")));
         }
@@ -318,6 +319,9 @@ fn a_won_receipt_marks_its_message_once_and_a_later_generation_marks_nothing() {
     );
     let (answer, receipt) = deliver_for_session(&daemon, &external, credential.as_ref());
     let receipt = receipt.unwrap_or_else(|| panic!("the hook won a receipt: {answer:?}"));
+    let first_carrier = receipt["original_envelope_id"]
+        .as_str()
+        .expect("the first receipt names its initial envelope");
     let (second, _) = deliver_for_session(&daemon, &external, credential.as_ref());
     if credential.is_some() {
         assert!(wait_until(WAIT, || !delivered_at(&daemon, &message).is_null()));
@@ -327,7 +331,7 @@ fn a_won_receipt_marks_its_message_once_and_a_later_generation_marks_nothing() {
         !marked.is_null(),
         "the next hook's sweep marked the message delivered: {second:?}"
     );
-    acknowledge(&home, &receipt);
+    acknowledge(&home, first_carrier, &receipt);
     deliver_for_session(&daemon, &external, credential.as_ref());
     assert_eq!(
         delivered_at(&daemon, &message),
@@ -335,7 +339,7 @@ fn a_won_receipt_marks_its_message_once_and_a_later_generation_marks_nothing() {
         "a repeated acknowledgement marks nothing more"
     );
     replace_generation(&daemon);
-    acknowledge(&home, &receipt);
+    acknowledge(&home, first_carrier, &receipt);
     assert_back_after_open(
         &daemon,
         &external,
@@ -398,19 +402,32 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
     prompt["hook_type"] = json!("UserPromptSubmit");
     prompt["input_data"]["hook_event_name"] = json!("UserPromptSubmit");
     prompt["input_data"]["prompt"] = json!("Inspect the fixture context");
-    for _ in 0..2 {
+    let expected_mailbox = [
+        format!("p2p:{}", messages[0]),
+        format!("p2p:{}", messages[1]),
+    ];
+    for prompt_number in 0..2 {
         let id = envelope_id(now_ms());
         let (status, response) = post_hook_for_session(&daemon, &id, &prompt, Some(&credentials))
             .expect("Grok's prompt hook answered");
         assert_eq!(status, 200);
         assert!(response["hookSpecificOutput"]["additionalContext"].is_null());
-        assert_eq!(
-            briefing(),
-            json!([
-                format!("p2p:{}", messages[0]),
-                format!("p2p:{}", messages[1]),
-            ])
-        );
+        let snapshot = briefing();
+        let ids = snapshot
+            .as_array()
+            .expect("briefing IDs are an array")
+            .iter()
+            .map(|value| value.as_str().expect("a briefing component ID"))
+            .collect::<Vec<_>>();
+        if prompt_number == 0 {
+            let turn = format!("turn:{id}");
+            assert_eq!(ids.iter().filter(|&&item| item == turn.as_str()).count(), 1);
+        }
+        let mailbox = ids
+            .into_iter()
+            .filter(|id| id.starts_with("p2p:"))
+            .collect::<Vec<_>>();
+        assert_eq!(mailbox, expected_mailbox);
     }
     let id = envelope_id(now_ms());
     enqueue(&home, &id, &tool);
@@ -427,7 +444,7 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
     assert!(!text.contains(&messages[2]));
     let receipt = &response[RECEIPT_FIELD];
     assert_eq!(receipt["original_envelope_id"], id);
-    acknowledge(&home, receipt);
+    acknowledge(&home, &id, receipt);
     assert!(wait_until(WAIT, || briefing() == json!([])));
     for message in &messages[..2] {
         assert!(!delivered_at(&daemon, message).is_null());
@@ -488,13 +505,30 @@ fn native_mail_overlap_keeps_the_older_receipt_and_preserves_the_regular_receipt
     let receipt = &response[RECEIPT_FIELD];
     assert_eq!(receipt["receipt_id"], older_receipt["receipt_id"]);
     assert_eq!(receipt["original_envelope_id"], older);
-    acknowledge(&home, receipt);
+    let inbox_dir = inbox(&home);
+    let ack_path = inbox_dir.join(format!("{second}.json"));
+    let claim_suffix = format!(".{second}.json");
+    let ack_consumed = || {
+        if ack_path.exists() {
+            return false;
+        }
+        // The drain moves an ACK into a private claim before settling it.
+        let claims = std::fs::read_dir(inbox_dir.join(".drain-claims"))
+            .expect("the Native drain created its claims directory");
+        !claims.into_iter().any(|entry| {
+            entry
+                .expect("read the drain claim")
+                .file_name()
+                .to_string_lossy()
+                .ends_with(&claim_suffix)
+        }) && !ack_path.exists()
+    };
+    acknowledge(&home, &second, receipt);
     assert!(wait_until(WAIT, || !delivered_at(&daemon, message).is_null()));
+    assert!(wait_until(WAIT, ack_consumed));
     let delivered = delivered_at(&daemon, message);
-    acknowledge(&home, receipt);
-    assert!(wait_until(WAIT, || !inbox(&home)
-        .join(format!("{older}.json"))
-        .exists()));
+    acknowledge(&home, &second, receipt);
+    assert!(wait_until(WAIT, ack_consumed));
     assert_eq!(delivered_at(&daemon, message), delivered);
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
@@ -552,7 +586,7 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
         wait_until(WAIT, || held(&home, 2, CLASSIFICATION).exists()),
         "the replacement reached its held classification"
     );
-    acknowledge(&home, &receipt);
+    acknowledge(&home, &id, &receipt);
     let ack = inbox(&home).join(format!("{id}.json"));
     let state = admission_state(&daemon);
     let still_gated = gated(&post(&daemon, "/api/service-lifecycle/probe", &json!({})));
@@ -617,6 +651,7 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
 fn open_after_refusing(envelope: impl FnOnce(&FullDaemon) -> Value) -> (FullDaemon, String) {
     let daemon = start(Case {
         directives: json!({"hold": {"step": DRAIN}}),
+        hooks_backend: Some(RouteBackend::Proxy),
         ..Case::default()
     });
     let home = home_of(&daemon);
@@ -888,6 +923,7 @@ fn the_replacement_barrier_drains_only_envelopes_from_before_its_bind() {
                 {"step": CLASSIFICATION, "boots": [2]},
             ],
         }),
+        hooks_backend: Some(RouteBackend::Proxy),
         ..Case::default()
     });
     let home = home_of(&daemon);
@@ -968,6 +1004,7 @@ fn inbound_polling_waits_for_the_open_and_stores_one_message() {
         }),
         park: json!({"step": CLASSIFICATION, "action": "raise", "once": true}),
         seed_commands: vec![vec!["channel", CHANNEL_TYPE, CHANNEL]],
+        hooks_backend: Some(RouteBackend::Proxy),
     });
     let home = home_of(&daemon);
     let stored = |daemon: &FullDaemon| {

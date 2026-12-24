@@ -121,13 +121,18 @@ def message_state(home: Path, message_id: str) -> dict[str, Any]:
     return {"delivered_at": None if delivered is None else delivered.isoformat()}
 
 
+def _decode_jsonb(value: Any) -> Any:
+    """Decode the serialized containers returned by the hub database."""
+    return json.loads(value) if isinstance(value, str) else value
+
+
 def grok_briefing(home: Path, session_id: str) -> dict[str, Any]:
     row = _database(home).fetchone(
         "SELECT variables::jsonb -> 'grok_pending_briefing' AS briefing "
         "FROM session_variables WHERE session_id = %s",
         (session_id,),
     )
-    briefing = row["briefing"] if row else None
+    briefing = _decode_jsonb(row["briefing"]) if row else None
     return {"ids": [item["id"] for item in briefing or []]}
 
 
@@ -156,7 +161,9 @@ def receipt_state(home: Path, session_id: str, envelope_id: str) -> dict[str, An
         "FROM hook_receipt_effects WHERE session_id = %s AND current_envelope_id = %s",
         (session_id, envelope_id),
     )
-    return dict(row) if row else {}
+    if row is None:
+        return {}
+    return {**row, "staged_payload": _decode_jsonb(row["staged_payload"])}
 
 
 def latest_message(home: Path, session_id: str) -> dict[str, Any]:
