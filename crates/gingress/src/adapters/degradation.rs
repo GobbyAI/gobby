@@ -59,8 +59,12 @@ impl fmt::Display for ContextError {
         match self {
             Self::QueueUnavailable(labels) => write!(
                 formatter,
-                "cannot carry context without a readable queue: {}",
-                labels.join(", ")
+                "additionalContext queue unavailable; parts not carried labels=[{}]",
+                labels
+                    .iter()
+                    .map(|label| gobby_runtime::pystr::repr(label))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             Self::Unpageable(message)
             | Self::InsufficientPageRoom(message)
