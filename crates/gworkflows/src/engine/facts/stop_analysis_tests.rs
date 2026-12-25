@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -60,10 +59,7 @@ async fn compare(name: &str, attempt: Attempt, prior_key: Option<String>) -> Opt
             .variables
             .insert("_found_work_analysis_cache_key".into(), Value::String(key));
     }
-    let reads = FakeReads {
-        name,
-        steps: Mutex::new(steps),
-    };
+    let reads = FakeReads::scripted(name, steps);
     let result = analyze_stop_decision(
         &reads,
         &input.session_id,
@@ -165,10 +161,7 @@ async fn stop_analysis_reads_match_python() {
             let key = analysis_cache_key(message, prompt, &case.variables, None, boot_at);
             case.variables.insert(CACHE_KEY.into(), Value::String(key));
         }
-        let reads = FakeReads {
-            name: &case.name,
-            steps: Mutex::new(case.steps),
-        };
+        let reads = FakeReads::scripted(&case.name, case.steps);
         let result = analyze_stop(
             &reads,
             &case.session_id,
