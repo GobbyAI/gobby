@@ -1,5 +1,118 @@
 use super::*;
 
+const PROVIDER_TOOL_HOOKS: [(&str, &str); 5] = [
+    ("claude", "pre-tool-use"),
+    ("codex", "PreToolUse"),
+    ("droid", "PreToolUse"),
+    ("grok", "pre_tool_use"),
+    ("agy", "PreToolUse"),
+];
+const ADAPTER_TIMEOUT: &str = r#"{"status":"retry","retry_kind":"adapter_timeout"}"#;
+const PRIVATE_INPUT: &str = "synthetic-private-tool-input";
+
+fn stalled_tool(
+    cli: &str,
+    hook: &str,
+    reply: Option<String>,
+    marker: Option<&str>,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let (url, server) = match reply {
+        Some(reply) => {
+            let (url, server) = start_daemon(reply)?;
+            (url, Some(server))
+        }
+        None => (closed_local_url()?, None),
+    };
+    let markers = marker.map(|value| ("GOBBY_IS_SPAWNED_AGENT", value));
+    let input = serde_json::json!({
+        "session_id": "test-session",
+        "tool_name": "SyntheticTool",
+        "tool_input": {"value": PRIVATE_INPUT}
+    });
+    let output = run_temp_ghook(cli, hook, &url, &input.to_string(), markers.as_slice())?;
+    if let Some(server) = server {
+        join_daemon(server)?;
+    }
+    Ok(output)
+}
+
+pub(super) fn assert_native_denial(output: &Output, cli: &str) -> TestResult {
+    assert_eq!(output.status.code(), Some(0), "{cli}");
+    let body: Value = serde_json::from_slice(&output.stdout)?;
+    let reason = if cli == "agy" || cli == "grok" {
+        assert_eq!(body["decision"], "deny", "{cli}");
+        &body["reason"]
+    } else {
+        assert_eq!(
+            body["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{cli}"
+        );
+        &body["hookSpecificOutput"]["permissionDecisionReason"]
+    };
+    let reason = reason.as_str().ok_or("missing denial reason")?;
+    assert!(reason.to_ascii_lowercase().contains("retry"), "{cli}");
+    assert!(!body.to_string().contains(PRIVATE_INPUT), "{cli}");
+    assert_stderr_empty(output, cli)
+}
+
+#[test]
+fn adapter_timeout_uses_a_native_deny_or_warns_by_spawn_marker() -> TestResult {
+    for (cli, hook) in PROVIDER_TOOL_HOOKS {
+        for marker in [Some("1"), Some("invalid"), Some("0"), None] {
+            let reply = http_json_status(503, "Service Unavailable", ADAPTER_TIMEOUT);
+            let output = stalled_tool(cli, hook, Some(reply), marker)?;
+            if matches!(marker, Some("1" | "invalid")) {
+                assert_native_denial(&output, cli)?;
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).contains("timed out"),
+                    "{cli}"
+                );
+            } else {
+                assert_eq!(output.status.code(), Some(0), "{cli}");
+                let body: Value = serde_json::from_slice(&output.stdout)?;
+                assert!(body.to_string().contains("timed out"), "{cli}");
+                assert!(!body.to_string().contains("deny"), "{cli}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn connection_refusal_uses_a_native_deny_or_warns_by_spawn_marker() -> TestResult {
+    for (cli, hook) in PROVIDER_TOOL_HOOKS {
+        assert_native_denial(&stalled_tool(cli, hook, None, Some("1"))?, cli)?;
+        let output = stalled_tool(cli, hook, None, None)?;
+        assert_eq!(output.status.code(), Some(0), "{cli}");
+        let body: Value = serde_json::from_slice(&output.stdout)?;
+        assert!(
+            body.to_string().to_ascii_lowercase().contains("daemon"),
+            "{cli}"
+        );
+        assert!(!body.to_string().contains("deny"), "{cli}");
+    }
+    Ok(())
+}
+
+#[test]
+fn spawned_tool_rejects_other_non_evaluated_replies() -> TestResult {
+    for (cli, hook) in PROVIDER_TOOL_HOOKS {
+        for reply in [
+            http_json_status(
+                503,
+                "Service Unavailable",
+                r#"{"detail":"HookManager not initialized"}"#,
+            ),
+            http_ok_json(""),
+            http_ok_json("{"),
+            http_json_status(200, "OK", r#"{"continue":true}"#),
+        ] {
+            assert_native_denial(&stalled_tool(cli, hook, Some(reply), Some("1"))?, cli)?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn live_ack_requires_evaluated_response_and_successful_provider_output() -> TestResult {
     for evaluated in [false, true] {
@@ -34,7 +147,7 @@ fn live_ack_requires_evaluated_response_and_successful_provider_output() -> Test
             Some("PreToolUse"),
             &url,
             VALID_STDIN,
-            &[],
+            &[("GOBBY_IS_SPAWNED_AGENT", "1")],
         )?;
         let carrier = join_daemon(server)?;
         let body: Value = serde_json::from_slice(&output.stdout)?;
@@ -63,7 +176,13 @@ fn grok_nested_only_deny_is_converted_to_native_refusal() -> TestResult {
     let body =
         r#"{"hookSpecificOutput":{"hookEventName":"pre_tool_use","permissionDecision":"deny"}}"#;
     let (url, daemon) = start_daemon(http_ok_json(body))?;
-    let output = run_temp_ghook("grok", "pre_tool_use", &url, VALID_STDIN, &[])?;
+    let output = run_temp_ghook(
+        "grok",
+        "pre_tool_use",
+        &url,
+        VALID_STDIN,
+        &[("GOBBY_IS_SPAWNED_AGENT", "1")],
+    )?;
     join_daemon(daemon)?;
     let response: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(response["decision"], "deny");
