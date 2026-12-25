@@ -11,6 +11,7 @@ use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_ingress::family::HooksFamily;
 use gobby_sessions::processor::{
     LiveLedger, Processor, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal,
@@ -135,14 +136,17 @@ impl Fixture {
     async fn new(backend: RouteBackend) -> Result<Self> {
         let home = tempfile::tempdir()?;
         let root = home.path().to_path_buf();
-        let pool = Arc::new(Pool::build(
-            "postgresql://test@127.0.0.1:1/test",
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-processor-fixture".into(),
-                acquire_timeout: Duration::from_secs(1),
-            },
-        )?);
+        let pool = Arc::new(
+            Pool::build(
+                "postgresql://test@127.0.0.1:1/test",
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-processor-fixture".into(),
+                    acquire_timeout: Duration::from_secs(1),
+                },
+            )?
+            .with_fence(WriteFence::new("processor-test", 1)),
+        );
         let ctx = FamilyContext::unconfigured();
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let mut parts = ContextParts {
@@ -390,6 +394,34 @@ async fn dormant_and_proxy_select_the_python_processor() -> Result<()> {
 }
 
 #[tokio::test]
+async fn disabled_tracking_never_starts_a_pump() -> Result<()> {
+    let backend = RouteBackend::Native;
+    let mut fixture = Fixture::new(backend).await?;
+    fixture
+        .parts
+        .config_publisher
+        .reload(|| async {
+            Ok::<_, anyhow::Error>(ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(serde_json::Map::from_iter([(
+                    "message_tracking.enabled".into(),
+                    json!(false),
+                )])),
+            })
+        })
+        .await?;
+    install_processor(&mut fixture.served, &mut fixture.parts, backend, true)
+        .await
+        .expect("disabled tracking");
+    let ctx = FamilyContext::new(fixture.parts);
+    let supervisor = supervisor(fixture.home.path(), &ctx, backend, true)?;
+    attach(&supervisor, 1, false, true).await?;
+    assert!(!fixture.processor.is_running());
+    shutdown(Some(fixture.served)).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_processor_owns_cold_start_and_worker_respawn() -> Result<()> {
     for recovery in [false, true] {
         let backend = RouteBackend::Native;
@@ -432,6 +464,28 @@ async fn processor_joins_before_serve_pool_release() -> Result<()> {
     );
     assert!(!missing.processor.is_running());
     shutdown(Some(missing.served)).await;
+
+    let mut unarmed = Fixture::new(backend).await?;
+    unarmed.parts.serve_pool.as_ref().unwrap().revoke_fence();
+    assert!(
+        install_processor(&mut unarmed.served, &mut unarmed.parts, backend, true)
+            .await
+            .is_err(),
+        "a revoked fence must refuse startup"
+    );
+    assert!(!unarmed.processor.is_running());
+    shutdown(Some(unarmed.served)).await;
+
+    let mut incomplete = Fixture::new(backend).await?;
+    incomplete.parts.extensions = Extensions::default();
+    assert!(
+        install_processor(&mut incomplete.served, &mut incomplete.parts, backend, true)
+            .await
+            .is_err(),
+        "missing processor ports must refuse startup"
+    );
+    assert!(!incomplete.processor.is_running());
+    shutdown(Some(incomplete.served)).await;
 
     let mut fixture = Fixture::new(backend).await?;
     fixture.register().await?;
