@@ -510,17 +510,23 @@ async fn agent_reply_loss_reconciles_before_the_next_firing() -> Result<()> {
 
 #[tokio::test]
 async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()> {
-    pipeline_timeout_case(false).await
+    if let Some(status) = pipeline_timeout_case(false).await? {
+        assert_eq!(status, RunStatus::Failed);
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn late_pipeline_failure_cannot_change_a_run_after_lease_loss() -> Result<()> {
-    pipeline_timeout_case(true).await
+    if let Some(status) = pipeline_timeout_case(true).await? {
+        assert_eq!(status, RunStatus::Dispatched);
+    }
+    Ok(())
 }
 
-async fn pipeline_timeout_case(lose_lease: bool) -> Result<()> {
+async fn pipeline_timeout_case(lose_lease: bool) -> Result<Option<RunStatus>> {
     let Some(fixture) = cron_fixture::TestDb::open().await? else {
-        return Ok(());
+        return Ok(None);
     };
     let db = &fixture.client;
     let project = fixture.project;
@@ -612,17 +618,15 @@ async fn pipeline_timeout_case(lose_lease: bool) -> Result<()> {
 
     let final_run = Runs::get(db, project, run).await?.context("pipeline run")?;
     if lose_lease {
-        assert_eq!(final_run.status, RunStatus::Dispatched);
         assert_eq!(final_run.error, dispatched.error);
         assert_eq!(
             final_run.pipeline_execution_id,
             dispatched.pipeline_execution_id
         );
     } else {
-        assert_eq!(final_run.status, RunStatus::Failed);
         assert_eq!(final_run.error.as_deref(), Some(error));
     }
     lease.stop(LEASE_LOSS_BOUND).await;
     driver.drain().await;
-    Ok(())
+    Ok(Some(final_run.status))
 }

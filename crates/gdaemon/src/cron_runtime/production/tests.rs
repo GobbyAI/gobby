@@ -14,12 +14,28 @@ use super::*;
 use crate::cron_runtime::{CronLease, CronRuntime, test_support::TestDb};
 
 #[derive(Default)]
-struct RefusingPublisher(Mutex<Vec<Value>>);
+struct RefusingPublisher {
+    events: Mutex<Vec<Value>>,
+    published: tokio::sync::Notify,
+}
+
+impl RefusingPublisher {
+    async fn event_at(&self, index: usize) -> Value {
+        loop {
+            let event = self.events.lock().unwrap().get(index).cloned();
+            if let Some(event) = event {
+                return event;
+            }
+            self.published.notified().await;
+        }
+    }
+}
 
 impl FramePublisher for RefusingPublisher {
     fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
         assert_eq!(frames, [filter.to_string()]);
-        self.0.lock().unwrap().push(filter.clone());
+        self.events.lock().unwrap().push(filter.clone());
+        self.published.notify_one();
         Err(PublishRefused)
     }
 }
@@ -141,23 +157,16 @@ async fn production_shell_preserves_cwd_and_publishes_only_committed_output() ->
             .await
             .is_err()
     );
-    assert!(publisher.0.lock().unwrap().is_empty());
+    assert!(publisher.events.lock().unwrap().is_empty());
     authority.send_replace(LeaseState::Active);
     lease.recover().await?;
     let ManualAdmission::Admitted(claim) = lease.manual(project, job).await? else {
         anyhow::bail!("expected a shell claim");
     };
     let id: Uuid = claim.run.id.parse()?;
-    let event = timeout(Duration::from_secs(20), async {
-        loop {
-            if let Some(event) = publisher.0.lock().unwrap().first().cloned() {
-                break event;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("shell event missing")?;
+    let event = timeout(Duration::from_secs(20), publisher.event_at(0))
+        .await
+        .context("shell event missing")?;
     let run = Runs::get(db, project, id).await?.context("committed run")?;
     assert_eq!(run.status, RunStatus::Completed);
     let receipt = db
@@ -201,12 +210,7 @@ async fn production_shell_preserves_cwd_and_publishes_only_committed_output() ->
     let ManualAdmission::Admitted(claim) = lease.manual(project, explicit).await? else {
         anyhow::bail!("expected explicit cwd claim");
     };
-    timeout(Duration::from_secs(10), async {
-        while publisher.0.lock().unwrap().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    timeout(Duration::from_secs(10), publisher.event_at(1)).await?;
     let explicit_run = Runs::get(db, project, claim.run.id.parse()?)
         .await?
         .context("explicit run")?;
@@ -223,13 +227,9 @@ async fn production_shell_preserves_cwd_and_publishes_only_committed_output() ->
         anyhow::bail!("expected handler claim");
     };
     let missing_id: Uuid = claim.run.id.parse()?;
-    timeout(Duration::from_secs(10), async {
-        while publisher.0.lock().unwrap().len() < 3 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("missing handler failure event")?;
+    timeout(Duration::from_secs(10), publisher.event_at(2))
+        .await
+        .context("missing handler failure event")?;
     let failed = Runs::get(db, project, missing_id)
         .await?
         .context("failed run")?;
@@ -252,13 +252,9 @@ async fn production_shell_preserves_cwd_and_publishes_only_committed_output() ->
         anyhow::bail!("expected timeout claim");
     };
     let timed_id: Uuid = claim.run.id.parse()?;
-    timeout(Duration::from_secs(10), async {
-        while publisher.0.lock().unwrap().len() < 4 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("timeout failure event")?;
+    timeout(Duration::from_secs(10), publisher.event_at(3))
+        .await
+        .context("timeout failure event")?;
     let failed = Runs::get(db, project, timed_id)
         .await?
         .context("timed out run")?;
@@ -359,7 +355,7 @@ async fn production_shell_preserves_cwd_and_publishes_only_committed_output() ->
     let mut successor = lease.successor(Uuid::new_v4())?;
     let mut connection = fixture.connect().await?;
     successor.recover(&mut connection, Utc::now()).await?;
-    assert_eq!(publisher.0.lock().unwrap().len(), 4);
+    assert_eq!(publisher.events.lock().unwrap().len(), 4);
     Ok(())
 }
 
