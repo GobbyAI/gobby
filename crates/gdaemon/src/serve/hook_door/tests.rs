@@ -32,6 +32,7 @@ use crate::hook_inbox_drain::{DispatchOutcome, ReplayBinding};
 use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::registry::{BoundStep, Registry};
 
+mod classification;
 mod replay;
 
 async fn inbox_registration_fixture(
@@ -76,9 +77,9 @@ async fn native_hook_door_registers_its_shared_recovery_drain() -> Result<()> {
     let home = tempfile::tempdir()?;
     let (served, registry, lane, parts) =
         inbox_registration_fixture(test_inputs(home.path()), RouteBackend::Native).await;
-    let registration = registry
-        .freeze()
-        .into_iter()
+    let registrations = registry.freeze();
+    let registration = registrations
+        .iter()
         .find(|entry| entry.slot == RecoverySlot::HookInboxDrain)
         .context("the native hook door must register its recovery drain")?;
     ensure!(registration.family == "hooks");
@@ -91,6 +92,12 @@ async fn native_hook_door_registers_its_shared_recovery_drain() -> Result<()> {
     ensure!(std::ptr::eq(periodic.as_ref(), lane.as_ref()));
     let recovery: Arc<dyn NativeRecoveryStep> = lane;
     ensure!(Arc::ptr_eq(&recovery, &registration.step));
+    let classification = registrations
+        .iter()
+        .find(|entry| entry.slot == RecoverySlot::HookBarrierClassification)
+        .context("the native hook door must register its barrier classification")?;
+    ensure!(classification.family == "hooks");
+    ensure!(classification.timing == StepTiming::EveryStart);
     shutdown(Some(served)).await;
     Ok(())
 }

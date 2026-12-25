@@ -14,6 +14,7 @@ unsafe_code = "deny"
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+gobby-ai = { path = "../gai" }
 gobby-code = { path = "../gcode" }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "postgres-pool", "route-family"] }
 gobby-runtime = { path = "../gruntime" }

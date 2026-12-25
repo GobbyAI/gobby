@@ -146,12 +146,17 @@ fn bind_drain_consumers(
     let drain = recovery_steps(ctx, parts, &door);
     if let Some(drain) = &drain {
         match parts.extensions.get::<RecoveryRegistry>() {
-            Some(registry) => match drain.register_shared(&registry) {
-                Ok(()) => parts.extensions.insert_shared(drain.clone()),
-                Err(error) => {
-                    tracing::warn!(target: TARGET, ?error, "native inbox recovery registration refused")
+            Some(registry) => {
+                match drain.register_shared(&registry) {
+                    Ok(()) => parts.extensions.insert_shared(drain.clone()),
+                    Err(error) => {
+                        tracing::warn!(target: TARGET, ?error, "native inbox recovery registration refused")
+                    }
                 }
-            },
+                if let Err(error) = drain.register_classification(&registry) {
+                    tracing::warn!(target: TARGET, ?error, "native hook barrier classification registration refused");
+                }
+            }
             None => tracing::warn!(target: TARGET, "native inbox recovery has no registry"),
         }
     }

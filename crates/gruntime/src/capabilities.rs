@@ -22,13 +22,35 @@ const FALKOR_PASSWORD: &str = "databases.falkordb.password";
 const QDRANT_URL: &str = "databases.qdrant.url";
 const QDRANT_API_KEY: &str = "databases.qdrant.api_key";
 
+#[derive(Clone, Copy)]
+pub enum ProjectionGrantPolicy {
+    /// Keep the projection broker routes available to grant consumers.
+    Brokered,
+    /// The native code index owns projection, so omit its broker routes.
+    Native,
+}
+
 pub fn capabilities_from_snapshot(
     values: &Map<String, Value>,
     secrets: &BTreeMap<String, Option<String>>,
     postgres: PostgresCapability,
 ) -> GrantCapabilities {
-    let falkordb = falkor(values, secrets);
-    let qdrant = qdrant(values, secrets);
+    capabilities_from_snapshot_with_projection_policy(
+        values,
+        secrets,
+        postgres,
+        ProjectionGrantPolicy::Brokered,
+    )
+}
+
+pub fn capabilities_from_snapshot_with_projection_policy(
+    values: &Map<String, Value>,
+    secrets: &BTreeMap<String, Option<String>>,
+    postgres: PostgresCapability,
+    projection_policy: ProjectionGrantPolicy,
+) -> GrantCapabilities {
+    let falkordb = falkor(values, secrets, projection_policy);
+    let qdrant = qdrant(values, secrets, projection_policy);
     let embed_enabled = text(values, embedding_keys::AI_MODEL)
         .is_some_and(|model| !model.is_empty() && !unresolved(model));
     let mut broker_operations = Vec::new();
@@ -56,6 +78,7 @@ pub fn capabilities_from_snapshot(
 fn falkor(
     values: &Map<String, Value>,
     secrets: &BTreeMap<String, Option<String>>,
+    projection_policy: ProjectionGrantPolicy,
 ) -> FalkorCapability {
     let config_password = text(values, FALKOR_PASSWORD);
     let password = resolved_secret(secrets, FALKOR_PASSWORD)
@@ -73,13 +96,13 @@ fn falkor(
     };
     if password_unresolved {
         return FalkorCapability::Brokered {
-            operations: falkor_operations(),
+            operations: falkor_projection_operations(projection_policy),
         };
     }
     let password = password.unwrap_or_default();
     if password.is_empty() && !is_loopback(host) {
         return FalkorCapability::Brokered {
-            operations: falkor_operations(),
+            operations: falkor_projection_operations(projection_policy),
         };
     }
     FalkorCapability::Direct {
@@ -92,6 +115,7 @@ fn falkor(
 fn qdrant(
     values: &Map<String, Value>,
     secrets: &BTreeMap<String, Option<String>>,
+    projection_policy: ProjectionGrantPolicy,
 ) -> QdrantCapability {
     let url = text(values, QDRANT_URL);
     let api_key = resolved_secret(secrets, QDRANT_API_KEY)
@@ -100,11 +124,7 @@ fn qdrant(
     if url_requires_broker(url) {
         return match url {
             Some(url) if !url.is_empty() => QdrantCapability::Brokered {
-                operations: vec![operation(
-                    "invalidate_projection",
-                    "POST",
-                    "/api/code-index/invalidate",
-                )],
+                operations: qdrant_projection_operations(projection_policy),
             },
             _ => QdrantCapability::Unavailable {},
         };
@@ -118,11 +138,7 @@ fn qdrant(
         .unwrap_or_default();
     if api_key.is_empty() && !is_loopback(&hostname) {
         return QdrantCapability::Brokered {
-            operations: vec![operation(
-                "invalidate_projection",
-                "POST",
-                "/api/code-index/invalidate",
-            )],
+            operations: qdrant_projection_operations(projection_policy),
         };
     }
     QdrantCapability::Direct {
@@ -131,7 +147,10 @@ fn qdrant(
     }
 }
 
-fn falkor_operations() -> Vec<BrokerOperation> {
+fn falkor_projection_operations(policy: ProjectionGrantPolicy) -> Vec<BrokerOperation> {
+    if matches!(policy, ProjectionGrantPolicy::Native) {
+        return Vec::new();
+    }
     vec![
         operation("clear_projection", "POST", "/api/code-index/graph/clear"),
         operation(
@@ -140,6 +159,17 @@ fn falkor_operations() -> Vec<BrokerOperation> {
             "/api/code-index/graph/rebuild",
         ),
     ]
+}
+
+fn qdrant_projection_operations(policy: ProjectionGrantPolicy) -> Vec<BrokerOperation> {
+    if matches!(policy, ProjectionGrantPolicy::Native) {
+        return Vec::new();
+    }
+    vec![operation(
+        "invalidate_projection",
+        "POST",
+        "/api/code-index/invalidate",
+    )]
 }
 
 fn operation(name: &str, method: &str, path: &str) -> BrokerOperation {

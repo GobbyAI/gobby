@@ -1,3 +1,4 @@
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::json;
 
 use crate::LocalStore;
@@ -13,10 +14,25 @@ pub(super) async fn replace(
     if observation.is_some_and(|value| !value.matches_route(route)) {
         return None;
     }
+    store
+        .pool
+        .transaction(None, async |transaction| {
+            replace_rows(transaction, route, observation)
+                .await
+                .ok_or(TransactionError::Aborted)
+        })
+        .await
+        .ok()
+}
+
+/// `None` rolls the replacement back.
+async fn replace_rows(
+    transaction: &Transaction<'_>,
+    route: &LocalContextRoute,
+    observation: Option<&LocalContextObservation>,
+) -> Option<()> {
     let provider = route.namespace();
     let lock = format!("gobby:provider-capability:{provider}");
-    let mut client = store.pool.get().await.ok()?;
-    let transaction = client.transaction().await.ok()?;
     transaction
         .query_one(
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
@@ -67,7 +83,7 @@ pub(super) async fn replace(
             .await
             .ok()?;
     }
-    transaction.commit().await.ok()
+    Some(())
 }
 
 pub(super) async fn read(

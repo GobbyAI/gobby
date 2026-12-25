@@ -254,11 +254,35 @@ pub async fn transition_run_sessions_in(
         RunSessionOutcome::Expired => "expired",
         RunSessionOutcome::Idle => "idle",
     };
+    run_sessions_in(tx, run_id, None, status, sink)
+        .await
+        .map_err(DomainError::internal)
+}
+
+/// Expire one live session of a finished run inside the caller's transaction, as
+/// [`transition_run_sessions_in`] does, keeping the database's own error.
+pub async fn expire_run_session_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    session_id: Uuid,
+    sink: StatusSink,
+) -> Result<u64, TransactionError> {
+    run_sessions_in(tx, run_id, Some(session_id), "expired", sink).await
+}
+
+async fn run_sessions_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    only: Option<Uuid>,
+    status: &'static str,
+    sink: StatusSink,
+) -> Result<u64, TransactionError> {
     let now = Utc::now();
     let statement = format!(
         "WITH locked AS (
              {SELECT_SESSIONS}
              WHERE s.agent_run_id = $1 AND s.status = ANY($2)
+               AND ($5::uuid IS NULL OR s.id = $5)
                AND ($3::text <> 'idle' OR s.status NOT IN ('paused', 'interrupted'))
              ORDER BY s.id FOR UPDATE OF s
          ), updated AS (
@@ -271,11 +295,10 @@ pub async fn transition_run_sessions_in(
     let previous: Vec<SessionRow> = tx
         .query_as(
             &statement,
-            &[&run_id, &LIVE_STATUSES.as_slice(), &status, &now],
+            &[&run_id, &LIVE_STATUSES.as_slice(), &status, &now, &only],
         )
-        .await
-        .map_err(DomainError::internal)?;
-    let count = u64::try_from(previous.len()).map_err(DomainError::internal)?;
+        .await?;
+    let count = previous.len() as u64;
     for row in previous {
         if row.status.as_deref() != Some(status) {
             dispatch_after_commit(

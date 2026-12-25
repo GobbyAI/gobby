@@ -3,11 +3,9 @@
 
 use serde_json::Value;
 
-use crate::postgres_pool::MINIMUM_SHARE;
-
 use super::{
     ConcurrencyValue, DatabaseConcurrencyConfig, DatabaseConcurrencyError,
-    DatabaseConcurrencyResolution, PostgresCapacity, resolve_database_concurrency,
+    DatabaseConcurrencyResolution, MINIMUM_SHARE, PostgresCapacity, resolve_database_concurrency,
 };
 
 /// The stored key for the connection share of each native pool.

@@ -1871,8 +1871,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-home = tempfile.TemporaryDirectory()
-os.environ["GOBBY_HOME"] = str(Path(home.name).resolve())
+job = json.loads(sys.argv[1])
+home = None if "home" in job else tempfile.TemporaryDirectory()
+os.environ["GOBBY_HOME"] = str(Path(job["home"] if home is None else home.name).resolve())
 os.environ["GOBBY_LOGGING_DIR"] = os.environ["GOBBY_HOME"]
 
 from gobby.llm import context_windows
@@ -1882,7 +1883,6 @@ from gobby.sessions.transcript_index_sidecar import discard_index_sidecar
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.sessions import SessionManager
 
-job = json.loads(sys.argv[1])
 session = os.environ["SES2_FIXTURE_SESSION"]
 path = Path(job["path"])
 
@@ -3709,6 +3709,76 @@ fn rewind_index(dir: &Path, saved: &[(PathBuf, Vec<u8>)]) -> anyhow::Result<()> 
         fs::write(path, bytes)?;
     }
     Ok(())
+}
+
+#[test]
+fn first_native_replay_with_python_index() -> anyhow::Result<()> {
+    let live = Live::claude(
+        &[
+            call("msg-1", 10, 5),
+            user("question-2", "Next"),
+            call("msg-2", 20, 6),
+        ],
+        Vec::new(),
+    );
+    support::with_fixture("active", async |pool, url| {
+        let pool = Arc::new(pool);
+        let folder = TempDir::new()?;
+        let root = folder.path().canonicalize()?;
+        let path = live.write(&root)?;
+        let bytes = fs::metadata(&path)?.len();
+        let home = root.join("python-home");
+        fs::create_dir(&home)?;
+        let cache = home.join("cache/transcript-indexes");
+        live.store(&pool).await?;
+        python::run(
+            url,
+            PYTHON_LIVE,
+            &json!({"path": path, "home": home, "source": live.source,
+                "windows": live.windows, "steps": [["register"], ["pass"]],
+                "state": usage::STATE, "extra": LIVE_STATE}),
+        )?;
+        let sidecars = index_sidecars(&cache);
+        assert_eq!(sidecars.len(), 1, "Python saved one transcript index");
+        assert_eq!(sidecars[0].parent(), Some(cache.as_path()));
+        assert!(fs::metadata(&sidecars[0])?.len() > 0);
+        assert!(!cache.join("processor").exists());
+        let before = stored(&pool).await?;
+        assert_eq!(event_ids(&before), ["msg-1", "msg-2"]);
+
+        let mut host = live.host(&pool, &path);
+        Arc::get_mut(&mut host).unwrap().mirror = Some(FakeMirror::default());
+        let processor = Processor::new(host.clone(), cache);
+        let session = support::SESSION;
+        observed(
+            processor.register(session, &path, "claude").await,
+            "register",
+        );
+        let registered = processor.state(session).unwrap();
+        assert_eq!(registered.byte_offset, None, "starts from byte zero");
+        assert_eq!(registered.mirror_start_offset, bytes);
+        assert!(!registered.restored_render);
+        assert!(registered.current_group.is_none());
+
+        assert!(observed(processor.process(session, false).await, "replay"));
+        let replayed = processor.state(session).unwrap();
+        assert_eq!(replayed.byte_offset, Some(bytes));
+        assert_eq!(
+            replayed.current_group,
+            Some(format!("{session}-assistant-msg-2"))
+        );
+        {
+            let trace = host.mirror.as_ref().unwrap().trace.lock().unwrap();
+            assert!(mirror_block_calls(&trace).is_empty());
+        }
+        assert!(
+            !frames(&host.take_events())
+                .iter()
+                .any(|frame| frame["type"] == "token_event")
+        );
+        assert_eq!(event_ids(&stored(&pool).await?), ["msg-1", "msg-2"]);
+        Ok(())
+    })
 }
 
 /// A pass whose effects committed but whose index save was lost, because the process stopped

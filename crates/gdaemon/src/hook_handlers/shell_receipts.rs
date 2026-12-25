@@ -34,6 +34,7 @@ use crate::{
     hook_fact_reads::HookFactReads,
 };
 
+mod checkout_calls;
 mod job_tree;
 mod registration;
 mod store;
@@ -41,6 +42,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use checkout_calls::{lock_checkout, overlaps};
 pub use job_tree::JobTree;
 pub(crate) use registration::HOLD_REGISTRATION;
 pub use store::OwnedPath;

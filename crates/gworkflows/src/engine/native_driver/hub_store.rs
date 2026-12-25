@@ -12,12 +12,13 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_tasks::detail::{ReadError, read_rule_task};
 use gobby_tasks::git::{registered_overlay, require_root};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
     BlockAuditRow, CheckoutRoots, ClaimMerge, CleanLedgerRelease, DriverError, DriverStore,
-    ProjectRecord, ReleaseBounds, ReleaseError, base_merge_authority, project, release_bounds,
+    ProjectRecord, ReleaseBounds, ReleaseError, RuleAuditBatch, base_merge_authority, project,
+    release_bounds,
 };
 use crate::engine::observers::{
     MalformedLiveStarts, RELEASE_KEYS, TaskRow, normalize_task_checkout_root,
@@ -404,8 +405,110 @@ const INSERT_BLOCK: &str = "INSERT INTO workflow_audit_log (session_id, step, ev
 const INSERT_SUPPRESSION: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, rule_id, \
      result, tool_name, condition, reason) \
      VALUES ($1::text::uuid, $2, 'rule_eval', $3, 'allow', $4, '-', $5)";
+const INSERT_RULE_AUDITS: &str = "INSERT INTO workflow_audit_log (session_id, step, event_type, \
+     rule_id, result, tool_name, condition, reason) \
+     SELECT $1::uuid, entry->>'step', 'rule_eval', entry->>'rule_name', entry->>'result', \
+            entry->>'tool', entry->>'condition', entry->>'reason' \
+     FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS audits(entry, ordinal) ORDER BY ordinal";
+const INSERT_RULE_METRICS: &str = "INSERT INTO metrics_events (event_type, session_id, name, \
+     success, latency_ms, result, metadata_json) \
+     SELECT 'rule_eval', $1::uuid, entry->>'name', false, (entry->>'latency_ms')::double precision, \
+            'block', CASE WHEN (entry->>'lookahead')::boolean \
+                     THEN '{\"evaluation_mode\":\"lookahead\"}'::jsonb END \
+     FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS metrics(entry, ordinal) ORDER BY ordinal";
+
+fn audit_payload(batch: &RuleAuditBatch<'_>) -> Value {
+    let mut rows = Vec::with_capacity(batch.suppressions.len() + batch.blocks.len());
+    for suppression in batch.suppressions {
+        rows.push(json!({
+            "step": suppression.step,
+            "rule_name": suppression.rule_name,
+            "result": "allow",
+            "tool": batch.suppression_tool,
+            "condition": "-",
+            "reason": suppression.reason,
+        }));
+    }
+    for row in batch.blocks {
+        let condition = match row.condition {
+            None => "-".to_owned(),
+            Some(value) => match dumps(&Json::from(value), CANONICAL) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    tracing::warn!("Workflow audit condition encoding failed: {error:?}");
+                    continue;
+                }
+            },
+        };
+        rows.push(json!({
+            "step": batch.step,
+            "rule_name": row.rule_name,
+            "result": "block",
+            "tool": batch.tool,
+            "condition": condition,
+            "reason": row.reason,
+        }));
+    }
+    Value::Array(rows)
+}
 
 impl DriverStore for HubDriverStore<'_> {
+    fn audit_rules<'a>(&'a self, batch: RuleAuditBatch<'a>) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let audits = audit_payload(&batch);
+            let no_audits = audits.as_array().is_none_or(Vec::is_empty);
+            let deadline = batch.deadline.into();
+            if !batch.metrics.is_empty() {
+                let metrics = Value::Array(
+                    batch
+                        .metrics
+                        .iter()
+                        .map(|metric| {
+                            json!({
+                                "name": metric.rule_name,
+                                "latency_ms": metric.latency_ms,
+                                "lookahead": metric.lookahead,
+                            })
+                        })
+                        .collect(),
+                );
+                let statement =
+                    format!("WITH audit AS ({INSERT_RULE_AUDITS}) {INSERT_RULE_METRICS}");
+                let combined: Result<u64, TransactionError> = self
+                    .pool
+                    .transaction_until(deadline, None, async |txn| {
+                        txn.execute(&statement, &[&batch.session_id, &audits, &metrics])
+                            .await
+                    })
+                    .await;
+                let Err(error) = combined else {
+                    return;
+                };
+                tracing::warn!("Workflow rule metrics write could not be confirmed");
+                if matches!(
+                    error,
+                    TransactionError::IndeterminateCommit(_)
+                        | TransactionError::IndeterminateCommitTimeout
+                ) {
+                    // The audits might already be durable.
+                    return;
+                }
+                // A rolled-back statement leaves neither row set. Retry only the audits.
+            }
+            if !no_audits {
+                let written: Result<u64, TransactionError> = self
+                    .pool
+                    .transaction_until(deadline, None, async |txn| {
+                        txn.execute(INSERT_RULE_AUDITS, &[&batch.session_id, &audits])
+                            .await
+                    })
+                    .await;
+                if let Err(error) = written {
+                    tracing::warn!("Workflow block audit failed: {error}");
+                }
+            }
+        })
+    }
     fn base_merge_checkout<'a>(
         &'a self,
         session_id: Uuid,
@@ -754,6 +857,10 @@ impl DriverStore for OwnedHubDriverStore {
                 .audit_suppression(session_id, step, tool_name, rule_name, reason)
                 .await
         })
+    }
+
+    fn audit_rules<'a>(&'a self, batch: RuleAuditBatch<'a>) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.store().audit_rules(batch).await })
     }
 
     fn audit<'a>(

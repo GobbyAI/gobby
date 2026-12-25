@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use gobby_core::process_identity::current_cli_pid;
+use gobby_core::process_identity::{ProcessInfo, current_cli_pid, is_codex_shared_host};
 use gobby_core::session_credential::{
     self, SESSION_SELECTOR_HEADERS, SessionCredential, cli_pid_key,
 };
@@ -50,6 +50,13 @@ pub fn is_session_selector(name: &str) -> bool {
 /// names. The session the body names never selects a record; it is only checked against
 /// the one this CLI holds.
 pub fn caller_for(envelope: &Envelope) -> Caller {
+    caller_for_with_parent(envelope, current_parent)
+}
+
+fn caller_for_with_parent(
+    envelope: &Envelope,
+    parent: impl FnOnce() -> Option<ProcessInfo>,
+) -> Caller {
     if session_credential::is_managed_environment() {
         return Caller::Managed;
     }
@@ -59,6 +66,9 @@ pub fn caller_for(envelope: &Envelope) -> Caller {
     let Some(provider_session_id) = provider_session_id(envelope) else {
         return Caller::Unbound;
     };
+    if !parent_can_hold_credential(parent()) {
+        return Caller::Unbound;
+    }
     let (Ok(home), Some(cli)) = (gobby_core::gobby_home(), current_cli_pid()) else {
         return Caller::Unbound;
     };
@@ -77,10 +87,21 @@ pub fn caller_for(envelope: &Envelope) -> Caller {
 /// this hook, which the MCP client derives from its own parent, and names the provider
 /// session it is for. A failed write is reported without the token.
 pub fn remember_response_credential<'a>(envelope: &Envelope, body: &'a str) -> Cow<'a, str> {
+    remember_response_credential_with_parent(envelope, body, current_parent)
+}
+
+fn remember_response_credential_with_parent<'a>(
+    envelope: &Envelope,
+    body: &'a str,
+    parent: impl FnOnce() -> Option<ProcessInfo>,
+) -> Cow<'a, str> {
     let (stripped, credential) = session_credential::extract(body);
     let Some(mut credential) = credential else {
         return stripped;
     };
+    if !session_credential::is_managed_environment() && !parent_can_hold_credential(parent()) {
+        return stripped;
+    }
     let (Some(provider_session_id), Some(cli)) = (provider_session_id(envelope), current_cli_pid())
     else {
         return stripped;
@@ -88,6 +109,28 @@ pub fn remember_response_credential<'a>(envelope: &Envelope, body: &'a str) -> C
     credential.provider_session_id = provider_session_id.to_string();
     store_credential(cli, &credential);
     stripped
+}
+
+fn parent_can_hold_credential(parent: Option<ProcessInfo>) -> bool {
+    // A shared host's PID belongs to every thread. A failed lookup or Codex
+    // without readable arguments cannot prove the parent is a dedicated CLI.
+    parent.is_some_and(|process| {
+        let unprovable_codex =
+            process.name == "codex" && process.argv.as_ref().is_none_or(Vec::is_empty);
+        !unprovable_codex && !is_codex_shared_host(&process)
+    })
+}
+
+#[cfg(unix)]
+fn current_parent() -> Option<ProcessInfo> {
+    // SAFETY: getppid takes no arguments and has no preconditions.
+    let pid = u32::try_from(unsafe { libc::getppid() }).ok()?;
+    gobby_core::process_identity::process_info(pid)
+}
+
+#[cfg(not(unix))]
+fn current_parent() -> Option<ProcessInfo> {
+    None
 }
 
 fn store_credential(cli: u32, credential: &SessionCredential) {

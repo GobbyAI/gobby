@@ -299,3 +299,123 @@ fn python_json_string_chars(text: &str) -> usize {
 mod serial_db;
 #[cfg(test)]
 mod tests;
+
+/// Outcomes for one project's community label batch.
+#[derive(Debug, Default)]
+pub struct LabelReport {
+    pub deterministic: usize,
+    pub model: usize,
+    pub generation_failed: usize,
+    pub schema_rejected: usize,
+    pub sanitation_rejected: usize,
+    pub superseded: usize,
+    pub interrupted: usize,
+}
+
+/// Select one batch, generate labels outside the hub lock, and write against
+/// the membership signatures observed during selection.
+pub fn label_project(
+    hub: &super::job_sync::SyncHub,
+    project_id: &str,
+    batch_size: i64,
+    profile: &str,
+    may_write: impl Fn() -> bool,
+    generate: impl FnOnce(Vec<String>) -> Option<Vec<Option<serde_json::Map<String, Value>>>>,
+) -> Result<LabelReport, super::job_sync::HubError> {
+    let communities = hub.with(|conn, machine| {
+        get_unlabeled_communities(
+            conn,
+            machine,
+            project_id,
+            batch_size,
+            ATTEMPT_COOLOFF_SECONDS,
+        )
+    })?;
+    let mut report = LabelReport::default();
+    if communities.is_empty() {
+        return Ok(report);
+    }
+    let Some(results) = generate(communities.iter().map(label_prompt).collect()) else {
+        report.interrupted = communities.len();
+        return Ok(report);
+    };
+    hub.with(|conn, machine| {
+        anyhow::ensure!(
+            results.len() == communities.len(),
+            "label batch result count mismatch"
+        );
+        let mut attempted = Vec::new();
+        for (index, (community, result)) in communities.iter().zip(results).enumerate() {
+            if !may_write() {
+                report.interrupted += communities.len() - index;
+                break;
+            }
+            if let Some((label, source)) = resolved_label(community, result.as_ref(), &mut report) {
+                let updated = update_community_label(
+                    conn,
+                    machine,
+                    project_id,
+                    community.community_id,
+                    &community.member_signature,
+                    LabelUpdate {
+                        label: &label,
+                        source,
+                        confidence: None,
+                        model: Some(profile),
+                        labeled_signature: &community.member_signature,
+                    },
+                )?;
+                match (updated, source) {
+                    (false, _) => report.superseded += 1,
+                    (true, LabelSource::Deterministic) => report.deterministic += 1,
+                    (true, LabelSource::Model) => report.model += 1,
+                }
+            } else {
+                attempted.push((
+                    project_id,
+                    community.community_id,
+                    community.member_signature.as_str(),
+                ));
+            }
+        }
+        if may_write() {
+            mark_community_labels_attempted(conn, machine, &attempted)?;
+        }
+        Ok(report)
+    })
+}
+
+fn resolved_label(
+    community: &StoredCommunity,
+    result: Option<&serde_json::Map<String, Value>>,
+    report: &mut LabelReport,
+) -> Option<(String, LabelSource)> {
+    let Some(result) = result else {
+        report.generation_failed += 1;
+        return None;
+    };
+    let name = result.get("name").and_then(Value::as_str);
+    let rationale = result.get("rationale").and_then(Value::as_str);
+    let (Some(name), Some(_)) = (
+        name.filter(|name| (3..=40).contains(&name.chars().count())),
+        rationale.filter(|rationale| rationale.chars().count() <= 120),
+    ) else {
+        report.schema_rejected += 1;
+        return None;
+    };
+    if name == community.label_deterministic
+        || community
+            .label_candidates
+            .iter()
+            .any(|candidate| candidate == name)
+    {
+        return Some((name.to_owned(), LabelSource::Deterministic));
+    }
+    match sanitize_community_label(name, &community.members) {
+        Some(label) => Some((label, LabelSource::Model)),
+        None => {
+            report.sanitation_rejected += 1;
+            None
+        }
+    }
+}

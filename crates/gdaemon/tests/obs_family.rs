@@ -450,6 +450,25 @@ async fn assert_case(door: &ObsDoor, case: &Case) -> Result<()> {
 }
 
 #[tokio::test]
+async fn admin_rule_stats_count_a_block_once_across_ingress_replay() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    crate::hooks_ingress::run_block_and_replay(db.url()).await;
+    let door = ObsDoor::new(&db).await?;
+    let cookie = format!("gobby_session={TOKEN}");
+    let reply = door.get("/api/admin/stats", Some(&cookie)).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.json()?["metrics"]["rules"],
+        json!({
+            "block_count": 1,
+            "top_5": [{"name": "synthetic-ingress-deny-recursive-remove", "blocks": 1}],
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn admin_projections_match_python() -> Result<()> {
     let db = open_db().await?;
     let mut cases = Vec::new();

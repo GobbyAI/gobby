@@ -166,7 +166,7 @@ fn single_literal_call(arguments: &Value) -> Option<Map<String, Value>> {
     (calls.len() == 1).then(|| calls.remove(0))
 }
 
-fn literal_workdir(value: &Value) -> Option<String> {
+pub(super) fn literal_workdir(value: &Value) -> Option<String> {
     value
         .as_str()
         .filter(|path| !py_strip(path).is_empty())

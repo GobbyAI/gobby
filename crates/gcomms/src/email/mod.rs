@@ -37,6 +37,7 @@ mod inbound_tests;
 mod test_imap;
 
 use imap::{IMAP_OPERATION_TIMEOUT, Imap};
+pub(crate) use inbound::take_receipt;
 use oauth::{EndpointPolicy, OAuth, resolve_secret};
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(15);

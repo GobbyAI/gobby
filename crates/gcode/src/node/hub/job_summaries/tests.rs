@@ -140,3 +140,20 @@ fn source_read_stays_inside_the_project_root() {
         .to_string();
     assert_eq!(read_symbol_source(&root, &target), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn source_read_skips_symlinks_outside_the_project_root() {
+    let files = tempfile::tempdir().unwrap();
+    let root = files.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let outside = files.path().join("outside.rs");
+    std::fs::write(&outside, "outside the index root").unwrap();
+    std::os::unix::fs::symlink(outside, root.join("linked.rs")).unwrap();
+    let mut pending = symbol(None);
+    pending.file_path = "linked.rs".into();
+    pending.line_start = 1;
+    pending.line_end = 1;
+
+    assert_eq!(read_symbol_source(&root, &pending), None);
+}

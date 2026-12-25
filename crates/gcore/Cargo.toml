@@ -238,3 +238,7 @@ required-features = ["fake-child"]
 
 # Native platform integrations keep their unsafe boundaries local.
 [lints]
+
+[[test]]
+name = "runtime_config_registry"
+path = "tests/runtime_config_registry.rs"

@@ -25,8 +25,8 @@ use super::config::isolated_database;
 use super::quota_signals::{codex_rate_limits, transcript_signal};
 use super::registry::{FixtureHost, state_with_store};
 
-const MACHINE_ID: &str = "dddddddd-dddd-4ddd-8ddd-00000000a1a1";
-const SEED: &str = "
+pub(super) const MACHINE_ID: &str = "dddddddd-dddd-4ddd-8ddd-00000000a1a1";
+pub(super) const SEED: &str = "
     INSERT INTO users (id, email, name, password_hash)
     VALUES ('eeeeeeee-eeee-4eee-8eee-00000000a1a1', 'capacity@test.local', 'capacity-test', 'x');
     INSERT INTO machines (id, hostname, owner_user_id)
@@ -59,7 +59,7 @@ async fn usage_route_response(family: &ProvidersFamily, path: &str) -> (bool, Re
     (claimed, response)
 }
 
-async fn usage_route_body(ai: Arc<AiState>, path: &str) -> Value {
+pub(super) async fn usage_route_body(ai: Arc<AiState>, path: &str) -> Value {
     let family = ProvidersFamily::with_services(Arc::new(UsageRouteHealth), ai);
     let (claimed, response) = usage_route_response(&family, path).await;
     assert_eq!(
