@@ -51,6 +51,32 @@ async fn target(
     Ok(resolved.or_python_error(reference, project_id))
 }
 
+fn verified_caller(ctx: &ToolContext) -> Option<crate::composer::VerifiedComposerCaller> {
+    use gobby_core::mcp::ToolCaller;
+
+    let (session_id, project_id) = match ctx.caller.as_ref()? {
+        ToolCaller::Session {
+            session_id,
+            project_id,
+            ..
+        }
+        | ToolCaller::Agent {
+            session_id,
+            project_id,
+            ..
+        } => (session_id, project_id),
+        _ => return None,
+    };
+    let session = Uuid::parse_str(session_id).ok()?;
+    let project = Uuid::parse_str(project_id).ok()?;
+    if Uuid::parse_str(ctx.session_id.as_deref()?.trim()).ok()? != session
+        || Uuid::parse_str(ctx.project_id.as_deref()?).ok()? != project
+    {
+        return None;
+    }
+    Some(crate::composer::VerifiedComposerCaller { session, project })
+}
+
 async fn release_composer(
     pool: Arc<Pool>,
     owner: Option<ComposerReleasePort>,
@@ -84,7 +110,11 @@ async fn release_composer(
             "error_code": "self_release",
         }));
     }
-    match owner.0.release(&session_id, caller).await {
+    match owner
+        .0
+        .release_verified(&session_id, caller, verified_caller(&ctx))
+        .await
+    {
         Ok(terminal_id) => {
             Ok(json!({"success": true, "session_id": session_id, "terminal_id": terminal_id}))
         }

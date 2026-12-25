@@ -40,6 +40,7 @@ use crate::wake_host::{
 use crate::websocket::broker::BroadcastBroker;
 
 #[cfg(test)]
+#[cfg(unix)]
 mod composer_ledger_tests;
 
 const TARGET: &str = "gobby.hooks";
@@ -301,6 +302,13 @@ fn terminal_handles(
     let observer = focus_observer(host, Arc::clone(&handles.wake), Arc::new(NativeWebChatWake));
     let (receiver, ledger, probe) =
         ComposerFeed::start(handles.home.clone(), Arc::clone(&handles.pool), handles.hub);
+    #[cfg(unix)]
+    if let Some(gate) = ctx.extension::<crate::terminal_tools::target_gate::NativeTargetGate>()
+        && !gate.attach_ledger(Arc::clone(&ledger))
+    {
+        tracing::error!(target: TARGET, "Composer ledger already attached");
+        return None;
+    }
     *feed = Some(receiver);
     Some(TerminalHandles {
         route: Arc::new(SlotRoute::new(slot, observer)),

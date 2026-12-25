@@ -321,16 +321,11 @@ where
             Arc::clone(&pool),
         )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
-        let composer_ledger = Arc::new(tokio::sync::Mutex::new(
-            crate::wake_host::load_ledger(home),
-        ));
-        extensions.insert_shared(Arc::clone(&composer_ledger));
         #[cfg(unix)]
         let composer_release = if terminals.mode() == gobby_terminals::family::SupervisorMode::Owner {
             let gate = crate::terminal_tools::target_gate::NativeTargetGate::new(
                 Arc::clone(&pool),
                 Arc::clone(&state.terminal_route),
-                composer_ledger,
             );
             let release = gate.release_port();
             extensions.insert_shared(gate);

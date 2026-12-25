@@ -1,16 +1,10 @@
-use crate::wake_host::LedgerProbe;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use anyhow::{Context, Result};
-use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::mcp::{ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::BoxFut;
-use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
 use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_terminals::repository::Terminal;
-use gobby_terminals::write::verified_submit::{ComposerProbe, ComposerState};
+use gobby_terminals::write::verified_submit::ComposerState;
 use gobby_terminals::write::{Kind, Origin, Step};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -22,36 +16,40 @@ use crate::terminal_tools::tests::{CALLER, TARGET, TERMINAL, with_bound_terminal
 
 const HELD: &str = "fixture input";
 
-struct BoundRelease {
-    ledger: Arc<AsyncMutex<ComposerLedger>>,
-    calls: AtomicUsize,
+use crate::terminal_tools::target_gate::NativeTargetGate;
+use gobby_core::mcp::ToolCaller;
+use gobby_terminals::leases::Registry;
+use gobby_terminals::write::{Coordinator, Runtimes};
+use gobby_terminals::write_api::TokenSlot;
+
+fn gate_for(pool: &Arc<Pool>) -> (Arc<NativeTargetGate>, TerminalRouteSlot, Arc<Route>) {
+    let (leases, _events) = Registry::new(8);
+    let coordinator = Coordinator::new(
+        Arc::clone(pool),
+        Arc::new(leases),
+        Runtimes { native: None },
+    );
+    let route = Arc::new(Route::new(Arc::new(coordinator), TokenSlot::default()));
+    let routes = TerminalRouteSlot::default();
+    *routes.write().expect("fixture route") = Some(Arc::clone(&route));
+    let gate = NativeTargetGate::new(Arc::clone(pool), Arc::clone(&routes));
+    (gate, routes, route)
 }
 
-impl ComposerRelease for BoundRelease {
-    fn release<'a>(
-        &'a self,
-        session_id: &'a str,
-        _caller_session_id: Option<&'a str>,
-    ) -> BoxFut<'a, Result<String, DomainError>> {
-        Box::pin(async move {
-            if session_id != TARGET {
-                return Err(DomainError::new(
-                    DomainErrorClass::Missing,
-                    "fixture target unavailable",
-                ));
-            }
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            self.ledger.lock().await.release(TERMINAL);
-            Ok(TERMINAL.to_owned())
-        })
-    }
+fn verified_session(mut caller: ToolContext) -> Result<ToolContext> {
+    caller.caller = Some(ToolCaller::Session {
+        session_id: CALLER.into(),
+        project_id: caller.project_id.clone().context("fixture project")?,
+        user_id: None,
+    });
+    Ok(caller)
 }
 
 struct Fixture {
     _home: tempfile::TempDir,
     _feed: ComposerFeed,
     registration: ToolRegistry,
-    release: Arc<BoundRelease>,
+    gate: Arc<NativeTargetGate>,
     wake: TerminalHandles,
     terminal: Terminal,
 }
@@ -65,30 +63,13 @@ impl Fixture {
         )
         .await?
         .context("fixture terminal is bound")?;
-        let mut ledger = ComposerLedger::default();
-        ledger.record_spawn(TERMINAL, "fixture-host-epoch");
-        let _ = ledger.observe_write(
-            TERMINAL,
-            Origin::Daemon,
-            &Step {
-                kind: Kind::Text,
-                payload: HELD.into(),
-                submit: false,
-            },
-            true,
-            1.0,
-        );
-        let ledger = Arc::new(AsyncMutex::new(ledger));
-        let release = Arc::new(BoundRelease {
-            ledger: Arc::clone(&ledger),
-            calls: AtomicUsize::new(0),
-        });
-        let sessions = crate::front_door::sessions::tools(&pool)
-            .with_composer_release(ComposerReleasePort(release.clone()));
+        let (gate, routes, _route) = gate_for(&pool);
+        let sessions =
+            crate::front_door::sessions::tools(&pool).with_composer_release(gate.release_port());
         let registration = ToolRegistry::new(vec![Box::new(sessions)])?;
         let mut extensions = Extensions::new();
-        extensions.insert_shared(TerminalRouteSlot::default());
-        extensions.insert_shared(ledger);
+        extensions.insert_shared(routes);
+        extensions.insert_shared(Arc::clone(&gate));
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let publisher = FamilyContext::unconfigured().publisher();
         let context = FamilyContext::new(ContextParts {
@@ -133,11 +114,36 @@ impl Fixture {
         let mut feed = None;
         let wake =
             terminal_handles(&context, &handles, Weak::new(), &mut feed).context("wake handles")?;
+        assert!(gate.shares_ledger(&wake.ledger));
+        {
+            let mut ledger = wake.ledger.lock().await;
+            ledger.await_subscription();
+            ledger.resume_host(gobby_terminals::composer_ledger::HostResume {
+                epoch: "fixture-host-epoch",
+                seq: 0,
+                since: None,
+                gap: false,
+                composer_floor: Some(0),
+                composer_gap: None,
+            });
+            ledger.record_spawn(TERMINAL, "fixture-host-epoch");
+            let _ = ledger.observe_write(
+                TERMINAL,
+                Origin::Daemon,
+                &Step {
+                    kind: Kind::Text,
+                    payload: HELD.into(),
+                    submit: false,
+                },
+                true,
+                1.0,
+            );
+        }
         Ok(Self {
             _home: home,
             _feed: feed.context("composer feed")?,
             registration,
-            release,
+            gate,
             wake,
             terminal,
         })
@@ -149,7 +155,7 @@ impl Fixture {
             .call(
                 "gobby-sessions",
                 "release_composer",
-                caller,
+                verified_session(caller)?,
                 json!({"session_id": session}),
             )
             .await?)
@@ -157,8 +163,8 @@ impl Fixture {
 
     async fn held_in_release_ledger(&self) -> bool {
         matches!(
-            LedgerProbe(Arc::clone(&self.release.ledger)).read(&self.terminal).await,
-            ComposerState::Draft(text) if text == HELD
+            self.wake.ledger.lock().await.read_for_delivery(TERMINAL),
+            gobby_terminals::composer_ledger::ComposerRead::Held { text: Some(text), .. } if text == HELD
         )
     }
 }
@@ -177,7 +183,7 @@ fn wake_observes_release_of_a_bound_composer() -> Result<()> {
             "the wake probe must see the held fixture in the shared composer ledger"
         );
         assert_eq!(fixture.release(caller, TARGET).await?["success"], true);
-        assert_eq!(fixture.release.calls.load(Ordering::Relaxed), 1);
+        assert!(fixture.gate.shares_ledger(&fixture.wake.ledger));
         assert!(
             matches!(
                 fixture.wake.probe.read(&fixture.terminal).await,
@@ -197,7 +203,7 @@ fn bound_release_fixture_can_observe_a_held_composer() -> Result<()> {
             fixture.held_in_release_ledger().await,
             "fixture starts held"
         );
-        assert_eq!(fixture.release.calls.load(Ordering::Relaxed), 0);
+        assert!(fixture.gate.shares_ledger(&fixture.wake.ledger));
         Ok(())
     })
 }
@@ -210,7 +216,7 @@ fn self_release_leaves_the_bound_composer_held() -> Result<()> {
             fixture.release(caller, CALLER).await?["error_code"],
             "self_release"
         );
-        assert_eq!(fixture.release.calls.load(Ordering::Relaxed), 0);
+        assert!(fixture.gate.shares_ledger(&fixture.wake.ledger));
         assert!(
             fixture.held_in_release_ledger().await,
             "refusal preserves held text"
@@ -222,12 +228,7 @@ fn self_release_leaves_the_bound_composer_held() -> Result<()> {
 #[cfg(unix)]
 mod native_release {
     use super::*;
-    use crate::terminal_tools::target_gate::NativeTargetGate;
-    use gobby_core::mcp::ToolCaller;
     use gobby_terminals::composer_ledger::ComposerRead;
-    use gobby_terminals::leases::Registry;
-    use gobby_terminals::write::{Coordinator, Runtimes};
-    use gobby_terminals::write_api::TokenSlot;
     use uuid::Uuid;
 
     const OTHER_PROJECT: &str = "26000000-0000-4000-8000-000000000099";
@@ -239,26 +240,14 @@ mod native_release {
         ledger: Arc<AsyncMutex<ComposerLedger>>,
         pool: Arc<Pool>,
         route: Arc<Route>,
+        routes: TerminalRouteSlot,
         caller: ToolContext,
     }
 
     impl NativeFixture {
-        fn new(pool: Arc<Pool>, mut caller: ToolContext) -> Result<Self> {
-            let project = caller.project_id.clone().context("fixture project")?;
-            caller.caller = Some(ToolCaller::Session {
-                session_id: CALLER.into(),
-                project_id: project,
-                user_id: None,
-            });
-            let (leases, _events) = Registry::new(8);
-            let coordinator = Coordinator::new(
-                Arc::clone(&pool),
-                Arc::new(leases),
-                Runtimes { native: None },
-            );
-            let route = Arc::new(Route::new(Arc::new(coordinator), TokenSlot::default()));
-            let routes = TerminalRouteSlot::default();
-            *routes.write().expect("fixture route") = Some(Arc::clone(&route));
+        fn new(pool: Arc<Pool>, caller: ToolContext) -> Result<Self> {
+            let caller = verified_session(caller)?;
+            let (gate, routes, route) = gate_for(&pool);
             let mut ledger = ComposerLedger::default();
             for pane in [TERMINAL, OTHER_PANE] {
                 ledger.record_spawn(pane, "fixture-host-epoch");
@@ -275,7 +264,7 @@ mod native_release {
                 );
             }
             let ledger = Arc::new(AsyncMutex::new(ledger));
-            let gate = NativeTargetGate::new(Arc::clone(&pool), routes, Arc::clone(&ledger));
+            assert!(gate.attach_ledger(Arc::clone(&ledger)));
             let sessions = crate::front_door::sessions::tools(&pool)
                 .with_composer_release(gate.release_port());
             let registry = ToolRegistry::new(vec![Box::new(sessions)])?;
@@ -285,6 +274,7 @@ mod native_release {
                 ledger,
                 pool,
                 route,
+                routes,
                 caller,
             })
         }
@@ -331,6 +321,35 @@ mod native_release {
             );
             Ok(())
         }
+    }
+
+    #[test]
+    fn unavailable_feed_and_route_do_not_release() -> Result<()> {
+        with_bound_terminal(|pool, caller| async move {
+            let fixture = NativeFixture::new(pool, caller)?;
+            fixture.ledger.lock().await.await_subscription();
+            fixture
+                .refused("awaiting feed", fixture.caller.clone())
+                .await?;
+            fixture
+                .ledger
+                .lock()
+                .await
+                .record_spawn(OTHER_PANE, "replacement-epoch");
+            fixture
+                .refused("stale epoch", fixture.caller.clone())
+                .await?;
+            fixture
+                .ledger
+                .lock()
+                .await
+                .record_spawn(TERMINAL, "fixture-host-epoch");
+            *fixture.routes.write().expect("fixture route") = None;
+            fixture
+                .refused("missing route", fixture.caller.clone())
+                .await?;
+            Ok(())
+        })
     }
 
     #[test]

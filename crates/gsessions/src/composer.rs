@@ -2,9 +2,28 @@ use std::sync::Arc;
 
 use gobby_core::domain_error::DomainError;
 use gobby_core::route_family::BoxFut;
+use uuid::Uuid;
+
+/// The authenticated principal, distinct from the dispatch session or HTTP header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedComposerCaller {
+    pub session: Uuid,
+    pub project: Uuid,
+}
 
 /// Terminal-owner operation that releases the composer of a single session.
 pub trait ComposerRelease: Send + Sync {
+    /// The worker retains its existing protocol. A native owner overrides this method
+    /// and requires the verified principal before touching its ledger.
+    fn release_verified<'a>(
+        &'a self,
+        session_id: &'a str,
+        caller_session_id: Option<&'a str>,
+        _verified: Option<VerifiedComposerCaller>,
+    ) -> BoxFut<'a, Result<String, DomainError>> {
+        self.release(session_id, caller_session_id)
+    }
+
     fn release<'a>(
         &'a self,
         session_id: &'a str,
