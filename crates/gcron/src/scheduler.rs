@@ -193,7 +193,7 @@ impl Scheduler {
         }
         Jobs::delete_removed_automation_jobs(db, self.output_files.as_ref()).await?;
         self.sweep(db, config, now).await?;
-        maintenance::reap_finished_parents(db, self.machine_id, now).await?;
+        maintenance::reap_finished_parents(db, self.machine_id, now, &self.lease.stop).await?;
 
         let available = i64::from(config.max_concurrent_jobs)
             - Runs::count_running(db, self.machine_id).await?;
