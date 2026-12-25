@@ -17,34 +17,34 @@ Today, with start form `NoWorker`, the daemon does much less than the task descr
 - `BackendSupervisor::hold_without_child` in `crates/gdaemon/src/lifecycle/backend/portable.rs` only renews the lease and waits for a stop. It runs no recovery round and attaches no generation.
 - So no worker row starts, and neither do the native generation groups (code-index sync and trigger) or native cron. Only groups that need the lease alone run, such as the test-schema sweep.
 
-The plan makes the daemon run one native recovery round, attach one native generation to the existing periodic driver, and take first-run times and segment plans from the registry that already holds the group specs. There is no second scheduler.
+The plan consumes the native recovery outcome from #27317, attaches one native generation to the existing periodic driver, and takes first-run times and segment plans from the registry that already holds the group specs. It uses the existing scheduler.
 
-Lead ruling ee0db3d8 sets the scope: #27116 owns the no-worker recovery round, the native generation and schedule admission. The round and generation are the first leaf.
+Lead rulings 72043a5f and ad3558db assign the recovery round, retry and outcome publication to #27317. #27116 owns the native generation attachment, schedule and cohort admission, reporting and final startup refusal and hook gate. #27320 introduces no recovery slot for scheduling. #27256 and #27257 own the bindings identified below.
 
 ## C2 Decisions
 `kind: framing`
 
-- **D1 Authority.** "No Python owner exists" is proved by a value, `NoWorkerAuthority`, with private fields: the generation and the held write fence. One supervisor method creates it, and only when all of these hold: the start form is `NoWorker` (`without_child` cleared `spawns`), the runner mode is Rust, the supervisor holds a write fence, and the lease watch reads Active. A missing, late or malformed worker reply never creates it.
-- **D2 Who may start a round, and why there is only one.** Only the supervise loop of the process that holds the lease may start a no-worker round.
+- **D1 Authority.** The no-worker boundary carries a private capability bound to the outcome's lease, held write fence and generation. The supervising path may create it only in the explicit Rust `NoWorker` start form with an active lease and current write fence. A missing, late or malformed worker reply never creates it.
+- **D2 Round ownership and attach.** Only #27317's supervise loop may run a no-worker recovery round. It publishes one outcome per round with lease and generation identity, succeeded, failed and skipped slots, and the ordered readiness facts required by the existing hook gate. #27116 consumes that outcome and attaches at most once per current generation.
   - The machine's PID claim allows one daemon process per machine home.
   - The hub's advisory lease allows one active daemon. Each acquisition raises the epoch, so fenced writes of an earlier holder are refused.
   - The loop holds the `stop_requests` lock for its whole life, so a second loop in the same process fails to start.
   - The startup gate ends the database connections of a predecessor before the round. An orphaned Python worker cannot keep writing.
-  - The authority is checked again after the round and before the generation attaches. If the lease is lost in between, nothing attaches.
-- **D3 Skip proof.** The owner proof gets a no-worker form built from `NoWorkerAuthority`. It proves every owner key, for its own generation only. The worker form is unchanged.
+  - The immutable final outcome and private proof name both lease epoch and supervisor generation. Recheck active lease, current write fence, outcome identity and committed stop before enqueue, at command consumption, and in the driver immediately before starting groups after previous-owner retirement. The driver's serialized lease/attachment state and stop fence govern the actual start. No lock spans retirement. Reject stale and duplicate commands. Recheck the same authority before the first execution under the new generation so a spawned task cannot outlive its admission.
+- **D3 Skip proof.** A no-worker capability proves the absence of a Python owner only for its lease and generation. Still require a bound native owner and a ready receipt where applicable. All members of an atomic cohort must qualify. The worker proof path stays separate.
 - **D4 Slot outcome.** A slot that did not succeed keeps its groups withheld for the whole generation, with the slot named in the group's status. It is never skipped silently. This is the rule the worker path has today (`missing_slot` in `crates/gdaemon/src/periodic/admission.rs`).
-- **D5 Repeating a round.** An incomplete hook barrier caused by a step that ran and failed repeats the round after the existing `crash_delay` backoff, as the worker path does when it replaces the worker. A slot with no native owner is not repeated, because repeating cannot help. A fatal step error follows the existing `disposition`: back off, or refuse.
+- **D5 Repeating a round.** #27317 alone owns retries. If HookInboxDrain or HookBarrierClassification ran and failed, the existing `crash_delay` precedes a fresh round on the same lease. A missing native owner causes no retry. Other ordinary failures stay degraded until the next round. Stop or lease loss ends the wait. #27116 reads these outcomes without starting recovery or adding timers. #23421 confirmed this ordering in 3edea35c under ruling 72043a5f, superseding the earlier next-lease retry wording for the two barrier slots.
 - **D6 Schedule source.** First run, next run, segment plan, skip rule and error scope come from the group specs in `crates/gdaemon/src/periodic/registry.rs`, which `crates/gdaemon/src/periodic/steps.rs` fills. Leaf 1.2 corrects the rows whose times differ from Python.
 - **D7 A step with no native owner.** Refuse the start and name every missing step and slot. A degraded start was rejected: groups such as the agent monitor stop at their first missing step under the skip rule, so a "degraded" daemon would lose recovery and expiry work and still look healthy.
-  - The refusal is the last leaf, because 49 steps and 13 slots have no active native owner now (one step and one slot of these are built but dormant). Until it lands, a no-worker start stays up and shows each gap as `withheld:no_native_owner:<name>`. Nothing ships on a hub in that state, because #26054 is the change that selects `NoWorker` there.
+  - The refusal is the last leaf, after the owners in C3 and C5 bind the applicable steps and slots. Until it lands, health names missing owners and each affected group remains withheld. #26054 selects `NoWorker` on the hub only after the completed inventory passes.
 - **D8 Difference between D4 and D7.** A missing owner is a build fault and refuses the start. An owner that exists but fails at run time is an operating fault and withholds its groups.
-- **D9 Front door.** Native hooks answer ungated in `NoWorker` today. Once every owner exists they must wait for the round, as they wait for the worker's round. The front door takes the admission handle in the last leaf, together with the refusal. Taking it earlier would refuse every hook, because no hold slot can succeed yet.
+- **D9 Front door.** Development and isolated `NoWorker` starts before leaf 1.5 remain ungated. Production cannot select that form until 1.5 is landed. In 1.5 install the closed native hook handle before accepting the first live request. Keep it closed while preflight runs and on refusal. Use one ordered readiness predicate for both forms. It observes completed barrier, a later qualifying hold-slot success, and then serving publication for the same current lease and generation. A set of succeeded slots cannot establish that order. The NoWorker serving event comes from its native supervisor after proven recovery. #27317's replay barrier and the worker form retain their existing behavior and replay scope.
 - **D10 No new limit.** The plan introduces no new limit, so it adds no configuration key. It uses the existing backoff and the existing interval keys listed in C4.
 
 ## C3 Recovery slots
 `kind: framing`
 
-Prerequisites, by name. "None" means that no open task owns the native step.
+Prerequisites, by name. #27317 alone runs the recovery order. The final owner check consumes actual registrations and keeps skipped, failed and succeeded slots distinct.
 
 | Slot | Native step today | Owner of the missing step |
 | --- | --- | --- |
@@ -59,20 +59,20 @@ Prerequisites, by name. "None" means that no open task owns the native step.
 | DeadHandoffResume (hold slot) | none | #26028 builds it, #26029 composes it |
 | WakeReplayOpen (hold slot) | none | #25999 |
 | AgentRunReconciliation | none | #26037 |
-| SandboxReaping | none. The map gives it to #26002, which is closed without a production registration | none |
+| SandboxReaping | none at the original source pin | #27256 |
 | CompletionSubscriberRecovery (hold slot) | none | #26037 |
 | CoreServices | needs none, always succeeds | not needed |
 | NodeMachineLocalLifecycle | needs none, always succeeds | not needed |
 | SystemAutomationStart | needs none, always succeeds | not needed |
-| AgentLifecycleMonitor | none | none (no map sentence names an owner of the slot) |
+| AgentLifecycleMonitor | none at the original source pin | #27256 |
 | CronScheduler | yes, through the cron lease (`recovery/driver/cron_slot.rs`) | none needed |
 | PipelineRecovery (hold slot) | none | #26031 |
 | MemoryProjectionRepair | yes (`gmemory/src/projection_repair.rs`, about line 86) | none needed |
-| RecoveryReady | the registry refuses a native registration | leaf 1.1 answers it in the driver |
+| RecoveryReady | the registry refuses a native registration | #27317 publishes the native readiness outcome |
 
 Two facts for the owners:
 
-- Admission opens only after one of the four hold slots succeeds. Until one of #26028/#26029, #25999, #26037 or #26031 registers its step, a no-worker round cannot open.
+- General hook admission in leaf 1.5 requires one of the four qualifying hold slots, the completed hook barrier and the supervisor serving publication. Individual groups use their own succeeded slots as soon as the current outcome is attachable.
 - The recovery registry refuses a once-per-process step on a hold slot (`HoldSlotOncePerProcess`, `crates/gcore/src/recovery_step.rs` about line 241). The port map describes the pipeline step as once per process. #26031 must register it for every start and make it safe to repeat. The registry rule stays, because a hold slot that runs once cannot open a later round.
 
 ## C4 Worker-row inventory: groups
@@ -179,7 +179,7 @@ The intervals are in `crates/gdaemon/src/periodic/steps.rs` (`ROWS`, about lines
 | agent-monitor | attention-agents | skip, monitor-pass | none | none (#26002 is closed) |
 | agent-monitor | unhealthy-agents | skip, monitor-pass | entry :440 | - |
 | agent-monitor | daemon-stop-orphans | skip, monitor-pass | none | none (#26002 is closed) |
-| agent-monitor | terminal-run-sessions | native: no skip, own scope | built, dormant (entry :448, `cut_active` is false) | activation waits for a production terminal host; #27249 changes its commits only |
+| agent-monitor | terminal-run-sessions | native: no skip, own scope | built, dormant (entry :448, `cut_active` is false) | #27336 activates the sweep after #26036 supplies the production terminal host. #27249 owns the dormant sweep. |
 | agent-monitor | initialization-timeout | skip, monitor-pass | none | none (#26002 is closed) |
 | agent-monitor | idle-agents | skip, monitor-pass | none | none (#26002 is closed) |
 | agent-monitor | provider-stalls | skip, monitor-pass | none | none (#26002 is closed) |
@@ -201,14 +201,14 @@ The intervals are in `crates/gdaemon/src/periodic/steps.rs` (`ROWS`, about lines
 
 "None" was checked by searching `crates/` for each step name. A few helper functions exist, for example `expire_zombies` in `crates/gagents/src/messaging/mailbox.rs`, but none is bound as a periodic step.
 
-19 steps and two slots (SandboxReaping and AgentLifecycleMonitor) have no open owner. Part of their code exists from the closed tasks but is not bound, so their new tasks start from it:
+The original source pin had 19 unbound steps and two slots without an open owner. The two memory steps are assigned to #27257. The 17 agent-monitor steps, SandboxReaping and AgentLifecycleMonitor are assigned to #27256. Earlier rows marked “none (#26006 is closed)” or “none (#26002 is closed)” identify the original unbound state. These successor tasks now own the bindings:
 
 - memory-reconcile and graph-queue: both passes are in `crates/gmemory/src/background.rs` (`run_reconcile_fixture`, `run_graph_queue_fixture`). The only caller found is `crates/gmemory/tests/background.rs`.
 - reap-stale-pending and acknowledged-stale-sweep: parts in `crates/gagents/src/stale.rs`. initialization-timeout: `crates/gagents/src/init_timeout.rs`. reconcile-pending-terminations: `crates/gagents/src/retry.rs`. idle-agents: the recency read in `crates/gagents/src/idle_activity.rs`. Each header says the module is dormant, and the first three name what a caller must do first.
 - SandboxReaping: the reaper is in `crates/gdaemon/src/nodes/agents/sandbox/reaper.rs`. No production code registers it for the slot.
 - The other agent-monitor steps were not checked for unbound code.
 
-Ports of the missing steps and slots are not leaves of this plan. Each belongs to the task in the last column. The rows marked "none" need a task before leaf 1.5 can pass, and leaf 1.5's inventory test fails until every one of them is bound.
+Binding the missing steps and slots belongs to the named owner tasks. Leaf 1.5's inventory test requires their applicable registrations to be active.
 
 ## C6 The cut from worker to no-worker
 `kind: framing`
@@ -225,8 +225,11 @@ The start form is fixed when the process starts, so the cut is always a process 
 `kind: framing`
 
 - **#26175 (Windows start)** keeps its own scope, which is start-up only. It needs nothing from this plan to reach ready. Afterwards, Windows gets the round, the generation and the schedule from leaves 1.1 to 1.4, because their code is not Unix-only. The Windows compile legs (#26184) prove that it builds. Until leaf 1.5, Windows starts and shows its gaps.
+- **#27317** owns the portable no-worker recovery round, retries, fresh progress, readmission after lease retirement, and publication of the outcome consumed in 1.1 and 1.5. **#27320** has no scheduler slot. Its CLI summary gate remains state-owned.
+- **#27256** binds the 17 missing agent-monitor steps and two recovery slots. **#27257** binds memory-reconcile and graph-queue, sets the memory-reconcile 221-second first run in `periodic/steps.rs::ROWS` and returns the five-minute retry through `NativeOutcome::next_delay`. #27300 activates the native memory family. Leaf 1.5 requires actual active bindings.
 - **#27211** binds the three hook steps on Windows, and its owner must also confirm the two hook recovery slots there. Leaf 1.5 depends on it, because the refusal would otherwise stop every Windows start.
 - **#26054 (daemon without Python)** is the last cut this plan must land before, at its commit A. Leaf 1.5 lands after #26043, when the wave 5 owners are active, and before the review #26053 that guards #26054. The coordinator adds the edge "#26053 blocked by leaf 1.5" when the leaves are filed.
+- **#27275 and #27334** must land before native cron activation. Leaf 1.5 needs the bound cron owners and the fix from **#27295** in the running build before enabling unhealthy-agents. The production activation steps of #27275, #27334 and #26054 commit A must wait for landed leaf 1.5 wherever they select NoWorker. Separate landing the prerequisite code from production activation to keep the dependency order acyclic.
 - **#26055** deletes the Python code later and needs nothing here.
 
 ## P1: Schedule and admit natively without a worker
@@ -234,62 +237,41 @@ The start form is fixed when the process starts, so the cut is always a process 
 
 The leaves land in number order. They share files, so each depends on the one before it.
 
-### 1.1 No-worker recovery round and native generation
+### 1.1 Attach a fenced native generation from recovery (depends: #27317)
 `kind: deliverable`
 
 Category: code. Implementation domain: backend.
 
 Targets:
-- `crates/gdaemon/src/state.rs::*` — scope-reason: the admission writer is built for the Rust runner in both start forms
-- `crates/gdaemon/src/serve/start.rs::*` — scope-reason: recovery registry, progress and driver wiring for both start forms; the front door keeps no handle in the no-worker form
 - `crates/gdaemon/src/lifecycle/backend.rs::*` — scope-reason: the generation source and shared imports lose their Unix-only gates; one module line
-- `crates/gdaemon/src/lifecycle/backend/portable.rs::*` — scope-reason: the hold loop runs the round, attaches the generation and then waits
-- `crates/gdaemon/src/lifecycle/backend/monitor.rs::*` — scope-reason: the between-worker wait and backoff helpers lose their Unix-only gates
+- `crates/gdaemon/src/lifecycle/backend/portable.rs::*` — scope-reason: consume the #27317 outcome at the recovery-to-attach boundary
 - `crates/gdaemon/src/lifecycle/backend/periodic.rs::*` — scope-reason: the cohort functions move out and two module lines come in
 - `crates/gdaemon/src/lifecycle/backend/periodic/cohorts.rs`
 - `crates/gdaemon/src/lifecycle/backend/periodic/native_generation.rs`
 - `crates/gdaemon/src/lifecycle/no_worker.rs`
 - `crates/gdaemon/src/lifecycle/mod.rs::*` — scope-reason: one module line
 - `crates/gdaemon/src/lifecycle/ownership.rs::*` — scope-reason: the owner proof gets its no-worker form
-- `crates/gdaemon/src/lifecycle/recovery/order.rs::*` — scope-reason: the order runs over a peer instead of a worker channel
-- `crates/gdaemon/src/lifecycle/recovery/peer.rs`
-- `crates/gdaemon/src/lifecycle/recovery.rs::*` — scope-reason: one module line
-- `crates/gdaemon/src/lifecycle/recovery/driver.rs::*` — scope-reason: the driver lists slots with no native owner and reads proof from the peer
-- `crates/gdaemon/src/lifecycle/recovery/driver/barrier.rs::*` — scope-reason: the drain and classification slots take the peer
-- `crates/gdaemon/src/lifecycle/recovery/driver/cron_slot.rs::*` — scope-reason: the cron slot takes the peer
 - `crates/gdaemon/src/periodic/driver.rs::*` — scope-reason: an attachment may carry the no-worker authority instead of a worker port
 - `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs`
 
-**Granularity:** more than six production files, and two lifecycle steps (round, then generation). Lead ruling ee0db3d8 makes them one leaf, first in order: a round without a generation has no visible effect, and a generation without a round has no recovered slots to admit on. The writer makes two commits: first the peer seam and the module move with unchanged behaviour, then the no-worker path.
+**Granularity:** the generation authority, portable supervisor call site, proof and attachment change together. Keep them in one testable leaf. Move the cohort helpers unchanged before adding production attachment logic to keep the original file under the line limit. Recovery is the separate prerequisite #27317.
 
 **Research context:**
 
-- Worker path to mirror: `BackendSupervisor::supervise_worker` in `crates/gdaemon/src/lifecycle/backend/worker_unix.rs` (about line 56). Its order is: prove the lease, `begin_round`, `run_pre_spawn`, prove the lease again, spawn, `note_spawned`, handshake, `run_order`, `attach_generation`. The after-healthy hooks run at `lifecycle/backend/handshake.rs` (about line 312).
-- `RecoveryDriver::run_order`, `succeed_slot`, `ready_slot`, `complete_recovery`, `proved_startup_skips` and `run_slot` in `order.rs` touch the worker in five ways only: the start fence, one op call, the generation number, "is this owner key proved" and "record this owner skip". `drain_slot`, `classification_slot` and `cron_slot` use the same five.
-- Peer: a new crate-private trait `RoundPeer` with those five methods. `WorkerPeer` wraps the current channel and session, and `run_order` keeps its signature by wrapping its arguments, so existing tests and callers do not change. `NoWorkerPeer` holds the authority. Its fence is set when the lease leaves Active or a stop is committed. It answers every op with a typed "no native owner" result, which becomes a failed slot with that reason. It never builds a reply that looks like a worker's.
-- `services.communications_inbound_open` is called after the first hold slot succeeds. The no-worker peer logs it as a missing owner (#26040) and the round goes on, as it does today when the op fails.
-- `RecoveryReady`: the registry refuses a native registration. For the no-worker peer the driver decides itself. With no failed step it marks the row ready, records the slot and runs the recovery-complete hooks. Otherwise it publishes the failed steps.
-- Authority: `NoWorkerAuthority` in `no_worker.rs`. Private fields: generation and write fence. The only constructor is a supervisor method that checks four things: `spawns` is false, the mode is Rust, a fence is held, and the lease watch reads Active. A missing worker reply is not an input.
-- One round only: the PID claim, the advisory lease with its rising epoch, the startup gate that ends a predecessor's connections, and the `stop_requests` lock that the hold loop keeps. The authority is checked again between the round and the attach.
-- Hold loop: `begin_round`, `run_pre_spawn`, authority check, `note_spawned`, `run_order`, authority check, after-healthy hooks, attach, then today's wait. Every await goes through the lease pulse, by the rule for `supervise` in `crates/AGENTS.md`, so the lease keeps its heartbeat during a long round. A committed stop during the round ends in `end_without_worker`, as now.
-- An incomplete barrier: if a step that ran failed, back off with `crash_delay` and repeat. If the cause is a missing owner, stop repeating, attach nothing and leave the slot named in the recovery progress.
-- Generation: `native_generation.rs` holds `attach_native_generation`. It takes a number from `GenerationSource`, builds the no-worker owner proof, sets the cron lease's proof, and attaches with `attach_after_open`. No exchange client and no worker op client is published. In the periodic driver, `Attachment` carries a peer that is either a worker port or the authority. In this leaf the authority starts the generation-native groups and the mapped lease-native groups. Worker rows show `withheld:no_schedule` until leaf 1.3.
-- Admission writer: built for the Rust runner in both forms and given to the recovery driver. The front door's `admission` field stays empty in the no-worker form, so hooks answer as they do today. Leaf 1.5 changes that.
-- `crates/gdaemon/src/lifecycle/backend/periodic.rs` has 978 lines. Move its cohort functions (`Cohort`, `cohort_group`, `row_steps`, `contested_settings`, `plan_cohorts`, `publish_cohort`, about lines 375-547) into the new `crates/gdaemon/src/lifecycle/backend/periodic/cohorts.rs` before anything else changes there. They move unchanged.
-- `crates/gdaemon/src/periodic/driver.rs` has 839 lines and must stay under 1,000.
-- Rejected: a fake worker port that answers like Python. It would let a forged or empty reply count as proof.
-- Rejected: skipping the round and treating every slot as succeeded. It would admit cron and agent work before recovery.
-- Fixtures to reuse: the supervisor rig in `lifecycle/backend/periodic_tests.rs`, and the slot fixtures in `lifecycle/recovery/tests.rs`. Slots and steps in new tests are registered by the test with made-up family names.
-- Planned checks: `cargo nextest run -p gobby-daemon -E 'test(no_worker)'`, then the filters `test(lifecycle::recovery)` and `test(lifecycle::backend)` with the same test counts as before the change. Clippy, format, and the Windows compile legs. The new tests must fail first, because no round runs today.
+- #27317 owns startup recovery, lease-retirement ordering, retries, the authoritative generation number and readiness publication. Its outcome is immutable per round. Consume the final outcome of the round selected by that supervisor for attachment. A retryable intermediate outcome updates recovery reporting and does not attach. A non-retryable degraded outcome permits only groups with their own successful prerequisites. A skipped slot never satisfies a prerequisite. #27317's exact type is a dependency of this leaf and the round interface needs a security pass before implementation.
+- Reuse the existing portable supervision boundary. Today `portable.rs:33–34` enters `hold_without_child` and lines 56–68 hold the stop-request lock and pulse the lease (excerpt `a03f4215530ea96743e4f15ef25eb98cc5ee03cccb6c89ecba27abe3e875b54e`). Check `NoWorker`, the Rust runner, the outcome's current generation and lease, the active lease watch, the held write fence and pending stop at attachment. Reject replay of the same outcome. Preserve pulse/stop ownership in #27317 and retire old tasks before readmission using the existing driver retirement.
+- Attach by reusing the outcome's generation, without allocating a second one. Carry a private no-worker authority on the native attachment; it can establish absence of a worker for the matching lease and generation. No exchange client or worker proof is synthesized. In this leaf generation-native and mapped lease-native groups use their real prerequisites and native owner receipts. In leaf 1.3 the same attachment admits WorkerRows. The cron lease keeps its own prerequisite and ownership checks.
+- Existing driver attachment has a worker-specific `wait_open` and worker schedule exchange, plus an independent message for native groups after unsettled owners are checked (`periodic/driver.rs:616–650`, excerpt `e09ee5c9aaa73083873078496e88d8a4e573f152cd0bfd73a986d4b1f1205e69`). Preserve the previous-owner exclusion and worker behavior. Keep the native proof on both the queued attachment and the subsequent ready-to-start command. In the driver command loop, validate that proof and stop state when it consumes the attachment and again when it consumes the ready command after retirement. A detached, stopped or superseded generation cannot enter group start. Carry the existing write fence and native stop signal to group execution. The native branch sends no worker exchange and uses the current outcome's succeeded slots. No public native hook gate in this leaf.
+- `services.communications_inbound_open` is currently a worker op after the first qualifying hold slot (`lifecycle/recovery/order.rs:525–542`, excerpt `5d07fdd02b32d28edf4f01f7f68f347803e6f9d9c5004b14f3e73d966dcda629`). #26040 owns the native communications binding. Worker `RecoveryReady` uses a decoded worker ready flag and no failed steps (lines 575–594 in the same excerpt). Read #27317's native outcome for that readiness fact. No synthetic reply or skip receipt.
+- Reuse the supervisor rig in `lifecycle/backend/periodic_tests.rs`. Use synthetic steps, lease transitions and stop barriers. Run `cargo nextest run -p gobby-daemon -E 'test(no_worker)'`, the existing lifecycle recovery/backend tests, Clippy, formatting and the Windows compile legs.
 
 **Acceptance:**
 
-- 1.1.1 - With native steps registered for every slot, a no-worker start runs one round in compiled order, marks the row ready and attaches one generation. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::no_worker_runs_one_round_then_attaches_a_generation`.
-- 1.1.2 - The authority cannot be created in the worker form, in the Python runner mode, without a fence, or after the lease leaves Active. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::authority_needs_the_start_form_and_the_held_fence`.
-- 1.1.3 - A lease lost or a stop committed during the round attaches nothing, and the lease keeps its heartbeat while a step is slow. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::a_lost_lease_or_a_stop_during_the_round_attaches_nothing`.
-- 1.1.4 - An incomplete barrier from a failed step repeats the round after the backoff. One from a missing owner does not repeat, and the slot stays named. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::an_incomplete_barrier_repeats_only_for_a_step_that_ran`.
-- 1.1.5 - A slot that failed keeps each of its groups withheld with the slot's name, and the other groups start. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::a_failed_slot_withholds_only_its_groups`.
-- 1.1.6 - The no-worker proof covers owner keys of its own generation only, and the worker path's recovery and backend tests pass unchanged. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::the_no_worker_proof_is_bound_to_its_generation`.
+- 1.1.1 - RED on the current outcome producing no attachment. After GREEN the same outcome attaches once and a duplicate does not start a second generation. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::a_current_recovery_outcome_attaches_once`.
+- 1.1.2 - Worker form, Python runner, stale lease or generation, absent fence and lost lease all refuse native authority. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::authority_needs_the_start_form_and_the_held_fence`.
+- 1.1.3 - Stop or lease loss between publication and attachment starts nothing. Also pause previous-owner retirement after enqueue, commit stop or lose the lease, then release retirement and assert that no stale group starts. A fresh-generation control starts once after retirement. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::a_lost_lease_or_committed_stop_prevents_attach`.
+- 1.1.4 - A retryable outcome never attaches. The final degraded outcome withholds dependent groups for failed or skipped slots. Groups with the required successes run. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::only_the_final_outcome_admits_eligible_groups`.
+- 1.1.5 - The proof names its own lease and generation and cannot satisfy a missing binding. Existing worker schedule, recovery and retirement controls pass. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::the_no_worker_proof_is_bound_to_its_generation`.
 
 ### 1.2 Native first-run, interval and build rules equal Python's (depends: 1.1)
 `kind: deliverable`
@@ -304,19 +286,19 @@ Targets:
 
 **Research context:**
 
-- `ROWS` in `steps.rs` stores 0 as the first run of six groups, and its module comment says that the worker supplies the offset. With no worker the table is the only source.
-- Python's rule is `1 + (blake2s(name, 4-byte digest, big endian) mod 300)` seconds, in `src/gobby/runner_maintenance_recurring.py::_deterministic_startup_delay`. The six names are fixed, so the table stores the results. Computed on 2026-12-25 with Python's own hash: metrics-cleanup 24000 ms, tool-result-cleanup 18000 ms, metrics-archive 165000 ms, memory-reconcile 221000 ms, skill-retention-purge 71000 ms (its offset name is `deleted-skill-purge`), comms-message-cleanup 194000 ms.
+- At the original source pin, `ROWS` in `steps.rs` stores zero as the first run of six groups and the worker supplies the offset. In NoWorker the table is the source. #27257 owns the memory-reconcile value of 221000 ms. Recheck the merged base and preserve that binding.
+- Python's rule is `1 + (blake2s(name, 4-byte digest, big endian) mod 300)` seconds, in `src/gobby/runner_maintenance_recurring.py::_deterministic_startup_delay`. The names are fixed, so the table stores the results. This leaf owns the other five values computed on 2026-12-25 with Python's own hash: metrics-cleanup 24000 ms, tool-result-cleanup 18000 ms, metrics-archive 165000 ms, skill-retention-purge 71000 ms (offset name `deleted-skill-purge`), comms-message-cleanup 194000 ms.
 - Rejected: hashing in Rust. No crate in the workspace uses BLAKE2, and six constants do not justify a new dependency.
 - Next run from configuration: session-expire uses `session_lifecycle.expire_check_interval_minutes`, session-kg uses `knowledge_graph_queue.interval_minutes`, system-automation uses `system_loops.automation.interval_seconds`, and code-index-maintenance uses `code_index.maintenance_interval_seconds` for both its first and its next run. The value is read from the configuration epoch captured for each attempt, as Python does. `CapturedCadence` in `registry.rs` already has the right shape for a step. This leaf gives a group the same kind of rule. A step's own cadence wins over the group's.
 - The three groups that already have a step cadence (chat-attachment-cleanup, session-process, hook-inbox-drain) and the two cron groups keep their current source.
 - Build conditions read once at start, as in Python: `provider_capabilities.refresh_enabled` and `code_index.enabled`. When false, the group is not built. Conditions on a service, such as a configured memory store, stay with the step's owner, who uses the existing ready receipt.
 - The memory-reconcile retry after 5 minutes needs no table rule. `NativeOutcome::next_delay` already lets a step set its next delay, so its owner returns it.
 - In the worker form nothing changes: the worker's reply still supplies first run and plan.
-- Planned checks: `cargo nextest run -p gobby-daemon -E 'test(periodic::steps)'` and `-E 'test(periodic::driver)'`. The table test must fail first on the six offsets.
+- Planned checks: `cargo nextest run -p gobby-daemon -E 'test(periodic::steps)'` and `-E 'test(periodic::driver)'`. The table test must fail first on the owned offsets. #27257's regression covers the memory offset and retry.
 
 **Acceptance:**
 
-- 1.2.1 - Each group's first run, next run, slots, hub-only flag and time limit equal the recorded loop list, with the six offsets checked by value. test: `crates/gdaemon/src/periodic/steps/tests.rs::first_run_and_interval_match_the_loop_list`.
+- 1.2.1 - Each group's first run, next run, slots, hub-only flag and time limit equal the recorded loop list, with the five owned offsets checked by value. test: `crates/gdaemon/src/periodic/steps/tests.rs::first_run_and_interval_match_the_loop_list`.
 - 1.2.2 - Each configuration-driven group takes its next delay from the epoch captured for the attempt, and code-index-maintenance also takes its first run from its key. test: `crates/gdaemon/src/periodic/steps/tests.rs::group_intervals_follow_the_captured_configuration`.
 - 1.2.3 - A group whose build condition is false is not built, and the condition is read once at start. test: `crates/gdaemon/src/periodic/steps/tests.rs::a_disabled_group_is_not_built`.
 
@@ -374,7 +356,7 @@ Targets:
 - `Registry::statuses` holds each group's `withheld` reason. No route reads it now: only tests call it. So a withheld group is not visible to an operator.
 - `with_admission_report` in `front_door/health.rs` (about line 164) already puts a `gdaemon` object with `admission` and `degraded` into the worker's health answer. With no worker, the answer comes from `unavailable_with_admission`.
 - New `periodic/owners.rs` has one function that returns the missing owners for a run mode and platform: the steps of the rows that apply, and the recovery slots that apply. A step is missing when no active native owner is bound. A slot is missing when it has no native registration and is not one of the three that need none or the readiness slot. The function reads the registries. It keeps no list of its own.
-- The report has two members. `withheld` maps a group to its reason. `missing_owners` lists steps as `group/step` and slots by slot name. Both are sorted. It holds names from the compiled tables only, so it carries no path, address, command or session data.
+- The report has two members. `withheld` maps a compiled group name to a fixed reason, with a compiled step or slot name only where needed. `missing_owners` lists compiled steps as `group/step` and compiled slots by name. Both are sorted. Build the projection from the closed reason and name types. Arbitrary worker refusal text and database errors in registry status are excluded from health, the generation warning and startup 503 responses.
 - Both health answers carry it at `gdaemon.periodic`, in both start forms. In the worker form `missing_owners` is empty, because Python owns the rest.
 - The degraded set gets the entry `periodic` when a no-worker generation has withheld a group for a failed slot or a missing owner. A group that configuration turned off does not count.
 - One warning is logged per generation with the same names.
@@ -385,8 +367,9 @@ Targets:
 - 1.4.1 - Health names each withheld group with its reason, and each missing step and slot, with and without a worker. test: `crates/gdaemon/src/front_door/health/tests.rs::health_reports_withheld_groups_and_missing_owners`.
 - 1.4.2 - A failed slot or a missing owner marks `periodic` degraded, and a group turned off by configuration does not. test: `crates/gdaemon/src/front_door/health/tests.rs::only_faults_mark_periodic_degraded`.
 - 1.4.3 - The missing-owner function follows run mode and platform and reads the registries, so binding a step removes it with no other edit. symbol: `missing_owners`. file: `crates/gdaemon/src/periodic/owners.rs`.
+- 1.4.4 - Inject distinct synthetic markers into stored worker refusal and database error fields. Health, warning capture and startup refusal expose only fixed reason values and compiled names. test: `crates/gdaemon/src/front_door/health/tests.rs::periodic_diagnostics_exclude_registry_error_text`.
 
-### 1.5 Refuse a start with a missing owner, and gate hooks on the round (depends: 1.4, #26043, #27211)
+### 1.5 Refuse a start with a missing owner and gate hooks on ordered readiness (depends: 1.4, #25985, #25989, #25998, #25999, #26001, #26007, #26013, #26028, #26029, #26031, #26036, #26037, #26038, #26040, #26041, #26043, #27211, #27256, #27257, #27275, #27295, #27300, #27334, #27336)
 `kind: deliverable`
 
 Category: code. Implementation domain: backend.
@@ -397,17 +380,18 @@ Targets:
 - `crates/gdaemon/src/lifecycle/backend/periodic/refusal.rs`
 - `crates/gdaemon/src/lifecycle/backend/portable.rs::*` — scope-reason: the hold loop returns the refused exit
 - `crates/gdaemon/src/serve/start.rs::*` — scope-reason: the front door takes the admission handle in both start forms
+- `crates/gdaemon/src/front_door/worker_admission.rs::*` — scope-reason: production hook admission reads the native ordered-readiness facts through the same predicate
 - `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs`
 - `crates/gdaemon/tests/startup_no_worker.rs::*` — scope-reason: hook admission without a worker now waits for the round
 - `crates/gdaemon/tests/no_worker_owner_inventory.rs`
 
 **Research context:**
 
-- Condition for starting this leaf: `missing_owners` from leaf 1.4 is empty on a hub, on a node and on Windows. #26043 makes the wave 5 owners active. The rows marked "none" in C3 and C5 need their own tasks first. They are the sandbox-reaping and agent-monitor slots, the two memory steps of the closed task #26006, and the agent-monitor steps of the closed task #26002. The worktree-delete slot (#25998) and the thread-host prune (#26029) must be bound by their owners first.
+- The production inventory must be empty for hub, node and Windows when this leaf lands. The heading gives explicit edges to the named outstanding binding owners in C3 and C5, including worktree recovery (#25998), thread-host pruning (#26029) and communications (#26040). It does not rely on inferred transitive dependencies from #26043. #27256 and #27257 own the agent-monitor, sandbox and memory bindings. #27300 activates native memory. #27211 owns the Windows hook bindings. Native cron needs #27275 and #27334. The running build must contain #27295 before native unhealthy-agents is enabled.
 - The refusal: after `start_lease_work` binds the registry and before `periodic::start`, a no-worker start with a non-empty list calls the supervisor's `refuse` with the names, and starts no group. The hold loop then returns the refused exit before a round begins. The status is the existing sticky `BackendStatus::Refused`: the daemon stays up, and the front door answers 503 with the reason. A service manager therefore does not relaunch it in a loop.
-- The inventory test builds the production registries for hub and node and requires an empty list. It keeps commit A of #26054 from landing with a gap, so the refusal at run time is the second guard and not the first.
+- The inventory test builds the real periodic and recovery registries for hub and node using the production feature selection of the target. Run it on the deployment host and on a Windows runner after #27211. Emit the selected target and both mode inventories in the recorded validation, including the exact missing names on failure. The Windows compile legs still check build coverage. The runtime inventory result is the pre-cut proof that Windows has no binding gaps.
 - The split into `refusal.rs` follows from size: move the check out of `crates/gdaemon/src/lifecycle/backend/periodic.rs` into the new `crates/gdaemon/src/lifecycle/backend/periodic/refusal.rs`, which stays small.
-- Hooks: `hooks_admission` in `front_door/worker_admission.rs` answers ungated when the front door has no handle. With the handle, a hook gets the 503 `unavailable` answer until the round opens, and is then bound to the generation. That is the answer hooks get today while a worker starts. The hook client treats it as an unreachable daemon (`classify_http_failure` in `crates/ghook/src/transport.rs`), so its rules for that case apply and the client needs no change. The replay marker exception works as it does with a worker.
+- Hooks: `hooks_admission` returns `Ungated` with no handle (`front_door/worker_admission.rs:489–496`, excerpt `a9319b980659c991790b49ddb7bd7399599b9e8c5a266e3c1e2b1e57de011214`). In this leaf every NoWorker front door gets the closed handle at construction, including before preflight and on a refused start. Route native readiness through the same ordered predicate as the worker. The current predicate moves from a completed seal to ReadyToServe on the first later success among DeadHandoffResume, WakeReplayOpen, CompletionSubscriberRecovery and PipelineRecovery, then opens on worker serving publication (lines 268–302, excerpt `5c047f0dfbf96ceefdfcecb504369d2a6e8f3f8889ad260953bdd9a0ae345f12`). For NoWorker, only the native supervisor's serving publication for the current proven recovery lease and generation satisfies that last fact. No worker listener or acknowledgement exists in that form. A readiness reducer must observe the ordered transitions, including when importing an outcome that records them. A previous lease, early publication, failed/omitted hold slot or incomplete barrier cannot open it. Refuse with the existing 503 until open. Bind accepted hooks to their original generation and write fence until they end or are refused. Preserve the replay marker exception within its current scope and #27317's separate native replay barrier.
 - `ungated_native_hook_carries_mail_once_before_acknowledgement` in `crates/gdaemon/tests/startup_no_worker.rs` pins the ungated answer. It keeps its mail assertion and first waits for the round. The other tests in that file start an empty hub and must still reach ready.
 - The worker form is unchanged by this leaf.
 - Rejected: a degraded start that only reports the gap. See D7: a gap stops the later steps of its group, so sessions and agent runs would stop being recovered.
@@ -415,10 +399,11 @@ Targets:
 
 **Acceptance:**
 
-- 1.5.1 - A no-worker start with a missing step or slot is refused before the round and before any group, and the reason names every one. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::a_missing_owner_refuses_the_start_by_name`.
+- 1.5.1 - During preflight and on a refused no-worker start, the first ordinary live hook gets 503 from the closed handle. The daemon refuses before the round or any group and names every missing step or slot using fixed reasons. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::a_missing_owner_refuses_the_start_by_name`.
 - 1.5.2 - The production registries have no missing owner for hub and node. test: `crates/gdaemon/tests/no_worker_owner_inventory.rs::every_scheduled_step_and_slot_has_a_native_owner`.
-- 1.5.3 - Without a worker, a hook gets the 503 `unavailable` answer until the round opens, then is answered once under that generation. test: `crates/gdaemon/tests/startup_no_worker.rs::native_hooks_wait_for_the_no_worker_round`.
-- 1.5.4 - A stop in the middle of a round, followed by a start, runs a full round again, and no step runs under two generations at once. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::a_restart_inside_the_round_runs_it_again_without_overlap`.
+- 1.5.3 - Table-test ordered and out-of-order facts in both forms. In NoWorker incomplete barrier, hold success too early and serving publication too early all keep an ordinary hook closed. The ordered case answers once under its current generation. Keep replay marker controls. test: `crates/gdaemon/tests/startup_no_worker.rs::native_hooks_wait_for_the_no_worker_round`.
+- 1.5.4 - A stop or lease transition invalidates a queued native serving publication. A hook already admitted either ends or is refused under its original generation, and its writes are fenced after retirement. A fresh round restores admission without completing the old hook under the new generation. test: `crates/gdaemon/src/lifecycle/backend/no_worker_tests.rs::a_stale_outcome_cannot_open_native_hooks`.
+- 1.5.5 - A Windows-target execution of the inventory test reports empty hub and node inventories using production bindings, alongside the Windows compile result. test: `crates/gdaemon/tests/no_worker_owner_inventory.rs::every_scheduled_step_and_slot_has_a_native_owner`.
 
 ## V1 Verification
 `kind: verification`
@@ -426,4 +411,4 @@ Targets:
 - Each leaf: tests first with the failing run recorded, then the focused filters in its section, clippy and format for `gobby-daemon`, the Windows compile legs, and every touched production file under 1,000 lines. Database tests run on the isolated test hub only.
 - Before #26054 commit A, the reviewer of #26053 checks four things: `gdaemon.periodic.missing_owners` is empty in a no-worker start on an isolated hub, no group is withheld for a slot, the inventory test is in the candidate's run, and hooks are refused before the round opens and answered after it.
 - After the cutover: health shows an open admission and no withheld group, and each group with a first run under five minutes has a result.
-- Checks run while writing this plan: source reading, task lookups, a search of `crates/` for each step name that has no native owner, and the six offsets computed with Python's hash. No build, test or plan validation was run.
+- Checks run while writing this plan: source reading, task lookups, the source-pinned inventory and offset calculation, `uv run --no-sync gobby plans validate .gobby/plans/worker-row-native-schedule-27116.md -p /Users/josh/Projects/gobby` and `git diff --check` for the plan. Base plan validation passed. No build, test or expansion validation ran.

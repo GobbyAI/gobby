@@ -57,9 +57,11 @@ pub struct DiscordLoopback {
     pub gateway: SocketAddr,
 }
 
-/// Loopback origins for test fakes. A provider left `None` builds no adapter.
+/// Loopback origins for test fakes. A provider left `None` builds no adapter, except email,
+/// which then keeps its production token exchange.
 #[derive(Clone, Debug, Default)]
 pub struct LoopbackEndpoints {
+    pub email_token: Option<SocketAddr>,
     pub slack_api: Option<String>,
     pub slack_upload: Option<String>,
     pub teams: Option<TeamsLoopback>,
@@ -98,15 +100,15 @@ impl ProviderAdapters {
         }
     }
 
-    /// Adapters whose every fixed origin is a loopback fake, over default settings. Email
-    /// has no fixed origin: its hosts are the channel's own.
+    /// Adapters whose every fixed origin is a loopback fake, over default settings. Email's
+    /// hosts are the channel's own, except a token exchange sent to `email_token`.
     pub fn for_loopback(endpoints: LoopbackEndpoints) -> Result<Self, AdapterError> {
         let (_, config) = watch::channel(ConfigEpoch::unpublished());
         let adapters = Self {
             loopback: Some(endpoints),
             ..Self::new(config)
         };
-        for kind in ["slack", "teams", "sms", "discord"] {
+        for kind in ["slack", "teams", "sms", "discord", "email"] {
             adapters.provider(kind)?;
         }
         Ok(adapters)
@@ -122,7 +124,12 @@ impl ProviderAdapters {
 
     fn provider(&self, kind: &str) -> Result<Option<Provider>, AdapterError> {
         if kind == "email" {
-            let email = EmailAdapter::new(self.config.clone());
+            let config = self.config.clone();
+            let token = self.loopback.as_ref().and_then(|local| local.email_token);
+            let email = match token {
+                Some(token) => EmailAdapter::for_loopback(config, token)?,
+                None => EmailAdapter::new(config),
+            };
             return Ok(Some(Provider::Email(email)));
         }
         let Some(local) = &self.loopback else {

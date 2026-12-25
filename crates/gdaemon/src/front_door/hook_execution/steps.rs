@@ -333,7 +333,7 @@ impl Translator {
         let pending = carried_context(
             read,
             |read| read.map(Option::unwrap_or_default),
-            |error| tracing::warn!("the carried context queue could not be read: {error}"),
+            |_| tracing::warn!("the carried context queue could not be read"),
         );
         Some((channel, variable, pending))
     }
@@ -560,19 +560,12 @@ impl Native for DroidStep<'_, '_> {
         let event = DroidAdapter::new(self.scope, &UnboundHelp)
             .with_degradation_recorder(self.record)
             .translate_event(delivery, &mut reads, transcript.as_mut())?;
-        // droid.py:131-138, key names only.
         if let Some(event) = &event
             && event.event_type == HookEventType::SessionStart
             && event.session_id.is_empty()
         {
-            let mut keys: Vec<_> = delivery
-                .input_data
-                .as_object()
-                .into_iter()
-                .flat_map(Map::keys)
-                .collect();
-            keys.sort();
-            tracing::warn!(input_data_keys = ?keys, "Droid SessionStart missing session id");
+            let input_key_count = delivery.input_data.as_object().map_or(0, Map::len);
+            tracing::warn!(input_key_count, "Droid SessionStart missing session id");
         }
         Ok(event)
     }

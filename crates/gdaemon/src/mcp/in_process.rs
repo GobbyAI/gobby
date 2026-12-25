@@ -725,6 +725,7 @@ async fn invoke_native(
         project_id: receipt.dispatch_project_id.clone(),
         principal: receipt.principal.clone(),
         caller: Some(receipt.caller.clone()),
+        machine_id: tools.machine().map(str::to_owned),
         dispatch_authority: Some(authority),
         ..ToolContext::default()
     };

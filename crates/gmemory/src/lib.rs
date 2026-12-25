@@ -6,6 +6,8 @@ mod config;
 pub mod dream;
 #[path = "http/dream.rs"]
 mod dream_http;
+#[cfg(test)]
+mod fence_tests;
 pub mod graph;
 mod http;
 pub mod mark_due;

@@ -16,7 +16,7 @@ use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::{
     event::HookEvent,
     evidence::receipt::{BackgroundReceipt, background_receipt},
-    normalize::literal_shell_workdir,
+    normalize::{literal_formatter_workdir, literal_shell_workdir},
 };
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -142,6 +142,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             return Ok(());
         }
         let state = store.read().await?;
+        let formatter = event.data.get("canonical_formatter_mutation") == Some(&Value::Bool(true));
         let input = CheckoutInput::from_event(event);
         let Some(root) = tokio::task::spawn_blocking(move || input.root()).await? else {
             return Ok(());
@@ -149,7 +150,11 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         if !store.registered(&root).await? {
             return Ok(());
         }
-        let binding = binding(event, call_id, &root, &state.variables);
+        let bound = binding(event, call_id, &root, &state.variables);
+        let binding = bound.as_ref().map(|(binding, _, _)| *binding);
+        if formatter && !binding.is_some_and(|binding| binding.attributable) {
+            return Ok(());
+        }
         let before = if binding.is_some() {
             dirty_digests(root.clone()).await?
         } else {
@@ -162,7 +167,23 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                 let before = before
                     .as_ref()
                     .expect("the register decision requires digests");
-                store.register(&root, call_id, before, binding, now()).await
+                let formatter = if formatter {
+                    let Some((_, key, Some(task))) = bound else {
+                        return Ok(());
+                    };
+                    let owned = self
+                        .pool
+                        .transaction(None, async |txn| {
+                            self.ledger.claimed_paths(txn, store.checkout(&root)).await
+                        })
+                        .await?;
+                    Some(store::FormatterStart::new(key, task, owned, before))
+                } else {
+                    None
+                };
+                store
+                    .register(&root, call_id, before, binding, now(), formatter)
+                    .await
             }
         }
     }
@@ -252,7 +273,15 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             (store::Record::Settle, Some(root))
                 if store.registered_until(&root, cutoff).await? =>
             {
-                let after = dirty_digests_until(root.clone(), cutoff).await?;
+                let failed_formatter = state.variables["worktree_shell_calls"][call_id]
+                    .get("formatter")
+                    .is_some()
+                    && event.metadata.get("is_failure") == Some(&Value::Bool(true));
+                let after = if failed_formatter {
+                    None
+                } else {
+                    dirty_digests_until(root.clone(), cutoff).await?
+                };
                 #[cfg(test)]
                 pause::at(pause::Point::Scanned).await;
                 let edited_at = event.timestamp.unix_timestamp_nanos() as f64 / 1_000_000_000.0;
@@ -467,13 +496,13 @@ fn binding(
     call_id: &str,
     root: &str,
     variables: &Value,
-) -> Option<store::Binding> {
+) -> Option<(store::Binding, String, Option<String>)> {
     let calls = variables.get("task_tool_bindings")?.as_object()?;
     let key = format!("{}:{call_id}", event.source.as_str());
-    let call = match calls.get(&key) {
-        Some(call) => call,
+    let (key, call) = match calls.get(&key) {
+        Some(call) => (key, call),
         None => {
-            let mut matches = calls.values().filter(|call| {
+            let mut matches = calls.iter().filter(|(_, call)| {
                 call["aliases"]
                     .as_array()
                     .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(&key)))
@@ -482,7 +511,7 @@ fn binding(
             if matches.next().is_some() {
                 return None;
             }
-            call
+            (call.0.clone(), call.1)
         }
     };
     let started_at = call.get("started_at")?.as_f64()?;
@@ -493,16 +522,21 @@ fn binding(
             .and_then(|claims| claims.get(task))
             .is_some()
     });
-    Some(store::Binding {
-        started_at,
-        attributable,
-    })
+    Some((
+        store::Binding {
+            started_at,
+            attributable,
+        },
+        key,
+        task.as_str().map(str::to_owned),
+    ))
 }
 
 struct CheckoutInput {
     mutations: Option<Vec<Option<PathBuf>>>,
     literal: Option<PathBuf>,
     cwd: Option<PathBuf>,
+    formatter: bool,
 }
 
 impl CheckoutInput {
@@ -524,10 +558,17 @@ impl CheckoutInput {
             Some(value) => cwd.map(|base| base.join(value)),
             None => cwd,
         };
+        let formatter = event.data.get("canonical_formatter_mutation") == Some(&Value::Bool(true));
         let literal = tool
             .and_then(|tool| tool.get("command").or_else(|| tool.get("cmd")))
             .and_then(Value::as_str)
-            .and_then(literal_shell_workdir)
+            .and_then(|command| {
+                if formatter {
+                    literal_formatter_workdir(command, cwd.as_deref())
+                } else {
+                    literal_shell_workdir(command)
+                }
+            })
             .map(PathBuf::from);
         let mutations = event
             .data
@@ -544,10 +585,16 @@ impl CheckoutInput {
             mutations,
             literal,
             cwd,
+            formatter,
         }
     }
 
     fn root(self) -> Option<String> {
+        let formatter_root = if self.formatter {
+            Some(checkout_root(self.literal.as_deref()?)?)
+        } else {
+            None
+        };
         let root = if let Some(mutations) = self.mutations {
             let roots: Vec<_> = mutations
                 .iter()
@@ -558,6 +605,12 @@ impl CheckoutInput {
         } else {
             checkout_root(self.literal.as_deref().or(self.cwd.as_deref())?)?
         };
+        if formatter_root
+            .as_ref()
+            .is_some_and(|expected| expected != &root)
+        {
+            return None;
+        }
         root.into_os_string().into_string().ok()
     }
 }

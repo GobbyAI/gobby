@@ -33,6 +33,7 @@ use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
+use gobby_terminals::control::ControlError;
 use gobby_terminals::leases::{Attachment, Backend, Registry, Requester, Viewer};
 use gobby_terminals::repository::Terminal;
 use gobby_terminals::write::verified_submit::{ComposerProbe, ComposerState as Screen};
@@ -52,6 +53,7 @@ use super::super::{
     NativeAttentionHost, NativeWebChatWake, SlotRoute, focus_observer, load_ledger,
 };
 use super::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
+use crate::run_terminal::{RunHost, RunHostControl};
 use crate::state::TerminalRouteSlot;
 
 #[path = "stored_pane.rs"]
@@ -347,6 +349,16 @@ impl PaneForeground for Pane {
     }
 }
 
+impl RunHost for Pane {
+    fn open(&self) -> BoxFut<'_, Result<Box<dyn RunHostControl>, ControlError>> {
+        panic!("a wake opens no terminal host")
+    }
+
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+}
+
 /// A hub whose host writes through the test pane.
 struct Rig {
     hub: Hub,
@@ -425,6 +437,8 @@ impl Rig {
                 turn: pane.clone(),
                 foreground: pane.clone(),
                 attention,
+                screen: pane.clone(),
+                lease: Arc::default(),
             };
             if !publish {
                 built = Some((Arc::clone(&pane), events, None));

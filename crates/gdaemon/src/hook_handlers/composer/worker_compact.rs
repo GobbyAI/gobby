@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gobby_core::route_family::BoxFut;
+use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::seams::HandlerError;
 use gobby_workflows::event::SessionSource;
 use serde_json::json;
@@ -11,7 +11,9 @@ use crate::hook_handlers::{
     compaction::{CompactionEffect, CompactionSession, CompactionTarget, CompactionTerminal},
     session_start::{
         materialize::LifecycleRow,
-        response::{StartEffect, native::SessionStartRuntime},
+        response::{
+            StartEffect, native::SessionStartRuntime, reported_model::resolve_reported_model,
+        },
     },
 };
 use crate::lifecycle::{worker_handshake::WorkerChannel, worker_ops::WorkerOps};
@@ -57,9 +59,30 @@ impl<C: WorkerChannel + Send + 'static> CompactContinuation<'_, C> {
     }
 }
 
+/// The hub's source-specific catalog, shared by SessionStart and model observations.
+pub struct CatalogModels<'a>(pub &'a Pool);
+
+impl SessionStartRuntime for CatalogModels<'_> {
+    fn schedule_compact_continuation<'a>(&'a self, _row: &'a LifecycleRow) -> StartEffect<'a> {
+        Box::pin(async {
+            Err(HandlerError::SeamUnavailable {
+                message: "the compact continuation is unbound".into(),
+            })
+        })
+    }
+
+    fn resolve_model<'a>(
+        &'a self,
+        source: SessionSource,
+        model: &'a str,
+    ) -> BoxFut<'a, Option<String>> {
+        Box::pin(resolve_reported_model(self.0, source, model))
+    }
+}
+
 pub struct StartRuntime<'a, C> {
     pub continuation: &'a CompactContinuation<'a, C>,
-    pub resolve_model: &'a (dyn Fn(SessionSource, &str) -> Option<String> + Sync),
+    pub models: CatalogModels<'a>,
 }
 
 impl<C: WorkerChannel + Send + 'static> SessionStartRuntime for StartRuntime<'_, C> {
@@ -79,7 +102,7 @@ impl<C: WorkerChannel + Send + 'static> SessionStartRuntime for StartRuntime<'_,
         source: SessionSource,
         model: &'a str,
     ) -> BoxFut<'a, Option<String>> {
-        Box::pin(async move { (self.resolve_model)(source, model) })
+        self.models.resolve_model(source, model)
     }
 }
 

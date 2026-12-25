@@ -21,11 +21,12 @@ use gobby_test_support::full_daemon::{FullDaemon, SeedContext};
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
+use super::super::common::barrier_fault::FenceLatch;
 use super::wakes::{enqueue, envelope_id, notification, now_ms, pre_tool_use};
 use super::{
-    BOOTED, Case, GDAEMON, REPO_ROOT, WAIT, admission_state, boots, checkout_python, gated, held,
-    home_of, json_lines, read_json, release, run_wake_seed, rust_serve, seed, test_hub, wait_open,
-    wait_until,
+    BOOTED, Case, GDAEMON, REPO_ROOT, WAIT, admission_state, boots, checkout_python,
+    classification_waits, gated, held, hold_classification, home_of, json_lines, release,
+    run_wake_seed, rust_serve, seed, test_hub, wait_open, wait_until,
 };
 
 /// The Rust leg's backend script: the lifecycle bootstrap plus an in-worker browser-session mint.
@@ -36,7 +37,6 @@ const MINT_FAILED: &str = "service-auth-mint-failed";
 const DISPATCHES: &str = "service-dispatches.jsonl";
 /// The recovery slot the pending generation is held at: the barrier drain.
 const DRAIN: &str = "hook_inbox_drain";
-const CLASSIFICATION: &str = "hook_barrier_classification";
 const HOOK_PATH: &str = "/api/hooks/execute";
 const CLAIM_PATH: &str = "/api/tasks/synthetic-task/claim";
 const MARKER: &str = "X-Gobby-Hook-Replay";
@@ -408,7 +408,8 @@ pub(super) struct DrainLatch {
     locker: postgres::Client,
     witness: postgres::Client,
     locker_pid: i32,
-    id: String,
+    /// The latched envelope's id.
+    pub(super) id: String,
 }
 
 impl DrainLatch {
@@ -599,7 +600,7 @@ fn assert_open_mailbox_is_independent_of_replay_header(daemon: &FullDaemon) {
 }
 
 fn rust_leg(cases: &[AuthCase]) -> RustLeg {
-    let latch = Arc::new(Mutex::new(None::<DrainLatch>));
+    let latch = Arc::new(Mutex::new(None::<(DrainLatch, FenceLatch)>));
     let seeded_latch = Arc::clone(&latch);
     let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script(AUTH_BOOTSTRAP)
@@ -619,12 +620,8 @@ fn rust_leg(cases: &[AuthCase]) -> RustLeg {
                     entry.family.name() == HOOKS_FAMILY && entry.backend == RouteBackend::Native
                 });
             if native {
-                std::fs::write(
-                    context.home.join(super::DIRECTIVES),
-                    json!({"hold": {"step": CLASSIFICATION}}).to_string(),
-                )
-                .map_err(|_| "arm the fixture classification hold".to_owned())?;
-                *seeded_latch.lock().expect("fixture latch") = Some(DrainLatch::seed(context)?);
+                *seeded_latch.lock().expect("fixture latch") =
+                    Some((DrainLatch::seed(context)?, hold_classification(context)?));
             }
             Ok(key)
         })
@@ -633,15 +630,17 @@ fn rust_leg(cases: &[AuthCase]) -> RustLeg {
     let home = home_of(&daemon);
     let latch = latch.lock().expect("fixture latch").take();
     let native = latch.is_some();
-    let seed_id = latch.map(|latch| latch.wait_and_release(&daemon));
-    let step = if native { CLASSIFICATION } else { DRAIN };
-    assert!(
-        wait_until(WAIT, || held(&home, 1, step).exists()),
-        "the generation reached its held recovery step"
-    );
+    let (seed_id, mut fence) = match latch {
+        Some((drain, fence)) => (Some(drain.wait_and_release(&daemon)), Some(fence)),
+        None => (None, None),
+    };
+    let reached = match fence.as_mut() {
+        // The wait also proves that the drain timed out, on the unresolved run's envelope.
+        Some(fence) => classification_waits(fence),
+        None => wait_until(WAIT, || held(&home, 1, DRAIN).exists()),
+    };
+    assert!(reached, "the generation reached its held recovery step");
     if let Some(id) = seed_id {
-        let fields = read_json(&home.join("service-held-classification-input-1.json"));
-        assert_eq!(fields, json!({"timed_out": false, "replayed": 1}));
         let ledger = Ledger::new(home.join("hooks/inbox"));
         let settled = tokio::runtime::Runtime::new()
             .expect("read the drain settlement")
@@ -707,7 +706,10 @@ fn rust_leg(cases: &[AuthCase]) -> RustLeg {
     });
     let after = admission_state(&daemon);
     let boots_while_pending = boots(&home);
-    release(&home, 1, step);
+    match fence {
+        Some(fence) => fence.release(),
+        None => release(&home, 1, DRAIN),
+    }
     assert_eq!(
         (before.as_deref(), after.as_deref(), boots_while_pending),
         (Some("pending"), Some("pending"), 1),

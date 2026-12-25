@@ -80,7 +80,9 @@ async fn rebuild(
     if query.background {
         let mut snapshot = service.jobs.snapshot();
         snapshot["started"] = json!(true);
-        tokio::spawn(async move { execute(service, reservation, run, project).await });
+        tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
+            execute(service, reservation, run, project).await
+        }));
         return (StatusCode::ACCEPTED, Json(snapshot)).into_response();
     }
     execute(service, reservation, run, project).await

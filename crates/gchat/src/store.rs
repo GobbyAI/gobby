@@ -42,14 +42,18 @@ pub enum StoreError {
 /// Delete every stored message of one conversation and return how many went, as
 /// Python's `delete_messages` does with one statement.
 pub async fn delete(pool: &Pool, conversation_id: &str) -> Result<u64, StoreError> {
-    let client = pool.get().await?;
-    client
-        .execute(
+    pool.transaction(None, async |txn| {
+        txn.execute(
             "DELETE FROM chat_messages WHERE conversation_id = $1",
             &[&conversation_id],
         )
         .await
-        .map_err(StoreError::Delete)
+        .map_err(|error| match error {
+            TransactionError::Server(source) => StoreError::Delete(source),
+            error => error.into(),
+        })
+    })
+    .await
 }
 
 /// Append under the conversation's cleanup fence and return the stored message ID.

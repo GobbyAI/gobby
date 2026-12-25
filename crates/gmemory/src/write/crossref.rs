@@ -7,7 +7,7 @@ use std::{
 
 use gobby_core::{
     config::QdrantConfig,
-    postgres_pool::DedicatedSession,
+    postgres_pool::Transaction,
     qdrant::{self, SearchRequest},
 };
 use serde_json::{Value, json};
@@ -86,7 +86,7 @@ pub(super) fn candidates(
 /// Replace the memory's outgoing links, inside the caller's transaction, after locking every
 /// candidate and checking that it is still live, indexed and visible from the memory's scope.
 pub(super) async fn replace(
-    session: &DedicatedSession,
+    tx: &Transaction<'_>,
     snapshot: &Snapshot,
     candidates: &[(Uuid, f64)],
     settings: CrossrefSettings,
@@ -98,12 +98,11 @@ pub(super) async fn replace(
         .collect();
     let keys: BTreeSet<i64> = ids.iter().copied().map(lock_key).collect();
     for key in keys {
-        session
-            .query("SELECT pg_advisory_xact_lock($1)", &[&key])
+        tx.query("SELECT pg_advisory_xact_lock($1)", &[&key])
             .await?;
     }
     let ids: Vec<Uuid> = ids.into_iter().collect();
-    let linkable: BTreeSet<Uuid> = session
+    let linkable: BTreeSet<Uuid> = tx
         .query(
             "SELECT id, deleted_at IS NULL AND NOT vector_needs_reindex
                         AND (is_global OR (NOT $2 AND project_id = $3)) AS linkable
@@ -116,25 +115,23 @@ pub(super) async fn replace(
         .map(|row| row.get("id"))
         .collect();
 
-    session
-        .query(
-            "DELETE FROM memory_crossrefs WHERE source_id = $1",
-            &[&snapshot.id],
-        )
-        .await?;
+    tx.execute(
+        "DELETE FROM memory_crossrefs WHERE source_id = $1",
+        &[&snapshot.id],
+    )
+    .await?;
     let links = candidates
         .iter()
         .filter(|(id, score)| linkable.contains(id) && *score >= settings.threshold)
         .take(settings.max_links);
     for (id, score) in links {
-        session
-            .query(
-                "INSERT INTO memory_crossrefs (source_id, target_id, similarity)
+        tx.execute(
+            "INSERT INTO memory_crossrefs (source_id, target_id, similarity)
                  VALUES ($1, $2, $3::float8::real)
                  ON CONFLICT (source_id, target_id) DO UPDATE SET similarity = excluded.similarity",
-                &[&snapshot.id, id, score],
-            )
-            .await?;
+            &[&snapshot.id, id, score],
+        )
+        .await?;
     }
     Ok(())
 }

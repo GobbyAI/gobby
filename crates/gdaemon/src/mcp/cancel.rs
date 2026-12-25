@@ -812,6 +812,7 @@ impl CallEntry {
                 project_id: project_id.clone(),
                 principal: intercept::handler_principal(&context),
                 caller: intercept::handler_caller(&context),
+                machine_id: tools.machine().map(str::to_owned),
                 intent: leg.intent.clone(),
                 dispatch_authority: leg.bound.as_ref().map(|bound| bound.authority().clone()),
                 ..ToolContext::default()

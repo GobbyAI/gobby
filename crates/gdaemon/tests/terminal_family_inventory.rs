@@ -12,6 +12,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::websocket::WsSchedule;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -450,8 +451,11 @@ async fn terminal_inventory_websocket_filters_states_and_includes_global_for_ope
 struct LiveBrowser;
 
 impl CapabilityLiveness for LiveBrowser {
-    fn is_live<'a>(&'a self, _: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

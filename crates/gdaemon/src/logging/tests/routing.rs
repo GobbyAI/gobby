@@ -4,7 +4,20 @@ use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use gobby_core::json::{Json, PYTHON, dumps};
+#[cfg(unix)]
+use gobby_core::route_family::BoxFut;
 use gobby_core::telemetry::{SampleValue, Telemetry, names::LOGGING_RECORDS_TOTAL};
+#[cfg(unix)]
+use gobby_ingress::{
+    pipeline::DispatchError,
+    sessions::{
+        cli_claim::{
+            ClaimDecision, Claimant, CliClaimStore, ProcessLiveness, StartupPin, TerminalOwner,
+            decide_cli_claim,
+        },
+        coordinator::StartupKey,
+    },
+};
 use tracing::dispatcher::with_default;
 
 use super::*;
@@ -311,6 +324,199 @@ fn records_before_config_go_to_stderr_verbatim_and_create_no_file() {
         "the pre-configuration sink created {}",
         logs.display()
     );
+}
+
+#[cfg(unix)]
+struct NoTerminal;
+
+#[cfg(unix)]
+impl CliClaimStore for NoTerminal {
+    fn live_terminal<'a>(
+        &'a self,
+        _: StartupKey<'a>,
+    ) -> BoxFut<'a, Result<Option<TerminalOwner>, DispatchError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn startup_pin<'a>(
+        &'a self,
+        _: StartupKey<'a>,
+    ) -> BoxFut<'a, Result<Option<StartupPin>, DispatchError>> {
+        panic!("no CLI to pin")
+    }
+
+    fn own_expired_terminal<'a>(
+        &'a self,
+        _: StartupKey<'a>,
+        _: StartupPin,
+    ) -> BoxFut<'a, Result<Option<String>, DispatchError>> {
+        panic!("no CLI to revive")
+    }
+
+    fn take_over<'a>(
+        &'a self,
+        _: StartupKey<'a>,
+        _: &'a TerminalOwner,
+        _: StartupPin,
+    ) -> BoxFut<'a, Result<bool, DispatchError>> {
+        panic!("no CLI to take over")
+    }
+}
+
+#[cfg(unix)]
+impl ProcessLiveness for NoTerminal {
+    fn is_dead(&self, _: u32, _: Option<f64>) -> bool {
+        panic!("no CLI whose liveness can be checked")
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn process_routes_native_warnings_and_preserves_exclusions() {
+    use gobby_workflows::event::SessionSource;
+    use std::ffi::OsString;
+
+    const CHILD_LOGS: &str = "GOBBY_LOGGING_TEST_NATIVE_CHILD_LOGS";
+    const DAEMON_WARNING: &str = "agent workspace backup failed";
+    const INGRESS_WARNING: &str = "Could not read the hub machine id for a node hook route";
+    const ID_TAIL: &str = "oversized-external-id-tail-marker";
+    if let Some(dir) = std::env::var_os(CHILD_LOGS) {
+        install_pre_config();
+        tracing::warn!("native warning before activation");
+        activate(settings_in(Path::new(&dir)), None).expect("activate log routes");
+        assert!(gobby_core::vite_process::stop(
+            &gobby_core::vite_process::StopRequest {
+                home: Path::new(&dir),
+                web_dir: None,
+                environment: &[(OsString::from("GOBBY_TEST_PROTECT"), OsString::from("1"))]
+                    .into_iter()
+                    .collect(),
+                quiet: false,
+            }
+        ));
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fixture runtime")
+            .block_on(async {
+                let workspace = tempfile::tempdir().expect("fixture workspace");
+                std::fs::create_dir(workspace.path().join("invalid project"))
+                    .expect("invalid workspace project directory fixture");
+                crate::agent_workspace_maintenance::run_workspace_cron(workspace.path())
+                    .await
+                    .expect("workspace scan");
+                let response = gobby_ingress::node_hooks::serve(
+                    &gobby_core::family::FamilyContext::unconfigured(),
+                    axum::http::Request::new(axum::body::Body::empty()),
+                )
+                .await;
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                );
+                let external_id = format!("fixture-{}-{ID_TAIL}", "x".repeat(2048));
+                let decision = decide_cli_claim(
+                    &NoTerminal,
+                    &NoTerminal,
+                    None,
+                    Some(Claimant::NoCli),
+                    StartupKey {
+                        machine_id: "fixture-machine",
+                        source: SessionSource::Codex,
+                        external_id: &external_id,
+                    },
+                    true,
+                )
+                .await
+                .expect("fixture CLI claim reaches the unproven path");
+                assert!(matches!(decision, ClaimDecision::Unproven));
+            });
+
+        tracing::error!(target: "gdaemon::native_logging_test", "native fixture error");
+        tracing::warn!(
+            detail = "before\nfixture line break",
+            "native fixture escapes fields"
+        );
+        tracing::info!("native fixture info");
+        tracing::warn!(target: "gobby_ingress_extra::fixture", "near-prefix fixture warning");
+        tracing::warn!(target: "gobby_foreign::library", "foreign fixture warning");
+        tracing::warn!(target: "async_imap::client", "direct IMAP fixture warning");
+        tracing::warn!(target: "tungstenite::protocol", "direct WebSocket fixture warning");
+        tracing::warn!(target: "tokio_tungstenite::compat", "direct async WebSocket fixture warning");
+        tracing::event!(target: "gobby.daemon", tracing::Level::WARN, {
+            log.target = "async_imap::client", message = "bridged IMAP fixture warning"
+        });
+        tracing::event!(target: "gobby.daemon", tracing::Level::WARN, {
+            log.target = "tungstenite::protocol", message = "bridged WebSocket fixture warning"
+        });
+        tracing::event!(target: "gobby.daemon", tracing::Level::WARN, {
+            log.target = "tokio_tungstenite::compat", message = "bridged async WebSocket fixture warning"
+        });
+        tracing::warn!(target: "gobby.hooks.fixture", "dotted fixture warning");
+        return;
+    }
+
+    let home = tempfile::tempdir().expect("isolated logging home");
+    let logs = home.path().join("logs");
+    let output = Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "logging::tests::routing::process_routes_native_warnings_and_preserves_exclusions",
+            "--nocapture",
+        ])
+        .current_dir(home.path())
+        .env(CHILD_LOGS, &logs)
+        .output()
+        .expect("child test runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("native warning before activation"));
+
+    let daemon = read(&logs, "daemon.log");
+    let errors = read(&logs, "errors.log");
+    let hooks = read(&logs, "hooks.log");
+    for message in [DAEMON_WARNING, INGRESS_WARNING, "native fixture error"] {
+        assert_eq!(
+            daemon.matches(message).count(),
+            1,
+            "{message} in daemon.log"
+        );
+        assert_eq!(
+            errors.matches(message).count(),
+            1,
+            "{message} in errors.log"
+        );
+    }
+    assert_eq!(hooks.matches("dotted fixture warning").count(), 1);
+    assert_eq!(errors.matches("dotted fixture warning").count(), 1);
+    assert!(!daemon.contains("dotted fixture warning"));
+    assert!(daemon.contains("Hook mints nothing: its parent is missing or not inspectable"));
+    assert!(
+        daemon
+            .lines()
+            .any(|line| line.contains(r"before\nfixture line break")
+                && line.contains("native fixture escapes fields"))
+    );
+    for excluded in [
+        "native warning before activation",
+        "native fixture info",
+        "near-prefix fixture warning",
+        "foreign fixture warning",
+        "stop_ui_server called during test - skipping",
+        "IMAP fixture warning",
+        "WebSocket fixture warning",
+        ID_TAIL,
+    ] {
+        assert!(
+            files_under(&logs)
+                .iter()
+                .all(|path| !std::fs::read_to_string(path)
+                    .unwrap_or_default()
+                    .contains(excluded)),
+            "{excluded} reached a log",
+        );
+    }
 }
 
 #[test]

@@ -166,6 +166,10 @@
     "skills": {
       "parity": "native",
       "origin": "python"
+    },
+    "attention": {
+      "parity": "native",
+      "origin": "python"
     }
   }
 }

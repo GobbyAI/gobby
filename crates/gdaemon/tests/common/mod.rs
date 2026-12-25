@@ -512,6 +512,7 @@ pub fn head_has(head: &str, line: &str) -> bool {
     })
 }
 
+pub mod barrier_fault;
 #[cfg(unix)]
 pub mod channel;
 

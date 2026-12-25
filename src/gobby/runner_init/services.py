@@ -48,7 +48,9 @@ if TYPE_CHECKING:
     from gobby.config.app import DaemonConfig
     from gobby.llm.service import LLMService
     from gobby.mcp_proxy.semantic_search import SemanticToolSearch
+    from gobby.projects.write_fence import ProjectWriteFence
     from gobby.runner import GobbyRunner
+    from gobby.storage.hub.protocol import HubDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -138,14 +140,23 @@ class MemoryServiceBundle:
         return self._memory_manager
 
 
+def _runner_project_write_fence(database: HubDatabase) -> ProjectWriteFence:
+    from gobby.projects.write_fence import ProjectWriteFence
+    from gobby.storage.hub.postgres import PostgresHubDatabase
+    from gobby.storage.projects import LocalProjectManager
+
+    return ProjectWriteFence(
+        LocalProjectManager(database).get,
+        database=database if isinstance(database, PostgresHubDatabase) else None,
+    )
+
+
 def _init_stateful_dependencies(runner: GobbyRunner) -> None:
     from gobby.mcp_proxy.metrics import ToolMetricsManager
     from gobby.mcp_proxy.metrics_events import MetricsEventStore
-    from gobby.projects.write_fence import ProjectWriteFence
     from gobby.runner_init.mcp_stack import init_mcp_db_manager
-    from gobby.storage.projects import LocalProjectManager
 
-    runner.project_write_fence = ProjectWriteFence(LocalProjectManager(runner.database).get)
+    runner.project_write_fence = _runner_project_write_fence(runner.database)
     init_mcp_db_manager(runner)
     runner.metrics_event_store = MetricsEventStore(runner.database)
     runner.metrics_manager = ToolMetricsManager(
@@ -660,10 +671,8 @@ def _embedding_query_prefix(emb_cfg: EmbeddingsConfig) -> str | None:
 
 def _init_memory_stack(runner: GobbyRunner) -> None:
     from gobby.projects.fenced_vector_store import ProjectFencedVectorStore
-    from gobby.projects.write_fence import ProjectWriteFence
-    from gobby.storage.projects import LocalProjectManager
 
-    runner.project_write_fence = ProjectWriteFence(LocalProjectManager(runner.database).get)
+    runner.project_write_fence = _runner_project_write_fence(runner.database)
     runner.vector_store = None
     runner.memory_manager = None
     if hasattr(runner.startup_config, "memory"):

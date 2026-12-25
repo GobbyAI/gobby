@@ -183,10 +183,19 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
         });
     }
 
-    let calls =
-        resolve_project_local_import_calls(&mut conn, &ctx.project_id, &ctx.machine_id, None)?;
-    let inheritance =
-        resolve_project_local_import_inheritance(&mut conn, &ctx.project_id, &ctx.machine_id)?;
+    let calls = resolve_project_local_import_calls(
+        &mut conn,
+        None,
+        &ctx.project_id,
+        &ctx.machine_id,
+        None,
+    )?;
+    let inheritance = resolve_project_local_import_inheritance(
+        &mut conn,
+        None,
+        &ctx.project_id,
+        &ctx.machine_id,
+    )?;
     let promotion_owners = promotion_owners(&calls, &inheritance);
     let hub_files = api::graph_synced_files(&mut conn, &machine_id, &ctx.project_id)?;
     let (drift, graph_files, mut graph_reconcile) = match read_project_file_hashes(ctx)? {
