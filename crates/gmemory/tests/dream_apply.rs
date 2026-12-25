@@ -1037,7 +1037,7 @@ async fn revert_queues_the_graph_for_memories_a_reconcile_dropped() {
             4,
             DreamAction::Refresh {
                 content: "new dream content".into(),
-                tags: None,
+                tags: Some(vec!["fresh".into()]),
             },
         ),
         planned(5, DreamAction::Promote),
@@ -1058,20 +1058,18 @@ async fn revert_queues_the_graph_for_memories_a_reconcile_dropped() {
 
     assert_eq!(result["restored"], 5, "every action is reverted");
     let evidence = action_evidence(db).await;
+    let memories = evidence["memory"].as_array().unwrap();
+    for memory in memories {
+        assert!(memory["deleted_at"].is_null(), "visible again: {memory}");
+        assert_eq!(memory["vector_needs_reindex"], true, "{memory}");
+    }
     let pending = json!([false, 0, "pending"]);
     let completed = json!([true, 2, "completed"]);
-    for (index, name, expected) in [
-        (0, "keep", &completed),
-        (1, "review", &pending),
-        (2, "delete", &pending),
-        (3, "refresh", &pending),
-        (4, "promote", &completed),
-    ] {
-        let memory = &evidence["memory"][index];
-        assert_eq!(&graph_queue(memory), expected, "graph after {name}");
-        assert_eq!(memory["vector_needs_reindex"], true, "vector after {name}");
-        assert!(memory["deleted_at"].is_null(), "{name} is visible again");
-    }
+    assert_eq!(
+        memories.iter().map(graph_queue).collect::<Value>(),
+        json!([completed, pending, pending, pending, completed]),
+        "graph queue after keep, review, delete, refresh, promote"
+    );
 }
 
 #[tokio::test]
@@ -1083,7 +1081,7 @@ async fn refresh_queues_the_graph_for_the_new_content() {
             4,
             DreamAction::Refresh {
                 content: "new dream content".into(),
-                tags: None,
+                tags: Some(vec!["fresh".into()]),
             },
         ),
         planned(5, DreamAction::Promote),
