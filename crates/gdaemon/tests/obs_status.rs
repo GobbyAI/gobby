@@ -31,6 +31,7 @@ use gobby_core::family::{
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_core::version_pins::MANAGED_BIN_VERSION_PINS;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -161,8 +162,11 @@ impl GenerationEndpoints for Endpoints {
 struct Liveness(AtomicBool);
 
 impl CapabilityLiveness for Liveness {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { self.0.load(Ordering::SeqCst) })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(self.0.load(Ordering::SeqCst)) })
     }
 }
 
@@ -803,6 +807,7 @@ async fn status_takes_bound_ports_as_given() -> Result<()> {
         "an unhealthy verification"
     );
     assert_eq!(body["status"], json!("degraded"));
+    assert_eq!(body["degraded_services"], json!(["code_index_bm25"]));
     assert_eq!(body["generation_endpoints"], json!(rows), "the bound rows");
 
     // A bound port's None is null, with no fallback to the reply.
@@ -810,6 +815,7 @@ async fn status_takes_bound_ports_as_given() -> Result<()> {
     let body = door.status().await?;
     let expected = native_postgres(&db, &json!("fixture-host"), &Value::Null).await?;
     assert_eq!(body["postgres"], expected, "bound None is null");
+    assert_eq!(body["degraded_services"], json!([]));
 
     // With the backend down the bound ports still answer.
     door.python

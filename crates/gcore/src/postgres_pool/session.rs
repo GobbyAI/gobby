@@ -76,6 +76,13 @@ impl DedicatedSession {
             .as_ref()
             .expect("dedicated session owns its checkout")
     }
+
+    /// The checkout itself, for [`Pool::fenced_transaction_on`].
+    pub(super) fn client_mut(&mut self) -> &mut deadpool_postgres::Client {
+        self.client
+            .as_mut()
+            .expect("dedicated session owns its checkout")
+    }
 }
 
 impl Drop for DedicatedSession {

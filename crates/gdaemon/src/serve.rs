@@ -1,5 +1,7 @@
 //! `gdaemon serve`: bind the public HTTP and WS ports and run the front door.
 
+pub(crate) mod bm25_startup;
+
 mod embedding_generation;
 pub(crate) use embedding_generation::ServingRegistration;
 pub use embedding_generation::{ServingConsumer, ServingSource};
@@ -328,6 +330,8 @@ fn door_state(
 mod admin_ports;
 #[cfg(any(unix, windows))]
 mod ai;
+#[cfg(any(unix, windows))]
+mod code_index_edit;
 mod doors;
 pub(crate) mod drain;
 #[cfg(any(unix, windows))]

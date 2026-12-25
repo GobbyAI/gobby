@@ -125,7 +125,7 @@ impl ProcessIdentity for ReceiptLifecyclePorts {
     }
 }
 
-pub(super) fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
+pub(crate) fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
     let ports = Arc::new(ReceiptLifecyclePorts);
     Arc::new(NativeLifecycle::new(
         ports.clone(),

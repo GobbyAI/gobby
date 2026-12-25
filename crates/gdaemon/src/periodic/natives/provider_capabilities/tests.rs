@@ -18,6 +18,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::watch;
 
@@ -57,11 +58,19 @@ struct Lease {
     _database: RunDatabase,
     _home: TempDir,
     pool: Arc<Pool>,
+    family: FamilyContext,
     step: Arc<dyn NativeStep>,
 }
 
 impl Lease {
     async fn admitted() -> Result<Self> {
+        Self::with_collector("codex", Arc::new(CountingCollector::default())).await
+    }
+
+    async fn with_collector(
+        provider: &str,
+        collector: Arc<dyn CapabilityCollector>,
+    ) -> Result<Self> {
         let database = tokio::task::spawn_blocking(migrated_database).await??;
         let pool = Arc::new(Pool::build(
             database.url(),
@@ -85,10 +94,7 @@ impl Lease {
 
         // Each attempt reads a clock an hour later, so no attempt is inside the cooldown.
         let hours = AtomicU64::new(0);
-        let collectors = CollectorRegistry::from([(
-            "codex".to_owned(),
-            Arc::new(CountingCollector::default()) as Arc<dyn CapabilityCollector>,
-        )]);
+        let collectors = CollectorRegistry::from([(provider.to_owned(), collector)]);
         let mut extensions = Extensions::new();
         extensions.insert(CapabilityCoordinator::new(
             Arc::clone(&pool),
@@ -124,6 +130,7 @@ impl Lease {
             _database: database,
             _home: home,
             pool,
+            family,
             step,
         })
     }
@@ -171,7 +178,7 @@ impl Lease {
     }
 }
 
-fn migrated_database() -> Result<RunDatabase> {
+pub(in super::super) fn migrated_database() -> Result<RunDatabase> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
@@ -186,6 +193,90 @@ fn migrated_database() -> Result<RunDatabase> {
         },
     )
     .context("start a migrated run database")
+}
+
+#[tokio::test]
+async fn capability_refresh_replays_recorded_source_failures() -> Result<()> {
+    #[derive(Default)]
+    struct FailingCollector(AtomicU64);
+
+    impl CapabilityCollector for FailingCollector {
+        fn sources(&self) -> Vec<SourceSpec> {
+            vec![SourceSpec {
+                key: "synthetic-capability-source".into(),
+                url: None,
+                required: true,
+            }]
+        }
+
+        fn collect(&self) -> BoxFut<'_, Result<Vec<CapabilityModel>, CollectorFailure>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(CollectorFailure { source_key: None }) })
+        }
+    }
+
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../../../../tests/contracts/periodic/cases/families.json"
+    ))?;
+    let cases = corpus["groups"][super::STEP]["cases"].as_array().unwrap();
+    let [case] = cases.as_slice() else {
+        anyhow::bail!("expected one capability failure case");
+    };
+    for (provider, state) in [("claude", "stale"), ("droid", "error")] {
+        let collector = Arc::new(FailingCollector::default());
+        let lease = Lease::with_collector(provider, collector.clone()).await?;
+        // Startup seeds the supported providers. The recording watches the subsequent
+        // refresh iterations, so establish that baseline before counting effects.
+        let coordinator = lease.family.extension::<CapabilityCoordinator>().unwrap();
+        assert!(
+            lease
+                .pool
+                .capture_fence()
+                .scope(coordinator.prepare())
+                .await
+        );
+        let effects = case["effects"].as_array().unwrap();
+        assert_eq!(json!(effects.len()), case["iterations"]);
+        let mut before = refresh_rows(&lease.pool).await?;
+        for (index, effect) in effects.iter().enumerate() {
+            assert_eq!(lease.run().await, (true, None));
+            let after = refresh_rows(&lease.pool).await?;
+            let changed: Vec<_> = after.iter().filter(|row| !before.contains(row)).collect();
+            assert_eq!(
+                json!(changed.len()),
+                effect["provider_capability_refresh_state"]
+            );
+            assert_eq!(after.len(), before.len() + usize::from(index == 0));
+            assert_eq!(
+                changed[0],
+                &json!({
+                    "provider": provider,
+                    "source_key": "synthetic-capability-source",
+                    "state": state,
+                    "attempts": index + 1,
+                    "last_error": "Provider capability refresh failed"
+                })
+            );
+            before = after;
+        }
+        assert_eq!(json!(collector.0.load(Ordering::SeqCst)), case["collects"]);
+    }
+    Ok(())
+}
+
+async fn refresh_rows(pool: &Pool) -> Result<Vec<Value>> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT to_jsonb(watched) FROM (
+            SELECT provider, source_key, state, attempts, last_error
+            FROM provider_capability_refresh_state
+        ) AS watched",
+            &[],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
 #[tokio::test]

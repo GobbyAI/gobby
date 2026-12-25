@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod recorded_sends;
+
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, symlink};
@@ -1142,6 +1144,7 @@ struct TelegramRequests {
     calls: Vec<(String, Value)>,
     updates: VecDeque<Value>,
     rate_limit_next_send: bool,
+    refuse_sends: bool,
 }
 
 struct TelegramLoopback {
@@ -1209,6 +1212,13 @@ async fn telegram_request(
                     "description": TOKEN,
                     "parameters": {"retry_after": 0},
                 })),
+            )
+                .into_response();
+        }
+        "sendMessage" if requests.refuse_sends => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(json!({"ok": false, "description": "synthetic refusal"})),
             )
                 .into_response();
         }

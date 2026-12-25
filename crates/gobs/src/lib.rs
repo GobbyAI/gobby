@@ -16,6 +16,7 @@ use gobby_core::family::lifecycle::HookError;
 use gobby_core::route_family::{BoxFut, RouteClaim, RouteFamily};
 
 mod admin;
+mod authority;
 pub mod hook_runtime;
 pub mod maintenance;
 pub mod observations;

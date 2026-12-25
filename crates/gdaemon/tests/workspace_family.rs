@@ -11,6 +11,7 @@ use gobby_core::family::websocket::WsSchedule;
 use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -787,8 +788,11 @@ async fn workspace_mcp_and_ws_share_one_bag_service() {
 struct LiveFixtureSession;
 
 impl CapabilityLiveness for LiveFixtureSession {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

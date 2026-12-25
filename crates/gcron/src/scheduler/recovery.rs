@@ -1,11 +1,12 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use tokio_postgres::{Client, Transaction};
+use gobby_core::postgres_pool::{Pool, Transaction};
 use uuid::Uuid;
 
-use crate::admission::locked_transaction;
+use crate::admission::lock_admission;
 use crate::jobs::storage_error;
 use crate::output_files::{InterruptedCapture, OutputFiles};
+use crate::write::write;
 
 use super::{HeldRun, RecoveryReport, StagedCapture};
 
@@ -13,7 +14,7 @@ const INTERRUPTED: &str = "Cron run was interrupted by a daemon restart";
 const RETRY_DELAY: TimeDelta = TimeDelta::seconds(60);
 
 pub(super) async fn reconcile(
-    db: &mut Client,
+    db: &Pool,
     machine_id: Uuid,
     files: Option<&OutputFiles>,
     now: DateTime<Utc>,
@@ -21,58 +22,62 @@ pub(super) async fn reconcile(
     let retry_at = now.checked_add_signed(RETRY_DELAY).ok_or_else(|| {
         DomainError::new(DomainErrorClass::Validation, "invalid cron recovery time")
     })?;
-    let tx = locked_transaction(db).await?;
-    // Take job locks before touching their runs, as scheduled admission and job deletion do.
-    tx.query(
-        "SELECT j.id FROM cron_jobs j WHERE EXISTS (
+    write(db, async |tx| {
+        lock_admission(tx).await?;
+        // Take job locks before touching their runs, as scheduled admission and job deletion do.
+        tx.query(
+            "SELECT j.id FROM cron_jobs j WHERE EXISTS (
              SELECT 1 FROM cron_runs r WHERE r.cron_job_id = j.id
                AND r.machine_id = $1 AND r.status IN ('pending', 'running')
          ) ORDER BY j.id FOR UPDATE OF j",
-        &[&machine_id],
-    )
-    .await
-    .map_err(storage_error)?;
-    let (dispatched, held) = reconcile_children(&tx, machine_id, now, None).await?;
-    let interrupted = tx
-        .query(
-            "UPDATE cron_runs r
+            &[&machine_id],
+        )
+        .await
+        .map_err(storage_error)?;
+        let (dispatched, held) = reconcile_children(tx, machine_id, now, None).await?;
+        let interrupted = tx
+            .query(
+                "UPDATE cron_runs r
          SET status = 'interrupted', completed_at = COALESCE(r.completed_at, $2),
              error = COALESCE(r.error, $3)
          FROM cron_jobs j
          WHERE r.cron_job_id = j.id AND r.machine_id = $1 AND r.status IN ('pending', 'running')
          RETURNING r.cron_job_id, r.id, (r.started_at IS NOT NULL AND j.action_type = 'shell')",
-            &[&machine_id, &now, &INTERRUPTED],
-        )
-        .await
-        .map_err(storage_error)?;
-    let mut jobs = Vec::with_capacity(interrupted.len());
-    let mut shell_runs = Vec::new();
-    for row in &interrupted {
-        jobs.push(row.try_get::<_, Uuid>(0).map_err(storage_error)?);
-        if files.is_some() && row.try_get::<_, bool>(2).map_err(storage_error)? {
-            shell_runs.push(row.try_get::<_, Uuid>(1).map_err(storage_error)?);
+                &[&machine_id, &now, &INTERRUPTED],
+            )
+            .await
+            .map_err(storage_error)?;
+        let mut jobs = Vec::with_capacity(interrupted.len());
+        let mut shell_runs = Vec::new();
+        for row in &interrupted {
+            jobs.push(row.try_get::<_, Uuid>(0).map_err(storage_error)?);
+            if files.is_some() && row.try_get::<_, bool>(2).map_err(storage_error)? {
+                shell_runs.push(row.try_get::<_, Uuid>(1).map_err(storage_error)?);
+            }
         }
-    }
-    let staged_captures = match files {
-        Some(files) if !shell_runs.is_empty() => inspect_captures(&tx, files, shell_runs).await?,
-        _ => Vec::new(),
-    };
-    let requeued = tx
-        .execute(
-            "UPDATE cron_jobs SET next_run_at = $2
+        let staged_captures = match files {
+            Some(files) if !shell_runs.is_empty() => {
+                inspect_captures(tx, files, shell_runs).await?
+            }
+            _ => Vec::new(),
+        };
+        let requeued = tx
+            .execute(
+                "UPDATE cron_jobs SET next_run_at = $2
          WHERE id = ANY($1::uuid[]) AND enabled AND next_run_at > $2",
-            &[&jobs, &retry_at],
-        )
-        .await
-        .map_err(storage_error)?;
-    tx.commit().await.map_err(storage_error)?;
-    Ok(RecoveryReport {
-        interrupted: interrupted.len() as u64,
-        requeued,
-        dispatched,
-        held,
-        staged_captures,
+                &[&jobs, &retry_at],
+            )
+            .await
+            .map_err(storage_error)?;
+        Ok(RecoveryReport {
+            interrupted: interrupted.len() as u64,
+            requeued,
+            dispatched,
+            held,
+            staged_captures,
+        })
     })
+    .await
 }
 
 async fn inspect_captures(

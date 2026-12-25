@@ -509,8 +509,11 @@ mod cutover {
     struct LiveCapability;
 
     impl CapabilityLiveness for LiveCapability {
-        fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-            Box::pin(async { true })
+        fn try_is_live<'a>(
+            &'a self,
+            _claims: &'a AgentClaims,
+        ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+            Box::pin(async { Ok(true) })
         }
     }
 
@@ -583,6 +586,9 @@ mod cutover {
             RouteFamily::<FrontDoorState>::start(&*MEMORY, &context)
                 .await
                 .expect("start the memory fixture");
+            // The dream routes are claimed only with a bound service.
+            let dreams = crate::memory_dream::idle_service(pool(database.url(), NATIVE));
+            assert!(MEMORY.bind_dream_http(dreams), "one harness per process");
 
             let python_peer = Arc::new(Python {
                 pool: pool(database.url(), PYTHON),

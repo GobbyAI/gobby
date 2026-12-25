@@ -116,6 +116,31 @@ fn t7_an_end_from_outside_a_live_seat_never_reaches_the_handler() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn native_session_end_queued_by_an_older_cli_preserves_the_live_seat() -> Result<()> {
+    let seat = Seat::spawn()?;
+    let hub = seat_hub(&seat)?;
+    let before = stored(&hub)?;
+    let pass = Recorder::new(allow);
+    let execution = binding(&hub, Parts::with(&pass));
+    let mut delivery = end_from(&hub, outsider()?).admitted();
+    delivery.replayed = true;
+    delivery.envelope.enqueued_at = Some("2026-12-19T12:00:00Z".into());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let outcome = runtime
+        .block_on(execution.replay(delivery))
+        .map_err(|error| anyhow!("old queued end refused: {error:?}"))?;
+    assert!(pass.seen().is_none());
+    assert_eq!(
+        outcome.response,
+        claude_render_for("session-end", HookResponse::default())
+    );
+    assert_eq!(stored(&hub)?, before);
+    Ok(())
+}
+
 /// T8 (guard). The seat's own CLI ending it gets past the check to the rule pass.
 #[test]
 fn t8_an_end_from_inside_the_seat_reaches_the_handler() -> Result<()> {

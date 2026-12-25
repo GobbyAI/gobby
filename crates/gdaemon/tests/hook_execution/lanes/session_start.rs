@@ -14,6 +14,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::process_identity::table::process_facts;
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::hook_execution::lanes::{HookBroadcast, LaneOverrides, WebhookPorts};
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
 use gobby_ingress::pipeline::DispatchError;
@@ -32,7 +33,7 @@ use crate::hook_execution::{
     SESSION, binding, claude_render_for, decided, hub_tool_call, no_receipt, prepared, run,
 };
 
-mod admission;
+pub(crate) mod admission;
 
 const DEFERRED: &str = "_help_deferred_activation";
 /// The prompt's own deadline: far enough that the blocking budget of 20 seconds, extended
@@ -661,6 +662,52 @@ fn an_adoptable_hub_session_starts_and_settles_in_the_receipt() -> Result<()> {
         [json!({"startup_marker": 1, "activity_marker": 1})]
     );
     assert_eq!(door.deferred()?, json!(false));
+    Ok(())
+}
+
+#[test]
+fn deferred_start_binds_the_local_definition_once_at_the_door() -> Result<()> {
+    let door = Door::new()?;
+    let mut admin = connect_readwrite_without_grant(door.hub.database.url())?;
+    admin.batch_execute(
+        r#"INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+           VALUES ('fixture-deferred-start', 1, 'fixture');
+           INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+           VALUES (gen_random_uuid(), 'fixture-deferred', true,
+             '{"prompts":{"agent":"Synthetic agent."},"workflows":{"rule_selectors":{}}}', 'custom');
+           INSERT INTO config_store (key, value) VALUES ('default_agent', '"fixture-deferred"')"#,
+    )?;
+    door.hub
+        .pool
+        .rebind_fence(WriteFence::new("fixture-deferred-start", 1));
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let mut binding_version = None;
+    for _ in 0..2 {
+        let outcome = door.deliver(&passes, &receipts, &prompt_with(&door.hub, None))?;
+        assert!(answered(&outcome), "{outcome:?}");
+        let binding = admin.query_one(
+            "SELECT d.name, b.session_project_id::text, b.xmin::text
+             FROM session_agent_definition_bindings b JOIN agent_definitions d ON d.id = b.definition_id
+             WHERE b.session_id = $1::text::uuid",
+            &[&SESSION],
+        )?;
+        assert_eq!(binding.get::<_, String>(0), "fixture-deferred");
+        assert_eq!(binding.get::<_, String>(1), PROJECT);
+        let version = binding.get::<_, String>(2);
+        if let Some(first) = &binding_version {
+            assert_eq!(&version, first, "replay rewrote the definition binding");
+        }
+        binding_version = Some(version);
+    }
+    assert_eq!(
+        passes.events(),
+        [
+            HookEventType::SessionStart,
+            HookEventType::BeforeAgent,
+            HookEventType::BeforeAgent
+        ]
+    );
     Ok(())
 }
 

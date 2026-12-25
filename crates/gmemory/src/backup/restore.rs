@@ -24,13 +24,13 @@ use super::{Error, Result};
 pub(crate) async fn restore(state: Arc<OnceLock<MemoryStore>>, path: &Path) -> Result<usize> {
     let path = path.to_owned();
     // A dropped caller must not abandon reconciliation after the SQL commit.
-    tokio::spawn(async move {
+    tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
         let result = restore_owned(state, path).await;
         if let Err(error) = &result {
             log::warn!("Memory backup restore failed: {error}");
         }
         result
-    })
+    }))
     .await?
 }
 

@@ -7,8 +7,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use gobby_agents::host::{AttentionHost, NodeComposer, WakeEffect, WakeState, WakeTerminal};
+use gobby_agents::attention::AttentionState;
+use gobby_agents::host::{
+    AttentionHost, NodeComposer, ResponseTargetError, ResponseTerminal, WakeEffect, WakeState,
+    WakeTerminal,
+};
 use gobby_agents::messaging::wake::{LiveWakeDispatcher, WAKE_PROMPT, WakeRequest, WebChatWake};
+use gobby_core::admission::Caller;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -20,6 +25,7 @@ mod node;
 mod production;
 mod reconcile;
 mod record;
+mod response;
 mod state;
 mod subscription;
 mod terminal;
@@ -120,6 +126,14 @@ impl NativeAttentionHost {
 }
 
 impl AttentionHost for NativeAttentionHost {
+    fn response_terminal<'a>(
+        &'a self,
+        entry: &'a AttentionState,
+        caller: &'a Caller,
+    ) -> BoxFut<'a, Result<Box<dyn ResponseTerminal + 'a>, ResponseTargetError>> {
+        Box::pin(response::response_terminal(self, entry, caller))
+    }
+
     /// Reconciles an active row first: a session the restart left active, or one whose turn
     /// settled at an empty prompt, may be idled before the wake decides.
     fn wake_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
