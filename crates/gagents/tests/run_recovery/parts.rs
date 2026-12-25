@@ -123,6 +123,36 @@ fn r16_expire_ends_live_sessions_of_ended_runs_and_publishes_them_but_not_a_park
 }
 
 #[test]
+fn one_session_that_cannot_expire_does_not_hold_back_the_others() {
+    fixture(async |world| {
+        let live = Seed {
+            claimed: false,
+            terminal: None,
+            session_status: "active",
+            ..ended()
+        };
+        let first = world.run(1, live).await;
+        let stuck = world.run(2, live).await;
+        let last = world.run(3, live).await;
+        world.fault(&format!(
+            "CREATE FUNCTION refuse_stuck_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'synthetic refusal'; END $$;
+             CREATE TRIGGER refuse_stuck_expiry AFTER UPDATE OF status ON sessions
+             FOR EACH ROW WHEN (NEW.status = 'expired' AND NEW.id = '{}')
+             EXECUTE FUNCTION refuse_stuck_expiry();",
+            child_of(stuck)
+        ));
+        let outcome = world.once().await;
+        let mut found = Vec::new();
+        for run in [first, stuck, last] {
+            found.push(world.session_status(child_of(run)).await);
+        }
+        assert_eq!(found, ["expired", "active", "expired"]);
+        assert_eq!(outcome.expired, 2, "both others are counted");
+    });
+}
+
+#[test]
 fn r18_a_raised_epoch_or_a_revoked_deployment_writes_nothing() {
     fixture(async |world| {
         let control = world

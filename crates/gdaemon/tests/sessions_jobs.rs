@@ -503,6 +503,127 @@ async fn expiry_cancellation_and_dormancy_match_registry() {
     assert_eq!(sent.lock().unwrap().len(), 1);
 }
 
+/// Each expiring step, with the row that makes a session due for it.
+fn expiring_steps() -> [(ExpiryStep, Value); 3] {
+    [
+        (
+            ExpiryStep::OrphanedHandoffs,
+            json!({"status": "awaiting_handoff", "message_count": 1, "updated_minutes_ago": 45}),
+        ),
+        (
+            ExpiryStep::StaleSessions,
+            json!({"status": "paused", "message_count": 1, "last_activity_minutes_ago": 3000}),
+        ),
+        (
+            ExpiryStep::EmptySessions,
+            json!({"status": "active", "message_count": 0, "last_activity_minutes_ago": 180}),
+        ),
+    ]
+}
+
+/// Replaces every session with three that are due under `row`.
+async fn seed_due(client: &Client, row: &Value, names: [&str; 3]) {
+    client.execute("DELETE FROM sessions", &[]).await.unwrap();
+    for name in names {
+        let mut row = row.clone();
+        row["name"] = json!(name);
+        seed_session(client, &row, None).await;
+    }
+}
+
+#[tokio::test]
+async fn one_session_that_cannot_expire_does_not_hold_back_the_others() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    client
+        .batch_execute(
+            "CREATE FUNCTION refuse_stuck_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'synthetic refusal'; END $$;
+             CREATE TRIGGER refuse_stuck_expiry AFTER UPDATE OF status ON sessions
+             FOR EACH ROW WHEN (NEW.status = 'expired' AND NEW.external_id = 'stuck')
+             EXECUTE FUNCTION refuse_stuck_expiry();",
+        )
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+
+    let mut wrong = Vec::new();
+    for (step, row) in expiring_steps() {
+        seed_due(&client, &row, ["first", "stuck", "last"]).await;
+        sent.lock().unwrap().clear();
+        let outcome = run(&pick(&steps, step)).await;
+        let expected = BTreeMap::from(
+            [
+                ("first", "expired"),
+                ("stuck", row["status"].as_str().unwrap()),
+                ("last", "expired"),
+            ]
+            .map(|(name, status)| (name.to_owned(), status.to_owned())),
+        );
+        let found = statuses(&client).await;
+        let effects = sent.lock().unwrap().len();
+        // A failed step skips the rest of the pass, and so the sessions due in later steps.
+        if found != expected || effects != 2 || !outcome.ok {
+            wrong.push((step.name(), found, effects, outcome.error));
+        }
+    }
+    assert!(wrong.is_empty(), "held back: {wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_stopped_sweep_finishes_its_session_and_starts_no_other() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let home = tempfile::tempdir().unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+
+    let mut wrong = Vec::new();
+    for (step, row) in expiring_steps() {
+        seed_due(&client, &row, ["one", "two", "three"]).await;
+        // Every row is held, so the sweep is inside its first session when the stop arrives.
+        let locker = connect(database.url()).await;
+        locker
+            .batch_execute("BEGIN; SELECT 1 FROM sessions FOR UPDATE")
+            .await
+            .unwrap();
+        let native = pick(&steps, step);
+        let (stop, signal) = watch::channel(false);
+        let sweep = tokio::spawn(async move { native.run(NativeStop(signal)).await });
+        wait_for(
+            &client,
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .await;
+        stop.send_replace(true);
+        locker.batch_execute("ROLLBACK").await.unwrap();
+        tokio::time::timeout(PATIENCE, sweep)
+            .await
+            .expect("the stopped sweep ends")
+            .unwrap();
+        let expired = statuses(&client)
+            .await
+            .into_values()
+            .filter(|status| status == "expired")
+            .count();
+        if expired != 1 {
+            wrong.push((step.name(), expired));
+        }
+    }
+    assert!(wrong.is_empty(), "expired after the stop: {wrong:?}");
+}
+
 #[tokio::test]
 async fn expiry_steps_read_settings_and_machine_on_each_run() {
     let Some(database) = fixture_database::ready_database() else {

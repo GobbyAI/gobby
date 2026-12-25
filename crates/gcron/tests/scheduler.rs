@@ -518,6 +518,50 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
 }
 
 #[tokio::test]
+async fn one_parent_that_cannot_close_does_not_hold_back_the_others() -> Result<()> {
+    let Some(fixture) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let [local, _] = machines(&fixture.client).await?;
+    let owner = Uuid::new_v4();
+    let now = fixed_now();
+    let mut db = fixture.connect().await?;
+    let mut scheduler = Scheduler::new(local, owner);
+    scheduler.reconcile(&mut db, now).await?;
+    let mut parents = Vec::new();
+    for name in ["first", "stuck", "last"] {
+        let job = job(&fixture, name).await?;
+        let run = active(&db, job, local, owner).await?;
+        parents.push(parent(&fixture, job, run, local, name).await?);
+    }
+    db.batch_execute(
+        "UPDATE cron_runs SET status = 'completed';
+         UPDATE cron_jobs SET enabled = FALSE, next_run_at = NULL;
+         CREATE FUNCTION refuse_stuck_close() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'synthetic refusal'; END $$;
+         CREATE TRIGGER refuse_stuck_close AFTER UPDATE OF status ON sessions
+         FOR EACH ROW WHEN (NEW.status = 'deleted' AND NEW.external_id LIKE '%-stuck')
+         EXECUTE FUNCTION refuse_stuck_close();",
+    )
+    .await?;
+
+    let tick = scheduler
+        .tick(&mut db, &SchedulerConfig::default(), now)
+        .await;
+    let mut states = Vec::new();
+    for id in &parents {
+        let row = db
+            .query_one("SELECT status FROM sessions WHERE id = $1", &[id])
+            .await?;
+        states.push(row.get::<_, String>(0));
+    }
+    assert_eq!(states, ["deleted", "active", "deleted"]);
+    assert!(tick.is_ok(), "one refused parent does not stop the tick");
+    scheduler.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn tick_holds_agent_identity_after_owned_dispatch_reply_loss() -> Result<()> {
     let Some(fixture) = TestDb::open().await? else {
         return Ok(());
