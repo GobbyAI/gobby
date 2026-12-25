@@ -785,29 +785,27 @@ fn no_worker_start_imports_landed_definitions_after_template_publication() -> Re
     seed(&mut database, true)?;
     let root = FixtureRoot::new(run.url());
     write_startup_pipeline(&root)?;
-    database.batch_execute(
-        "CREATE TABLE fixture_import_audit (after_templates bool NOT NULL);
-         CREATE FUNCTION fixture_count_import() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN
-           INSERT INTO fixture_import_audit
-           SELECT EXISTS (SELECT 1 FROM pipeline_definitions WHERE name <> NEW.name);
-           RETURN NEW;
-         END;
-         $$;
-         CREATE TRIGGER fixture_count_import
-           AFTER INSERT OR UPDATE ON pipeline_definitions
-           FOR EACH ROW WHEN (NEW.name = 'startup-fixture')
-           EXECUTE FUNCTION fixture_count_import();",
-    )?;
     let mut boot = boot_with(&root, "landed-start", &fixture_path(), |command| {
         command.arg("--publish-embedded-templates");
     });
     assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
     wait_for_embedded_publication(&mut boot, &root, "landed-start")?;
-    let rows = database.query("SELECT after_templates FROM fixture_import_audit", &[])?;
-    assert_eq!(rows.len(), 1, "the native importer writes once");
+    let rows = database.query(
+        "SELECT imported.created_at = imported.updated_at,
+                COALESCE((SELECT max(published.created_at) <= imported.created_at
+                          FROM pipeline_definitions AS published
+                          WHERE published.name <> imported.name), false)
+         FROM pipeline_definitions AS imported
+         WHERE imported.name = 'startup-fixture' AND imported.deleted_at IS NULL",
+        &[],
+    )?;
+    assert_eq!(rows.len(), 1, "startup imports the landed definition");
     assert!(
         rows[0].get::<_, bool>(0),
+        "the importer does not rewrite it"
+    );
+    assert!(
+        rows[0].get::<_, bool>(1),
         "templates publish before the landed import"
     );
     assert!(!root.path().join("backend-started").exists());
