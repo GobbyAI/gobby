@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use gobby_core::process_identity::{ProcessInfo, current_cli_pid, is_codex_shared_host, process_info};
+use gobby_core::process_identity::{ProcessInfo, current_cli_pid, is_codex_shared_host};
 use gobby_core::session_credential::{
     self, SESSION_SELECTOR_HEADERS, SessionCredential, cli_pid_key,
 };
@@ -123,7 +123,7 @@ fn parent_can_hold_credential(parent: Option<ProcessInfo>) -> bool {
 fn current_parent() -> Option<ProcessInfo> {
     // SAFETY: getppid takes no arguments and has no preconditions.
     let pid = u32::try_from(unsafe { libc::getppid() }).ok()?;
-    process_info(pid)
+    gobby_core::process_identity::process_info(pid)
 }
 
 #[cfg(not(unix))]
