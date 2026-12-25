@@ -416,6 +416,40 @@ async fn capability_seed_and_cooldown_match_python() {
 }
 
 #[tokio::test]
+async fn scheduled_capability_refresh_keeps_last_good_and_recollect_cooldown() {
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(database.url());
+    let service = Maintenance::new(&pool);
+    assert!(
+        service
+            .refresh(
+                "codex",
+                100.0,
+                Box::pin(async { success("codex-last-good") })
+            )
+            .await
+    );
+    *service.collectors["codex"].next.lock().unwrap() = Some(Box::pin(async {
+        json!({"error": {"source_key": "provider-api"}})
+    }));
+    *service.collectors["droid"].next.lock().unwrap() =
+        Some(Box::pin(async { success("droid-refreshed") }));
+    service.coordinator.refresh_all().await;
+    assert_eq!(model_names(&pool, "codex").await, ["codex-last-good"]);
+    assert_eq!(model_names(&pool, "droid").await, ["droid-refreshed"]);
+    assert!(
+        !service
+            .refresh("codex", 120.0, Box::pin(async { success("too-early") }))
+            .await
+    );
+}
+
+#[tokio::test]
 async fn capability_claude_cold_seed_uses_short_names() {
     let Some(database) = tokio::task::spawn_blocking(isolated_database)
         .await

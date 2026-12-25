@@ -9,9 +9,7 @@ use std::{
 
 use gobby_ai::host::TransportError;
 use gobby_core::acp::codex::{CodexCallbacks, CodexClient, CodexLaunchOptions};
-use gobby_core::acp::{
-    AcpCallbacks, AcpClient, AcpLaunchOptions, ChildEnvironment, ClientError, SupervisorCommand,
-};
+use gobby_core::acp::{AcpClient, AcpLaunchOptions, ChildEnvironment, SupervisorCommand};
 use gobby_core::child::WATCHDOG_ARG;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -63,7 +61,7 @@ pub(super) async fn grok_session(
         .await
         .map_err(|_| unavailable())?;
     let supervisor = std::env::current_exe().map_err(|_| unavailable())?;
-    let mut client = start_grok(AcpLaunchOptions {
+    AcpClient::discover_session(AcpLaunchOptions {
         cli_name: "grok".into(),
         display_name: "Grok".into(),
         cli_path: Some(executable),
@@ -93,16 +91,7 @@ pub(super) async fn grok_session(
         },
     })
     .await
-    .map_err(|_| unavailable())?;
-    let result = client.create_session(None).await;
-    client.stop().await;
-    result.map_err(|_| unavailable())
-}
-
-fn start_grok(
-    options: AcpLaunchOptions,
-) -> impl Future<Output = Result<AcpClient, ClientError>> + Send {
-    AcpClient::start(options, AcpCallbacks::default())
+    .map_err(|_| unavailable())
 }
 
 pub(super) async fn codex_cache() -> Result<BTreeMap<String, i32>, TransportError> {
@@ -124,8 +113,12 @@ pub(super) async fn codex_cache() -> Result<BTreeMap<String, i32>, TransportErro
 }
 
 pub(super) async fn grok_cache() -> Result<Vec<Value>, TransportError> {
-    let home = dirs::home_dir().ok_or_else(unavailable)?.join(".grok");
-    let cache = read_cache(&home).await?;
+    let Some(home) = dirs::home_dir() else {
+        return Ok(Vec::new());
+    };
+    let Ok(cache) = read_cache(&home.join(".grok")).await else {
+        return Ok(Vec::new());
+    };
     let models = &cache["models"];
     let entries = models
         .as_array()
@@ -134,8 +127,10 @@ pub(super) async fn grok_cache() -> Result<Vec<Value>, TransportError> {
                 .as_array()
                 .filter(|entries| !entries.is_empty())
         })
-        .or_else(|| models["models"].as_array())
-        .ok_or_else(unavailable)?;
+        .or_else(|| models["models"].as_array());
+    let Some(entries) = entries else {
+        return Ok(Vec::new());
+    };
     Ok(entries
         .iter()
         .filter_map(|model| {
