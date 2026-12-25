@@ -676,7 +676,9 @@ async fn a_tool_result_evaluates_after_tool_once_with_pythons_payload() {
         mcp_server: Some("fixture".into()),
         mcp_tool: Some("list_rows".into()),
     };
-    drop(soon("after_tool", live.hooks.after_tool(mcp)).await);
+    // Spawned, because a host's callbacks must be `Send`.
+    let hooks = live.hooks.clone();
+    drop(joined(tokio::spawn(async move { hooks.after_tool(mcp).await })).await);
     drop(soon("after_tool", live.hooks.after_tool(result("Read"))).await);
     let payloads = payloads();
     assert_eq!(
@@ -692,14 +694,17 @@ async fn a_tool_result_evaluates_after_tool_once_with_pythons_payload() {
 async fn compaction_and_permission_events_evaluate_once_with_pythons_payload() {
     let mut chat = Chat::new(Setup::default());
     let live = chat.turn("turn").await;
-    drop(soon("pre_compact", live.hooks.pre_compact("auto")).await);
-    let plan = soon("plan_permission", live.hooks.plan_permission("plan-1")).await;
-    let tool = soon(
-        "tool_permission",
-        live.hooks.tool_permission("tool-3", "Edit"),
-    )
+    // Spawned, because a host's callbacks must be `Send`.
+    let hooks = live.hooks.clone();
+    let answers = joined(tokio::spawn(async move {
+        drop(hooks.pre_compact("auto").await);
+        (
+            hooks.plan_permission("plan-1").await,
+            hooks.tool_permission("tool-3", "Edit").await,
+        )
+    }))
     .await;
-    assert_eq!((plan, tool), (Ok(()), Ok(())));
+    assert_eq!(answers, (Ok(()), Ok(())));
     let payloads = payloads();
     for (event, name) in [
         (LifecycleEvent::PreCompact, "pre_compact"),
@@ -845,6 +850,111 @@ async fn a_write_or_mcp_call_whose_input_is_not_an_object_is_refused() {
         judge(&live.hooks, call("WebFetch", json!("raw text"))).await,
         "allow"
     );
+}
+
+/// Stricter than Python, which skips a target it cannot read.
+#[tokio::test]
+async fn a_write_whose_targets_cannot_all_be_read_is_refused() {
+    let mut chat = Chat::new(Setup {
+        mode: ChatMode::Bypass,
+        ..Setup::default()
+    });
+    let live = chat.turn("turn").await;
+    for (name, input) in [
+        ("Write", json!({})),
+        ("Write", json!({"file_path": 5})),
+        ("Edit", json!({"file_paths": ["src/a.rs", 5]})),
+        ("Write", json!({"changes": [{"path": "src/a.rs"}, 3]})),
+        ("Write", json!({"changes": {"path": "src/a.rs"}})),
+        ("Write", json!({"changes": []})),
+        (
+            "Write",
+            json!({"changes": [{"path": "src/a.rs", "kind": {"type": "update", "move_path": 5}}]}),
+        ),
+    ] {
+        let label = format!("{name} {input}");
+        assert_eq!(
+            judge(&live.hooks, call(name, input.clone())).await,
+            "refuse Item",
+            "{label}"
+        );
+        // The replaced input is what would run.
+        let readable = call(name, json!({"file_path": "src/a.rs"}));
+        assert_eq!(
+            judge(&live.hooks, readable.clone()).await,
+            "allow",
+            "{label}"
+        );
+        chat.port
+            .before_tool(json!({"decision": "modify", "modified_input": input}));
+        assert_eq!(
+            judge(&live.hooks, readable).await,
+            "refuse Item",
+            "replaced {label}"
+        );
+    }
+}
+
+/// Stricter than Python, which does not read `move_path`.
+#[tokio::test]
+async fn the_new_place_of_a_moved_file_is_judged() {
+    let moves = |from: &str, to: Value| {
+        [
+            json!({"path": from, "kind": {"type": "update", "move_path": to}, "diff": ""}),
+            json!({"path": from, "move_path": to, "diff": ""}),
+        ]
+        .map(|change| call("Write", json!({"changes": [change]})))
+    };
+    for (mode, from, inside, refused) in [
+        (
+            ChatMode::Bypass,
+            "src/a.rs",
+            "src/b.rs",
+            "refuse OutsideProject",
+        ),
+        (
+            ChatMode::Plan,
+            ".gobby/plans/a.md",
+            ".gobby/plans/b.md",
+            "refuse PlanMode",
+        ),
+    ] {
+        let mut chat = Chat::new(Setup {
+            provider: "codex",
+            mode,
+            ..Setup::default()
+        });
+        let live = chat.turn("turn").await;
+        let elsewhere = match mode {
+            ChatMode::Plan => "src/a.md".into(),
+            _ => chat.project.outside("new.rs"),
+        };
+        for (to, expected) in [
+            (json!(inside), "allow"),
+            (Value::Null, "allow"),
+            (json!(elsewhere), refused),
+        ] {
+            for call in moves(from, to) {
+                let label = format!("{mode:?} {}", call.input);
+                assert_eq!(judge(&live.hooks, call).await, expected, "{label}");
+            }
+        }
+    }
+}
+
+/// Codex sends a file change with its `changes` beside the item's type.
+#[test]
+fn a_codex_file_change_keeps_its_changes_in_the_input() {
+    let changes = json!([
+        {"path": "src/a.rs", "kind": {"type": "update", "move_path": "src/b.rs"}, "diff": ""},
+        {"path": "src/c.rs", "kind": {"type": "add"}, "diff": ""},
+    ]);
+    let call = codex_item(json!({
+        "type": "fileChange", "id": "1", "changes": changes, "status": "inProgress",
+    }))
+    .expect("a readable file change");
+    assert_eq!(call.name, "Write");
+    assert_eq!(call.input["changes"], changes);
 }
 
 #[test]
@@ -994,6 +1104,24 @@ async fn tool_context_reaches_the_next_prompt_once() {
         let last = chat.turn("last").await;
         assert_eq!(last.injected, None, "reserved: {reserved}");
     }
+}
+
+#[tokio::test]
+async fn a_delivery_report_settles_only_what_its_prompt_carried() {
+    let mut chat = Chat::new(Setup::default());
+    let first = chat.turn("first").await;
+    chat.queue(&first.hooks, "one").await;
+    chat.finish("first", first).await;
+
+    let second = chat.turn("second").await;
+    assert_eq!(second.injected.as_deref(), Some("one"));
+    chat.queue(&second.hooks, "two").await;
+    let settled = soon("prompt_delivered", second.hooks.prompt_delivered()).await;
+    assert_eq!(settled, Ok(()));
+    chat.finish("second", second).await;
+
+    let third = chat.turn("third").await;
+    assert_eq!(third.injected.as_deref(), Some("two"));
 }
 
 #[tokio::test]
@@ -1335,6 +1463,50 @@ async fn an_auto_approve_other_than_true_still_asks() {
     }
 }
 
+#[tokio::test]
+async fn auto_approve_does_not_answer_a_hook_that_asks() {
+    for mode in [ChatMode::Normal, ChatMode::Bypass] {
+        let mut chat = Chat::new(Setup {
+            mode,
+            ..Setup::default()
+        });
+        let live = chat.turn("turn").await;
+        chat.port.before_tool(json!({
+            "decision": "ask", "auto_approve": true, "modified_input": {"url": "replaced"},
+        }));
+        assert_eq!(judge(&live.hooks, fetch()).await, "ask", "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn auto_approve_without_a_replaced_input_still_asks() {
+    let mut chat = Chat::new(Setup::default());
+    let live = chat.turn("turn").await;
+    chat.port
+        .before_tool(json!({"decision": "allow", "auto_approve": true}));
+    assert_eq!(judge(&live.hooks, fetch()).await, "ask");
+}
+
+#[tokio::test]
+async fn auto_approve_does_not_pass_the_plan_guards() {
+    let mut chat = Chat::new(Setup {
+        mode: ChatMode::Plan,
+        ..Setup::default()
+    });
+    let live = chat.turn("turn").await;
+    let write_row = call(
+        "mcp__gobby__call_tool",
+        json!({"server_name": "fixture", "tool_name": "create_row"}),
+    );
+    for call in [write("src/new.rs"), write_row] {
+        let name = call.name.clone();
+        chat.port.before_tool(json!({
+            "decision": "allow", "auto_approve": true, "modified_input": call.input,
+        }));
+        assert_eq!(judge(&live.hooks, call).await, "refuse PlanMode", "{name}");
+    }
+}
+
 // n. Write guards.
 
 #[tokio::test]
@@ -1410,7 +1582,8 @@ async fn a_cancel_while_asking_refuses_the_confirmed_call() {
     let mut chat = Chat::new(Setup::default());
     let live = chat.turn("turn").await;
     let kept = ask(&live.hooks, fetch()).await;
-    let confirmed = soon("confirm", kept.confirm()).await;
+    // Spawned, because a host's callbacks must be `Send`.
+    let confirmed = joined(tokio::spawn(kept.confirm())).await;
     assert_eq!(
         confirmed,
         Ok(ToolInput::Unchanged(json!({"url": "fixture"})))
@@ -1449,6 +1622,7 @@ async fn an_unchanged_repeat_is_not_evaluated_again() {
     });
     let live = chat.turn("turn").await;
     let same = |command: &str| call_with_id("tool-1", "Bash", json!({"command": command}));
+    let placeholder = |id: &str| call_with_id(id, "Bash", json!({"command": "ls a"}));
     for (call, evaluations) in [
         (same("ls a"), 1),
         (same("ls a"), 1),
@@ -1463,6 +1637,11 @@ async fn an_unchanged_repeat_is_not_evaluated_again() {
         ),
         (bash("ls a"), 5),
         (bash("ls a"), 6),
+        // Python's placeholder and an empty id name no call either.
+        (placeholder("unknown"), 7),
+        (placeholder("unknown"), 8),
+        (placeholder(""), 9),
+        (placeholder(""), 10),
     ] {
         assert_eq!(judge(&live.hooks, call).await, "allow", "{evaluations}");
         assert_eq!(chat.evaluations(), evaluations);
@@ -1473,7 +1652,72 @@ async fn an_unchanged_repeat_is_not_evaluated_again() {
     for _ in 0..2 {
         assert_eq!(judge(&live.hooks, same("ls c")).await, "refuse Hook");
     }
-    assert_eq!(chat.evaluations(), 7);
+    assert_eq!(chat.evaluations(), 11);
+}
+
+#[tokio::test]
+async fn a_repeat_gets_the_whole_stored_answer() {
+    let mut chat = Chat::new(Setup {
+        mode: ChatMode::Bypass,
+        ..Setup::default()
+    });
+    let live = chat.turn("turn").await;
+    let same = |id: &str| call_with_id(id, "WebFetch", json!({"url": "fixture"}));
+    let replaced = json!({"url": "replaced"});
+
+    chat.port
+        .before_tool(json!({"decision": "modify", "modified_input": replaced}));
+    for _ in 0..2 {
+        let answer = gate(&live.hooks, same("tool-1")).await;
+        assert!(
+            matches!(&answer.gate, ToolGate::Allow(ToolInput::Replaced(input)) if *input == replaced),
+            "{}",
+            kind(&answer.gate)
+        );
+    }
+    assert_eq!(chat.evaluations(), 1);
+
+    chat.port.before_tool(json!({"decision": "ask"}));
+    for _ in 0..2 {
+        assert_eq!(judge(&live.hooks, same("tool-2")).await, "ask");
+    }
+    assert_eq!(chat.evaluations(), 2);
+
+    // The context belongs to the first call only.
+    chat.port
+        .before_tool(json!({"decision": "allow", "context": "tool context"}));
+    for expected in [Some("tool context"), None] {
+        let answer = gate(&live.hooks, same("tool-3")).await;
+        assert_eq!(kind(&answer.gate), "allow");
+        assert_eq!(answer.context.take().as_deref(), expected);
+    }
+    assert_eq!(chat.evaluations(), 3);
+}
+
+#[tokio::test]
+async fn two_equal_calls_at_once_share_a_replaced_input() {
+    let mut chat = Chat::new(Setup {
+        mode: ChatMode::Bypass,
+        ..Setup::default()
+    });
+    let live = chat.turn("turn").await;
+    let same = || call_with_id("tool-1", "WebFetch", json!({"url": "fixture"}));
+    let replaced = json!({"url": "replaced"});
+    chat.port
+        .before_tool(json!({"decision": "modify", "modified_input": replaced}));
+    let hold = chat.port.hold(LifecycleEvent::BeforeTool);
+    let first = start_call(&live.hooks, same()).await;
+    hold.entered().await;
+    let second = start_call(&live.hooks, same()).await;
+    hold.release.notify_one();
+    for answer in [joined(first).await, joined(second).await] {
+        assert!(
+            matches!(&answer.gate, ToolGate::Allow(ToolInput::Replaced(input)) if *input == replaced),
+            "{}",
+            kind(&answer.gate)
+        );
+    }
+    assert_eq!(chat.evaluations(), 1);
 }
 
 #[tokio::test]
@@ -1559,6 +1803,7 @@ async fn a_cleared_conversation_drops_queued_context() {
         ("clear_chat", SESSION),
         ("delete_chat", SESSION),
         ("reset", SESSION),
+        ("set_provider", SESSION),
         ("clear_chat", OTHER_SESSION),
         ("reset", OTHER_SESSION),
     ] {
@@ -1578,6 +1823,12 @@ async fn a_cleared_conversation_drops_queued_context() {
                     .reset_caller_conversation(&Caller::BreakGlass, CONVERSATION)
                     .await;
                 assert_eq!(reset, Ok(true));
+            }
+            "set_provider" => {
+                chat.dispatch(json!({
+                    "type": end, "conversation_id": CONVERSATION, "provider": "codex",
+                }))
+                .await;
             }
             kind => {
                 chat.dispatch(json!({"type": kind, "conversation_id": CONVERSATION}))
@@ -1991,6 +2242,48 @@ async fn a_switch_to_plan_while_the_hook_runs_refuses_the_write() {
     chat.set_mode("plan").await;
     hold.release.notify_one();
     assert_eq!(kind(&joined(running).await.gate), "refuse PlanMode");
+}
+
+/// A stored answer belongs to the mode its event carried, not the mode read after the hook.
+#[tokio::test]
+async fn an_answer_that_outlives_its_mode_is_not_reused() {
+    let mut chat = Chat::new(Setup {
+        mode: ChatMode::Bypass,
+        ..Setup::default()
+    });
+    let live = chat.turn("turn").await;
+    let same = || call_with_id("tool-1", "Read", json!({"file_path": "a"}));
+    let hold = chat.port.hold(LifecycleEvent::BeforeTool);
+    let running = start_call(&live.hooks, same()).await;
+    hold.entered().await;
+    chat.set_mode("plan").await;
+    hold.release.notify_one();
+    drop(joined(running).await);
+    let before = chat.evaluations();
+    chat.port
+        .before_tool(json!({"decision": "block", "reason": HOOK_REASON}));
+    assert_eq!(judge(&live.hooks, same()).await, "refuse Hook");
+    assert_eq!(chat.evaluations(), before + 1);
+}
+
+#[tokio::test]
+async fn an_equal_call_after_a_mode_switch_does_not_share_the_running_evaluation() {
+    let mut chat = Chat::new(Setup {
+        mode: ChatMode::Bypass,
+        ..Setup::default()
+    });
+    let live = chat.turn("turn").await;
+    let same = || call_with_id("tool-1", "Read", json!({"file_path": "a"}));
+    let hold = chat.port.hold(LifecycleEvent::BeforeTool);
+    let first = start_call(&live.hooks, same()).await;
+    hold.entered().await;
+    chat.set_mode("plan").await;
+    chat.port
+        .before_tool(json!({"decision": "block", "reason": HOOK_REASON}));
+    let second = start_call(&live.hooks, same()).await;
+    hold.release.notify_one();
+    drop(joined(first).await);
+    assert_eq!(kind(&joined(second).await.gate), "refuse Hook");
 }
 
 #[tokio::test]
