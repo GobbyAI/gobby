@@ -110,6 +110,9 @@ impl HoldOpen for HoldOpenLane {
                 Err(error) if error.is::<HoldAuthorityUnavailable>() => Some(json!({
                     "decision": "deny", "reason": HoldAuthorityUnavailable.to_string()
                 })),
+                Err(error) if error.is::<ProjectMetadataUnavailable>() => Some(json!({
+                    "decision": "deny", "reason": ProjectMetadataUnavailable.to_string()
+                })),
                 other => other?,
             };
             held.map(|answer| live_interaction_response(&input, answer))
@@ -159,6 +162,18 @@ fn live_interaction_response(
     Ok(merged)
 }
 
+/// The project's metadata was refused, so no rule may approve the tool.
+#[derive(Debug)]
+struct ProjectMetadataUnavailable;
+
+impl std::fmt::Display for ProjectMetadataUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("project_metadata_unavailable")
+    }
+}
+
+impl std::error::Error for ProjectMetadataUnavailable {}
+
 /// The services of one held session.
 struct SessionHost<'a> {
     lane: &'a HoldOpenLane,
@@ -191,7 +206,10 @@ impl SessionHost<'_> {
         })
         .await
         .context("the project approval rules reader stopped")?
-        .map_err(|error| anyhow!("project metadata: {error:?}"))
+        .map_err(|refusal| {
+            tracing::warn!(?refusal, "project metadata refused for an approval check");
+            ProjectMetadataUnavailable.into()
+        })
     }
 
     async fn checkout_root(&self) -> Option<PathBuf> {
