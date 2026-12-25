@@ -343,6 +343,16 @@ async fn agent_reply_loss_reconciles_before_the_next_firing() -> Result<()> {
 
 #[tokio::test]
 async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()> {
+    bound_pipeline_timeout(false).await
+}
+
+/// The run's row stays locked for longer than one write may wait.
+#[tokio::test]
+async fn bound_pipeline_timeout_outlasts_a_held_run() -> Result<()> {
+    bound_pipeline_timeout(true).await
+}
+
+async fn bound_pipeline_timeout(held: bool) -> Result<()> {
     let Some(fixture) = cron_fixture::TestDb::open().await? else {
         return Ok(());
     };
@@ -417,6 +427,18 @@ async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()>
     )
     .await?;
     let failure = request(&mut peer, "cron.pipeline_failure").await?;
+    if held {
+        let holder = fixture.connect().await?;
+        holder
+            .batch_execute(&format!(
+                "BEGIN; SELECT 1 FROM cron_runs WHERE id = '{run}' FOR UPDATE"
+            ))
+            .await?;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3_500)).await;
+            holder.batch_execute("ROLLBACK").await
+        });
+    }
     assert_eq!(
         failure["body"]["params"],
         json!({
