@@ -402,3 +402,17 @@ async fn stop_recovery(drain: Option<Arc<HubInboxDrain>>) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod processor_tests;
+
+// Tests-first seam. The existing serve path leaves the worker in charge.
+#[cfg(all(test, unix))]
+async fn install_processor(
+    _served: &mut ServedDoor,
+    _parts: &mut ContextParts,
+    _backend: RouteBackend,
+    _requested: bool,
+) -> Result<(), &'static str> {
+    Ok(())
+}
