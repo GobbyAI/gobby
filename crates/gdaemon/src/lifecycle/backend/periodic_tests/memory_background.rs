@@ -244,7 +244,8 @@ async fn native_graph_queue_completes_a_pending_memory_only_after_repair() -> an
             }))?,
         },
         "memory-background-fixture",
-    )?;
+    )
+    .expect("fixture AI configuration is valid");
     let (_config, ai_config) = watch::channel(Some(Arc::new(snapshot)));
     let host = Arc::new(EmptyGraphExtraction::default());
     let ai = AiState::new(ai_config, host.clone(), host.clone());
