@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gobby_core::child::{
@@ -23,6 +24,33 @@ const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const REAP_GRACE: Duration = Duration::from_secs(2);
 pub(super) const CLEANUP_BUDGET: Duration = TERMINATION_GRACE.saturating_add(REAP_GRACE);
 const JSON_INSTRUCTION: &str = "Respond with a single valid JSON object. Do not include markdown.";
+
+/// Tracks whether preparation made it to the launch boundary before the model cutoff.
+pub(super) struct LaunchWindow {
+    cutoff: tokio::time::Instant,
+    started: AtomicBool,
+}
+
+impl LaunchWindow {
+    pub(super) fn new(cutoff: tokio::time::Instant) -> Self {
+        Self {
+            cutoff,
+            started: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn started(&self) -> bool {
+        self.started.load(Ordering::Relaxed)
+    }
+
+    fn start(&self) -> bool {
+        if tokio::time::Instant::now() >= self.cutoff {
+            return false;
+        }
+        self.started.store(true, Ordering::Relaxed);
+        true
+    }
+}
 
 pub(super) fn json_request(request: &TextGenerationRequest) -> TextGenerationRequest {
     let system_prompt = match request.system_prompt.as_deref() {
@@ -62,7 +90,7 @@ pub(super) async fn generate(
     provider: &str,
     request: &TextGenerationRequest,
     selection: (Option<&str>, Option<&str>),
-    timeout_seconds: f64,
+    (timeout_seconds, window): (f64, Option<&LaunchWindow>),
     signal: watch::Receiver<bool>,
     endpoint: Option<Endpoint>,
 ) -> Result<TextResult, GenerationError> {
@@ -74,6 +102,7 @@ pub(super) async fn generate(
     let limit = budget(timeout_seconds)
         .and_then(|duration| Instant::now().checked_add(duration))
         .ok_or_else(|| GenerationError::Failed("Invalid CLI generation timeout".into()))?;
+    let limit = window.map_or(limit, |window| limit.min(window.cutoff.into_std()));
     if provider == "claude" {
         return retry(
             || async {
@@ -92,7 +121,7 @@ pub(super) async fn generate(
                     provider,
                     request,
                     selection,
-                    (timeout_seconds, limit),
+                    (timeout_seconds, limit, window),
                     signal.clone(),
                     None,
                 )
@@ -119,7 +148,7 @@ pub(super) async fn generate(
         provider,
         request,
         selection,
-        (timeout_seconds, limit),
+        (timeout_seconds, limit, window),
         signal,
         endpoint,
     )
@@ -132,7 +161,7 @@ async fn generate_once(
     provider: &str,
     request: &TextGenerationRequest,
     selection: (Option<&str>, Option<&str>),
-    (timeout_seconds, limit): (f64, Instant),
+    (timeout_seconds, limit, window): (f64, Instant, Option<&LaunchWindow>),
     signal: watch::Receiver<bool>,
     endpoint: Option<Endpoint>,
 ) -> Result<TextResult, AttemptFailure> {
@@ -189,8 +218,8 @@ async fn generate_once(
             stderr: Capture::Uncapped,
             leader_exit: LeaderExit::AwaitEof,
         };
-        // A cancel that arrived during preparation launches no child.
-        if *signal.borrow() {
+        // Preparation may complete in the same poll that reaches the cutoff.
+        if *signal.borrow() || window.is_some_and(|window| !window.start()) {
             return Err(cancellation_error().into());
         }
         let cancel = CancelSignal::new();

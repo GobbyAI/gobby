@@ -313,7 +313,7 @@ async fn stop_confirmation_cleans_up_a_slow_cli_before_returning() -> anyhow::Re
     let pid_file = dir.path().join("started.pid");
     std::fs::write(
         &executable,
-        "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"${0%/*}/started.pid\"\nexec /bin/sleep 30\n",
+        "#!/bin/sh\ntrap '' TERM\nprintf '%s\\n' \"$$\" > \"${0%/*}/started.pid\"\nexec /bin/sleep 30\n",
     )?;
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
     let generation = generation(&Arc::new(StopTransport {
@@ -363,7 +363,10 @@ async fn stop_confirmation_cleans_up_a_slow_cli_before_returning() -> anyhow::Re
         reads.confirm_found_work_shirk(MESSAGE, INSTRUCTION).await,
         Read::Unavailable
     );
-    assert!(Instant::now() < deadline + Duration::from_secs(1));
+    assert!(
+        Instant::now() < deadline,
+        "cleanup must finish before the hook cutoff"
+    );
     let pid: u32 = std::fs::read_to_string(pid_file)
         .expect("slow synthetic provider must launch before confirmation times out")
         .trim()
@@ -373,7 +376,7 @@ async fn stop_confirmation_cleans_up_a_slow_cli_before_returning() -> anyhow::Re
         .output()?;
     assert!(
         live.stdout.is_empty(),
-        "slow synthetic provider still exists"
+        "TERM-resistant synthetic provider still exists"
     );
     Ok(())
 }

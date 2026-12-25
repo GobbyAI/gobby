@@ -17,7 +17,7 @@ use crate::AiState;
 use crate::config::{AiConfigSnapshot, SecretSource};
 use crate::host::{AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError};
 
-struct UnusedIo;
+struct FixtureIo(Option<PathBuf>);
 
 #[tokio::test(start_paused = true)]
 async fn hard_deadline_reserves_cleanup_after_the_model_budget_when_time_allows() {
@@ -36,7 +36,46 @@ async fn hard_deadline_reserves_cleanup_after_the_model_budget_when_time_allows(
     assert_eq!(near.finish - now, Duration::from_secs(5));
 }
 
-impl AiHost for UnusedIo {
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn cli_preparation_at_the_model_cutoff_cannot_launch() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let program = dir.path().join("agy");
+    std::fs::write(&program, "#!/bin/sh\ntouch \"${0%/*}/launched\"\n")?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    let (_, config) = watch::channel(Some(snapshot(1, 1)));
+    let state = AiState::new(
+        config,
+        Arc::new(FixtureIo(None)),
+        Arc::new(FixtureIo(Some(program))),
+    );
+    let (_cancel, signal) = watch::channel(false);
+    let cutoff = tokio::time::Instant::now();
+    let window = super::cli_runner::LaunchWindow::new(cutoff);
+
+    let result = super::cli_runner::generate(
+        &state,
+        "agy",
+        &super::TextGenerationRequest::default(),
+        (Some("gemini-3.7-flash"), None),
+        (8.0, Some(&window)),
+        signal,
+        None,
+    )
+    .await;
+
+    assert_eq!(tokio::time::Instant::now(), cutoff);
+    assert!(
+        matches!(result, Err(error) if error.to_string() == super::cancellation_error().to_string())
+    );
+    assert!(!window.started());
+    assert!(!dir.path().join("launched").exists());
+    Ok(())
+}
+
+impl AiHost for FixtureIo {
     fn send(&self, _: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
         panic!("cold admission does not send HTTP requests")
     }
@@ -46,7 +85,7 @@ impl AiHost for UnusedIo {
     }
 
     fn which(&self, _: &str) -> Option<PathBuf> {
-        None
+        self.0.clone()
     }
 
     fn jitter(&self, low: f64, _: f64) -> f64 {
@@ -54,7 +93,7 @@ impl AiHost for UnusedIo {
     }
 }
 
-impl SecretSource for UnusedIo {
+impl SecretSource for FixtureIo {
     fn open_sealed<'a>(
         &'a self,
         _: &'a str,
@@ -88,7 +127,7 @@ fn snapshot(revision: i64, limit: u64) -> Arc<AiConfigSnapshot> {
 #[tokio::test]
 async fn spawn_cold_limit_follows_config_published_after_service_creation() {
     let (publish, config) = watch::channel(None);
-    let state = AiState::new(config, Arc::new(UnusedIo), Arc::new(UnusedIo));
+    let state = AiState::new(config, Arc::new(FixtureIo(None)), Arc::new(FixtureIo(None)));
     let service = TextGenerationService::new(state);
 
     publish.send_replace(Some(snapshot(1, 1)));
@@ -110,7 +149,7 @@ async fn spawn_cold_limit_follows_config_published_after_service_creation() {
 #[tokio::test]
 async fn spawn_cold_limit_is_shared_across_services_on_the_same_state() {
     let (_publish, config) = watch::channel(Some(snapshot(1, 1)));
-    let state = AiState::new(config, Arc::new(UnusedIo), Arc::new(UnusedIo));
+    let state = AiState::new(config, Arc::new(FixtureIo(None)), Arc::new(FixtureIo(None)));
     let general = TextGenerationService::new(Arc::clone(&state));
     let router = TextGenerationService::new(state);
     let holder = general.acquire_spawn_cold().await;
@@ -147,7 +186,7 @@ impl Wake for AdmissionWake {
 #[tokio::test]
 async fn spawn_cold_limit_updates_admission_while_slots_are_held() {
     let (publish, config) = watch::channel(Some(snapshot(1, 1)));
-    let state = AiState::new(config, Arc::new(UnusedIo), Arc::new(UnusedIo));
+    let state = AiState::new(config, Arc::new(FixtureIo(None)), Arc::new(FixtureIo(None)));
     let service = TextGenerationService::new(state);
     let first = service.acquire_spawn_cold().await;
 

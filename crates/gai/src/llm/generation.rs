@@ -545,7 +545,7 @@ impl TextGenerationService {
             Adapter::ChatEndpoint(_) => deadlines.http_work,
             Adapter::Cli | Adapter::CodexEndpoint(_) => deadlines.cli_work,
         });
-        let mut seconds = if cold {
+        let seconds = if cold {
             request
                 .cli_candidate_timeout_seconds
                 .unwrap_or(budgets.cli_candidate_timeout_seconds)
@@ -563,15 +563,17 @@ impl TextGenerationService {
         } else {
             None
         };
-        if let Some(cutoff) = cutoff {
-            let work = cutoff.saturating_duration_since(Instant::now());
-            if work.is_zero() {
-                return Err(admission_timeout());
-            }
-            if budget(seconds).is_none_or(|limit| work < limit) {
-                seconds = work.as_secs_f64();
-            }
+        let now = Instant::now();
+        if cutoff.is_some_and(|cutoff| now >= cutoff) {
+            return Err(admission_timeout());
         }
+        let limit = budget(seconds).and_then(|duration| now.checked_add(duration));
+        let limit = cutoff
+            .map(|cutoff| limit.map_or(cutoff, |limit| limit.min(cutoff)))
+            .or(limit);
+        let window = cutoff
+            .filter(|_| !matches!(&adapter, Adapter::ChatEndpoint(_)))
+            .map(cli_runner::LaunchWindow::new);
         let (cancel, candidate_signal) = watch::channel(false);
         let call = async {
             match adapter {
@@ -583,7 +585,7 @@ impl TextGenerationService {
                         attempt.model.as_deref(),
                         attempt.reasoning_effort.as_deref(),
                     ),
-                    budgets.timeout_seconds,
+                    (budgets.timeout_seconds, window.as_ref()),
                     candidate_signal,
                     None,
                 )
@@ -597,7 +599,7 @@ impl TextGenerationService {
                         attempt.model.as_deref(),
                         attempt.reasoning_effort.as_deref(),
                     ),
-                    budgets.timeout_seconds,
+                    (budgets.timeout_seconds, window.as_ref()),
                     candidate_signal,
                     Some(endpoint),
                 )
@@ -610,23 +612,31 @@ impl TextGenerationService {
             }
         };
         tokio::pin!(call);
-        let timeout = async {
-            match budget(seconds) {
-                Some(limit) => tokio::time::sleep(limit).await,
-                None => std::future::pending::<()>().await,
+        let timed_out = || {
+            if window.as_ref().is_some_and(|window| !window.started()) {
+                return admission_timeout();
             }
+            candidate_timeout(limit.map_or(seconds, |limit| (limit - now).as_secs_f64()))
         };
         tokio::select! {
-            result = &mut call => result,
+            biased;
+            result = &mut call => {
+                let observed = Instant::now();
+                if cutoff.is_some_and(|cutoff| observed > cutoff
+                    || (observed == cutoff && result.is_err())) {
+                    return Err(timed_out());
+                }
+                result
+            }
             _ = cancellation_requested(signal) => {
                 cancel.send_replace(true);
                 let _ = call.await;
                 Err(cancellation_error().into())
             }
-            _ = timeout => {
+            _ = sleep_until(limit) => {
                 cancel.send_replace(true);
                 let _ = call.await;
-                Err(candidate_timeout(seconds))
+                Err(timed_out())
             }
         }
     }
