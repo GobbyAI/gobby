@@ -216,6 +216,16 @@ impl HookExecution {
                 proven: false,
             }
         } else {
+            let agent = verified_agent.as_ref();
+            let moved = run_session::admit(&pool, &rows, &caller, agent, &envelope).await?;
+            // Only Claude's compact start is held, under its conversation.
+            if let Some(moved) = moved
+                && kind == AdapterKind::ClaudeCode
+                && let Some(door) = self.door()
+            {
+                door.manager
+                    .carry_compaction(&moved.from, &moved.to, moved.project);
+            }
             *proven = claim(&pool, &rows, &caller, &mut envelope).await?;
             attributed_session(
                 &pool,
