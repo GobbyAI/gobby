@@ -634,6 +634,46 @@ fn production_hook_corpus_clean_delivery_cannot_prove_a_fault() -> Result<()> {
 }
 
 #[test]
+fn production_hook_corpus_session_manager_effect_order() -> Result<()> {
+    let row = corpus()?
+        .into_iter()
+        .find(|row| row["id"] == "failing-session-manager")
+        .context("recorded session read failures")?;
+    let calls = row["expect"]["collaborator_calls"]
+        .as_array()
+        .context("ordered collaborator calls")?;
+    let mut order = Vec::new();
+    for call in calls {
+        match call["method"].as_str() {
+            Some("get") if call["collaborator"] == "session_manager" => {
+                assert_eq!(call["outcome"], "failed");
+                order.push("get");
+            }
+            Some("record_tool_start") => {
+                assert_eq!(call["outcome"], "ok");
+                order.push("start");
+            }
+            Some("broadcast_event") => {
+                assert_eq!(call["outcome"], "ok");
+                order.push("broadcast");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(order, ["get", "get", "start", "broadcast"]);
+    with_hook_database(async |pool| {
+        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        assert_eq!(setups, 2);
+        assert!(verdict.starts_with("unmeasured | "), "{verdict}");
+        assert!(
+            verdict.contains("committed tool start before broadcast"),
+            "{verdict}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn production_hook_corpus_ordinary_matrix() -> Result<()> {
     assert_eq!(run_matrix(CaseKind::Ordinary)?, (43, 82));
     Ok(())
