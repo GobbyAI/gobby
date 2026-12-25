@@ -8,7 +8,9 @@ use gobby_terminals::host::EpochSnapshot;
 use gobby_terminals::reconcile::{Observation, match_reconciled_inventory};
 use gobby_terminals::repository::{self, session_binding};
 use serde_json::json;
+use std::sync::Arc;
 
+use super::composer_feed::{control_event, follow_fixture};
 use super::{
     ComposerState, EPOCH, Interrupt, LOCAL, PROJECT, Rig, delivered, id, load_ledger, skipped,
     wake_typed,
@@ -79,8 +81,6 @@ async fn restart_then_same_epoch_handover_preserves_confirmed_empty() -> Result<
         ComposerRead::Empty
     );
 
-    // Stock wake wiring has no ACK receiver. Use its existing event/ledger seam without
-    // manually granting the subscription that the production reader must provide.
     let rig = Rig::published(restart(&saved)?).await?;
     rig.publish()?;
     rig.hub
@@ -90,7 +90,15 @@ async fn restart_then_same_epoch_handover_preserves_confirmed_empty() -> Result<
         .terminal(terminal, LOCAL, PROJECT, "live", Some(session))
         .await?;
     rig.hub.message(session, None).await?;
-    replay(&mut *rig.pane.ledger.lock().await);
+    let _feed = follow_fixture(
+        Arc::clone(&rig.pane.ledger),
+        json!({"epoch": EPOCH, "seq": ACK, "gap": false, "composer_floor": FLOOR}),
+        Some(SAVED),
+        ((SAVED + 1)..=ACK)
+            .map(|seq| control_event(EPOCH, seq, &key))
+            .collect(),
+    )
+    .await?;
 
     let activity = {
         let mut locked = rig
@@ -181,7 +189,22 @@ async fn surviving_pane_keeps_binding_across_restart_handover() -> Result<()> {
             "commit_state": "committed",
         })],
     };
+    *rig.pane.ledger.lock().await = saved_ledger(&terminal.to_string());
+    let mut _feed = None;
     for seq in [SAVED, ACK] {
+        if seq == ACK {
+            _feed = Some(
+                follow_fixture(
+                    Arc::clone(&rig.pane.ledger),
+                    json!({"epoch": EPOCH, "seq": ACK, "gap": false, "composer_floor": FLOOR}),
+                    Some(SAVED),
+                    ((SAVED + 1)..=ACK)
+                        .map(|seq| control_event(EPOCH, seq, &terminal.to_string()))
+                        .collect(),
+                )
+                .await?,
+            );
+        }
         inventory.seq = seq;
         let rows = rig
             .hub
