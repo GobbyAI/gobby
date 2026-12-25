@@ -11,7 +11,9 @@ use chrono::DateTime;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_daemon::front_door::hook_execution::HookExecution;
-use gobby_daemon::front_door::hook_execution::lanes::{CompactionDelivery, CompactionPart};
+use gobby_daemon::front_door::hook_execution::lanes::{
+    CompactionDelivery, CompactionPart, WorkerHandoff,
+};
 use gobby_daemon::hook_handlers::compaction::{
     CompactionAttention, CompactionEffect, CompactionPorts, CompactionSummaries, CompactionTarget,
 };
@@ -25,7 +27,7 @@ use super::compaction_ports::{Calls, Doubles};
 use super::*;
 use crate::hook_execution::{
     Built, Delivery, EXTERNAL, Logs, NODE, PROJECT, Parts, Recorder, Reply, SESSION, allow,
-    binding, codex_port, deny, hub_tool_call, run as run_door,
+    binding, codex_port, deny, hub_tool_call, run as run_door, session_text,
 };
 
 /// Each CLI that sends a PreCompact, its hook name, and the trigger its own manual compact
@@ -43,6 +45,9 @@ const MODEL: &str = "synthetic-model";
 const WINDOW: i32 = 200_000;
 const USED: i32 = 190_000;
 
+/// Stored usage: confidence, tokens, window and model.
+type Usage = (String, Option<i32>, Option<i32>, Option<String>);
+
 /// The production lanes behind the door, with only the turn composer and the worker handoff
 /// replaced, over one session of `source`.
 struct Door {
@@ -57,6 +62,15 @@ impl Door {
     }
 
     fn replying(source: &str, reply: Reply, stop: Option<StopControl>) -> Result<Self> {
+        Self::adjusted(source, reply, |parts, _, _| parts.stop = stop)
+    }
+
+    /// The door over `parts` as `adjust` leaves them.
+    fn adjusted(
+        source: &str,
+        reply: Reply,
+        adjust: impl FnOnce(&mut Parts, &Hub, &Arc<Calls>),
+    ) -> Result<Self> {
         let hub = Hub::new(Some(HUB))?;
         hub.session(SESSION, EXTERNAL, HUB, source, PROJECT)?;
         connect_readwrite_without_grant(hub.database.url())?.execute(
@@ -67,15 +81,13 @@ impl Door {
         )?;
         let calls = Arc::new(Calls::default());
         let built: Built = Arc::default();
-        let door = binding(
-            &hub,
-            Parts {
-                codex: Some(codex_port(&built)),
-                lanes: Some(Arc::new(Doubles(Arc::clone(&calls)))),
-                stop,
-                ..Parts::with(&Recorder::new(reply))
-            },
-        );
+        let mut parts = Parts {
+            codex: Some(codex_port(&built)),
+            lanes: Some(Arc::new(Doubles(Arc::clone(&calls)))),
+            ..Parts::with(&Recorder::new(reply))
+        };
+        adjust(&mut parts, &hub, &calls);
+        let door = binding(&hub, parts);
         Ok(Self { hub, door, calls })
     }
 
@@ -108,8 +120,7 @@ impl Door {
         ))
     }
 
-    /// The stored usage's confidence, tokens, window and model.
-    fn usage(&self) -> Result<(String, Option<i32>, Option<i32>, Option<String>)> {
+    fn usage(&self) -> Result<Usage> {
         let row = connect_readwrite_without_grant(self.hub.database.url())?.query_one(
             "SELECT context_usage_confidence, context_used_tokens, context_window, model
                FROM sessions WHERE id = $1::text::uuid",
@@ -145,7 +156,7 @@ fn compact_input(hub: &Hub, hook: &str, trigger: &str) -> Value {
 }
 
 /// The usage a compaction leaves: no figure, with the window and model kept.
-fn cleared() -> (String, Option<i32>, Option<i32>, Option<String>) {
+fn cleared() -> Usage {
     (
         "unknown".to_owned(),
         None,
@@ -155,7 +166,7 @@ fn cleared() -> (String, Option<i32>, Option<i32>, Option<String>) {
 }
 
 /// The usage every row starts with.
-fn reported() -> (String, Option<i32>, Option<i32>, Option<String>) {
+fn reported() -> Usage {
     (
         "reported".to_owned(),
         Some(USED),
@@ -322,6 +333,137 @@ fn a_nodes_compact_writes_nothing_to_a_hub_session() -> Result<()> {
         assert_eq!((door.usage()?, door.boundaries()), (reported(), 0));
         assert_eq!(door.variables()?.get(STAMP), None);
     }
+    Ok(())
+}
+
+/// Security control H1, passes on RED: a hub-local hook that names another machine's session
+/// writes nothing to it, whether the door refuses the delivery or answers it.
+#[test]
+fn a_hub_compact_writes_nothing_to_a_nodes_session() -> Result<()> {
+    let door = Door::new("codex")?;
+    connect_readwrite_without_grant(door.hub.database.url())?.execute(
+        "UPDATE sessions SET machine_id = $2::text::uuid WHERE id = $1::text::uuid",
+        &[&SESSION, &NODE],
+    )?;
+    let before = session_text(&door.hub, SESSION)?;
+    for hook in ["PreCompact", "PostCompact"] {
+        let input = compact_input(&door.hub, hook, "manual");
+        let delivery = Delivery::claude(hook, EpochScope::Local, input)
+            .source("codex")
+            .header(SESSION);
+        let _ = run_door(&door.door, &delivery)?;
+        assert_eq!(session_text(&door.hub, SESSION)?, before, "{hook}");
+        assert_eq!(door.variables()?, json!({}), "{hook}");
+        assert_eq!(
+            (door.seat()?, door.boundaries()),
+            (("interrupted".to_owned(), 0, 0), 0),
+            "{hook}"
+        );
+    }
+    Ok(())
+}
+
+/// Security control H2, passes on RED: another session row owns this seat's live terminal, and no
+/// proof says the two are one seat, so a manual compact moves neither row.
+#[test]
+fn a_compact_without_a_proof_moves_no_seat_whose_terminal_another_row_owns() -> Result<()> {
+    const OTHER: &str = "44444444-2222-4333-8444-555555555555";
+    const TERMINAL: &str = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+    for (source, hook, trigger) in PRE {
+        let door = Door::new(source)?;
+        door.hub
+            .session(OTHER, "external-other", HUB, source, PROJECT)?;
+        let mut admin = connect_readwrite_without_grant(door.hub.database.url())?;
+        admin.execute(
+            "UPDATE sessions SET terminal_context = jsonb_build_object('gobby_terminal_id', $1::text)",
+            &[&TERMINAL],
+        )?;
+        admin.execute(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id,
+                                    session_id, locator, locator_key, host_epoch)
+             VALUES ($1::text::uuid, 'native', 'gobby', 'live', 'fixture', $2::text::uuid,
+                     $3::text::uuid, $4::text::uuid, '{}', 'fixture', 'fixture')",
+            &[&TERMINAL, &HUB, &PROJECT, &OTHER],
+        )?;
+        let mut rows = || -> Result<Vec<(String, Option<String>)>> {
+            Ok(admin
+                .query(
+                    "SELECT s.status, v.variables::text FROM sessions s
+                       LEFT JOIN session_variables v ON v.session_id = s.id ORDER BY s.id",
+                    &[],
+                )?
+                .iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect())
+        };
+        let before = rows()?;
+        assert_eq!(before.len(), 2);
+        door.compact(source, hook, trigger)?;
+        assert_eq!(rows()?, before, "{source}");
+    }
+    Ok(())
+}
+
+/// Delivers a manual Codex compact and returns the seat with its warnings that name `warning`.
+fn compact_with_warnings(door: &Door, warning: &str) -> Result<((String, usize, usize), usize)> {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        door.compact("codex", "PreCompact", "manual")
+    })?;
+    let warned = logs
+        .lines()
+        .iter()
+        .filter(|line| line.contains(warning))
+        .count();
+    Ok((door.seat()?, warned))
+}
+
+/// The attention store is display state, so its failure must not keep the seat from its
+/// continuation. Python stops here instead (_agent.py:682). The store fails as it can in
+/// production: its publishing task dies. RED: the seat stays `interrupted`.
+#[test]
+fn a_failed_attention_write_still_hands_the_seat_off() -> Result<()> {
+    let door = Door::adjusted("codex", allow, |parts, hub, _| {
+        parts.attention = Some(Arc::new(AttentionStore::new(
+            Arc::clone(&hub.pool),
+            || (Utc::now(), Instant::now()),
+            |_frame| panic!("the synthetic attention publisher is down"),
+        )));
+    })?;
+    assert_eq!(
+        compact_with_warnings(&door, "PreCompact could not publish its attention")?,
+        (("awaiting_handoff".to_owned(), 1, 1), 1)
+    );
+    Ok(())
+}
+
+/// The cross-lane doubles without a turn composer: production's runs, over no worker.
+struct HandoffOnly(Arc<Calls>);
+
+impl LaneOverrides for HandoffOnly {
+    fn worker_handoff(&self) -> Option<Arc<dyn WorkerHandoff>> {
+        Some(Arc::clone(&self.0) as Arc<dyn WorkerHandoff>)
+    }
+}
+
+/// A composer worker that cannot record the submit must not keep the seat from its continuation.
+/// The production composer logs its own failure and answers `Ok`. RED: the seat stays
+/// `interrupted`, with no submit tried.
+#[test]
+fn a_failed_submit_still_hands_the_seat_off() -> Result<()> {
+    let door = Door::adjusted("codex", allow, |parts, _, calls| {
+        parts.lanes = Some(Arc::new(HandoffOnly(Arc::clone(calls))));
+    })?;
+    assert_eq!(
+        compact_with_warnings(&door, "Turn composer op failed")?,
+        (("awaiting_handoff".to_owned(), 0, 1), 1)
+    );
     Ok(())
 }
 

@@ -14,6 +14,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use gobby_agents::attention::AttentionStore;
 use gobby_core::admission::{AgentClaims, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
@@ -562,6 +563,8 @@ struct Parts<D = Recorder> {
     workspaces: Option<WorkspaceRead>,
     /// The stop control the lanes read; `None` keeps one with no stop reserved.
     stop: Option<StopControl>,
+    /// The attention store the lanes write; `None` keeps one that publishes nowhere.
+    attention: Option<Arc<AttentionStore>>,
 }
 
 impl<D> Parts<D> {
@@ -586,6 +589,7 @@ impl<D> Parts<D> {
             activation: false,
             workspaces: None,
             stop: None,
+            attention: None,
         }
     }
 }
@@ -658,10 +662,14 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     if let Some(handles) = handles {
         let status = parts.status.unwrap_or_else(|| Arc::clone(&handles.status));
         let stop = parts.stop.unwrap_or_else(|| handles.stop.clone());
+        let attention = parts
+            .attention
+            .unwrap_or_else(|| Arc::clone(&handles.attention));
         let handles = LaneHandles {
             comms_mirror_read: None,
             status,
             stop,
+            attention,
             config: config.clone(),
             publisher: Arc::new(BroadcastBrokerPublisher::new(parts.broker.clone())),
             broker: parts.broker,
@@ -4758,6 +4766,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         activation: false,
         workspaces: None,
         stop: None,
+        attention: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",
