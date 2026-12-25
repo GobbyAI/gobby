@@ -27,7 +27,18 @@ const TEMPLATE: &str = "synthetic_rule2_template";
 const NULL_TEMPLATE: &str = "synthetic_rule2_null_template";
 const CLAIM: Uuid = Uuid::from_u128(0x2a400000000040008000000000000101);
 const FOREIGN: Uuid = Uuid::from_u128(0x2a400000000040008000000000000102);
-const RESERVED: [&str; 2] = ["_agent_type", "enforce_example"];
+const RESERVED: [&str; 10] = [
+    "_agent_type",
+    "enforce_example",
+    "task_edited_checkout_hashes",
+    "task_edited_checkout_times",
+    "task_live_edit_starts",
+    "task_edited_file_times",
+    "task_edited_file_checkouts_history",
+    "task_edited_file_checkouts_history_started_at",
+    "session_edited_files",
+    "task_edited_files",
+];
 
 async fn seed(
     fixture: &Fixture,
@@ -1064,15 +1075,16 @@ async fn http_variable_create_refuses_reserved_default() -> Result<()> {
 async fn http_variable_update_refuses_reserved_default() -> Result<()> {
     let fixture = Fixture::open().await?;
     let path = file_probe(&fixture)?;
-    let exact = seed(&fixture, RESERVED[0], None, &json!(1), "custom", false).await?;
-    seed(&fixture, RESERVED[1], None, &json!(2), "custom", false).await?;
+    let mut selectors = Vec::new();
+    for name in RESERVED {
+        let id = seed(&fixture, name, None, &json!(1), "custom", false).await?;
+        selectors.push((name.to_owned(), name));
+        selectors.push((id.to_string(), name));
+    }
     seed(&fixture, NAME, None, &json!(3), "custom", false).await?;
     let before = stored(&fixture).await?;
     let mut revisions = fixture.watch_revisions().await?;
-    for (selector, name) in [
-        (exact.to_string(), RESERVED[0]),
-        (RESERVED[1].to_owned(), RESERVED[1]),
-    ] {
+    for (selector, name) in selectors {
         let reply = update_in_isolation(&fixture, &selector, &json!({"value": null})).await?;
         assert_reserved(&reply, name);
         assert_eq!(stored(&fixture).await?, before);
