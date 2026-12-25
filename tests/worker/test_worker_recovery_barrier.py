@@ -12,15 +12,22 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Callable, Coroutine, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal, NotRequired, TypedDict, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from psycopg.types.json import Jsonb
 
 from gobby.hooks.inbox import HookInboxBarrierResult
 from gobby.runner_hook_replay import HookReplayBarrierOutcome, classify_hook_replay_barrier
+from gobby.storage.agents import LocalAgentRunManager
+from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.sessions import SessionManager
+from gobby.utils.machine_id import require_machine_id
 from gobby.worker import recovery
 from gobby.worker.facade import WorkerFacade
 from gobby.worker.gate import phase_scope
@@ -348,6 +355,140 @@ async def test_classification_op_reports_the_queued_set(case: QueuedCase) -> Non
     assert sorted(storage.fence_writes) == sorted(direct_storage.fence_writes)
     if case.no_reread:
         assert Counter(storage.reads) == Counter(direct_storage.reads)
+
+
+class _SharedRun(TypedDict):
+    status: str
+    child_session_id: str
+    metadata: dict[str, object]
+
+
+class _SharedDrain(TypedDict):
+    replayed: int
+    timed_out: bool
+    unresolved_run_ids: list[str]
+    unresolved_session_ids: list[str]
+    residue_hook_count: int
+    live_hook_count: int
+    receipt_count: int
+
+
+class _SharedOutcome(TypedDict):
+    settled: bool
+    session_recovery_safe: bool
+    excluded_session_ids: list[str]
+    queued_run_ids: list[str]
+    queued_session_ids: list[str]
+
+
+class _SharedCase(TypedDict):
+    name: str
+    drain: _SharedDrain
+    expected: _SharedOutcome
+    fences: dict[str, dict[str, object]]
+    lookup_fault: NotRequired[Literal["session", "run"]]
+    python_expected: NotRequired[_SharedOutcome]
+
+
+class _SharedCases(TypedDict):
+    ids: dict[str, str]
+    runs: dict[str, _SharedRun]
+    sessions: dict[str, str | None]
+    cases: list[_SharedCase]
+
+
+_SHARED_CASES = cast(
+    _SharedCases,
+    json.loads(
+        (Path(__file__).parents[1] / "fixtures" / "hook_barrier_classification.json").read_text(
+            encoding="utf-8",
+        )
+    ),
+)
+
+
+def _seed_shared_cases(db: HubDatabase, project_id: str) -> None:
+    ids = _SHARED_CASES["ids"]
+    machine = require_machine_id()
+    with db.transaction() as conn:
+        for alias in _SHARED_CASES["sessions"]:
+            conn.execute(
+                """
+                INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+                VALUES (%s, %s, %s, 'codex', %s)
+                """,
+                (ids[alias], alias, machine, project_id),
+            )
+        for alias, run in _SHARED_CASES["runs"].items():
+            conn.execute(
+                """
+                INSERT INTO agent_runs
+                (id, machine_id, parent_session_id, child_session_id, provider, status, prompt,
+                 resume_metadata_json)
+                VALUES (%s, %s, %s, %s, 'codex', %s, 'fixture', %s)
+                """,
+                (
+                    ids[alias],
+                    machine,
+                    ids["ordinary"],
+                    ids[run["child_session_id"]],
+                    run["status"],
+                    Jsonb(run["metadata"]),
+                ),
+            )
+        for alias, run_alias in _SHARED_CASES["sessions"].items():
+            if run_alias is not None:
+                conn.execute(
+                    "UPDATE sessions SET agent_run_id = %s WHERE id = %s",
+                    (ids[run_alias], ids[alias]),
+                )
+
+
+@pytest.mark.parametrize(
+    "case", _SHARED_CASES["cases"], ids=[c["name"] for c in _SHARED_CASES["cases"]]
+)
+async def test_python_classifier_oracle(
+    case: _SharedCase,
+    temp_db: HubDatabase,
+    sample_project: dict[str, Any],
+) -> None:
+    _seed_shared_cases(temp_db, cast(str, sample_project["id"]))
+    ids = _SHARED_CASES["ids"]
+    storage = LocalAgentRunManager(temp_db)
+    sessions = SessionManager(temp_db)
+    runner = SimpleNamespace(
+        agent_runner=SimpleNamespace(run_storage=storage), session_manager=sessions
+    )
+    drain = case["drain"]
+    params = dict(drain)
+    params.update(
+        unresolved_session_ids=[ids[alias] for alias in drain["unresolved_session_ids"]],
+        unresolved_run_ids=[ids[alias] for alias in drain["unresolved_run_ids"]],
+    )
+
+    lookup_target = {"session": sessions, "run": storage}.get(case.get("lookup_fault", ""))
+    fault = (
+        patch.object(lookup_target, "get", side_effect=RuntimeError("fixture lookup error"))
+        if lookup_target is not None
+        else nullcontext()
+    )
+    with fault:
+        reply = await _invoke(runner, "recovery.hook_barrier_classification", params)
+
+    # The legacy run store binds malformed IDs to a UUID column and its lookup raises.
+    expected = case.get("python_expected", case["expected"])
+    assert reply.get("result") == {
+        "settled": expected["settled"],
+        "session_recovery_safe": expected["session_recovery_safe"],
+        "excluded_session_ids": [ids[alias] for alias in expected["excluded_session_ids"]],
+        "queued_run_ids": [ids[alias] for alias in expected["queued_run_ids"]],
+        "queued_session_ids": [ids[alias] for alias in expected["queued_session_ids"]],
+    }
+    for alias, seed in _SHARED_CASES["runs"].items():
+        actual = storage.get(ids[alias])
+        assert actual is not None
+        assert actual.status == seed["status"]
+        assert actual.resume_metadata_json == case["fences"].get(alias, seed["metadata"])
 
 
 async def test_ready_op_sets_the_flag_unless_shutdown() -> None:

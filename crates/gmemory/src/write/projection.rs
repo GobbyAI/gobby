@@ -11,7 +11,8 @@ use std::{
 use gobby_core::{
     config::QdrantConfig,
     embedding_generation::{EmbeddingGenerationState, ProjectionSourceKind, ServingGeneration},
-    postgres_pool::{DedicatedSession, Pool},
+    family::ConfigEpoch,
+    postgres_pool::{DedicatedSession, Pool, TransactionError},
     project_fence::ProjectWriteFence,
     qdrant::{self, UpsertRequest},
 };
@@ -24,7 +25,7 @@ use super::{
     store::Scope,
 };
 use crate::{
-    config::{CrossrefSettings, GraphRead},
+    config::{CrossrefSettings, GraphRead, SearchSettings},
     search::{embed, remove_memory_node},
     store::{MemoryStore, Result, StoreError},
 };
@@ -256,18 +257,40 @@ pub(crate) async fn purge_deleted(store: &MemoryStore, id: Uuid, scope: &Scope) 
             .await;
         let session = projector.pool.dedicated_session().await?;
         begin(&session, SQL_BUDGET).await?;
-        session
-            .query(
-                "UPDATE memories
-                 SET vector_needs_reindex = TRUE, graph_processed = FALSE, graph_attempts = 0,
-                     graph_status = 'pending'
-                 WHERE id = $1 AND deleted_at IS NULL",
-                &[&id],
-            )
-            .await?;
+        session.query(MARK_RECREATED_PENDING, &[&id]).await?;
         commit(&session).await
     })
     .await;
+}
+
+const MARK_RECREATED_PENDING: &str = "UPDATE memories
+    SET vector_needs_reindex = TRUE, graph_processed = FALSE, graph_attempts = 0,
+        graph_status = 'pending'
+    WHERE id = $1 AND deleted_at IS NULL";
+
+pub(crate) async fn purge_deleted_batch(
+    store: &MemoryStore,
+    epoch: ConfigEpoch,
+    deleted: Vec<(Uuid, Scope)>,
+) {
+    let projector = Projector::with_settings(store, SearchSettings::from_epoch(epoch));
+    for (id, scope) in deleted {
+        projector
+            .remove(id, scope, Instant::now() + IO_BUDGET)
+            .await;
+        // A concurrent writer can recreate a committed ID while projection I/O runs.
+        // The repaired row, if present, must remain eligible for projection repair.
+        let result = projector
+            .pool
+            .fenced_transaction_until(tokio::time::Instant::now() + SQL_BUDGET, None, async |tx| {
+                tx.execute(MARK_RECREATED_PENDING, &[&id]).await?;
+                Ok::<_, TransactionError>(())
+            })
+            .await;
+        if result.is_err() {
+            log::warn!("Dream purge projection repair failed");
+        }
+    }
 }
 
 /// Wait for `work` up to `budget`. Work that runs over finishes in the background, still holding
@@ -312,7 +335,10 @@ struct Projector {
 
 impl Projector {
     fn new(store: &MemoryStore) -> Self {
-        let mut settings = store.settings();
+        Self::with_settings(store, store.settings())
+    }
+
+    fn with_settings(store: &MemoryStore, mut settings: SearchSettings) -> Self {
         let serving = match store.serving_slot() {
             None => Serving::Absent,
             Some(slot) => slot.current().map_or(Serving::Lost, Serving::Current),
@@ -524,7 +550,7 @@ impl Projector {
                     })
                     .await;
                 }
-                Err(error) => log::warn!("Memory vector targets unavailable: {error}"),
+                Err(_) => log::warn!("Memory vector targets unavailable"),
             }
         }
         self.remove_from_graph(id, scope, deadline).await;
@@ -548,7 +574,7 @@ impl Projector {
         })
         .await;
         if !matches!(removed, Ok(true)) {
-            log::warn!("Failed to delete memory node {id} from the graph");
+            log::warn!("Failed to delete memory node from the graph");
         }
     }
 
@@ -569,7 +595,7 @@ impl Projector {
     }
 
     /// Run `write` on each collection, checking the lease and the deadline before each one.
-    async fn write_each<E: std::fmt::Display>(
+    async fn write_each<E>(
         &self,
         targets: Vec<String>,
         deadline: Instant,
@@ -593,8 +619,8 @@ impl Projector {
                     log::warn!("Memory vector write stopped: the deadline expired");
                     return VectorWrite::Stopped;
                 }
-                if let Err(error) = write(collection) {
-                    log::warn!("Memory vector write failed: {error}");
+                if write(collection).is_err() {
+                    log::warn!("Memory vector write failed");
                     return VectorWrite::StoreFailed;
                 }
             }
