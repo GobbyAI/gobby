@@ -191,22 +191,37 @@ fn tool_event(kind: HookEventType, data: Value) -> HookEvent {
 #[test]
 fn stop_state_load_failure_continues_and_records_the_failure() -> anyhow::Result<()> {
     with_pool(json!({}), async |pool| {
-        let event = tool_event(HookEventType::Stop, json!({}));
-        let response =
-            failed_pass(pool, &event, Some(SESSION), DriverError::StopLoadFailure).await?;
-        let row = pool
+        let mut decisions = Vec::new();
+        for kind in [
+            HookEventType::Stop,
+            HookEventType::StopFailure,
+            HookEventType::BeforeTool,
+            HookEventType::PermissionRequest,
+        ] {
+            let event = tool_event(kind, json!({}));
+            let response =
+                failed_pass(pool, &event, Some(SESSION), DriverError::StopLoadFailure).await?;
+            decisions.push(response.decision);
+        }
+        let rows = pool
             .get()
             .await?
-            .query_one(
+            .query(
                 "SELECT result, reason FROM workflow_audit_log WHERE session_id = $1",
                 &[&SESSION],
             )
             .await?;
-        let result: String = row.try_get("result")?;
-        let reason: String = row.try_get("reason")?;
-        assert!(reason.contains("session state"), "{reason}");
-        assert_eq!(response.decision, HookDecision::Allow);
-        assert_eq!(result, "allow");
+        assert_eq!(rows.len(), 4);
+        let mut results = Vec::new();
+        for row in rows {
+            let reason: String = row.try_get("reason")?;
+            assert!(reason.contains("session state"), "{reason}");
+            results.push(row.try_get::<_, String>("result")?);
+        }
+        assert_eq!(&decisions[2..], &[HookDecision::Block, HookDecision::Block]);
+        assert_eq!(&decisions[..2], &[HookDecision::Allow, HookDecision::Allow]);
+        results.sort_unstable();
+        assert_eq!(results, ["allow", "allow", "block", "block"]);
         Ok(())
     })
 }
