@@ -163,6 +163,90 @@ fn expired_cold_overlay_refresh_skips_candidate_preparation() {
     ignore = "requires a PostgreSQL test database URL"
 )]
 #[serial_test::serial(serial_db)]
+fn cold_overlay_index_refuses_superseded_and_revoked_leases() {
+    use gobby_core::write_fence::{WriteFence, sync::GuardedError};
+
+    use super::super::overlay::index_overlay_files;
+
+    with_incomplete_pin_inventory(false, |conn, ctx| {
+        let mut ctx = ctx.clone();
+        let project_id = test_uuid_param(&ctx.project_id);
+        let request = incremental_request(&ctx.project_root);
+        let stale_paths = [UNPINNED_FILE.to_string()];
+        let mut options = IndexOptions {
+            overlay_stale_paths: &stale_paths,
+            ..IndexOptions::default()
+        };
+        let token = "c004488b859e493a";
+        conn.batch_execute(
+            "CREATE TEMP TABLE deployment_runtime (deployment_token text, fencing_epoch bigint)",
+        )
+        .expect("isolate deployment state on the indexer connection");
+        conn.execute("INSERT INTO deployment_runtime VALUES ($1, 2)", &[&token])
+            .expect("install the successor epoch");
+
+        for (epoch, active) in [(1, true), (2, false)] {
+            ctx.index_lease = Some(db::IndexLease::new(
+                WriteFence::new(token, epoch),
+                move || active,
+            ));
+            let error = index_overlay_files(conn, &request, &ctx, &mut options)
+                .expect_err("the overlay indexer must refuse a stale lease");
+            if active {
+                assert!(
+                    matches!(
+                        error.downcast_ref::<GuardedError>(),
+                        Some(GuardedError::Stale(_))
+                    ),
+                    "the superseded epoch must hit the deployment fence: {error:#}"
+                );
+            } else {
+                assert_eq!(
+                    error.to_string(),
+                    "lost lease",
+                    "the revoked lease must be refused"
+                );
+            }
+            let row = conn
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM code_indexed_projects WHERE id = $1),
+                            EXISTS (SELECT 1 FROM code_indexed_project_states WHERE project_id = $1),
+                            EXISTS (SELECT 1 FROM code_indexed_files WHERE project_id = $1),
+                            EXISTS (SELECT 1 FROM code_indexed_file_states WHERE project_id = $1)",
+                    &[&project_id],
+                )
+                .expect("read overlay seed, file versions and selectors after refusal");
+            let has_seed: bool = row.get(0);
+            let has_project_state: bool = row.get(1);
+            let has_file: bool = row.get(2);
+            let has_selector: bool = row.get(3);
+            assert!(!has_seed, "epoch {epoch} wrote the project seed");
+            assert!(!has_project_state, "epoch {epoch} wrote the project state");
+            assert!(!has_file, "epoch {epoch} wrote an indexed file");
+            assert!(!has_selector, "epoch {epoch} wrote a file selector");
+        }
+
+        ctx.index_lease = Some(db::IndexLease::new(WriteFence::new(token, 2), || true));
+        let outcome = index_overlay_files(conn, &request, &ctx, &mut options)
+            .expect("the live lease must index the marker-only overlay");
+        assert!(outcome.indexed_file_paths.contains(&stale_paths[0]));
+        let seeded: bool = conn
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM code_indexed_projects WHERE id = $1)",
+                &[&project_id],
+            )
+            .expect("read the project seed written by the live lease")
+            .get(0);
+        assert!(seeded, "the live lease must write the overlay project seed");
+    });
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
 fn project_read_defers_large_cold_overlay_with_warning() {
     use crate::freshness::{
         FOREGROUND_STALE_BUDGET, FreshnessScope, FreshnessStatus, ensure_fresh,
