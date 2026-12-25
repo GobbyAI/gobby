@@ -624,6 +624,9 @@ impl CallEntry {
         };
         // Only a call bound for a Native target is rewritten; Python rewrites its own.
         let pool = self.metrics_pool.as_ref().filter(|_| native);
+        if native {
+            context.preserve_failure_identity(&canonical);
+        }
         super::session_argument::rewrite(pool, &*policy, &context, &mut canonical.arguments).await;
         let (canonical, target) = if pass_runs {
             let (server, tool) = (canonical.server.clone(), canonical.tool.clone());

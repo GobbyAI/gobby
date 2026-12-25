@@ -131,6 +131,12 @@ jobs:
       - name: Clippy (gobby-daemon)
         run: cargo clippy -p gobby-daemon --all-targets -- -D warnings
 
+      # Before the daemon tests: their nextest setup script builds a vt-engine gterm.
+      - name: Setup Zig 0.16.0
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+
       - name: Test (gobby-daemon)
         run: |
           GOBBY_DATABASE_URL="$DATABASE_URL" cargo run -p gobby-daemon --bin gdaemon -- schema apply
@@ -155,11 +161,6 @@ jobs:
 
       - name: Test (gobby-mcp)
         run: cargo nextest run --profile ci -p gobby-mcp
-
-      - name: Setup Zig 0.16.0
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
-        with:
-          version: 0.16.0
 
       - name: Clippy (gobby-terminal, vt-engine)
         run: cargo clippy -p gobby-terminal --features vt-engine --all-targets -- -D warnings

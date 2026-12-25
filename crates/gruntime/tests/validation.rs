@@ -163,6 +163,7 @@ fn port_is(port: &'static str) -> impl Fn(&Value) -> bool {
 
 #[test]
 fn misc_ports_match_python() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- port_cases_match asserts a selected case exists and each matches Python with ensure!
     port_cases_match("misc", port_is("misc"))
 }
 
@@ -170,11 +171,13 @@ fn misc_ports_match_python() -> Result<()> {
 /// No case reaches the context-limit floor (pair 43-44).
 #[test]
 fn provider_key_rules_in_python_order() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- port_cases_match asserts a selected case exists and each matches Python with ensure!
     port_cases_match("hooks", port_is("hooks"))
 }
 
 #[test]
 fn context_limit_floor_uses_ingress_minimum() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- port_cases_match asserts a selected case exists and each matches Python with ensure!
     port_cases_match("hooks_floor", port_is("hooks_floor"))
 }
 
@@ -211,6 +214,7 @@ fn blocking_call_reserve_refuses_negative_and_nan() -> Result<()> {
 /// V74 never runs its own message: the Literal check refuses first.
 #[test]
 fn injection_format_answers_the_literal_message() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- port_cases_match asserts a selected case exists and each matches Python with ensure!
     port_cases_match("injection_format", |case| {
         case.get("function").and_then(Value::as_str)
             == Some("gobby.config.skills.SkillsConfig.validate_injection_format")
@@ -220,6 +224,7 @@ fn injection_format_answers_the_literal_message() -> Result<()> {
 /// Validators that never raise (clamps, defaults, normalisation) show their effect.
 #[test]
 fn never_raising_validators_apply_their_effect() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- port_cases_match asserts a selected case exists and each matches Python with ensure!
     port_cases_match("effect", |case| {
         case.get("expect").and_then(Value::as_str) == Some("effect")
     })
@@ -227,21 +232,25 @@ fn never_raising_validators_apply_their_effect() -> Result<()> {
 
 #[test]
 fn url_ports_match_python() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- port_cases_match asserts a selected case exists and each matches Python with ensure!
     port_cases_match("urls", port_is("urls"))
 }
 
 #[test]
 fn ai_ports_match_python() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- port_cases_match asserts a selected case exists and each matches Python with ensure!
     port_cases_match("ai", port_is("ai"))
 }
 
 #[test]
 fn validation_detection_ports_match_python() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- port_cases_match asserts a selected case exists and each matches Python with ensure!
     port_cases_match("validation_detection", port_is("validation_detection"))
 }
 
 #[test]
 fn code_index_ports_match_python() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- port_cases_match asserts a selected case exists and each matches Python with ensure!
     port_cases_match("code_index", port_is("code_index"))
 }
 
@@ -280,6 +289,10 @@ fn timezone_accepts_exactly_tzdata_zones() -> Result<()> {
     Ok(())
 }
 
+/// The one-way waiver for a value Python's per-key path stores and the DaemonConfig field's own
+/// limits refuse (#27173 fix list r4 addendum 2, security W1).
+const FIELD_LIMIT_WAIVER: &str = "a1-config.per-key.field-limits";
+
 #[test]
 fn per_key_core_cases_match_python() -> Result<()> {
     let corpus = corpus()?;
@@ -288,8 +301,11 @@ fn per_key_core_cases_match_python() -> Result<()> {
         let key = text(case, "key")?;
         let input = parse(text(case, "input")?)?;
         let answer = validate_value(key, &input);
+        let field_limited = case.get("waiver").and_then(Value::as_str) == Some(FIELD_LIMIT_WAIVER);
         let matched = match (case.get("stored").and_then(Value::as_str), &answer) {
-            (Some(stored), Ok(value)) => json::dumps(value) == stored,
+            // A waived case must refuse with exactly the derived text; Ok is a failure.
+            (Some(_), Err(error)) if field_limited => error.to_string() == text(case, "error")?,
+            (Some(stored), Ok(value)) if !field_limited => json::dumps(value) == stored,
             (None, Err(error)) => error.to_string() == text(case, "error")?,
             _ => false,
         };

@@ -12,6 +12,7 @@ use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyError};
 use serde_json::Map;
 use tokio::time::Instant;
 
+use super::gateway_activation::{armed_hub, session_bearer, variables};
 use super::seams;
 use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
 
@@ -79,7 +80,8 @@ fn a_gateway_pass_waits_behind_its_sessions_hook() -> Result<()> {
 /// answer of an unanswered preflight, and leaves the slot to its holder.
 #[test]
 fn a_queued_gateway_pass_fails_closed_at_its_deadline() -> Result<()> {
-    let (_hub, passes) = passes()?;
+    let hub = armed_hub(HUB)?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -89,7 +91,8 @@ fn a_queued_gateway_pass_fails_closed_at_its_deadline() -> Result<()> {
             .acquire(SESSION, WAIT, Instant::now() + WAIT)
             .await
             .context("the hook takes its session's free slot")?;
-        let own = CallContext::new(SESSION, Some(PROJECT.to_owned()));
+        let own = CallContext::new(SESSION, Some(PROJECT.to_owned()))
+            .with_authority(session_bearer(&hub, HUB).await?);
         let _ = own.policy_not_after.set(Instant::now() + HELD);
         let answer = tokio::time::timeout(WAIT, passes.gateway.before(&own, &call()))
             .await
@@ -103,6 +106,11 @@ fn a_queued_gateway_pass_fails_closed_at_its_deadline() -> Result<()> {
             .acquire(SESSION, WAIT, Instant::now() + HELD)
             .await;
         ensure!(taken.is_none(), "the hook still holds its slot");
-        Ok(())
-    })
+        Ok::<(), anyhow::Error>(())
+    })?;
+    ensure!(
+        variables(&hub)?.get("open_tool_errors").is_none(),
+        "a verified caller still queued at the deadline records no evaluation failure"
+    );
+    Ok(())
 }

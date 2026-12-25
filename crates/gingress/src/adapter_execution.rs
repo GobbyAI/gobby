@@ -33,6 +33,26 @@ impl InteractionAuthority {
     }
 }
 
+/// Set by the Native HTTP gate only when the generation was Open at admission.
+#[derive(Clone, Copy)]
+pub enum OpenHookAdmission {
+    Ungated,
+    Generation(u64),
+}
+
+tokio::task_local! {
+    pub(crate) static HTTP_OPEN_ADMISSION: Option<OpenHookAdmission>;
+}
+
+impl OpenHookAdmission {
+    pub fn current() -> Option<Self> {
+        HTTP_OPEN_ADMISSION
+            .try_with(|admission| *admission)
+            .ok()
+            .flatten()
+    }
+}
+
 /// One admitted delivery, owned so its execution can outlive the request.
 pub struct AdmittedDelivery {
     pub envelope: Envelope,

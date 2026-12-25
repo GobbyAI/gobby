@@ -61,6 +61,8 @@ mod answer_hold;
 mod delivery_facts;
 #[path = "hooks_ingress/door_composition.rs"]
 mod door_composition;
+#[path = "hooks_ingress/fail_safe_door.rs"]
+mod fail_safe_door;
 #[path = "hooks_ingress/fence_carry.rs"]
 mod fence_carry;
 #[path = "hooks_ingress/replay.rs"]
@@ -498,6 +500,7 @@ impl Home {
         #[cfg(unix)]
         std::fs::set_permissions(&break_glass, std::fs::Permissions::from_mode(0o600))
             .expect("an owner-only break-glass file");
+        #[cfg(unix)]
         write_capability_signing_key(&path, &SIGNING_KEY).expect("the capability signing key");
         Self { _dir: dir, path }
     }

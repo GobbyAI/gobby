@@ -4,6 +4,7 @@
 
 use std::time::Instant;
 
+use gobby_core::bootstrap::RouteBackend;
 use serde_json::{Value, json};
 
 use super::{
@@ -33,7 +34,9 @@ fn raise_at_classification(once: bool) -> Value {
     json!({"step": CLASSIFICATION, "action": "raise", "once": once})
 }
 
-fn degraded(daemon: &gobby_test_support::full_daemon::FullDaemon) -> Option<Vec<String>> {
+pub(super) fn degraded(
+    daemon: &gobby_test_support::full_daemon::FullDaemon,
+) -> Option<Vec<String>> {
     let (_, body) = get(daemon, "/api/health")?;
     let names = body["gdaemon"]["degraded"].as_array()?;
     Some(
@@ -173,6 +176,7 @@ fn the_barrier_degraded_mark_names_only_the_incomplete_generation() {
     let daemon = start(Case {
         directives: json!({"hold": {"step": HELD_STEP, "boots": [2]}}),
         park: raise_at_classification(true),
+        hooks_backend: Some(RouteBackend::Proxy),
         ..Case::default()
     });
     let home = home_of(&daemon);
@@ -232,7 +236,7 @@ fn two_incomplete_generations(daemon: &gobby_test_support::full_daemon::FullDaem
 
 /// The parts of a plain stop or restart refusal on a gate that never opened: the explanation
 /// that a worker an earlier supervisor started cannot be ruled out, and the override flag.
-fn refused_for_an_earlier_worker(output: &std::process::Output) -> bool {
+pub(super) fn refused_for_an_earlier_worker(output: &std::process::Output) -> bool {
     let text = output_text(output);
     !output.status.success() && text.contains("earlier supervisor") && text.contains("--force")
 }
@@ -278,7 +282,7 @@ fn port_is_free(port: u64) -> bool {
 }
 
 /// The incomplete-generation count `gobby status` prints in its admission line.
-fn printed_incomplete(text: &str) -> Option<u64> {
+pub(super) fn printed_incomplete(text: &str) -> Option<u64> {
     let line = text
         .lines()
         .find(|line| line.contains("Worker admission"))?;
@@ -287,14 +291,16 @@ fn printed_incomplete(text: &str) -> Option<u64> {
 }
 
 /// Seeds a home whose barrier fails in every generation and waits for two incomplete ones.
-fn repeating_sealed_barrier(
+pub(super) fn repeating_sealed_barrier(
     directives: Value,
     seed_commands: Vec<Vec<&'static str>>,
+    hooks_backend: Option<RouteBackend>,
 ) -> (gobby_test_support::full_daemon::FullDaemon, Value) {
     let daemon = start(Case {
         directives,
         park: raise_at_classification(false),
         seed_commands,
+        hooks_backend,
     });
     let block = two_incomplete_generations(&daemon);
     let home = home_of(&daemon);
@@ -309,7 +315,9 @@ fn repeating_sealed_barrier(
 
 /// Waits until a respawned worker's generation is unbound, the window in which the gate answers
 /// the protected-run probe itself.
-fn a_worker_unbound(daemon: &gobby_test_support::full_daemon::FullDaemon) -> Option<String> {
+pub(super) fn a_worker_unbound(
+    daemon: &gobby_test_support::full_daemon::FullDaemon,
+) -> Option<String> {
     let mut state = None;
     wait_until(WAIT, || {
         state = admission_state(daemon);
@@ -341,7 +349,7 @@ fn an_armed_worker_pending(
 /// Asserts that the stop sent its shutdown request, which got the gate's 503, then took the
 /// signal path, that the daemon stopped on its SIGTERM with no kill, and that its front door now
 /// refuses connections.
-fn assert_stopped_on_the_signal_path(
+pub(super) fn assert_stopped_on_the_signal_path(
     daemon: &gobby_test_support::full_daemon::FullDaemon,
     stop: &std::process::Output,
 ) {
@@ -389,6 +397,7 @@ fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_s
     let (daemon, _) = repeating_sealed_barrier(
         json!({"hold": {"step": HELD_STEP, "armed": ARMED}}),
         Vec::new(),
+        Some(RouteBackend::Proxy),
     );
     let state = a_worker_unbound(&daemon);
     assert_eq!(
@@ -468,6 +477,7 @@ fn a_bound_pending_worker_answers_the_protected_run_probe_so_a_plain_stop_goes_t
     let (daemon, _) = repeating_sealed_barrier(
         json!({"hold": {"step": HELD_STEP, "armed": ARMED}}),
         Vec::new(),
+        Some(RouteBackend::Proxy),
     );
     let health = an_armed_worker_pending(&daemon);
     assert_eq!(
@@ -505,6 +515,7 @@ fn a_repeating_sealed_barrier_refuses_a_plain_restart_and_a_forced_restart_compl
             "agent_sandbox.enabled=false",
             "web_chat_sandbox.enabled=false",
         ]],
+        None,
     );
     let home = home_of(&daemon);
     let bootstrap = read_json(&home.join("bootstrap.yaml"));

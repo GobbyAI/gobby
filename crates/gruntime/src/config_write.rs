@@ -607,13 +607,16 @@ fn effective_changes(
         };
         let same = match current {
             None => false,
-            Some(current) => {
-                let current = validate_value(key, &current).map_err(|error| match error {
-                    ValueError::Unported { .. } => ConfigWriteError::Internal(error.to_string()),
-                    refused => invalid(refused.to_string(), Some(key)),
-                })?;
-                json::py_eq(&current, value)
-            }
+            // A stored value the spec refuses cannot equal the accepted value, so the patch
+            // repairs it rather than refusing (#27173 F3b).
+            Some(current) => match validate_value(key, &current) {
+                Ok(current) => json::py_eq(&current, value),
+                Err(ValueError::Invalid { .. } | ValueError::NonFinite(_)) => false,
+                Err(error @ ValueError::Unported { .. }) => {
+                    return Err(ConfigWriteError::Internal(error.to_string()));
+                }
+                Err(refused) => return Err(invalid(refused.to_string(), Some(key))),
+            },
         };
         if !same {
             changed.insert(key.clone());

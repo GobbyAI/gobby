@@ -32,7 +32,7 @@ use super::{CleanLedgerRelease, FactReads};
 use crate::condition::HelperError;
 use crate::condition::helpers::paths::PathHost;
 use crate::condition::helpers::sessions::HelperQueries;
-use crate::condition::rule_queries::AgentDefinitions;
+use crate::condition::rule_queries::{AgentDefinitions, TaskQueries};
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use crate::matching::selectors::Selection;
@@ -447,6 +447,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             admission,
             ownership,
             session_queries,
+            task_queries,
         } = input;
         // Dropped with this future: on completion, error, the caller's deadline or cancel.
         let _release = Release(admission);
@@ -528,6 +529,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         .await?;
         let inline_path = resolved_path.helper.clone();
         let published = resolved_path.helper.clone();
+        let project_path = resolved_path.helper.clone();
         let commands = self.command_host.as_ref().and_then(|host| {
             Some(host.scope(
                 event,
@@ -592,6 +594,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let mut runner = Runner {
             driver: self,
             hook_type: event.event_type.as_str(),
+            session_source: event.source.as_str(),
             metadata: &prepared.metadata,
             classes: tool_classes,
             project,
@@ -611,6 +614,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             path_host: paths,
             session_queries: session_queries
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
+            task_queries: task_queries.map(|queries| queries as &mut (dyn TaskQueries + Send)),
+            project_path,
             release_bounds: config.release_bounds,
             variables_loaded: loaded,
             inline_mcp: self.open_inline_mcp.as_ref().and_then(|open| {
@@ -755,6 +760,8 @@ struct Runner<'d, S, T> {
     driver: &'d NativeRuleDriver<S, T>,
     /// The hook's own event type, which every rule of the pass reads (evaluation.py:580).
     hook_type: &'static str,
+    /// The admitting adapter's session source (`HookEvent.source`), read as `source`.
+    session_source: &'static str,
     metadata: &'d Map<String, Value>,
     classes: &'d ToolClassPolicy,
     project: PassProject,
@@ -777,6 +784,10 @@ struct Runner<'d, S, T> {
     path_host: Option<path_host::DeliveryPaths>,
     /// The delivery's session reads, when its caller supplied them.
     session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
+    /// The delivery's task reads, when its caller supplied them.
+    task_queries: Option<&'d mut (dyn TaskQueries + Send)>,
+    /// The checkout path this driver resolved, which every pass reads as `project_path`.
+    project_path: Option<String>,
     /// The configured release bounds, cut to the deadline before each owner's release.
     release_bounds: ReleaseBounds,
     /// The session's variables loaded; a degraded load reconciles nothing (hooks.py:721).

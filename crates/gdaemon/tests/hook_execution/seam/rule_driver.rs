@@ -144,6 +144,7 @@ impl Door {
             admission: &mut admission,
             ownership: None,
             session_queries: None,
+            task_queries: None,
         })))
     }
 

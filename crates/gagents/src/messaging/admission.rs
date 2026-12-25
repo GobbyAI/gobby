@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::attachments::AttachmentDraft;
-use super::mailbox::{BackFence, Mailbox, Message, WakeOutcome};
+use super::mailbox::{BackFence, Mailbox, Message, NoticeWakeProgress, WakeOutcome};
 
 /// The error code of a direct send the recipient definition refuses (`RECIPIENT_REFUSED`).
 pub const RECIPIENT_REFUSED: &str = "message_recipient_not_allowed";
@@ -222,6 +222,15 @@ impl MessagingService {
         self.send_inner(request, None, None).await
     }
 
+    /// Send a daemon notice and keep its committed wake state available through a deadline.
+    pub async fn send_daemon_notice(
+        &self,
+        request: SendMessage,
+        progress: &mut NoticeWakeProgress,
+    ) -> Result<SendResult, DomainError> {
+        self.send_inner(request, None, Some((None, progress))).await
+    }
+
     /// Send a post-admission daemon BACK with a commit-time stop and HOLD fence.
     pub async fn send_daemon_back(
         &self,
@@ -229,6 +238,7 @@ impl MessagingService {
         generation_started_at: DateTime<Utc>,
         hold_content: &str,
         is_stopping: &(dyn Fn() -> bool + Sync),
+        progress: &mut NoticeWakeProgress,
     ) -> Result<SendResult, DomainError> {
         let fence = BackFence {
             sender: system_session_id(self.machine_id),
@@ -236,15 +246,19 @@ impl MessagingService {
             hold_content,
             is_stopping,
         };
-        self.send_inner(request, None, Some(fence)).await
+        self.send_inner(request, None, Some((Some(fence), progress)))
+            .await
     }
 
     async fn send_inner(
         &self,
         request: SendMessage,
         attachment: Option<&AttachmentDraft<'_>>,
-        back_fence: Option<BackFence<'_>>,
+        mut notice: Option<(Option<BackFence<'_>>, &mut NoticeWakeProgress)>,
     ) -> Result<SendResult, DomainError> {
+        if let Some((_, progress)) = &mut notice {
+            **progress = NoticeWakeProgress::default();
+        }
         let SendMessage {
             caller,
             from_session,
@@ -382,11 +396,11 @@ impl MessagingService {
                 .await
                 .map_err(BootstrapError::into_domain)?;
         }
-        let wakes = match (back_fence, attachment) {
-            (Some(fence), _) => {
+        let wakes = match (notice, attachment) {
+            (Some((fence, progress)), _) => {
                 let Some(wakes) = self
                     .mailbox
-                    .persist_and_dispatch_inner(&messages, None, Some(fence))
+                    .persist_and_dispatch_observed(&messages, None, fence, Some(progress))
                     .await?
                 else {
                     return Ok(SendResult {

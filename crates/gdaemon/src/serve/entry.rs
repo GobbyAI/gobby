@@ -168,4 +168,41 @@ mod tests {
             });
         assert!(!memory_native || hooks_native);
     }
+
+    /// Closure gating stays in Python whatever the hooks backend: under default routes every
+    /// tasks family resolves Proxy and production compiles no gobby-tasks tool Native. Native
+    /// close evaluation waits for the D41 re-binding (#27103).
+    #[test]
+    fn task_closure_gating_does_not_follow_the_hooks_backend() {
+        // Serve selects no tasks family yet, so compose it the way the tasks route tests do:
+        // the static families plus the tasks crate's family, under default routes.
+        let mut families = FAMILIES.to_vec();
+        families.push(&gobby_tasks::family::TASKS);
+        let tasks: Vec<_> = activation_plan(&families, &BTreeMap::new())
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .family
+                    .prefixes()
+                    .iter()
+                    .any(|prefix| prefix.starts_with("/api/tasks"))
+            })
+            .map(|entry| (entry.family.name(), entry.backend))
+            .collect();
+        assert!(!tasks.is_empty(), "the tasks family is registered");
+        assert!(
+            tasks
+                .iter()
+                .all(|(_, backend)| *backend == RouteBackend::Proxy),
+            "tasks families {tasks:?} leave Proxy by default before #27103 (D41) binds native \
+             closure evaluation"
+        );
+        assert!(
+            !PRODUCTION_NATIVE_TOOLS
+                .iter()
+                .any(|key| key.server == "gobby-tasks"),
+            "a gobby-tasks tool compiles Native before #27103 (D41) binds native closure \
+             evaluation"
+        );
+    }
 }

@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 use crate::write::{Kind, Origin, Step};
 
+#[path = "composer_ledger/host_receipts.rs"]
+mod host_receipts;
 mod input;
 mod persistence;
 
@@ -57,6 +59,7 @@ pub enum EditSummary<'a> {
 }
 
 pub enum HostEvent<'a> {
+    Control,
     Input {
         terminal_id: &'a str,
         effect: InputEffect,
@@ -97,6 +100,7 @@ pub struct ComposerLedger {
     host: Option<(String, u64)>,
     subscription: Subscription,
     terminals: BTreeMap<String, Entry>,
+    verified_writes: BTreeMap<String, host_receipts::PendingWrite>,
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
@@ -173,6 +177,7 @@ impl ComposerLedger {
 
     pub fn await_subscription(&mut self) {
         self.subscription = Subscription::Awaiting;
+        self.verified_writes.clear();
     }
 
     pub fn host_cursor(&self) -> Option<(&str, u64)> {
@@ -218,6 +223,7 @@ impl ComposerLedger {
         }
         self.host = Some((epoch.into(), seq));
         match event {
+            HostEvent::Control => {}
             HostEvent::ControlWrite {
                 terminal_id,
                 connection_id,

@@ -15,6 +15,7 @@ use super::pass::{Outcome, PassDriver};
 use super::receipt_effects::StagedEffects;
 use super::tool_class::ToolClassPolicy;
 use crate::condition::helpers::sessions::HelperQueries;
+use crate::condition::rule_queries::TaskQueries;
 use crate::event::{HookEvent, HookResponse};
 
 /// Verified caller scope, never derived from event metadata.
@@ -63,6 +64,9 @@ pub struct DriverInput<'a> {
     /// The session reads this delivery's condition helpers answer from. Absent, each session
     /// helper answers that its reader is unavailable.
     pub session_queries: Option<&'a mut (dyn HelperQueries + Send)>,
+    /// The task reads this delivery's task helpers answer from, within the admitted project.
+    /// Absent, each task helper answers that its reader is unavailable.
+    pub task_queries: Option<&'a mut (dyn TaskQueries + Send)>,
 }
 
 /// Ownership reads the caller built for one delivery, only after the project's checkout row

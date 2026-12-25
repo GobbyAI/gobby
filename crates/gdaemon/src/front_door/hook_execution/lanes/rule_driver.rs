@@ -8,6 +8,7 @@ use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::ordering::Webhooks;
 use gobby_sessions::hook_rows::HookRows;
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
+use gobby_workflows::condition::rule_queries::TaskQueries;
 use gobby_workflows::engine::driver::{
     BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
     SessionBinding,
@@ -168,6 +169,7 @@ impl RuleDriver for DoorRuleDriver<'_> {
                 admission: _,
                 ownership,
                 session_queries,
+                task_queries,
             } = input;
             Ok(if self.bypassed(event, session_id).await {
                 decided(HookResponse::default())
@@ -198,6 +200,8 @@ impl RuleDriver for DoorRuleDriver<'_> {
                             ownership,
                             session_queries: session_queries
                                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
+                            task_queries: task_queries
+                                .map(|queries| queries as &mut (dyn TaskQueries + Send)),
                         },
                         Some(&self.budget),
                     )

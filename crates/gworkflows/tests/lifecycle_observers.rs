@@ -8168,8 +8168,11 @@ mod eval_context {
         ("unclaimed_found_work_tasks", || json!([])),
     ];
 
-    /// The names Python sets before every pass, with no default (hooks.py:739-745,
-    /// core.py:396-399).
+    /// The names Python sets before every pass (hooks.py:739-745, core.py:396-399). The dirty
+    /// and edit facts come from a read. The last four are the wait facts: Python starts them at
+    /// False, False, None and False on every pass and reads them only on a turn end
+    /// (core.py:351-354), so native binds those defaults off a turn end or without a session,
+    /// and a bound turn end without its host leaves them unknown (#27173 F6).
     const OWED_ALWAYS: [OwedFact; 7] = [
         ("has_dirty_files", || json!(false)),
         ("has_target_task_dirty_files", || json!(false)),
@@ -8479,6 +8482,10 @@ mod eval_context {
             "terminal_validation_failure_commands": [],
             "unclaimed_found_work": false,
             "unclaimed_found_work_tasks": [],
+            "_has_active_agent_wait": false,
+            "_has_active_coordination_wait": false,
+            "_active_coordination_wait_count": null,
+            "_has_durable_stop_wait": false,
         }));
         for name in owed {
             assert!(facts.remove(*name).is_some(), "{name}");
@@ -8486,12 +8493,16 @@ mod eval_context {
         Value::Object(facts)
     }
 
+    /// Off a turn end the wait facts take Python's defaults (core.py:351-354, :396-399). A bound
+    /// turn end without its host leaves them and the found-work facts unknown.
     #[tokio::test]
     async fn facts_default_only_where_python_computes_none() {
         use HookEventType::{AfterAgent, AfterTool, BeforeAgent, BeforeTool, Stop};
 
         let names = OWED.map(|(name, _)| name);
-        let turn_end = &names[2..];
+        let waits = OWED_ALWAYS.map(|(name, _)| name);
+        let turn_end: Vec<&str> = names[2..].iter().chain(&waits[3..]).copied().collect();
+        let turn_end = &turn_end[..];
         // A global-only event fails Python's project gate before any host read, so both
         // ownership facts are "" (hooks.py:582, :586-591, :619-620).
         for (kind, owed) in [

@@ -25,7 +25,6 @@ const LOOPBACK_TARGET: &str = "http://127.0.0.1:39121";
 const FIXTURE_KEY: &str = "s5-synthetic-fixture-key-sentinel";
 const HELP: &str = "usage: gclient send-keys [REF] TEXT [--enter]";
 const FILE: &str = "s5-native-effect.txt";
-#[cfg(unix)]
 const TABLE: &str = "s5_native_effect";
 
 struct TestTarget {

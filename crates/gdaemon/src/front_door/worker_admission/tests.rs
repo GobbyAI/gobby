@@ -18,6 +18,8 @@ use gobby_core::recovery_step::RecoverySlot;
 mod auth_order;
 #[path = "fence.rs"]
 mod fence;
+#[path = "native_hooks.rs"]
+mod native_hooks;
 
 struct Worker {
     state: FrontDoorState,

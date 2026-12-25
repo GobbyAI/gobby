@@ -49,25 +49,19 @@ const PROJECT: &str = "00000000-0000-4000-8000-00000000f201";
 /// An active session on the hub.
 const LOCAL: &str = "00000000-0000-4000-8000-00000000f301";
 /// A second active session on the hub.
-#[cfg(unix)]
 const LOCAL_TWO: &str = "00000000-0000-4000-8000-00000000f302";
 /// An active session on another machine.
-#[cfg(unix)]
 const AWAY: &str = "00000000-0000-4000-8000-00000000f303";
 /// An expired session on the hub.
-#[cfg(unix)]
 const ENDED: &str = "00000000-0000-4000-8000-00000000f304";
 /// A session id no row carries.
 #[cfg(unix)]
 const UNKNOWN: &str = "00000000-0000-4000-8000-00000000f3ff";
 /// A Grok session on the hub whose stored delivery carries `CARRIER`.
-#[cfg(unix)]
 const GROK: &str = "00000000-0000-4000-8000-00000000f305";
 /// A Grok session on the hub whose stored delivery cannot be decoded.
-#[cfg(unix)]
 const GROK_UNREADABLE: &str = "00000000-0000-4000-8000-00000000f306";
 /// A Grok session on the hub with no stored delivery.
-#[cfg(unix)]
 const GROK_EMPTY: &str = "00000000-0000-4000-8000-00000000f307";
 /// Another machine's session, added by the row that needs it.
 #[cfg(unix)]
@@ -75,7 +69,6 @@ const COLLIDING: &str = "00000000-0000-4000-8000-00000000f308";
 #[cfg(unix)]
 const COLLIDING_PROJECT: &str = "00000000-0000-4000-8000-00000000f202";
 /// The residue envelope a stored Grok delivery carries.
-#[cfg(unix)]
 const CARRIER: &str = "n-1767225600000-grok-carrier";
 const RECEIPT: &str = "00000000-0000-4000-8000-00000000f401";
 const CAPABILITY: &str = "hook-response.v1";

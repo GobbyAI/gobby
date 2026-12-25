@@ -14,7 +14,9 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value, json};
+#[cfg(unix)]
+use serde_json::json;
+use serde_json::{Map, Value};
 
 use super::corpus::parse_case;
 use super::corpus_pilot::V3_KEY_ORDER;

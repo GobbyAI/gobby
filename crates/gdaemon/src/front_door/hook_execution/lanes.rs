@@ -31,6 +31,7 @@ use gobby_ingress::sessions::lookup::BoundSession;
 use gobby_ingress::sessions::preparation::PreparationOwner;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
+use gobby_sessions::compact_continuation::SameTerminal;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::AutomaticTerminalRepair;
@@ -49,7 +50,7 @@ use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
 use crate::hook_edit_owners::IndexNotification;
-use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget};
+use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget, pre_compact_with_proof};
 use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::end_ports::EndServices;
 use crate::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
@@ -91,6 +92,7 @@ pub use composition::DeliveryOwners;
 pub(super) use composition::DoorPass;
 pub use inline_mcp::BoundCallError;
 pub(in crate::front_door) use inline_mcp::InlineMcpPort;
+pub(super) use observation::HubSessionRefs;
 pub use observation::{DoorLifecycle, ObservationLane};
 #[cfg(test)]
 pub(crate) use preparation::tests::handles as fixture_handles;
@@ -295,6 +297,15 @@ pub trait CompactionPart: Send + Sync {
 /// One delivery's compaction owners.
 pub trait CompactionDelivery: Send + Sync {
     fn ports(&self) -> CompactionPorts<'_>;
+
+    /// Execute PRE_COMPACT with the same-seat proof admitted for this delivery.
+    fn pre_compact<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        proof: Option<&'a dyn SameTerminal>,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move { pre_compact_with_proof(event, &self.ports(), proof).await })
+    }
 }
 
 /// Starts a session's boundary summaries in the background. An error means none was started; the
