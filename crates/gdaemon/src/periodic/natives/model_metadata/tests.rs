@@ -174,7 +174,7 @@ async fn replay_batch(lease: &Lease, fetch: &Value, effect: &Value) -> Result<()
 #[tokio::test]
 async fn model_metadata_replays_recorded_family_iterations() -> Result<()> {
     let corpus: Value = serde_json::from_str(include_str!(
-        "../../../../../../../tests/contracts/periodic/cases/families.json"
+        "../../../../../../tests/contracts/periodic/cases/families.json"
     ))?;
     let cases = corpus["groups"][GROUP]["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 5);

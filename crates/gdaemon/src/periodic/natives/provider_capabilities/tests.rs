@@ -58,6 +58,7 @@ struct Lease {
     _database: RunDatabase,
     _home: TempDir,
     pool: Arc<Pool>,
+    family: FamilyContext,
     step: Arc<dyn NativeStep>,
 }
 
@@ -129,6 +130,7 @@ impl Lease {
             _database: database,
             _home: home,
             pool,
+            family,
             step,
         })
     }
@@ -214,41 +216,67 @@ async fn capability_refresh_replays_recorded_source_failures() -> Result<()> {
     }
 
     let corpus: Value = serde_json::from_str(include_str!(
-        "../../../../../../../tests/contracts/periodic/cases/families.json"
+        "../../../../../../tests/contracts/periodic/cases/families.json"
     ))?;
     let cases = corpus["groups"][super::STEP]["cases"].as_array().unwrap();
     let [case] = cases.as_slice() else {
         anyhow::bail!("expected one capability failure case");
     };
-    let collector = Arc::new(FailingCollector::default());
-    let lease = Lease::with_collector("claude", collector.clone()).await?;
-    let effects = case["effects"].as_array().unwrap();
-    assert_eq!(json!(effects.len()), case["iterations"]);
-    for (index, effect) in effects.iter().enumerate() {
-        assert_eq!(lease.run().await, (true, None));
-        let rows = lease.pool.get().await?.query(
-            "SELECT provider, source_key, state, attempts, last_error FROM provider_capability_refresh_state",
-            &[],
-        ).await?;
-        assert_eq!(
-            json!(rows.len()),
-            effect["provider_capability_refresh_state"]
+    for (provider, state) in [("claude", "stale"), ("droid", "error")] {
+        let collector = Arc::new(FailingCollector::default());
+        let lease = Lease::with_collector(provider, collector.clone()).await?;
+        // Startup seeds the supported providers. The recording watches the subsequent
+        // refresh iterations, so establish that baseline before counting effects.
+        let coordinator = lease.family.extension::<CapabilityCoordinator>().unwrap();
+        assert!(
+            lease
+                .pool
+                .capture_fence()
+                .scope(coordinator.prepare())
+                .await
         );
-        let row = &rows[0];
-        assert_eq!(row.get::<_, String>("provider"), "claude");
-        assert_eq!(
-            row.get::<_, String>("source_key"),
-            "synthetic-capability-source"
-        );
-        assert_eq!(row.get::<_, String>("state"), "error");
-        assert_eq!(row.get::<_, i32>("attempts"), i32::try_from(index + 1)?);
-        assert_eq!(
-            row.get::<_, String>("last_error"),
-            "Provider capability refresh failed"
-        );
+        let effects = case["effects"].as_array().unwrap();
+        assert_eq!(json!(effects.len()), case["iterations"]);
+        let mut before = refresh_rows(&lease.pool).await?;
+        for (index, effect) in effects.iter().enumerate() {
+            assert_eq!(lease.run().await, (true, None));
+            let after = refresh_rows(&lease.pool).await?;
+            let changed: Vec<_> = after.iter().filter(|row| !before.contains(row)).collect();
+            assert_eq!(
+                json!(changed.len()),
+                effect["provider_capability_refresh_state"]
+            );
+            assert_eq!(after.len(), before.len() + usize::from(index == 0));
+            assert_eq!(
+                changed[0],
+                &json!({
+                    "provider": provider,
+                    "source_key": "synthetic-capability-source",
+                    "state": state,
+                    "attempts": index + 1,
+                    "last_error": "Provider capability refresh failed"
+                })
+            );
+            before = after;
+        }
+        assert_eq!(json!(collector.0.load(Ordering::SeqCst)), case["collects"]);
     }
-    assert_eq!(json!(collector.0.load(Ordering::SeqCst)), case["collects"]);
     Ok(())
+}
+
+async fn refresh_rows(pool: &Pool) -> Result<Vec<Value>> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT to_jsonb(watched) FROM (
+            SELECT provider, source_key, state, attempts, last_error
+            FROM provider_capability_refresh_state
+        ) AS watched",
+            &[],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
 #[tokio::test]
