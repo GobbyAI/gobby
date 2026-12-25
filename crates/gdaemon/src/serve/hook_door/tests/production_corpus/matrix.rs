@@ -770,6 +770,35 @@ fn production_hook_corpus_session_task_failure() -> Result<()> {
 }
 
 #[test]
+fn production_hook_corpus_agent_run_manager_effect_order() -> Result<()> {
+    let row = corpus()?
+        .into_iter()
+        .find(|row| row["id"] == "failing-agent-run-manager")
+        .context("recorded agent run manager failure")?;
+    let calls = row["expect"]["collaborator_calls"]
+        .as_array()
+        .context("ordered collaborator calls")?;
+    let tail = calls
+        .last_chunk::<2>()
+        .context("tool call and attribute read")?;
+    assert_eq!(tail[0]["method"], "record_tool_call");
+    assert_eq!(tail[0]["outcome"], "ok");
+    assert_eq!(tail[1]["collaborator"], "agent_run_manager");
+    assert_eq!(tail[1]["method"], "(attribute read)");
+    assert_eq!(tail[1]["outcome"], "failed");
+    with_hook_database(async |pool| {
+        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        assert_eq!(setups, 2);
+        assert!(verdict.starts_with("unmeasured | "), "{verdict}");
+        assert!(
+            verdict.contains("committed tool call before broadcast"),
+            "{verdict}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn production_hook_corpus_ordinary_matrix() -> Result<()> {
     assert_eq!(run_matrix(CaseKind::Ordinary)?, (43, 82));
     Ok(())
