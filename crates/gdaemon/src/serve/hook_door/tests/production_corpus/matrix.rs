@@ -856,6 +856,44 @@ fn production_hook_corpus_memory_manager_effect_order() -> Result<()> {
 }
 
 #[test]
+fn production_hook_corpus_code_index_effect_order() -> Result<()> {
+    let row = corpus()?
+        .into_iter()
+        .find(|row| row["id"] == "failing-code-index-trigger")
+        .context("recorded index notification failure")?;
+    let calls = row["expect"]["collaborator_calls"]
+        .as_array()
+        .context("ordered collaborator calls")?;
+    let order: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call["method"].as_str()? {
+            method @ ("record_tool_call" | "notify_file_changed" | "broadcast_event") => {
+                Some((method, call["outcome"].as_str()?))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("record_tool_call", "ok"),
+            ("notify_file_changed", "failed"),
+            ("broadcast_event", "ok")
+        ]
+    );
+    with_hook_database(async |pool| {
+        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        assert_eq!(setups, 2);
+        assert!(verdict.starts_with("unmeasured | "), "{verdict}");
+        assert!(
+            verdict.contains("committed file modification before broadcast"),
+            "{verdict}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn production_hook_corpus_ordinary_matrix() -> Result<()> {
     assert_eq!(run_matrix(CaseKind::Ordinary)?, (43, 82));
     Ok(())
