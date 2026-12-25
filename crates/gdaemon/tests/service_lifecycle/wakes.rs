@@ -455,6 +455,87 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
 }
 
 #[test]
+fn native_agy_delivers_mail_at_the_first_model_invocation() {
+    assert_agy_mail_at_invocation(0);
+}
+
+#[test]
+fn native_agy_delivers_mail_that_arrives_during_a_turn() {
+    assert_agy_mail_at_invocation(2);
+}
+
+fn assert_agy_mail_at_invocation(invocation: u32) {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start(Case::default());
+    let home = home_of(&daemon);
+    assert!(super::auth::native_hooks(&home));
+    assert!(wait_open(&daemon));
+    let credentials = super::auth::credentials_for(&daemon, "agy", "0");
+    let mut envelope = pre_tool_use(&daemon, &credentials.external_id);
+    envelope["source"] = json!("agy");
+    envelope["hook_type"] = json!("PreInvocation");
+    envelope["input_data"] = json!({
+        "conversationId": credentials.external_id,
+        "workspacePaths": [daemon.home().join("project")],
+        "machine_id": machine_id(&home),
+        "prompt": "Inspect the fixture context",
+        "executionNum": 1,
+        "invocationNum": 0,
+    });
+    let post = |id: &str, hook: &Value| {
+        let (status, response) = post_hook_for_session(&daemon, id, hook, Some(&credentials))
+            .expect("the native AGY hook answered");
+        assert_eq!(status, 200, "{} {response}", hook["hook_type"]);
+        response
+    };
+    if invocation > 0 {
+        post(&envelope_id(now_ms()), &envelope);
+    }
+    let seed = seed_command(&daemon, &["message", &credentials.session_id]);
+    let message = seed["message_id"].as_str().expect("message id");
+    if invocation > 0 {
+        for event in ["PostInvocation", "PreToolUse", "PostToolUse"] {
+            let mut other = envelope.clone();
+            other["hook_type"] = json!(event);
+            other["input_data"]["toolCall"] = json!({
+                "name": "view_file", "args": {"file_path": "README.md"},
+            });
+            let id = envelope_id(now_ms());
+            let response = post(&id, &other);
+            assert!(!response.to_string().contains(message), "{event}");
+            let state = seed_command(&daemon, &["receipt-state", &credentials.session_id, &id]);
+            assert!(state["staged_payload"]["pending_message_ids"].is_null());
+            assert!(delivered_at(&daemon, message).is_null());
+        }
+    }
+    envelope["input_data"]["invocationNum"] = json!(invocation);
+    let id = envelope_id(now_ms());
+    enqueue(&home, &id, &envelope);
+    let response = post(&id, &envelope);
+    let mail_count = response["injectSteps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|step| step["ephemeralMessage"].as_str())
+        .map(|text| text.matches(message).count())
+        .sum::<usize>();
+    assert_eq!(mail_count, 1, "invocation {invocation}: {response}");
+    assert!(response.to_string().contains(CONTENT));
+    let receipt = &response[RECEIPT_FIELD];
+    assert_eq!(receipt["original_envelope_id"], id);
+    assert!(delivered_at(&daemon, message).is_null());
+    acknowledge(&home, &id, receipt);
+    assert!(wait_until(WAIT, || !delivered_at(&daemon, message).is_null()));
+    let marked = delivered_at(&daemon, message);
+    envelope["input_data"]["invocationNum"] = json!(invocation + 1);
+    let next = post(&envelope_id(now_ms()), &envelope);
+    assert!(!next.to_string().contains(message), "{next}");
+    assert_eq!(delivered_at(&daemon, message), marked);
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+#[test]
 fn native_mail_overlap_keeps_the_older_receipt_and_preserves_the_regular_receipt() {
     let Some(_url) = test_hub() else { return };
     let daemon = start(Case::default());

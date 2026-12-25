@@ -83,6 +83,46 @@ fn rule_pass_lends_stop_analysis_to_the_stop_rule() -> Result<()> {
 }
 
 #[test]
+fn agy_post_invocation_binds_clean_stop_facts() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+    seed_empty_session_variables(&hub)?;
+    seed_rule(
+        &hub,
+        "fixture-model-boundary-defaults",
+        10,
+        json!({"event": "after_agent",
+            "when": "found_work_shirk == False and found_work_shirk_confirmed == False \
+                     and terminal_validation_failure == False \
+                     and not terminal_validation_failure_commands and unclaimed_found_work == False",
+            "effects": [{"type": "set_variable", "variable": "fixture_clean_boundary", "value": true}],
+        }),
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-model-boundary-block",
+        20,
+        json!({"event": "after_agent", "when": "found_work_shirk or terminal_validation_failure",
+            "effects": [{"type": "block", "reason": "Fixture stop analysis found a failure"}],
+        }),
+    )?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let delivery = super::fifo_delivery(&hub, "agy", "PostInvocation", SESSION);
+    let outcome = run(&port, &delivery)?
+        .map_err(|error| anyhow!("the AGY model boundary policy was unavailable: {error:?}"))?;
+    assert!(outcome.response.get("terminationBehavior").is_none());
+    assert_eq!(
+        session_variables(&hub)?.get("fixture_clean_boundary"),
+        Some(&json!(true)),
+        "the AGY PostInvocation rule can read all clean boundary facts",
+    );
+    Ok(())
+}
+
+#[test]
 fn rule_pass_lends_the_hub_scratch_root_to_a_path_condition() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
