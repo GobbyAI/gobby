@@ -1042,7 +1042,13 @@ async fn bridged_subscription_authority_never_exceeds_either_principal() {
 #[tokio::test]
 async fn bridged_registered_claim_fails_closed_without_typed_identity() {
     let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
-    let (public, leg) = fixture.open(&[], false).await;
+    // A session selector beside the key withholds the caller.
+    let auth = format!("Bearer {}", fixture_key());
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("x-gobby-session-id", FIXTURE_SESSION),
+    ];
+    let (public, leg) = fixture.open(&headers, false).await;
     assert_eq!(
         assert_untrusted_bridge_blocks_claim(&mut fixture.events, public, leg).await,
         confined_refusal_frame()
@@ -1207,5 +1213,7 @@ async fn bridged_shutdown_closes_both_sides_before_and_after_welcome() {
     assert!(fixture.events.try_recv().is_err());
 }
 
+#[path = "seam_ws/connection_lifetime.rs"]
+mod connection_lifetime;
 #[path = "seam_ws/public_entry.rs"]
 mod public_entry;

@@ -21,7 +21,9 @@ use axum::body::Body;
 use axum::http::header::{CONNECTION, UPGRADE};
 use axum::http::{Request, Response, StatusCode};
 use futures_util::{SinkExt, StreamExt};
-use gobby_daemon::front_door::auth::AuthState;
+use gobby_core::admission::{Admission, Caller};
+use gobby_core::api_key_format;
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
@@ -84,7 +86,7 @@ pub(super) struct Leg {
 }
 
 impl Leg {
-    fn header(&self, name: &str) -> Vec<String> {
+    pub(super) fn header(&self, name: &str) -> Vec<String> {
         self.headers
             .get_all(name)
             .iter()
@@ -246,8 +248,14 @@ fn accept_leg(
     tx: mpsc::UnboundedSender<Leg>,
 ) -> Response<Body> {
     let Some(key) = request.headers().get("sec-websocket-key") else {
+        // The worker's own credential routes; it has no other plain route.
+        let status = if request.uri().path().starts_with("/api/auth/") {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        };
         return Response::builder()
-            .status(StatusCode::BAD_REQUEST)
+            .status(status)
             .body(Body::empty())
             .expect("static response");
     };
@@ -286,6 +294,32 @@ async fn silent_backend() -> SocketAddr {
     addr
 }
 
+fn identity() -> KeyIdentity {
+    KeyIdentity {
+        user_id: "transport-user".into(),
+        machine_id: "transport-machine".into(),
+        key_id: "transport-key".into(),
+    }
+}
+
+fn caller() -> Caller {
+    let identity = identity();
+    Caller::ApiKey {
+        user_id: identity.user_id,
+        machine_id: identity.machine_id,
+        key_id: identity.key_id,
+    }
+}
+
+/// Knows every well-formed key.
+struct AnyKey;
+
+impl KeyResolver for AnyKey {
+    fn resolve<'a>(&'a self, _: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async { Ok(Some(identity())) })
+    }
+}
+
 async fn serve_public(native: NativeWs) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -298,7 +332,11 @@ async fn serve_public(native: NativeWs) -> SocketAddr {
                 let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                     let native = native.clone();
                     async move {
-                        let request = request.map(Body::new);
+                        let mut request = request.map(Body::new);
+                        // What the front door attaches to an admitted upgrade.
+                        request
+                            .extensions_mut()
+                            .insert(Admission::Admitted(caller()));
                         let entry = if request.uri().path() == BROWSER {
                             EntryMode::Browser
                         } else {
@@ -1854,7 +1892,12 @@ async fn serve_front_doors(native: NativeWs, backend: SocketAddr) -> [SocketAddr
     let mut addresses = [SocketAddr::from(([127, 0, 0, 1], 0)); 2];
     for (address, ws_listener) in addresses.iter_mut().zip([false, true]) {
         let auth = Arc::new(
-            AuthState::new("boot-secret".into(), None, Default::default()).expect("auth state"),
+            AuthState::new(
+                "boot-secret".into(),
+                Some(Arc::new(AnyKey)),
+                Default::default(),
+            )
+            .expect("auth state"),
         );
         let mut state = FrontDoorState::new(backend, BackendState::Down, auth);
         state.native_ws = native.clone();
@@ -1897,7 +1940,9 @@ pub(super) async fn serve_front_door_on(door: FrontDoor, bind: SocketAddr) -> So
 /// Admits one upgrade on a front-door listener and returns its public socket
 /// and the private leg the stub bridge received for it.
 async fn admit_at(h: &mut Harness, address: SocketAddr, path: &str) -> (Public, Leg) {
-    let connecting = tokio::spawn(handshake(address, upgrade_request(path, &[])));
+    let bearer = format!("Bearer {}", api_key_format::encode(&[7; 32]));
+    let request = upgrade_request(path, &[("authorization", &bearer)]);
+    let connecting = tokio::spawn(handshake(address, request));
     let mut leg = h.next_leg().await;
     leg.send(Message::text(ready_frame(&h.generation))).await;
     let (stream, head, rest) = within("public response", connecting)
@@ -2188,6 +2233,14 @@ pub(super) struct SeamBridge {
 }
 
 impl SeamBridge {
+    pub(super) fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub(super) fn assert_no_leg(&mut self, context: &str) {
+        self.h.assert_no_leg(context);
+    }
+
     pub(super) async fn publish(&self, filter: &Value) {
         wait_connections(&self.h.broker, 1).await;
         self.h.publish(json!([publish_op(filter)])).await;

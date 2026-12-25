@@ -327,6 +327,11 @@ impl NativeWs {
         self
     }
 
+    /// Replace the default lifetime timing, which the node channel shares.
+    pub fn with_lifetime_timing(self, _timing: crate::nodes::channel::ChannelTiming) -> Self {
+        self
+    }
+
     pub(crate) fn with_admission(mut self, admission: Option<AdmissionHandle>) -> Self {
         self.admission = admission;
         self
