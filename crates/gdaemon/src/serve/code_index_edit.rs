@@ -9,5 +9,15 @@ pub(super) fn install(extensions: &mut Extensions) {
 }
 
 #[cfg(test)]
+fn install_for_native(
+    extensions: &mut Extensions,
+    _mode: gobby_core::bootstrap::RunMode,
+    _families: &[&'static dyn gobby_core::route_family::RouteFamily<crate::front_door::FrontDoorState>],
+    _routes: &std::collections::BTreeMap<String, gobby_core::bootstrap::RouteBackend>,
+) {
+    install(extensions);
+}
+
+#[cfg(test)]
 #[path = "code_index_edit/tests.rs"]
 mod tests;

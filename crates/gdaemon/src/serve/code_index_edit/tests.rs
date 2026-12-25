@@ -1,12 +1,37 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gobby_codeindex::jobs::native::trigger_step;
+use gobby_codeindex::jobs::native::{FAMILY, trigger_step};
 use gobby_codeindex::jobs::trigger::EditTrigger;
+use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::periodic::NativeContext;
 
-use super::install;
+use super::install_for_native;
+use crate::front_door::registry::FAMILIES;
+
+#[test]
+fn serve_exposes_no_edit_trigger_without_a_native_hub_consumer() {
+    for (mode, backend) in [
+        (RunMode::Hub, None),
+        (RunMode::Hub, Some(RouteBackend::Proxy)),
+        (RunMode::Hub, Some(RouteBackend::Compare)),
+        (RunMode::Node, Some(RouteBackend::Native)),
+        (RunMode::Standalone, Some(RouteBackend::Native)),
+    ] {
+        let mut routes = BTreeMap::new();
+        if let Some(backend) = backend {
+            routes.insert(FAMILY.to_owned(), backend);
+        }
+        let mut extensions = Extensions::new();
+        install_for_native(&mut extensions, mode, FAMILIES, &routes);
+        assert!(
+            extensions.get::<EditTrigger>().is_none(),
+            "unexpected edit trigger for {mode:?} with {backend:?}"
+        );
+    }
+}
 
 #[test]
 fn serve_shares_an_idle_edit_trigger_with_the_native_tick() {
@@ -20,7 +45,8 @@ fn serve_shares_an_idle_edit_trigger_with_the_native_tick() {
     let pool = crate::native_pools::build_serve(DATABASE_URL).expect("an unconnected pool");
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = Extensions::new();
-    install(&mut extensions);
+    let routes = BTreeMap::from([(FAMILY.to_owned(), RouteBackend::Native)]);
+    install_for_native(&mut extensions, RunMode::Hub, FAMILIES, &routes);
     let family = FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,
