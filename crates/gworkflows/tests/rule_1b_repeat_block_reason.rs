@@ -234,5 +234,6 @@ async fn focused_rows_collapse_a_repeated_block_reason() {
             );
         }
     }
+    assert!(passes > 0, "focused rows must exercise at least one step");
     report(&mismatches, passes);
 }
