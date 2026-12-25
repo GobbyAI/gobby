@@ -19,6 +19,7 @@ mod descriptors;
 mod evidence;
 mod isoformat;
 mod labels;
+mod land_commit;
 mod landing;
 mod listing;
 mod observed_files;
@@ -53,6 +54,7 @@ use crate::write::WriteError;
 use crate::write::claim_transfer::CheckoutProbe;
 use crate::write::claims::SessionActivity;
 
+pub use crate::landing::LandCandidateServices;
 pub use closure::CloseCandidateServices;
 pub use listing::compact_page;
 pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
@@ -490,6 +492,15 @@ pub fn landing_freeze_candidate_fragments(
     current_machine: String,
 ) -> Vec<Fragment> {
     vec![landing::fragment(pool, git, current_machine)]
+}
+
+/// The dormant `land_commit` candidate on `gobby-tasks-ops`. Contributed after
+/// [`landing_freeze_candidate_fragments`], it lists in Python's order.
+pub fn land_commit_candidate_fragments(
+    pool: Arc<Pool>,
+    services: LandCandidateServices,
+) -> Vec<Fragment> {
+    vec![land_commit::fragment(pool, services)]
 }
 
 /// Dormant close and evidence writes for explicit candidate composition.
