@@ -151,7 +151,10 @@ impl FactReads for World {
         let reply = if has("--verify") {
             git_reply(128, "")
         } else if has("--git-path") {
-            git_reply(0, ".git/rebase-merge\n.git/rebase-apply\n")
+            git_reply(
+                0,
+                "/main/.git\n/main/.git\n/main/.git/rebase-merge\n/main/.git/rebase-apply\n",
+            )
         } else if has("--show-toplevel") {
             git_reply(0, "/main\n")
         } else if has("ls-files") {
