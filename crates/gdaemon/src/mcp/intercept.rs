@@ -20,6 +20,10 @@
 //!   relay with;
 //! - the liveness probe of the session passes.
 //!
+//! One exception to the relay: while a closed tool's door is Native, a POST naming that
+//! tool, held or not, that is not served natively is refused rather than relayed, and is
+//! not relayed through the Proxy backend either ([`super::variable_doors`]).
+//!
 //! The checks up to the caller session are reads; the probe is the first upstream effect.
 //! Discovery is then answered as [`super::discovery`] describes. A
 //! served call then runs Python's `/mcp` `call_tool` in order: the wrapper's refusal, the
@@ -56,17 +60,13 @@ use super::call_tool::{self, ClientGuard, WrapperRead};
 use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
 use super::completion::{self, Finish};
 use super::discovery;
-use super::dispatch::{
-    CallContext, CanonicalCall, NoPostDispatch, PolicyError, PolicyOutcome, PostDispatch,
-    PreDispatch,
-};
+use super::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
 use super::error_code;
 use super::guards::{self, Era, HostPolicy, Verdict};
 use super::in_process::{self, BoundDispatch};
-use super::leases::Leases;
 use super::metrics::Recorder;
 use super::preflight::Served;
-use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyBackend, ProxyCall};
+use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyCall};
 use super::py_text;
 use super::request_budget::{self, DispatchPhase, NativeCallMetrics};
 use super::routing::{Backend, BackendTable, Dispatch};
@@ -75,6 +75,7 @@ use super::session::{
     EffectGuard, OwnerKey, ProbeOutcome, SESSION_HEADER, SessionTable, Ticket, session_not_found,
 };
 use super::surface::{Read, read_capped, resend, too_large};
+use super::variable_doors;
 
 /// The principal a Native handler is given for a caller Python reads as the operator.
 const OPERATOR_PRINCIPAL: &str = "operator";
@@ -92,93 +93,7 @@ pub trait CallerSessions: Send + Sync {
     ) -> BoxFut<'a, Option<CallContext>>;
 }
 
-/// What the gateway dispatches to natively: the composed registry, each tool's compiled
-/// backend with the bound policy, the caller-session resolver, the post-dispatch hook and
-/// the lease writer of native schema lookups.
-pub struct NativeTools {
-    registry: ToolRegistry,
-    table: BackendTable,
-    sessions: Arc<dyn CallerSessions>,
-    post_dispatch: Arc<dyn PostDispatch>,
-    leases: Option<Arc<Leases>>,
-    proxy: Option<Arc<ProxyBackend>>,
-    pub(super) compare: Option<super::compare::CompareBackend>,
-}
-
-impl NativeTools {
-    /// Native tools over `registry`, routed by `table`, with caller sessions resolved by
-    /// `sessions` and the post-dispatch hook that does nothing.
-    pub fn new(
-        registry: ToolRegistry,
-        table: BackendTable,
-        sessions: Arc<dyn CallerSessions>,
-    ) -> Self {
-        Self {
-            registry,
-            table,
-            sessions,
-            post_dispatch: Arc::new(NoPostDispatch),
-            leases: None,
-            proxy: None,
-            compare: None,
-        }
-    }
-
-    /// Binds Compare for a table explicitly constructed with Compare entries.
-    pub fn with_compare(mut self, backend: super::compare::CompareBackend) -> Self {
-        self.compare = Some(backend);
-        self
-    }
-
-    /// These tools with every call whose decided target is not Native dispatched by
-    /// `backend`. Without one, such a call relays whole.
-    pub fn with_proxy(mut self, backend: Arc<ProxyBackend>) -> Self {
-        self.proxy = Some(backend);
-        self
-    }
-
-    /// The Proxy backend, when one is bound.
-    pub fn proxy(&self) -> Option<&Arc<ProxyBackend>> {
-        self.proxy.as_ref()
-    }
-
-    /// These tools with `hook` called once after every native dispatch.
-    pub fn with_post_dispatch(mut self, hook: Arc<dyn PostDispatch>) -> Self {
-        self.post_dispatch = hook;
-        self
-    }
-
-    /// These tools with the leases of native schema lookups recorded by `leases`.
-    pub fn with_leases(mut self, leases: Arc<Leases>) -> Self {
-        self.leases = Some(leases);
-        self
-    }
-
-    /// The lease writer of native schema lookups, when one is bound.
-    pub fn leases(&self) -> Option<&Arc<Leases>> {
-        self.leases.as_ref()
-    }
-
-    /// The composed registry native dispatch calls into.
-    pub fn registry(&self) -> &ToolRegistry {
-        &self.registry
-    }
-
-    /// Each tool's compiled backend.
-    pub fn table(&self) -> &BackendTable {
-        &self.table
-    }
-
-    /// The caller-session resolver.
-    pub fn sessions(&self) -> &Arc<dyn CallerSessions> {
-        &self.sessions
-    }
-
-    /// The post-dispatch hook every native dispatch runs.
-    pub fn post_dispatch(&self) -> &Arc<dyn PostDispatch> {
-        &self.post_dispatch
-    }
-}
+pub use super::native_tools::NativeTools;
 
 /// What interception made of one `/mcp` request.
 pub enum Interception {
@@ -209,26 +124,47 @@ pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Inter
                 .as_deref()
                 .is_some_and(|session| table.serves(session, &owner))
     });
-    let (true, Some(session)) = (held, session) else {
+    // While a closed tool's door is Native every POST is read, held or not, so a call naming
+    // that tool is served natively or refused, never relayed.
+    let closed = variable_doors::closed_tools(tools.table());
+    if !held && (closed.is_empty() || request.method() != Method::POST) {
         return Interception::Relay(request);
-    };
+    }
     let (parts, body) = request.into_parts();
     let (bytes, trailers) = match read_capped(body).await {
         Read::Whole { bytes, trailers } => (bytes, trailers),
         Read::TooLarge => return Interception::Native(too_large()),
         Read::Broken(body) => return Interception::Relay(Request::from_parts(parts, body)),
     };
-    let call = Call {
-        cancel,
-        policy: runtime.host_policy(),
-        metrics_pool: runtime.metrics_pool.as_ref(),
-        tools,
-        table,
-        parts: &parts,
-        session: &session,
+    // A body that is not UTF-8 names no tool to Python, which answers its parse error; while
+    // a closed door is Native that answer is given here, before any gate.
+    if !closed.is_empty()
+        && let Some(response) = variable_doors::not_utf8(&bytes, session.as_deref())
+    {
+        return Interception::Native(response);
+    }
+    let served = match session.as_deref().filter(|_| held) {
+        Some(session) => {
+            let call = Call {
+                cancel,
+                policy: runtime.host_policy(),
+                metrics_pool: runtime.metrics_pool.as_ref(),
+                tools,
+                table,
+                parts: &parts,
+                session,
+            };
+            call.serve(&bytes).await
+        }
+        None => None,
     };
-    match call.serve(&bytes).await {
-        Some(response) => Interception::Native(response),
+    if let Some(response) = served {
+        return Interception::Native(response);
+    }
+    match variable_doors::closed_call(&closed, &bytes) {
+        Some((tool, id)) => {
+            Interception::Native(variable_doors::refusal(&id, session.as_deref(), tool))
+        }
         None => Interception::Relay(Request::from_parts(parts, resend(bytes, trailers))),
     }
 }
@@ -297,12 +233,18 @@ impl Call<'_> {
     async fn call_tool(
         &self,
         id: &Value,
-        read: WrapperRead,
+        mut read: WrapperRead,
         direct: bool,
     ) -> Option<Response<Body>> {
+        // The caller's name stays on the call the caller made, Python's completion input.
+        let raw = read.server.clone();
+        let selected =
+            super::resolve::select(self.tools.table(), &mut read.server, &read.tool, !direct);
         // A Native entry passes its own policy; any other passes the Proxy backend's
         // resolving policy, and relays whole when no Proxy backend is bound.
-        let policy = match self.tools.table().dispatch(&read.server, &read.tool) {
+        let native = matches!(selected, Dispatch::Native(_));
+        let pool = self.metrics_pool.filter(|_| native);
+        let policy = match selected {
             Dispatch::Native(policy) => {
                 let registered = self.tools.registry().tool(&read.server, &read.tool);
                 if let (Some(tool), Ok(arguments)) = (registered, &read.arguments)
@@ -312,7 +254,15 @@ impl Call<'_> {
                 }
                 policy
             }
-            Dispatch::Proxy if !direct => Arc::clone(self.tools.proxy()?.policy()),
+            // A closed tool is never relayed, through the Proxy backend either.
+            Dispatch::Proxy
+                if !direct
+                    && !variable_doors::closed_tools(self.tools.table())
+                        .iter()
+                        .any(|closed| *closed == read.tool) =>
+            {
+                Arc::clone(self.tools.proxy()?.policy())
+            }
             Dispatch::Proxy => return None,
         };
         let reference = read.session_id.as_deref()?;
@@ -337,14 +287,21 @@ impl Call<'_> {
             Err(refusal) => return failure(refusal),
         };
         let guard = ClientGuard::prepare(&read.tool, arguments);
-        let call = CanonicalCall {
+        let mut call = CanonicalCall {
             server: read.server,
             tool: read.tool,
             arguments: guard.arguments.clone(),
         };
         self.table.check(&ticket).ok()?;
         let (server, tool) = (call.server.clone(), call.tool.clone());
-        let caller = call.clone();
+        let caller = CanonicalCall {
+            server: raw,
+            ..call.clone()
+        };
+        if native {
+            context.preserve_failure_identity(&call);
+        }
+        super::session_argument::rewrite(pool, &*policy, &context, &mut call.arguments).await;
         let proxy = self.tools.proxy().filter(|_| !direct);
         let routed = policy_route(
             self.tools.table(),
@@ -457,6 +414,26 @@ impl Call<'_> {
                 }
                 _ => {
                     let pair = handler_pair(&context);
+                    let finish = Finish {
+                        served: Served::Mcp,
+                        context: &context,
+                        caller: &caller,
+                        fin: &call,
+                        dispatched_pair: DispatchedPair {
+                            session_id: pair.0.as_deref(),
+                            project_id: pair.1.as_deref(),
+                        },
+                        enforce: true,
+                        offload: true,
+                        cli_internal: false,
+                        intent: read.intent.as_deref(),
+                        form: ResultForm::Plain,
+                    };
+                    let hook = &**tools.post_dispatch();
+                    let armed = match hook.arm_native(&finish).await {
+                        Ok(armed) => armed,
+                        Err(refusal) => return McpAnswer::Shaped(refusal),
+                    };
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
                         project_id: pair.1.clone(),
@@ -478,22 +455,7 @@ impl Call<'_> {
                     let (invoked, handler_reply) = dispatched.await;
                     let result = match invoked {
                         Invoked::Dispatched(result) => {
-                            let finish = Finish {
-                                served: Served::Mcp,
-                                context: &context,
-                                caller: &caller,
-                                fin: &call,
-                                dispatched_pair: DispatchedPair {
-                                    session_id: pair.0.as_deref(),
-                                    project_id: pair.1.as_deref(),
-                                },
-                                enforce: true,
-                                offload: true,
-                                cli_internal: false,
-                                intent: read.intent.as_deref(),
-                                form: ResultForm::Plain,
-                            };
-                            completion::finish(&**tools.post_dispatch(), finish, result).await
+                            completion::finish_native(hook, finish, result, armed).await
                         }
                         Invoked::Refused(refusal) => refusal,
                     };
@@ -576,6 +538,44 @@ pub(super) async fn policy_route(
         .policy_not_after
         .get_or_init(|| context.policy_deadline(policy.deadline()));
     let decided = tokio::time::timeout_at(not_after, policy.before(context, &call)).await;
+    if let Some(attempt) = context.failure_attempt.get() {
+        use crate::front_door::hook_runtime::pre_dispatch_failure::FailureKind;
+
+        let failure = match &decided {
+            Ok(Ok(PolicyOutcome::Deny(_))) => attempt
+                .evaluation_error
+                .get()
+                .copied()
+                .map(FailureKind::Evaluation),
+            Err(_) => Some(FailureKind::Elapsed),
+            _ => None,
+        };
+        if let Some(kind) = failure {
+            let payload = match decided {
+                Ok(Ok(PolicyOutcome::Deny(payload))) => payload,
+                _ => call_tool::failure("policy evaluation unavailable"),
+            };
+            let elapsed = matches!(kind, FailureKind::Elapsed);
+            let receipt = attempt.offer(kind);
+            if let Some(budget) = &context.request_budget {
+                budget.publish_reply(&payload, false);
+            }
+            let reply_at = if elapsed {
+                not_after
+            } else {
+                context
+                    .request_budget
+                    .as_ref()
+                    .and_then(|budget| budget.deadline())
+                    .unwrap_or_else(|| attempt.writer.reply_wait_limit())
+            };
+            return Err(attempt
+                .writer
+                .settle_reply(receipt, reply_at, payload)
+                .await);
+        }
+        attempt.receipt.take();
+    }
     let native =
         |server: &str, tool: &str| matches!(table.dispatch(server, tool), Dispatch::Native(_));
     match decided {

@@ -1,3 +1,4 @@
+#[cfg(unix)]
 pub mod fake_gterm;
 pub mod fake_hub;
 

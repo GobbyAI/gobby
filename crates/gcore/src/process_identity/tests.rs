@@ -151,7 +151,7 @@ fn live_process_reports_its_parent_and_arguments() {
 }
 
 #[test]
-fn only_a_codex_managed_daemon_worker_is_the_shared_host() {
+fn a_managed_or_listen_daemon_is_the_only_shared_host() {
     let worker = proc(
         "codex",
         Some(1),
@@ -618,4 +618,49 @@ fn windows_filetime_is_read_as_epoch_seconds() {
     let seconds = table::filetime_seconds(133_485_408_005_000_000);
 
     assert!((seconds - 1_704_067_200.5).abs() < 0.001, "{seconds}");
+}
+
+#[test]
+fn a_codex_listen_daemon_is_a_shared_host() {
+    for argv in [
+        &["codex", "app-server", "--listen", "unix:///s.sock"][..],
+        &["codex", "app-server", "--listen=unix:///s.sock"],
+        &[
+            "codex",
+            "app-server",
+            "--analytics-default-enabled",
+            "--listen",
+            "unix:///s.sock",
+        ],
+    ] {
+        let daemon = proc("codex", Some(1), Some(argv));
+        assert!(is_codex_shared_host(&daemon), "{daemon:?}");
+    }
+    for argv in [
+        &["codex", "app-server"][..],
+        &["codex", "app-server", "--listen", "ws://127.0.0.1:1"],
+        &["codex", "app-server", "--listen"],
+        &["codex", "app-server", "--listen", "unix://"],
+        &["codex", "app-server", "--listen=unix://"],
+        &["codex", "app-server", "--listen", "--foo", "unix:///s.sock"],
+        &[
+            "codex",
+            "--profile",
+            "app-server",
+            "--listen",
+            "unix:///s.sock",
+        ],
+        &["codex", "--listen", "unix:///s.sock"],
+    ] {
+        let process = proc("codex", Some(1), Some(argv));
+        assert!(!is_codex_shared_host(&process), "{process:?}");
+    }
+    let unreadable = proc("codex", Some(1), None);
+    assert!(!is_codex_shared_host(&unreadable));
+    let other = proc(
+        "claude",
+        Some(1),
+        Some(&["claude", "app-server", "--listen", "unix:///s"]),
+    );
+    assert!(!is_codex_shared_host(&other));
 }

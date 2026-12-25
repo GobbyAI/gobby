@@ -12,7 +12,7 @@ use super::recovery::RECOVERY_ORDER;
 use super::service_inventory::{
     LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
 };
-use crate::periodic::{GroupSpec, SegmentSpec, natives::NATIVE_STEPS, steps};
+use crate::periodic::{GroupSpec, SegmentSpec, natives, steps};
 
 /// A unit of worker work that a native family can replace.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -44,8 +44,52 @@ pub struct OwnerRow {
     pub cut: fn(&FamilyContext) -> bool,
 }
 
+/// The startup expiry of `pending_interactions`: the worker's lifespan expiry and the R3
+/// pre-spawn slot. One owner claims both or neither.
+const PENDING_INTERACTION: &[OwnerKey] = &[
+    OwnerKey::Lifespan(LifespanEntry::PendingInteractionExpire),
+    OwnerKey::Recovery(RecoverySlot::PendingInteractionExpire),
+];
+
 /// Production claims are contributed by the cuts that transfer ownership.
-pub const OWNER_TABLE: &[OwnerRow] = &[];
+pub const OWNER_TABLE: &[OwnerRow] = &[
+    // The web-chat start (#27031). Dormant: CP-WAVE3-CUT activates it, after #26936(b) registers
+    // the native step; an active cut without that registration fails the slot (D-27031-2).
+    OwnerRow {
+        keys: PENDING_INTERACTION,
+        family: "chat",
+        cut: pending_interaction_cut,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::HookInboxDrain)],
+        family: "hooks",
+        cut: hook_inbox_cut,
+    },
+    OwnerRow {
+        keys: &[
+            OwnerKey::PeriodicStep("hook-inbox-drain"),
+            OwnerKey::PeriodicStep("hook-inbox-prune"),
+        ],
+        family: "hooks",
+        cut: hook_inbox_cut,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::PeriodicStep(
+            crate::hook_inbox_drain::periodic::QUARANTINE,
+        )],
+        family: "hooks",
+        cut: hook_inbox_cut,
+    },
+];
+
+/// CP-WAVE3-CUT has not flipped at this head.
+fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {
+    false
+}
+
+fn hook_inbox_cut(_ctx: &FamilyContext) -> bool {
+    !cfg!(windows)
+}
 
 /// Failure to resolve the ownership declarations.
 #[derive(Debug)]
@@ -186,6 +230,7 @@ impl OwnerSnapshot {
         mapped
     }
 
+    #[cfg(unix)]
     pub(super) fn native_cron_handlers(&self) -> Vec<&'static str> {
         let mut handlers: Vec<_> = self
             .owners
@@ -246,7 +291,7 @@ fn validate_key(key: OwnerKey) -> Result<(), OwnerTableError> {
         }
         OwnerKey::Recovery(slot) => RECOVERY_ORDER.iter().any(|entry| entry.slot == slot),
         OwnerKey::PeriodicStep(id) => {
-            NATIVE_STEPS.iter().any(|entry| entry.step == id)
+            natives::registered().any(|entry| entry.step == id)
                 || steps::groups()
                     .iter()
                     .flat_map(|group| &group.segments)
@@ -265,10 +310,6 @@ fn validate_key(key: OwnerKey) -> Result<(), OwnerTableError> {
 }
 
 fn validate_cohorts(keys: &[OwnerKey]) -> Result<(), OwnerTableError> {
-    const PENDING_INTERACTION: &[OwnerKey] = &[
-        OwnerKey::Lifespan(LifespanEntry::PendingInteractionExpire),
-        OwnerKey::Recovery(RecoverySlot::PendingInteractionExpire),
-    ];
     const CRON_SCHEDULER: &[OwnerKey] = &[
         OwnerKey::PeriodicStep("check-due-jobs"),
         OwnerKey::PeriodicStep("run-history-cleanup"),

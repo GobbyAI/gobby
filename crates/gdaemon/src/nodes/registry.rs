@@ -108,6 +108,7 @@ impl CommandReceiver {
                 CommandFrame::Read(frame) => frame.request_id.parse(),
                 CommandFrame::SkillsLocal(frame) => Ok(frame.request_id),
                 CommandFrame::SkillsCancel(frame) => Ok(frame.request_id),
+                CommandFrame::WorkspaceBind(frame) => Ok(frame.request_id),
             };
             let Ok(id) = id else {
                 continue;

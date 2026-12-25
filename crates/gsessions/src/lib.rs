@@ -1,8 +1,10 @@
 //! Session records and the Sessions route family.
 
 pub mod activity_pulse;
+pub mod agent_end_stage;
 pub mod analyzer;
 pub mod analyzer_turns;
+pub mod approval_policy;
 pub mod approved_tools;
 mod browser;
 mod claim_hold;
@@ -10,6 +12,7 @@ pub mod clear_lineage;
 pub mod compact_continuation;
 pub mod composer;
 pub mod context_reuse;
+pub mod counted_calls;
 pub mod detail;
 pub mod end_status;
 pub mod events;
@@ -76,18 +79,21 @@ pub mod summary_validity;
 pub mod tail_cursor;
 pub mod terminal_kill;
 pub mod token_events;
+pub mod transcript_check;
 pub mod transcript_mirror;
 pub mod transcript_processing;
 pub mod transcript_restore;
+pub mod transcript_restore_all;
 pub mod transcript_service;
 mod transcript_store;
 pub mod transcripts;
-pub mod turn_interrupt;
 pub mod usage;
 pub mod usage_ledger;
 pub mod variables;
+pub mod wake_idle;
 
 pub use family::{
     SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker, status_sink,
+    status_sink_from,
 };
 pub use operator::{fingerprint, git_blob_sha1};

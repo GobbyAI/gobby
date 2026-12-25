@@ -13,6 +13,7 @@ use crate::expiry::{HandoffCandidate, ReleasedTerminals};
 use crate::model::session_ref_text;
 use crate::mutate::{StatusSink, dispatch_after_commit};
 use crate::register::{LIVE_STATUSES, recorded_process_runs, same_process};
+use crate::variables::HAS_UNCLAIMED_EDITS;
 
 /// One owned step of the hourly expiry pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +60,8 @@ pub struct ExpirySettings {
 }
 
 /// What a status effect needs of a changed row. A pruned row is gone afterwards.
-const CHANGED: &str = "RETURNING id, project_id, agent_run_id, seq_num, source, updated_at,
+pub(crate) const CHANGED: &str =
+    "RETURNING id, project_id, agent_run_id, seq_num, source, updated_at,
     (SELECT name FROM projects WHERE projects.id = sessions.project_id)";
 
 /// A handoff nobody picked up for half an hour.
@@ -107,7 +109,7 @@ pub async fn run_expiry_step(
 }
 
 /// The effects of one changed row. Without its own time a transition takes the row's clock.
-fn effects(
+pub(crate) fn effects(
     row: &Row,
     status: &str,
     event: &'static str,
@@ -297,10 +299,8 @@ async fn prune_empty(tx: &Transaction<'_>) -> Result<Vec<Row>, TransactionError>
     } else {
         ""
     };
-    tx.query(
-        &format!(
-            "DELETE FROM sessions
-             WHERE status = 'expired' AND source <> 'system' AND COALESCE(message_count, 0) = 0
+    let eligible = format!(
+        "status = 'expired' AND source <> 'system' AND COALESCE(message_count, 0) = 0
                AND transcript_path IS NULL AND updated_at < NOW() - INTERVAL '1 hour'
                AND NOT EXISTS (SELECT 1 FROM sessions ref WHERE ref.parent_session_id = sessions.id)
                AND NOT EXISTS (SELECT 1 FROM tasks ref
@@ -314,10 +314,27 @@ async fn prune_empty(tx: &Transaction<'_>) -> Result<Vec<Row>, TransactionError>
                       OR ref.claimed_session_id = sessions.id)
                AND NOT EXISTS (SELECT 1 FROM workflow_audit_log ref
                    WHERE ref.session_id = sessions.id)
-               {approvals}
-             {CHANGED}"
-        ),
-        &[],
+               AND NOT EXISTS (SELECT 1 FROM session_variables sv
+                   WHERE sv.session_id = sessions.id AND {HAS_UNCLAIMED_EDITS})
+               {approvals}"
+    );
+    // Edit writers lock the session before updating its ledger. Skip held rows and
+    // recheck eligibility with a fresh snapshot after acquiring our own locks.
+    let locked_ids = tx
+        .query(
+            &format!("SELECT id FROM sessions WHERE {eligible} ORDER BY id FOR UPDATE SKIP LOCKED"),
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.try_get::<_, Uuid>(0))
+        .collect::<Result<Vec<_>, _>>()?;
+    if locked_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    tx.query(
+        &format!("DELETE FROM sessions WHERE id = ANY($1) AND {eligible} {CHANGED}"),
+        &[&locked_ids],
     )
     .await
 }

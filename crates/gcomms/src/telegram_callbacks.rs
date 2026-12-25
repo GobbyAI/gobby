@@ -4,8 +4,9 @@
 //! The markup [`TelegramCallbackRegistry::register_keyboard`] returns carries live tokens,
 //! and a resolved [`InboundMessage`] carries the button's value: log neither.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -116,6 +117,7 @@ struct CallbackEntry {
     expires_at: Instant,
     /// The message the keyboard was delivered on; `None` until delivery is confirmed.
     message_id: Option<String>,
+    native_binding: Option<Arc<()>>,
 }
 
 /// Opaque callback tokens for delivered keyboards, in memory, oldest evicted first.
@@ -204,6 +206,7 @@ impl TelegramCallbackRegistry {
                     thread_id: scope.thread_id.map(str::to_owned),
                     expires_at: now + ttl,
                     message_id: None,
+                    native_binding: None,
                 });
                 if self.entries.len() > self.max_entries {
                     self.entries.pop_front();
@@ -217,11 +220,71 @@ impl TelegramCallbackRegistry {
 
     /// Pin a delivered keyboard's tokens to the message that carries them.
     pub fn bind_keyboard(&mut self, markup: &Value, message_id: &str) {
-        for token in keyboard_tokens(markup) {
-            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.token == token) {
+        let tokens: HashSet<_> = keyboard_tokens(markup).collect();
+        let chats: HashSet<_> = self
+            .entries
+            .iter()
+            .filter(|entry| tokens.contains(entry.token.as_str()))
+            .map(|entry| entry.chat_id.clone())
+            .collect();
+        for entry in &mut self.entries {
+            if tokens.contains(entry.token.as_str()) {
                 entry.message_id = Some(message_id.to_owned());
+                entry.native_binding = Some(Arc::new(()));
+            } else if entry.message_id.as_deref() == Some(message_id)
+                && chats.contains(&entry.chat_id)
+            {
+                entry.native_binding = None;
             }
         }
+    }
+
+    pub(crate) fn inspect_native(
+        &self,
+        origin: &crate::telegram_adapter::CallbackOrigin<'_>,
+        channel_id: uuid::Uuid,
+    ) -> Option<(crate::telegram_adapter::CallbackCandidate, Arc<()>)> {
+        let token = origin.data.strip_prefix(CALLBACK_PREFIX)?;
+        let message_id = origin.message_id.as_ref()?;
+        let topic_id = origin.native_topic()?;
+        let entry = self.entries.iter().find(|entry| {
+            entry.token == token
+                && entry.expires_at > Instant::now()
+                && entry.chat_id == origin.chat_id
+                && entry.message_id.as_ref() == Some(message_id)
+                && entry.thread_id == origin.thread_id
+        })?;
+        let action = entry.selection.action.clone();
+        let session_id = match entry.selection.session_id.as_deref() {
+            Some(session) => Some(session.parse().ok()?),
+            None if action.as_deref() == Some("agent_target") => None,
+            None => return None,
+        };
+        Some((
+            crate::telegram_adapter::CallbackCandidate {
+                channel_id,
+                sender_id: origin.user_id.clone(),
+                chat_id: origin.chat_id.clone(),
+                message_id: message_id.clone(),
+                topic_id,
+                session_id,
+                action,
+                source_id: Some(entry.selection.source_id.as_deref()?.parse().ok()?),
+                keyboard_generation: callback_generation(origin.data),
+            },
+            entry.native_binding.clone()?,
+        ))
+    }
+
+    pub(crate) fn consume_native(&mut self, binding: &Arc<()>) -> Option<CallbackSelection> {
+        let index = self.entries.iter().position(|entry| {
+            entry.expires_at > Instant::now()
+                && entry
+                    .native_binding
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, binding))
+        })?;
+        self.entries.remove(index).map(|entry| entry.selection)
     }
 
     /// Forget a keyboard that was never delivered.
@@ -287,27 +350,32 @@ pub fn telegram_callback_message(
     payload: &Value,
     registry: &mut TelegramCallbackRegistry,
 ) -> Option<InboundMessage> {
-    let query = payload.get("callback_query")?;
-    let callback_id = query.get("id")?.as_str().filter(|id| !id.is_empty())?;
-    let from_user = query.get("from")?;
-    let source_message = query.get("message")?;
-    let chat = source_message.get("chat")?;
-    let chat_id = platform_identifier(chat.get("id"))?;
-    let user_id = platform_identifier(from_user.get("id"))?;
-    let thread_id = source_message
-        .get("message_thread_id")
-        .and_then(Value::as_u64)
-        .filter(|&id| id > 0)
-        .map(|id| id.to_string());
-    let source_message_id = platform_identifier(source_message.get("message_id"));
-    // Anything but a string is as invalid as data without the prefix.
-    let callback_data = query.get("data").and_then(Value::as_str).unwrap_or("");
+    let origin = crate::telegram_adapter::CallbackOrigin::parse(payload)?;
     let resolution = registry.resolve(
-        callback_data,
-        &chat_id,
-        thread_id.as_deref(),
-        source_message_id.as_deref(),
+        origin.data,
+        &origin.chat_id,
+        origin.thread_id.as_deref(),
+        origin.message_id.as_deref(),
     );
+    Some(callback_message(payload, origin, resolution))
+}
+
+pub(crate) fn callback_message(
+    payload: &Value,
+    origin: crate::telegram_adapter::CallbackOrigin<'_>,
+    resolution: CallbackResolution,
+) -> InboundMessage {
+    let crate::telegram_adapter::CallbackOrigin {
+        callback_id,
+        from_user,
+        chat,
+        chat_id,
+        user_id,
+        thread_id,
+        message_id: source_message_id,
+        data: callback_data,
+        ..
+    } = origin;
     let username = from_user.get("username");
     let external_username = username
         .and_then(Value::as_str)
@@ -371,7 +439,7 @@ pub fn telegram_callback_message(
     if let Some(source_message_id) = source_message_id {
         set("callback_source_message_id", json!(source_message_id));
     }
-    Some(InboundMessage {
+    InboundMessage {
         content,
         content_type: "callback".to_owned(),
         platform_message_id: Some(format!("callback:{callback_id}")),
@@ -383,7 +451,7 @@ pub fn telegram_callback_message(
         }),
         attachments: Vec::new(),
         metadata,
-    })
+    }
 }
 
 /// The keyboard generation a callback token was issued for (0 when untagged). A tag that
@@ -486,7 +554,7 @@ fn required_string<'a>(
 }
 
 /// A string or integer platform ID as text; anything else is refused.
-fn platform_identifier(value: Option<&Value>) -> Option<String> {
+pub(crate) fn platform_identifier(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::String(text) => Some(py_strip(text).to_owned()).filter(|text| !text.is_empty()),
         Value::Number(number) if number.is_i64() || number.is_u64() => Some(number.to_string()),

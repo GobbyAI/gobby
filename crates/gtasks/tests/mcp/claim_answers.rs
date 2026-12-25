@@ -13,11 +13,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_tasks::mcp::create_candidate_fragment;
 use gobby_tasks::write::claim_transfer::{Fingerprint, FingerprintRead};
 
 use super::claim::{Activity, seed_variables, status_of, variables_of};
-use super::update::seed_recorded;
+use super::update::{insert_definitions, insert_session, seed_recorded};
 use super::*;
 
 macro_rules! claim_case {
@@ -41,12 +42,12 @@ macro_rules! claim_seed {
     };
 }
 
-const PROJECT: &str = "da100000-0000-4000-8000-000000000001";
+pub(super) const PROJECT: &str = "da100000-0000-4000-8000-000000000001";
 /// Sessions of [`PROJECT`], `#1` and `#2`.
-const CALLER: &str = "da100000-0000-4000-8000-000000000011";
-const OWNER: &str = "da100000-0000-4000-8000-000000000012";
+pub(super) const CALLER: &str = "da100000-0000-4000-8000-000000000011";
+pub(super) const OWNER: &str = "da100000-0000-4000-8000-000000000012";
 /// Open tasks of [`PROJECT`], `#1` and `#2`.
-const TASK: &str = "da100000-0000-4000-8000-000000000021";
+pub(super) const TASK: &str = "da100000-0000-4000-8000-000000000021";
 const OTHER_TASK: &str = "da100000-0000-4000-8000-000000000022";
 /// The project the recorded cross-project claim names, `uuid5(<recorder namespace>, "<case>/peer")`.
 const RECORDED_PEER: &str = "4b363037-e10b-5ca4-a66f-335699d005c0";
@@ -112,7 +113,7 @@ impl CheckoutProbe for Probe {
     }
 }
 
-async fn seed(client: &Client) -> Result<()> {
+pub(super) async fn seed(client: &Client) -> Result<()> {
     seed_machine(client).await?;
     client
         .execute(
@@ -213,7 +214,7 @@ fn create_registry(url: &str, probe: Option<Arc<dyn CheckoutProbe>>) -> Result<T
     Ok(registry(vec![create_candidate_fragment(
         pool(url)?,
         MACHINE.parse()?,
-        false,
+        config_channel(ConfigEpoch::unpublished()).1,
         Some(Activity::new(url, true)?),
         probe,
     )])?)
@@ -308,7 +309,11 @@ async fn assert_adopted(client: &Client, task: &str) -> Result<()> {
 /// Replay one recorded refusal: the whole answer, and nothing written.
 fn replay_refusal(case: &Case, peer: Option<&str>) -> Result<()> {
     with_database_url(async |url, client| {
-        let (context, _policy) = seed_recorded(&client, case, peer).await?;
+        let (mut context, _policy) = seed_recorded(&client, case, peer).await?;
+        if matches!(context.caller, Some(ToolCaller::Agent { .. })) {
+            let child = context.session_id.clone().expect("the child's session");
+            context = spawn_run(&client, case.project, &child, None).await?;
+        }
         let recording = parsed(case.json);
         let before = snapshot(&client).await?;
         let registry = claim_registry(&url, None)?;
@@ -517,6 +522,72 @@ fn claim_task_adopts_the_unchanged_edits_made_before_it() -> Result<()> {
 }
 
 #[test]
+fn claim_in_another_checkout_preserves_the_earlier_tasks_attribution() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let first = claim_registry(&url, Some(Probe::bound(CHECKOUT)))?;
+        let answer = claim(&first, json!({"task_id": "#1"})).await;
+        assert_answer(&answer, &claimed(TASK, "#1"), "first claim");
+
+        let mut before = variables_of(&client, CALLER).await?;
+        before["task_live_edit_starts"] = json!({TASK: {CHECKOUT: {"kept.rs": 7.5}}});
+        before["task_edited_checkout_times"] = json!({TASK: {CHECKOUT: {"kept.rs": 8.5}}});
+        before["task_edited_file_checkouts"] = json!({TASK: {CHECKOUT: ["kept.rs"]}});
+        before["task_edited_file_checkouts_history"] = json!({TASK: {CHECKOUT: ["kept.rs"]}});
+        before["session_unclaimed_edits"] = json!({
+            OTHER_CHECKOUT: {"later.rs": {"digest": "digest-later.rs", "edited_at": 9.5}},
+        });
+        before["session_dirty_file_checkouts"] =
+            json!({CHECKOUT: ["kept.rs"], OTHER_CHECKOUT: ["later.rs"]});
+        let seeded = client
+            .execute(
+                "UPDATE session_variables SET variables = $2 WHERE session_id = $1::text::uuid",
+                &[&CALLER, &before],
+            )
+            .await?;
+        assert_eq!(seeded, 1);
+        let before = variables_of(&client, CALLER).await?;
+
+        let rebound = client
+            .execute(
+                "UPDATE project_checkouts SET root_path = $3
+                 WHERE project_id = $1::text::uuid AND machine_id = $2::text::uuid",
+                &[&PROJECT, &MACHINE, &OTHER_CHECKOUT],
+            )
+            .await?;
+        assert_eq!(rebound, 1);
+        let later = claim_registry(&url, Some(Probe::bound(OTHER_CHECKOUT)))?;
+        let answer = claim(&later, json!({"task_id": "#2"})).await;
+        assert_answer(&answer, &claimed(OTHER_TASK, "#2"), "later claim");
+        let after = variables_of(&client, CALLER).await?;
+        assert_eq!(after["active_task_id"], OTHER_TASK);
+        assert!(after["session_unclaimed_edits"].is_null());
+        assert_eq!(task_owner(&client, TASK).await?.as_deref(), Some(CALLER));
+        assert_eq!(
+            task_owner(&client, OTHER_TASK).await?.as_deref(),
+            Some(CALLER)
+        );
+        for (key, expected_later) in [
+            ("task_live_edit_starts", json!({"later.rs": 9.5})),
+            ("task_edited_checkout_times", json!({"later.rs": 9.5})),
+            ("task_edited_file_checkouts", json!(["later.rs"])),
+            ("task_edited_file_checkouts_history", json!(["later.rs"])),
+        ] {
+            assert_eq!(
+                after[key][TASK][CHECKOUT], before[key][TASK][CHECKOUT],
+                "{key}"
+            );
+            assert_eq!(
+                after[key][OTHER_TASK],
+                json!({OTHER_CHECKOUT: expected_later}),
+                "{key}"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn create_task_adopts_the_unchanged_edits_made_before_its_claim() -> Result<()> {
     with_database_url(async |url, client| {
         seed(&client).await?;
@@ -684,6 +755,399 @@ fn edits_that_change_while_they_are_read_refuse_the_claim() -> Result<()> {
                 .get(0);
             assert_eq!(tasks, 2, "{tool}");
         }
+        Ok(())
+    })
+}
+
+/// The session that spawned a run whose parent no recording names.
+const SPAWNER: &str = "da100000-0000-4000-8000-000000000013";
+
+/// Make `child` a spawned session: its running agent run, spawned by `lineage`'s session for
+/// `lineage`'s task, or by [`SPAWNER`] for none. Answers the context of a call by that run.
+async fn spawn_run(
+    client: &Client,
+    project: &str,
+    child: &str,
+    lineage: Option<(&str, &str)>,
+) -> Result<ToolContext> {
+    let (parent, task) = match lineage {
+        Some((parent, task)) => (parent, Some(task)),
+        None => {
+            let spawner = (SPAWNER, "synthetic-spawner", project, 99);
+            insert_session(client, spawner, "synthetic-plain", false).await?;
+            (SPAWNER, None)
+        }
+    };
+    let run: String = client
+        .query_one(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     provider, status, prompt, task_id)
+             VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3::text::uuid, 'codex',
+                     'running', 'fixture', $4::text::uuid)
+             RETURNING id::text",
+            &[&MACHINE, &parent, &child, &task],
+        )
+        .await?
+        .get(0);
+    let bound = client
+        .execute(
+            "UPDATE sessions SET agent_run_id = $2::text::uuid, parent_session_id = $3::text::uuid,
+                                 agent_depth = 1
+             WHERE id = $1::text::uuid",
+            &[&child, &run, &parent],
+        )
+        .await?;
+    assert_eq!(bound, 1);
+    Ok(ToolContext {
+        caller: Some(ToolCaller::Agent {
+            session_id: child.to_owned(),
+            user_id: None,
+            project_id: project.to_owned(),
+            agent_run_id: Some(run),
+        }),
+        ..session_context(child, project)
+    })
+}
+
+/// A spawned child claims its parent's task, with no `force`, while its run of that task lives.
+#[test]
+fn claim_task_replays_pythons_answer_to_the_owners_agent_run() -> Result<()> {
+    let case = claim_case!(
+        "tasks_mcp_authority_lineage_claim",
+        "f3354a0b-fd10-5f00-8bf6-fc74377c55e9",
+        claim_seed!("tasks_mcp_authority_lineage_claim")
+    );
+    with_database_url(async |url, client| {
+        let (context, _policy) = seed_recorded(&client, &case, None).await?;
+        let child = context.session_id.clone().expect("the child's session");
+        // The recorder gives an agent-run principal its run; the seed then names the run's
+        // parent and task.
+        let row = client
+            .query_one(
+                "SELECT claimed_by_session_id::text, id::text FROM tasks",
+                &[],
+            )
+            .await?;
+        let lineage = Some((row.get(0), row.get(1)));
+        let context = spawn_run(&client, case.project, &child, lineage).await?;
+        let recording = parsed(case.json);
+        let answer = answer(
+            &claim_registry(&url, None)?,
+            "claim_task",
+            context,
+            recording["invocation"]["arguments"].clone(),
+        )
+        .await;
+        assert_answer(&answer, &recording["response"], case.name);
+        let task = recording["response"]["result"]["task_id"]
+            .as_str()
+            .expect("the recorded task");
+        assert_eq!(
+            task_owner(&client, task).await?.as_deref(),
+            Some(child.as_str())
+        );
+        // The recorded `worked_on` link is not the tool's: Python's proxy runs the observer
+        // `detect_task_claim` (`workflows/observers.py:282-284`) after a spawned agent's call.
+        // Natively the gateway runs it (#25976).
+        assert_eq!(
+            session_task_links(&client).await?,
+            [link(task, &child, "claimed")]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn claim_task_replays_pythons_conflict_answer_to_an_agent_run() -> Result<()> {
+    let case = claim_case!(
+        "tasks_mcp_authority_seat_claims_claim_foreign",
+        "843bcfa9-02e7-5bd3-b38a-51b9946c049d",
+        claim_seed!("tasks_mcp_authority_seat_claims_claim_foreign")
+    );
+    replay_refusal(&case, None)
+}
+
+/// With no caller at all, and with an operator's key.
+#[test]
+fn claim_task_replays_pythons_answer_without_a_session() -> Result<()> {
+    let case = claim_case!(
+        "tasks_mcp_authority_no_session_context_claim",
+        "23a6562a-b3a1-5808-9d72-ff9400ff6eb7",
+        claim_seed!("tasks_mcp_authority_no_session_context_claim")
+    );
+    with_database_url(async |url, client| {
+        let (context, _policy) = seed_recorded(&client, &case, None).await?;
+        let recording = parsed(case.json);
+        let before = snapshot(&client).await?;
+        let registry = claim_registry(&url, None)?;
+        let operator = ToolCaller::ApiKey {
+            user_id: "operator".to_owned(),
+        };
+        for caller in [None, Some(operator)] {
+            let context = ToolContext {
+                caller,
+                ..context.clone()
+            };
+            let arguments = recording["invocation"]["arguments"].clone();
+            let answer = answer(&registry, "claim_task", context, arguments).await;
+            assert_answer(&answer, &recording["response"], case.name);
+        }
+        assert_eq!(snapshot(&client).await?, before);
+        Ok(())
+    })
+}
+
+macro_rules! sibling {
+    ($name:literal, $project:literal) => {
+        claim_case!($name, $project, claim_seed!($name))
+    };
+}
+
+pub(super) fn reopen_ok() -> Case {
+    sibling!(
+        "tasks_mcp_reopen_task_ok",
+        "ca1aa75d-574b-5a36-b032-22f65dde6101"
+    )
+}
+
+pub(super) fn escalate_ok() -> Case {
+    sibling!(
+        "tasks_mcp_escalate_task_ok",
+        "bd50356f-8eac-5ff2-ae16-f0011319ebc0"
+    )
+}
+
+pub(super) fn de_escalate_ok() -> Case {
+    sibling!(
+        "tasks_mcp_de_escalate_task_ok",
+        "70a1da05-eece-5450-84c5-22902a006670"
+    )
+}
+
+pub(super) fn link_ok() -> Case {
+    sibling!(
+        "tasks_mcp_link_task_to_session_ok",
+        "d277d2d3-9fdc-53b0-91c1-eb20e0b16889"
+    )
+}
+
+pub(super) fn delete_ok() -> Case {
+    sibling!(
+        "tasks_mcp_delete_task_ok",
+        "c9f03b67-8254-555d-a5db-2fc93c3d685b"
+    )
+}
+
+/// The tasks, session links and lifecycle events, without the times each run stamps.
+async fn rows(client: &Client) -> Result<Vec<String>> {
+    Ok(client
+        .query(
+            "SELECT concat_ws(' ', 'task', id, coalesce(claimed_by_session_id::text, '-'),
+                              is_escalated, coalesce(escalation_reason, '-'),
+                              closed_at IS NULL, coalesce(closed_reason, '-'),
+                              coalesce(description, '-')) FROM tasks
+             UNION ALL SELECT concat_ws(' ', 'link', task_id, session_id, action)
+                       FROM session_tasks
+             UNION ALL SELECT concat_ws(' ', 'event', task_id, coalesce(from_state, '-'),
+                                        to_state, reason, by_actor) FROM task_lifecycle_events
+             ORDER BY 1",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+/// Python asks only whether a session is calling, so an agent run gets the answer and the row
+/// changes recorded for a session.
+fn replay_for_an_agent_run(case: &Case) -> Result<()> {
+    let recording = parsed(case.json);
+    let tool = recording["invocation"]["tool"].as_str().expect("tool");
+    let mut changes = Vec::new();
+    for spawned in [false, true] {
+        with_database_url(async |url, client| {
+            let caller = if tool.ends_with("_task_claim") {
+                seed_transfer(&client, case, "coordinator", &coordinator()).await?;
+                TRANSFER_CALLER
+            } else {
+                seed_machine(&client).await?;
+                replay(&client, case).await?;
+                insert_definitions(&client, case.project).await?;
+                insert_session(
+                    &client,
+                    (REOPEN_WRITER, case.name, case.project, 1),
+                    "synthetic-plain",
+                    false,
+                )
+                .await?;
+                REOPEN_WRITER
+            };
+            let registry = if tool == "delete_task" {
+                delete_registry(&url, &Vacated::new(true))?
+            } else {
+                let probe = ScriptedProbe::new(CheckoutState::Clean);
+                transfer_registry(&url, Some(probe))?.0
+            };
+            let context = if spawned {
+                spawn_run(&client, case.project, caller, None).await?
+            } else {
+                session_context(caller, case.project)
+            };
+            let before = rows(&client).await?;
+            let arguments = recording["invocation"]["arguments"].clone();
+            let answer = answer(&registry, tool, context, arguments).await;
+            assert_answer(
+                &answer,
+                &recorded_transfer_answer(case),
+                &format!("{tool}, agent run: {spawned}"),
+            );
+            let after = rows(&client).await?;
+            assert_ne!(after, before, "{tool}");
+            changes.push(after);
+            Ok(())
+        })?;
+    }
+    // Both runs are skipped without a test hub.
+    if let [session, agent_run] = &changes[..] {
+        assert_eq!(agent_run, session, "{tool}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reopen_task_answers_an_agent_run_as_python_does() -> Result<()> {
+    replay_for_an_agent_run(&reopen_ok())
+}
+
+#[test]
+fn escalate_task_answers_an_agent_run_as_python_does() -> Result<()> {
+    replay_for_an_agent_run(&escalate_ok())
+}
+
+#[test]
+fn de_escalate_task_answers_an_agent_run_as_python_does() -> Result<()> {
+    replay_for_an_agent_run(&de_escalate_ok())
+}
+
+#[test]
+fn link_task_to_session_answers_an_agent_run_as_python_does() -> Result<()> {
+    replay_for_an_agent_run(&link_ok())
+}
+
+#[test]
+fn release_task_claim_answers_an_agent_run_as_python_does() -> Result<()> {
+    replay_for_an_agent_run(&release_ok())
+}
+
+#[test]
+fn hand_off_task_claim_answers_an_agent_run_as_python_does() -> Result<()> {
+    replay_for_an_agent_run(&hand_off_ok())
+}
+
+#[test]
+fn delete_task_answers_an_agent_run_as_python_does() -> Result<()> {
+    replay_for_an_agent_run(&delete_ok())
+}
+
+/// [`snapshot`] with the sessions, for a call refused before it touches any.
+pub(super) async fn snapshot_with_sessions(client: &Client) -> Result<Vec<String>> {
+    let mut rows = snapshot(client).await?;
+    rows.extend(
+        client
+            .query(
+                "SELECT 'session ' || to_jsonb(s)::text FROM sessions s ORDER BY 1",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get::<_, String>(0)),
+    );
+    Ok(rows)
+}
+
+/// The dispatcher names the session and project the run's credential proves, or the call is
+/// refused before any read, session activity or write. Every tool is called with each mismatch
+/// before an answer is compared, so a wrong answer hides no write.
+#[test]
+fn an_agent_run_dispatched_as_another_session_is_refused() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let verified = spawn_run(&client, PROJECT, CALLER, Some((OWNER, TASK))).await?;
+        // Not active, so that marking either session active would show.
+        client
+            .execute("UPDATE sessions SET status = 'paused'", &[])
+            .await?;
+        let before = snapshot_with_sessions(&client).await?;
+        let activity = Activity::new(&url, true)?;
+        let claims = registry(gobby_tasks::mcp::claim_candidate_fragments(
+            pool(&url)?,
+            MACHINE.parse()?,
+            None,
+            None,
+            Some(Arc::clone(&activity) as _),
+        ))?;
+        let deletes = delete_registry(&url, &Vacated::new(true))?;
+        let claim = ("claim_task".to_owned(), json!({"task_id": TASK}));
+        let siblings = [
+            reopen_ok(),
+            escalate_ok(),
+            de_escalate_ok(),
+            link_ok(),
+            release_ok(),
+            hand_off_ok(),
+            delete_ok(),
+        ]
+        .map(|case| {
+            let invocation = parsed(case.json)["invocation"].clone();
+            let tool = invocation["tool"].as_str().expect("tool").to_owned();
+            let mut arguments = invocation["arguments"].clone();
+            // A task that exists whichever project is dispatched.
+            arguments["task_id"] = json!(TASK);
+            (tool, arguments)
+        });
+        let other_session = ToolContext {
+            session_id: Some(OWNER.to_owned()),
+            ..verified.clone()
+        };
+        let other_project = ToolContext {
+            project_id: Some(RECORDED_PEER.to_owned()),
+            ..verified
+        };
+        let mut touched = Vec::new();
+        let mut answers = Vec::new();
+        let mut refusals = Vec::new();
+        for (tool, arguments) in std::iter::once(claim).chain(siblings) {
+            let registry = if tool == "delete_task" {
+                &deletes
+            } else {
+                &claims
+            };
+            for (mismatch, context) in [
+                ("another session", &other_session),
+                ("another project", &other_project),
+            ] {
+                let case = format!("{tool}, {mismatch}");
+                let answer = answer(registry, &tool, context.clone(), arguments.clone()).await;
+                let asked = activity.take_asked();
+                if !asked.is_empty() {
+                    touched.push(format!("{case}: activity of {asked:?}"));
+                }
+                if snapshot_with_sessions(&client).await? != before {
+                    touched.push(format!("{case}: rows changed, here or in an earlier call"));
+                }
+                answers.push((case.clone(), answer));
+                refusals.push((
+                    case,
+                    json!({"raised": format!(
+                        "EXECUTION_ERROR: {tool} requires the verified session and project"
+                    )}),
+                ));
+            }
+        }
+        assert_eq!(touched, Vec::<String>::new());
+        assert_eq!(answers.len(), 16);
+        assert_eq!(answers, refusals);
         Ok(())
     })
 }

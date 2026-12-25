@@ -32,17 +32,204 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::hook_runtime::hook_extensions::{
+    HookDoor, HookExtensionInputs, hook_extensions_with_watchdog,
+};
+use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
 use gobby_daemon::front_door::registry::selectable;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
 };
-use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
+use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_test_support::credentials::mint_session_token;
+#[cfg(unix)]
+use gobby_test_support::credentials::write_capability_signing_key;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
+use uuid::Uuid;
+
+use crate::hook_execution::lane_handles;
+
+#[path = "hooks_ingress/answer_hold.rs"]
+mod answer_hold;
+#[path = "hooks_ingress/delivery_facts.rs"]
+mod delivery_facts;
+#[path = "hooks_ingress/door_composition.rs"]
+mod door_composition;
+#[path = "hooks_ingress/fail_safe_door.rs"]
+mod fail_safe_door;
+#[path = "hooks_ingress/fence_carry.rs"]
+mod fence_carry;
+#[path = "hooks_ingress/replay.rs"]
+mod replay;
+#[path = "hooks_ingress/run_command.rs"]
+mod run_command;
+#[path = "hooks_ingress/session_admission.rs"]
+mod session_admission;
+#[path = "hooks_ingress/session_credential.rs"]
+mod session_credential;
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_unix_only_hook_effects_refuse_before_mutation() -> anyhow::Result<()> {
+    use crate::node_support::fake_hub::FakeHub;
+    use gobby_daemon::{
+        front_door::{hook_runtime::path_host::HubPathFacts, relay::HubRelay},
+        nodes::{
+            agents::{NodeAgents, launch::LaunchContext, sandbox::runtime::SrtInstallation},
+            hooks::{drain::drain_once, ledger::Ledger},
+        },
+        state::NodeServices,
+    };
+
+    let hub = FakeHub::start().await?;
+    let home = tempfile::tempdir()?;
+    let node = NodeServices {
+        bootstrap_path: home.path().join("bootstrap.yaml"),
+        relay: HubRelay::new(&hub.origin, None)?,
+        serves_attachments: false,
+        serves_chat_history: false,
+        hook_ledger: Ledger::new(home.path().join("hooks/inbox")),
+        agents: Arc::new(NodeAgents::open(home.path())?),
+        launch: Arc::new(LaunchContext {
+            installation: SrtInstallation {
+                root: Default::default(),
+                node: Default::default(),
+                runner: Default::default(),
+            },
+            front_door_url: hub.origin.clone(),
+            home: home.path().to_path_buf(),
+            path_env: String::new(),
+            ambient: Default::default(),
+            cache_env: Default::default(),
+            daemon_port: 0,
+            websocket_port: 0,
+            platform: "windows".to_owned(),
+        }),
+    };
+    let ledger = &node.hook_ledger;
+    std::fs::create_dir_all(&ledger.inbox)?;
+    let pending = ledger.inbox.join("pending.json");
+    let bytes = b"preserve the pending hook bytes";
+    std::fs::write(&pending, bytes)?;
+    let before = std::fs::read_dir(&ledger.inbox)?.count();
+
+    let error = drain_once(&node, ledger)
+        .await
+        .expect_err("Windows must refuse the POSIX spool drain");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::Unsupported)
+    );
+    assert_eq!(std::fs::read(pending)?, bytes);
+    assert_eq!(std::fs::read_dir(&ledger.inbox)?.count(), before);
+    assert!(!ledger.inbox.join(".drain.lock").exists());
+    assert!(!ledger.inbox.join(".drain-claims").exists());
+    assert!(hub.requests().is_empty());
+    assert!(HubPathFacts::from_process().is_none());
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unsupported_file_effects_preserve_unowned_paths() -> anyhow::Result<()> {
+    use gobby_agents::effects::{
+        LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
+        WorkspaceMode,
+    };
+    use gobby_daemon::{
+        agent_effects::AgentEffects, checkout_cargo_link::link_checkout_cargo_target,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let worktree = home.join("worktrees/project/recovery");
+    let clone = home.join("clones/project/ordinary");
+    let source = home.join("source");
+    let git_info = source.join(".git/info");
+    let checkout_git_info = worktree.join(".git/info");
+    std::fs::create_dir_all(&checkout_git_info)?;
+    std::fs::create_dir_all(&git_info)?;
+    std::fs::create_dir_all(&clone)?;
+    let generated = worktree.join("Cargo.toml");
+    let cloned_file = clone.join("preserve.txt");
+    let exclude = git_info.join("exclude");
+    let checkout_exclude = checkout_git_info.join("exclude");
+    let receipt_root = home.join("cargo-cache");
+    let worktree_lock = home.join("worktrees/project/.recovery.removal.lock");
+    let clone_lock = home.join("clones/project/.ordinary.removal.lock");
+    std::fs::write(&generated, b"[workspace]\n")?;
+    std::fs::write(&cloned_file, b"preserve the clone\n")?;
+    std::fs::write(&exclude, b"# existing exclusion\n")?;
+    std::fs::write(&checkout_exclude, b"# existing checkout exclusion\n")?;
+
+    // This pool is constructed but never opened by the refused operation.
+    let pool = run_pool("postgresql://127.0.0.1:9/unused");
+    let effects = AgentEffects::new(home, None, pool);
+    let project_id = Uuid::parse_str(PROJECT_ID)?;
+    for (path, branch, mode, surface) in [
+        (
+            &worktree,
+            Some("recovery"),
+            WorkspaceMode::Worktree,
+            LocalRemovalSurface::Recovery,
+        ),
+        (
+            &worktree,
+            Some("recovery"),
+            WorkspaceMode::Worktree,
+            LocalRemovalSurface::Http,
+        ),
+        (&clone, None, WorkspaceMode::Clone, LocalRemovalSurface::Mcp),
+    ] {
+        let outcome = effects
+            .local_workspace_remove(LocalWorkspaceRemove {
+                project_id,
+                mode,
+                path: path.clone(),
+                branch_name: branch.map(str::to_owned),
+                source_root: source.clone(),
+                base_branch: None,
+                force: false,
+                force_delete_branch: false,
+                merged_into: None,
+                surface,
+            })
+            .await;
+        assert!(
+            matches!(
+                &outcome,
+                LocalRemoveOutcome::Refused { error_code: Some(code), .. } if code == "unsupported_platform"
+            ),
+            "{mode:?} via {surface:?}: {outcome:?}"
+        );
+    }
+    assert!(!worktree_lock.exists());
+    assert!(!clone_lock.exists());
+    assert_eq!(std::fs::read(cloned_file)?, b"preserve the clone\n");
+    assert!(!link_checkout_cargo_target(
+        &receipt_root,
+        &worktree,
+        PROJECT_ID
+    ));
+    assert!(!receipt_root.exists());
+    assert!(!worktree.join("target").exists());
+    assert_eq!(std::fs::read(generated)?, b"[workspace]\n");
+    assert_eq!(std::fs::read(exclude)?, b"# existing exclusion\n");
+    assert_eq!(
+        std::fs::read(checkout_exclude)?,
+        b"# existing checkout exclusion\n"
+    );
+    Ok(())
+}
 
 const HOOK_PATH: &str = "/api/hooks/execute";
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
@@ -56,7 +243,7 @@ static BREAK_GLASS: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_
 /// that names its session presents that session's own token signed with it, as ghook presents
 /// the credential Python's `issue_session_api_token` minted: a session selector beside
 /// break-glass is refused 403 `session_requires_bound_credential`, in Python as here.
-static SIGNING_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+pub(crate) static SIGNING_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
     let mut key = [0; 32];
     key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -88,10 +275,10 @@ fn corpus_rows(kind: &str) -> Value {
 }
 
 /// Resolves one synthetic key to one remote machine and counts every lookup.
-struct RemoteKey {
-    known_hash: String,
-    machine_id: String,
-    calls: AtomicUsize,
+pub(crate) struct RemoteKey {
+    pub(crate) known_hash: String,
+    pub(crate) machine_id: String,
+    pub(crate) calls: AtomicUsize,
 }
 
 impl KeyResolver for RemoteKey {
@@ -106,19 +293,19 @@ impl KeyResolver for RemoteKey {
     }
 }
 
-fn known_key() -> String {
+pub(crate) fn known_key() -> String {
     api_key_format::encode(&[7; 32])
 }
 
 /// What a test door's context carries beyond the defaults.
 #[derive(Default)]
-struct DoorParts {
-    serve_pool: Option<Arc<Pool>>,
-    extensions: ContextExtensions,
-    config: Option<ConfigEpoch>,
+pub(crate) struct DoorParts {
+    pub(crate) serve_pool: Option<Arc<Pool>>,
+    pub(crate) extensions: ContextExtensions,
+    pub(crate) config: Option<ConfigEpoch>,
 }
 
-fn context(home: &Path, parts: DoorParts) -> FamilyContext {
+pub(crate) fn context(home: &Path, parts: DoorParts) -> FamilyContext {
     let epoch = parts.config.unwrap_or_else(ConfigEpoch::unpublished);
     let (config_publisher, config) = config_channel(epoch);
     FamilyContext::new(ContextParts {
@@ -142,7 +329,118 @@ fn door(home: &Path, resolver: Arc<RemoteKey>) -> FrontDoor {
 }
 
 /// The hooks-Native door whose context carries `parts`.
-fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts) -> FrontDoor {
+pub(crate) fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts) -> FrontDoor {
+    door_over(home, resolver, Arc::new(context(home, parts)))
+}
+
+/// The hooks-Native door composed through production's `hook_extensions` over the hub at
+/// `pool`, its adapter port bound from the final context as serve binds it. The returned
+/// `HookDoor` owns the binding; dropping it unbinds the port.
+async fn composed_door(
+    home: &Path,
+    resolver: Arc<RemoteKey>,
+    pool: Arc<Pool>,
+) -> (FrontDoor, HookDoor, Arc<FamilyContext>) {
+    let (hook_door, context) = compose(home, pool).await;
+    hook_door.bind(&context);
+    let door = door_over(home, resolver, Arc::clone(&context));
+    (door, hook_door, context)
+}
+
+/// The final context `hook_extensions` composes over `pool`, with its adapter port not yet
+/// bound.
+async fn compose(home: &Path, pool: Arc<Pool>) -> (HookDoor, Arc<FamilyContext>) {
+    compose_seeded(home, pool, ContextExtensions::default()).await
+}
+
+/// [`compose`] over `extensions` that serve inserted before the door, as its gateway call does.
+async fn compose_seeded(
+    home: &Path,
+    pool: Arc<Pool>,
+    extensions: ContextExtensions,
+) -> (HookDoor, Arc<FamilyContext>) {
+    compose_with_inputs(home, pool, extensions, Vec::new()).await
+}
+
+async fn compose_with_environment(
+    home: &Path,
+    pool: Arc<Pool>,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> (HookDoor, Arc<FamilyContext>) {
+    compose_with_inputs(home, pool, ContextExtensions::default(), environment).await
+}
+
+async fn compose_with_inputs(
+    home: &Path,
+    pool: Arc<Pool>,
+    mut extensions: ContextExtensions,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> (HookDoor, Arc<FamilyContext>) {
+    let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let user_home = home.join("user-home");
+    // Serve inserts the transcript host beside the door, and the door reads its permits and
+    // unconfigured archive from it (serve.rs, serve/hook_door.rs).
+    let transcripts = TranscriptHost::new(Arc::clone(&pool), home.to_path_buf());
+    let archive_dir = transcripts.archive_root(None);
+    let transcript_permits = Arc::clone(transcripts.permits());
+    let hub: Uuid = HUB_MACHINE_ID.parse().expect("the hub machine id");
+    let lanes = lane_handles(&pool, &transcripts, home, hub);
+    extensions.insert(transcripts);
+    let hook_door = hook_extensions_with_watchdog(
+        HookExtensionInputs {
+            pool: Arc::clone(&pool),
+            hub,
+            home: home.to_path_buf(),
+            user_home: Some(user_home.clone()),
+            environment,
+            observer: ObserverHost {
+                user_home,
+                archive_dir,
+                transcript_permits,
+                config,
+                native_failures: Default::default(),
+            },
+            tools: NativeToolsSlot::default(),
+            coordinator: Arc::new(
+                gobby_ingress::sessions::coordinator::SessionCoordinator::default(),
+            ),
+        },
+        &mut extensions,
+        Some(PathBuf::from(env!("CARGO_BIN_EXE_gdaemon"))),
+    )
+    .await;
+    extensions.insert(lanes);
+    let context = Arc::new(context(
+        home,
+        DoorParts {
+            serve_pool: Some(pool),
+            extensions,
+            config: None,
+        },
+    ));
+    (hook_door, context)
+}
+
+/// The hooks-Native door over `context`.
+pub(crate) fn door_over(
+    home: &Path,
+    resolver: Arc<RemoteKey>,
+    context: Arc<FamilyContext>,
+) -> FrontDoor {
+    door_over_form(
+        home,
+        resolver,
+        context,
+        gobby_core::family::StartForm::Worker,
+    )
+}
+
+pub(crate) fn door_over_form(
+    home: &Path,
+    resolver: Arc<RemoteKey>,
+    context: Arc<FamilyContext>,
+    form: gobby_core::family::StartForm,
+) -> FrontDoor {
     let auth = Arc::new(
         AuthState::new(
             "synthetic-secret".into(),
@@ -155,7 +453,8 @@ fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts) -> FrontDo
     let mut state = FrontDoorState::new(backend, BackendState::Down, auth)
         .with_credential_home(home.to_path_buf())
         .with_agent_authority(Arc::new(LiveSessions));
-    state.context = Arc::new(context(home, parts));
+    state.client = gobby_daemon::front_door::proxy::client_for(form);
+    state.context = context;
     let families = selectable(None, home);
     let routes = BTreeMap::from([("hooks".to_owned(), RouteBackend::Native)]);
     let table = RouteTable::new(&families, &routes, &state);
@@ -201,6 +500,7 @@ impl Home {
         #[cfg(unix)]
         std::fs::set_permissions(&break_glass, std::fs::Permissions::from_mode(0o600))
             .expect("an owner-only break-glass file");
+        #[cfg(unix)]
         write_capability_signing_key(&path, &SIGNING_KEY).expect("the capability signing key");
         Self { _dir: dir, path }
     }
@@ -295,7 +595,7 @@ impl Rows {
     }
 }
 
-fn unkeyed_resolver() -> Arc<RemoteKey> {
+pub(crate) fn unkeyed_resolver() -> Arc<RemoteKey> {
     Arc::new(RemoteKey {
         known_hash: api_key_format::hash(&known_key()),
         machine_id: REMOTE_MACHINE_ID.into(),
@@ -471,7 +771,7 @@ async fn hook_posts_pass_front_door_authentication() {
 // cloned hub database (`tests/contracts/test_hook_ingress_sequences.py`). The Droid, Grok, AGY
 // and Git parts of the five-CLI decisions wait for their adapters (docs/port/plan-drift.md).
 
-const PROJECT_ID: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
+pub(crate) const PROJECT_ID: &str = "5d0c0e4e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
 const PROJECT_NAME: &str = "synthetic-app";
 const USER_ID: &str = "8b1e2b3c-4d5e-4f60-8172-839405162738";
 const SESSION_ID: &str = "3f2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d";
@@ -643,7 +943,6 @@ fn scrub_session_text(text: &str) -> String {
 /// Claude row `denial` and the Codex row `codex_denial`, each after its CLI's SessionStart.
 /// Hub-backed: without DATABASE_URL naming the isolated test hub it prints a skip line.
 #[test]
-#[ignore = "owed: HOOK-3's production adapter binding (docs/port/record.md, found:HOOK-3)"]
 fn five_cli_decisions_and_git_exit_codes() {
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
@@ -657,14 +956,8 @@ fn five_cli_decisions_and_git_exit_codes() {
         .build()
         .expect("a runtime");
     runtime.block_on(async {
-        let door = door_with(
-            &home.path,
-            unkeyed_resolver(),
-            DoorParts {
-                serve_pool: Some(run_pool(run.url())),
-                ..DoorParts::default()
-            },
-        );
+        let (door, _hook_door, _context) =
+            composed_door(&home.path, unkeyed_resolver(), run_pool(run.url())).await;
         let peer: SocketAddr = PEER.parse().expect("the peer address");
         let mut rows = Rows::default();
         let deliver = async |envelope_id: &str, body: Value| {
@@ -788,6 +1081,58 @@ async fn absent_manager_answers_retry_unavailable() {
     assert!(report.is_empty(), "{report}");
 }
 
+/// The Notification envelope with `levels` nested JSON containers in all: the envelope
+/// object, its `input_data` object, and a chain of arrays under `input_data.nested`.
+fn nested_envelope(levels: usize) -> Value {
+    let mut chain = json!([]);
+    for _ in 3..levels {
+        chain = Value::Array(vec![chain]);
+    }
+    let mut body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    body["input_data"]["nested"] = chain;
+    body
+}
+
+/// serde_json parses 127 nested containers and refuses the 128th
+/// (`serde_json::de::Deserializer::remaining_depth`). The door answers a body past that bound
+/// as it answers any body that is not a JSON object: 400 `JSON object required`, before the
+/// envelope is claimed. The same envelope one level shallower parses and reaches the
+/// absent hook manager.
+#[tokio::test]
+async fn a_body_nested_past_the_parse_bound_is_refused_before_its_claim() {
+    let retry = corpus_rows("retry_classes");
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let mut rows = Rows::default();
+    for (name, levels, want) in [
+        (
+            "128 levels",
+            128,
+            json!({"status": 400, "body": {"detail": "JSON object required"}}),
+        ),
+        ("127 levels", 127, expected(&retry["manager_unavailable"])),
+    ] {
+        let home = Home::new(Some(HUB_MACHINE_ID));
+        let door = door(&home.path, unkeyed_resolver());
+        let envelope_id = format!("n-1767225600000-fixture-depth-{levels}");
+        let response = door
+            .handle(
+                hook_post(&envelope_id, &nested_envelope(levels), None),
+                peer,
+                false,
+            )
+            .await;
+        rows.check(name, want, observe(response).await);
+        if levels == 128 {
+            assert!(
+                !home.marker_path(&envelope_id).exists(),
+                "{name}: the refused envelope was claimed"
+            );
+        }
+    }
+    let report = rows.report();
+    assert!(report.is_empty(), "{report}");
+}
+
 // Red 2b-seam: rows Python recorded over a synthetic adapter. A scripted binding of the
 // adapter execution port stands in for the CLI adapter, so each row also asserts how many
 // times the door ran it (the corpus's adapter_calls).
@@ -804,6 +1149,10 @@ enum Step {
     ReleaseThenGated(Arc<Gate>),
     /// Answers with this exact outcome, evaluated flag included.
     Outcome(AdapterOutcome),
+    /// Runs as `Gated`, then answers with this exact outcome.
+    GatedOutcome(Arc<Gate>, AdapterOutcome),
+    /// Runs as `Gated`, then fails with this error.
+    GatedFail(Arc<Gate>, AdapterExecutionError),
 }
 
 /// A worker the test holds open: it answers `{"continue": true}`, or fails when `fails`.
@@ -847,6 +1196,8 @@ struct ScriptedAdapter {
     events: Mutex<Vec<Option<String>>>,
     /// The session and machine of each delivery's verified agent, in run order.
     agents: Mutex<Vec<Option<(String, String)>>>,
+    /// The hub machine each delivery's admission read, in run order.
+    hubs: Mutex<Vec<Option<uuid::Uuid>>>,
 }
 
 impl ScriptedAdapter {
@@ -857,7 +1208,12 @@ impl ScriptedAdapter {
             seen: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
+            hubs: Mutex::new(Vec::new()),
         })
+    }
+
+    fn hubs(&self) -> Vec<Option<uuid::Uuid>> {
+        self.hubs.lock().expect("the hubs").clone()
     }
 
     fn events(&self) -> Vec<Option<String>> {
@@ -880,6 +1236,8 @@ fn continue_answer() -> AdapterOutcome {
     AdapterOutcome {
         response,
         evaluated: true,
+        credential: None,
+        hold: None,
     }
 }
 
@@ -900,6 +1258,7 @@ impl AdapterExecution for ScriptedAdapter {
             .verified_agent
             .map(|claims| (claims.session_id, claims.machine_id));
         self.agents.lock().expect("the agents").push(agent);
+        self.hubs.lock().expect("the hubs").push(delivery.hub);
         self.seen
             .lock()
             .expect("the deliveries")
@@ -911,6 +1270,16 @@ impl AdapterExecution for ScriptedAdapter {
                 None => Ok(continue_answer()),
                 Some(Step::Fail(error)) => Err(error),
                 Some(Step::Outcome(outcome)) => Ok(outcome),
+                Some(Step::GatedOutcome(gate, outcome)) => {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                    Ok(outcome)
+                }
+                Some(Step::GatedFail(gate, error)) => {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                    Err(error)
+                }
                 Some(Step::Stall(delay)) => {
                     tokio::time::sleep(delay).await;
                     Ok(continue_answer())
@@ -943,7 +1312,16 @@ pub(crate) fn scripted_door(
     adapter: Arc<impl AdapterExecution + 'static>,
     values: Value,
 ) -> FrontDoor {
-    let mut extensions = ContextExtensions::new();
+    scripted_door_with(home, adapter, values, ContextExtensions::new())
+}
+
+/// A [`scripted_door`] whose context also carries `extensions`.
+fn scripted_door_with(
+    home: &Path,
+    adapter: Arc<impl AdapterExecution + 'static>,
+    values: Value,
+    mut extensions: ContextExtensions,
+) -> FrontDoor {
     extensions.insert(AdapterExecutionPort(adapter));
     let Value::Object(values) = values else {
         panic!("config values must be an object");
@@ -1046,6 +1424,68 @@ async fn a_rule_evaluation_timeout_answers_retry_and_releases_the_claim() {
     }
     let report = rows.report();
     assert!(report.is_empty(), "{report}");
+}
+
+/// An unavailable execution (a refused origin among them) releases the claim and records
+/// no answer, so the same envelope runs again once the fault is repaired.
+#[tokio::test]
+async fn an_unavailable_execution_releases_the_claim_for_redelivery() {
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let adapter = ScriptedAdapter::new([Step::Fail(AdapterExecutionError::Unavailable {
+        message: "admitted machine unavailable".into(),
+    })]);
+    let door = scripted_door(&home.path, Arc::clone(&adapter), json!({}));
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let envelope_id = "n-1767225600000-fixture-origin-refused";
+    let body = envelope(HUB_MACHINE_ID, json!("Notification"));
+    let refused = door
+        .handle(hook_post(envelope_id, &body, None), peer, false)
+        .await;
+    assert_eq!(
+        observe_with_calls(refused, &adapter).await,
+        with_calls(&retry["manager_unavailable"], 1)
+    );
+    assert!(
+        !home.marker_path(envelope_id).exists(),
+        "an unavailable execution records no terminal answer"
+    );
+    let repaired = door
+        .handle(hook_post(envelope_id, &body, None), peer, false)
+        .await;
+    assert_eq!(
+        observe_with_calls(repaired, &adapter).await,
+        json!({"status": 200, "body": {"continue": true}, "adapter_calls": 2}),
+        "the released claim lets the redelivery run"
+    );
+}
+
+/// Execution receives the hub machine id admission compared the envelope with, read once at
+/// admission: a later rewrite of the file reaches only the deliveries admitted after it.
+#[tokio::test]
+async fn admission_hands_execution_the_hub_it_read() {
+    const REWRITTEN: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let adapter = ScriptedAdapter::new([]);
+    let door = scripted_door(&home.path, Arc::clone(&adapter), json!({}));
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    for (envelope_id, machine) in [
+        ("n-1767225600000-fixture-hub-first", HUB_MACHINE_ID),
+        ("n-1767225600000-fixture-hub-rewritten", REWRITTEN),
+    ] {
+        std::fs::write(home.path.join("machine_id"), machine).expect("the hub machine id");
+        let body = envelope(machine, json!("Notification"));
+        let response = door
+            .handle(hook_post(envelope_id, &body, None), peer, false)
+            .await;
+        assert_eq!(observe(response).await["status"], json!(200));
+    }
+    assert_eq!(
+        adapter.hubs(),
+        [HUB_MACHINE_ID, REWRITTEN]
+            .map(|id| uuid::Uuid::parse_str(id).ok())
+            .to_vec()
+    );
 }
 
 /// Writes a processed STOP marker whose hold was recorded `age` ago.
@@ -1318,11 +1758,25 @@ async fn late_worker_keeps_then_finalizes_lease() {
         "the request departs at its deadline"
     );
     completes.wait_started().await;
-    // Past the lease TTL the live worker still owns the envelope, so nothing reclaims it.
-    tokio::time::sleep(Duration::from_secs_f64(
-        ENVELOPE_PROCESSING_LEASE_TTL_SECONDS + 1.0,
-    ))
-    .await;
+    // Past the lease TTL the live worker still owns the envelope, so nothing reclaims it:
+    // the reclaim check a redelivery makes is run with its clock a second past the TTL.
+    let past_ttl = time::OffsetDateTime::now_utc()
+        + Duration::from_secs_f64(ENVELOPE_PROCESSING_LEASE_TTL_SECONDS + 1.0);
+    let ledger = home.ledger();
+    assert!(
+        ledger
+            .is_active(kept, Some(past_ttl))
+            .await
+            .expect("the marker read"),
+        "past the lease TTL the live worker's claim is still active"
+    );
+    assert!(
+        !ledger
+            .clear_stale(kept, Some(past_ttl))
+            .await
+            .expect("the reclaim check"),
+        "past the lease TTL nothing reclaims the live worker's envelope"
+    );
     let response = door
         .handle(session_post(kept, &body, kept_session), peer, false)
         .await;
@@ -1394,6 +1848,7 @@ async fn queued_claim_renews_and_lost_claim_never_dispatches() {
                     tokio::time::Instant::now() < deadline,
                     "the queued claim never renewed while it waited for admission"
                 );
+                // test-quality: allow SLEEP_IN_TEST -- a poll for the marker file the renewal writes on a blocking thread; there is no change wait on it
                 tokio::time::sleep(Duration::from_millis(50)).await;
             };
             assert_eq!(
@@ -1830,6 +2285,8 @@ fn outcome(response: Value, evaluated: bool) -> Step {
     Step::Outcome(AdapterOutcome {
         response,
         evaluated,
+        credential: None,
+        hold: None,
     })
 }
 

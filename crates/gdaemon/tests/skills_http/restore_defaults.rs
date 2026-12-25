@@ -12,16 +12,16 @@ use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
-use gobby_core::schema::SchemaRunner;
 use gobby_skills::family::SkillsFamily;
 use gobby_skills::model::RegistryEvent;
 use gobby_skills::registry::Registry;
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tower_service::Service;
 
 use super::replay::snapshot;
+use crate::fixture_database::migrated_database;
 
 type Asset = (&'static str, &'static [u8]);
 type Events = Arc<Mutex<Vec<RegistryEvent>>>;
@@ -41,7 +41,7 @@ const REFUSED: Asset = (
     b"---\nname: synthetic-refused\ndescription: Refused\n---\n\nBody.\n",
 );
 
-fn registry(url: &str) -> Result<(Arc<Registry>, Events)> {
+pub(super) fn registry(url: &str) -> Result<(Arc<Registry>, Events)> {
     let events = Events::default();
     let observed = Arc::clone(&events);
     let pool = Pool::build(
@@ -58,21 +58,15 @@ fn registry(url: &str) -> Result<(Arc<Registry>, Events)> {
     Ok((Arc::new(registry), events))
 }
 
-fn isolated() -> Result<Option<(RunDatabase, postgres::Client)>> {
+pub(super) fn isolated() -> Result<Option<(RunDatabase, postgres::Client)>> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
-    let run = start_run_database(&guard)?;
-    let mut db = connect_readwrite_without_grant(run.url())?;
-    SchemaRunner::new(&mut db, "public")?
-        .with_catalog_lock_wait(
-            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-        )
-        .apply()?;
+    let run = migrated_database(&guard)?;
+    let db = connect_readwrite_without_grant(run.url())?;
     Ok(Some((run, db)))
 }
 
@@ -80,7 +74,7 @@ async fn restore(family: &SkillsFamily, admission: Admission) -> Result<(StatusC
     send(family, Method::POST, PATH, admission, None).await
 }
 
-async fn send(
+pub(super) async fn send(
     family: &SkillsFamily,
     method: Method,
     uri: &str,
@@ -106,7 +100,7 @@ async fn send(
     Ok((status, body))
 }
 
-fn operator() -> Admission {
+pub(super) fn operator() -> Admission {
     Admission::Admitted(Caller::ApiKey {
         user_id: "fixture-user".into(),
         machine_id: "fixture-machine".into(),

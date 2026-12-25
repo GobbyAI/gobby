@@ -26,6 +26,9 @@ pub trait ObservationPorts: Sync {
         effect: TurnEffect,
     ) -> impl Future<Output = ()> + Send;
 
+    /// Ends everything a call that will never run still holds open.
+    fn settle_denied_call(&self, session: Uuid, call_id: &str) -> impl Future<Output = ()> + Send;
+
     fn resolve_model(
         &self,
         source: SessionSource,
@@ -134,6 +137,12 @@ pub async fn permission_denied(
 ) -> Result<HookResponse, HandlerError> {
     let response = observe(HookEventType::PermissionDenied, event, ports, None);
     dispatch_wait(event, ports, TurnEffect::Resolve(WaitResolution::Abandoned)).await;
+    let call_id = event.data.get("tool_use_id").and_then(Value::as_str);
+    if let Some(call_id) = call_id.filter(|id| !id.is_empty())
+        && let Some(session) = platform_session(event)
+    {
+        ports.settle_denied_call(session, call_id).await;
+    }
     Ok(response)
 }
 

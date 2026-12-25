@@ -394,12 +394,15 @@ fn same_value(member: &Json, input: &Json) -> bool {
 /// pydantic-core's constrained number checks, in its order: `le`, then `ge`, then `gt`.
 fn check_bounds(bounds: &Bounds, value: &Json) -> Outcome {
     if let Some(le) = &bounds.le
-        && compare(value, le) == Some(Ordering::Greater)
+        && !matches!(compare(value, le), Some(Ordering::Less | Ordering::Equal))
     {
         return fail(ErrorKind::LessThanEqual(messages::bound(le)));
     }
     if let Some(ge) = &bounds.ge
-        && compare(value, ge) == Some(Ordering::Less)
+        && !matches!(
+            compare(value, ge),
+            Some(Ordering::Greater | Ordering::Equal)
+        )
     {
         return fail(ErrorKind::GreaterThanEqual(messages::bound(ge)));
     }

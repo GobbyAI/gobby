@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::park::{self, Phase};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::session_variables::SessionVariableMutation;
@@ -16,6 +17,7 @@ use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
+use tokio_postgres::IsolationLevel;
 use uuid::Uuid;
 
 use super::{EditReservationError, HookEditOwner, HookEditScope};
@@ -30,6 +32,17 @@ const TASK: Uuid = Uuid::from_u128(20507);
 const OTHER_TASK: Uuid = Uuid::from_u128(20508);
 const CALLS: &str = "worktree_shell_calls";
 const OVERLAPS: &str = "worktree_shell_overlaps";
+/// More than the claim budget, and less than any other limit on the mutation's path.
+const PAST_THE_CLAIM_BUDGET: Duration = Duration::from_secs(1);
+
+/// Moves the runtime clock, which the transaction's deadline checks read, past the claim budget,
+/// and leaves the wall clock, which the claim loop reads, where it is. The budget then runs out
+/// inside a try, at its first check, as when a loaded host stalls a try.
+async fn spend_the_claim_budget_inside_a_try() {
+    tokio::time::pause();
+    tokio::time::advance(PAST_THE_CLAIM_BUDGET).await;
+    tokio::time::resume();
+}
 
 struct UnavailableNode;
 
@@ -729,5 +742,528 @@ async fn mutation_keeps_unbound_legacy_edits_and_skips_shell_overlap_and_landed_
     let stored = fixture.variables(SESSION).await?;
     assert_eq!(stored["task_edited_files"][&task], json!(["ours.rs"]));
     assert_eq!(stored[OVERLAPS][root], json!(["overlap.rs"]));
+    Ok(())
+}
+
+/// A claim release in flight costs the edit its task, never the edit: every named path stays
+/// recorded for the session, also the one a commit after the edit would keep from a task.
+#[tokio::test]
+async fn mutation_during_an_open_claim_release_keeps_every_path_unclaimed() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root();
+    let task = TASK.to_string();
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    fs::write(fixture.worktree.join("landed.rs"), b"landed")?;
+    git(&fixture.worktree, &["add", "landed.rs"])?;
+    git(&fixture.worktree, &["commit", "-m", "landed after event"])?;
+    fs::write(fixture.worktree.join("ours.rs"), b"ours")?;
+    fixture
+        .seed(
+            SESSION,
+            &json!({
+                "claimed_tasks": {(&task): true},
+                "task_tool_bindings": {"codex:call": {
+                    "started_at": 100, "task_id": task, "checkout_tasks": {(root): task}
+                }},
+            }),
+        )
+        .await?;
+    let hook = event(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        Some("call"),
+        json!({
+            "tool_name": "Edit", "canonical_structured_mutation": true,
+            "canonical_edit_file_paths": ["landed.rs", "ours.rs"],
+        }),
+    );
+    let mut client = fixture.pool.get().await?;
+    let release = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await?;
+    let released = release
+        .execute(
+            "UPDATE tasks SET claimed_by_session_id = NULL WHERE id = $1",
+            &[&TASK],
+        )
+        .await?;
+    assert_eq!(released, 1);
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        owner.record_file_mutation(fixture.scope(), &hook, true),
+    )
+    .await
+    .context("the mutation waited for the release")??;
+
+    // The release is still open here.
+    let stored = fixture.variables(SESSION).await?;
+    release.commit().await?;
+    for ledger in [
+        "task_edited_files",
+        "task_edited_file_times",
+        "task_live_edit_starts",
+        "task_edited_file_checkouts",
+        "task_edited_file_checkouts_history",
+        "task_edited_checkout_hashes",
+        "task_edited_checkout_times",
+    ] {
+        assert!(stored[ledger][&task].is_null(), "{ledger}: {stored}");
+    }
+    assert_eq!(
+        stored["session_unclaimed_edits"][root],
+        json!({
+            "landed.rs": {"digest": gobby_sessions::git_blob_sha1(b"landed"), "edited_at": 120.0},
+            "ours.rs": {"digest": gobby_sessions::git_blob_sha1(b"ours"), "edited_at": 120.0},
+        })
+    );
+    Ok(())
+}
+
+/// `SESSION`, claiming `TASK` for the fixture checkout, has edited `ours.rs` in a structured call.
+async fn claimed_edit(fixture: &Fixture) -> Result<HookEvent> {
+    let root = fixture.root();
+    let task = TASK.to_string();
+    fs::write(fixture.worktree.join("ours.rs"), b"ours")?;
+    fixture
+        .seed(
+            SESSION,
+            &json!({
+                "claimed_tasks": {(&task): true},
+                "task_tool_bindings": {"codex:call": {
+                    "started_at": 100, "task_id": task, "checkout_tasks": {(root): task}
+                }},
+            }),
+        )
+        .await?;
+    Ok(event(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        Some("call"),
+        json!({
+            "tool_name": "Edit", "canonical_structured_mutation": true,
+            "canonical_edit_file_paths": ["ours.rs"],
+        }),
+    ))
+}
+
+/// The edit of [`claimed_edit`] is recorded for the session and gives the task nothing.
+fn assert_path_unclaimed(stored: &Value, root: &str) {
+    let task = TASK.to_string();
+    assert!(
+        stored["task_edited_files"][&task].is_null(),
+        "{}",
+        stored["task_edited_files"]
+    );
+    assert_eq!(
+        stored["session_unclaimed_edits"][root],
+        json!({
+            "ours.rs": {"digest": gobby_sessions::git_blob_sha1(b"ours"), "edited_at": 120.0},
+        })
+    );
+}
+
+/// Runs `record` with its claim scope parked after `phase`'s round trip until the claim budget is
+/// spent, so the try refuses at its next deadline check with nothing in flight. Answers whether
+/// the scope parked, and the mutation's result.
+async fn record_parked_at<E>(
+    phase: Phase,
+    record: impl Future<Output = std::result::Result<(), E>>,
+) -> Result<(bool, std::result::Result<(), E>)> {
+    let (gate, park::Handle { parked, release }) = park::arm(phase);
+    let drive = async {
+        let reached = parked.await.is_ok();
+        if reached {
+            tokio::time::sleep(PAST_THE_CLAIM_BUDGET).await;
+        }
+        drop(release);
+        reached
+    };
+    let (recorded, reached) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(park::scope(gate, record), drive)
+    })
+    .await
+    .context("the mutation waited")?;
+    Ok((reached, recorded))
+}
+
+/// A claim budget that runs out inside a try means what one that runs out between tries means:
+/// the edit loses its task, and the mutation is still recorded.
+#[tokio::test]
+async fn a_claim_budget_spent_inside_a_try_keeps_the_path_unclaimed() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root();
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let hook = claimed_edit(&fixture).await?;
+    let mut client = fixture.pool.get().await?;
+    let release = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await?;
+    let released = release
+        .execute(
+            "UPDATE tasks SET claimed_by_session_id = NULL WHERE id = $1",
+            &[&TASK],
+        )
+        .await?;
+    assert_eq!(released, 1);
+
+    spend_the_claim_budget_inside_a_try().await;
+    let recorded = tokio::time::timeout(
+        Duration::from_secs(10),
+        owner.record_file_mutation(fixture.scope(), &hook, true),
+    )
+    .await
+    .context("the mutation waited")?;
+
+    // The release is still open here.
+    let stored = fixture.variables(SESSION).await?;
+    release.commit().await?;
+    recorded.context("the mutation failed when its claim budget ran out inside a try")?;
+    assert_path_unclaimed(&stored, root);
+    Ok(())
+}
+
+/// The claim budget runs out while the first query's read of the timeouts in force is answered.
+#[tokio::test]
+async fn a_claim_budget_spent_during_the_timeout_read_keeps_the_path_unclaimed() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let hook = claimed_edit(&fixture).await?;
+
+    let (parked, recorded) = record_parked_at(
+        Phase::Save,
+        owner.record_file_mutation(fixture.scope(), &hook, true),
+    )
+    .await?;
+
+    assert!(parked, "the claim scope never read the timeouts in force");
+    recorded.context("the mutation failed when its claim budget ran out after the read")?;
+    assert_path_unclaimed(&fixture.variables(SESSION).await?, fixture.root());
+    Ok(())
+}
+
+/// The claim budget runs out while a claim query's bounds and parse are answered.
+#[tokio::test]
+async fn a_claim_budget_spent_during_the_parse_keeps_the_path_unclaimed() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let hook = claimed_edit(&fixture).await?;
+
+    let (parked, recorded) = record_parked_at(
+        Phase::Prepare,
+        owner.record_file_mutation(fixture.scope(), &hook, true),
+    )
+    .await?;
+
+    assert!(parked, "the claim scope never parsed a claim query");
+    recorded.context("the mutation failed when its claim budget ran out after the parse")?;
+    assert_path_unclaimed(&fixture.variables(SESSION).await?, fixture.root());
+    Ok(())
+}
+
+/// Under a hook deadline shorter than the claim budget, a spent claim scope is the hook's own
+/// deadline, so the mutation fails and records nothing. When the claim scope is reached before
+/// that deadline it parks there; otherwise the deadline ends the mutation before the claim.
+#[tokio::test]
+async fn a_hook_deadline_inside_the_claim_budget_still_fails_the_mutation() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let hook = claimed_edit(&fixture).await?;
+    let before = fixture.variables(SESSION).await?;
+    let scope = HookEditScope {
+        deadline: Instant::now() + Duration::from_millis(240),
+        ..fixture.scope()
+    };
+
+    let (_, recorded) =
+        record_parked_at(Phase::Save, owner.record_file_mutation(scope, &hook, true)).await?;
+
+    recorded.expect_err("the mutation outlived its hook deadline");
+    assert_eq!(fixture.variables(SESSION).await?, before);
+    Ok(())
+}
+
+/// The direct path reads the claim under the hook deadline before its claim scope, so a locked
+/// table ends the mutation on that deadline, and nothing is recorded.
+#[tokio::test]
+async fn a_locked_task_table_fails_the_mutation_on_its_hook_deadline() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let hook = claimed_edit(&fixture).await?;
+    let before = fixture.variables(SESSION).await?;
+    let scope = HookEditScope {
+        deadline: Instant::now() + Duration::from_secs(1),
+        ..fixture.scope()
+    };
+    let mut client = fixture.pool.get().await?;
+    let blocker = client.transaction().await?;
+    blocker
+        .batch_execute("LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE")
+        .await?;
+
+    let recorded = tokio::time::timeout(
+        Duration::from_secs(10),
+        owner.record_file_mutation(scope, &hook, true),
+    )
+    .await
+    .context("the mutation waited for the table")?;
+
+    // The table is still locked here.
+    let stored = fixture.variables(SESSION).await?;
+    blocker.rollback().await?;
+    recorded.expect_err("the mutation recorded an edit without reading the claim");
+    assert_eq!(stored, before);
+    Ok(())
+}
+
+/// Records `hook` with its claim budget spent inside a try, and runs `change` between the
+/// rolled-back first attempt and the unclaimed rerun. Answers the mutation's result.
+async fn record_changed_before_the_rerun(
+    fixture: &Fixture,
+    hook: &HookEvent,
+    change: impl Future<Output = Result<()>>,
+) -> Result<Result<()>> {
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    spend_the_claim_budget_inside_a_try().await;
+    let record = owner.record_file_mutation(fixture.scope(), hook, true);
+    let (parked, recorded) = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::pause::while_parked(super::pause::Point::Rerun, record, change),
+    )
+    .await
+    .context("the mutation waited")??;
+    ensure!(parked, "the mutation never reran");
+    Ok(recorded)
+}
+
+/// The rerun admits the session again, so a session that no longer matches records nothing.
+#[tokio::test]
+async fn a_rerun_for_a_session_that_changed_records_nothing() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let hook = claimed_edit(&fixture).await?;
+    let before = fixture.variables(SESSION).await?;
+    let recorded = record_changed_before_the_rerun(&fixture, &hook, async {
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET source = 'claude' WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        Ok(())
+    })
+    .await?;
+
+    recorded.expect_err("the rerun admitted a session that no longer matches");
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored["session_unclaimed_edits"],
+        before["session_unclaimed_edits"]
+    );
+    assert_eq!(stored["task_edited_files"], before["task_edited_files"]);
+    Ok(())
+}
+
+/// The rerun records only content the first attempt read, so a path written since then gets
+/// nothing and keeps the overlap marked with that write; an unchanged path of the same edit is
+/// recorded, and its overlap cleared.
+#[tokio::test]
+async fn a_rerun_records_no_path_written_after_the_first_attempt() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root();
+    let mut hook = claimed_edit(&fixture).await?;
+    fs::write(fixture.worktree.join("kept.rs"), b"kept")?;
+    hook.data.insert(
+        "canonical_edit_file_paths".into(),
+        json!(["ours.rs", "kept.rs"]),
+    );
+    let recorded = record_changed_before_the_rerun(&fixture, &hook, async {
+        fs::write(fixture.worktree.join("ours.rs"), b"rewritten")?;
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE session_variables
+                 SET variables = jsonb_set(variables, ARRAY[$3], jsonb_build_object($2::text,
+                     '[\"ours.rs\", \"kept.rs\"]'::jsonb))
+                 WHERE session_id = $1",
+                &[&SESSION, &root, &OVERLAPS],
+            )
+            .await?;
+        Ok(())
+    })
+    .await?;
+
+    recorded.context("the rerun failed")?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored["session_unclaimed_edits"][root],
+        json!({"kept.rs": {"digest": gobby_sessions::git_blob_sha1(b"kept"), "edited_at": 120.0}}),
+        "the changed path was recorded, or the unchanged one was not"
+    );
+    assert_eq!(
+        stored[OVERLAPS][root],
+        json!(["ours.rs"]),
+        "the rerun cleared an overlap newer than its edit, or kept one it recorded"
+    );
+    assert!(
+        stored["task_edited_files"].is_null(),
+        "{}",
+        stored["task_edited_files"]
+    );
+    Ok(())
+}
+
+/// A rerun that records no path leaves the overlaps exactly as it found them, entries it
+/// cannot read included, and records no edit.
+#[tokio::test]
+async fn a_rerun_that_records_nothing_leaves_the_overlaps_untouched() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root();
+    let hook = claimed_edit(&fixture).await?;
+    let before = fixture.variables(SESSION).await?;
+    let recorded = record_changed_before_the_rerun(&fixture, &hook, async {
+        fs::write(fixture.worktree.join("ours.rs"), b"rewritten")?;
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE session_variables
+                 SET variables = jsonb_set(variables, ARRAY[$3], jsonb_build_object($2::text,
+                     '[\"ours.rs\", 7]'::jsonb))
+                 WHERE session_id = $1",
+                &[&SESSION, &root, &OVERLAPS],
+            )
+            .await?;
+        Ok(())
+    })
+    .await?;
+
+    recorded.context("the rerun failed")?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored[OVERLAPS],
+        json!({root: ["ours.rs", 7]}),
+        "a rerun that recorded nothing changed the overlaps"
+    );
+    assert_eq!(
+        stored["session_unclaimed_edits"],
+        before["session_unclaimed_edits"]
+    );
+    assert!(
+        stored["task_edited_files"].is_null(),
+        "{}",
+        stored["task_edited_files"]
+    );
+    Ok(())
+}
+
+/// A query sent under the spent budget would fail, so the answer also shows that none was.
+#[tokio::test]
+async fn a_spent_claim_budget_answers_unclaimed_without_a_query() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let task = TASK.to_string();
+    let held = async |until: Instant| {
+        fixture
+            .pool
+            .transaction(None, async |tx| {
+                tx.bounded_scope(until.into(), async |claims| {
+                    super::hold_claim(claims, SESSION, PROJECT, &task, until, true).await
+                })
+                .await
+            })
+            .await
+    };
+
+    assert!(
+        !held(Instant::now()).await?,
+        "a spent budget held the claim"
+    );
+    assert!(held(Instant::now() + Duration::from_secs(5)).await?);
+    Ok(())
+}
+
+/// A task move can lock the session-variables table and then wait for a task row, so a mutation
+/// that waits for the table must not hold one.
+#[tokio::test]
+async fn a_mutation_waiting_for_the_variables_table_holds_no_task_row() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let root = fixture.root();
+    let task = TASK.to_string();
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    fs::write(fixture.worktree.join("ours.rs"), b"ours")?;
+    fixture
+        .seed(
+            SESSION,
+            &json!({
+                "claimed_tasks": {(&task): true},
+                "task_tool_bindings": {"codex:call": {
+                    "started_at": 100, "task_id": task, "checkout_tasks": {(root): task}
+                }},
+            }),
+        )
+        .await?;
+    let hook = event(
+        HookEventType::AfterTool,
+        &fixture.worktree,
+        Some("call"),
+        json!({
+            "tool_name": "Edit", "canonical_structured_mutation": true,
+            "canonical_edit_file_paths": ["ours.rs"],
+        }),
+    );
+    let mut client = fixture.pool.get().await?;
+    let table = client.transaction().await?;
+    table
+        .batch_execute("LOCK TABLE session_variables IN SHARE MODE")
+        .await?;
+
+    let record = owner.record_file_mutation(fixture.scope(), &hook, true);
+    let observe = async {
+        let mut waiting = false;
+        while !waiting {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            waiting = table
+                .query_one(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM pg_locks
+                         WHERE locktype = 'relation' AND NOT granted
+                           AND relation = 'session_variables'::regclass
+                           AND database = (SELECT oid FROM pg_database
+                                           WHERE datname = current_database()))",
+                    &[],
+                )
+                .await?
+                .get(0);
+        }
+        let free = table
+            .query_opt(
+                "SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE SKIP LOCKED",
+                &[&TASK],
+            )
+            .await?
+            .is_some();
+        table.rollback().await?;
+        anyhow::Ok(free)
+    };
+    let (recorded, free) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(record, observe)
+    })
+    .await
+    .context("the mutation never waited for the table, or never ended")?;
+
+    assert!(free?, "the waiting mutation held its task row");
+    recorded?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(stored["task_edited_files"][&task], json!(["ours.rs"]));
+    assert!(stored["session_unclaimed_edits"].is_null(), "{stored}");
     Ok(())
 }

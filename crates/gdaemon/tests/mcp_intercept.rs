@@ -50,6 +50,7 @@ use gobby_daemon::mcp::dispatch::{
     CallContext, CanonicalCall, PolicyError, PolicyOutcome, PostDispatch, PreDispatch,
 };
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::resolve::{AliasTable, PROXY_NAMESPACE};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::{
@@ -85,6 +86,8 @@ const BREAK_GLASS: &str = "fixture-break-glass-credential";
 
 /// The synthetic server every fixture tool is registered on.
 const SERVER: &str = "fixture-gw";
+/// A synthetic alias of [`SERVER`] in the fixture's alias table.
+const SERVER_ALIAS: &str = "fixture-gw-alias";
 const SESSIONS_SERVER: &str = "gobby-sessions";
 const STATUS_LINE_TOOL: &str = "set_status_line";
 const SESSION_TOOLS: &[&str] = &[
@@ -672,6 +675,12 @@ struct Effects {
 
 impl Gateway {
     async fn new() -> Self {
+        Self::with_native(&[]).await
+    }
+
+    /// [`Gateway::new`] with each `server:tool` in `native` also compiled Native, whether or
+    /// not the fixture registers it.
+    async fn with_native(native: &[(&str, &str)]) -> Self {
         let delete = Arc::new(Mutex::new(200));
         let (backend, relayed) = stub_backend(Arc::clone(&delete)).await;
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
@@ -708,9 +717,18 @@ impl Gateway {
                     .iter()
                     .map(|&tool| (ToolKey::new(SESSIONS_SERVER, tool), Backend::Native)),
             )
+            .chain(
+                native
+                    .iter()
+                    .map(|&(server, tool)| (ToolKey::new(server, tool), Backend::Native)),
+            )
             .collect();
         let table = BackendTable::new(entries, Some(Arc::clone(&policy) as Arc<dyn PreDispatch>))
-            .expect("Native entries with a bound policy build");
+            .expect("Native entries with a bound policy build")
+            .with_aliases(
+                AliasTable::new([(SERVER_ALIAS.into(), SERVER.into())])
+                    .expect("a single-hop alias table"),
+            );
         let tools = NativeTools::new(registry, table, Arc::new(FixtureSessions))
             .with_post_dispatch(Arc::new(FixtureHook {
                 seen: Arc::clone(&hooked),
@@ -3030,3 +3048,47 @@ async fn an_mcp_call_has_no_cancel_namespace() {
         )
     );
 }
+
+/// A `call_tool` naming an alias of a Native tool's server is served natively under the
+/// alias's target, and the policy pass sees the target, as Python's proxy pass does: the
+/// tool is dispatched once and nothing is relayed. A call naming the proxy namespace is
+/// relayed whole, though one Native server owns the tool, so Python's owner lookup decides
+/// it (coordinator ruling 7932fd04).
+#[tokio::test]
+async fn an_aliased_call_is_served_natively_under_its_target_and_the_namespace_relays() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let given = json!({"a": 1});
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, server) in (2..).zip([SERVER_ALIAS, PROXY_NAMESPACE]) {
+        let probe = Probe::post(&call_tool(
+            id,
+            json!({"server_name": server, "tool_name": "native_echo", "arguments": given, "session_id": CALLER_REF}),
+        ));
+        let (body, passes, calls, relayed, _) = serve(&gateway, &door, &probe).await;
+        observed.push((server, body, passes, calls, relayed));
+        wanted.push(if server == PROXY_NAMESPACE {
+            (server, probe.relayed(), vec![], vec![], 1)
+        } else {
+            (
+                server,
+                native(id, ECHO_TEXT, false),
+                vec![(
+                    caller(),
+                    CanonicalCall {
+                        server: SERVER.into(),
+                        tool: "native_echo".into(),
+                        arguments: object(given.clone()),
+                    },
+                )],
+                vec![dispatched("native_echo", given.clone())],
+                0,
+            )
+        });
+    }
+    assert_eq!(observed, wanted);
+}
+
+#[path = "mcp_intercept/variable_doors.rs"]
+mod variable_doors;

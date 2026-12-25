@@ -29,7 +29,10 @@ fn shipped_shape(rows: Value) -> Value {
             "@root:cwd@": "cwd",
             "@run:database_url@": "database_url",
         },
-        "reserved_ports": [60887, 60888, 60889, 60890, 60891, 60892, 60893, 60894, 60895, 60896, 60897],
+        "reserved_ports": [
+            60887, 60888, 60889, 60890, 60891, 60892, 60893, 60894, 60895, 60896, 60897, 60898,
+            60899, 60900
+        ],
         "url_schemes": {
             "http": "loopback",
             "https": "loopback",
@@ -332,6 +335,7 @@ fn the_sandbox_root_itself_is_outside_the_home_and_cwd() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_symlink_under_the_home_that_leaves_it_is_refused() {
     let roots = roots();
     let outside = tempfile::tempdir().expect("outside");

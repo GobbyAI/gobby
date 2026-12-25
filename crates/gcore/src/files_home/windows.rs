@@ -33,6 +33,8 @@ use super::{
     RelName, RelPath, Unlinked, Untrusted,
 };
 
+mod cache;
+pub use cache::{WindowsCacheDir, WindowsCacheStage, cache_component};
 pub(super) mod held;
 pub(crate) mod nt;
 mod tree;
@@ -268,6 +270,11 @@ pub(super) fn read_range(
 }
 
 impl FilesHome {
+    pub(super) fn root_identity_windows(&self) -> Result<Identity, FilesHomeError> {
+        self.revalidate()?;
+        Ok(self.held.root_identity)
+    }
+
     /// Reopens the held chain from the volume root and compares every identity.
     fn revalidate(&self) -> Result<(), FilesHomeError> {
         let held = &self.held;

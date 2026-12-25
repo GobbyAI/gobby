@@ -6,6 +6,7 @@
 use super::{
     PolicyInputs,
     paths::{dedupe, expand_user, resolve_nonstrict, text},
+    safe_component,
 };
 use crate::node_commands::{Sandbox, SandboxBackend};
 use anyhow::{Result, anyhow, bail};
@@ -83,26 +84,6 @@ fn session_of(env: &BTreeMap<String, String>) -> Result<String> {
         .ok_or_else(|| {
             anyhow!("sandboxed spawn has no {SESSION_ENV}; refusing a shared cache directory")
         })
-}
-
-/// `_safe_component`: replace unsafe characters, trim dashes, and cap the length.
-pub(crate) fn safe_component(value: &str, limit: usize, fallback: &str) -> String {
-    let safe: String = value
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed: String = safe.trim_matches('-').chars().take(limit).collect();
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed
-    }
 }
 
 /// `get_agent_session_cache_dir`: `<tmp>/gobby/<dir>/<safe session>-<digest>`. A session id with
@@ -501,9 +482,11 @@ fn node_build_root(raw: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-/// `prepare_sandbox_run_paths` without filesystem writes: the run root, its
-/// subdirectories, and the shared and per-checkout Cargo targets. The caller creates
-/// the directories, and the pre-commit prewarm is the only side effect.
+/// `prepare_sandbox_run_paths`: the run root, its subdirectories, and the shared and
+/// per-checkout Cargo targets. The caller creates the directories. Two side effects: what
+/// an earlier run with the same id left for the exec grace is removed first, without
+/// following links, so the run lays out over nothing kept (Python has no grace; launch files
+/// written after the mark stay); and the pre-commit prewarm.
 pub(super) fn run_layout(
     inputs: &PolicyInputs,
     env: &BTreeMap<String, String>,
@@ -521,6 +504,7 @@ pub(super) fn run_layout(
         Some(root) => root,
         None => secure_policy_directory(gobby, &inputs.run_id)?,
     };
+    super::reaper::remove_kept_root(&root)?;
     let shared_cache = gobby.join("cache").join("sandbox");
     let build_sandbox = build_root.join("sandbox");
     let cargo_target = build_sandbox

@@ -11,7 +11,7 @@ use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
-use gobby_sessions::execution_chain::native_exec_failures::NativeFailureReceipts;
+use gobby_sessions::execution_chain::native_exec_failures::NativeFailureCache;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::paths::TranscriptFolders;
@@ -163,6 +163,7 @@ fn transcript_lines(mut file: File, tail: Option<u64>) -> io::Result<String> {
 }
 
 /// Use the shared read-only terminal resolver for the admitted session row.
+#[cfg(unix)]
 pub async fn terminal_live(pool: &Pool, row: &SessionRow) -> ObserverRead<bool> {
     let result = crate::terminal_tools::terminal_for_session(
         pool,
@@ -184,6 +185,11 @@ pub async fn terminal_live(pool: &Pool, row: &SessionRow) -> ObserverRead<bool> 
             _ => ObserverRead::Unavailable,
         },
     }
+}
+
+#[cfg(windows)]
+pub async fn terminal_live(_pool: &Pool, _row: &SessionRow) -> ObserverRead<bool> {
+    ObserverRead::Unavailable
 }
 
 pub async fn checkout_root(raw: &str) -> ObserverRead<String> {
@@ -216,13 +222,24 @@ pub fn context_config(active_values: &Map<String, Value>) -> Option<ContextConfi
     (config != ContextConfig::default()).then_some(config)
 }
 
+/// The transcript archive `epoch` configures, else `fallback`. Read per pass, so a published
+/// change applies to the next read.
+pub(crate) fn archive_dir(fallback: &Path, epoch: &ConfigEpoch) -> PathBuf {
+    gobby_sessions::transcript_service::configured_archive_dir(Some(epoch))
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
 /// Host inputs supplied by the daemon when building its dormant rule pass.
 #[derive(Clone)]
 pub struct ObserverHost {
     pub user_home: PathBuf,
+    /// The transcript archive while the published epoch configures none.
     pub archive_dir: PathBuf,
     pub transcript_permits: Arc<Semaphore>,
     pub config: watch::Receiver<ConfigEpoch>,
+    /// Verified rollout prefixes shared by every hook's native failure scan. Its entry lock is
+    /// taken only inside the blocking read, after the cache's map lock is released.
+    pub native_failures: Arc<NativeFailureCache>,
 }
 
 /// Hub-backed observer reads and local transcript access for dormant hooks.
@@ -245,12 +262,16 @@ impl ComposedObserverReads {
         }
     }
 
-    fn transcript_reader<'a>(&'a self, roots: &'a [PathBuf]) -> ObserverTranscripts<'a> {
+    fn transcript_reader<'a>(
+        &'a self,
+        roots: &'a [PathBuf],
+        archive_dir: &'a Path,
+    ) -> ObserverTranscripts<'a> {
         ObserverTranscripts {
             local_machine: self.local_machine,
             roots: TranscriptRoots {
                 transcript_roots: roots,
-                archive_dir: &self.host.archive_dir,
+                archive_dir,
             },
             user_home: &self.host.user_home,
             permits: &self.host.transcript_permits,
@@ -262,9 +283,19 @@ impl ComposedObserverReads {
         session_id: Uuid,
         event: &HookEvent,
     ) -> Option<bool> {
-        self.reconcile_native_bindings_with(session_id, event, |mut file, candidates| {
-            NativeFailureReceipts::default()
-                .try_failed_native_outer_calls(&mut file, candidates)
+        let cache = Arc::clone(&self.host.native_failures);
+        let path = event
+            .data
+            .get("transcript_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        // The scan runs inside read_primary's blocking task, on the admitted file, after the
+        // stored transcript path has been matched exactly against `path`. An absent path never
+        // reaches the scan, so the empty fallback is never a cache key.
+        self.reconcile_native_bindings_with(session_id, event, move |mut file, candidates| {
+            cache
+                .try_failed_native_outer_calls(&path, &mut file, candidates)
                 .ok_or_else(|| {
                     io::Error::other("native failure scan could not verify the transcript")
                 })
@@ -289,8 +320,9 @@ impl ComposedObserverReads {
         }
         let epoch = self.host.config.borrow().clone();
         let roots = TranscriptFolders::new(&self.host.user_home, Some(&epoch)).roots();
+        let archive = archive_dir(&self.host.archive_dir, &epoch);
         let ObserverRead::Available(failures) = self
-            .transcript_reader(&roots)
+            .transcript_reader(&roots, &archive)
             .read_primary(&row, session_id, path, false, move |file| {
                 scan(file, &candidates)
             })
@@ -386,7 +418,8 @@ impl ObserverReads for ComposedObserverReads {
             };
             let epoch = self.host.config.borrow().clone();
             let roots = TranscriptFolders::new(&self.host.user_home, Some(&epoch)).roots();
-            self.transcript_reader(&roots)
+            let archive = archive_dir(&self.host.archive_dir, &epoch);
+            self.transcript_reader(&roots, &archive)
                 .read(&row, session_id, path, tail)
                 .await
         })
@@ -503,5 +536,30 @@ impl ObserverReads for ComposedObserverReads {
         action: &'a str,
     ) -> BoxFut<'a, ObserverRead<()>> {
         Box::pin(self.hub.link_task(session_id, task_id, action))
+    }
+}
+
+#[cfg(test)]
+mod archive_dir_tests {
+    use super::*;
+
+    /// A configured archive applies to the next read; unset, the fallback stands.
+    #[test]
+    fn the_archive_follows_the_published_epoch() {
+        let fallback = Path::new("/fallback/session_transcripts");
+        assert_eq!(archive_dir(fallback, &ConfigEpoch::unpublished()), fallback);
+        let mut values = Map::new();
+        values.insert(
+            "session_lifecycle.transcript_archive_dir".to_owned(),
+            Value::from("/configured/archive"),
+        );
+        let published = ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(values),
+        };
+        assert_eq!(
+            archive_dir(fallback, &published),
+            Path::new("/configured/archive")
+        );
     }
 }

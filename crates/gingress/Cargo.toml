@@ -11,6 +11,9 @@ description = "Shared hook envelope and adapter contracts"
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false }

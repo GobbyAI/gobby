@@ -41,7 +41,7 @@ fn event(
     }
 }
 
-fn enrich(enricher: &ResponseEnricher<'_>, event: &HookEvent) -> Value {
+fn enrich(enricher: &ResponseEnricher<&Refs>, event: &HookEvent) -> Value {
     let mut response = HookResponse::default();
     tokio::runtime::Builder::new_current_thread()
         .build()
@@ -140,4 +140,40 @@ fn enrich_without_platform_session_copies_only_present_identity() {
 
     bare.session_id = "ext-1".into();
     assert_eq!(enrich(&enricher, &bare), json!({"external_id": "ext-1"}));
+}
+
+// event_enrichment.py:136-138: the pass's contributors follow the handler's, in order, and an
+// empty one adds nothing (HookResponse.add_context, events.py:307-314).
+#[test]
+fn enrich_appends_the_workflow_context_after_the_handlers() {
+    let enricher = ResponseEnricher::new(&Refs);
+    let event = event(
+        HookEventType::BeforeTool,
+        SessionSource::Claude,
+        None,
+        Map::new(),
+    );
+    let mut response = HookResponse::default();
+    response.add_context(
+        [("handler".to_owned(), "from the handler".to_owned())],
+        false,
+    );
+    let workflow = [
+        ("rule-a".to_owned(), "allowed with a note".to_owned()),
+        ("rule-b".to_owned(), String::new()),
+        ("rule-c".to_owned(), "a second note".to_owned()),
+    ];
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(enricher.enrich(&event, &mut response, &workflow))
+        .unwrap();
+    assert_eq!(
+        response.context_contributors(),
+        [
+            ("handler".to_owned(), "from the handler".to_owned()),
+            ("rule-a".to_owned(), "allowed with a note".to_owned()),
+            ("rule-c".to_owned(), "a second note".to_owned()),
+        ]
+    );
 }

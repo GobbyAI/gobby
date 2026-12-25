@@ -21,6 +21,7 @@ pub mod hold;
 pub mod host;
 pub mod inventory;
 pub mod leases;
+pub mod native_seat;
 pub mod native_write;
 pub mod reconcile;
 pub mod repository;

@@ -1057,7 +1057,8 @@ async fn backend_keep_alive_expiry_does_not_surface_502() {
             tokio::time::advance(idle_gap).await;
             tokio::time::resume();
         }
-        let request = Request::get("/api/hooks/execute")
+        // A proxied path: the hooks family serves its prefix natively by default.
+        let request = Request::get("/api/sessions")
             .header("host", "localhost")
             .body(Full::new(Bytes::new()))
             .expect("request");
@@ -3006,7 +3007,10 @@ fn call_arguments(source: &str) -> &str {
 
 #[test]
 fn no_worker_transport_gets_no_backend_token() {
-    let source = include_str!("../src/serve.rs");
+    let source = concat!(
+        include_str!("../src/serve.rs"),
+        include_str!("../src/serve/start.rs"),
+    );
     let calls: Vec<usize> = source
         .match_indices("NativeWs::new(")
         .map(|(index, _)| index)

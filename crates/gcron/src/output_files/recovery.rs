@@ -1,15 +1,23 @@
-use std::io::{self, Read};
+use std::io;
+#[cfg(unix)]
+use std::io::Read;
 use std::num::NonZeroUsize;
 
 use gobby_core::domain_error::DomainError;
-use gobby_core::files_home::{
-    Cancel, DirectoryScan, Durability, FilesHomeError, Identity, RelPath, Unlinked,
-};
+#[cfg(unix)]
+use gobby_core::files_home::{Cancel, Durability};
+use gobby_core::files_home::{DirectoryScan, FilesHomeError, Identity, RelPath, Unlinked};
 use uuid::Uuid;
 
 use super::OutputFiles;
 
+#[cfg(all(test, unix))]
+#[path = "recovery/tests.rs"]
+mod tests;
+
 const ORPHAN_PAGE_LIMIT: NonZeroUsize = NonZeroUsize::new(500).expect("positive page limit");
+#[cfg(unix)]
+const RECEIPT_BYTES: u64 = 32;
 
 pub(crate) struct OutputReceipt {
     run_id: Uuid,
@@ -24,6 +32,7 @@ pub(crate) enum InterruptedCapture {
 }
 
 impl OutputFiles {
+    #[cfg(unix)]
     pub(super) fn write_receipt(&self, run_id: Uuid, raw: Identity) -> Result<(), FilesHomeError> {
         let dev = raw.dev.to_be_bytes();
         let ino = raw.ino.to_be_bytes();
@@ -32,9 +41,12 @@ impl OutputFiles {
             .as_slice()
             .chain(dev.as_slice())
             .chain(ino.as_slice());
-        let published =
-            self.0
-                .write_stream(&receipt_path(run_id)?, &mut bytes, 32, &Cancel::new())?;
+        let published = self.0.write_stream(
+            &receipt_path(run_id)?,
+            &mut bytes,
+            RECEIPT_BYTES,
+            &Cancel::new(),
+        )?;
         if published.durability != Durability::Complete {
             return Err(io::Error::other("cron output receipt could not be made durable").into());
         }
@@ -53,6 +65,7 @@ impl OutputFiles {
         self.open_published(run, reference, receipt.raw, bytes_seen)
     }
 
+    #[cfg(unix)]
     fn read_receipt(&self, run_id: Uuid) -> Result<Option<OutputReceipt>, FilesHomeError> {
         let file = match self.0.open_read(&receipt_path(run_id)?) {
             Ok(file) => file,
@@ -61,18 +74,21 @@ impl OutputFiles {
             }
             Err(error) => return Err(error),
         };
+        let invalid_receipt =
+            || io::Error::new(io::ErrorKind::InvalidData, "invalid cron output receipt");
+        if file.len() != RECEIPT_BYTES {
+            return Err(invalid_receipt().into());
+        }
         let mut reader = file.get();
         let mut recorded_id = [0; 16];
+        reader.read_exact(&mut recorded_id)?;
+        if &recorded_id != run_id.as_bytes() {
+            return Err(invalid_receipt().into());
+        }
         let mut dev = [0; 8];
         let mut ino = [0; 8];
-        reader.read_exact(&mut recorded_id)?;
         reader.read_exact(&mut dev)?;
         reader.read_exact(&mut ino)?;
-        if file.len() != 32 || &recorded_id != run_id.as_bytes() {
-            return Err(
-                io::Error::new(io::ErrorKind::InvalidData, "invalid cron output receipt").into(),
-            );
-        }
         Ok(Some(OutputReceipt {
             run_id,
             raw: Identity {
@@ -81,6 +97,11 @@ impl OutputFiles {
             },
             receipt: file.identity(),
         }))
+    }
+
+    #[cfg(not(unix))]
+    fn read_receipt(&self, _run_id: Uuid) -> Result<Option<OutputReceipt>, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
     }
 
     fn remove_receipt(&self, receipt: OutputReceipt) -> Result<(), FilesHomeError> {
@@ -169,6 +190,7 @@ impl OutputFiles {
         &self,
         cursor: &mut Option<DirectoryScan>,
     ) -> Result<Vec<Uuid>, FilesHomeError> {
+        Self::require_receipt_support()?;
         let mut scan = match cursor.take() {
             Some(scan) => scan,
             None => match self.0.scan_directory(&RelPath::new("cron")?) {

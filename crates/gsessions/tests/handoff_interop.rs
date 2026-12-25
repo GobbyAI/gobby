@@ -96,7 +96,7 @@ fn handoff_state_exports_round_trip_records_and_markers() -> Result<()> {
         assert!(clear_turn_end_pending(&pool, SESSION, CONSUME).await?);
         assert!(!clear_turn_end_pending(&pool, SESSION, CONSUME).await?);
         assert_eq!(
-            get_handoff(&pool, Some(SESSION), HandoffRead::default(), None).await?,
+            get_handoff(&pool, Some(SESSION), HandoffRead::default(), None, None).await?,
             json!({"success": true, "found": true, "session_id": SESSION, "handoff": staged["markdown"],
                 "found_work": [], "found_work_gate_armed": false})
         );
@@ -259,11 +259,11 @@ fn unconfirmed_expiry_releases_only_the_retry_gate_and_preserves_the_payload() -
         assert!(fail_staged_compact(&pool, &claim, "compact_unconfirmed", "no boundary").await?);
         let now = Utc::now();
         assert!(matches!(
-            expire_unconfirmed_compact(&pool, SESSION, CONSUME, now).await?,
+            expire_unconfirmed_compact(&pool, SESSION, CONSUME, now, None).await?,
             CompactExpiry::DueAt(_),
         ));
         assert!(matches!(
-            expire_unconfirmed_compact(&pool, SESSION, RESTORE, now + TimeDelta::minutes(21))
+            expire_unconfirmed_compact(&pool, SESSION, RESTORE, now + TimeDelta::minutes(21), None)
                 .await?,
             CompactExpiry::Unchanged,
         ));
@@ -277,7 +277,7 @@ fn unconfirmed_expiry_releases_only_the_retry_gate_and_preserves_the_payload() -
         })
         .await?;
         assert!(matches!(
-            expire_unconfirmed_compact(&pool, SESSION, CONSUME, now + TimeDelta::minutes(21))
+            expire_unconfirmed_compact(&pool, SESSION, CONSUME, now + TimeDelta::minutes(21), None)
                 .await?,
             CompactExpiry::Unchanged,
         ));
@@ -290,7 +290,7 @@ fn unconfirmed_expiry_releases_only_the_retry_gate_and_preserves_the_payload() -
         })
         .await?;
         assert!(matches!(
-            expire_unconfirmed_compact(&pool, SESSION, CONSUME, now + TimeDelta::minutes(21))
+            expire_unconfirmed_compact(&pool, SESSION, CONSUME, now + TimeDelta::minutes(21), None)
                 .await?,
             CompactExpiry::Released,
         ));
@@ -305,6 +305,65 @@ fn unconfirmed_expiry_releases_only_the_retry_gate_and_preserves_the_payload() -
         assert_eq!(
             state["variables"][FAILED]["handoff_record_id"],
             staged["id"]
+        );
+        Ok(())
+    })
+}
+
+/// A rollout is evidence only for a row of this hub's own machine.
+#[test]
+fn another_machines_rollout_neither_recovers_nor_holds_an_attempt() -> Result<()> {
+    use chrono::{TimeDelta, Utc};
+    use gobby_sessions::handoff_dispatch::{
+        ClaimSite, CompactExpiry, RecoveredCompact, claim_staged_compact,
+        expire_unconfirmed_compact, fail_staged_compact, inspect_reclaimed_compact,
+        prepare_compact_continuation,
+    };
+    use gobby_sessions::transcript_service::HubTranscripts;
+    use gobby_sessions::transcripts::paths::TranscriptFolders;
+
+    with_fixture("active", async |pool, url| {
+        handoff_python::run(url, PYTHON_STAGE, &json!([CONSUME, false]))?;
+        let claim = claim_staged_compact(&pool, SESSION, CONSUME, Uuid::new_v4(), ClaimSite::Stop)
+            .await?
+            .expect("staged attempt is claimed");
+        assert!(prepare_compact_continuation(&pool, &claim).await?);
+        let now = Utc::now();
+        let home = tempfile::tempdir()?;
+        let rollout = home.path().join(".codex/sessions/rollout.jsonl");
+        std::fs::create_dir_all(rollout.parent().expect("rollout folder"))?;
+        let metadata = json!({"type": "session_meta", "payload": {"id": "fixture-session"}});
+        let boundary = json!({"type": "compacted", "timestamp": now.to_rfc3339(), "payload": {}});
+        std::fs::write(&rollout, format!("{metadata}\n{boundary}\n"))?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET transcript_path = $2 WHERE id = $1",
+                &[&SESSION, &rollout.to_str().expect("fixture path is UTF-8")],
+            )
+            .await?;
+        let transcripts = |hub| HubTranscripts {
+            hub,
+            folders: TranscriptFolders::new(home.path(), None),
+        };
+        let (own, another) = (transcripts(MACHINE), transcripts(OTHER));
+
+        let recovered = [
+            inspect_reclaimed_compact(&pool, &claim, now, Some(&own)).await?,
+            inspect_reclaimed_compact(&pool, &claim, now, Some(&another)).await?,
+        ]
+        .map(|outcome| matches!(outcome, RecoveredCompact::Boundary));
+        assert!(fail_staged_compact(&pool, &claim, "compact_unconfirmed", "no boundary").await?);
+        let late = now + TimeDelta::minutes(21);
+        let released = [
+            expire_unconfirmed_compact(&pool, SESSION, CONSUME, late, Some(&own)).await?,
+            expire_unconfirmed_compact(&pool, SESSION, CONSUME, late, Some(&another)).await?,
+        ]
+        .map(|outcome| matches!(outcome, CompactExpiry::Released));
+        assert_eq!(
+            (recovered, released),
+            ([true, false], [false, true]),
+            "own hub, then another, for the recovered boundary and the released gate"
         );
         Ok(())
     })

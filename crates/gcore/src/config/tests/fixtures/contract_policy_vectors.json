@@ -1476,7 +1476,39 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "codex_hook_observations.pending_record_retries",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "codex_hook_observations.pending_record_retry_interval_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "codex_hook_observations.rollout_reader_max_entries",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "codex_hook_observations.tail_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.attachment_max_bytes",
       "public": "plain",
       "removed": false
     },
@@ -1549,6 +1581,30 @@
       "export": "plain",
       "identityField": null,
       "key": "communications.webhook_base_url",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.webhook_max_body_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.webhook_max_verifications",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.webhook_read_timeout_seconds",
       "public": "plain",
       "removed": false
     },
@@ -1733,6 +1789,14 @@
       "export": "plain",
       "identityField": null,
       "key": "database_concurrency.pool_max_size",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "database_concurrency.pool_recycle_timeout_ms",
       "public": "plain",
       "removed": false
     },
@@ -2084,6 +2148,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.blocking_call_reserve",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.claude_saved_result_bytes",
       "public": "plain",
       "removed": false
@@ -2092,7 +2164,87 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.grok_pending_message_selection",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.inline_mcp_credential_ttl_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.inline_mcp_shared_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.inline_mcp_wait_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.pending_message_context_budget",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.pending_message_inline_limit",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "skip",
+      "identityField": null,
+      "key": "hooks.pre_dispatch_error_deadline_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "skip",
+      "identityField": null,
+      "key": "hooks.pre_dispatch_error_queue_capacity",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "skip",
+      "identityField": null,
+      "key": "hooks.pre_dispatch_error_writers",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.provider_timeout",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "http_body_drain_timeout_ms",
       "public": "plain",
       "removed": false
     },
@@ -3124,6 +3276,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "runtime_grant_lifetime_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "runtime_handshake_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "search.embedding_weight",
       "public": "plain",
       "removed": false
@@ -3677,6 +3845,14 @@
       "export": "plain",
       "identityField": null,
       "key": "terminal_host.health_interval_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "terminal_host.launchd_job",
       "public": "plain",
       "removed": false
     },

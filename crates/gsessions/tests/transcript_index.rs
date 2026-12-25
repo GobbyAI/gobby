@@ -1,7 +1,11 @@
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};

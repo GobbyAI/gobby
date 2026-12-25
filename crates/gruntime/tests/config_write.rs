@@ -251,6 +251,27 @@ fn invalid(outcome: Result<Committed, ConfigWriteError>) -> Result<(String, Opti
 }
 
 #[tokio::test]
+async fn dormant_plan_limit_refuses_mixed_patch_atomically() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::at_revision(db, 4).await?;
+        let ordinary = "gobby-tasks.show_result_on_create";
+        let dormant = "gobby-tasks.plan_file_max_bytes";
+        hub.seed(ordinary, "false").await?;
+        let rows = hub.rows().await?;
+        let revision = hub.revision().await?;
+        let update = patch(&[(ordinary, "true"), (dormant, "4096")], &[])?;
+
+        let (message, key) = invalid(hub.user(&update, revision).await)?;
+        assert_eq!(message, format!("Unknown configuration key: {dormant}"));
+        assert_eq!(key.as_deref(), Some(dormant));
+        assert_eq!(hub.rows().await?, rows);
+        assert_eq!(hub.revision().await?, revision);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn waits_while_only_the_advisory_lock_is_held() -> Result<()> {
     database_case(async |db| {
         let hub = Hub::at_revision(db, 3).await?;
@@ -504,6 +525,30 @@ async fn no_op_at_max_revision_succeeds() -> Result<()> {
         assert_eq!(written.revision, MAX_REVISION);
         assert_eq!(written.changed, strings(&[]));
         assert_eq!(hub.rows().await?, before);
+        Ok(())
+    })
+    .await
+}
+
+/// A stored value outside its key's caps never refuses the patch that repairs it (#27173 F3b).
+#[tokio::test]
+async fn a_valid_write_repairs_a_stored_value_outside_its_caps() -> Result<()> {
+    database_case(async |db| {
+        let key = "codex_hook_observations.pending_record_retries";
+        let hub = Hub::at_revision(db, 1).await?;
+        hub.seed(key, "6").await?;
+
+        let written = hub.user(&patch(&[(key, "3")], &[])?, 1).await?;
+
+        assert_eq!(written.revision, 2);
+        assert_eq!(written.changed, strings(&[key]));
+        let stored: Vec<(String, String)> = hub
+            .rows()
+            .await?
+            .into_iter()
+            .map(|row| (row.0, row.1))
+            .collect();
+        assert_eq!(stored, [(key.to_owned(), "3".to_owned())]);
         Ok(())
     })
     .await

@@ -1,5 +1,7 @@
 //! Registry contracts driven through the production front door with isolated state.
 
+#![cfg(unix)]
+
 mod validation;
 
 use anyhow::{Context, Result};
@@ -483,6 +485,89 @@ async fn http_reserved_rule_delete_requires_operator() -> Result<()> {
     assert!(revisions.through_fence().await?.is_empty());
     expect_rule_delete(&fixture, &mut revisions, &before, id).await?;
     assert!(fixture.frames().is_empty());
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+/// Writes the global template a user rule's export left behind, which the next
+/// user-template sync would restore the rule from.
+fn global_template(fixture: &Fixture) -> Result<std::path::PathBuf> {
+    let rules = fixture.home().join("workflows/rules");
+    std::fs::create_dir_all(&rules)?;
+    let path = rules.join(format!("{PROBE}.yaml"));
+    std::fs::write(
+        &path,
+        "rules:\n  synthetic-registry-probe:\n    event: before_tool\n",
+    )?;
+    Ok(path)
+}
+
+#[tokio::test]
+async fn http_user_rule_delete_removes_global_template() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(&fixture, PROBE, None, true, "user", &definition("user")).await?;
+    let template = global_template(&fixture)?;
+    let before = stored(&fixture).await?;
+    let id = before["rules"][0]["id"]
+        .as_str()
+        .context("seeded rule id")?;
+    let mut revisions = fixture.watch_revisions().await?;
+    expect_rule_delete(&fixture, &mut revisions, &before, id).await?;
+    assert!(
+        !template.exists(),
+        "a deleted user rule keeps no global template"
+    );
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_non_user_rule_delete_keeps_global_template() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(
+        &fixture,
+        PROBE,
+        None,
+        true,
+        "synthetic-group",
+        &definition("synthetic-group"),
+    )
+    .await?;
+    let template = global_template(&fixture)?;
+    let before = stored(&fixture).await?;
+    let id = before["rules"][0]["id"]
+        .as_str()
+        .context("seeded rule id")?;
+    let mut revisions = fixture.watch_revisions().await?;
+    expect_rule_delete(&fixture, &mut revisions, &before, id).await?;
+    assert!(template.exists(), "only a user rule's template is removed");
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_refused_user_rule_delete_keeps_global_template() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(&fixture, PROBE, None, true, "user", &definition("user")).await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE rule_definitions SET tags = '[\"user\", \"gobby\"]'::jsonb WHERE name = $1",
+            &[&PROBE],
+        )
+        .await?;
+    let template = global_template(&fixture)?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let refused = fixture
+        .send(Method::DELETE, DETAIL, &Value::Null, None)
+        .await?;
+    status(&refused, 403, "a bundled rule needs force");
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(template.exists(), "a refused delete removes no template");
     assert_eq!(fixture.relays(), 0);
     Ok(())
 }

@@ -33,6 +33,7 @@ use crate::{
     hook_dispatch_composition::DormantHookOwners,
     hook_preparation_composition::test_processor,
     hook_startup_registration::HookStartupRegistration,
+    mcp::registry_hook::NativeToolsSlot,
     nodes::hooks::codex_observations::SessionCodexObservations,
 };
 
@@ -355,6 +356,7 @@ fn replay_inner(
                         archive_dir: checkout.join("archives"),
                         transcript_permits: Arc::new(Semaphore::new(1)),
                         config: config.clone(),
+                        native_failures: Default::default(),
                     },
                 )),
                 pulse: ActivityPulse::default(),
@@ -396,6 +398,7 @@ fn replay_inner(
                 status: Arc::new(|_| {}),
                 hub_machine: HUB,
                 rules: Arc::clone(&driver),
+                tools: Arc::new(NativeToolsSlot::default()),
                 webhooks: deferred_webhooks.clone(),
                 help: activation_ports.clone(),
                 body: Arc::new(HubMaterializedActivation::new(
@@ -1110,7 +1113,7 @@ async fn deliver(
         HUB,
         platform_id.into_iter().collect(),
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + REPLAY_DEADLINE;
     let scope = EpochScope::Local;
     let caller = HookCallerScope::Project {
         caller_project: PROJECT,
@@ -1145,6 +1148,7 @@ async fn deliver(
             .map_or(composition.handlers, |delivery| delivery),
         ..*composition
     };
+    let transcript_folders = TranscriptFolders::new(checkout, None);
     let response = replay_composition
         .dispatch_with_owners(
             manager,
@@ -1162,6 +1166,7 @@ async fn deliver(
                 activity_pulse: &owners.pulse,
                 native_bindings: owners.bindings.as_ref(),
                 activation: &UnboundActivation,
+                transcript_folders: &transcript_folders,
                 test_discovery: owners
                     .composer
                     .map(|_| &composer_replay::NoProxyDiscovery as &dyn HookDiscovery),

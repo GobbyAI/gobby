@@ -22,6 +22,7 @@ mod remote_fetch;
 pub mod seats;
 pub(crate) mod selection_fence;
 pub mod sessions;
+pub(crate) mod signatures;
 pub mod spawn;
 mod tasks;
 pub(crate) mod time_windows;
@@ -473,12 +474,25 @@ pub fn call_path_helper<B: NodeCheckoutBackend, C: PatternCompiler>(
 
 pub(crate) const CHECKOUT_WRITE_PATHS_MATCH: &str = "write_paths_match";
 
+/// Where a `./` write pattern anchors when the delivery has no verified project root. Each
+/// caller names its arm (#27173 fix list r4 addendum c1679fcd).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectlessDotAnchor {
+    /// The rule pass: `current_project_root` over the trusted delivery cwd, and no root is a
+    /// non-match, as Python's is (condition_helpers_paths.py:86-90, _path_scope.py:125-139).
+    DeliveryCwd,
+    /// A step handler: no anchor, so the pattern raises. Python anchors at the handler's first
+    /// argument, which the agent can write; native reads only a verified root.
+    NoAnchor,
+}
+
 /// Bind the path matcher to the delivery's checkout and verified project, ignoring
 /// cwd and project-path assertions in the rule-visible event data.
 pub(crate) fn call_checkout_write_paths_match<B: NodeCheckoutBackend>(
     reads: &mut CheckoutReads<'_, B>,
     project_id: Option<Uuid>,
     project_path: Option<&str>,
+    projectless: ProjectlessDotAnchor,
     args: &Args,
 ) -> Result<Value, HelperError> {
     let [event, tool, pattern] = bind(args, &["event_data", "tool_input", "pattern"])?;
@@ -494,15 +508,23 @@ pub(crate) fn call_checkout_write_paths_match<B: NodeCheckoutBackend>(
         .filter(|root| root.is_absolute())
     {
         Some(root) => Some(root),
-        None if pattern_text.starts_with("./") => {
-            let project = project_id.ok_or(HelperError::Exception)?;
-            Some(
-                reads
-                    .admitted_project_root(project)
-                    .map_err(Fault::from)?
-                    .ok_or(HelperError::Exception)?,
-            )
-        }
+        // The rule pass (engine/pass.rs, `PassScope::call`) with no project leaves
+        // `project_path` unset, so `./` anchors at `current_project_root` over the delivery cwd.
+        // Otherwise an admitted project anchors `./` at its own checkout, and a step handler
+        // (engine/pass.rs, `CheckoutHelpers::call`) with no project raises before any root is
+        // read (#27173 fix list r4 addendum c1679fcd).
+        None if pattern_text.starts_with("./") => match (project_id, projectless) {
+            (None, ProjectlessDotAnchor::DeliveryCwd) => None,
+            (project_id, _) => {
+                let project = project_id.ok_or(HelperError::Exception)?;
+                Some(
+                    reads
+                        .admitted_project_root(project)
+                        .map_err(Fault::from)?
+                        .ok_or(HelperError::Exception)?,
+                )
+            }
+        },
         None => None,
     };
     for (key, value) in [

@@ -1,25 +1,15 @@
 use std::{
-    future::{Future, poll_fn},
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    task::Poll,
     time::Duration,
 };
 
 use chrono::{DateTime, Utc};
-use gobby_agents::{
-    host::{AttentionHost, NodeComposer, WakeEffect, WakeState, WakeTerminal},
-    messaging::wake::{LiveWake, LiveWakeDispatcher, WakeRequest, WebChatWake},
-    turn::provider_failure::current_provider_failure,
-};
 use gobby_core::{
-    domain_error::DomainError,
     hook_ledger::{EpochScope, Ledger},
     postgres_pool::Pool,
-    route_family::BoxFut,
 };
 use gobby_ingress::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
 use gobby_sessions::hook_rows::{HookContextUsage, HookMutationScope};
@@ -27,12 +17,12 @@ use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    sync::{Notify, oneshot, watch},
+    sync::{oneshot, watch},
     time::Instant,
 };
 use uuid::Uuid;
 
-use super::provider_recovery::{RecoveryJobs, WakeBinding, wake_after_binding_check};
+use super::provider_recovery::{RecoveryJobs, WakeBinding, recovery_admitted};
 use super::worker_compact::{CompactContinuation, PostCompactTerminal, StartRuntime};
 use crate::hook_handlers::{
     compaction::{
@@ -41,7 +31,7 @@ use crate::hook_handlers::{
     },
     session_start::{
         admission::{StartMode, StartRow, StartRowKind},
-        materialize::{LifecycleRow, LifecycleScope, MaterializedStart},
+        materialize::{LifecycleRow, LifecycleScope, MaterializedStart, RowAdmission},
         response::{
             StartEffect,
             context_variables::{UserProfileReader, prepare_context_loss},
@@ -179,6 +169,7 @@ fn confirmed_session_start_worker_failure_completes_without_fallback() -> anyhow
                 agent_run_id: None,
                 transcript_path: None,
                 terminal_context: None,
+                admission: RowAdmission::Live,
             }),
             mode: StartMode::Compact,
             pre_created: false,
@@ -229,6 +220,15 @@ impl CompactionSessions for GrokSessions<'_> {
     fn prepare_context_loss(&self, target: CompactionTarget) -> CompactionEffect<'_> {
         assert_eq!(target.id, SESSION);
         Box::pin(async { prepare_context_loss(self.0, &row(SessionSource::Grok)).await })
+    }
+
+    fn stamp_compact_notification(
+        &self,
+        target: CompactionTarget,
+        _: DateTime<Utc>,
+    ) -> CompactionEffect<'_> {
+        assert_eq!(target.id, SESSION);
+        Box::pin(async { Ok(()) })
     }
 
     fn reset_agent_context(&self, _: CompactionTarget) -> CompactionEffect<'_> {
@@ -362,63 +362,6 @@ fn grok_post_compact_consumes_marker_for_admitted_session_only() -> anyhow::Resu
     })
 }
 
-#[derive(Default)]
-struct WakeWitness<'a> {
-    reads: AtomicUsize,
-    release: Option<&'a Notify>,
-}
-
-impl AttentionHost for WakeWitness<'_> {
-    fn wake_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
-        assert_eq!(session, SESSION);
-        Box::pin(async move {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            if let Some(release) = self.release {
-                release.notified().await;
-            }
-            Ok(None)
-        })
-    }
-
-    fn lock_terminal<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
-        panic!("no live terminal belongs to this wake witness")
-    }
-
-    fn node_composer<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, NodeComposer> {
-        panic!("no owning node belongs to this wake witness")
-    }
-
-    fn wake_sdk<'a>(&'a self, _: Uuid, _: &'a str) -> BoxFut<'a, WakeEffect> {
-        panic!("no SDK seat belongs to this wake witness")
-    }
-
-    fn record_wake(&self, _: Uuid, _: DateTime<Utc>) -> BoxFut<'_, ()> {
-        panic!("this wake witness cannot deliver")
-    }
-}
-
-impl WebChatWake for WakeWitness<'_> {
-    fn wake_web_chat(&self, _: Uuid) -> BoxFut<'_, WakeEffect> {
-        panic!("no web chat belongs to this wake witness")
-    }
-}
-
-const COMPETING_WAKE: WakeRequest<'static> = WakeRequest {
-    session: SESSION,
-    prompt: "Competing wake.",
-    require_unread: false,
-    bypass_debounce: false,
-};
-
-async fn ensure_pending(mut wake: Pin<&mut impl Future>) -> anyhow::Result<()> {
-    let pending = poll_fn(|cx| Poll::Ready(wake.as_mut().poll(cx).is_pending())).await;
-    anyhow::ensure!(
-        pending,
-        "wake completed before the dispatcher lock was released"
-    );
-    Ok(())
-}
-
 const RECOVERY: RecoveryAttempt = RecoveryAttempt {
     session: SESSION,
     generation: 8,
@@ -444,74 +387,19 @@ async fn seed_terminal_failure(pool: &Pool, generation: i64) -> anyhow::Result<(
     Ok(())
 }
 
-async fn recovery_generation(pool: &Pool, binding: WakeBinding<'_>) -> anyhow::Result<Option<i64>> {
-    let failure = current_provider_failure(
-        pool,
-        binding.session,
-        binding.scope,
-        binding.source,
-        binding.external_id,
-    )
-    .await?;
-    Ok(failure
-        .filter(|failure| failure.terminal && failure.attempts == RECOVERY.attempts)
-        .map(|failure| failure.generation))
-}
+const ADMITTED: WakeBinding<'static> = WakeBinding {
+    session: SESSION,
+    scope: SCOPE,
+    source: "claude",
+    external_id: EXTERNAL,
+};
 
 #[test]
-fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> anyhow::Result<()> {
+fn delayed_provider_recovery_rechecks_its_binding() -> anyhow::Result<()> {
     with_hook_database(async |pool| {
         seed(&pool, SessionSource::Claude).await?;
         seed_terminal_failure(&pool, RECOVERY.generation).await?;
-        let dispatcher = Arc::new(LiveWakeDispatcher::default());
-        let host = Arc::new(WakeWitness::default());
-        let binding = || WakeBinding {
-            session: SESSION,
-            scope: SCOPE,
-            source: "claude",
-            external_id: EXTERNAL,
-        };
-        assert_eq!(
-            recovery_generation(&pool, binding()).await?,
-            Some(RECOVERY.generation)
-        );
-        let release = Notify::new();
-        let competing = WakeWitness {
-            release: Some(&release),
-            ..WakeWitness::default()
-        };
-        let held = dispatcher.dispatch(&competing, &competing, COMPETING_WAKE);
-        tokio::pin!(held);
-        ensure_pending(held.as_mut()).await?;
-        assert_eq!(competing.reads.load(Ordering::Relaxed), 1);
-        let jobs = RecoveryJobs::new();
-        let (send, result) = oneshot::channel();
-        let (started, queued) = oneshot::channel();
-        let (job_pool, job_dispatcher, job_host) = (
-            Arc::clone(&pool),
-            Arc::clone(&dispatcher),
-            Arc::clone(&host),
-        );
-        jobs.schedule(Duration::from_millis(10), async move {
-            let outcome = async {
-                let wake = wake_after_binding_check(
-                    &job_pool,
-                    binding(),
-                    job_dispatcher.as_ref(),
-                    job_host.as_ref(),
-                    job_host.as_ref(),
-                    "Continue.",
-                    RECOVERY,
-                );
-                tokio::pin!(wake);
-                ensure_pending(wake.as_mut()).await?;
-                let _ = started.send(());
-                wake.await
-            }
-            .await;
-            let _ = send.send(outcome);
-        })?;
-        queued.await?;
+        assert!(recovery_admitted(&pool, ADMITTED, RECOVERY).await?);
         pool.get()
             .await?
             .execute(
@@ -519,45 +407,24 @@ fn delayed_provider_recovery_uses_shared_wake_gate_and_rechecks_binding() -> any
                 &[&SESSION],
             )
             .await?;
-        release.notify_one();
-        assert!(matches!(
-            held.await?,
-            LiveWake::Failed(None, "session_not_found")
-        ));
 
-        assert!(
-            result.await??.is_none(),
-            "rebound session must not raise attention or wake"
-        );
-        assert_eq!(host.reads.load(Ordering::Relaxed), 0);
+        let jobs = RecoveryJobs::new();
+        let (send, result) = oneshot::channel();
+        let job_pool = Arc::clone(&pool);
+        jobs.schedule(Duration::from_millis(10), async move {
+            let _ = send.send(recovery_admitted(&job_pool, ADMITTED, RECOVERY).await);
+        })?;
+        assert!(!result.await??, "a rebound session admits no resume");
         let rebound = WakeBinding {
             external_id: "rebound",
-            ..binding()
+            ..ADMITTED
         };
-        assert!(
-            current_provider_failure(&pool, SESSION, SCOPE, "claude", EXTERNAL)
-                .await?
-                .is_none()
-        );
-        assert_eq!(
-            recovery_generation(&pool, rebound).await?,
-            Some(RECOVERY.generation)
-        );
-        let matched = wake_after_binding_check(
-            &pool,
-            rebound,
-            dispatcher.as_ref(),
-            host.as_ref(),
-            host.as_ref(),
-            "Continue.",
-            RECOVERY,
-        )
-        .await?;
-        assert!(matches!(
-            matched,
-            Some(LiveWake::Failed(None, "session_not_found"))
-        ));
-        assert_eq!(host.reads.load(Ordering::Relaxed), 1);
+        assert!(recovery_admitted(&pool, rebound, RECOVERY).await?);
+        let neighbor = RecoveryAttempt {
+            session: NEIGHBOR,
+            ..RECOVERY
+        };
+        assert!(!recovery_admitted(&pool, rebound, neighbor).await?);
         jobs.shutdown().await;
         assert!(jobs.schedule(Duration::ZERO, async {}).is_err());
         Ok(())
@@ -569,54 +436,14 @@ fn delayed_provider_recovery_refuses_superseded_failure() -> anyhow::Result<()> 
     with_hook_database(async |pool| {
         seed(&pool, SessionSource::Claude).await?;
         seed_terminal_failure(&pool, RECOVERY.generation).await?;
-        let dispatcher = LiveWakeDispatcher::default();
-        let host = WakeWitness::default();
-        let release = Notify::new();
-        let competing = WakeWitness {
-            release: Some(&release),
-            ..WakeWitness::default()
-        };
-        let held = dispatcher.dispatch(&competing, &competing, COMPETING_WAKE);
-        tokio::pin!(held);
-        ensure_pending(held.as_mut()).await?;
-        assert_eq!(competing.reads.load(Ordering::Relaxed), 1);
-        let binding = WakeBinding {
-            session: SESSION,
-            scope: SCOPE,
-            source: "claude",
-            external_id: EXTERNAL,
-        };
-        assert_eq!(
-            recovery_generation(&pool, binding).await?,
-            Some(RECOVERY.generation)
-        );
-        let wake = wake_after_binding_check(
-            &pool,
-            binding,
-            &dispatcher,
-            &host,
-            &host,
-            "Continue.",
-            RECOVERY,
-        );
-        tokio::pin!(wake);
-        ensure_pending(wake.as_mut()).await?;
+        assert!(recovery_admitted(&pool, ADMITTED, RECOVERY).await?);
         seed_terminal_failure(&pool, RECOVERY.generation + 1).await?;
-        assert_eq!(
-            recovery_generation(&pool, binding).await?,
-            Some(RECOVERY.generation + 1)
-        );
-        release.notify_one();
-        assert!(matches!(
-            held.await?,
-            LiveWake::Failed(None, "session_not_found")
-        ));
-
-        assert!(
-            wake.await?.is_none(),
-            "superseded failure must not raise attention or wake"
-        );
-        assert_eq!(host.reads.load(Ordering::Relaxed), 0);
+        assert!(!recovery_admitted(&pool, ADMITTED, RECOVERY).await?);
+        let current = RecoveryAttempt {
+            generation: RECOVERY.generation + 1,
+            ..RECOVERY
+        };
+        assert!(recovery_admitted(&pool, ADMITTED, current).await?);
         Ok(())
     })
 }

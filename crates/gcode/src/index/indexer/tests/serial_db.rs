@@ -649,6 +649,9 @@ fn parsed_reindex_preserves_summaries_for_immutable_content_versions() {
     )
     .expect("set changed summary");
 
+    let mut unchanged_v2 = unchanged.clone();
+    unchanged_v2.file_content_hash = "file-hash-v2".to_string();
+    unchanged_v2.id = Symbol::make_id(&project_id, rel, "file-hash-v2", "unchanged", "function", 0);
     let mut changed_v2 = changed.clone();
     changed_v2.file_content_hash = "file-hash-v2".to_string();
     changed_v2.id = Symbol::make_id(&project_id, rel, "file-hash-v2", "changed", "function", 32);
@@ -659,7 +662,7 @@ fn parsed_reindex_preserves_summaries_for_immutable_content_versions() {
         rel,
         "file-hash-v2",
         b"// unrelated file edit\nfn unchanged() {}\nfn changed() {}\n",
-        vec![unchanged.clone(), changed_v2.clone()],
+        vec![unchanged_v2, changed_v2.clone()],
     );
 
     assert_eq!(

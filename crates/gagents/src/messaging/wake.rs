@@ -1,11 +1,12 @@
 //! Native live-wake decision. The terminal host binds this at activation.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use gobby_core::domain_error::DomainError;
 use gobby_core::route_family::BoxFut;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::host::{
@@ -30,6 +31,8 @@ pub struct WakeRequest<'a> {
     pub prompt: &'a str,
     pub require_unread: bool,
     pub bypass_debounce: bool,
+    /// A focus release re-dispatches only to the terminal it withheld the wake from.
+    pub expected_terminal: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +41,8 @@ pub enum WakeMethod {
     Terminal,
     WebChat,
     Sdk,
+    /// A debounced wake of a sub-agent with no terminal, reported as Python's `live_wake`.
+    LiveWake,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,10 +58,13 @@ pub trait WebChatWake: Send + Sync {
 }
 
 /// Decides and attempts one live wake. The caller serializes requests to the same session.
+/// A focus replay carries `withheld`, the host's record of the pane its wake was withheld
+/// from, and locks its terminal only under that record.
 async fn dispatch_live_wake(
     host: &dyn AttentionHost,
     web_chat: &dyn WebChatWake,
     request: WakeRequest<'_>,
+    withheld: Option<&(dyn Any + Send + Sync)>,
 ) -> Result<LiveWake, DomainError> {
     let Some(state) = host.wake_state(request.session).await? else {
         return Ok(LiveWake::Failed(None, "session_not_found"));
@@ -68,14 +76,21 @@ async fn dispatch_live_wake(
         let method = match state.route {
             WakeRoute::LocalTerminal(_) | WakeRoute::NodeTerminal { .. } => WakeMethod::Terminal,
             WakeRoute::WebChat => WakeMethod::WebChat,
-            WakeRoute::Sdk => WakeMethod::Sdk,
+            WakeRoute::Sdk => WakeMethod::LiveWake,
             WakeRoute::Unavailable => return Ok(LiveWake::Failed(None, "no_live_wake_channel")),
         };
         return Ok(LiveWake::Deferred(Some(method), "debounced"));
     }
+    if let Some(expected) = request.expected_terminal
+        && !matches!(&state.route, WakeRoute::LocalTerminal(id) if id == expected)
+    {
+        return Ok(terminal_skip("send_keys_target_unconfirmed"));
+    }
 
     let (method, effect) = match &state.route {
-        WakeRoute::LocalTerminal(id) => return wake_terminal(host, &request, &state, id).await,
+        WakeRoute::LocalTerminal(id) => {
+            return wake_terminal(host, &request, &state, id, withheld).await;
+        }
         WakeRoute::NodeTerminal { id, machine_id } => {
             let reason = match host.node_composer(id, machine_id).await {
                 NodeComposer::Empty => "node_terminal_withheld",
@@ -111,6 +126,8 @@ async fn settle_wake(
         WakeEffect::Refused(reason) => LiveWake::Deferred(Some(method), reason),
         WakeEffect::Failed(reason) => LiveWake::Failed(Some(method), reason),
         WakeEffect::Indeterminate => LiveWake::Indeterminate(method),
+        // Python's resumer-less SDK wake fails with no method (wake_sdk.py:24-26).
+        WakeEffect::Unavailable => LiveWake::Failed(None, "no_live_wake_channel"),
     }
 }
 
@@ -173,6 +190,16 @@ impl<'a> GuardedWake<'a> {
         self.session
     }
 
+    /// The write the dispatcher authorized.
+    pub fn effect(&self) -> WakeWrite<'a> {
+        self.effect
+    }
+
+    /// The composer activity the dispatcher read before authorizing the write.
+    pub fn activity(&self) -> &'a ComposerActivity {
+        self.activity
+    }
+
     /// Releases the checked effect only while its authority is still current.
     pub fn revalidate(
         &self,
@@ -210,11 +237,16 @@ async fn wake_terminal(
     request: &WakeRequest<'_>,
     state: &WakeState,
     terminal_id: &str,
+    withheld: Option<&(dyn Any + Send + Sync)>,
 ) -> Result<LiveWake, DomainError> {
-    let Some(mut terminal) = host.lock_terminal(terminal_id).await else {
+    let locked = match withheld {
+        Some(withheld) => host.lock_withheld_terminal(terminal_id, withheld).await,
+        None => host.lock_terminal(terminal_id).await,
+    };
+    let Some(mut terminal) = locked else {
         return Ok(terminal_skip("send_keys_target_unconfirmed"));
     };
-    let Some(current) = host.wake_state(request.session).await? else {
+    let Some(current) = host.read_state(request.session).await? else {
         return Ok(LiveWake::Failed(None, "session_not_found"));
     };
     if let Some(refusal) = terminal_refusal(&current, request, state) {
@@ -256,7 +288,7 @@ async fn wake_terminal(
         _ => return Ok(terminal_skip("composer_unconfirmed")),
     };
 
-    let Some(current) = host.wake_state(request.session).await? else {
+    let Some(current) = host.read_state(request.session).await? else {
         return Ok(LiveWake::Failed(None, "session_not_found"));
     };
     if let Some(refusal) = terminal_refusal(&current, request, state) {
@@ -294,19 +326,40 @@ impl LiveWakeDispatcher {
         web_chat: &dyn WebChatWake,
         request: WakeRequest<'_>,
     ) -> Result<LiveWake, DomainError> {
+        let _session = self.lock(request.session).await;
+        dispatch_live_wake(host, web_chat, request, None).await
+    }
+
+    /// Replays a wake a focused pane withheld, under the same session lock as every other
+    /// wake. The replay goes only to `terminal`, the terminal that withheld it, whatever
+    /// fence `request` carried. `withheld` is the host's record of that pane and travels with
+    /// this request alone: the replay writes only through the host's withheld-terminal lock.
+    pub async fn replay<'r>(
+        &self,
+        host: &dyn AttentionHost,
+        web_chat: &dyn WebChatWake,
+        mut request: WakeRequest<'r>,
+        terminal: &'r str,
+        withheld: &(dyn Any + Send + Sync),
+    ) -> Result<LiveWake, DomainError> {
+        request.expected_terminal = Some(terminal);
+        let _session = self.lock(request.session).await;
+        dispatch_live_wake(host, web_chat, request, Some(withheld)).await
+    }
+
+    async fn lock(&self, session: Uuid) -> OwnedMutexGuard<()> {
         let lock = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             sessions.retain(|_, lock| lock.strong_count() > 0);
             sessions
-                .get(&request.session)
+                .get(&session)
                 .and_then(Weak::upgrade)
                 .unwrap_or_else(|| {
                     let lock = Arc::new(AsyncMutex::new(()));
-                    sessions.insert(request.session, Arc::downgrade(&lock));
+                    sessions.insert(session, Arc::downgrade(&lock));
                     lock
                 })
         };
-        let _session = lock.lock_owned().await;
-        dispatch_live_wake(host, web_chat, request).await
+        lock.lock_owned().await
     }
 }

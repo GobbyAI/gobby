@@ -16,8 +16,10 @@
 //! process when it finishes. A `plan` cwd is refused before it is built when the invocation's
 //! `plan` key is not a string the fixture file lists as a variant.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -87,7 +89,7 @@ pub(super) fn stage_transcript_archive(home: &Path, invocation: &Value) -> Resul
 
 /// Stage an unowned build folder and set the same fixed age on its file and directory.
 pub(super) fn stage_aged_build_cache(home: &Path, invocation: &Value) -> Result<(), String> {
-    use std::fs::{File, FileTimes};
+    use std::fs::FileTimes;
     use std::path::Component;
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -122,9 +124,29 @@ pub(super) fn stage_aged_build_cache(home: &Path, invocation: &Value) -> Result<
     let times = FileTimes::new().set_accessed(mtime).set_modified(mtime);
     std::fs::create_dir_all(&folder)
         .and_then(|()| std::fs::write(&built, text))
-        .and_then(|()| File::open(&built)?.set_times(times))
-        .and_then(|()| File::open(&folder)?.set_times(times))
+        .and_then(|()| set_fixture_times(&built, times))
+        .and_then(|()| set_fixture_times(&folder, times))
         .map_err(|error| format!("cannot stage the build cache fixture: {error}"))
+}
+
+#[cfg(not(windows))]
+fn set_fixture_times(path: &Path, times: std::fs::FileTimes) -> io::Result<()> {
+    std::fs::File::open(path)?.set_times(times)
+}
+
+#[cfg(windows)]
+fn set_fixture_times(path: &Path, times: std::fs::FileTimes) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+    };
+
+    // The same handle operation applies to the file and its fixture directory.
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?
+        .set_times(times)
 }
 
 fn git_spec() -> Result<Value, String> {
@@ -438,6 +460,15 @@ pub(super) fn case_cwd(case: &Case, home: &Path, scratch: &Path) -> Result<PathB
 
 /// Apply the checkout's filesystem seeds in the empty cwd owned by this sealed run.
 fn checkout_fixture(case: &Case, checkout: &Path) -> Result<PathBuf, String> {
+    #[cfg(not(unix))]
+    if case
+        .cli_seed
+        .iter()
+        .any(|step| step.get("symlink").is_some())
+    {
+        return Err("checkout link fixtures require Unix".to_owned());
+    }
+
     let mut open = false;
     for step in &case.cli_seed {
         if step.get("http").is_some()
@@ -524,6 +555,7 @@ fn checkout_path(root: &Path, base: &Path, text: &str) -> Result<PathBuf, String
     Ok(joined)
 }
 
+#[cfg(unix)]
 fn stage_checkout_file(root: &Path, seed: &Value, link: bool) -> Result<(), String> {
     let path = checkout_path(root, root, seed["path"].as_str().unwrap_or_default())?;
     let parent = path
@@ -568,4 +600,34 @@ fn stage_checkout_file(root: &Path, seed: &Value, link: bool) -> Result<(), Stri
         return Err(io::Error::last_os_error().to_string());
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn stage_checkout_file(root: &Path, seed: &Value, link: bool) -> Result<(), String> {
+    use std::io::Write as _;
+
+    if link {
+        return Err("checkout link fixtures require Unix".to_owned());
+    }
+    let path = checkout_path(root, root, seed["path"].as_str().unwrap_or_default())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "seed path has no parent".to_owned())?;
+    let mtime = seed["mtime"]
+        .as_str()
+        .and_then(|text| {
+            time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .ok_or_else(|| "seed mtime must be an aware ISO 8601 instant".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut file = std::fs::File::create(&path).map_err(|error| error.to_string())?;
+    file.write_all(seed["text"].as_str().unwrap_or_default().as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mtime = std::time::SystemTime::from(mtime);
+    file.set_times(
+        std::fs::FileTimes::new()
+            .set_accessed(mtime)
+            .set_modified(mtime),
+    )
+    .map_err(|error| error.to_string())
 }

@@ -17,6 +17,10 @@ use gobby_core::tool_error_text::{extract_error_snippet, render_bounded_identity
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use serde::Deserialize;
 
+/// The admission gate's refusal, built here: a refusal the endpoint relays answers this
+/// copy, so no field of the backend's body reaches the caller.
+pub(super) use crate::admin_lifecycle::bodies::shutdown_in_progress;
+
 use super::compat_client::ServerResolution;
 use super::discovery::brief;
 use super::intercept::NativeTools;

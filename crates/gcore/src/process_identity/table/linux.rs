@@ -6,7 +6,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::process_identity::{parse_cmdline, parse_stat};
+use crate::process_identity::{
+    environ_block_match, environ_block_value, parse_cmdline, parse_stat,
+};
 
 /// The `stat` text of `pid`. The process name in it can be any bytes.
 fn stat(pid: u32) -> Option<String> {
@@ -35,6 +37,59 @@ pub(super) fn process_facts(pid: u32) -> Option<super::ProcessFacts> {
 
 pub(super) fn process_ids() -> Option<Vec<u32>> {
     Some(all_pids()?.collect())
+}
+
+pub(super) fn terminal_facts(pid: u32) -> Option<super::TerminalFacts> {
+    let stat = stat(pid)?;
+    // After the name: state, ppid, pgrp, session, tty_nr, tpgid.
+    let (_, after_name) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = after_name.split_whitespace().collect();
+    let pgid = fields.get(2)?.parse().ok()?;
+    let tty_nr: i64 = fields.get(4)?.parse().ok()?;
+    let tpgid: i64 = fields.get(5)?.parse().ok()?;
+    Some(super::TerminalFacts {
+        pgid,
+        foreground_group: u32::try_from(tpgid).ok().filter(|&group| group > 0),
+        // The kernel encodes tty_nr as glibc encodes st_rdev, for every terminal major.
+        tty: u64::try_from(tty_nr)
+            .ok()
+            .filter(|&device| device != 0)
+            .and_then(super::terminal_path),
+    })
+}
+
+pub(super) fn environment_match(pid: u32, name: &str, expected: &str) -> super::EnvironmentMatch {
+    fs::read(format!("/proc/{pid}/environ")).map_or(super::EnvironmentMatch::Unreadable, |block| {
+        environ_block_match(&block, name, expected)
+    })
+}
+
+pub(super) fn environment_value(pid: u32, name: &str) -> Option<Option<String>> {
+    environ_block_value(&fs::read(format!("/proc/{pid}/environ")).ok()?, name)
+}
+
+pub(super) fn process_state(pid: u32) -> super::ProcessState {
+    // SAFETY: sysconf takes no pointer and changes nothing.
+    let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let read = fs::read(format!("/proc/{pid}/stat"))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let timing = boot_time().zip(u32::try_from(ticks_per_second).ok());
+    super::linux_process_state(read, timing, || signal_probe(pid))
+}
+
+/// `kill(pid, 0)`: delivers nothing and reports only whether the kernel holds the pid.
+fn signal_probe(pid: u32) -> std::io::Result<()> {
+    // Pid 0 and values past i32 would name a process group or wrap.
+    let pid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|&pid| pid > 0)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: signal 0 performs only the existence and permission checks.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 pub(super) fn start_time(pid: u32) -> Option<f64> {

@@ -560,12 +560,14 @@ struct ScratchIndex(PathBuf);
 impl ScratchIndex {
     fn new() -> Result<Self, DiffError> {
         let path = std::env::temp_dir().join(format!("gobby-net-index-{}", Uuid::new_v4()));
-        let mut directory = std::fs::DirBuilder::new();
+        let directory = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let directory = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut directory = directory;
             directory.mode(0o700);
-        }
+            directory
+        };
         directory
             .create(&path)
             .map_err(|_| net_error("Cannot create a scratch Git index"))?;

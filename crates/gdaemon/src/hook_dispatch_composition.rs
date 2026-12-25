@@ -2,7 +2,9 @@
 
 mod worktree_create;
 
-use std::path::Path;
+pub(crate) use worktree_create::registered_checkout;
+
+use std::{path::Path, sync::Arc, time::Instant};
 
 use gobby_agents::runs::store::HubRuns;
 use gobby_core::{
@@ -21,6 +23,7 @@ use gobby_ingress::{
         project::ProjectReads,
         rules::HookDiscovery,
     },
+    receipt_store::HubReceiptPreparation,
     seams::HookHandlers,
     sessions::{
         activation::DeferredMaterialization,
@@ -32,6 +35,7 @@ use gobby_ingress::{
 };
 use gobby_sessions::{
     hook_rows::{HookList, HookRows},
+    ports::AutomaticTerminalRepair,
     processor::Processor,
     refs::{SessionReference, resolve_session_ref, resolve_session_ref_in_project},
 };
@@ -39,13 +43,18 @@ use gobby_workflows::{
     engine::driver::{
         DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject, RuleDriver,
     },
+    engine::receipt_effects::StagedEffects,
     event::{HookEvent, HookEventType, HookResponse},
 };
 use uuid::Uuid;
 
 use crate::{
     front_door::hook_runtime::policy::{SessionActivation, reconcile_ahead},
-    hook_preparation::HookPreparationOwner,
+    hook_activation_reconcile::{
+        ActivationReconcile, AgentRunRecovery, DefaultAgentActivation, TerminalPickupBackfill,
+    },
+    hook_handlers::session_start::terminal_owner::native::ProvenPane,
+    hook_preparation::{HookPreparationOwner, SessionStartTranscriptActivation},
     hook_preparation_composition::ComposedPreparationOwner,
     hook_resume_finalize::ManagedResumeOwner,
     lifecycle::worker_ops::WorkerOps,
@@ -82,28 +91,90 @@ pub struct DormantHookOwners<'a> {
     pub activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
     pub native_bindings: &'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads,
     pub activation: &'a dyn SessionActivation,
+    /// The configured, confined transcript folders a stored transcript must open inside.
+    pub transcript_folders: &'a gobby_sessions::transcripts::paths::TranscriptFolders,
     #[cfg(test)]
     pub(crate) test_discovery: Option<&'a dyn HookDiscovery>,
+}
+
+/// The preparation owners the door's lanes attach to one delivery's dispatch.
+pub struct LaneHookOwners<'a> {
+    /// The shared transcript processor; `Some` only for a local delivery.
+    pub processor: Option<&'a Processor>,
+    pub activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
+    /// The configured, confined transcript folders a stored transcript must open inside.
+    pub transcript_folders: &'a gobby_sessions::transcripts::paths::TranscriptFolders,
+    /// The repair a Codex terminal hook runs on its saved native seat.
+    pub automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
+    /// The pane a local terminal hook binds once its peer is proven to sit in it.
+    pub proven_pane: Option<&'a ProvenPane>,
+}
+
+/// Everything a dispatch attaches to its preparation owner.
+struct Attached<'a> {
+    owners: LaneHookOwners<'a>,
+    native_bindings:
+        Option<&'a crate::front_door::hook_runtime::observer_host::ComposedObserverReads>,
+    #[cfg(test)]
+    test_discovery: Option<&'a dyn HookDiscovery>,
 }
 
 impl HookDispatchComposition<'_> {
     pub fn dispatch_with_owners<'a>(
         &'a self,
-        manager: &'a mut HookManager,
+        manager: &'a HookManager,
         delivery: AdmittedDelivery<'a>,
         owners: DormantHookOwners<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(manager, delivery, Some(owners.activation), Some(owners))
+        let attached = Attached {
+            owners: LaneHookOwners {
+                processor: Some(owners.processor),
+                activity_pulse: owners.activity_pulse,
+                transcript_folders: owners.transcript_folders,
+                automatic_terminal_repair: None,
+                proven_pane: None,
+            },
+            native_bindings: Some(owners.native_bindings),
+            #[cfg(test)]
+            test_discovery: owners.test_discovery,
+        };
+        self.dispatch_inner(
+            manager,
+            delivery,
+            Some(owners.activation),
+            Some(attached),
+            None,
+        )
+    }
+
+    /// Dispatch with the door lanes' preparation owners: transcript folders, activity pulse,
+    /// machine ingress and, for a local delivery, the transcript processor. The door prepares
+    /// the delivery's one receipt itself, so the effects that delivery would have settled under
+    /// a receipt come back in `startup_out` ([`HookManager::dispatch_carrying`]).
+    pub fn dispatch_with_lane_owners<'a>(
+        &'a self,
+        manager: &'a HookManager,
+        delivery: AdmittedDelivery<'a>,
+        owners: LaneHookOwners<'a>,
+        startup_out: &'a mut StagedEffects,
+    ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
+        let attached = Attached {
+            owners,
+            native_bindings: None,
+            #[cfg(test)]
+            test_discovery: None,
+        };
+        self.dispatch_inner(manager, delivery, None, Some(attached), Some(startup_out))
     }
 
     #[cfg(test)]
     fn dispatch_with_activation<'a>(
         &'a self,
-        manager: &'a mut HookManager,
+        manager: &'a HookManager,
         delivery: AdmittedDelivery<'a>,
         activation: &'a dyn SessionActivation,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(manager, delivery, Some(activation), None)
+        self.dispatch_inner(manager, delivery, Some(activation), None, None)
     }
 
     /// Restore transcript registrations for the dormant manager's processor.
@@ -124,18 +195,19 @@ impl HookDispatchComposition<'_> {
     /// Dispatch through the scoped owners and the caller's rule driver.
     pub fn dispatch<'a>(
         &'a self,
-        manager: &'a mut HookManager,
+        manager: &'a HookManager,
         delivery: AdmittedDelivery<'a>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
-        self.dispatch_inner(manager, delivery, None, None)
+        self.dispatch_inner(manager, delivery, None, None, None)
     }
 
     fn dispatch_inner<'a>(
         &'a self,
-        manager: &'a mut HookManager,
+        manager: &'a HookManager,
         delivery: AdmittedDelivery<'a>,
         activation: Option<&'a dyn SessionActivation>,
-        owners: Option<DormantHookOwners<'a>>,
+        attached: Option<Attached<'a>>,
+        startup_out: Option<&'a mut StagedEffects>,
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         let before_tool = delivery.event.event_type == HookEventType::BeforeTool;
         let deadline = delivery.deadline;
@@ -144,27 +216,39 @@ impl HookDispatchComposition<'_> {
                 .await?;
 
             let hub_machine = self.hub_machine.to_string();
-            let owner = ComposedPreparationOwner::new(
-                HookPreparationOwner::new(
-                    self.pool,
-                    self.rows,
-                    self.coordinator,
-                    self.hub_machine,
-                    self.project,
-                ),
-                self.remaining_preparation,
-            )
-            .with_receipt_inbox(self.receipt_inbox);
+            let mut sessions = HookPreparationOwner::new(
+                self.pool,
+                self.rows,
+                self.coordinator,
+                self.hub_machine,
+                self.project,
+            );
+            if let Some(attached) = &attached {
+                sessions.attach_transcript_folders(attached.owners.transcript_folders);
+            }
+            let mut owner = ComposedPreparationOwner::new(sessions, self.remaining_preparation)
+                .with_receipt_inbox(self.receipt_inbox);
             #[cfg(test)]
-            let test_discovery = owners.as_ref().and_then(|owners| owners.test_discovery);
-            let owner = match owners {
-                Some(owners) => owner
-                    .with_processor(owners.processor)
-                    .with_activity_pulse(owners.activity_pulse)
-                    .with_machine_ingress()
-                    .with_native_binding_reconciliation(owners.native_bindings),
-                None => owner,
-            };
+            let test_discovery = attached
+                .as_ref()
+                .and_then(|attached| attached.test_discovery);
+            if let Some(attached) = attached {
+                owner = owner
+                    .with_activity_pulse(attached.owners.activity_pulse)
+                    .with_machine_ingress();
+                if let Some(processor) = attached.owners.processor {
+                    owner = owner.with_processor(processor);
+                }
+                if let Some(repair) = attached.owners.automatic_terminal_repair {
+                    owner = owner.with_automatic_terminal_repair(repair);
+                }
+                if let Some(pane) = attached.owners.proven_pane {
+                    owner = owner.with_proven_pane(pane);
+                }
+                if let Some(reads) = attached.native_bindings {
+                    owner = owner.with_native_binding_reconciliation(reads);
+                }
+            }
             let managed = ManagedResumeOwner::new(self.pool, &HubRuns, self.worker);
             let hub_refs = HookSessionRefs {
                 pool: self.pool,
@@ -238,7 +322,10 @@ impl HookDispatchComposition<'_> {
                 deadline: delivery.deadline,
                 admission: &mut *delivery.admission,
             };
-            manager.dispatch(&ports, delivery).await
+            match startup_out {
+                Some(out) => manager.dispatch_carrying(&ports, delivery, out).await,
+                None => manager.dispatch(&ports, delivery).await,
+            }
         };
         if !before_tool {
             return Box::pin(dispatch);
@@ -369,6 +456,7 @@ impl SessionActivation for ActivationRuleDriver<'_> {
         session_id: Uuid,
         project: Option<Uuid>,
         scope: Option<EpochScope>,
+        deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             let (Some(project), Some(scope)) = (project, scope) else {
@@ -386,7 +474,7 @@ impl SessionActivation for ActivationRuleDriver<'_> {
                     && row.source == event.source.as_str()
             }) {
                 self.owner
-                    .reconcile(event, session_id, Some(project), Some(scope))
+                    .reconcile(event, session_id, Some(project), Some(scope), deadline)
                     .await?;
             }
             Ok(())
@@ -444,6 +532,37 @@ impl TranscriptRegistration for HubTranscriptRegistration<'_> {
                 .await
                 .map_err(|_| DispatchError::SeamUnavailable)
         })
+    }
+}
+
+/// Dormant owners the flip composes; nothing calls them outside tests until activation.
+impl HookDispatchComposition<'_> {
+    /// The hook manager with the hub's single receipt preparation.
+    pub fn receipt_manager(pool: Arc<Pool>) -> HookManager {
+        HookManager::default().with_receipt_preparation(Arc::new(HubReceiptPreparation::new(
+            pool,
+            Arc::new(chrono::Utc::now),
+        )))
+    }
+
+    /// The SessionStart transcript recheck, then the reconcile body, as one activation.
+    /// `transcript` must be built for the same pool and hub machine.
+    pub fn session_activation(
+        pool: Arc<Pool>,
+        hub_machine: Uuid,
+        transcript: SessionStartTranscriptActivation,
+        runs: Arc<dyn AgentRunRecovery>,
+        pickup: Arc<dyn TerminalPickupBackfill>,
+        agents: Arc<dyn DefaultAgentActivation>,
+    ) -> ActivationReconcile {
+        ActivationReconcile::new(
+            pool,
+            hub_machine,
+            Arc::new(transcript),
+            runs,
+            pickup,
+            agents,
+        )
     }
 }
 

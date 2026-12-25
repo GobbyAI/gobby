@@ -11,6 +11,11 @@ use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOpClient};
 
 pub mod composition;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "dormant until placed launch activation")
+)]
+pub(crate) mod placed;
 
 const LAUNCH_OP: &str = "agent_runtime_spawn";
 

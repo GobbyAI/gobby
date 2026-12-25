@@ -15,7 +15,7 @@ use crate::model::Direction;
 use crate::store::{self, MessageQuery, StoreError};
 
 /// Python's registry description (`mcp_proxy/tools/communications.py`).
-const SERVER_DESCRIPTION: &str = "Tools for interacting with external communication channels \
+pub(crate) const SERVER_DESCRIPTION: &str = "Tools for interacting with external communication channels \
     (e.g., Slack, Discord, Email) - send_message, send_attachment, list_channels, \
     get_messages, and channel management";
 

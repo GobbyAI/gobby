@@ -4,7 +4,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use gobby_core::config::{CapturedConfig, EffectiveValue, classify_effective_values};
+use gobby_core::config::{
+    CapturedConfig, EffectiveValue, classify_effective_values, embedding_keys,
+};
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 
 use crate::json::{self, Json};
@@ -22,14 +24,14 @@ pub(crate) const MAX_REVISION: i64 = (1 << 53) - 1;
 
 /// The keys only an embedding switch changes.
 const EMBEDDING_STRUCTURE: [&str; 5] = [
-    "ai.embeddings.api_base",
+    embedding_keys::AI_API_BASE,
     "ai.embeddings.catalog_key",
-    "ai.embeddings.dim",
-    "ai.embeddings.model",
-    "ai.embeddings.query_prefix",
+    embedding_keys::AI_DIM,
+    embedding_keys::AI_MODEL,
+    embedding_keys::AI_QUERY_PREFIX,
 ];
 const EMBEDDING_JOURNAL: &str = "ai.embeddings.switch_run";
-/// The canonical secret of `ai.embeddings.api_key`.
+/// The canonical secret name for the embedding API key.
 const EMBEDDING_SECRET: &str = "embeddings_api_key";
 /// The proof an embedding switch leaves when it completes.
 const EMBEDDING_COMPLETED: &str = "ai.embeddings.completed_switch";
@@ -605,13 +607,16 @@ fn effective_changes(
         };
         let same = match current {
             None => false,
-            Some(current) => {
-                let current = validate_value(key, &current).map_err(|error| match error {
-                    ValueError::Unported { .. } => ConfigWriteError::Internal(error.to_string()),
-                    refused => invalid(refused.to_string(), Some(key)),
-                })?;
-                json::py_eq(&current, value)
-            }
+            // A stored value the spec refuses cannot equal the accepted value, so the patch
+            // repairs it rather than refusing (#27173 F3b).
+            Some(current) => match validate_value(key, &current) {
+                Ok(current) => json::py_eq(&current, value),
+                Err(ValueError::Invalid { .. } | ValueError::NonFinite(_)) => false,
+                Err(error @ ValueError::Unported { .. }) => {
+                    return Err(ConfigWriteError::Internal(error.to_string()));
+                }
+                Err(refused) => return Err(invalid(refused.to_string(), Some(key))),
+            },
         };
         if !same {
             changed.insert(key.clone());

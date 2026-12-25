@@ -3,33 +3,51 @@ use super::mock_daemon;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use gobby_client::daemon::{Daemon, LiveDaemon};
+#[cfg(unix)]
+use gobby_client::frame_source::{AttachLocator, PaneFrameSource, UnixSocketFrameSource};
 use gobby_client::frame_source::{
-    AttachLocator, FrameError, FrameSource, PaneFrameSource, ProxyFrameSource, ScriptedFrameSource,
-    Transport, UnixSocketFrameSource,
+    FrameError, FrameSource, ProxyFrameSource, ScriptedFrameSource, Transport,
 };
 use gobby_client::Workspace;
+#[cfg(unix)]
+use gobby_terminal::protocol::{read_message_async, write_message_async, RenderEncoding};
 use gobby_terminal::protocol::{
-    read_message_async, write_message, write_message_async, CellData, ClientMessage, FrameData,
-    PaneModes, RenderEncoding, ServerMessage, MAX_FRAME_SIZE,
+    write_message, CellData, ClientMessage, FrameData, PaneModes, ServerMessage, MAX_FRAME_SIZE,
 };
 use serde_json::{json, Value};
-use std::io::{Cursor, Read, Write};
+use std::io::Cursor;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use tokio::sync::oneshot;
-use tokio::time::{sleep, timeout, Duration};
+#[cfg(unix)]
+use tokio::time::sleep;
+use tokio::time::{timeout, Duration};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
 const HOST_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
 const CONTROL_SOCKET: &str = "gterm-control.sock";
+#[cfg(unix)]
 const FRAMES_SOCKET: &str = "gterm-frames.sock";
+#[cfg(unix)]
 const LOCAL_TOKEN: &str = "local-token";
 
 #[tokio::test]
+#[cfg(unix)]
 async fn direct_source_handshakes_with_wire_v2() {
     let (client, mut host) = UnixStream::pair().expect("socket pair");
     let locator = native_locator(Path::new("unused.sock"), "epoch-v2");
@@ -86,6 +104,7 @@ async fn direct_source_handshakes_with_wire_v2() {
 
 /// macOS `sockaddr_un.sun_path` is 104 bytes. Sandbox `TMPDIR` is already long,
 /// so the default `tempfile` prefix does not leave enough room for `gterm-control.sock`.
+#[cfg(unix)]
 fn temp_socket_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("g")
@@ -94,11 +113,13 @@ fn temp_socket_dir() -> tempfile::TempDir {
         .expect("socket tempdir")
 }
 
+#[cfg(unix)]
 struct TestHost {
     dir: tempfile::TempDir,
     child: Child,
 }
 
+#[cfg(unix)]
 impl TestHost {
     async fn spawn(extra: &[&str]) -> Self {
         let binary = prepared_test_gterm();
@@ -157,6 +178,7 @@ impl TestHost {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TestHost {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -164,6 +186,7 @@ impl Drop for TestHost {
     }
 }
 
+#[cfg(unix)]
 fn prepared_test_gterm() -> PathBuf {
     let binary = std::env::current_exe()
         .expect("current test binary")
@@ -187,6 +210,7 @@ fn prepared_test_gterm() -> PathBuf {
     binary
 }
 
+#[cfg(unix)]
 async fn wait_for_socket(path: &Path) {
     timeout(HOST_TIMEOUT, async {
         loop {
@@ -209,6 +233,7 @@ async fn wait_for_socket(path: &Path) {
     });
 }
 
+#[cfg(unix)]
 fn send_control(stream: &mut StdUnixStream, value: &Value) {
     let mut line = serde_json::to_vec(value).expect("encode control request");
     line.push(b'\n');
@@ -216,6 +241,7 @@ fn send_control(stream: &mut StdUnixStream, value: &Value) {
     stream.flush().expect("flush control request");
 }
 
+#[cfg(unix)]
 fn recv_control(stream: &mut StdUnixStream) -> Value {
     stream
         .set_read_timeout(Some(HOST_TIMEOUT))
@@ -232,6 +258,7 @@ fn recv_control(stream: &mut StdUnixStream) -> Value {
     serde_json::from_slice(&line).expect("decode control reply")
 }
 
+#[cfg(unix)]
 fn recv_response_with_id(stream: &mut StdUnixStream, expected_id: &str) -> Value {
     loop {
         let message = recv_control(stream);
@@ -245,6 +272,7 @@ fn recv_response_with_id(stream: &mut StdUnixStream, expected_id: &str) -> Value
     }
 }
 
+#[cfg(unix)]
 fn control_connection_at(host_dir: &Path) -> StdUnixStream {
     let mut stream =
         StdUnixStream::connect(host_dir.join(CONTROL_SOCKET)).expect("connect control");
@@ -262,6 +290,7 @@ fn control_connection_at(host_dir: &Path) -> StdUnixStream {
     stream
 }
 
+#[cfg(unix)]
 fn spawn_native_terminal_at(host_dir: &Path) -> (String, String) {
     let mut control = control_connection_at(host_dir);
     send_control(&mut control, &json!({"method": "ping", "id": "ping-1"}));
@@ -315,6 +344,7 @@ fn spawn_native_terminal_at(host_dir: &Path) -> (String, String) {
     (epoch, host_terminal_id)
 }
 
+#[cfg(unix)]
 fn frame_text(message: &ServerMessage) -> Option<String> {
     let ServerMessage::Frame(frame) = message else {
         return None;
@@ -329,6 +359,7 @@ fn frame_text(message: &ServerMessage) -> Option<String> {
     Some(text)
 }
 
+#[cfg(unix)]
 async fn collect_direct_until<F>(
     source: &mut UnixSocketFrameSource,
     mut predicate: F,
@@ -351,10 +382,12 @@ where
     .expect("direct frame deadline")
 }
 
+#[cfg(unix)]
 fn native_locator(socket_path: &std::path::Path, epoch: &str) -> AttachLocator {
     native_locator_for(socket_path, epoch, "host-terminal-1")
 }
 
+#[cfg(unix)]
 fn native_locator_for(socket_path: &Path, epoch: &str, host_terminal_id: &str) -> AttachLocator {
     AttachLocator {
         backend: "native".into(),
@@ -384,6 +417,7 @@ fn semantic_frame(symbol: &str) -> ServerMessage {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn direct_frames_verify_epoch_and_render() {
     let host = TestHost::spawn(&[]).await;
     let host_dir = host.socket_dir().to_path_buf();
@@ -470,6 +504,7 @@ async fn direct_frames_verify_epoch_and_render() {
 /// on the frame stream and the PTY echoes the bytes back as frames. No grant
 /// gates a key, before or after gclient binds its attachment id (#25653).
 #[tokio::test]
+#[cfg(unix)]
 async fn direct_input_echoes_without_a_grant() {
     let host = TestHost::spawn(&[]).await;
     let host_dir = host.socket_dir().to_path_buf();
@@ -542,6 +577,7 @@ async fn direct_input_echoes_without_a_grant() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn epoch_mismatch_refuses_attach() {
     let (client, mut socket) = UnixStream::pair().expect("frame socket pair");
     let host = tokio::spawn(async move {
@@ -585,6 +621,7 @@ async fn epoch_mismatch_refuses_attach() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn cancelled_direct_read_retires_and_closes_both_halves() {
     let mut framed = Vec::new();
     write_message(&mut framed, &semantic_frame("partial")).expect("encode partial frame");
@@ -710,6 +747,7 @@ async fn cancelled_direct_read_retires_and_closes_both_halves() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn direct_frame_overflow_fails_typed_without_dropping() {
     let mock = mock_daemon::MockDaemon::start("local-token").await;
     mock.use_unique_attachment_ids();
@@ -1405,52 +1443,55 @@ async fn all_three_sources_share_one_surface() {
     scripted_proxy.queue(history.clone());
     drive_source(&mut scripted_proxy, Transport::Proxy, &history).await;
 
-    let (client, mut host) = UnixStream::pair().expect("direct socket pair");
-    let direct_history = history.clone();
-    let host_task = tokio::spawn(async move {
-        let _: ClientMessage = read_message_async(&mut host, MAX_FRAME_SIZE)
+    #[cfg(unix)]
+    {
+        let (client, mut host) = UnixStream::pair().expect("direct socket pair");
+        let direct_history = history.clone();
+        let host_task = tokio::spawn(async move {
+            let _: ClientMessage = read_message_async(&mut host, MAX_FRAME_SIZE)
+                .await
+                .expect("hello");
+            write_message_async(
+                &mut host,
+                &ServerMessage::Welcome {
+                    host_epoch: "surface-epoch".into(),
+                },
+            )
             .await
-            .expect("hello");
-        write_message_async(
-            &mut host,
-            &ServerMessage::Welcome {
-                host_epoch: "surface-epoch".into(),
-            },
+            .expect("welcome");
+            let _: ClientMessage = read_message_async(&mut host, MAX_FRAME_SIZE)
+                .await
+                .expect("attach");
+            write_message_async(
+                &mut host,
+                &ServerMessage::Attached {
+                    created: false,
+                    host_terminal_id: "host-terminal-1".into(),
+                    host_attachment_id: 1,
+                },
+            )
+            .await
+            .expect("attached");
+            write_message_async(&mut host, &direct_history)
+                .await
+                .expect("history");
+            assert!(matches!(
+                read_message_async(&mut host, MAX_FRAME_SIZE).await,
+                Ok(ClientMessage::SetViewport { rows: 25, cols: 81 })
+            ));
+        });
+        let mut direct = UnixSocketFrameSource::connect_stream(
+            client,
+            &native_locator(std::path::Path::new("socket-pair"), "surface-epoch"),
+            "token",
+            80,
+            24,
         )
         .await
-        .expect("welcome");
-        let _: ClientMessage = read_message_async(&mut host, MAX_FRAME_SIZE)
-            .await
-            .expect("attach");
-        write_message_async(
-            &mut host,
-            &ServerMessage::Attached {
-                created: false,
-                host_terminal_id: "host-terminal-1".into(),
-                host_attachment_id: 1,
-            },
-        )
-        .await
-        .expect("attached");
-        write_message_async(&mut host, &direct_history)
-            .await
-            .expect("history");
-        assert!(matches!(
-            read_message_async(&mut host, MAX_FRAME_SIZE).await,
-            Ok(ClientMessage::SetViewport { rows: 25, cols: 81 })
-        ));
-    });
-    let mut direct = UnixSocketFrameSource::connect_stream(
-        client,
-        &native_locator(std::path::Path::new("socket-pair"), "surface-epoch"),
-        "token",
-        80,
-        24,
-    )
-    .await
-    .expect("direct source");
-    drive_source(&mut direct, Transport::Direct, &history).await;
-    host_task.await.expect("direct host");
+        .expect("direct source");
+        drive_source(&mut direct, Transport::Direct, &history).await;
+        host_task.await.expect("direct host");
+    }
 
     let mock = mock_daemon::MockDaemon::start("local-token").await;
     let daemon = LiveDaemon::connect(mock.url(), "local-token")
@@ -1487,6 +1528,7 @@ async fn drive_source<S: FrameSource>(
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn live_roster_prefers_direct_then_falls_back_once() {
     let mock = mock_daemon::MockDaemon::start("local-token").await;
     mock.use_unique_attachment_ids();

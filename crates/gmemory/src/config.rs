@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use gobby_core::{
     config::{
-        ConfigSource, DaemonServedConfig, FalkorConfig, QdrantConfig, resolve_ai_setting,
-        resolve_embedding_config, resolve_falkordb_config, resolve_qdrant_config,
+        ConfigSource, DaemonServedConfig, FalkorConfig, QdrantConfig, embedding_keys,
+        resolve_ai_setting, resolve_embedding_config, resolve_falkordb_config,
+        resolve_qdrant_config,
     },
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingServingBinding,
@@ -94,7 +95,7 @@ impl SearchSettings {
             && let Some(prefix) = self
                 .epoch
                 .active_values
-                .get("ai.embeddings.query_prefix")
+                .get(embedding_keys::AI_QUERY_PREFIX)
                 .and_then(Value::as_str)
         {
             // Whitespace in the prefix is part of the embedding request and the serving proof.
@@ -105,7 +106,7 @@ impl SearchSettings {
             .iter()
             .any(|row| row.key == "ai.embeddings.completed_switch");
         let embedding = if let Some(config) = config {
-            let dim = resolve_ai_setting(&mut self.source, "ai.embeddings.dim")
+            let dim = resolve_ai_setting(&mut self.source, embedding_keys::AI_DIM)
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(768);
             serving_binding(
@@ -175,6 +176,11 @@ impl SearchSettings {
 
     pub fn surface_debounce(&self) -> f64 {
         self.number("memory.access_debounce_seconds", 60.0)
+    }
+
+    /// Python's `index_reshow_after_injections`, default 5 (persistence.py:502-503).
+    pub fn index_reshow_after_injections(&self) -> u64 {
+        self.integer("memory.index_reshow_after_injections", 5)
     }
 
     pub fn rrf_k(&self, graph_active: bool) -> f64 {

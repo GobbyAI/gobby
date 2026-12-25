@@ -14,7 +14,7 @@ pub(super) fn command_for_source(source: &str) -> Option<&'static str> {
     match source {
         "claude" => Some(CLAUDE_COMPACT),
         "droid" => Some(DROID_COMPRESS),
-        "codex" | "grok" => Some("/compact"),
+        "agy" | "codex" | "grok" => Some("/compact"),
         _ => None,
     }
 }

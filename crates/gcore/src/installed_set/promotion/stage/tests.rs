@@ -117,7 +117,10 @@ fn stages_only_a_private_signed_copy_of_each_companion() {
             assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, 0o700);
         }
         drop(staged);
-        assert!(!directory.exists());
+        assert!(
+            directory.exists(),
+            "a probed companion stage is kept for the sweep"
+        );
         assert_eq!(fs::read(installed).unwrap(), b"installed");
         assert_eq!(fs::read(&fixture.source).unwrap(), b"candidate");
     }
@@ -157,7 +160,7 @@ fn refuses_changed_unsigned_bytes_before_signing_or_probing() {
 }
 
 #[test]
-fn refuses_a_signed_copy_reporting_a_different_version_and_cleans_up() {
+fn refuses_a_signed_copy_reporting_a_different_version_and_keeps_its_probed_stage() {
     let fixture = Fixture::new();
     let identity = fixture.component_identity();
     let error = stage_component_with(
@@ -170,7 +173,7 @@ fn refuses_a_signed_copy_reporting_a_different_version_and_cleans_up() {
         error.contains("version") && error.contains("9.8.8"),
         "{error}"
     );
-    assert_eq!(fs::read_dir(&fixture.bin_dir).unwrap().count(), 0);
+    assert_kept_stage(&fixture.bin_dir, "gclient");
 }
 
 #[test]
@@ -290,7 +293,7 @@ fn refuses_unsupported_ghook_runtime_stamp_without_restore_permission() {
         result.unwrap_err(),
         "ghook does not support --runtime-stamp (exit 0); rebuild ghook from this workspace"
     );
-    assert_eq!(fs::read_dir(&fixture.bin_dir).unwrap().count(), 0);
+    assert_kept_stage(&fixture.bin_dir, "ghook");
 }
 
 #[test]
@@ -326,7 +329,7 @@ fn restore_cannot_bypass_a_runtime_stamp_version_mismatch() {
         result.unwrap_err(),
         "ghook --runtime-stamp reports 9.8.8, but the candidate reports 9.8.7"
     );
-    assert_eq!(fs::read_dir(&fixture.bin_dir).unwrap().count(), 0);
+    assert_kept_stage(&fixture.bin_dir, "ghook");
 }
 
 #[test]
@@ -342,13 +345,13 @@ fn restore_cannot_bypass_a_runtime_probe_execution_failure() {
         result.unwrap_err(),
         "ghook --runtime-stamp timed out after 10 seconds"
     );
-    assert_eq!(fs::read_dir(&fixture.bin_dir).unwrap().count(), 0);
+    assert_kept_stage(&fixture.bin_dir, "ghook");
 }
 
 #[test]
 fn rejects_unknown_workspace_members_before_touching_the_destination() {
     let fixture = Fixture::new();
-    let result = stage_candidate(fixture.request("../foreign", false), |_| {
+    let result = stage_candidate(fixture.request("../foreign", false), None, |_| {
         panic!("no preparation for an unknown member")
     });
     assert_eq!(
@@ -415,5 +418,135 @@ fn refuses_positional_runtime_stamp_json() {
         result.err().as_deref(),
         Some("ghook does not support --runtime-stamp (exit 0); rebuild ghook from this workspace")
     );
-    assert_eq!(fs::read_dir(&fixture.bin_dir).unwrap().count(), 0);
+    assert_kept_stage(&fixture.bin_dir, "ghook");
+}
+
+/// A stage whose copy was exec'd stays for the sweep: a deferred Gatekeeper exec scan must
+/// still find the path. It is the only entry, private, and named for its member.
+fn assert_kept_stage(bin_dir: &Path, member: &str) {
+    let entries: Vec<_> = fs::read_dir(bin_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let name = entries[0].file_name().unwrap().to_str().unwrap().to_owned();
+    let prefix = format!(".{}-staging-", native_bin_name(member));
+    let suffix = name
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("{name}"));
+    assert!(suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(entries[0].join(native_bin_name(member)).is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&entries[0]).unwrap().mode() & 0o777, 0o700);
+    }
+}
+
+#[test]
+fn a_successfully_probed_ghook_stage_outlives_its_candidate() {
+    let fixture = Fixture::new();
+    let staged = stage_with(
+        fixture.request("ghook", false),
+        |_| Ok(()),
+        |_| Ok((0, STAMP.to_vec())),
+        |_| Ok(()),
+    )
+    .expect("stage signed ghook");
+    drop(staged);
+    assert_kept_stage(&fixture.bin_dir, "ghook");
+}
+
+#[cfg(unix)]
+mod sweep {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use super::super::{STAGE_SWEEP_AGE, sweep_stale_stages};
+
+    const HEX: &str = "0123456789abcdef0123456789abcdef";
+
+    fn stage(bin_dir: &Path, name: &str, mode: u32) -> PathBuf {
+        let directory = bin_dir.join(name);
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("payload"), b"staged").unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+        directory
+    }
+
+    fn after_grace() -> SystemTime {
+        SystemTime::now() + STAGE_SWEEP_AGE + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn the_stage_sweep_age_outlasts_the_deferred_exec_scan() {
+        assert_eq!(STAGE_SWEEP_AGE, Duration::from_secs(60 * 60));
+    }
+
+    #[test]
+    fn removes_only_private_exec_stages_older_than_the_sweep_age() {
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let swept = [
+            stage(&bin_dir, &format!(".ghook-staging-{HEX}"), 0o700),
+            stage(&bin_dir, &format!(".gclient-staging-{HEX}"), 0o700),
+            stage(&bin_dir, &format!(".gobby-restore-{HEX}"), 0o700),
+        ];
+        let kept = [
+            // Group or world access: not a stage this code made.
+            stage(&bin_dir, &format!(".gcode-staging-{HEX}"), 0o755),
+            // Not exactly 32 lowercase hex digits after the prefix.
+            stage(&bin_dir, ".gdaemon-staging-0123", 0o700),
+            stage(
+                &bin_dir,
+                &format!(".gdaemon-staging-{}", HEX.to_uppercase()),
+                0o700,
+            ),
+            // Receipt backups and generations are never exec stages.
+            stage(&bin_dir, &format!(".release-receipt-backup-{HEX}"), 0o700),
+            stage(&bin_dir, &format!(".unknown-staging-{HEX}"), 0o700),
+            stage(&bin_dir, "generations", 0o700),
+        ];
+        let target = root.path().join("outside");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("payload"), b"outside").unwrap();
+        let linked = bin_dir.join(format!(".gterm-staging-{HEX}"));
+        symlink(&target, &linked).unwrap();
+        let stamp = bin_dir.join(".gdaemon-schema-identity.json");
+        let receipt = bin_dir.join(".ghook-release-identity.json");
+        fs::write(&stamp, b"{}").unwrap();
+        fs::write(&receipt, b"{}").unwrap();
+
+        assert_eq!(sweep_stale_stages(&bin_dir, SystemTime::now()).unwrap(), 0);
+        assert!(swept.iter().all(|directory| directory.exists()));
+
+        assert_eq!(
+            sweep_stale_stages(&bin_dir, after_grace()).unwrap(),
+            swept.len()
+        );
+        assert!(swept.iter().all(|directory| !directory.exists()));
+        assert!(
+            kept.iter()
+                .all(|directory| directory.join("payload").exists())
+        );
+        assert!(
+            fs::symlink_metadata(&linked)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(target.join("payload")).unwrap(), b"outside");
+        assert!(stamp.exists() && receipt.exists());
+    }
+
+    #[test]
+    fn a_missing_bin_dir_sweeps_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("bin");
+        assert_eq!(sweep_stale_stages(&missing, after_grace()).unwrap(), 0);
+        assert!(!missing.exists());
+    }
 }

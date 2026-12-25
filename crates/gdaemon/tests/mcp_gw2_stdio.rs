@@ -643,11 +643,27 @@ struct TaskCall {
     python_runs: usize,
     /// The server and tool of each before op the worker decided.
     decided: Vec<Value>,
+    /// The before-tool rule hits recorded by the native policy pass for this call.
+    native_hits: u64,
+}
+
+pub(super) fn configure_proxy_hooks(home: &std::path::Path) -> Result<(), String> {
+    let path = home.join("bootstrap.yaml");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("read fixture bootstrap: {error}"))?;
+    let yaml = gobby_runtime::yaml::load(&text)
+        .map_err(|_| "parse the seeded fixture bootstrap as YAML".to_string())?;
+    let mut bootstrap: Value = serde_json::from_str(&gobby_runtime::json::dumps(&yaml))
+        .map_err(|_| "convert the seeded fixture bootstrap to JSON".to_string())?;
+    bootstrap["front_door"]["routes"]["hooks"] = json!("proxy");
+    std::fs::write(path, bootstrap.to_string())
+        .map_err(|error| format!("write fixture hooks route override: {error}"))
 }
 
 /// Lists [`TASKS`], reads [`GET_TASK`]'s schema and calls it, through gmcp in one session of a
 /// full daemon on the native mount with the tool Native, or else on the all-Proxy mount.
-fn task_calls(native: bool) -> Vec<TaskCall> {
+fn task_calls(native: bool, proxy_hooks: bool) -> Vec<TaskCall> {
+    const HITS: &str = "fixture_native_before_tool_hits";
     let key = format!("{TASKS}:{GET_TASK}");
     let keys = [key.as_str()];
     let native_tools = if native { &keys[..] } else { &[] };
@@ -655,6 +671,12 @@ fn task_calls(native: bool) -> Vec<TaskCall> {
         HarnessOptions {
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
             native_mount: native,
+            configure: Some(Box::new(move |context| {
+                if proxy_hooks {
+                    configure_proxy_hooks(context.home)?;
+                }
+                Ok(())
+            })),
             ..HarnessOptions::default()
         },
         native_tools,
@@ -668,6 +690,25 @@ fn task_calls(native: bool) -> Vec<TaskCall> {
          '2026-01-05T00:00:00Z', '2026-01-05T00:00:00Z')",
         &[&TASK, &session.credential.project_id, &TASK_TITLE],
     );
+    let witness = native && !proxy_hooks;
+    if witness {
+        crate::mcp_gw2_harness::create_rule(
+            &harness,
+            "fixture-native-before-tool-hit",
+            json!({
+                "event": "before_tool",
+                "effects": [{
+                    "type": "set_variable", "variable": HITS,
+                    "value": format!("variables.get('{HITS}', 0) + 1"),
+                }],
+            }),
+        );
+    }
+    let hits = || {
+        harness
+            .stored_variable(&session.credential.session_id, HITS)
+            .map_or(0, |value| value.as_u64().expect("native hit count"))
+    };
     let calls = [
         ("list_tools", json!({"server_name": TASKS})),
         (
@@ -684,6 +725,7 @@ fn task_calls(native: bool) -> Vec<TaskCall> {
         .map(|(name, arguments)| {
             let policy_mark = harness.policy_log().len();
             let backend_mark = harness.backend_log().len();
+            let before = if witness { hits() } else { 0 };
             let reply = gmcp.call(name, arguments, Some(&session));
             let backend = harness.backend_log().split_off(backend_mark);
             let requests = backend
@@ -709,6 +751,13 @@ fn task_calls(native: bool) -> Vec<TaskCall> {
                     .filter(|record| record["event"] == "op" && record["phase"] == "before")
                     .map(|op| json!([op["server_name"], op["tool_name"]]))
                     .collect(),
+                native_hits: if witness {
+                    hits()
+                        .checked_sub(before)
+                        .expect("native counter increased")
+                } else {
+                    0
+                },
             }
         })
         .collect();
@@ -719,11 +768,12 @@ fn task_calls(native: bool) -> Vec<TaskCall> {
 
 /// On the full daemon a Native tool answers each meta-tool through gmcp as the all-Proxy daemon
 /// does. Python runs the tool on the all-Proxy daemon. With the tool Native, Python is asked only
-/// for its own list, and the worker decides the one call.
+/// for its own list. Only call_tool runs before-tool policy under either hooks backend.
 #[test]
 fn a_native_tool_answers_gmcp_as_the_proxy_daemon_does_with_no_python_dispatch() {
-    let proxy = task_calls(false);
-    let native = task_calls(true);
+    let proxy = task_calls(false, false);
+    let native_with_proxy_policy = task_calls(true, true);
+    let native = task_calls(true, false);
 
     // Two equal refusals would also compare equal, so each answer is first a success that names
     // what was asked for.
@@ -786,11 +836,23 @@ fn a_native_tool_answers_gmcp_as_the_proxy_daemon_does_with_no_python_dispatch()
         [0, 0, 0],
         "Python never runs the Native tool"
     );
-    let decided: Vec<Vec<Value>> = native.into_iter().map(|call| call.decided).collect();
+    let decided: Vec<Vec<Value>> = native_with_proxy_policy
+        .into_iter()
+        .map(|call| call.decided)
+        .collect();
     assert_eq!(
         decided,
         [vec![], vec![], vec![json!([TASKS, GET_TASK])]],
-        "only call_tool runs a before op, and it runs one"
+        "with Proxy hooks only call_tool runs a worker before op, once"
+    );
+    assert!(native.iter().all(|call| call.decided.is_empty()));
+    assert_eq!(
+        native
+            .iter()
+            .map(|call| call.native_hits)
+            .collect::<Vec<_>>(),
+        [0, 0, 1],
+        "with Native hooks only call_tool runs the native before rule, once"
     );
 }
 
@@ -812,12 +874,13 @@ async fn serve_door(listener: TcpListener, door: &FrontDoor, sent: &Mutex<Vec<St
     }
 }
 
-/// What gmcp asks the daemon for its own use around a call: whether it is up, and the servers'
-/// and the tools' timeouts.
-const GMCP_OWN_REQUESTS: [&str; 3] = [
+/// What gmcp asks the daemon for its own use around a call: whether it is up, the servers'
+/// and the tools' timeouts, and its runtime config (read once, for the handshake bound).
+const GMCP_OWN_REQUESTS: [&str; 4] = [
     "GET /api/health",
     "GET /api/mcp/servers",
     "GET /api/mcp/bridge/tool-timeouts",
+    "GET /api/runtime/config",
 ];
 
 /// `requests`, each `METHOD target`, without [`GMCP_OWN_REQUESTS`]: every request made to answer

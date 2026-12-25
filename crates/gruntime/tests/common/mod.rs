@@ -246,6 +246,27 @@ impl TestDb {
         Ok(())
     }
 
+    /// Sets one published active value in place, keeping the revision.
+    pub async fn set_active_value(&self, token: &str, key: &str, value: &Value) -> Result<()> {
+        let changed = self
+            .admin
+            .execute(
+                &format!(
+                    "UPDATE \"{}\".config_active_state \
+                     SET state = jsonb_set(state, ARRAY['active_values', $2::text], $3::text::jsonb) \
+                     WHERE deployment_token = $1",
+                    self.schema
+                ),
+                &[&token, &key, &value.to_string()],
+            )
+            .await?;
+        ensure!(
+            changed == 1,
+            "one published row for the deployment: {changed}"
+        );
+        Ok(())
+    }
+
     pub async fn unpublish(&self, token: &str) -> Result<()> {
         self.admin
             .execute(
@@ -267,6 +288,7 @@ impl TestDb {
     /// A managed owner as Python's authorization fixture seeds it
     /// (tests/storage/test_postgres_agent_authorization.py:172-193): the session, its agent
     /// run on the same machine, and the session pointing back at the run.
+    #[cfg(unix)]
     pub async fn seed_managed_owner(
         &self,
         machine: Uuid,
@@ -461,6 +483,7 @@ pub fn unix_now() -> i64 {
 
 /// The instant Python's `datetime.isoformat()` names for a whole-second UTC datetime
 /// (`YYYY-MM-DDTHH:MM:SS+00:00`); `None` for any other form.
+#[cfg(unix)]
 pub fn parse_iso_utc(text: &str) -> Option<SystemTime> {
     let (date, time) = text.strip_suffix("+00:00")?.split_once('T')?;
     let numbers = |part: &str, separator: char| -> Option<Vec<i64>> {

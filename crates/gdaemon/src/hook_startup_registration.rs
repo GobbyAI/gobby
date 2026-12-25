@@ -1,6 +1,6 @@
 //! Dormant owner for hook startup registration.
 
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{domain_error::DomainErrorClass, postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
     pipeline::DispatchError,
     sessions::{
@@ -28,6 +28,24 @@ pub struct HookStartupRegistration<'a> {
 impl<'a> HookStartupRegistration<'a> {
     pub fn new(pool: &'a Pool, rows: &'a HookRows<'a>) -> Self {
         Self { pool, rows }
+    }
+
+    /// Whether a live terminal row of another machine holds this external id, the owner
+    /// register refuses for. A read that fails counts as no: the refusal then stands.
+    async fn foreign_owner(&self, key: StartupKey<'_>, machine_id: Uuid) -> bool {
+        self.rows
+            .find_by_external_id_any_project(
+                key.external_id,
+                key.source.as_str(),
+                Some("terminal"),
+                machine_id,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                row.machine_id != machine_id && row.status.as_deref() != Some("deleted")
+            })
     }
 
     async fn stored_mark(&self, key: StartupKey<'_>) -> Result<Option<StoredMark>, DispatchError> {
@@ -108,7 +126,7 @@ impl StartupRegistration for HookStartupRegistration<'_> {
                 }
             }
 
-            let id = self
+            let registered = self
                 .rows
                 .register_session(HookRegistration {
                     external_id: key.external_id,
@@ -128,9 +146,23 @@ impl StartupRegistration for HookStartupRegistration<'_> {
                     agent_depth: 0,
                     sandbox_enabled: None,
                 })
-                .await
-                .map_err(unavailable)?
-                .ok_or(DispatchError::SeamUnavailable)?;
+                .await;
+            let id = match registered {
+                // Another machine owns this external id, so register refuses it (Python
+                // _crud.py:116-137) before any write. The pass runs for no session: the
+                // dispatcher's unbound miss, an empty row (register_startup). Python's lookup
+                // would bind the foreign row (_discovery.py:31-72); the native path keeps
+                // the admitted-machine filter (recorded difference).
+                Err(error)
+                    if error.class() == DomainErrorClass::Conflict
+                        && self.foreign_owner(key, machine_id).await =>
+                {
+                    tracing::debug!("Hook startup registration refused: another machine owns it");
+                    return Ok(unbound());
+                }
+                registered => registered.map_err(unavailable)?,
+            }
+            .ok_or(DispatchError::SeamUnavailable)?;
             let row = self
                 .rows
                 .get(id)
@@ -162,9 +194,10 @@ impl StartupRegistration for HookStartupRegistration<'_> {
         Box::pin(async move {
             let machine_id =
                 Uuid::parse_str(key.machine_id).map_err(|_| DispatchError::CallerScopeRefused)?;
-            // Keep a concurrently replaced pin until its identity is durable.
+            // Keep a concurrently replaced pin until its identity is durable. The write holds
+            // the write fence, so a pool that was never armed refuses it.
             self.pool
-                .transaction(None, async |txn| {
+                .fenced_transaction(None, async |txn| {
                     txn.execute(
                         "DELETE FROM session_startup_marks AS mark
                          WHERE mark.machine_id = $1 AND mark.source = $2 AND mark.external_id = $3
@@ -197,9 +230,10 @@ impl StartupRegistration for HookStartupRegistration<'_> {
 impl StartupMarkWriter for HookStartupRegistration<'_> {
     fn record_mark<'a>(&'a self, key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async move {
-            // The first write wins: a repeat keeps its creation time and any pin.
+            // The first write wins: a repeat keeps its creation time and any pin. The write
+            // holds the write fence, so a pool that was never armed refuses it.
             self.pool
-                .transaction(None, async |txn| {
+                .fenced_transaction(None, async |txn| {
                     txn.execute(
                         "INSERT INTO session_startup_marks (machine_id, source, external_id)
                          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
@@ -211,6 +245,19 @@ impl StartupMarkWriter for HookStartupRegistration<'_> {
                 .map_err(unavailable)?;
             Ok(())
         })
+    }
+}
+
+/// No row: `register_startup` reads an empty id as no session and binds nothing.
+fn unbound() -> BindingRow {
+    BindingRow {
+        id: String::new(),
+        machine_id: None,
+        project_id: String::new(),
+        source: String::new(),
+        external_id: String::new(),
+        session_type: String::new(),
+        terminal_context: None,
     }
 }
 

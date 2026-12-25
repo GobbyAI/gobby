@@ -35,16 +35,36 @@ pub type SinkError = Box<dyn Error + Send + Sync>;
 /// Where polled messages go (Python's `handle_inbound_messages` and
 /// `drain_operator_messages`).
 pub trait InboundSink: Send + Sync {
-    /// Store and route one poll's messages. Answers the messages it stored, which the
-    /// adapter then acknowledges.
+    /// Return the handled deliveries, including definitive refusals and durable duplicates.
+    /// A retryable failure returns an error, even if other messages in the batch were stored.
+    /// Callers must withhold acknowledgment or cursor advance on that error.
     fn handle_inbound<'a>(
         &'a self,
         channel_name: &'a str,
         messages: Vec<InboundMessage>,
     ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>>;
 
+    /// Admit a webhook against the same channel identity used for verification.
+    fn handle_verified_inbound<'a>(
+        &'a self,
+        _channel_name: &'a str,
+        _channel_id: uuid::Uuid,
+        _messages: Vec<InboundMessage>,
+    ) -> BoxFut<'a, Result<Vec<InboundMessage>, SinkError>> {
+        Box::pin(async { Err("verified inbound storage unavailable".into()) })
+    }
+
     /// A poll found nothing new: deliver what waits for the channel's operator.
     fn idle<'a>(&'a self, channel_name: &'a str) -> BoxFut<'a, Result<(), SinkError>>;
+
+    /// Drain only for the channel identity selected by the poll owner.
+    fn idle_verified<'a>(
+        &'a self,
+        _channel_name: &'a str,
+        _channel_id: uuid::Uuid,
+    ) -> BoxFut<'a, Result<(), SinkError>> {
+        Box::pin(async { Err("verified idle storage unavailable".into()) })
+    }
 }
 
 /// The channels' poll loops. A failed poll backs off from `backoff.base`, doubling up to
@@ -70,6 +90,17 @@ impl PollingManager {
         }
     }
 
+    /// Start polls for the selected channel and its connected adapter.
+    pub fn start_verified_polling(
+        &self,
+        channel_name: &str,
+        channel_id: uuid::Uuid,
+        adapter: Arc<dyn ChannelAdapter>,
+        interval: Option<Duration>,
+    ) -> bool {
+        self.start(channel_name, Some(channel_id), adapter, interval)
+    }
+
     fn loops(&self) -> MutexGuard<'_, HashMap<String, JoinHandle<()>>> {
         self.loops.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -83,6 +114,16 @@ impl PollingManager {
         adapter: Arc<dyn ChannelAdapter>,
         interval: Option<Duration>,
     ) -> bool {
+        self.start(channel_name, None, adapter, interval)
+    }
+
+    fn start(
+        &self,
+        channel_name: &str,
+        channel_id: Option<uuid::Uuid>,
+        adapter: Arc<dyn ChannelAdapter>,
+        interval: Option<Duration>,
+    ) -> bool {
         let mut loops = self.loops();
         if loops
             .get(channel_name)
@@ -93,6 +134,7 @@ impl PollingManager {
         }
         let poll = Poll {
             channel_name: channel_name.to_owned(),
+            channel_id,
             adapter,
             sink: Arc::clone(&self.sink),
             interval: interval
@@ -154,7 +196,16 @@ impl std::fmt::Display for PollError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Adapter(error) => write!(f, "{error}"),
-            Self::Sink(error) => write!(f, "{error}"),
+            Self::Sink(_) => f.write_str("communications inbound storage unavailable"),
+        }
+    }
+}
+
+impl Error for PollError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Adapter(error) => Some(error),
+            Self::Sink(error) => Some(error.as_ref()),
         }
     }
 }
@@ -162,6 +213,7 @@ impl std::fmt::Display for PollError {
 /// One channel's poll loop (Python's `_poll_loop`).
 struct Poll {
     channel_name: String,
+    channel_id: Option<uuid::Uuid>,
     adapter: Arc<dyn ChannelAdapter>,
     sink: Arc<dyn InboundSink>,
     interval: Duration,
@@ -201,17 +253,21 @@ impl Poll {
             .await
             .map_err(PollError::Adapter)?;
         if messages.is_empty() {
-            return self
-                .sink
-                .idle(&self.channel_name)
-                .await
-                .map_err(PollError::Sink);
-        }
-        let stored = self
-            .sink
-            .handle_inbound(&self.channel_name, messages)
+            return match self.channel_id {
+                Some(id) => self.sink.idle_verified(&self.channel_name, id),
+                None => self.sink.idle(&self.channel_name),
+            }
             .await
-            .map_err(PollError::Sink)?;
+            .map_err(PollError::Sink);
+        }
+        let stored = match self.channel_id {
+            Some(id) => self
+                .sink
+                .handle_verified_inbound(&self.channel_name, id, messages),
+            None => self.sink.handle_inbound(&self.channel_name, messages),
+        }
+        .await
+        .map_err(PollError::Sink)?;
         if !stored.is_empty() {
             self.adapter
                 .acknowledge(&stored)
@@ -224,9 +280,8 @@ impl Poll {
     /// The backoff absorbs an unreachable platform, which logs nothing. Any other failure
     /// logs at error once per streak of failures and one warning line after that, so an
     /// outage cannot flood the log (`polling.py:126-150`). The text passes the redaction
-    /// boundary first and is bounded. Redaction catches known credential shapes only, so
-    /// keeping message content out of the text rests on the [`AdapterError`] and
-    /// [`SinkError`] contracts that every adapter and sink must keep.
+    /// boundary first and is bounded. Adapter errors carry safe diagnostic text. Sink
+    /// errors can carry storage or interaction details, so only their fixed message is logged.
     fn log_failure(
         &self,
         error: &PollError,

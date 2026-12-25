@@ -26,6 +26,10 @@ use uuid::Uuid;
 const TOKEN: &str = "123:fake-token";
 /// The cases `fixtures/telegram_attachments.json` holds.
 const CASES: usize = 45;
+/// L18: the one case whose step reads a file by path. The adapter carries bytes now and reads
+/// no file, so this leg sits outside its reach; the missing-source refusal is pinned at the
+/// admission boundary in `mcp_send_attachment.rs`.
+const OUTSIDE_THE_ADAPTER: &str = "send a missing file";
 
 fn fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/telegram_attachments.json")).expect("fixture")
@@ -361,6 +365,7 @@ fn kind(error: &AdapterError) -> &'static str {
         AdapterError::Config(_) => "config",
         AdapterError::Platform(_) => "platform",
         AdapterError::Transient(_) => "transient",
+        AdapterError::Malformed => "malformed",
         AdapterError::Unsupported => "unsupported",
     }
 }
@@ -465,15 +470,8 @@ async fn run(case: &Value) -> Value {
                 Err(error) => Value::Object(failure(&error)),
             },
             "send" => {
-                let file = dir.join(format!("send-{index}"));
-                let written = match step["file_hex"].as_str() {
-                    Some(bytes) => hex::decode(bytes)
-                        .map_err(|error| error.to_string())
-                        .and_then(|bytes| {
-                            std::fs::write(&file, bytes).map_err(|error| error.to_string())
-                        }),
-                    None => Ok(()),
-                };
+                let written = hex::decode(step["file_hex"].as_str().unwrap_or_default())
+                    .map_err(|error| error.to_string());
                 let attachment = OutboundAttachment {
                     filename: step["attachment"]["filename"]
                         .as_str()
@@ -483,11 +481,12 @@ async fn run(case: &Value) -> Value {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned(),
+                    platform_url: None,
                 };
                 match written {
                     Err(reason) => json!({"test_setup_failed": reason}),
-                    Ok(()) => match adapter
-                        .send_attachment(&outbound(&step["message"]), &attachment, &file)
+                    Ok(bytes) => match adapter
+                        .send_attachment(&outbound(&step["message"]), &attachment, &bytes)
                         .await
                     {
                         Ok(id) => json!({"ok": id}),
@@ -519,7 +518,12 @@ async fn attachments_do_what_python_did() {
     let cases = fixture["cases"].as_array().expect("cases");
     assert_eq!(cases.len(), CASES);
     let mut differing = Vec::new();
+    let mut compared = 0;
     for case in cases {
+        if case["name"] == OUTSIDE_THE_ADAPTER {
+            continue;
+        }
+        compared += 1;
         let got = run(case).await;
         if got != case["expected"] {
             differing.push(format!(
@@ -528,6 +532,11 @@ async fn attachments_do_what_python_did() {
             ));
         }
     }
+    assert_eq!(
+        compared,
+        CASES - 1,
+        "only {OUTSIDE_THE_ADAPTER:?} is left out"
+    );
     assert!(
         differing.is_empty(),
         "{} of {CASES} cases differ:\n{}",
@@ -764,16 +773,14 @@ async fn no_attachment_failure_shows_the_token() {
         .connect(&channel(json!({})), &NoSecrets)
         .await
         .expect("connect");
-    let dir = scratch();
-    let file = dir.join("pic.png");
-    std::fs::write(&file, b"PNG").expect("file");
     let attachment = OutboundAttachment {
         filename: "pic.png".to_owned(),
         content_type: "image/png".to_owned(),
+        platform_url: None,
     };
     let message = outbound(&json!({"destination": "123", "content": "hi"}));
     let error = adapter
-        .send_attachment(&message, &attachment, &file)
+        .send_attachment(&message, &attachment, b"PNG")
         .await
         .expect_err("refused");
     let shown = error.to_string();
@@ -781,7 +788,6 @@ async fn no_attachment_failure_shows_the_token() {
     assert!(shown.contains("gone"), "{shown}");
     assert!(!shown.contains("fake-token"), "{shown}");
     assert_eq!(heard.lock().expect("heard").len(), 4);
-    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// The fake reads a multipart body as reqwest sends it, so the oracle compares what the
@@ -1102,16 +1108,14 @@ async fn an_upload_that_keeps_going_has_no_total_limit() {
         answer: sent,
     }])
     .await;
-    let dir = ScratchDir::new();
-    let file = dir.path.join("pic.png");
     // Far larger than the socket buffers on both ends, so the client waits to write it.
-    std::fs::write(&file, vec![7; 40 * per_tick]).expect("file");
+    let upload = vec![7; 40 * per_tick];
     let attachment = OutboundAttachment {
         filename: "pic.png".to_owned(),
         content_type: "image/png".to_owned(),
+        platform_url: None,
     };
     let message = outbound(&json!({"destination": "123"}));
-    let upload = file.clone();
     let (got, took) = ticking(async move {
         adapter
             .send_attachment(&message, &attachment, &upload)

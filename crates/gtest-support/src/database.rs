@@ -5,7 +5,7 @@
 use std::fmt;
 use std::future::Future;
 
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, NoTls, error::SqlState};
 
 use crate::hub_guard::{self, GuardMode, HARNESS_DATABASE_PREFIX, HubGuard, HubGuardError};
 
@@ -101,7 +101,8 @@ pub fn start_run_database_as(
 }
 
 /// Clone the public-schema template for the checkout's schema identity on the test hub.
-/// `initialize` runs only when that template is first built.
+/// `initialize` runs only to build that template: when it is missing, or when it holds another
+/// schema version than the checkout pins for this assets hash. A start rebuilds it at most once.
 pub fn start_migrated_run_database(
     guard: &HubGuard,
     runner_protocol: u32,
@@ -120,27 +121,87 @@ pub fn start_migrated_run_database(
     }
     // Keep the public template name and advisory lock in sync with tests/fixtures/postgres.py.
     let template = format!("gobby_tpl_p{runner_protocol}_{}", &assets_root_hash[..40]);
-    ensure_template(guard, &template, initialize)?;
-    start_run_database_from(
-        guard,
-        std::process::id(),
-        &new_run_suffix(),
-        Some(&template),
-    )
+    let pinned = pinned_schema_version(assets_root_hash);
+    let mut initialize = Some(initialize);
+    let mut stale = None;
+    loop {
+        // The oid is read before the clone, so a template replaced in between is never called stale.
+        let oid = ensure_template(guard, &template, pinned, stale, &mut initialize)?;
+        let run = start_run_database_from(
+            guard,
+            std::process::id(),
+            &new_run_suffix(),
+            Some(&template),
+        )?;
+        let Some(pinned) = pinned else {
+            return Ok(run);
+        };
+        // The template refuses connections, so its schema version is read from the clone.
+        let held = schema_version(run.url())?;
+        if held == Some(pinned) {
+            return Ok(run);
+        }
+        run.teardown()?;
+        if stale.is_some() {
+            return Err(version_mismatch(&template, held, pinned));
+        }
+        stale = Some(oid);
+    }
 }
 
+/// The schema version this checkout pins for `assets_root_hash`, or `None` for another hash.
+fn pinned_schema_version(assets_root_hash: &str) -> Option<i64> {
+    let identity = gobby_core::schema::schema_identity();
+    (identity.root_hash == assets_root_hash).then_some(i64::from(identity.latest_asset.version))
+}
+
+/// The newest version a database's public schema records, or `None` when it records none.
+fn schema_version(run_url: &str) -> Result<Option<i64>, DatabaseError> {
+    block_on(async {
+        let client = connect(run_url, "connect to read the schema version").await?;
+        match client
+            .query_one(
+                "SELECT max(version)::bigint FROM public.schema_migrations",
+                &[],
+            )
+            .await
+        {
+            Ok(row) => Ok(row.get(0)),
+            Err(error) if error.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok(None),
+            Err(error) => Err(postgres("read the schema version", &error)),
+        }
+    })
+}
+
+fn version_mismatch(subject: &str, held: Option<i64>, pinned: i64) -> DatabaseError {
+    let held = held.map_or_else(
+        || "no schema version".into(),
+        |v| format!("schema version {v}"),
+    );
+    DatabaseError::Template(format!(
+        "{subject} holds {held}, but this checkout pins {pinned}"
+    ))
+}
+
+/// Return the oid of a published `template` other than `stale`, building and publishing one when
+/// there is none. The replacement is ready before the stale template is touched, and both renames
+/// are one transaction, so a concurrent clone always finds the name.
 fn ensure_template(
     guard: &HubGuard,
     template: &str,
-    initialize: impl FnOnce(&str) -> anyhow::Result<()> + Send + 'static,
-) -> Result<(), DatabaseError> {
+    pinned: Option<i64>,
+    stale: Option<u32>,
+    initialize: &mut Option<impl FnOnce(&str) -> anyhow::Result<()> + Send + 'static>,
+) -> Result<u32, DatabaseError> {
     let admin_url = hub_guard::maintenance_url(&guard.base);
     hub_guard::check_maintenance_url(&admin_url)?;
     let guard = guard.clone();
     block_on(async move {
         let client = connect(&admin_url, "connect for test database template").await?;
-        if template_exists(&client, template).await? {
-            return Ok(());
+        if let Some(oid) = template_oid(&client, template).await?
+            && Some(oid) != stale
+        {
+            return Ok(oid);
         }
         client
             .query_one(
@@ -149,15 +210,27 @@ fn ensure_template(
             )
             .await
             .map_err(|error| postgres("lock test database template", &error))?;
-        if template_exists(&client, template).await? {
-            return Ok(());
+        if let Some(oid) = template_oid(&client, template).await?
+            && Some(oid) != stale
+        {
+            return Ok(oid);
         }
 
+        let initialize = initialize.take().ok_or_else(|| {
+            DatabaseError::Template(format!("{template} changed after this start built it"))
+        })?;
+        let subject = format!("the database built for {template}");
         // Until publication, failures and crashes use the ordinary run database cleanup.
         let mut staging = tokio::task::spawn_blocking(move || {
             let staging = start_run_database(&guard)?;
             initialize(staging.url())
                 .map_err(|error| DatabaseError::Template(format!("{error:#}")))?;
+            if let Some(pinned) = pinned {
+                let held = schema_version(staging.url())?;
+                if held != Some(pinned) {
+                    return Err(version_mismatch(&subject, held, pinned));
+                }
+            }
             Ok::<_, DatabaseError>(staging)
         })
         .await
@@ -165,27 +238,52 @@ fn ensure_template(
         let staging_name = staging
             .name()
             .ok_or_else(|| DatabaseError::Template("staging database has no name".into()))?;
+        let current = template_oid(&client, template).await?;
+        if let Some(oid) = current
+            && Some(oid) != stale
+        {
+            return Ok(oid);
+        }
+        let mut publish = String::new();
+        let mut retired = None;
+        if current.is_some() {
+            // Under a harness name, a crash before the drop leaves it to the dead-pid sweep.
+            let name = hub_guard::harness_database_name(std::process::id(), &new_run_suffix())?;
+            publish = format!("ALTER DATABASE \"{template}\" RENAME TO \"{name}\"; ");
+            retired = Some(name);
+        }
+        publish.push_str(&format!(
+            "ALTER DATABASE \"{staging_name}\" WITH ALLOW_CONNECTIONS false; \
+             ALTER DATABASE \"{staging_name}\" RENAME TO \"{template}\""
+        ));
+        // One batch is one implicit transaction.
         client
-            .batch_execute(&format!(
-                "ALTER DATABASE \"{staging_name}\" WITH ALLOW_CONNECTIONS false; \
-                 ALTER DATABASE \"{staging_name}\" RENAME TO \"{template}\""
-            ))
+            .batch_execute(&publish)
             .await
             .map_err(|error| postgres("publish test database template", &error))?;
         staging.dropped = true;
-        Ok(())
+        if let Some(name) = retired {
+            client
+                .batch_execute(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+                .await
+                .map_err(|error| postgres("DROP DATABASE of a stale template", &error))?;
+        }
+        template_oid(&client, template)
+            .await?
+            .ok_or_else(|| DatabaseError::Template(format!("{template} is missing")))
     })
 }
 
-async fn template_exists(client: &Client, name: &str) -> Result<bool, DatabaseError> {
+/// The oid of the published template, which refuses connections.
+async fn template_oid(client: &Client, name: &str) -> Result<Option<u32>, DatabaseError> {
     let row = client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1 AND NOT datallowconn)",
+        .query_opt(
+            "SELECT oid FROM pg_database WHERE datname = $1 AND NOT datallowconn",
             &[&name],
         )
         .await
         .map_err(|error| postgres("check test database template", &error))?;
-    Ok(row.get(0))
+    Ok(row.map(|row| row.get(0)))
 }
 
 fn start_run_database_from(
@@ -205,6 +303,10 @@ fn start_run_database_from(
     let name = hub_guard::harness_database_name(pid, run_suffix)?;
     let admin = hub_guard::maintenance_url(&guard.base);
     sweep_dead_pid(&admin)?;
+    if template.is_none() {
+        // A raw run database is migrated by its caller; a template clone already was.
+        ensure_migration_roles(&admin)?;
+    }
     let url = hub_guard::derive_run_url(guard, &name, None)?;
     hub_guard::check_derived_url(&url, &name, None)?;
     create_database_from(&admin, &name, template)?;
@@ -448,6 +550,68 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     String::from_utf8_lossy(&output.stdout)
         .split_whitespace()
         .any(|field| field == wanted)
+}
+
+/// Serializes pre-creation of migration roles across every fixture on the hub. Advisory locks are
+/// database-local, so every fixture takes it on the one maintenance database.
+const MIGRATION_ROLES_LOCK: &str = "gobby-test-support:migration-roles:v1";
+
+/// Pre-create the cluster-wide roles that schema migrations create with a check-then-create, with
+/// the membership they grant, before any raw run database is migrated. Roles belong to the
+/// cluster, and the schema runner locks `pg_authid` only for the baseline, so parallel fixtures
+/// migrating fresh run databases on a fresh hub otherwise race: the loser fails with a unique
+/// violation on `pg_authid_rolname_index`. Production migrates one hub once and never races.
+///
+/// Keep in step with migration 482 (`gobby_query_readonly NOLOGIN NOINHERIT`, granted to
+/// `gobby_daemon_runtime`). The baseline creates `gobby_daemon_runtime` only when it is missing and
+/// then sets its attributes, so creating it bare here is safe.
+fn ensure_migration_roles(admin_url: &str) -> Result<(), DatabaseError> {
+    const READY: &str = "SELECT pg_has_role('gobby_daemon_runtime', 'gobby_query_readonly', 'MEMBER') \
+         FROM pg_roles WHERE rolname = 'gobby_query_readonly'";
+    block_on(async {
+        let mut client = connect(admin_url, "connect to pre-create migration roles").await?;
+        let ready = |rows: Vec<tokio_postgres::Row>| rows.first().is_some_and(|row| row.get(0));
+        let rows = client
+            .query(READY, &[])
+            .await
+            .map_err(|error| postgres("check migration roles", &error))?;
+        if ready(rows) {
+            return Ok(());
+        }
+        let transaction = client
+            .transaction()
+            .await
+            .map_err(|error| postgres("begin migration role setup", &error))?;
+        transaction
+            .query_one(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                &[&MIGRATION_ROLES_LOCK],
+            )
+            .await
+            .map_err(|error| postgres("lock migration role setup", &error))?;
+        transaction
+            .batch_execute(
+                "DO $roles$
+                 BEGIN
+                     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_daemon_runtime') THEN
+                         CREATE ROLE gobby_daemon_runtime;
+                     END IF;
+                     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_query_readonly') THEN
+                         CREATE ROLE gobby_query_readonly NOLOGIN NOINHERIT;
+                     END IF;
+                     IF NOT pg_has_role('gobby_daemon_runtime', 'gobby_query_readonly', 'MEMBER') THEN
+                         GRANT gobby_query_readonly TO gobby_daemon_runtime;
+                     END IF;
+                 END
+                 $roles$",
+            )
+            .await
+            .map_err(|error| postgres("pre-create migration roles", &error))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| postgres("commit migration role setup", &error))
+    })
 }
 
 fn install_search_extension(run_url: &str) -> Result<(), DatabaseError> {

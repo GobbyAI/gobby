@@ -40,17 +40,13 @@ use crate::capabilities::capabilities_from_snapshot;
 use crate::config::{ActiveState, active_state, json_response};
 use crate::conninfo::Conninfo;
 use crate::grant::{Fence, grant_unavailable, hub_failed, internal, read_fence, unix_now};
+use crate::grant_lifetime::grant_lifetime_seconds;
 use crate::managed::{
     CredentialError, MaintenanceRenewal, ManagedCredentials, OwnedGrantSigning, OwnerKind,
     ReuseRequest, RotationError, issue_managed_with_retry, renew_maintenance,
 };
 use crate::notice::{CapabilityExpiryNotice as _, HubNotice};
 use crate::secrets::{SecretError, SecretStore};
-
-pub(crate) const GRANT_TTL_SECONDS: i64 = 3600;
-
-/// The managed credential's lifetime `issue_grant_postgres` asks for (runner_init/servers.py:503).
-const MANAGED_CREDENTIAL_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,7 +208,7 @@ async fn issue_for_operator(
     // Everything that can refuse without side effects runs before the principal is issued.
     let (published, hub) = published(state, pool, token).await?;
     let now = unix_now();
-    let valid_until = now + GRANT_TTL_SECONDS;
+    let valid_until = now + grant_lifetime_seconds(&published.active);
     let principal = Principal {
         token,
         machine: daemon_machine,
@@ -328,9 +324,10 @@ fn signed_reply(
 /// `issue_for_agent` (handshake.py:148-178) with `issue_grant_postgres`'s managed branch
 /// (runner_init/servers.py:540-574): the body names the claims' machine and project, the kind
 /// is managed, the execution and session come from the claims (never the body), and the
-/// principal is issued, reused or rotated by `_issue_managed_with_retry`. The grant lives at
-/// most an hour, the remaining lifetime of a token that expires at `token_exp` and the
-/// credential's (handshake.py:222-229). A renewal's token has expired and bounds nothing.
+/// principal is issued, reused or rotated by `_issue_managed_with_retry`. The credential and the
+/// grant live at most `runtime_grant_lifetime_seconds`, and the grant no longer than the
+/// remaining lifetime of a token that expires at `token_exp` or the credential's
+/// (handshake.py:222-229). A renewal's token has expired and bounds nothing.
 ///
 /// A maintenance capability renews its own live principal ([`renew_maintenance`]) and every
 /// refusal of it is `credential_issuance_failed` (R27). Its grant names no session, as Python's,
@@ -373,7 +370,8 @@ async fn issue_for_agent(
             .ok()
             .map(|key| key.as_bytes().to_vec()),
     };
-    let expires_at = SystemTime::now() + MANAGED_CREDENTIAL_LIFETIME;
+    let lifetime = grant_lifetime_seconds(&published.active);
+    let expires_at = SystemTime::now() + Duration::from_secs(lifetime.unsigned_abs());
     let (credential, overlay) = if let Some(owner_kind) = owner_kind {
         let credential = issue_managed_with_retry(
             credentials,
@@ -416,9 +414,7 @@ async fn issue_for_agent(
         .ok_or_else(credential_failed)?;
     let now = unix_now();
     let ttl = token_exp
-        .map_or(GRANT_TTL_SECONDS, |exp| {
-            GRANT_TTL_SECONDS.min((exp - now).max(1))
-        })
+        .map_or(lifetime, |exp| lifetime.min((exp - now).max(1)))
         .min((valid_until - now).max(1));
     let postgres = PostgresCapability::Direct {
         dsn,

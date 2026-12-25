@@ -5,17 +5,24 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
 use gobby_core::{
-    child::{Capture, ChildSpec, EnvPolicy, LeaderExit, RunOutcome, RunSpec, run_blocking},
+    child::{
+        Capture, ChildSpec, EnvPolicy, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
+        run_blocking,
+    },
+    deployment::resolve_user_path,
     git_child::{GitExit, GitOutput},
 };
+#[cfg(unix)]
+use rustix::fs::{Access, access};
 use uuid::Uuid;
 
-use super::{BranchMode, CreateCheckout, Effect, Record, RemoveCheckout, WorktreeFailure};
+use super::{
+    BranchMode, CreateCheckout, Effect, PRESERVED, Record, RemoveCheckout, WorktreeFailure,
+};
 use crate::nodes::agents::removal_lock::RemovalLock;
 
 /// Project and machine identities obtained during admission.
@@ -57,44 +64,255 @@ pub trait Registry {
         existing: Option<&Record>,
         request: &CreateCheckout<'_>,
     ) -> Effect<Uuid>;
+    /// Insert the row of a witnessed partial create in one transaction, refusing a foreign or
+    /// same-machine row at the path, any unique conflict and a live occupant.
+    fn adopt(&self, _owner: Owner, _request: &CreateCheckout<'_>) -> Effect<Uuid> {
+        Err(refusal("Worktree adoption is unavailable"))
+    }
 }
 
-/// Before binding this adapter to live hooks, confine repository-configured Git
-/// helpers (including checkout filters) or refuse repositories that can run them.
+/// Git runs as it does under Python: the daemon's environment and the user's and repository's
+/// configuration apply, hooks and filters included. Only terminal prompts are off.
 pub struct LocalWorktrees<'a, R> {
     scope: LocalScope<'a>,
     registry: &'a R,
-    attempt: Mutex<Option<CreatedCheckout>>,
-}
-
-struct CreatedCheckout {
-    path: PathBuf,
-    reference: String,
-    commit: String,
-    new_branch: bool,
-    rolled_back: bool,
 }
 
 impl<'a, R: Registry> LocalWorktrees<'a, R> {
     pub fn new(scope: LocalScope<'a>, registry: &'a R) -> Self {
-        Self {
-            scope,
-            registry,
-            attempt: Mutex::new(None),
-        }
+        Self { scope, registry }
     }
 
     /// Run on the checkout effect worker, which owns blocking Git and filesystem I/O.
     pub fn create_checkout(&self, request: &CreateCheckout<'_>) -> Effect<()> {
-        self.create_checkout_with(request, launch_git, |repo, reference| {
-            let created = registration(repo, request.path)?
-                .ok_or_else(|| refusal("Created checkout registration is unavailable"))?;
-            let head = checkout_head(repo, request.path, &created)?;
-            if created.branch.as_deref() != Some(reference) || head != request.base.commit {
-                return Err(refusal("Created checkout differs from selected commit"));
+        self.create_witnessed_checkout(request, None)
+    }
+
+    #[cfg(test)]
+    fn create_checkout_with(
+        &self,
+        request: &CreateCheckout<'_>,
+        add: impl FnOnce(&Path, &[&str]) -> Effect<(GitOutput, bool)>,
+        verify: impl FnOnce(&Path, &str) -> Effect<()>,
+    ) -> Effect<()> {
+        let _lock = self.scope.lock_for_create(request)?;
+        self.scope.create_checkout_with(request, add, verify)
+    }
+
+    /// Release the missing, unlocked checkout that still holds `name` at `commit`, wherever it
+    /// was: Python's `remove_missing_branch_registration` (`_lifecycle.py:65-92`).
+    pub fn clear_missing_branch(&self, name: &str, commit: &str) -> Effect<()> {
+        commit_id(commit)?;
+        let repo = self.scope.repository;
+        self.scope.check_repo(repo)?;
+        let reference = branch_ref(repo, name)?;
+        let Some(entry) = branch_registration(repo, &reference)? else {
+            return Ok(());
+        };
+        let check = |entry: &Registration| {
+            if path_exists(&entry.path)? {
+                return Err(refusal(PRESERVED));
+            }
+            if entry.locked || entry.head != commit {
+                return Err(refusal(
+                    "Branch registration differs from the selected commit or is locked",
+                ));
             }
             Ok(())
-        })
+        };
+        check(&entry)?;
+        let _lock = checkout_lock(&entry.path)?;
+        if branch_registration(repo, &reference)?.as_ref() != Some(&entry) {
+            return Err(refusal("Branch registration changed during cleanup"));
+        }
+        check(&entry)?;
+        remove_registration(repo, &entry.path, GIT_DEADLINE)
+    }
+
+    /// Python's record step after a create: the branch's old row goes, the new one comes.
+    pub fn replace_record(
+        &self,
+        existing: Option<&Record>,
+        request: &CreateCheckout<'_>,
+    ) -> Effect<Uuid> {
+        self.scope.check_create_request(request)?;
+        let _lock = checkout_lock(request.path)?;
+        self.check_registration(request)?;
+        if existing.is_some_and(|record| {
+            record.project_id != self.scope.owner.project || record.branch != request.name
+        }) {
+            return Err(refusal("Worktree record scope mismatch"));
+        }
+        self.registry.replace(self.scope.owner, existing, request)
+    }
+
+    /// Undo a checkout that [`Self::create_checkout`] made for the same request, from any
+    /// instance. Call it only after that create succeeded: the request alone cannot tell the
+    /// caller's checkout from an identical one that was there before. Files that setup wrote
+    /// since go with it, as under Python's `cleanup_git_worktree`. No lock is held between the
+    /// two calls, so, also as under Python, an identical checkout put there meanwhile goes too
+    /// unless another live session occupies it.
+    pub fn rollback_checkout(&self, request: &CreateCheckout<'_>) -> Effect<()> {
+        self.scope.check_create_request(request)?;
+        let _lock = checkout_lock(request.path)?;
+        let _permit = self
+            .registry
+            .acquire(self.scope.owner, request.path, None)?;
+        let reference = branch_ref(self.scope.repository, request.name)?;
+        let repo = self.scope.repository;
+        let commit = request.base.commit.as_str();
+        if branch_tip(repo, &reference)?.is_some_and(|tip| tip != commit) {
+            return Err(refusal("Checkout branch changed after creation"));
+        }
+        if let Some(entry) = registration(repo, request.path)? {
+            if entry.branch.as_deref() != Some(reference.as_str()) || entry.head != commit {
+                return Err(refusal("Checkout registration changed after creation"));
+            }
+            if path_exists(request.path)? {
+                checkout_head(repo, request.path, &entry)?;
+            }
+            self.scope.check_create_request(request)?;
+            remove_forced(repo, request.path)?;
+        } else if path_exists(request.path)? {
+            return Err(refusal("Cannot roll back an unverified checkout"));
+        }
+        if request.mode == BranchMode::Create && branch_tip(repo, &reference)?.is_some() {
+            self.scope.check_repo(repo)?;
+            if registrations(repo)?
+                .iter()
+                .any(|entry| entry.branch.as_deref() == Some(reference.as_str()))
+            {
+                return Err(refusal("Checkout branch is still in use"));
+            }
+            checked_git(
+                repo,
+                &["update-ref", "--no-deref", "-d", &reference, commit],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Python's `delete_worktree(force=True, delete_branch=True)` with the record's branch and
+    /// base (`worktrees/git/_lifecycle.py:395-569`). Every refusal comes before anything is
+    /// removed.
+    pub fn remove_checkout(&self, request: &RemoveCheckout<'_>) -> Effect<()> {
+        self.scope.check_repo(request.repo)?;
+        self.scope.check_path(request.path)?;
+        if request.leaving_session != self.scope.owner.session {
+            return Err(refusal("Leaving session scope mismatch"));
+        }
+        if let Some(record) = request.record {
+            self.check_record(record)?;
+            if record.path != request.path {
+                return Err(refusal("Worktree record path mismatch"));
+            }
+        }
+        let _lock = checkout_lock(request.path)?;
+        let _permit = self.registry.acquire(
+            self.scope.owner,
+            request.path,
+            request.record.map(|record| record.id),
+        )?;
+        let repo = self.scope.repository;
+        let exists = path_exists(request.path)?;
+        let entry = find_registration(repo, request.path)?;
+        // A registry row may hold no branch or base; Python reads both as absent.
+        let recorded = request
+            .record
+            .map(|record| record.branch.as_str())
+            .filter(|branch| !branch.is_empty());
+        let base = request
+            .record
+            .map(|record| record.base_branch.as_str())
+            .filter(|base| !base.is_empty());
+        let current = entry.as_ref().and_then(Registration::branch_name);
+        if exists {
+            let entry = entry
+                .as_ref()
+                .ok_or_else(|| refusal("Checkout registration unavailable"))?;
+            checkout_head(repo, request.path, entry)?;
+        } else if let Some(entry) = &entry
+            && (entry.locked || recorded.is_none() || current != recorded)
+        {
+            return Err(refusal(
+                "Cannot verify the missing checkout's recorded branch; registration was preserved",
+            ));
+        }
+        let branch = match recorded {
+            None if exists => Some(current.ok_or_else(|| {
+                refusal(
+                    "The current worktree branch differs or is detached; worktree was preserved",
+                )
+            })?),
+            recorded => recorded,
+        };
+        if let Some(branch) = branch {
+            refuse_unmerged(repo, branch, base)?;
+        }
+        if exists && recorded.is_some() && current != recorded {
+            return Err(refusal(
+                "The current worktree branch differs or is unavailable; worktree was preserved",
+            ));
+        }
+        self.scope.check_repo(request.repo)?;
+        self.scope.check_path(request.path)?;
+        remove_forced(repo, request.path)?;
+        if let Some(branch) = branch {
+            // The merge proof above covers the tip; Git's own `-d` check reads the wrong target.
+            let (output, _) = launch_git(repo, &["branch", "-D", branch])?;
+            if output.status != GitExit::Code(0) {
+                return Err(WorktreeFailure(format!(
+                    "Worktree removed, but failed to delete branch: {}",
+                    stderr(&output)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_record(&self, record: &Record) -> Effect<()> {
+        if record.project_id != self.scope.owner.project {
+            return Err(refusal("Worktree record scope mismatch"));
+        }
+        self.scope.check_repo(self.scope.repository)?;
+        self.scope.check_path(&record.path)
+    }
+
+    /// The checkout's Git registration holds the request's branch at its commit, unlocked.
+    fn check_registration(&self, request: &CreateCheckout<'_>) -> Effect<()> {
+        let repo = self.scope.repository;
+        let expected = branch_ref(repo, request.name)?;
+        let entry = registration(repo, request.path)?
+            .ok_or_else(|| refusal("Checkout registration unavailable"))?;
+        if entry.branch.as_deref() != Some(expected.as_str())
+            || checkout_head(repo, request.path, &entry)? != request.base.commit
+        {
+            return Err(refusal("Checkout does not match its pinned branch"));
+        }
+        Ok(())
+    }
+}
+
+impl LocalScope<'_> {
+    pub(crate) fn checkout_busy(&self, path: &Path) -> Effect<bool> {
+        // Keep path refusals in the create handler. The wait may only probe a managed path.
+        if self.check_path(path).is_err() {
+            return Ok(false);
+        }
+        Ok(try_checkout_lock(path)?.is_none())
+    }
+
+    pub(crate) fn lock_for_create(&self, request: &CreateCheckout<'_>) -> Effect<RemovalLock> {
+        require_checkout_lock_provider()?;
+        self.check_create_scope(request)?;
+        // A missing parent gives RemovalLock no file to hold. Create it before reserving
+        // the checkout so the worker owns a real lock even on the very first create.
+        if let Some(parent) = request.path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| WorktreeFailure(format!("Error creating worktree: {error}")))?;
+        }
+        self.check_path(request.path)?;
+        checkout_lock(request.path)
     }
 
     fn create_checkout_with(
@@ -104,22 +322,14 @@ impl<'a, R: Registry> LocalWorktrees<'a, R> {
         verify: impl FnOnce(&Path, &str) -> Effect<()>,
     ) -> Effect<()> {
         self.check_create_request(request)?;
-        let _lock = checkout_lock(request.path)?;
-        let _permit = self
-            .registry
-            .acquire(self.scope.owner, request.path, None)?;
-        let mut attempt = self
-            .attempt
-            .lock()
-            .map_err(|_| refusal("Checkout attempt unavailable"))?;
-        if attempt.as_ref().is_some_and(|entry| !entry.rolled_back) {
-            return Err(refusal("A checkout creation attempt is still active"));
-        }
-        let repo = self.scope.repository;
+        let repo = self.repository;
         let reference = branch_ref(repo, request.name)?;
         let new_branch = request.mode == BranchMode::Create;
-        if path_exists(request.path)? || registration(repo, request.path)?.is_some() {
-            return Err(refusal("Checkout path is already in use"));
+        if path_exists(request.path)? {
+            return Err(WorktreeFailure(format!(
+                "Path already exists: {}",
+                request.path.display()
+            )));
         }
         let tip = branch_tip(repo, &reference)?;
         if new_branch && tip.is_some() {
@@ -155,227 +365,79 @@ impl<'a, R: Registry> LocalWorktrees<'a, R> {
             add(repo, &["worktree", "add", "--", path, request.name])?
         };
         if output.status != GitExit::Code(0) {
-            return Err(refusal("Git could not add the worktree"));
+            return Err(WorktreeFailure(format!(
+                "Failed to create worktree: {}",
+                stderr(&output)
+            )));
         }
-        // Git has already changed the repository. Retain the pinned identity so
-        // rollback can re-prove ownership after failed capture or verification.
-        let created = attempt.insert(CreatedCheckout {
-            path: request.path.to_owned(),
-            reference,
-            commit: request.base.commit.clone(),
-            new_branch,
-            rolled_back: false,
-        });
         let verified = if capture_failed {
             Err(refusal("Git command output unavailable"))
         } else {
-            verify(repo, &created.reference)
+            verify(repo, &reference)
+                .map_err(|_| refusal("Destination branch moved after fork selection"))
         };
-        verified.map_err(|error| {
-            WorktreeFailure(format!(
-                "Checkout created but could not be verified (rollback required): {error}"
-            ))
+        // Git has already changed the repository, so a failure here undoes the add.
+        verified.map_err(|error| match self.undo_add(request, &reference) {
+            Ok(()) => error,
+            Err(cleanup) => WorktreeFailure(format!("{error}; cleanup failed: {cleanup}")),
         })
     }
 
-    pub fn clear_missing_registration(&self, record: &Record, commit: &str) -> Effect<()> {
-        self.check_record(record)?;
-        commit_id(commit)?;
-        let _lock = checkout_lock(&record.path)?;
-        let _permit = self
-            .registry
-            .acquire(self.scope.owner, &record.path, Some(record.id))?;
-        let repo = self.scope.repository;
-        let reference = branch_ref(repo, &record.branch)?;
-        if path_exists(&record.path)? {
-            return Err(refusal("Branch checkout is still present"));
+    fn verify_created(repo: &Path, request: &CreateCheckout<'_>, reference: &str) -> Effect<()> {
+        let created = registration(repo, request.path)?
+            .ok_or_else(|| refusal("Created checkout registration is unavailable"))?;
+        let head = checkout_head(repo, request.path, &created)?;
+        if created.branch.as_deref() != Some(reference) || head != request.base.commit {
+            return Err(refusal("Created checkout differs from selected commit"));
         }
-        let Some(entry) = registration(repo, &record.path)? else {
-            return Ok(());
-        };
-        if entry.branch.as_deref() != Some(reference.as_str()) || entry.head != commit {
-            return Err(refusal("Branch registration differs from selected commit"));
-        }
-        self.registry.clean_cargo(self.scope.owner, record)?;
-        self.check_record(record)?;
-        if path_exists(&record.path)? || registration(repo, &record.path)?.as_ref() != Some(&entry)
-        {
-            return Err(refusal("Branch registration changed during cleanup"));
-        }
-        remove_registration(repo, &record.path)
-    }
-
-    pub fn replace_record(
-        &self,
-        existing: Option<&Record>,
-        request: &CreateCheckout<'_>,
-    ) -> Effect<Uuid> {
-        self.check_create_request(request)?;
-        let _lock = checkout_lock(request.path)?;
-        let expected_id = existing
-            .filter(|record| record.path == request.path)
-            .map(|record| record.id);
-        let _permit = self
-            .registry
-            .acquire(self.scope.owner, request.path, expected_id)?;
-        let repo = self.scope.repository;
-        let expected = branch_ref(repo, request.name)?;
-        let entry = registration(repo, request.path)?
-            .ok_or_else(|| refusal("Checkout registration unavailable"))?;
-        if entry.branch.as_deref() != Some(expected.as_str())
-            || checkout_head(repo, request.path, &entry)? != request.base.commit
-        {
-            return Err(refusal("Checkout does not match its pinned branch"));
-        }
-        if let Some(record) = existing {
-            self.check_record(record)?;
-            if record.branch != request.name {
-                return Err(refusal("Worktree record branch mismatch"));
-            }
-            if record.path != request.path {
-                let _stale_lock = checkout_lock(&record.path)?;
-                let _stale_permit =
-                    self.registry
-                        .acquire(self.scope.owner, &record.path, Some(record.id))?;
-                if path_exists(&record.path)? || registration(repo, &record.path)?.is_some() {
-                    return Err(refusal("Stale checkout is still present"));
-                }
-                return self
-                    .registry
-                    .replace(self.scope.owner, Some(record), request);
-            }
-        }
-        self.registry.replace(self.scope.owner, existing, request)
-    }
-
-    pub fn rollback_checkout(&self, request: &CreateCheckout<'_>) -> Effect<()> {
-        self.check_create_request(request)?;
-        let _lock = checkout_lock(request.path)?;
-        let _permit = self
-            .registry
-            .acquire(self.scope.owner, request.path, None)?;
-        let mut current = self
-            .attempt
-            .lock()
-            .map_err(|_| refusal("Checkout attempt unavailable"))?;
-        let repo = self.scope.repository;
-        let reference = branch_ref(repo, request.name)?;
-        let attempt = current
-            .as_mut()
-            .filter(|entry| {
-                entry.path == request.path
-                    && entry.reference == reference
-                    && entry.commit == request.base.commit
-                    && entry.new_branch == (request.mode == BranchMode::Create)
-            })
-            .ok_or_else(|| refusal("Checkout rollback has no matching creation attempt"))?;
-        if attempt.rolled_back {
-            return Ok(());
-        }
-        let tip = branch_tip(repo, &reference)?;
-        if tip.as_deref().is_some_and(|tip| tip != attempt.commit) {
-            return Err(refusal("Checkout branch changed after creation"));
-        }
-        if let Some(entry) = registration(repo, request.path)? {
-            if entry.branch.as_deref() != Some(reference.as_str()) || entry.head != attempt.commit {
-                return Err(refusal("Checkout registration changed after creation"));
-            }
-            if path_exists(request.path)? {
-                checkout_head(repo, request.path, &entry)?;
-            }
-            self.check_create_request(request)?;
-            remove_registration(repo, request.path)?;
-        } else if path_exists(request.path)? {
-            return Err(refusal("Cannot roll back an unverified checkout"));
-        }
-        if attempt.new_branch && tip.is_some() {
-            self.scope.check_repo(repo)?;
-            if registrations(repo)?
-                .iter()
-                .any(|entry| entry.branch.as_deref() == Some(reference.as_str()))
-            {
-                return Err(refusal("Checkout branch is still in use"));
-            }
-            checked_git(
-                repo,
-                &[
-                    "update-ref",
-                    "--no-deref",
-                    "-d",
-                    &reference,
-                    &attempt.commit,
-                ],
-            )?;
-        }
-        attempt.rolled_back = true;
         Ok(())
     }
 
-    pub fn remove_checkout(&self, request: &RemoveCheckout<'_>) -> Effect<()> {
-        self.scope.check_repo(request.repo)?;
-        self.scope.check_path(request.path)?;
-        if request.leaving_session != self.scope.owner.session {
-            return Err(refusal("Leaving session scope mismatch"));
-        }
-        if let Some(record) = request.record {
-            self.check_record(record)?;
-            if record.path != request.path {
-                return Err(refusal("Worktree record path mismatch"));
+    /// Python's plain removal of a checkout whose create failed its own check
+    /// (`_lifecycle.py:178-191`). The branch stays, moved or not. The caller holds the lock.
+    fn undo_add(&self, request: &CreateCheckout<'_>, reference: &str) -> Effect<()> {
+        let repo = self.repository;
+        if let Some(entry) = registration(repo, request.path)? {
+            if entry.branch.as_deref() != Some(reference) {
+                return Err(refusal("Checkout registration changed after creation"));
             }
+            self.check_create_request(request)?;
+            remove_registration(repo, request.path, ROLLBACK_REMOVE_DEADLINE)?;
+        } else if path_exists(request.path)? {
+            return Err(refusal("Cannot roll back an unverified checkout"));
         }
-        let _lock = checkout_lock(request.path)?;
-        let _permit = self.registry.acquire(
-            self.scope.owner,
-            request.path,
-            request.record.map(|record| record.id),
-        )?;
-        let repo = self.scope.repository;
-        let exists = path_exists(request.path)?;
-        let Some(entry) = registration(repo, request.path)? else {
-            return if exists {
-                Err(refusal("Checkout registration unavailable"))
-            } else {
-                Ok(())
-            };
-        };
-        if exists {
-            checkout_head(repo, request.path, &entry)?;
-        }
-        if let Some(record) = request.record
-            && entry.branch.as_deref() != Some(branch_ref(repo, &record.branch)?.as_str())
-        {
-            return Err(refusal("Worktree record branch mismatch"));
-        }
-        self.scope.check_repo(request.repo)?;
-        self.scope.check_path(request.path)?;
-        remove_registration(repo, request.path)
+        Ok(())
     }
 
     fn check_create_request(&self, request: &CreateCheckout<'_>) -> Effect<()> {
-        if request.project.project_id != Some(self.scope.owner.project) {
+        self.check_create_scope(request)?;
+        self.check_git_root()
+    }
+
+    fn check_create_scope(&self, request: &CreateCheckout<'_>) -> Effect<()> {
+        if request.project.project_id != Some(self.owner.project) {
             return Err(refusal("Worktree project scope mismatch"));
         }
-        self.scope.check_repo(&request.project.repo)?;
-        self.scope.check_path(request.path)?;
+        self.check_repo_path(&request.project.repo)?;
+        self.check_path(request.path)?;
         commit_id(&request.base.commit)
     }
 
-    fn check_record(&self, record: &Record) -> Effect<()> {
-        if record.project_id != self.scope.owner.project {
-            return Err(refusal("Worktree record scope mismatch"));
-        }
-        self.scope.check_repo(self.scope.repository)?;
-        self.scope.check_path(&record.path)
-    }
-}
-
-impl LocalScope<'_> {
     fn check_repo(&self, candidate: &Path) -> Effect<()> {
+        self.check_repo_path(candidate)?;
+        self.check_git_root()
+    }
+
+    fn check_repo_path(&self, candidate: &Path) -> Effect<()> {
         if canonical(candidate)? != self.repository
             || canonical(self.repository)? != self.repository
         {
             return Err(refusal("Worktree repository mismatch"));
         }
+        Ok(())
+    }
+
+    fn check_git_root(&self) -> Effect<()> {
         let root = checked_git(self.repository, &["rev-parse", "--show-toplevel"])?;
         if Path::new(&root) != self.repository {
             return Err(refusal("Worktree repository mismatch"));
@@ -393,10 +455,15 @@ impl LocalScope<'_> {
         {
             return Err(refusal("Invalid managed checkout path"));
         }
+        // The managed root and the repository's folder may not exist before the first checkout.
         let parent = path
-            .parent()
+            .ancestors()
+            .skip(1)
+            .find(|folder| {
+                !matches!(fs::symlink_metadata(folder), Err(error) if error.kind() == ErrorKind::NotFound)
+            })
             .ok_or_else(|| refusal("Checkout parent unavailable"))?;
-        if canonical(self.checkout_root)? != self.checkout_root || canonical(parent)? != parent {
+        if canonical(parent)? != parent {
             return Err(refusal("Checkout parent could not be verified"));
         }
         if path_exists(path)? && canonical(path)? != path {
@@ -429,51 +496,75 @@ fn path_exists(path: &Path) -> Effect<bool> {
 }
 
 fn checkout_lock(path: &Path) -> Effect<RemovalLock> {
-    RemovalLock::acquire(path)
-        .map_err(|_| refusal("Checkout lock unavailable"))?
-        .ok_or_else(|| refusal("Checkout operation already in progress"))
+    try_checkout_lock(path)?.ok_or_else(|| refusal("Checkout operation already in progress"))
 }
 
+fn try_checkout_lock(path: &Path) -> Effect<Option<RemovalLock>> {
+    require_checkout_lock_provider()?;
+    RemovalLock::acquire(path).map_err(|_| refusal("Checkout lock unavailable"))
+}
+
+fn require_checkout_lock_provider() -> Effect<()> {
+    if !RemovalLock::supported() {
+        return Err(refusal("Checkout locking is unavailable on this platform"));
+    }
+    Ok(())
+}
+
+/// Python bounds `git worktree add` at 60 s (`worktrees/git/_lifecycle.py:179`).
+const ADD_DEADLINE: Duration = Duration::from_secs(60);
+/// Python bounds `git worktree remove --force` at 240 s (`_lifecycle.py:508`).
+const REMOVE_DEADLINE: Duration = Duration::from_secs(240);
+/// Python bounds the removal that undoes a failed create at 60 s (`_lifecycle.py:184`).
+const ROLLBACK_REMOVE_DEADLINE: Duration = Duration::from_secs(60);
+/// Python bounds commit and checkout reads at 30 s (`_lifecycle.py:139, :151, :181`).
+const READ_DEADLINE: Duration = Duration::from_secs(30);
+/// Python bounds registration listings at 5 s (`_lifecycle.py:69, :362`), and the hook's own
+/// reads of a head, a branch tip and a missing branch (`_misc.py`, `deletion.py`).
+const HOOK_READ_DEADLINE: Duration = Duration::from_secs(5);
+/// Python bounds every other worktree Git call at 10 s or less.
+const GIT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The deadline Python gives the same Git call.
+fn deadline_for(args: &[&str]) -> Duration {
+    match args {
+        ["worktree", "add", ..] => ADD_DEADLINE,
+        ["worktree", "remove", "--force", ..] => REMOVE_DEADLINE,
+        ["worktree", "list", ..] => HOOK_READ_DEADLINE,
+        ["rev-parse", "--verify", ..] | ["cat-file", "-e", ..] => READ_DEADLINE,
+        _ => GIT_DEADLINE,
+    }
+}
+
+/// The daemon's whole environment, as Python's Git calls inherit it.
+#[cfg(not(test))]
+fn git_environment() -> ProviderEnvironment {
+    std::env::vars_os().collect()
+}
+#[cfg(test)]
+use tests::git_environment;
+
 fn launch_git(repo: &Path, args: &[&str]) -> Effect<(GitOutput, bool)> {
-    const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let hooks = format!("core.hooksPath={NULL_DEVICE}");
-    let config = [
-        "-c",
-        hooks.as_str(),
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "credential.helper=",
-        "-c",
-        "protocol.allow=never",
-        "-c",
-        "maintenance.auto=false",
-    ];
-    // Match the isolated Git launcher: keep only the environment required to
-    // locate and start Git, with no inherited home, config, or credentials.
-    let allow: &[&str] = if cfg!(windows) {
-        &["PATH", "PATHEXT", "SYSTEMROOT", "TEMP"]
-    } else {
-        &["PATH"]
-    };
-    let overlay = [
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GIT_CONFIG_GLOBAL", NULL_DEVICE),
-        ("GIT_TERMINAL_PROMPT", "0"),
-    ]
-    .into_iter()
-    .map(|(key, value)| (OsString::from(key), OsString::from(value)))
-    .collect();
+    run_git_child(repo, args, deadline_for(args), git_environment())
+}
+
+fn run_git_child(
+    repo: &Path,
+    args: &[&str],
+    deadline: Duration,
+    environment: ProviderEnvironment,
+) -> Effect<(GitOutput, bool)> {
+    let overlay = [(OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0"))]
+        .into_iter()
+        .collect();
     let child = ChildSpec::new("git", repo.to_owned())
-        .args(
-            config
-                .into_iter()
-                .chain(args.iter().copied())
-                .map(OsString::from),
-        )
+        .args(args.iter().copied().map(OsString::from))
         .env(
-            std::env::vars_os().collect(),
-            EnvPolicy::Clear { allow, overlay },
+            environment,
+            EnvPolicy::Inherit {
+                remove: &[],
+                overlay,
+            },
         );
     let spec = RunSpec {
         child,
@@ -482,10 +573,15 @@ fn launch_git(repo: &Path, args: &[&str]) -> Effect<(GitOutput, bool)> {
         stderr: Capture::Uncapped,
         leader_exit: LeaderExit::AwaitEof,
     };
-    let (status, capture) = match run_blocking(spec, Instant::now() + Duration::from_secs(10)) {
+    let (status, capture) = match run_blocking(spec, Instant::now() + deadline) {
         RunOutcome::Exited { code, capture, .. } => (GitExit::Code(code), capture),
         RunOutcome::Signaled { capture, .. } => (GitExit::Signaled, capture),
-        RunOutcome::TimedOut { .. } => return Err(refusal("Git command timed out")),
+        RunOutcome::TimedOut { .. } => {
+            return Err(WorktreeFailure(format!(
+                "Git command timed out after {}s",
+                deadline.as_secs()
+            )));
+        }
         _ => return Err(refusal("Git command could not run")),
     };
     Ok((
@@ -514,6 +610,202 @@ fn checked_git(repo: &Path, args: &[&str]) -> Effect<String> {
     String::from_utf8(output.stdout)
         .map_err(|_| refusal("Git returned non-UTF-8 output"))
         .map(|text| text.trim_end_matches('\n').to_owned())
+}
+
+fn stderr(output: &GitOutput) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+/// A hook read at Python's 5 s: its output, with no check of its exit.
+fn hook_read(folder: &Path, args: &[&str]) -> Effect<GitOutput> {
+    let (output, capture_failed) =
+        run_git_child(folder, args, HOOK_READ_DEADLINE, git_environment())?;
+    if capture_failed {
+        return Err(refusal("Git command output unavailable"));
+    }
+    Ok(output)
+}
+
+fn stdout(output: &GitOutput) -> String {
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// The commit a checkout is at, or `None` when Git cannot read one (`_misc.py`).
+pub(crate) fn read_head(checkout: &Path) -> Effect<Option<String>> {
+    let output = hook_read(checkout, &["rev-parse", "HEAD"])?;
+    Ok((output.status == GitExit::Code(0)).then(|| stdout(&output)))
+}
+
+/// The commit a local branch is at, or `None` when there is no such branch (`_misc.py`).
+pub(crate) fn read_branch_tip(repo: &Path, name: &str) -> Effect<Option<String>> {
+    let commit = format!("refs/heads/{name}^{{commit}}");
+    let output = hook_read(repo, &["rev-parse", "--verify", "--quiet", &commit])?;
+    match output.status {
+        GitExit::Code(0) => Ok(Some(stdout(&output))),
+        GitExit::Code(1) => Ok(None),
+        _ => Err(WorktreeFailure(format!(
+            "Cannot inspect branch '{name}': {}",
+            stderr(&output)
+        ))),
+    }
+}
+
+/// Whether a missing checkout and its branch need no further Git deletion: Python's
+/// `probe_missing_worktree_git_state` (`worktrees/deletion.py:794-828`). Reads only.
+pub(crate) fn registration_gone(repo: &Path, path: &Path, branch: &str) -> Effect<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    if branch.is_empty() {
+        return if registration_absent(repo, path)? {
+            Ok(true)
+        } else {
+            Err(refusal(
+                "Cannot verify missing worktree without its source branch",
+            ))
+        };
+    }
+    let reference = format!("refs/heads/{branch}");
+    let output = hook_read(repo, &["show-ref", "--verify", "--quiet", &reference])?;
+    match output.status {
+        GitExit::Code(0) => Ok(false),
+        GitExit::Code(1) => registration_absent(repo, path),
+        _ => Err(refusal("Failed to verify missing worktree branch")),
+    }
+}
+
+/// Python's `worktree_registration_is_absent` (`worktrees/git/_status.py:15-33`).
+fn registration_absent(repo: &Path, path: &Path) -> Effect<bool> {
+    let entries = list_registrations(repo)?;
+    if entries.is_empty() {
+        return Err(refusal(
+            "Git returned no authoritative worktree registrations",
+        ));
+    }
+    let path = resolve_user_path(path);
+    Ok(entries
+        .iter()
+        .all(|entry| resolve_user_path(&entry.path) != path))
+}
+
+/// Refuse to delete a branch that is not merged into its recorded local base
+/// (`_lifecycle.py:234-335`).
+fn refuse_unmerged(repo: &Path, branch: &str, base: Option<&str>) -> Effect<()> {
+    let refuse = |why: String| {
+        Err(WorktreeFailure(format!(
+            "Refusing to delete branch '{branch}': {why}"
+        )))
+    };
+    let Some(base) = base else {
+        return refuse(
+            "no base_branch was provided for the merge preflight. Pass the worktree's stored \
+             base branch, or force_delete_branch=True to deliberately abandon the branch."
+                .into(),
+        );
+    };
+    if base.starts_with("origin/") || base.starts_with("refs/remotes/") {
+        return refuse(format!(
+            "remote-style base branch '{base}' cannot prove local merge state."
+        ));
+    }
+    let source = branch_ref(repo, branch)?;
+    let target = if base.starts_with("refs/") {
+        base.to_owned()
+    } else {
+        format!("refs/heads/{base}")
+    };
+    if !target.starts_with("refs/heads/") {
+        return Err(WorktreeFailure(format!(
+            "Merge target '{base}' must be a local branch"
+        )));
+    }
+    if target == source {
+        return Err(refusal(
+            "The branch being deleted cannot prove its own merge state",
+        ));
+    }
+    let output = git(repo, &["merge-base", "--is-ancestor", &source, &target])?;
+    match output.status {
+        GitExit::Code(0) => Ok(()),
+        GitExit::Code(1) => refuse(format!(
+            "it is not merged into '{base}'. Merge it first, or pass force_delete_branch=True \
+             to deliberately abandon its commits."
+        )),
+        _ => refuse(format!(
+            "merge state against '{base}' could not be verified: {}",
+            stderr(&output)
+        )),
+    }
+}
+
+/// Refuse a folder that cannot be emptied before Git drops its registration
+/// (`_lifecycle.py:338-355`). Links are never followed.
+#[cfg(unix)]
+fn check_removable(checkout: &Path) -> std::io::Result<()> {
+    if !checkout.exists() {
+        return Ok(());
+    }
+    let writable = |folder: &Path| {
+        access(folder, Access::WRITE_OK | Access::EXEC_OK).map_err(|_| {
+            std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("Directory is not writable/searchable: {}", folder.display()),
+            )
+        })
+    };
+    if let Some(parent) = checkout.parent() {
+        writable(parent)?;
+    }
+    let mut folders = vec![checkout.to_owned()];
+    while let Some(folder) = folders.pop() {
+        writable(&folder)?;
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_removable(_checkout: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        ErrorKind::Unsupported,
+        "Cannot verify checkout write and search permissions on this platform",
+    ))
+}
+
+/// Python's forced removal and its fallback (`_lifecycle.py:488-546`): when Git fails and the
+/// folder is still there, delete the folder, then have Git drop the registration.
+fn remove_forced(repo: &Path, path: &Path) -> Effect<()> {
+    check_removable(path).map_err(|error| {
+        WorktreeFailure(format!(
+            "Worktree remains registered; cannot remove it: {error}"
+        ))
+    })?;
+    let target = path_text(path)?;
+    let (mut output, _) = launch_git(repo, &["worktree", "remove", "--force", "--", target])?;
+    if output.status == GitExit::Code(0) {
+        return Ok(());
+    }
+    if path_exists(path)? {
+        tracing::warn!(target: "gobby.hooks", "git worktree remove failed; deleting the checkout folder");
+        // What matters is whether the folder is gone, so that is what is checked.
+        let _ = fs::remove_dir_all(path);
+        if path_exists(path)? {
+            return Err(WorktreeFailure(format!(
+                "Failed to remove worktree: {}",
+                stderr(&output)
+            )));
+        }
+        (output, _) = launch_git(repo, &["worktree", "remove", "--", target])?;
+    }
+    if output.status != GitExit::Code(0) && !registration_absent(repo, path)? {
+        return Err(refusal("Git worktree registration was preserved"));
+    }
+    Ok(())
 }
 
 fn commit_id(value: &str) -> Effect<()> {
@@ -561,10 +853,15 @@ struct Registration {
     locked: bool,
 }
 
-fn registrations(repo: &Path) -> Effect<Vec<Registration>> {
+impl Registration {
+    fn branch_name(&self) -> Option<&str> {
+        self.branch.as_deref()?.strip_prefix("refs/heads/")
+    }
+}
+
+fn list_registrations(repo: &Path) -> Effect<Vec<Registration>> {
     let text = checked_git(repo, &["worktree", "list", "--porcelain", "-z"])?;
-    let entries: Vec<_> = text
-        .split("\0\0")
+    text.split("\0\0")
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
             let mut fields = entry.split('\0');
@@ -589,11 +886,14 @@ fn registrations(repo: &Path) -> Effect<Vec<Registration>> {
             }
             Ok(row)
         })
-        .collect::<Effect<_>>()?;
-    if entries
-        .first()
-        .is_none_or(|entry| entry.path != repo || entry.locked)
-    {
+        .collect()
+}
+
+/// The registrations, once they prove `repo` is one of their checkouts. Git lists the primary
+/// checkout first.
+fn registrations(repo: &Path) -> Effect<Vec<Registration>> {
+    let entries = list_registrations(repo)?;
+    if !entries.iter().any(|entry| entry.path == repo) {
         return Err(refusal(
             "Git worktree registrations do not prove the repository",
         ));
@@ -601,15 +901,36 @@ fn registrations(repo: &Path) -> Effect<Vec<Registration>> {
     Ok(entries)
 }
 
-fn registration(repo: &Path, path: &Path) -> Effect<Option<Registration>> {
-    if path == repo {
-        return Err(refusal("Primary checkout cannot be mutated"));
-    }
+/// The one registration that holds a branch, locked or not.
+fn branch_registration(repo: &Path, reference: &str) -> Effect<Option<Registration>> {
     let mut matches = registrations(repo)?
         .into_iter()
-        .filter(|entry| entry.path == path);
+        .filter(|entry| entry.branch.as_deref() == Some(reference));
     let entry = matches.next();
-    if matches.next().is_some() || entry.as_ref().is_some_and(|entry| entry.locked) {
+    if matches.next().is_some() {
+        return Err(refusal("Git returned ambiguous branch registrations"));
+    }
+    Ok(entry)
+}
+
+/// The path's one registration, locked or not.
+fn find_registration(repo: &Path, path: &Path) -> Effect<Option<Registration>> {
+    let entries = registrations(repo)?;
+    if path == repo || entries.first().is_some_and(|primary| primary.path == path) {
+        return Err(refusal("Primary checkout cannot be mutated"));
+    }
+    let mut matches = entries.into_iter().filter(|entry| entry.path == path);
+    let entry = matches.next();
+    if matches.next().is_some() {
+        return Err(refusal("Checkout registration is ambiguous or locked"));
+    }
+    Ok(entry)
+}
+
+/// The path's one registration, refusing a locked one.
+fn registration(repo: &Path, path: &Path) -> Effect<Option<Registration>> {
+    let entry = find_registration(repo, path)?;
+    if entry.as_ref().is_some_and(|entry| entry.locked) {
         return Err(refusal("Checkout registration is ambiguous or locked"));
     }
     Ok(entry)
@@ -632,13 +953,22 @@ fn checkout_head(repo: &Path, path: &Path, entry: &Registration) -> Effect<Strin
     Ok(head)
 }
 
-fn remove_registration(repo: &Path, path: &Path) -> Effect<()> {
-    checked_git(repo, &["worktree", "remove", "--", path_text(path)?])?;
+/// Python's `worktree remove` without `--force`, answering with Git's own refusal.
+fn remove_registration(repo: &Path, path: &Path, deadline: Duration) -> Effect<()> {
+    let args = ["worktree", "remove", "--", path_text(path)?];
+    let (output, _) = run_git_child(repo, &args, deadline, git_environment())?;
+    if output.status != GitExit::Code(0) {
+        return Err(WorktreeFailure(stderr(&output)));
+    }
     if path_exists(path)? || registration(repo, path)?.is_some() {
         return Err(refusal("Checkout removal could not be verified"));
     }
     Ok(())
 }
+
+#[cfg_attr(unix, path = "native/recovery.rs")]
+#[cfg_attr(windows, path = "native/recovery_unavailable.rs")]
+pub mod recovery;
 
 #[cfg(test)]
 #[path = "native/tests.rs"]

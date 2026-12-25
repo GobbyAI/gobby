@@ -13,14 +13,22 @@ use super::{WriteError, column};
 /// Python `TaskDispatchMutexManager.clear_by_run_id`.
 pub async fn clear_dispatch_mutex_by_run(pool: &Pool, run_id: Uuid) -> Result<u64, WriteError> {
     pool.fenced_transaction(None, async |tx| {
-        tx.execute(
-            "DELETE FROM task_dispatch_mutex WHERE run_id = $1",
-            &[&run_id],
-        )
-        .await
-        .map_err(WriteError::from)
+        clear_dispatch_mutex_by_run_in(tx, run_id).await
     })
     .await
+}
+
+/// [`clear_dispatch_mutex_by_run`] in the caller's transaction.
+pub async fn clear_dispatch_mutex_by_run_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<u64, WriteError> {
+    tx.execute(
+        "DELETE FROM task_dispatch_mutex WHERE run_id = $1",
+        &[&run_id],
+    )
+    .await
+    .map_err(WriteError::from)
 }
 
 /// Python's `DispatchMutexRow` (`storage/hub/protocol.py:173-177`): serializes the

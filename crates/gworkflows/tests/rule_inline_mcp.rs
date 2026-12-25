@@ -70,8 +70,14 @@ impl InlineMcp for ScriptedMcp {
         Box::pin(async move { outcome })
     }
 
-    fn format(&self, _server: &str, tool: &str, result: &Value) -> Option<String> {
-        Some(format!("{tool} said {result}"))
+    fn format<'a>(
+        &'a self,
+        _server: &'a str,
+        tool: &'a str,
+        result: &'a Value,
+    ) -> BoxFut<'a, Result<Option<String>, String>> {
+        let text = format!("{tool} said {result}");
+        Box::pin(async move { Ok(Some(text)) })
     }
 
     fn take_late(&self) -> BoxFut<'_, Vec<LateMcpResult>> {
@@ -893,4 +899,339 @@ mod late {
             assert_eq!(outcome.staged_effects.session_variables, None, "{name}");
         }
     }
+}
+
+/// The production driver's port: a factory bound once answers each delivery's own port, which its
+/// pass and its late delivery share.
+mod driver_port {
+    use std::time::{Duration, Instant};
+
+    use gobby_workflows::engine::driver::{
+        BlockingBudget, DriverInput, DriverOutcome, PassProject, RuleDriver,
+    };
+    use gobby_workflows::engine::native_driver::InlineMcpDelivery;
+    use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, SessionSource};
+
+    use super::*;
+    use crate::driver_cases::{self, Admission, Probe, event, input};
+    use crate::lifecycle_rewrite::{Seams, object, subject};
+
+    const SESSION: Uuid = Uuid::from_u128(503);
+
+    /// The port a factory answers, shared with the row that reads its calls.
+    struct SharedMcp(Arc<ScriptedMcp>);
+
+    impl InlineMcp for SharedMcp {
+        fn cached(&self, call: &InlineMcpCall) -> bool {
+            self.0.cached(call)
+        }
+
+        fn dispatch<'a>(&'a self, call: &'a InlineMcpCall) -> BoxFut<'a, InlineMcpOutcome> {
+            self.0.dispatch(call)
+        }
+
+        fn format<'a>(
+            &'a self,
+            server: &'a str,
+            tool: &'a str,
+            result: &'a Value,
+        ) -> BoxFut<'a, Result<Option<String>, String>> {
+            self.0.format(server, tool, result)
+        }
+
+        fn take_late(&self) -> BoxFut<'_, Vec<LateMcpResult>> {
+            self.0.take_late()
+        }
+    }
+
+    /// One allowed Read before-tool delivery of `project` with model context, whose payload
+    /// names another session and project, through the production driver over `open`.
+    async fn deliver(
+        project: PassProject,
+        deadline: Instant,
+        open: impl Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync + 'static,
+    ) -> DriverOutcome {
+        deliver_through(&driver(open), project, deadline, None).await
+    }
+
+    fn driver(
+        open: impl Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync + 'static,
+    ) -> impl RuleDriver {
+        let rows = vec![rule(
+            1,
+            "fixture-inline",
+            json!([call("probe", json!({"inject_result": true}))]),
+        )];
+        driver_cases::subject(
+            rows,
+            Arc::new(Probe::default()),
+            Arc::new(subject(Seams::default())),
+        )
+        .with_inline_mcp(open)
+    }
+
+    async fn deliver_through(
+        driver: &impl RuleDriver,
+        project: PassProject,
+        deadline: Instant,
+        budget: Option<&BlockingBudget>,
+    ) -> DriverOutcome {
+        let classes = ToolClassPolicy::default();
+        let mut hook = HookEvent {
+            event_type: HookEventType::BeforeTool,
+            data: object(json!({
+                "tool_name": "Read",
+                "tool_input": {"file_path": "/fixture/a.txt"},
+                "session_id": Uuid::from_u128(666),
+                "project_id": Uuid::from_u128(667),
+            })),
+            project_id: Some(Uuid::from_u128(667).to_string()),
+            ..event(SessionSource::Claude)
+        };
+        let mut admission = Admission(0);
+        driver
+            .evaluate_within(
+                DriverInput {
+                    supports_model_context: true,
+                    project,
+                    deadline,
+                    ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+                },
+                budget,
+            )
+            .await
+            .expect("the driver answers")
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[tokio::test]
+    async fn a_bound_factorys_port_runs_the_call_and_delivers_late_results() {
+        let port = Arc::new(ScriptedMcp {
+            outcomes: vec![("probe", InlineMcpOutcome::Succeeded(json!({"count": 2})))],
+            late: Mutex::new(vec![LateMcpResult {
+                call: expected_call(7, "fixture-recall", "recall"),
+                result: json!(["lesson"]),
+            }]),
+            ..Default::default()
+        });
+        let lent = port.clone();
+
+        let outcome = deliver(PassProject::GlobalOnly, soon(), move |_| {
+            Some(Box::new(SharedMcp(lent.clone())))
+        })
+        .await;
+
+        assert_eq!(
+            port.dispatched(),
+            vec![expected_call(1, "fixture-inline", "probe")]
+        );
+        assert_eq!(outcome.response.decision, HookDecision::Allow);
+        assert_eq!(outcome.response.metadata.get("mcp_calls"), None);
+        assert_eq!(
+            outcome.response.context_parts,
+            vec![
+                (
+                    format!("mcp:{SERVER}/probe"),
+                    r#"probe said {"count":2}"#.to_owned()
+                ),
+                (
+                    format!("mcp:{SERVER}/recall"),
+                    r#"recall said ["lesson"]"#.to_owned()
+                ),
+            ]
+        );
+        assert_eq!(port.takes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_factory_is_asked_once_per_delivery_with_its_admitted_facts() {
+        let project = PassProject::Project(Uuid::from_u128(45));
+        let deadline = soon();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+
+        deliver(project, deadline, move |delivery| {
+            log.lock().unwrap().push(delivery);
+            Some(Box::new(SharedMcp(Arc::new(ScriptedMcp::default()))))
+        })
+        .await;
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![InlineMcpDelivery {
+                session_id: Some(SESSION),
+                binding: Some(driver_cases::step_binding(SESSION)),
+                project,
+                checkout_origin: EpochScope::Local,
+                deadline,
+                prompt: None,
+                project_path: None,
+            }]
+        );
+    }
+
+    /// Guard: a factory that answers no port leaves the call deferred, as an unbound driver does.
+    #[tokio::test]
+    async fn a_factory_that_answers_no_port_defers_the_call() {
+        let outcome = deliver(PassProject::GlobalOnly, soon(), |_| None).await;
+
+        assert_eq!(
+            outcome.response.metadata.get("mcp_calls"),
+            Some(&json!([{
+                "server": SERVER, "tool": "probe", "arguments": {}, "background": false,
+                "inject_result": true, "block_on_failure": false, "block_on_success": false,
+            }]))
+        );
+    }
+
+    /// A port whose call holds the session's turn for a while.
+    struct SlowMcp(ScriptedMcp);
+
+    const HELD: Duration = Duration::from_millis(300);
+
+    impl InlineMcp for SlowMcp {
+        fn cached(&self, call: &InlineMcpCall) -> bool {
+            self.0.cached(call)
+        }
+
+        fn dispatch<'a>(&'a self, call: &'a InlineMcpCall) -> BoxFut<'a, InlineMcpOutcome> {
+            Box::pin(async move {
+                tokio::time::sleep(HELD).await;
+                self.0.dispatch(call).await
+            })
+        }
+
+        fn format<'a>(
+            &'a self,
+            server: &'a str,
+            tool: &'a str,
+            result: &'a Value,
+        ) -> BoxFut<'a, Result<Option<String>, String>> {
+            self.0.format(server, tool, result)
+        }
+
+        fn take_late(&self) -> BoxFut<'_, Vec<LateMcpResult>> {
+            self.0.take_late()
+        }
+    }
+
+    /// The deadlines a driver's factory is given, in delivery order.
+    fn recorded() -> (Arc<Mutex<Vec<Instant>>>, impl RuleDriver) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let driver = driver(move |delivery| {
+            log.lock().unwrap().push(delivery.deadline);
+            Some(Box::new(SlowMcp(ScriptedMcp {
+                outcomes: vec![("probe", InlineMcpOutcome::Succeeded(json!({})))],
+                ..Default::default()
+            })))
+        });
+        (asked, driver)
+    }
+
+    /// hook_manager.py:384: an inline call stops at the hook's shared budget, and an extension
+    /// never carries it past the hook's own deadline.
+    #[tokio::test]
+    async fn the_port_stops_at_the_shared_budget_and_never_past_the_hooks_deadline() {
+        let (asked, driver) = recorded();
+        let project = PassProject::GlobalOnly;
+        let started = Instant::now();
+        let late = started + Duration::from_secs(60);
+        let budget = BlockingBudget::starting(started);
+
+        deliver_through(&driver, project, late, Some(&budget)).await;
+        let shared = budget.instant(late);
+        assert!(shared < late);
+        assert_eq!(asked.lock().unwrap().pop(), Some(shared));
+
+        budget.extend(Duration::from_secs(600));
+        let deadline = soon();
+        deliver_through(&driver, project, deadline, Some(&budget)).await;
+        let capped = budget.instant(deadline);
+        assert!(capped < deadline);
+        // The driver reads the default rule config: the deadline side wins, less its reserve.
+        let reserve =
+            gobby_workflows::engine::eval_context::RuleConfig::default().blocking_call_reserve;
+        assert_eq!(capped, deadline - reserve);
+        assert_eq!(asked.lock().unwrap().pop(), Some(capped));
+    }
+
+    /// hooks.py:306-313: the wait for the session's turn spends none of the budget.
+    #[tokio::test]
+    async fn the_wait_for_the_sessions_turn_extends_the_budget() {
+        let (asked, driver) = recorded();
+        let project = PassProject::GlobalOnly;
+        let started = Instant::now();
+        let late = started + Duration::from_secs(60);
+        let first = BlockingBudget::starting(started);
+        let second = BlockingBudget::starting(started);
+
+        tokio::join!(
+            deliver_through(&driver, project, late, Some(&first)),
+            deliver_through(&driver, project, late, Some(&second)),
+        );
+
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        // The second waited through the whole of the first one's call.
+        assert!(
+            asked[1] >= asked[0] + HELD / 2,
+            "{asked:?} from {started:?}"
+        );
+    }
+}
+
+/// A request's capture after one of its guarded transactions was refused: the serve pool's
+/// lifetime ended while the hook ran. The pool is never connected; a revoked pool refuses before
+/// its checkout.
+async fn refused_capture() -> gobby_core::postgres_pool::FenceCapture {
+    use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
+    let pool = Pool::build(
+        "postgresql://gobby_test:gobby_test@127.0.0.1:1/gobby_test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-workflows-refused-capture".into(),
+            acquire_timeout: std::time::Duration::from_secs(1),
+        },
+    )
+    .expect("an unconnected pool")
+    .with_fence(gobby_core::write_fence::WriteFence::new(
+        "fenceflag0000001",
+        1,
+    ));
+    pool.revoke_fence();
+    let capture = pool.capture_fence();
+    let refused: Result<(), TransactionError> = capture
+        .clone()
+        .scope(pool.transaction(None, async |_| Ok(())))
+        .await;
+    assert!(refused.is_err(), "the revoked pool refuses");
+    capture
+}
+
+/// RED 5163 F15: once a guarded write of the hook was refused, the pass starts no rule tool
+/// call, inline or queued, because a replay runs the whole hook again. FAILS at RED: the port is
+/// called and the queued call is listed.
+#[tokio::test]
+async fn a_refused_hook_starts_no_rule_tool_call() {
+    let port = Arc::new(ScriptedMcp::default());
+    let effects = json!([
+        call("probe", json!({"inject_result": true})),
+        call("quiet", json!({})),
+    ]);
+    let rows = vec![rule(1, "fixture-refused-call", effects)];
+    let outcome = refused_capture()
+        .await
+        .scope(run(rows, Some(Arc::clone(&port))))
+        .await;
+
+    assert!(port.dispatched().is_empty(), "no inline call starts");
+    assert_eq!(
+        outcome.response.metadata.get("mcp_calls"),
+        None,
+        "no call is queued"
+    );
 }

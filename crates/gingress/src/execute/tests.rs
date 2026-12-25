@@ -8,7 +8,7 @@ use std::time::Duration;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use tokio::time::Instant;
 
-use super::{Admission, claim_detached};
+use super::{SessionAdmission as Admission, Taken, claim_detached};
 
 /// Long enough for a spawned release to land; a claim still active after it was stranded.
 const BOUND: Duration = Duration::from_secs(5);
@@ -101,6 +101,57 @@ async fn older_session_waiter_cannot_be_overtaken() {
     ));
 }
 
+/// Every spelling of one session UUID waits in that session's one queue, in arrival order; text
+/// that is not a UUID keys its queue as written.
+#[tokio::test(start_paused = true)]
+async fn an_alias_spelling_waits_in_its_sessions_queue() {
+    const CANONICAL: &str = "4a000000-0000-4000-8000-0000000000ab";
+    const UPPER: &str = "4A000000-0000-4000-8000-0000000000AB";
+    const SIMPLE: &str = "4a0000000000400080000000000000ab";
+    let admission = Arc::new(Admission::default());
+    let deadline = Instant::now() + BOUND;
+    let held = admission
+        .acquire(CANONICAL, BOUND, deadline)
+        .await
+        .expect("the initial slot");
+    let mut context = Context::from_waker(Waker::noop());
+    let mut upper = Box::pin(admission.acquire(UPPER, BOUND, deadline));
+    let mut simple = Box::pin(admission.acquire(SIMPLE, BOUND, deadline));
+    assert!(
+        upper.as_mut().poll(&mut context).is_pending(),
+        "an upper-case spelling waits behind the session's holder"
+    );
+    assert!(
+        simple.as_mut().poll(&mut context).is_pending(),
+        "an unhyphenated spelling waits behind the session's holder"
+    );
+    let mut other = Box::pin(admission.acquire("other", BOUND, deadline));
+    assert!(
+        matches!(other.as_mut().poll(&mut context), Poll::Ready(Some(_))),
+        "another session acquires while the first is occupied"
+    );
+    let _text = admission
+        .acquire("fixture-session", BOUND, deadline)
+        .await
+        .expect("a text session takes its slot");
+    let mut shouted = Box::pin(admission.acquire("FIXTURE-SESSION", BOUND, deadline));
+    assert!(
+        matches!(shouted.as_mut().poll(&mut context), Poll::Ready(Some(_))),
+        "text that is not a UUID keys its own queue as written"
+    );
+
+    drop(held);
+    let Poll::Ready(Some(upper_slot)) = upper.as_mut().poll(&mut context) else {
+        panic!("the released slot goes to the older alias waiter");
+    };
+    assert!(simple.as_mut().poll(&mut context).is_pending());
+    drop(upper_slot);
+    assert!(
+        matches!(simple.as_mut().poll(&mut context), Poll::Ready(Some(_))),
+        "an alias's release frees the session's one slot"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancelled_session_waiter_passes_its_place_to_the_next_waiter() {
     let admission = Arc::new(Admission::default());
@@ -160,4 +211,47 @@ async fn timed_out_session_waiter_leaves_no_reservation() {
         matches!(next.as_mut().poll(&mut context), Poll::Ready(Some(_))),
         "the timed-out waiter must leave its place available"
     );
+}
+
+/// C1 (FAIL at RED 5070a: the stub releases the claim). A claimant-mismatch refusal whose
+/// record could not be written leaves the marker processing under its owner's token: the
+/// request releases nothing, now or when it drops.
+#[test]
+fn an_unwritten_refusal_record_keeps_the_claim_processing() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a current-thread runtime");
+    runtime.block_on(async {
+        let home = tempfile::tempdir().expect("a temporary home");
+        let inbox = home.path().join("hooks/inbox");
+        std::fs::create_dir_all(inbox.join("processed")).expect("the inbox");
+        let ledger = Ledger::new(inbox);
+        let id = "n-1767225600000-fixture-unwritten-refusal";
+        let scope = EpochScope::admit(Some(MACHINE), None, Ok(MACHINE)).expect("a local scope");
+        let Ok(Taken::Owned(mut pending)) = claim_detached(&ledger, id, scope).await else {
+            panic!("the request owns a fresh claim");
+        };
+        let token = pending.lease.as_ref().expect("the claim").token.clone();
+
+        pending
+            .refused_with(Err(std::io::Error::other("the record write failed")))
+            .await;
+        drop(pending);
+
+        // A release spawned by the drop would be a live task until it lands.
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let deadline = Instant::now() + BOUND;
+        while metrics.num_alive_tasks() > 0 {
+            assert!(Instant::now() < deadline, "a spawned task never finished");
+            tokio::task::yield_now().await;
+        }
+        let marker = ledger
+            .marker(id)
+            .await
+            .expect("the marker read")
+            .expect("the claim is still recorded");
+        assert_eq!(marker["status"], "processing", "{marker}");
+        assert_eq!(marker["owner_token"], token.as_str(), "{marker}");
+    });
 }

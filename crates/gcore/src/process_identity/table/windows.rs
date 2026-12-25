@@ -73,6 +73,15 @@ pub(super) fn process_ids() -> Option<Vec<u32>> {
     Some(parents()?.into_iter().map(|(pid, _)| pid).collect())
 }
 
+/// No native seat runs here, so no answer is treated as definite: a start time is
+/// `Running` and anything else is `Unreadable`.
+pub(super) fn process_state(pid: u32) -> super::ProcessState {
+    start_time(pid).map_or(
+        super::ProcessState::Unreadable,
+        super::ProcessState::Running,
+    )
+}
+
 pub(super) fn start_time(pid: u32) -> Option<f64> {
     let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
     let mut created = FILETIME::default();
@@ -156,6 +165,16 @@ fn read_text(
     (ok != 0 && read == size && !units.is_empty()).then_some(units)
 }
 
+/// Native panes run only on unix, so no identity variable is read here.
+pub(super) fn environment_value(_pid: u32, _name: &str) -> Option<Option<String>> {
+    None
+}
+
+/// Windows processes have no process group or controlling terminal.
+pub(super) fn terminal_facts(_pid: u32) -> Option<super::TerminalFacts> {
+    None
+}
+
 pub(super) fn cmdline(pid: u32) -> Option<Vec<String>> {
     let mut line = read_text(pid, |parameters| &parameters.command_line)?;
     line.push(0);
@@ -179,6 +198,15 @@ pub(super) fn cmdline(pid: u32) -> Option<Vec<String>> {
         LocalFree(arguments.cast::<c_void>());
         Some(parsed)
     }
+}
+
+/// No environment is read here, so no identity rests on one.
+pub(super) fn environment_match(
+    _pid: u32,
+    _name: &str,
+    _expected: &str,
+) -> super::EnvironmentMatch {
+    super::EnvironmentMatch::Unreadable
 }
 
 pub(super) fn cwd(pid: u32) -> Option<PathBuf> {

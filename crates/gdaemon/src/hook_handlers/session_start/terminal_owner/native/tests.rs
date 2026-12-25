@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -30,6 +32,16 @@ fn with_binding(
     state: State,
     holder: Option<Uuid>,
     reject_release: bool,
+    test: impl AsyncFnOnce(NativeTerminalStore, StartRow, LocalCliProof) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    with_turns(state, holder, reject_release, Arc::default(), test)
+}
+
+fn with_turns(
+    state: State,
+    holder: Option<Uuid>,
+    reject_release: bool,
+    turns: Arc<RecordingTurns>,
     test: impl AsyncFnOnce(NativeTerminalStore, StartRow, LocalCliProof) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let url = database_url_for_tests()?;
@@ -80,13 +92,7 @@ fn with_binding(
                     acquire_timeout: Duration::from_secs(10),
                 },
             )?;
-            let store = NativeTerminalStore::new(
-                Arc::new(pool),
-                MACHINE,
-                Arc::new(|_| {}),
-                Arc::new(Mutex::new(ComposerLedger::default())),
-                Arc::new(Notify::new()),
-            );
+            let store = NativeTerminalStore::new(Arc::new(pool), MACHINE, Arc::new(|_| {}), turns);
             let row = StartRow {
                 id: SESSION,
                 external_id: "fixture".into(),
@@ -375,6 +381,182 @@ fn unavailable_locked_proof_preserves_matching_binding_and_context() -> anyhow::
     )
 }
 
+/// A live CLI with its own session and controlling terminal, as a pane's shell runs.
+#[cfg(unix)]
+struct PaneCli {
+    child: std::process::Child,
+    _controller: std::os::fd::OwnedFd,
+    host_stamp: f64,
+}
+
+#[cfg(unix)]
+impl PaneCli {
+    fn spawn() -> anyhow::Result<Self> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: the descriptors are output parameters and the optional pointers may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if opened < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: openpty succeeded and both file descriptors are newly owned.
+        let (controller, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let mut command = std::process::Command::new("/bin/sleep");
+        command.arg("120").stdin(std::process::Stdio::from(slave));
+        // SAFETY: the child only sets its session and controlling terminal; neither call
+        // touches the parent's memory or locks.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0
+                    || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        let host_stamp = chrono::Utc::now().timestamp_micros() as f64 / 1_000_000.0;
+        Ok(Self {
+            child,
+            _controller: controller,
+            host_stamp,
+        })
+    }
+
+    fn proof(&self) -> anyhow::Result<LocalCliProof> {
+        let pid = self.child.id();
+        let birth = process_birth_identity(pid)
+            .ok_or_else(|| anyhow::anyhow!("the pane CLI has no process birth"))?;
+        Ok(LocalCliProof { pid, birth })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PaneCli {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn set_status(store: &NativeTerminalStore, status: &str) -> anyhow::Result<()> {
+    store
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET status = $2 WHERE id = $1",
+            &[&SESSION, &status],
+        )
+        .await?;
+    Ok(())
+}
+
+/// `row`, as a start selected it over its expired row.
+fn expired(row: &StartRow) -> StartRow {
+    StartRow {
+        status: Some("expired".into()),
+        ..row.clone()
+    }
+}
+
+/// N3 (RED 5376, PASS guard), valid proof. The ordinary `bind_verified` stays active-only: a CLI
+/// whose pane verifies binds nothing to an expired row it was not told to accept, and writes
+/// nothing. Only the separate entry point for a row the start accepted may bind it (plan
+/// 5376/5377, K3). The active control binds the same pane.
+#[test]
+#[cfg(unix)]
+fn verified_pane_binds_nothing_to_an_unaccepted_expired_row() -> anyhow::Result<()> {
+    with_binding(State::Pending, None, false, async |store, row, _| {
+        let cli = PaneCli::spawn()?;
+        let proof = cli.proof()?;
+        let process = json!({"pgid": proof.pid, "start_time": cli.host_stamp});
+        store
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE terminals SET process = $2 WHERE id = $1",
+                &[&TERMINAL, &process],
+            )
+            .await?;
+        let context = json!({
+            "parent_pid": proof.pid,
+            "parent_create_time": proof.birth.created_at,
+            "gobby_terminal_id": TERMINAL,
+        });
+        set_context(&store, &context).await?;
+        set_status(&store, "expired").await?;
+        let outcome = store
+            .bind_verified(&expired(&row), TERMINAL, &proof)
+            .await
+            .expect("expired row");
+        assert_eq!(outcome, TerminalBindOutcome::NoCandidate);
+        assert_eq!(binding_snapshot(&store).await?, (None, context.clone()));
+
+        set_status(&store, "active").await?;
+        let outcome = store
+            .bind_verified(&row, TERMINAL, &proof)
+            .await
+            .expect("active control");
+        assert_eq!(
+            outcome,
+            TerminalBindOutcome::Bound,
+            "the active control binds"
+        );
+        Ok(())
+    })
+}
+
+/// N3 (RED 5376, PASS guard), refused proof. The pane has exited while this live CLI names it, so
+/// its proof is refused; on an unaccepted expired row the ordinary `bind_verified` neither
+/// releases the pane nor clears the row's stored terminal id. The active control releases and
+/// clears both, as `evaluated_refusal_releases_binding_and_clears_context` pins.
+#[test]
+fn refused_pane_leaves_an_unaccepted_expired_row_unchanged() -> anyhow::Result<()> {
+    with_binding(
+        State::Exited,
+        Some(SESSION),
+        false,
+        async |store, row, proof| {
+            set_status(&store, "expired").await?;
+            let outcome = store
+                .bind_verified(&expired(&row), TERMINAL, &proof)
+                .await
+                .expect("expired row");
+            assert_eq!(outcome, TerminalBindOutcome::NoCandidate);
+            assert_eq!(
+                binding_snapshot(&store).await?,
+                (Some(SESSION), stored_context())
+            );
+
+            set_status(&store, "active").await?;
+            store
+                .bind_verified(&row, TERMINAL, &proof)
+                .await
+                .expect("active control");
+            assert_eq!(
+                binding_snapshot(&store).await?,
+                (None, cleared_context()),
+                "the active control releases the pane"
+            );
+            Ok(())
+        },
+    )
+}
+
 #[test]
 fn host_shell_stamp_allows_post_spawn_delay_but_rejects_pid_reuse() {
     let kernel_birth = 1_700_000_000.237_109;
@@ -522,11 +704,195 @@ fn a_committed_rebind_announces_the_cleared_pane_once() -> anyhow::Result<()> {
             })
             .await?;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            announced.try_recv().is_err(),
-            "only the committed clear is announced, once"
-        );
+        drop(store);
+        let next = tokio::time::timeout(Duration::from_secs(5), announced.recv())
+            .await
+            .expect("the announcement channel closes after dropping the store");
+        assert_eq!(next, None, "only the committed clear is announced, once");
         Ok(())
     })
+}
+
+/// A turn composer that records each clear submit's binding and answers every other op
+/// with success. The corpus replay uses it as an inert composer.
+#[derive(Default)]
+pub(crate) struct RecordingTurns {
+    clear_submits: std::sync::Mutex<Vec<ClearSubmit>>,
+}
+
+/// A recorded binding: session, machine, project, source, external id.
+type ClearSubmit = (Uuid, Uuid, Uuid, String, String);
+
+impl RecordingTurns {
+    fn clear_submits(&self) -> Vec<ClearSubmit> {
+        self.clear_submits.lock().unwrap().clone()
+    }
+}
+
+mod recording_turns {
+    use chrono::{DateTime, Utc};
+    use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
+    use gobby_terminals::composer_ledger::BlockReason;
+    use gobby_workflows::event::{TurnDisposition, WaitKind, WaitResolution};
+
+    use super::{BoxFut, RecordingTurns, TurnComposer};
+    use crate::hook_handlers::composer::provider_recovery::WakeBinding;
+
+    fn done<'a>() -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    impl TurnComposer for RecordingTurns {
+        fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn queued_submitted<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: DateTime<Utc>,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn clear_submit<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+            self.clear_submits.lock().unwrap().push((
+                binding.session,
+                binding.scope.machine_id,
+                binding.scope.project_id,
+                binding.source.to_owned(),
+                binding.external_id.to_owned(),
+            ));
+            done()
+        }
+
+        fn open_wait<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn close_wait<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: WaitResolution,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn hold<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: BlockReason,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn begin<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: TurnEvidence,
+        ) -> BoxFut<'a, anyhow::Result<Option<TurnTransition>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn resume<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: TurnEvidence,
+            _: Option<ResumedTool>,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn end<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: TurnDisposition,
+            _: TurnEvidence,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn enter<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: WaitKind,
+            _: &'a str,
+            _: TurnEvidence,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: &'a str,
+            _: WaitResolution,
+            _: TurnEvidence,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            done()
+        }
+
+        fn generation<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<Option<i64>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+}
+
+/// R12a (#26898, SM9): a clear submit that passes the bound-row recheck reaches the turn
+/// composer exactly once, with the admitted row's binding.
+#[test]
+fn clear_submit_reaches_the_turn_composer_once_after_the_recheck() -> anyhow::Result<()> {
+    let turns = Arc::new(RecordingTurns::default());
+    with_turns(
+        State::Pending,
+        Some(SESSION),
+        false,
+        Arc::clone(&turns),
+        async |store, row, _| {
+            store.record_bound_submit(&row).await.expect("clear submit");
+            Ok(())
+        },
+    )?;
+    assert_eq!(
+        turns.clear_submits(),
+        [(
+            SESSION,
+            MACHINE,
+            PROJECT,
+            "codex".to_owned(),
+            "fixture".to_owned()
+        )]
+    );
+    Ok(())
+}
+
+/// R12a (#26898, SM9): a clear submit that fails the recheck never reaches the turn composer:
+/// no live terminal, a terminal that is no longer bindable, or a row that is not admitted.
+#[test]
+fn clear_submit_skips_the_turn_composer_when_the_recheck_fails() -> anyhow::Result<()> {
+    for (state, holder, admitted) in [
+        (State::Pending, None, true),
+        (State::Exited, Some(SESSION), true),
+        (State::Pending, Some(SESSION), false),
+    ] {
+        let turns = Arc::new(RecordingTurns::default());
+        with_turns(
+            state,
+            holder,
+            false,
+            Arc::clone(&turns),
+            async |store, mut row, _| {
+                if !admitted {
+                    row.external_id = "superseded".into();
+                }
+                store.record_bound_submit(&row).await.expect("clear submit");
+                Ok(())
+            },
+        )?;
+        assert!(
+            turns.clear_submits().is_empty(),
+            "{state:?} {holder:?} admitted={admitted}"
+        );
+    }
+    Ok(())
 }

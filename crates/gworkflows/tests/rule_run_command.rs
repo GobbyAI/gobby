@@ -893,9 +893,12 @@ impl Scripts {
         let scripts = root.path().join("scripts");
         std::fs::create_dir_all(scripts.join("folder")).expect("scripts tree");
         std::fs::write(scripts.join("ok.sh"), "#!/bin/sh\n").expect("script");
-        std::fs::write(root.path().join("outside.sh"), "#!/bin/sh\n").expect("outside file");
-        std::os::unix::fs::symlink(root.path().join("outside.sh"), scripts.join("escape.sh"))
-            .expect("escaping symlink");
+        #[cfg(unix)]
+        {
+            std::fs::write(root.path().join("outside.sh"), "#!/bin/sh\n").expect("outside file");
+            std::os::unix::fs::symlink(root.path().join("outside.sh"), scripts.join("escape.sh"))
+                .expect("escaping symlink");
+        }
         Self(root)
     }
 
@@ -968,6 +971,7 @@ async fn an_unresolvable_skill_script_runs_nothing_and_audits_skill_resolution_e
     let cases = [
         ("missing.sh", Ok(materialized(scripts.dir(), &[]))),
         ("folder", Ok(materialized(scripts.dir(), &[]))),
+        #[cfg(unix)]
         ("escape.sh", Ok(materialized(scripts.dir(), &[]))),
         ("ok.sh", Ok(materialized(scripts.dir().join("absent"), &[]))),
         ("ok.sh", Err(MaterializeFailed)),
@@ -1046,4 +1050,59 @@ async fn a_hanging_skill_materialization_times_out_within_the_effect_budget() {
             ..audit(&rule, RunCommandStatus::SkillResolutionTimeout)
         }]
     );
+}
+
+/// A request's capture after one of its guarded transactions was refused. The pool is never
+/// connected; a revoked pool refuses before its checkout.
+async fn refused_capture() -> gobby_core::postgres_pool::FenceCapture {
+    use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
+    let pool = Pool::build(
+        "postgresql://gobby_test:gobby_test@127.0.0.1:1/gobby_test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-workflows-refused-command".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )
+    .expect("an unconnected pool")
+    .with_fence(gobby_core::write_fence::WriteFence::new(
+        "fenceflag0000002",
+        1,
+    ));
+    pool.revoke_fence();
+    let capture = pool.capture_fence();
+    let refused: Result<(), TransactionError> = capture
+        .clone()
+        .scope(pool.transaction(None, async |_| Ok(())))
+        .await;
+    assert!(refused.is_err(), "the revoked pool refuses");
+    capture
+}
+
+/// RED 5163 F15: once a guarded write of the hook was refused, the pass starts no command: the
+/// fence cannot stop a process, and a replay runs the hook again. FAILS at RED: the runner is
+/// called.
+#[tokio::test]
+async fn a_refused_hook_starts_no_command() {
+    let (host, background) = fresh();
+    let rule = command_rule(1, "refused-check", "stop", json!({}));
+    let event = stop_event();
+
+    refused_capture()
+        .await
+        .scope(evaluate(
+            std::slice::from_ref(&rule),
+            &event,
+            Some(scope(
+                &host,
+                &background,
+                SESSION,
+                Some(PLATFORM_SESSION),
+                None,
+            )),
+        ))
+        .await;
+
+    assert!(host.runner.requests().is_empty(), "no command starts");
+    assert_eq!(host.spawned(), 0, "no background command starts");
 }

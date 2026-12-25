@@ -17,7 +17,131 @@ use gobby_tasks::closure::{
 use gobby_tasks::mcp::{CloseCandidateServices, close_candidate_fragments};
 use sha2::{Digest, Sha256};
 
+use super::commit_links::UNREACHABLE;
+use super::update::armed_update_registry;
 use super::*;
+
+/// Collects this family's log events on the thread it is the default for.
+#[derive(Clone, Default)]
+struct TaskLog(Arc<Mutex<String>>);
+
+impl TaskLog {
+    fn text(&self) -> String {
+        self.0.lock().expect("log").clone()
+    }
+}
+
+impl tracing::Subscriber for TaskLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "gobby.tasks"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                let mut log = self.0.lock().expect("log");
+                log.push_str(&format!("{field}={value:?}\n"));
+            },
+        );
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The pool error names the hub's endpoint, so the log keeps a fixed text only.
+#[test]
+fn an_unreachable_store_is_logged_without_its_error() -> Result<()> {
+    let log = TaskLog::default();
+    let registry = registry(candidate_fragments(pool(UNREACHABLE)?))?;
+    tracing::subscriber::with_default(log.clone(), || -> Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let request = json!({
+                    "task_id": LINK_TASK, "review_id": LINK_TASK,
+                    "expected_closed_commit_sha": "0", "reason": "Synthetic repair of a closed candidate"
+                });
+                let failed =
+                    call_close_tool(&registry, "repair_closed_candidate", LINK_CALLER, request)
+                        .await
+                        .expect_err("the store is unreachable")
+                        .to_string();
+                assert!(
+                    failed.contains("Task storage is temporarily unavailable."),
+                    "{failed}"
+                );
+                Ok(())
+            })
+    })?;
+    assert_eq!(log.text(), "message=task tool storage failed\n");
+    Ok(())
+}
+
+#[test]
+fn a_failed_close_write_is_logged_without_its_error() -> Result<()> {
+    let log = TaskLog::default();
+    tracing::subscriber::with_default(log.clone(), || {
+        with_database_url(async |url, client| {
+            let registry = close_effects_registry(&client, &url).await?;
+            client
+                .batch_execute(
+                    "CREATE FUNCTION fixture_refuse_close() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN RAISE EXCEPTION 'fixture close write refused'; END; $$;
+                     CREATE TRIGGER fixture_refuse_close BEFORE UPDATE ON tasks
+                     FOR EACH ROW EXECUTE FUNCTION fixture_refuse_close();",
+                )
+                .await?;
+            let request = json!({"task_id": LINK_TASK});
+            let refused = call_close_tool(&registry, "close_task", LINK_CALLER, request)
+                .await?
+                .to_string();
+            assert!(
+                refused.contains("Task storage is temporarily unavailable."),
+                "{refused}"
+            );
+            assert_eq!(log.text(), "message=close storage failed\n");
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn failed_close_effects_are_logged_without_their_errors() -> Result<()> {
+    let log = TaskLog::default();
+    tracing::subscriber::with_default(log.clone(), || {
+        with_database_url(async |url, client| {
+            let registry = close_effects_registry(&client, &url).await?;
+            client
+                .batch_execute(
+                    "UPDATE tasks SET category = 'manual';
+                     CREATE FUNCTION fixture_refuse_effect() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN RAISE EXCEPTION 'fixture close effect refused'; END; $$;
+                     CREATE TRIGGER fixture_refuse_effect BEFORE INSERT OR UPDATE ON session_tasks
+                     FOR EACH ROW EXECUTE FUNCTION fixture_refuse_effect();
+                     CREATE TRIGGER fixture_refuse_effect BEFORE INSERT OR UPDATE ON session_variables
+                     FOR EACH ROW EXECUTE FUNCTION fixture_refuse_effect();",
+                )
+                .await?;
+            let request = json!({"task_id": LINK_TASK, "changes_summary": "Verified the setup."});
+            let response = call_close_tool(&registry, "close_task", LINK_CALLER, request).await?;
+            assert_eq!(response["closed"], true, "{response}");
+            let expected: String = [
+                "could not link closing session",
+                "could not queue close memory review",
+                "could not clean finished claim",
+            ]
+            .map(|message| format!("message={message}\ntask={LINK_TASK}\n"))
+            .concat();
+            assert_eq!(log.text(), expected);
+            Ok(())
+        })
+    })
+}
 
 struct FixtureEvaluator;
 
@@ -343,46 +467,93 @@ fn close_cleans_only_the_former_owners_finished_claim() -> Result<()> {
     })
 }
 
+/// A checkout holding `plan`, registered as the active plan of the epic `LINK_TASK`, and the
+/// path of its coverage file.
+async fn epic_plan_checkout(client: &Client, plan: &str) -> Result<(CloseCheckout, PathBuf)> {
+    let checkout = CloseCheckout::create()?;
+    checkout.git(&["commit", "--allow-empty", "-m", "Fixture base"])?;
+    let coverage_dir = checkout
+        .0
+        .join(format!(".gobby/plans/coverage/{LINK_PROJECT}/1"));
+    let coverage = coverage_dir.join("fixture.coverage.yaml");
+    fs::create_dir_all(checkout.0.join(".gobby/plans"))?;
+    fs::write(checkout.0.join(plan), "# Fixture plan\n")?;
+    fs::create_dir_all(coverage_dir)?;
+    fs::write(&coverage, "fixture: true\n")?;
+    client
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[
+                &MACHINE,
+                &LINK_PROJECT,
+                &checkout.0.to_str().expect("fixture path"),
+            ],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE tasks SET task_type = 'epic' WHERE id = $1::text::uuid",
+            &[&LINK_TASK],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO plans (id, project_id, plan_id, plan_path, plan_kind, state, root_task_ref)
+             VALUES (gen_random_uuid(), $1::text::uuid, 'fixture', $2, 'implementation', 'active', '#1')",
+            &[&LINK_PROJECT, &plan],
+        )
+        .await?;
+    Ok((checkout, coverage))
+}
+
+#[test]
+fn failed_plan_archives_are_logged_without_their_errors() -> Result<()> {
+    for (archived, message) in [
+        (false, "could not archive terminal plan"),
+        (true, "could not remove archived plan coverage"),
+    ] {
+        let log = TaskLog::default();
+        tracing::subscriber::with_default(log.clone(), || {
+            with_database_url(async |url, client| {
+                let registry = close_effects_registry(&client, &url).await?;
+                let plan = ".gobby/plans/fixture.md";
+                let (checkout, coverage) = epic_plan_checkout(&client, plan).await?;
+                if archived {
+                    // A directory in the coverage file's place cannot be unlinked.
+                    fs::remove_file(&coverage)?;
+                    fs::create_dir(&coverage)?;
+                } else {
+                    client
+                        .batch_execute(
+                            "CREATE FUNCTION fixture_refuse_archive() RETURNS trigger
+                             LANGUAGE plpgsql AS $$
+                             BEGIN RAISE EXCEPTION 'fixture archive refused'; END; $$;
+                             CREATE TRIGGER fixture_refuse_archive BEFORE UPDATE ON plans
+                             FOR EACH ROW EXECUTE FUNCTION fixture_refuse_archive();",
+                        )
+                        .await?;
+                }
+                let request = json!({"task_id": LINK_TASK});
+                let response =
+                    call_close_tool(&registry, "close_task", LINK_CALLER, request).await?;
+                assert_eq!(response["closed"], true, "{response}");
+                assert_eq!(checkout.0.join(plan).exists(), !archived);
+                assert_eq!(log.text(), format!("message={message}\ntask={LINK_TASK}\n"));
+                Ok(())
+            })
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn terminal_epic_archives_its_plan_once() -> Result<()> {
     with_database_url(async |url, client| {
         let registry = close_effects_registry(&client, &url).await?;
-        let checkout = CloseCheckout::create()?;
-        checkout.git(&["commit", "--allow-empty", "-m", "Fixture base"])?;
         let plan = ".gobby/plans/fixture.md";
         let completed = ".gobby/plans/completed/fixture.md";
-        let coverage_dir = checkout
-            .0
-            .join(format!(".gobby/plans/coverage/{LINK_PROJECT}/1"));
-        let coverage = coverage_dir.join("fixture.coverage.yaml");
-        fs::create_dir_all(checkout.0.join(".gobby/plans"))?;
-        fs::write(checkout.0.join(plan), "# Fixture plan\n")?;
-        fs::create_dir_all(coverage_dir)?;
-        fs::write(&coverage, "fixture: true\n")?;
-        client
-            .execute(
-                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
-                 VALUES ($1::text::uuid, $2::text::uuid, $3)",
-                &[
-                    &MACHINE,
-                    &LINK_PROJECT,
-                    &checkout.0.to_str().expect("fixture path"),
-                ],
-            )
-            .await?;
-        client
-            .execute(
-                "UPDATE tasks SET task_type = 'epic' WHERE id = $1::text::uuid",
-                &[&LINK_TASK],
-            )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO plans (id, project_id, plan_id, plan_path, plan_kind, state, root_task_ref)
-                 VALUES (gen_random_uuid(), $1::text::uuid, 'fixture', $2, 'implementation', 'active', '#1')",
-                &[&LINK_PROJECT, &plan],
-            )
-            .await?;
+        let (checkout, coverage) = epic_plan_checkout(&client, plan).await?;
         let preview = call_close_tool(
             &registry,
             "close_task",
@@ -420,6 +591,166 @@ fn terminal_epic_archives_its_plan_once() -> Result<()> {
             fs::read_to_string(checkout.0.join(completed))?,
             "# Fixture plan\n"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn closing_the_last_child_archives_its_ancestor_epics_plan() -> Result<()> {
+    database_url_for_tests()?;
+    with_database_url(async |url, client| {
+        let registry = close_effects_registry(&client, &url).await?;
+        let (checkout, coverage) = last_child_of_an_epic(&client).await?;
+        let request = json!({"task_id": LINK_OTHER_TASK});
+        let response = call_close_tool(&registry, "close_task", LINK_CALLER, request).await?;
+        assert_eq!(response["closed"], true, "{response}");
+        assert_epic_plan_archived(&client, &coverage).await?;
+        assert!(!checkout.0.join(EPIC_PLAN).exists());
+        assert!(checkout.0.join(COMPLETED_EPIC_PLAN).is_file());
+        Ok(())
+    })
+}
+
+const EPIC_PLAN: &str = ".gobby/plans/fixture.md";
+const COMPLETED_EPIC_PLAN: &str = ".gobby/plans/completed/fixture.md";
+
+/// [`epic_plan_checkout`] with the other task as the epic's only child.
+async fn last_child_of_an_epic(client: &Client) -> Result<(CloseCheckout, PathBuf)> {
+    let fixture = epic_plan_checkout(client, EPIC_PLAN).await?;
+    client
+        .execute(
+            "UPDATE tasks SET parent_task_id = $1::text::uuid WHERE id = $2::text::uuid",
+            &[&LINK_TASK, &LINK_OTHER_TASK],
+        )
+        .await?;
+    Ok(fixture)
+}
+
+/// The epic is closed, its plan row archived under `completed/` and its coverage removed.
+async fn assert_epic_plan_archived(client: &Client, coverage: &Path) -> Result<()> {
+    let row = client
+        .query_one(
+            "SELECT t.closed_at IS NOT NULL, plan.state, plan.plan_path,
+                    plan.archived_at IS NOT NULL
+             FROM tasks t JOIN plans plan ON plan.project_id = t.project_id
+             WHERE t.id = $1::text::uuid AND plan.plan_id = 'fixture'",
+            &[&LINK_TASK],
+        )
+        .await?;
+    assert!(row.get::<_, bool>(0), "the epic stayed open");
+    assert_eq!(row.get::<_, String>(1), "archived");
+    assert_eq!(row.get::<_, String>(2), COMPLETED_EPIC_PLAN);
+    assert!(row.get::<_, bool>(3), "the archive has no time");
+    assert!(!coverage.exists(), "the coverage manifest stayed");
+    Ok(())
+}
+
+/// The epic is closed and its plan row, path and coverage are as they were.
+async fn assert_epic_plan_untouched(client: &Client, coverage: &Path) -> Result<()> {
+    let row = client
+        .query_one(
+            "SELECT t.closed_at IS NOT NULL, plan.state, plan.plan_path,
+                    plan.archived_at IS NULL
+             FROM tasks t JOIN plans plan ON plan.project_id = t.project_id
+             WHERE t.id = $1::text::uuid AND plan.plan_id = 'fixture'",
+            &[&LINK_TASK],
+        )
+        .await?;
+    assert!(row.get::<_, bool>(0), "the epic stayed open");
+    assert_eq!(row.get::<_, String>(1), "active");
+    assert_eq!(row.get::<_, String>(2), EPIC_PLAN);
+    assert!(row.get::<_, bool>(3), "the plan has an archive time");
+    assert!(coverage.is_file(), "the coverage manifest was removed");
+    Ok(())
+}
+
+/// Python leaves the plan of a closed epic as it is when the plan file is missing:
+/// `storage/plans.py:301-303` calls `_relative_plan_path`, which raises at `:396-400` before any
+/// change, and `hooks/event_handlers/_plan.py:26-33` catches it.
+#[test]
+fn a_named_epics_plan_without_its_file_is_left_as_it_is() -> Result<()> {
+    database_url_for_tests()?;
+    with_database_url(async |url, client| {
+        let registry = close_effects_registry(&client, &url).await?;
+        let (checkout, coverage) = epic_plan_checkout(&client, EPIC_PLAN).await?;
+        fs::remove_file(checkout.0.join(EPIC_PLAN))?;
+        let request = json!({"task_id": LINK_TASK});
+        let response = call_close_tool(&registry, "close_task", LINK_CALLER, request).await?;
+        assert_eq!(response["closed"], true, "{response}");
+        assert_epic_plan_untouched(&client, &coverage).await?;
+        assert!(!checkout.0.join(EPIC_PLAN).exists());
+        assert!(!checkout.0.join(COMPLETED_EPIC_PLAN).exists());
+        Ok(())
+    })
+}
+
+/// Here the file was moved to `completed/` before the close; it stays there, unchanged.
+#[test]
+fn an_ancestor_epics_plan_whose_file_was_moved_is_left_as_it_is() -> Result<()> {
+    database_url_for_tests()?;
+    with_database_url(async |url, client| {
+        let registry = close_effects_registry(&client, &url).await?;
+        let (checkout, coverage) = last_child_of_an_epic(&client).await?;
+        let completed = checkout.0.join(COMPLETED_EPIC_PLAN);
+        fs::create_dir_all(checkout.0.join(".gobby/plans/completed"))?;
+        fs::rename(checkout.0.join(EPIC_PLAN), &completed)?;
+        let request = json!({"task_id": LINK_OTHER_TASK});
+        let response = call_close_tool(&registry, "close_task", LINK_CALLER, request).await?;
+        assert_eq!(response["closed"], true, "{response}");
+        assert_epic_plan_untouched(&client, &coverage).await?;
+        assert!(!checkout.0.join(EPIC_PLAN).exists());
+        assert_eq!(fs::read_to_string(completed)?, "# Fixture plan\n");
+        Ok(())
+    })
+}
+
+/// Python archives the plan of each epic the delete or reparent of its last open child closes
+/// (`storage/tasks/_close.py::close_eligible_parent_chain`).
+#[test]
+fn deleting_the_last_child_archives_its_ancestor_epics_plan() -> Result<()> {
+    database_url_for_tests()?;
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        let registry = armed_delete_registry(&client, &url, &Vacated::new(true)).await?;
+        let (checkout, coverage) = last_child_of_an_epic(&client).await?;
+        let answer = registry
+            .call(
+                TASKS,
+                "delete_task",
+                session_context(LINK_OWNER, LINK_PROJECT),
+                json!({"task_id": "#2"}),
+            )
+            .await?;
+        assert_eq!(
+            answer,
+            json!({"ref": "#2", "deleted_task_id": LINK_OTHER_TASK})
+        );
+        assert_epic_plan_archived(&client, &coverage).await?;
+        assert!(!checkout.0.join(EPIC_PLAN).exists());
+        assert!(checkout.0.join(COMPLETED_EPIC_PLAN).is_file());
+        Ok(())
+    })
+}
+
+#[test]
+fn reparenting_the_last_child_archives_its_ancestor_epics_plan() -> Result<()> {
+    database_url_for_tests()?;
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        let registry = armed_update_registry(&client, &url, &Vacated::new(true)).await?;
+        let (checkout, coverage) = last_child_of_an_epic(&client).await?;
+        let answer = registry
+            .call(
+                TASKS,
+                "update_task",
+                session_context(LINK_OWNER, LINK_PROJECT),
+                json!({"task_id": "#2", "parent_task_id": ""}),
+            )
+            .await?;
+        assert_eq!(answer, json!({}));
+        assert_epic_plan_archived(&client, &coverage).await?;
+        assert!(!checkout.0.join(EPIC_PLAN).exists());
+        assert!(checkout.0.join(COMPLETED_EPIC_PLAN).is_file());
         Ok(())
     })
 }
@@ -475,7 +806,7 @@ fn preview_and_stale_close_leave_no_post_close_effects() -> Result<()> {
     })
 }
 
-async fn close_effects_registry(client: &Client, url: &str) -> Result<ToolRegistry> {
+pub(super) async fn close_effects_registry(client: &Client, url: &str) -> Result<ToolRegistry> {
     Ok(registry(candidate_fragments(
         close_effects_pool(client, url).await?,
     ))?)

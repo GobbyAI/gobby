@@ -43,6 +43,11 @@ pub(crate) fn parse_instruction_requirement(
     Ok((identity, path.is_some()))
 }
 
+/// `skill_fetch_directive(identity)`: the directive that loads one skill or reference.
+pub(crate) fn fetch_directive(identity: &str) -> String {
+    single(&Value::Str(identity.into())).unwrap_or_default()
+}
+
 pub(super) fn single_directive(args: &Args) -> Result<Value, HelperError> {
     let [name] = bind(args, &["name"])?;
     single(&name).map(|directive| Value::Str(directive.into()))

@@ -93,6 +93,10 @@ struct Script {
     startup_staged: Option<Value>,
     /// The delivery's own rule pass stages these.
     rule_staged: StagedEffects,
+    grok_rendered_ids: Option<Value>,
+    /// The rule driver runs the pass for no session, clearing the event's binding as the door's
+    /// admission does for a session it does not admit.
+    rule_unbinds: bool,
     /// What the activation leaves as the startup pass's staged effects on a non-prompt event.
     held_startup_staged: Option<Value>,
     /// The post-activation step answers this.
@@ -131,6 +135,8 @@ impl Script {
             activate_deferred: false,
             startup_staged: None,
             rule_staged: StagedEffects::default(),
+            grok_rendered_ids: None,
+            rule_unbinds: false,
             held_startup_staged: None,
             post_activation_response: None,
             activation_error: None,
@@ -431,11 +437,19 @@ impl GrokPendingContext for Script {
     }
     fn process_response<'a>(
         &'a self,
-        _event: &'a mut HookEvent,
-        _response: &'a mut HookResponse,
+        event: &'a mut HookEvent,
+        response: &'a mut HookResponse,
     ) -> BoxFut<'a, Result<(), PendingContextError>> {
-        Box::pin(async {
+        Box::pin(async move {
             self.call(Action::Process);
+            if let Some(ids) = &self.grok_rendered_ids {
+                let effects = response
+                    .metadata
+                    .entry("_gobby_staged_effects")
+                    .or_insert_with(|| json!({}));
+                effects["session_id"] = event.metadata["_platform_session_id"].clone();
+                effects["grok_context_ids"] = ids.clone();
+            }
             Ok(())
         })
     }
@@ -484,6 +498,9 @@ impl RuleDriver for Script {
                     .tool_classes
                     .is_operator_tool(Some("synthetic_other_tool"))
             );
+            if self.rule_unbinds {
+                input.event.metadata.remove("_platform_session_id");
+            }
             if let Some(rule) = &self.recorded_rule {
                 return Ok(rule.evaluate(input).await);
             }
@@ -650,7 +667,7 @@ fn event(kind: HookEventType) -> HookEvent {
 }
 
 fn dispatch(script: &Script, event: &mut HookEvent) -> Result<HookResponse, DispatchError> {
-    let mut manager = HookManager::default();
+    let manager = HookManager::default();
     let mut release = Release;
     ready(manager.dispatch(
         &script.ports(),
@@ -822,7 +839,7 @@ fn first_turn_inventory(
         ..script.ports()
     };
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     let mut delivery = event(HookEventType::BeforeAgent);
     let mut release = Release;
     let response = tokio::runtime::Builder::new_current_thread()
@@ -867,8 +884,10 @@ fn first_turn_inventory_runs_before_the_handler_in_verified_scope() {
     );
 }
 
+/// Python marks the session once the listing is queued, whatever the
+/// inventory returns (workflows/engine/core.py:467-478), so a failed read does not retry.
 #[test]
-fn first_turn_inventory_failure_preserves_decision_and_can_retry() {
+fn first_turn_inventory_failure_preserves_decision_and_marks_listed() {
     for decision in [HookDecision::Allow, HookDecision::Block] {
         let (response, staged) = first_turn_inventory(None, decision);
         assert_eq!(response.decision, decision);
@@ -876,7 +895,14 @@ fn first_turn_inventory_failure_preserves_decision_and_can_retry() {
             assert_eq!(response.reason.as_deref(), Some("fixture rule block"));
         }
         assert!(response.context_contributors().is_empty());
-        assert!(staged == StagedEffects::default());
+        assert_eq!(
+            staged.session_id,
+            Some(json!("2851582c-2f9f-463c-852d-7f8bacb39aea"))
+        );
+        assert_eq!(
+            staged.session_variables,
+            Some(json!({"servers_listed": true}))
+        );
     }
 }
 
@@ -1273,6 +1299,7 @@ impl ProjectReads for Script {
 }
 
 mod corpus;
+mod handler_effects;
 mod replay;
 mod scope;
 
@@ -1491,7 +1518,7 @@ fn unbound_rule_driver_refuses_at_real_dispatch_boundary() {
         rules: &crate::pipeline::rules::UnboundRuleDriver,
         ..script.ports()
     };
-    let mut manager = HookManager::default();
+    let manager = HookManager::default();
     let mut delivery = event(HookEventType::BeforeTool);
     let mut release = Release;
     assert_eq!(
@@ -1610,7 +1637,7 @@ fn startup_delivery(
     routed: bool,
 ) -> (Result<HookResponse, DispatchError>, Option<StagedEffects>) {
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     let mut release = Release;
     let result = ready(manager.dispatch(
         &script.ports(),
@@ -1749,6 +1776,77 @@ fn startup_staged_effects_without_a_receipt_route_refuse() {
     script.finished();
 }
 
+/// Dispatch `delivery` for a caller that prepares its own receipt: a receipt owner is bound
+/// but the delivery names no receipt route. Returns the result, what was handed to the caller,
+/// and the staged effects the bound owner was asked to prepare, if any.
+fn carried_delivery(
+    script: &Script,
+    delivery: &mut HookEvent,
+) -> (
+    Result<HookResponse, DispatchError>,
+    StagedEffects,
+    Option<StagedEffects>,
+) {
+    let receipt = Arc::new(InventoryReceipt::default());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let mut release = Release;
+    let mut carried = StagedEffects::default();
+    let result = ready(manager.dispatch_carrying(
+        &script.ports(),
+        AdmittedDelivery {
+            event: delivery,
+            receipt_delivery_id: None,
+            scope: EpochScope::Local,
+            caller: Some(HookCallerScope::Operator),
+            received_at: OffsetDateTime::UNIX_EPOCH,
+            deadline: script.deadline,
+            admission: &mut release,
+        },
+        &mut carried,
+    ));
+    let staged = receipt.0.lock().unwrap().take();
+    (result, carried, staged)
+}
+
+/// A caller that prepares the delivery's one receipt itself gets the effects the delivery
+/// would have settled under a receipt, startup first and the delivery's own winning, instead
+/// of a refusal. Nothing is prepared here, and `dispatch` still refuses the same input
+/// (`startup_staged_effects_without_a_receipt_route_refuse`).
+#[test]
+fn dispatch_carrying_hands_out_unsettled_startup_effects() {
+    use Action::*;
+    let mut calls = activated_prompt_calls();
+    calls.extend([BlockingWebhook, Handle, Enrich, Process, Broadcast, Webhook]);
+    let mut script = Script::new(calls);
+    script.activate_deferred = true;
+    script.startup_staged = Some(json!({
+        "session_variables": {"started": true, "shared": "startup"},
+        "pending_message_ids": ["startup-message"],
+    }));
+    script.rule_staged = StagedEffects {
+        session_variables: Some(json!({"shared": "delivery"})),
+        ..Default::default()
+    };
+    let mut delivery = event(HookEventType::BeforeAgent);
+    let (result, carried, prepared) = carried_delivery(&script, &mut delivery);
+    assert_eq!(
+        carried.session_variables,
+        Some(json!({"started": true, "shared": "delivery"})),
+        "the merged set is handed out, startup first and the delivery winning: {result:?}"
+    );
+    assert_eq!(
+        carried.pending_message_ids,
+        Some(json!(["startup-message"]))
+    );
+    assert!(prepared.is_none(), "no receipt is prepared here");
+    assert!(
+        result.is_ok(),
+        "a carried delivery is not refused: {result:?}"
+    );
+    assert!(!delivery.metadata.contains_key(STARTUP_STAGED));
+    script.finished();
+}
+
 /// The phases of a deferred activation that answers nothing, through post-activation.
 fn activated_until_post_activation() -> Vec<Action> {
     use Action::*;
@@ -1805,6 +1903,114 @@ fn a_delivery_without_a_handler_keeps_startup_staged_effects_in_the_receipt() {
     assert!(response.metadata.contains_key("_gobby_delivery_receipt"));
     let staged = staged.expect("a handlerless delivery prepares its receipt");
     assert_eq!(staged.session_variables, Some(json!({"started": true})));
+}
+
+fn carrying_grok_response_script() -> Script {
+    use Action::*;
+    let mut script = Script::new([
+        Health,
+        ProjectCached,
+        ProjectActive,
+        ProjectRecover,
+        ProjectLocal,
+        Prepare,
+        DeferredCheck,
+        PostActivation,
+        HandlerExists,
+        Briefing,
+        Reconcile,
+        ToolClasses,
+        Rule,
+        BlockingWebhook,
+        Handle,
+        Enrich,
+        Process,
+        Broadcast,
+        Webhook,
+    ]);
+    script.rule_staged.grok_context_ids = Some(json!(["turn:delivery", "turn:shared"]));
+    script.grok_rendered_ids = Some(json!(["turn:owner", "turn:shared", "turn:owner"]));
+    script
+}
+
+#[test]
+fn carrying_grok_response_appends_owner_context_to_delivery_context() {
+    let script = carrying_grok_response_script();
+    let mut event = event(HookEventType::BeforeTool);
+    event.source = SessionSource::Grok;
+
+    let (result, carried, prepared) = carried_delivery(&script, &mut event);
+
+    let response = result.expect("the Grok response is carried");
+    script.finished();
+    assert_eq!(
+        carried.grok_context_ids,
+        Some(json!(["turn:delivery", "turn:shared", "turn:owner"]))
+    );
+    assert!(!response.metadata.contains_key("_gobby_staged_effects"));
+    assert!(prepared.is_none());
+}
+
+#[test]
+fn carrying_blocked_grok_response_leaves_owner_context_unconsumed() {
+    let mut script = carrying_grok_response_script();
+    script.handler_response = Ok(HookResponse {
+        decision: HookDecision::Block,
+        ..HookResponse::default()
+    });
+    let mut event = event(HookEventType::BeforeTool);
+    event.source = SessionSource::Grok;
+
+    let (result, carried, prepared) = carried_delivery(&script, &mut event);
+
+    let response = result.expect("the blocked Grok response is carried");
+    script.finished();
+    assert_eq!(response.decision, HookDecision::Block);
+    assert_eq!(
+        carried.grok_context_ids,
+        script.rule_staged.grok_context_ids
+    );
+    assert_eq!(
+        response.metadata["_gobby_staged_effects"]["grok_context_ids"],
+        script.grok_rendered_ids.expect("owner context IDs")
+    );
+    assert!(prepared.is_none());
+}
+
+#[test]
+fn carrying_completed_grok_payload_keeps_handler_effects_and_checks_their_owner() {
+    for foreign in [false, true] {
+        let mut script = carrying_grok_response_script();
+        let mut handler = json!({"session_variables": {"handler": true}});
+        if foreign {
+            handler["pending_message_session_id"] = json!(Uuid::nil());
+        }
+        script.handler_response = Ok(HookResponse {
+            metadata: serde_json::Map::from_iter([("_gobby_staged_effects".into(), handler)]),
+            ..HookResponse::default()
+        });
+        let mut event = event(HookEventType::BeforeTool);
+        event.source = SessionSource::Grok;
+
+        let (result, carried, prepared) = carried_delivery(&script, &mut event);
+
+        script.finished();
+        assert!(prepared.is_none());
+        if foreign {
+            assert!(matches!(
+                result,
+                Err(DispatchError::Rule(DriverError::InputUnavailable))
+            ));
+        } else {
+            let response = result.expect("the completed Grok payload is carried");
+            assert_eq!(carried.session_variables, Some(json!({"handler": true})));
+            assert_eq!(
+                carried.grok_context_ids,
+                Some(json!(["turn:delivery", "turn:shared", "turn:owner"]))
+            );
+            assert!(!response.metadata.contains_key("_gobby_staged_effects"));
+        }
+    }
 }
 
 #[test]
@@ -1899,7 +2105,7 @@ fn a_held_replay_carries_its_startup_staged_effects_into_the_delivery_receipt() 
         "pending_message_ids": ["held-message"],
     }));
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     let ports = script.ports();
     let mut release = Release;
     let mut dispatch_one = |kind, receipt_delivery_id| {
@@ -1941,7 +2147,7 @@ fn a_held_replay_carries_its_startup_staged_effects_into_the_delivery_receipt() 
 /// Dispatch one `kind` delivery for the compaction-held session through `manager`, with the
 /// synthetic transcript and `source`, receipt-routed under `receipt_delivery_id`.
 fn settling_dispatch(
-    manager: &mut HookManager,
+    manager: &HookManager,
     script: &Script,
     kind: HookEventType,
     source: &str,
@@ -2005,10 +2211,10 @@ fn a_failed_held_replay_still_carries_its_startup_staged_effects_into_the_delive
         "pending_message_ids": ["held-message"],
     }));
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     assert_eq!(
         settling_dispatch(
-            &mut manager,
+            &manager,
             &script,
             HookEventType::PreCompact,
             "compact",
@@ -2017,7 +2223,7 @@ fn a_failed_held_replay_still_carries_its_startup_staged_effects_into_the_delive
         Ok(HookResponse::default())
     );
     let response = settling_dispatch(
-        &mut manager,
+        &manager,
         &script,
         HookEventType::BeforeAgent,
         "startup",
@@ -2081,10 +2287,10 @@ fn ingress_refused_start_after_a_held_replay() -> Script {
 fn an_ingress_refused_delivery_keeps_carried_startup_staged_effects_in_the_receipt() {
     let script = ingress_refused_start_after_a_held_replay();
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     assert_eq!(
         settling_dispatch(
-            &mut manager,
+            &manager,
             &script,
             HookEventType::PostCompact,
             "compact",
@@ -2093,7 +2299,7 @@ fn an_ingress_refused_delivery_keeps_carried_startup_staged_effects_in_the_recei
         Ok(HookResponse::default())
     );
     let response = settling_dispatch(
-        &mut manager,
+        &manager,
         &script,
         HookEventType::SessionStart,
         "startup",
@@ -2117,10 +2323,10 @@ fn an_ingress_refused_delivery_keeps_carried_startup_staged_effects_in_the_recei
 fn an_ingress_refused_delivery_without_a_receipt_route_refuses_carried_startup_staged_effects() {
     let script = ingress_refused_start_after_a_held_replay();
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     assert_eq!(
         settling_dispatch(
-            &mut manager,
+            &manager,
             &script,
             HookEventType::PostCompact,
             "compact",
@@ -2130,7 +2336,7 @@ fn an_ingress_refused_delivery_without_a_receipt_route_refuses_carried_startup_s
     );
     assert_eq!(
         settling_dispatch(
-            &mut manager,
+            &manager,
             &script,
             HookEventType::SessionStart,
             "startup",
@@ -2184,10 +2390,10 @@ fn a_held_replay_whose_activation_fails_after_staging_still_carries_its_startup_
         },
     ));
     let receipt = Arc::new(InventoryReceipt::default());
-    let mut manager = HookManager::default().with_receipt_preparation(receipt.clone());
+    let manager = HookManager::default().with_receipt_preparation(receipt.clone());
     assert_eq!(
         settling_dispatch(
-            &mut manager,
+            &manager,
             &script,
             HookEventType::PostCompact,
             "compact",
@@ -2196,7 +2402,7 @@ fn a_held_replay_whose_activation_fails_after_staging_still_carries_its_startup_
         Ok(HookResponse::default())
     );
     let response = settling_dispatch(
-        &mut manager,
+        &manager,
         &script,
         HookEventType::BeforeAgent,
         "startup",
@@ -2244,6 +2450,7 @@ fn fixture_binding(external_id: &str) -> SessionBinding {
         project_id: Uuid::from_u128(3),
         source: "codex".into(),
         external_id: external_id.into(),
+        agent_matches: false,
     }
 }
 
@@ -2323,6 +2530,7 @@ fn settled_binding() -> SessionBinding {
         project_id: Uuid::from_u128(3),
         source: "claude".into(),
         external_id: "provider".into(),
+        agent_matches: false,
     }
 }
 

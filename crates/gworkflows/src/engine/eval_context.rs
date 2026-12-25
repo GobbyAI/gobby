@@ -2,6 +2,7 @@
 //! config switches, the session's project, the survey flag and the facts.
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -247,7 +248,14 @@ pub struct RuleConfig {
     pub release_bounds: ReleaseBounds,
     /// How many worktree roots the driver keeps (`workflow.checkout_root_cache_max_entries`).
     pub checkout_root_cache_max_entries: usize,
+    /// Time the hook door keeps free at the end of the hook's budget so a required rule call
+    /// that runs out of time still blocks (`hooks.blocking_call_reserve`). Python declares
+    /// the key (hooks.py:83) and never reads it.
+    pub blocking_call_reserve: Duration,
 }
+
+/// `hooks.blocking_call_reserve`'s default: chosen, not measured.
+pub const DEFAULT_BLOCKING_CALL_RESERVE: Duration = Duration::from_secs(2);
 
 impl Default for RuleConfig {
     fn default() -> Self {
@@ -257,6 +265,7 @@ impl Default for RuleConfig {
             survey: SurveyScope::default(),
             release_bounds: ReleaseBounds::default(),
             checkout_root_cache_max_entries: 1024,
+            blocking_call_reserve: DEFAULT_BLOCKING_CALL_RESERVE,
         }
     }
 }
@@ -290,8 +299,31 @@ impl RuleConfig {
                 .map_or(defaults.checkout_root_cache_max_entries, |entries| {
                     usize::try_from(entries).unwrap_or(usize::MAX)
                 }),
+            blocking_call_reserve: blocking_call_reserve(values),
         }
     }
+}
+
+/// The reserve in seconds. Config validation refuses a negative or non-number value at write
+/// (the candidate schema's `ge=0`); one that reaches here anyway keeps the default and is
+/// logged, so the reserve is never negative and never a panic. A valid reserve too large for a
+/// `Duration` saturates, so it leaves no time and no effect starts: it fails closed.
+fn blocking_call_reserve(values: &Map<String, Value>) -> Duration {
+    const KEY: &str = "hooks.blocking_call_reserve";
+    let Some(value) = values.get(KEY) else {
+        return DEFAULT_BLOCKING_CALL_RESERVE;
+    };
+    let read = value
+        .as_f64()
+        .ok_or_else(|| "not a number".to_string())
+        .and_then(|seconds| match Duration::try_from_secs_f64(seconds) {
+            Err(_) if seconds > 0.0 => Ok(Duration::MAX),
+            read => read.map_err(|e| e.to_string()),
+        });
+    read.unwrap_or_else(|reason| {
+        tracing::warn!("{KEY} {value} is refused ({reason}); the 2 s default stands");
+        DEFAULT_BLOCKING_CALL_RESERVE
+    })
 }
 
 /// The lock and statement timeouts of one clean-ledger release transaction, in milliseconds.
@@ -388,8 +420,10 @@ pub(super) fn facts(context: &LifecycleContext<'_>) -> Map<String, Value> {
             facts.insert(name.into(), json!(""));
         }
     }
-    // hooks.py:75-77 and :745-811.
-    if !matches!(event, HookEventType::AfterAgent | HookEventType::Stop) {
+    // hooks.py:75-77 and :745-811: a turn end with a session leaves these to its analyzers.
+    if !matches!(event, HookEventType::AfterAgent | HookEventType::Stop)
+        || context.session_id.is_none()
+    {
         for (name, value) in [
             ("found_work_shirk", json!(false)),
             ("found_work_shirk_confirmed", json!(false)),

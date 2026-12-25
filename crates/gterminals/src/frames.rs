@@ -349,6 +349,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FrameClient<S> {
         Self { stream }
     }
 
+    #[cfg(unix)]
     pub(crate) fn into_inner(self) -> S {
         self.stream
     }

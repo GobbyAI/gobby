@@ -26,7 +26,7 @@ pub enum ChatMode {
 }
 
 impl ChatMode {
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "normal" | "accept_edits" => Some(Self::Normal),
             "bypass" => Some(Self::Bypass),

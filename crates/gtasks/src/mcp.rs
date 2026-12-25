@@ -11,6 +11,7 @@
 
 mod claim_transfer;
 mod closure;
+mod commit_links;
 mod create;
 mod delegate;
 mod delete;
@@ -18,9 +19,11 @@ mod descriptors;
 mod evidence;
 mod isoformat;
 mod labels;
+mod landing;
 mod listing;
 mod observed_files;
 mod ops;
+mod ops_plan;
 mod ops_reindex;
 mod ops_write;
 mod scope;
@@ -36,12 +39,13 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use gobby_core::daemon_git::DaemonGit;
-use gobby_core::family::FramePublisher;
+use gobby_core::family::{ConfigEpoch, FramePublisher};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::closure::ClosureEvaluator;
@@ -219,6 +223,10 @@ pub fn backup_candidate_fragment(pool: Arc<Pool>) -> Fragment {
 /// refuse as an unresolved checkout. It also reads the edits a session made before `claim_task`;
 /// without one, a session that has any is refused. `activity` marks the calling session active
 /// before `claim_task` claims; without one, no session can be, and the claim is refused.
+///
+/// The fragments follow Python's listing: `reopen_task` first in the lifecycle slot, so a caller
+/// contributes it before the lifecycle's `delete_task`, then the claim tools, and
+/// `link_task_to_session` at the head of the session slot.
 pub fn claim_candidate_fragments(
     pool: Arc<Pool>,
     current_machine: Uuid,
@@ -226,16 +234,30 @@ pub fn claim_candidate_fragments(
     probe: Option<Arc<dyn CheckoutProbe>>,
     activity: Option<Arc<dyn SessionActivity>>,
 ) -> Vec<Fragment> {
-    vec![Fragment {
-        slot: Slot::TasksLifecycle,
+    let part = |slot, part| Fragment {
+        slot,
         family: Box::new(ClaimCandidate {
-            pool,
+            pool: Arc::clone(&pool),
             current_machine,
-            publisher,
-            probe,
-            activity,
+            publisher: publisher.clone(),
+            probe: probe.clone(),
+            activity: activity.clone(),
+            part,
         }),
-    }]
+    };
+    vec![
+        part(Slot::TasksLifecycle, ClaimPart::Reopen),
+        part(Slot::TasksLifecycle, ClaimPart::Claims),
+        part(Slot::TasksSession, ClaimPart::Link),
+    ]
+}
+
+/// The claim candidate's tools one fragment serves.
+#[derive(Clone, Copy)]
+enum ClaimPart {
+    Reopen,
+    Claims,
+    Link,
 }
 
 struct ClaimCandidate {
@@ -244,21 +266,23 @@ struct ClaimCandidate {
     publisher: Option<Arc<dyn FramePublisher>>,
     probe: Option<Arc<dyn CheckoutProbe>>,
     activity: Option<Arc<dyn SessionActivity>>,
+    part: ClaimPart,
 }
 
 impl ToolFamily for ClaimCandidate {
     fn server(&self) -> ToolServer {
-        ToolServer::new(
-            TASKS_SERVER,
-            TASKS_DESCRIPTION,
-            write::claim_candidate(
+        let tools = match self.part {
+            ClaimPart::Reopen => write::reopen_candidate(&self.pool, self.current_machine),
+            ClaimPart::Claims => write::claim_candidate(
                 &self.pool,
                 self.current_machine,
                 self.publisher.clone(),
                 self.probe.clone(),
                 self.activity.clone(),
             ),
-        )
+            ClaimPart::Link => write::link_candidate(&self.pool, self.current_machine),
+        };
+        ToolServer::new(TASKS_SERVER, TASKS_DESCRIPTION, tools)
     }
 }
 
@@ -336,15 +360,16 @@ impl ToolFamily for UpdateCandidate {
 }
 
 /// The dormant create candidate, separate from the production registry until activation, where
-/// its `create_task` replaces the waiting one of [`write_fragments`]. `show_result_on_create` is
-/// the admitted `gobby-tasks.show_result_on_create`: the whole task answers instead of its ids.
-/// `activity` marks the calling session active before `claim=true` claims; without one, no
-/// session can be, and the task is created unclaimed. `probe` reads the edits the session
-/// made before such a claim.
+/// its `create_task` replaces the waiting one of [`write_fragments`]. `config` is the process's
+/// configuration epoch: each call reads the live `gobby-tasks.show_result_on_create` from the
+/// current epoch, as Python reads each operation's (`_context.py:99-107`), and when it is true
+/// the whole task answers instead of its ids. `activity` marks the calling session active before
+/// `claim=true` claims; without one, no session can be, and the task is created unclaimed.
+/// `probe` reads the edits the session made before such a claim.
 pub fn create_candidate_fragment(
     pool: Arc<Pool>,
     current_machine: Uuid,
-    show_result_on_create: bool,
+    config: watch::Receiver<ConfigEpoch>,
     activity: Option<Arc<dyn SessionActivity>>,
     probe: Option<Arc<dyn CheckoutProbe>>,
 ) -> Fragment {
@@ -353,7 +378,7 @@ pub fn create_candidate_fragment(
         family: Box::new(CreateCandidate {
             pool,
             current_machine,
-            show_result_on_create,
+            config,
             activity,
             probe,
         }),
@@ -363,7 +388,7 @@ pub fn create_candidate_fragment(
 struct CreateCandidate {
     pool: Arc<Pool>,
     current_machine: Uuid,
-    show_result_on_create: bool,
+    config: watch::Receiver<ConfigEpoch>,
     activity: Option<Arc<dyn SessionActivity>>,
     probe: Option<Arc<dyn CheckoutProbe>>,
 }
@@ -376,7 +401,7 @@ impl ToolFamily for CreateCandidate {
             create::tools(
                 &self.pool,
                 self.current_machine,
-                self.show_result_on_create,
+                self.config.clone(),
                 self.activity.clone(),
                 self.probe.clone(),
             ),
@@ -413,6 +438,13 @@ pub fn observed_files_candidate_fragments(
     vec![observed_files::fragment(pool, git, current_machine)]
 }
 
+/// The dormant commit-link candidate, separate from the production registry until activation.
+/// It shares its slot with `get_task_diff`, so compose it before [`read_fragments`] to list the
+/// commit tools in Python's order.
+pub fn commit_link_candidate_fragments(pool: Arc<Pool>, current_machine: String) -> Vec<Fragment> {
+    commit_links::fragments(pool, current_machine)
+}
+
 /// The dormant annotation-write candidate on `gobby-tasks-ops`, separate from the production
 /// registry until activation.
 pub fn annotation_candidate_fragments(pool: Arc<Pool>, current_machine: Uuid) -> Vec<Fragment> {
@@ -431,6 +463,33 @@ pub fn reindex_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
             build: ops_reindex::tools,
         }),
     }]
+}
+
+/// Opens a synchronous hub connection for the code-index reads of plan validation, which run on
+/// a blocking thread. The daemon supplies it at activation, so no database address reaches this
+/// crate.
+pub type HubConnector = Arc<dyn Fn() -> Result<postgres::Client, postgres::Error> + Send + Sync>;
+
+/// The dormant `validate_plan_file` candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation. `current_machine` is this daemon's machine: the checkout and the
+/// code index are read for it.
+pub fn plan_file_candidate_fragments(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    connect: HubConnector,
+    config: watch::Receiver<ConfigEpoch>,
+) -> Vec<Fragment> {
+    vec![ops_plan::fragment(pool, current_machine, connect, config)]
+}
+
+/// The dormant `set_landing_freeze` candidate on `gobby-tasks-ops`, separate from the production
+/// registry until activation.
+pub fn landing_freeze_candidate_fragments(
+    pool: Arc<Pool>,
+    git: Arc<DaemonGit>,
+    current_machine: String,
+) -> Vec<Fragment> {
+    vec![landing::fragment(pool, git, current_machine)]
 }
 
 /// Dormant close and evidence writes for explicit candidate composition.

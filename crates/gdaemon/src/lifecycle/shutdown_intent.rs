@@ -58,6 +58,7 @@ impl IntentMarker {
     }
 
     /// Sets a test's hold on the read after each exit; None keeps the read unheld.
+    #[cfg(unix)]
     pub(crate) fn with_hold(mut self, hold: Option<ExitReadHold>) -> Self {
         self.hold = hold;
         self
@@ -70,6 +71,7 @@ impl IntentMarker {
     }
 
     /// What `before_spawn` read, for the clear once this spawn's listener is bound.
+    #[cfg(unix)]
     pub(crate) fn at_spawn(&self, slot: Arc<MarkerSlot>) -> SpawnMarker {
         SpawnMarker {
             path: self.path.clone(),
@@ -80,12 +82,14 @@ impl IntentMarker {
 }
 
 /// The active marker as one spawn found it.
+#[cfg(unix)]
 pub(crate) struct SpawnMarker {
     path: PathBuf,
     bytes: Option<Vec<u8>>,
     slot: Arc<MarkerSlot>,
 }
 
+#[cfg(unix)]
 impl SpawnMarker {
     /// Removes the active marker once the spawn's listener is bound, as Python's own listen
     /// does, but only while it still holds the bytes it had before the spawn: a marker written
@@ -312,14 +316,14 @@ impl MarkerSlot {
     }
 
     /// Holds the publish lock, as a writer inside its renames does, until the guard drops.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn hold(&self) -> std::sync::MutexGuard<'_, SlotState> {
         self.lock()
     }
 
     /// Holds the lock as `stop_id`'s writer inside its renames does, past its revocation
     /// check, until the returned guards drop.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn hold_publishing(
         &self,
         stop_id: u64,
@@ -329,7 +333,7 @@ impl MarkerSlot {
     }
 
     /// Whether `stop_id`'s close has revoked its writer.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn revoked(&self, stop_id: u64) -> bool {
         self.revoked.load(SeqCst) == stop_id
     }
@@ -370,8 +374,14 @@ pub fn close_slot(slot: &MarkerSlot, stop_id: u64) -> bool {
 const ACTIVE_MARKER: &str = "shutdown_intent_active.json";
 const SOURCE_MARKER: &str = "shutdown_source.json";
 
+#[cfg(windows)]
+fn flush_windows_marker(file: &std::fs::File) -> io::Result<()> {
+    file.sync_all()
+}
+
 /// One staged `.<name>.<uuid>.tmp` sibling. Dropped, it removes the temp; after its rename the
-/// removal finds nothing.
+/// removal finds nothing. Its bytes are flushed with plain fsync, as Python's `os.fsync` does
+/// (src/gobby/shutdown_intent.py:177), not with a full drive-cache flush.
 struct Staged(PathBuf);
 
 impl Staged {
@@ -387,7 +397,10 @@ impl Staged {
         #[cfg(unix)]
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        #[cfg(unix)]
+        rustix::fs::fsync(&file)?;
+        #[cfg(windows)]
+        flush_windows_marker(&file)?;
         Ok(staged)
     }
 }
@@ -469,8 +482,45 @@ pub fn publish_intent(
     }
     drop(staged);
     #[cfg(unix)]
-    std::fs::File::open(home)?.sync_all()?;
+    sync_home(home)?;
     Ok(Published::Renamed)
+}
+
+/// Flushes the home after both renames with plain fsync, as Python's `_fsync_parent_directory`
+/// does (src/gobby/shutdown_intent.py:194-218). An errno it counts as unsupported, from the open
+/// or from the flush, skips the flush: both markers are already in place.
+#[cfg(unix)]
+fn sync_home(home: &Path) -> io::Result<()> {
+    let tolerate = |error: io::Error| {
+        if dir_sync_unsupported(&error) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    };
+    let dir = match std::fs::File::open(home) {
+        Ok(dir) => dir,
+        Err(error) => return tolerate(error),
+    };
+    rustix::fs::fsync(&dir)
+        .map_err(io::Error::from)
+        .or_else(tolerate)
+}
+
+/// Python's `unsupported_errors` for a directory flush (src/gobby/shutdown_intent.py:198-204):
+/// EACCES, EBADF, EINVAL, ENOTSUP and EPERM. Only the home's flush reads it.
+#[cfg(unix)]
+fn dir_sync_unsupported(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    [
+        Errno::ACCESS,
+        Errno::BADF,
+        Errno::INVAL,
+        Errno::NOTSUP,
+        Errno::PERM,
+    ]
+    .iter()
+    .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
 }
 
 #[cfg(test)]

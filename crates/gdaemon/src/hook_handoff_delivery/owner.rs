@@ -13,12 +13,13 @@ use gobby_sessions::{
         settle_confirmed_compact,
     },
     tail_cursor::TailCursor,
+    transcript_service::HubTranscripts,
 };
 use tokio::{sync::watch, time::sleep};
 use uuid::Uuid;
 
 use super::{
-    Owner,
+    Owner, agy,
     boundary::{BoundaryBinding, BoundaryRegistry},
     command::{CompactComposer, Submission, command_for_source, submit_compact_command},
     watch::{
@@ -36,9 +37,12 @@ pub struct StagedDelivery<C, B, N> {
     pub site: ClaimSite,
     pub composer: C,
     pub observe_boundary: B,
+    pub agy_observer: Option<agy::Observer>,
     pub codex_readiness: Option<CodexReadiness>,
     pub continuation_owner: Arc<ContinuationOwner>,
     pub continuation_target: N,
+    /// The hub's transcripts, where a rollout can confirm the compact.
+    pub transcripts: Option<HubTranscripts>,
 }
 
 pub struct ContinuationTarget {
@@ -56,6 +60,7 @@ impl Owner {
         &self,
         pool: &Arc<Pool>,
         machine_id: Uuid,
+        transcripts: Option<&HubTranscripts>,
         mut resolve: impl FnMut(Uuid, String) -> Resolved,
     ) -> Result<(), DomainError>
     where
@@ -84,7 +89,8 @@ impl Owner {
                     session_id,
                     attempt_id,
                 } => {
-                    self.schedule_expiry(pool.clone(), session_id, attempt_id)
+                    let transcripts = transcripts.cloned();
+                    self.schedule_expiry(pool.clone(), session_id, attempt_id, transcripts)
                         .await;
                 }
             }
@@ -147,9 +153,11 @@ impl Owner {
         pool: Arc<Pool>,
         session_id: Uuid,
         attempt_id: String,
+        transcripts: Option<HubTranscripts>,
     ) -> bool {
         self.enqueue(move |mut shutdown| async move {
-            expire_retry_gate(&pool, session_id, &attempt_id, &mut shutdown).await
+            let transcripts = transcripts.as_ref();
+            expire_retry_gate(&pool, session_id, &attempt_id, transcripts, &mut shutdown).await
         })
         .await
     }
@@ -220,11 +228,17 @@ where
         site,
         composer,
         observe_boundary,
+        agy_observer,
         codex_readiness,
         continuation_owner,
         continuation_target,
+        transcripts,
     } = delivery;
     let is_codex = binding.source == "codex";
+    let is_agy = binding.source == "agy";
+    if is_agy && (!agy::is_bound(&binding) || agy_observer.is_none()) {
+        return Ok(());
+    }
     let Some(command) = command_for_source(&binding.source) else {
         return Ok(());
     };
@@ -235,7 +249,9 @@ where
     };
     let claim = Arc::new(claim);
     let recovered = match claim.reclaimed_dispatch_started_at {
-        Some(started) => inspect_reclaimed_compact(&pool, &claim, started).await?,
+        Some(started) => {
+            inspect_reclaimed_compact(&pool, &claim, started, transcripts.as_ref()).await?
+        }
         None => RecoveredCompact::Undispatched,
     };
     let continuation = match recovered {
@@ -249,10 +265,10 @@ where
             if claim.reclaimed_dispatch_started_at.is_some_and(|started| {
                 reclaim_dispatch(started, Utc::now(), false, confirm_only) == Reclaim::Expired
             }) {
-                settle_failure(&pool, &claim, true, &mut shutdown).await?;
+                settle_failure(&pool, &claim, true, transcripts.as_ref(), &mut shutdown).await?;
                 return Ok(());
             }
-            let Some(mut receipt) = boundary.register(binding, claim.clone()).await else {
+            let Some(mut receipt) = boundary.register(binding.clone(), claim.clone()).await else {
                 fail_staged_compact(
                     &pool,
                     &claim,
@@ -269,24 +285,47 @@ where
                 submit(&pool, &boundary, &claim, command, composer, &mut shutdown).await
             };
             let mut continuation = None;
+            let mut rejected = None;
             let observation = async {
-                if !AssertUnwindSafe(observe_boundary)
-                    .catch_unwind()
-                    .await
-                    .unwrap_or(false)
-                {
-                    std::future::pending::<()>().await;
+                let outcome = AssertUnwindSafe(async {
+                    if is_agy {
+                        if let Some(observer) = agy_observer {
+                            return observer.observe(&binding, &attempt_id).await;
+                        }
+                    } else if observe_boundary.await {
+                        return agy::Outcome::Boundary;
+                    }
+                    agy::Outcome::MissingBoundary
+                })
+                .catch_unwind()
+                .await
+                .unwrap_or(agy::Outcome::MissingBoundary);
+                if outcome == agy::Outcome::MissingBoundary {
+                    std::future::pending().await
+                } else {
+                    outcome
                 }
             };
             if submission != Submission::Refused {
                 tokio::select! {
                     result = &mut receipt => continuation = result.ok(),
-                    () = observation => {
-                        if let Err(error) = boundary.confirm_observed(&claim, |claim, continuation| {
-                            let pool = &pool;
-                            async move { receipt_staged_compact(pool, &claim, continuation).await }
-                        }).await {
-                            tracing::warn!(%error, "observed compact receipt could not be committed");
+                    outcome = observation => {
+                        match outcome {
+                            agy::Outcome::Boundary => {
+                                if let Err(error) = boundary.confirm_observed(&claim, |claim, continuation| {
+                                    let pool = &pool;
+                                    async move { receipt_staged_compact(pool, &claim, continuation).await }
+                                }).await {
+                                    tracing::warn!(%error, "observed compact receipt could not be committed");
+                                }
+                            }
+                            agy::Outcome::EmptyConversation => rejected = Some((
+                                "compact_empty_conversation", "AGY had no conversation to compact",
+                            )),
+                            agy::Outcome::Cancelled => rejected = Some((
+                                "compact_cancelled", "AGY cancelled the compact command",
+                            )),
+                            agy::Outcome::MissingBoundary => {},
                         }
                     },
                     () = async { drop(shutdown.wait_for(|stopped| *stopped).await) } => {},
@@ -294,12 +333,17 @@ where
                 }
             }
             boundary.unregister(&claim).await;
+            if let Some((code, reason)) = rejected {
+                fail_staged_compact(&pool, &claim, code, reason).await?;
+                return Ok(());
+            }
             let continuation = continuation.or_else(|| receipt.try_recv().ok());
             if continuation.is_none() {
                 settle_failure(
                     &pool,
                     &claim,
                     submission != Submission::Refused,
+                    transcripts.as_ref(),
                     &mut shutdown,
                 )
                 .await?;
@@ -327,6 +371,11 @@ where
         }
         if let Some(ContinuationTarget { target, proof }) = continuation_target(session_id).await
             && target.session_id == session_id
+            && (!is_agy
+                || (target.source.as_str() == "agy"
+                    && target.external_id == binding.external_id
+                    && target.scope.machine_id == binding.machine_id
+                    && Some(target.scope.project_id) == binding.project_id))
             && let Err(error) = continuation_owner
                 .schedule_for_attempt(&target, proof.as_deref(), Utc::now(), &attempt_id)
                 .await
@@ -379,6 +428,7 @@ async fn settle_failure(
     pool: &Pool,
     claim: &DeliveryClaim,
     unconfirmed: bool,
+    transcripts: Option<&HubTranscripts>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), DomainError> {
     let (code, reason) = if unconfirmed {
@@ -390,7 +440,8 @@ async fn settle_failure(
         ("dispatch_failed", "compact command was not dispatched")
     };
     if fail_staged_compact(pool, claim, code, reason).await? && unconfirmed {
-        expire_retry_gate(pool, claim.session_id, &claim.attempt_id, shutdown).await?;
+        let (session_id, attempt_id) = (claim.session_id, &claim.attempt_id);
+        expire_retry_gate(pool, session_id, attempt_id, transcripts, shutdown).await?;
     }
     Ok(())
 }
@@ -399,10 +450,11 @@ async fn expire_retry_gate(
     pool: &Pool,
     session_id: Uuid,
     attempt_id: &str,
+    transcripts: Option<&HubTranscripts>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), DomainError> {
     while let CompactExpiry::DueAt(deadline) =
-        expire_unconfirmed_compact(pool, session_id, attempt_id, Utc::now()).await?
+        expire_unconfirmed_compact(pool, session_id, attempt_id, Utc::now(), transcripts).await?
     {
         let delay = (deadline - Utc::now()).to_std().unwrap_or_default();
         tokio::select! {

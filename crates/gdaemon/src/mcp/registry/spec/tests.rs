@@ -112,7 +112,7 @@ async fn set_secret(
     secrets
         .set_in(name, value, "mcp_server", None, project)
         .await
-        .map_err(|error| anyhow::anyhow!("store fixture secret: {error}"))
+        .map_err(|error| anyhow::anyhow!("store the row's secret: {error}"))
 }
 
 #[tokio::test]

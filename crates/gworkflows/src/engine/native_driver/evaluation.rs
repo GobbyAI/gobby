@@ -9,11 +9,13 @@ use crate::engine::driver::{DriverOutcome, RuleAuditRecord, RuleResult};
 use crate::event::HookEvent;
 
 use super::path_host::DeliveryPaths;
+use super::rule_helpers::DeliveryHelpers;
 use super::{
     CompiledRuleSource, DriverError, DriverStore, HelperError, HelperQueries, LoopScope, PassInput,
-    PassMode, PassOutcome, PassProject, RuleHelpers, RuleTriggerEvent, Runner, Selection,
-    normalize_tool_fields, pass_error, tool_identity,
+    PassMode, PassOutcome, PassProject, RuleTriggerEvent, Runner, Selection, TaskQueries,
+    pass_error, tool_identity,
 };
+use crate::normalize::normalize_tool_fields;
 
 impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
     pub(super) async fn run_pass(
@@ -74,14 +76,17 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
             triggers,
             event_type: self.hook_type,
             project_id,
-            project_path: None,
+            project_path: self.project_path.as_deref(),
             data: &data,
             metadata: self.metadata,
             variables,
             is_spawned_agent: self.is_spawned_agent,
             agent: agent.as_ref(),
             tool_classes: self.classes,
-            host: &RuleHelpers,
+            host: &DeliveryHelpers {
+                inline_mcp: self.inline_mcp.as_deref(),
+                commands: self.commands.as_ref(),
+            },
             path_host,
             can_rewrite_input,
         };
@@ -99,7 +104,11 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
                         .session_queries
                         .as_deref_mut()
                         .map(|queries| queries as &mut (dyn HelperQueries + Send)),
-                    task_queries: None,
+                    task_queries: self
+                        .task_queries
+                        .as_deref_mut()
+                        .map(|queries| queries as &mut (dyn TaskQueries + Send)),
+                    source: Some(self.session_source),
                 },
                 Some(&mut self.observations),
             )

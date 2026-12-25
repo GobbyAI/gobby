@@ -191,7 +191,8 @@ pub fn match_with_search(request: &Value, search: PatternSearch) -> Result<Value
 fn incompatible_code(error: PatternIncompatible) -> &'static str {
     match error.reason {
         IncompatibleReason::CaseInsensitiveBackreference => "case_insensitive_backreference",
-        IncompatibleReason::Engines { .. } => "incompatible",
+        // Probes compile unbounded, so no budget refuses them.
+        IncompatibleReason::Engines { .. } | IncompatibleReason::OverBudget => "incompatible",
     }
 }
 

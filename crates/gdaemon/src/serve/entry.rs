@@ -6,15 +6,24 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use super::ServeExit;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::run_adopting;
 use crate::lifecycle::pid_file::InheritedClaimInput;
 #[cfg(unix)]
-use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
-#[cfg(unix)]
+use crate::lifecycle::worker_handshake::RUNNER_DEFAULT;
+#[cfg(any(unix, windows))]
+use crate::lifecycle::worker_handshake::RunnerMode;
+#[cfg(any(unix, windows))]
 use crate::mcp::surface::GatewayMount;
+#[cfg(any(unix, windows))]
+use crate::startup::StartForm;
 #[cfg(unix)]
-use crate::startup::{StartForm, readiness::ReadinessProbes};
+use crate::startup::readiness::ReadinessProbes;
+
+/// The tools production serve compiles Native: none. A Native memory write needs the hook
+/// door's rule pass as the gateway's policy, so the hooks family resolves Native first.
+#[cfg(any(unix, windows))]
+const PRODUCTION_NATIVE_TOOLS: &[crate::mcp::routing::ToolKey] = &[];
 
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
 /// `inherited` is the handoff tuple `main` captured, adopted before any startup effect.
@@ -24,7 +33,7 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
         crate::startup::START_FORM,
         RUNNER_DEFAULT,
         GatewayMount::default(),
-        &[],
+        PRODUCTION_NATIVE_TOOLS,
         crate::startup::readiness::ProductionProbes::new,
         inherited,
         None,
@@ -68,7 +77,15 @@ where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
 {
-    run_adopting(form, runner, mount, &[], probes, None, None)
+    run_adopting(
+        form,
+        runner,
+        mount,
+        PRODUCTION_NATIVE_TOOLS,
+        probes,
+        None,
+        None,
+    )
 }
 
 /// Runs the isolated no-worker example with its embedded publisher selected.
@@ -92,7 +109,7 @@ where
 /// Ends the process as Python's runner ends a failed start, with `Fatal error: {message}` on
 /// stderr and exit 1 (runner_lifecycle.py:342-348), when readiness ended it. Every other error
 /// returns to the caller.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn exit_on_readiness_failure(result: &Result<ServeExit>) {
     if let Err(error) = result
         && let Some(failure) = error.downcast_ref::<crate::startup::readiness::ReadinessFailure>()
@@ -102,12 +119,90 @@ pub(super) fn exit_on_readiness_failure(result: &Result<ServeExit>) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
     if inherited.is_some() {
         return Err(crate::lifecycle::pid_file::InheritedClaimError::UnsupportedPlatform.into());
     }
-    anyhow::bail!(
-        "gdaemon serve is unsupported on Windows; launch the Python daemon with gobby start"
+    run_adopting(
+        StartForm::NoWorker,
+        RunnerMode::Rust,
+        GatewayMount::default(),
+        PRODUCTION_NATIVE_TOOLS,
+        crate::startup::readiness::ProductionProbes::new,
+        None,
+        None,
     )
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
+    if inherited.is_some() {
+        return Err(crate::lifecycle::pid_file::InheritedClaimError::UnsupportedPlatform.into());
+    }
+    anyhow::bail!("gdaemon serve is unsupported on this platform")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_ingress::family::HOOKS_FAMILY;
+
+    use super::PRODUCTION_NATIVE_TOOLS;
+    use crate::front_door::registry::{FAMILIES, activation_plan};
+
+    /// HOOK-3 C2: the worker preflight answers no tool scope, so a memory tool production
+    /// compiles Native requires the hooks family, and with it the hook door's gateway policy,
+    /// to resolve Native by default.
+    #[test]
+    fn a_native_memory_tool_requires_native_hooks() {
+        let memory_native = PRODUCTION_NATIVE_TOOLS
+            .iter()
+            .any(|key| key.server == "gobby-memory");
+        let hooks_native = activation_plan(FAMILIES, &BTreeMap::new())
+            .iter()
+            .any(|entry| {
+                entry.family.name() == HOOKS_FAMILY && entry.backend == RouteBackend::Native
+            });
+        assert!(!memory_native || hooks_native);
+    }
+
+    /// Closure gating stays in Python whatever the hooks backend: under default routes every
+    /// tasks family resolves Proxy and production compiles no gobby-tasks tool Native. Native
+    /// close evaluation waits for the D41 re-binding (#27103).
+    #[test]
+    fn task_closure_gating_does_not_follow_the_hooks_backend() {
+        // Serve selects no tasks family yet, so compose it the way the tasks route tests do:
+        // the static families plus the tasks crate's family, under default routes.
+        let mut families = FAMILIES.to_vec();
+        families.push(&gobby_tasks::family::TASKS);
+        let tasks: Vec<_> = activation_plan(&families, &BTreeMap::new())
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .family
+                    .prefixes()
+                    .iter()
+                    .any(|prefix| prefix.starts_with("/api/tasks"))
+            })
+            .map(|entry| (entry.family.name(), entry.backend))
+            .collect();
+        assert!(!tasks.is_empty(), "the tasks family is registered");
+        assert!(
+            tasks
+                .iter()
+                .all(|(_, backend)| *backend == RouteBackend::Proxy),
+            "tasks families {tasks:?} leave Proxy by default before #27103 (D41) binds native \
+             closure evaluation"
+        );
+        assert!(
+            !PRODUCTION_NATIVE_TOOLS
+                .iter()
+                .any(|key| key.server == "gobby-tasks"),
+            "a gobby-tasks tool compiles Native before #27103 (D41) binds native closure \
+             evaluation"
+        );
+    }
 }

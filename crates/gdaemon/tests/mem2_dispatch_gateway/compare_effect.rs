@@ -1,14 +1,16 @@
 //! A Compare-routed Memory mutation through the bound compatibility endpoint: Python applies
 //! the one authoritative effect, the production completion observes it, and the native read
 //! projects it afterwards.
+#![cfg(unix)]
 
+use std::io::{ErrorKind, Read};
 use std::sync::Mutex;
 
 use axum::body::Bytes;
 use axum::routing::post;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::auth::AuthState;
-use gobby_daemon::front_door::compare::{CompareLog, log_path};
+use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::InternalCaller;
 use gobby_daemon::lifecycle::worker_exchange::ExchangeDriver;
@@ -20,6 +22,7 @@ use gobby_daemon::mcp::{serve_completion, serve_proxy};
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::mcp_compare_tools::piped_log;
 
 const SOURCE: &str = "4b000000-0000-4000-8000-0000000000a1";
 const TARGET: &str = "4b000000-0000-4000-8000-0000000000a2";
@@ -73,28 +76,36 @@ async fn crossref_rows(store: &Pool) -> anyhow::Result<i64> {
     Ok(store.get().await?.query_one(CROSSREFS, &[]).await?.get(0))
 }
 
-/// Python's `rebuild_crossrefs` on the compatibility endpoint: it writes the one crossref
-/// it finds and answers its dispatched envelope in the dispatch scope.
-async fn python_rebuild(store: Arc<Pool>, calls: Arc<AtomicUsize>, bytes: Bytes) -> Response<Body> {
+/// Python's Memory tools on the compatibility endpoint, each answered in its dispatched
+/// envelope in the dispatch scope: `rebuild_crossrefs` writes the one crossref it finds, and
+/// a search finds nothing.
+async fn python_tool(store: Arc<Pool>, calls: Arc<AtomicUsize>, bytes: Bytes) -> Response<Body> {
     let request: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     calls.fetch_add(1, Ordering::Relaxed);
-    let inserted = match store.get().await {
-        Ok(connection) => connection
-            .execute(
-                "INSERT INTO memory_crossrefs (source_id, target_id, similarity)
-                 VALUES ($1::text::uuid, $2::text::uuid, 0.875)",
-                &[&SOURCE, &TARGET],
-            )
-            .await
-            .is_ok(),
-        Err(_) => false,
+    let result = if request["tool_name"] == SEARCH_TOOL {
+        // Python drops a true `success` before it builds the envelope
+        // (mcp_proxy/tools/internal.py:80-91).
+        json!({"results": []})
+    } else {
+        let inserted = match store.get().await {
+            Ok(connection) => connection
+                .execute(
+                    "INSERT INTO memory_crossrefs (source_id, target_id, similarity)
+                     VALUES ($1::text::uuid, $2::text::uuid, 0.875)",
+                    &[&SOURCE, &TARGET],
+                )
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        json!({"success": inserted, "memories_processed": 2, "crossrefs_created": 1})
     };
     let envelope = json!({
         "compat": 1, "dispatched": true, "outcome_class": "executed", "result_type": "dict",
         "server_name": request["server_name"], "tool_name": request["tool_name"],
         "arguments": request["arguments"], "effective_session_id": DISPATCH_SESSION,
         "project_id": DISPATCH_PROJECT,
-        "result": {"success": inserted, "memories_processed": 2, "crossrefs_created": 1},
+        "result": result,
     });
     Response::builder()
         .header("content-type", "application/json")
@@ -123,6 +134,7 @@ fn gateway_call(tool: &str, arguments: Value) -> Value {
 /// endpoint: no native shadow and no whole relay. The production completion sees Python's
 /// committed crossref in its after phase, the client gets Python's answer, the write leaves
 /// no comparison record, and the Native `get_related_memories` then projects that crossref.
+/// A read routed to Compare runs once in each leg and leaves one record.
 #[tokio::test]
 async fn compared_crossref_rebuild_projects_after_python_completes() {
     let run = tokio::task::spawn_blocking(ready_database)
@@ -183,6 +195,7 @@ async fn compared_crossref_rebuild_projects_after_python_completes() {
                     ToolKey::new(MEMORY_SERVER, "get_related_memories"),
                     Backend::Native,
                 ),
+                (ToolKey::new(MEMORY_SERVER, SEARCH_TOOL), Backend::Compare),
             ],
             Some(Arc::new(SearchPolicy)),
         )
@@ -195,7 +208,7 @@ async fn compared_crossref_rebuild_projects_after_python_completes() {
             Router::new()
                 .route(
                     COMPAT_CALL_PATH,
-                    post(move |bytes: Bytes| python_rebuild(store, calls, bytes)),
+                    post(move |bytes: Bytes| python_tool(store, calls, bytes)),
                 )
                 .fallback(relay_stub)
                 .with_state(Arc::clone(&relayed))
@@ -230,6 +243,7 @@ async fn compared_crossref_rebuild_projects_after_python_completes() {
         );
         let (_publish, current) = watch::channel(Some(exchange));
         let home = tempfile::tempdir()?;
+        let log_reader = piped_log(home.path());
         let log = Arc::new(CompareLog::open(home.path())?);
         let tools = NativeTools::new(
             registry,
@@ -307,10 +321,41 @@ async fn compared_crossref_rebuild_projects_after_python_completes() {
             (1, 0, 1)
         );
         assert_eq!(crossref_rows(&store).await?, 1, "the read adds no effect");
-        let logged = std::fs::read_to_string(log_path(home.path()))?;
+        let mut chunk = [0; 4096];
+        let unread = log_reader.get_ref().read(&mut chunk);
         assert!(
-            logged.trim().is_empty(),
-            "a write leaves no comparison: {logged}"
+            matches!(&unread, Err(error) if error.kind() == ErrorKind::WouldBlock),
+            "a write leaves no comparison: {unread:?}"
+        );
+
+        let search = gateway_call(SEARCH_TOOL, json!({"query": "corpus"}));
+        let search = session_call_as(address, &host, &search)
+            .await
+            .map_err(|error| anyhow::anyhow!("{SEARCH_TOOL}: {error:?}"))?;
+        assert_eq!(payload(&search)?["results"], json!([]), "Python answers");
+        // Python's reply does not wait for the native read, whose record is written last.
+        let logged = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let mut logged = Vec::new();
+            while !logged.ends_with(b"\n") {
+                let mut ready = log_reader.readable().await?;
+                if let Ok(count) = ready.try_io(|log| log.get_ref().read(&mut chunk)) {
+                    logged.extend_from_slice(&chunk[..count?]);
+                }
+            }
+            anyhow::Ok(logged)
+        })
+        .await??;
+        // Two records on separate lines would not parse as one.
+        let record: Record = serde_json::from_slice(&logged)?;
+        assert_eq!(record.outcome, Outcome::Match, "{record:?}");
+        assert_eq!(
+            (
+                endpoint_calls.load(Ordering::Relaxed),
+                relayed.load(Ordering::Relaxed),
+                invoked.load(Ordering::Relaxed),
+            ),
+            (2, 0, 2),
+            "one endpoint execution and one native shadow"
         );
 
         door_task.abort();

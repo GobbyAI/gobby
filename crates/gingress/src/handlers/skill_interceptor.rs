@@ -137,7 +137,9 @@ pub async fn resolve_skill(
     )))
 }
 
-const ROUTER: &str = "gobby";
+/// The router skill: its folder holds the capability catalog, and its name or qualifier routes a
+/// call through that catalog.
+pub const ROUTER: &str = "gobby";
 const ROUTED: &str = "Gobby router resolved through its capability catalog";
 
 async fn route(

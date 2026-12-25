@@ -1677,10 +1677,20 @@ fn production_text(source: &str) -> &str {
 
 #[test]
 fn serve_builds_families_through_the_registry_and_shares_the_pool() {
-    let serve = production_text(include_str!("../src/serve.rs"));
+    // serve.rs builds the shared pool and runs the families' before_bind; serve/ai.rs builds
+    // the registry's selectable families from that pool.
+    let serve = [
+        production_text(include_str!("../src/serve.rs")),
+        production_text(include_str!("../src/serve/start.rs")),
+        production_text(include_str!("../src/serve/ai.rs")),
+    ]
+    .concat();
 
     for call in ["build_serve_pool(", "before_bind(", "selectable("] {
-        assert!(serve.contains(call), "serve.rs does not call {call}");
+        assert!(
+            serve.contains(call),
+            "serve.rs and serve/ai.rs do not call {call}"
+        );
     }
     let diagnostics = production_text(include_str!("../src/startup/diagnostics.rs"));
     assert!(
@@ -1705,17 +1715,69 @@ fn serve_builds_families_through_the_registry_and_shares_the_pool() {
     }
 }
 
-/// A source check: no test can read the context a running serve builds.
+/// A source check: no test can read the context a running serve builds. Serve binds the
+/// observations once, through the hook door's one composition.
 #[test]
 fn serve_binds_the_production_codex_observations_once() {
-    let serve = production_text(include_str!("../src/serve.rs"));
+    let serve = [
+        production_text(include_str!("../src/serve.rs")),
+        production_text(include_str!("../src/serve/start.rs")),
+    ]
+    .concat();
+    let door = production_text(include_str!("../src/serve/hook_door.rs"));
+    let composition = production_text(include_str!(
+        "../src/front_door/hook_runtime/hook_extensions.rs"
+    ));
 
-    assert_eq!(serve.matches("session_codex_observations(").count(), 1);
+    assert_eq!(serve.matches("session_codex_observations(").count(), 0);
+    assert_eq!(serve.matches("hook_door::install(").count(), 1);
+    assert_eq!(door.matches("hook_extensions_with_backend(").count(), 1);
+    assert_eq!(
+        composition.matches("session_codex_observations(").count(),
+        1
+    );
+    // The once-only bind lives where the door composes: one insert of the observations port.
+    assert_eq!(
+        composition
+            .matches("extensions.insert(session_codex_observations(")
+            .count(),
+        1
+    );
+}
+
+/// The door's rule pass lends the hub's path facts, so path-helper conditions evaluate
+/// instead of failing closed as an unavailable reader. The composition is the only
+/// production construction of the policy seams.
+#[test]
+fn the_door_composition_lends_the_hub_path_facts() {
+    let composition = production_text(include_str!(
+        "../src/front_door/hook_runtime/hook_extensions.rs"
+    ));
+    assert_eq!(composition.matches("PolicySeams {").count(), 1);
+    assert_eq!(
+        composition.matches("hub_paths: None").count(),
+        0,
+        "the production seams lend no path host"
+    );
+    assert_eq!(
+        composition.matches("HubPathFacts::from_process()").count(),
+        1,
+        "the production seams read the hub's path facts once"
+    );
+}
+
+/// A normal host resolves its path facts. Absent facts keep the seams without a host, which
+/// fails path helpers closed.
+#[cfg(unix)]
+#[test]
+fn a_normal_host_resolves_its_path_facts() {
+    use gobby_daemon::front_door::hook_runtime::path_host::HubPathFacts;
+    assert!(HubPathFacts::from_process().is_some());
 }
 
 #[test]
 fn worker_form_binds_before_the_supervisor_runs_the_phases() {
-    let serve = production_text(include_str!("../src/serve.rs"));
+    let serve = production_text(include_str!("../src/serve/start.rs"));
     let first = |needle: &str| {
         serve
             .find(needle)
@@ -1803,6 +1865,11 @@ fn no_lease_scoped_job_can_be_registered() {
         (
             "backend supervisor",
             production_text(include_str!("../src/lifecycle/backend.rs")),
+            ["LeaseScoped", "run_ending"].as_slice(),
+        ),
+        (
+            "backend supervisor",
+            production_text(include_str!("../src/lifecycle/backend/worker_unix.rs")),
             ["LeaseScoped", "run_ending"].as_slice(),
         ),
         (

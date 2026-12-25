@@ -609,7 +609,15 @@ def is_removed_config_store_key(key: str) -> bool:
     )
 
 
-_RESTART_PATHS = frozenset({"cors_origins", "mcp_allowed_hosts", "test_mode", "memory.backend"})
+_RESTART_PATHS = frozenset(
+    {
+        "cors_origins",
+        "http_body_drain_timeout_ms",
+        "mcp_allowed_hosts",
+        "test_mode",
+        "memory.backend",
+    }
+)
 _RESTART_PREFIXES = (
     "database_concurrency.",
     "databases.",
@@ -662,6 +670,7 @@ _MACHINE_EXPORT_KEYS = frozenset(
         "databases.falkordb.port",
         "databases.qdrant.url",
         "indexing.respect_gitignore",
+        "runtime_handshake_timeout_seconds",
     }
 )
 
@@ -748,6 +757,28 @@ def _supplemental_key_specs() -> tuple[ConfigKeySpec, ...]:
         ConfigKeySpec("rules.enforcement_enabled", bool, True),
         ConfigKeySpec("rules.aggregate_blocks", bool, True),
         ConfigKeySpec("tool_approvals.global_rules", list[str], ()),
+        # Native readiness owns validation for the pre-dispatch failure writer settings.
+        ConfigKeySpec(
+            "hooks.pre_dispatch_error_writers",
+            int,
+            4,
+            activation=ActivationPolicy.RESTART_REQUIRED,
+            description="Concurrent writers for Native pre-dispatch failure records.",
+        ),
+        ConfigKeySpec(
+            "hooks.pre_dispatch_error_queue_capacity",
+            int,
+            256,
+            activation=ActivationPolicy.RESTART_REQUIRED,
+            description="Maximum pending Native pre-dispatch failure records.",
+        ),
+        ConfigKeySpec(
+            "hooks.pre_dispatch_error_deadline_ms",
+            int,
+            5000,
+            activation=ActivationPolicy.RESTART_REQUIRED,
+            description="Milliseconds from acceptance to settlement of a failure record.",
+        ),
     )
     machine = (
         ConfigKeySpec(

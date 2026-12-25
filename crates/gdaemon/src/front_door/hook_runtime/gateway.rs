@@ -9,6 +9,7 @@ use std::time::Instant;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::SessionAdmission;
 use gobby_ingress::pending_tool_context::{
     ContextScope, PendingMatch, PendingToolContexts as IngressPendingContexts,
 };
@@ -17,24 +18,31 @@ use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_tasks::git::{registered_overlay, require_root};
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
+use gobby_workflows::condition::rule_queries::TaskQueries;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver,
 };
 use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
-use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::helper_queries::HookRuleHelperQueries;
-use super::policy::{PendingToolContexts, SessionActivation, reconcile_ahead};
+use super::policy::{PendingToolContexts, RegisteredTools, SessionActivation, reconcile_ahead};
 use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
-use crate::hook_rule_queries::HookRuleSessionQueries;
+use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
 use crate::mcp::authority::AuthorizedScope;
-use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
+use crate::mcp::dispatch::{
+    CallContext, CanonicalCall, DirectCompletionTarget, InstalledScope, PolicyError, PolicyOutcome,
+    PreDispatch, ToolScopeEvaluation,
+};
+use crate::mcp::in_process::VerifiedScopeCaller;
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
+
+#[path = "gateway/after.rs"]
+mod after;
 
 /// The wrapper tool a direct gateway call is evaluated as.
 const CALL_TOOL: &str = "mcp__gobby__call_tool";
@@ -44,10 +52,15 @@ const TOOL_BLOCKED: &str = "TOOL_BLOCKED";
 /// The gateway's pre-dispatch policy over the shared rule driver.
 pub(super) struct GatewayPolicy {
     pub(super) driver: Arc<dyn RuleDriver>,
-    pub(super) tool_classes: ToolClassPolicy,
+    pub(super) tools: Arc<dyn RegisteredTools>,
     pub(super) pending: Arc<dyn PendingToolContexts>,
     pub(super) provider_contexts: Arc<IngressPendingContexts>,
     pub(super) activation: Arc<dyn SessionActivation>,
+    /// The hook door's per-session admission, so a session's pass and its hooks queue as one.
+    pub(super) admission: Arc<SessionAdmission>,
+    /// The installed-scope evaluator a native memory write is classified by, shared with the
+    /// hook pass's inline calls.
+    pub(super) scope: Arc<InstalledScope>,
     pub(super) pool: Arc<Pool>,
     pub(super) hub: Uuid,
 }
@@ -64,7 +77,41 @@ impl PreDispatch for GatewayPolicy {
         ctx: &'a CallContext,
         call: &'a CanonicalCall,
     ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
-        Box::pin(async move { self.decide(ctx, call).await })
+        Box::pin(async move {
+            // A malformed session or project id is refused before it can name or wait in a
+            // queue.
+            let session_id = Uuid::parse_str(&ctx.session_id).map_err(|_| PolicyError::Refused)?;
+            let project = ctx
+                .project_id
+                .as_deref()
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|_| PolicyError::Refused)?;
+            let deadline = ctx
+                .policy_not_after
+                .get()
+                .copied()
+                .unwrap_or_else(|| tokio::time::Instant::now() + PREFLIGHT_TIMEOUT);
+            // Held for this pass only, behind the session's in-flight hook.
+            let _slot = self
+                .admission
+                .acquire(&ctx.session_id, PREFLIGHT_TIMEOUT, deadline)
+                .await
+                .ok_or(PolicyError::Unavailable)?;
+            self.decide(ctx, call, session_id, project).await
+        })
+    }
+
+    /// A memory write's installed scope; any other call is not evaluated. It takes no
+    /// admission slot: it only reads the hub, and the dispatcher bounds it by the one policy
+    /// deadline.
+    fn evaluate_tool_scope<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        caller: &'a VerifiedScopeCaller<'_>,
+        call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<ToolScopeEvaluation, PolicyError>> {
+        Box::pin(self.scope.memory_write_scope(caller, call))
     }
 }
 
@@ -73,14 +120,14 @@ impl GatewayPolicy {
         &self,
         ctx: &CallContext,
         call: &CanonicalCall,
+        session_id: Uuid,
+        project: Option<Uuid>,
     ) -> Result<PolicyOutcome, PolicyError> {
-        let session_id = Uuid::parse_str(&ctx.session_id).map_err(|_| PolicyError::Refused)?;
-        let project = ctx
-            .project_id
-            .as_deref()
-            .map(Uuid::parse_str)
-            .transpose()
-            .map_err(|_| PolicyError::Refused)?;
+        let failure_fence = ctx.failure_attempt.get().map(|_| {
+            gobby_core::postgres_pool::FenceCapture::current_for(&self.pool)
+                .unwrap_or_else(|| self.pool.capture_fence())
+                .with_own_flag()
+        });
         // One project for the event and the rule pass: the caller's, else its session's.
         let row = self.session(session_id).await;
         let project = project.or(row.as_ref().map(|row| row.project_id));
@@ -92,12 +139,28 @@ impl GatewayPolicy {
             .unwrap_or_else(|| Instant::now() + PREFLIGHT_TIMEOUT);
         // The repair writes, so it runs only for a stored session within its own project.
         if let Some(row) = row.as_ref().filter(|row| project == Some(row.project_id)) {
+            // The repair writes under the stored row's machine, so only the caller's verified
+            // agent authority for this very row scopes it (Local on the hub, else the row's
+            // node); any other caller, a nil machine or a nil hub scopes nothing and the
+            // reconcile refuses it (origin.rs:20-26, hook_deferred_activation.rs:333-337).
+            let scope = ctx
+                .effect_authority
+                .as_ref()
+                .filter(|authority| authority.binds(row.id, row.project_id, row.machine_id))
+                .filter(|_| !row.machine_id.is_nil() && !self.hub.is_nil())
+                .map(|_| {
+                    if row.machine_id == self.hub {
+                        EpochScope::Local
+                    } else {
+                        EpochScope::Remote(row.machine_id)
+                    }
+                });
             reconcile_ahead(
                 self.activation.as_ref(),
                 &event,
                 row.id,
                 Some(row.project_id),
-                None,
+                scope,
                 deadline,
             )
             .await;
@@ -148,6 +211,31 @@ impl GatewayPolicy {
                 .insert("_mcp_proxy_duplicate_before_tool".to_owned(), json!(true));
         }
 
+        // Where an allowed call's gateway step completion is recorded: the provider contexts of
+        // the stored row the caller's verified authority binds, keyed by the caller's call as
+        // its own after-tool reports it, before any rewrite. Any other caller gets none, so its
+        // provider after-tool completes the step as before.
+        let direct_completion = row
+            .as_ref()
+            .filter(|row| project == Some(row.project_id))
+            .filter(|row| {
+                ctx.effect_authority.as_ref().is_some_and(|authority| {
+                    authority.binds(row.id, row.project_id, row.machine_id)
+                })
+            })
+            .map(|row| {
+                DirectCompletionTarget::new(
+                    Arc::clone(&self.provider_contexts),
+                    ContextScope {
+                        machine: row.machine_id,
+                        project: row.project_id,
+                        session: row.id,
+                        source: event.source,
+                    },
+                    event.data.clone(),
+                )
+            });
+
         let pass_project = match project {
             Some(id) => PassProject::Project(id),
             None => PassProject::GlobalOnly,
@@ -160,6 +248,32 @@ impl GatewayPolicy {
                 hook_definition_reads(Arc::clone(&self.pool))(),
             )
         });
+        let mut tasks =
+            project.map(|id| HookRuleTaskQueries::new(&self.pool, ProjectScope::Confined(id)));
+        if let (Some(attempt), Some(fence), Some(row)) = (
+            ctx.failure_attempt.get(),
+            failure_fence,
+            row.as_ref().filter(|row| project == Some(row.project_id)),
+        ) && ctx
+            .effect_authority
+            .as_ref()
+            .is_some_and(|authority| authority.binds(row.id, row.project_id, row.machine_id))
+            && let Ok(created_at) = time::OffsetDateTime::from_unix_timestamp(
+                row.created_at.timestamp(),
+            )
+            .and_then(|time| time.replace_nanosecond(row.created_at.timestamp_subsec_nanos()))
+        {
+            attempt
+                .receipt
+                .arm(super::pre_dispatch_failure::AdmittedFailure {
+                    fence,
+                    session: row.id,
+                    project: row.project_id,
+                    machine: row.machine_id,
+                    created_at,
+                    identity: ctx.failure_identity(call),
+                });
+        }
         let evaluated = self
             .driver
             .evaluate(DriverInput {
@@ -169,18 +283,27 @@ impl GatewayPolicy {
                 session_binding: row.as_ref().map(row_binding),
                 project: pass_project,
                 checkout_origin: EpochScope::Local,
-                tool_classes: &self.tool_classes,
+                tool_classes: &self.tools.tool_classes(),
                 deadline,
                 admission: &mut NoAdmission,
                 ownership: None,
                 session_queries: helpers
                     .as_mut()
                     .map(|helpers| helpers as &mut (dyn HelperQueries + Send)),
+                task_queries: tasks
+                    .as_mut()
+                    .map(|tasks| tasks as &mut (dyn TaskQueries + Send)),
             })
             .await;
         let response = match evaluated {
             Ok(outcome) => outcome.response,
-            Err(error) => return Ok(self.failed(session_id, call, error).await),
+            Err(error) => {
+                let outcome = self.failed(session_id, call, error).await;
+                if let Some(attempt) = ctx.failure_attempt.get() {
+                    let _ = attempt.evaluation_error.set(error);
+                }
+                return Ok(outcome);
+            }
         };
         if response.decision != HookDecision::Allow {
             let reason = response
@@ -199,13 +322,20 @@ impl GatewayPolicy {
             )
         });
         if let Some(modified) = response.modified_input {
-            return Ok(PolicyOutcome::NativeRewrite {
+            let outcome = PolicyOutcome::NativeRewrite {
                 call: rewrite(call, &modified)?,
                 scope: Box::new(scope.ok_or(PolicyError::Refused)?),
-            });
+            };
+            if let Some(target) = direct_completion {
+                ctx.offer_direct_completion(target);
+            }
+            return Ok(outcome);
         }
         if let Some(scope) = scope {
             ctx.authorize_native_rewrite(call, scope)?;
+        }
+        if let Some(target) = direct_completion {
+            ctx.offer_direct_completion(target);
         }
         Ok(PolicyOutcome::Allow)
     }

@@ -334,6 +334,7 @@ pub fn scope(
         session_id: session_id.to_owned(),
         platform_session_id,
         blocking_deadline,
+        checkout: None,
     }
 }
 

@@ -1,19 +1,29 @@
 //! The hub's answers to a node's hook replay question and receipt requests
 //! (`POST /api/nodes/hooks/replay` and `POST /api/nodes/receipts`, Python `node_hooks.py`).
 //!
-//! Dormant: no route family registers it until the flip, which also supplies the caller's
-//! machine from the API key the front door resolved and the hub's own machine. Both identity
-//! refusals come before the body is read, and the body is validated before any read.
+//! The hooks family's claim rows serve both routes while that family runs Native (its default
+//! backend stays Proxy until the flip). The caller's machine is only the machine of the API
+//! key the front door verified, never a header or the body. Both identity refusals come
+//! before the body is read, and the body is validated before any read.
 
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
-use axum::http::StatusCode;
+use axum::http::{Request, Response, StatusCode};
+use gobby_core::admission::{self, Admission, Caller};
+use gobby_core::family::FamilyContext;
+use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::hook_responses as answer;
 use crate::receipt_settlement::{acknowledge_node_receipt, release_node_receipt};
+
+/// The replay route's path.
+pub const REPLAY_PATH: &str = "/api/nodes/hooks/replay";
+/// The receipts route's path.
+pub const RECEIPTS_PATH: &str = "/api/nodes/receipts";
 use crate::replay_decision::{ReplayRequest, decide_replay};
 
 /// The largest request a node sends. Its drain (`nodes/hooks/drain.rs`) admits a spool file of
@@ -40,10 +50,38 @@ const FIELDS: [&str; 6] = [
 const MAX_RECEIPT_BODY_BYTES: usize = 64 * 1024;
 const RECEIPT_FIELDS: [&str; 4] = ["v", "op", "receipt_id", "delivery_generation"];
 
+/// Answers a request the hooks family claimed on [`REPLAY_PATH`] or [`RECEIPTS_PATH`].
+///
+/// The caller's machine is the verified API key's, parsed as a UUID; every other admission,
+/// and a key whose machine is not a UUID, has no node identity. An unreadable hub machine id
+/// answers 500 before anything else, as nothing can be decided without it.
+pub async fn serve(context: &FamilyContext, request: Request<Body>) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let Some(hub) = read_machine_id_from_home(context.home())
+        .ok()
+        .and_then(|id| Uuid::parse_str(&id).ok())
+    else {
+        tracing::warn!("Could not read the hub machine id for a node hook route");
+        return answer::detail(StatusCode::INTERNAL_SERVER_ERROR, "hub_machine_unavailable");
+    };
+    let caller = match admission::of(&parts) {
+        Admission::Admitted(Caller::ApiKey { machine_id, .. }) => Uuid::parse_str(machine_id).ok(),
+        _ => None,
+    };
+    let pool = context.serve_pool();
+    let (status, value) = if parts.uri.path() == REPLAY_PATH {
+        replay(pool.as_deref(), hub, caller, body).await
+    } else {
+        receipts(pool.as_deref(), hub, caller, body).await
+    };
+    answer::json(status, &value)
+}
+
 /// Decide one replay request from `caller_machine`, the resolved key's machine (`None`
-/// without a resolved key), as `(status, JSON body)`.
+/// without a resolved key), as `(status, JSON body)`. An absent pool answers 500 after the
+/// identity and body checks.
 pub async fn replay(
-    pool: &Pool,
+    pool: Option<&Pool>,
     hub_machine: Uuid,
     caller_machine: Option<Uuid>,
     body: Body,
@@ -66,6 +104,9 @@ pub async fn replay(
     let request = match parse(&body) {
         Ok(request) => request,
         Err(detail) => return invalid(detail),
+    };
+    let Some(pool) = pool else {
+        return storage_unavailable();
     };
     let decided = decide_replay(pool, hub_machine, machine, request).await;
     (
@@ -113,9 +154,10 @@ fn parse(body: &Map<String, Value>) -> Result<ReplayRequest<'_>, &'static str> {
 /// Python `node_hooks.py:33-38,65-108,130-134`), as `(status, JSON body)`.
 ///
 /// Another machine's receipt, an absent one, and one the operation cannot move all get the
-/// operation's refusal body. A storage failure answers 500, as Python's raised error does.
+/// operation's refusal body. A storage failure answers 500, as Python's raised error does,
+/// and so does an absent pool, after the identity and body checks.
 pub async fn receipts(
-    pool: &Pool,
+    pool: Option<&Pool>,
     hub_machine: Uuid,
     caller_machine: Option<Uuid>,
     body: Body,
@@ -137,6 +179,9 @@ pub async fn receipts(
     let (acknowledge, receipt, generation) = match parse_receipt(&body) {
         Ok(request) => request,
         Err(detail) => return invalid(detail),
+    };
+    let Some(pool) = pool else {
+        return storage_unavailable();
     };
     // The column is a 32-bit integer, so a larger generation names no receipt.
     let generation = i32::try_from(generation).ok();
@@ -220,6 +265,11 @@ fn settlement_failed(_error: anyhow::Error) -> (StatusCode, Value) {
         StatusCode::INTERNAL_SERVER_ERROR,
         "receipt_settlement_failed",
     )
+}
+
+fn storage_unavailable() -> (StatusCode, Value) {
+    tracing::warn!("No hub storage pool for a node hook route");
+    refusal(StatusCode::INTERNAL_SERVER_ERROR, "hub_storage_unavailable")
 }
 
 fn refusal(status: StatusCode, detail: &str) -> (StatusCode, Value) {

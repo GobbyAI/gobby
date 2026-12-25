@@ -53,14 +53,19 @@ use serde_json::{Value, json};
 
 use crate::common::rest_fixture::{
     AGENT_MACHINE, BREAK_GLASS, CONFIG_WRITE, Ctx, DISPATCH_PROJECT, Ep, Fixture, Handed, Hub,
-    LARGE, MIB, NATIVE, NATIVE_BRIEF, OTHER_PROJECT, RELAY, REMOTE, TICKET, allow, door_over,
-    ticketed,
+    LARGE, MIB, NATIVE, NATIVE_ALIAS, NATIVE_BRIEF, OTHER_PROJECT, RELAY, REMOTE, TICKET, allow,
+    door_over, ticketed,
 };
 pub(crate) use crate::common::rest_fixture::{
     AGENT_SESSION, EveryAgentLive, SIGNING_KEY, agent_bearer, credential_home,
 };
 use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION};
 use crate::mcp_mount::CLASS_A_USER;
+
+#[path = "mcp_rest/shutdown_refusal.rs"]
+mod shutdown_refusal;
+#[path = "mcp_rest/timing.rs"]
+mod timing;
 
 /// Python's proxy namespace, which names no real server.
 const NAMESPACE: &str = "gobby";
@@ -2728,6 +2733,13 @@ fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
                 ok(json!({"success": true, "result": {"relayed": true}})),
                 "form {index}"
             );
+            // In-process calls reach only read-only, nested-callable tools, so the relay
+            // nests into a read: its handler runs, and the carrier count below holds.
+            assert_eq!(
+                fixture.log.nested().get(index),
+                Some(&Ok(json!({"echo": {"a": "nested"}}))),
+                "form {index}: the relay's nested read ran under its carrier"
+            );
             let carrier = fixture
                 .log
                 .carrier(2 * index)
@@ -2736,7 +2748,7 @@ fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
                 fixture
                     .log
                     .slot
-                    .call(NATIVE, "native_tool", serde_json::Map::new(), &carrier)
+                    .call(NATIVE, "nested_read_tool", serde_json::Map::new(), &carrier)
                     .await,
                 Err(InProcessDispatchError::Unauthorized),
                 "form {index}: the carrier ends with the answer"
@@ -2765,6 +2777,80 @@ fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
         assert_eq!(
             fixture.log.nested(),
             vec![Ok(json!({"echo": {"a": "nested"}})); 2]
+        );
+    });
+}
+
+/// The per-tool route resolves an alias of a Native tool's server as Python's per-tool
+/// route does: a call naming the alias is served exactly as the same call naming its
+/// target, natively, with the before phase asked about the target, the name Python's
+/// proxy pass sees. An agent bearer's call runs the policy phases.
+#[test]
+fn a_per_tool_call_naming_an_alias_is_served_as_a_call_naming_its_target() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let mut observed = Vec::new();
+        for server in [NATIVE, NATIVE_ALIAS] {
+            let (events, ops) = (fixture.log.events().len(), fixture.log.ops().len());
+            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            let mut decided = allow(NATIVE, "native_tool", json!({"a": 1}), json!({}));
+            decided["effective_session_id"] = json!(AGENT_SESSION);
+            fixture.decide(decided);
+            let reply = fixture
+                .send(&Req::per_tool(server, "native_tool", json!({"a": 1})).agent())
+                .await;
+            let asked: Vec<Value> = fixture.log.ops()[ops..]
+                .iter()
+                .filter(|op| op["phase"] == "before")
+                .map(|op| op["server_name"].clone())
+                .collect();
+            observed.push((reply, fixture.log.events()[events..].to_vec(), asked));
+        }
+        let canonical = observed[0].clone();
+        assert_eq!(
+            (&canonical.0, &canonical.2, &observed[1]),
+            (
+                &ok(json!({"success": true, "result": {"echo": {"a": 1}}})),
+                &vec![json!(NATIVE)],
+                &canonical,
+            )
+        );
+    });
+}
+
+/// The call route takes no alias, as Python's `POST /api/mcp/tools/call` resolves none: a
+/// call naming an alias of a Native tool's server selects that name exactly as given, a
+/// Proxy call whose before phase is the resolving one, so it is never handed to the Native
+/// tool its target serves, while the same call naming the target takes the Native phase.
+#[test]
+fn a_rest_call_naming_an_alias_is_not_served_under_its_target() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let mut observed = Vec::new();
+        for server in [NATIVE, NATIVE_ALIAS] {
+            let (handed, ops) = (fixture.log.handed().len(), fixture.log.ops().len());
+            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            let mut decided = allow(NATIVE, "native_tool", json!({"a": 1}), json!({}));
+            decided["effective_session_id"] = json!(AGENT_SESSION);
+            fixture.decide(decided);
+            fixture
+                .send(&Req::call(server, "native_tool", json!({"a": 1})).agent())
+                .await;
+            let resolving: Vec<Value> = fixture.log.ops()[ops..]
+                .iter()
+                .filter(|op| op["phase"] == "before")
+                .map(|op| op["resolve"].clone())
+                .collect();
+            observed.push((server, fixture.log.handed().len() - handed, resolving));
+        }
+        assert_eq!(
+            observed,
+            [
+                (NATIVE, 1, vec![json!(false)]),
+                (NATIVE_ALIAS, 0, vec![json!(true)])
+            ]
         );
     });
 }

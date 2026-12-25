@@ -10,7 +10,8 @@ use gobby_ingress::pipeline::{
     DispatchError,
     rules::{CapturedResult, DiscoveryResults, HookDiscovery},
 };
-use serde_json::Value;
+use gobby_workflows::engine::injected_text::discovery_text;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(crate) struct ServerInventory<'a> {
@@ -19,12 +20,9 @@ pub(crate) struct ServerInventory<'a> {
 }
 
 impl DiscoveryResults for ServerInventory<'_> {
+    /// The listing's text, formatted as a queued `_proxy` call's result is.
     fn format(&self, result: &CapturedResult) -> Result<String, DispatchError> {
-        result
-            .result
-            .as_str()
-            .map(str::to_owned)
-            .ok_or(DispatchError::SeamUnavailable)
+        discovery_text(&result.tool, &result.result).map_err(|_| DispatchError::SeamUnavailable)
     }
 
     fn suggested_names(&self, _: &str) -> Result<HashSet<String>, DispatchError> {
@@ -65,13 +63,14 @@ impl HookDiscovery for ServerInventory<'_> {
                     tracing::warn!(%error, "MCP server inventory read failed");
                 })
                 .ok()?;
-            let mut available = vec!["**Available MCP Servers:**".to_owned()];
-            available.extend(
-                self.registry
-                    .servers()
-                    .filter(|(name, _)| fnmatchcase(name, name_filter))
-                    .map(|(name, _)| format!("- {name} (connected)")),
-            );
+            // Python's compact listing (mcp_proxy/server_list.py): every row names its state, and
+            // a row that is not connected is also an issue.
+            let mut servers: Vec<Value> = self
+                .registry
+                .servers()
+                .filter(|(name, _)| fnmatchcase(name, name_filter))
+                .map(|(name, _)| json!({"name": name, "state": "connected", "enabled": true}))
+                .collect();
             let mut issues = Vec::new();
             for row in rows {
                 let name: &str = row
@@ -82,16 +81,15 @@ impl HookDiscovery for ServerInventory<'_> {
                     .ok()?;
                 if fnmatchcase(name, name_filter) {
                     // Configured rows carry no native connection-health information.
-                    let line = format!("- {name} (unknown)");
-                    available.push(line.clone());
-                    issues.push(line);
+                    servers.push(json!({"name": name, "state": "unknown", "enabled": true}));
+                    issues.push(json!({"name": name, "state": "unknown"}));
                 }
             }
+            let mut listing = json!({"success": true, "servers": servers});
             if !issues.is_empty() {
-                available.push("\n**MCP Server Issues:**".into());
-                available.extend(issues);
+                listing["issues"] = Value::Array(issues);
             }
-            Some(Value::String(available.join("\n")))
+            Some(listing)
         })
     }
 }

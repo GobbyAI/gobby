@@ -1,5 +1,7 @@
 use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused};
-use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerStreams, ListenerWire};
+use gobby_voice::stream::{
+    FrameReceipt, Listener, ListenerOutcome, ListenerStreams, ListenerWire, ReplyListeners,
+};
 
 #[derive(Default)]
 struct ScriptedListenerWire {
@@ -22,10 +24,20 @@ impl ListenerWire for ScriptedListenerWire {
     }
 }
 
+const CONNECTION: WsConnectionId = WsConnectionId::new(1);
+
+/// Bind a connection with speech on, as a listener that asked for audio.
 fn bind(streams: &mut ListenerStreams, connection: u64, session: &str) -> Listener {
+    let connection = WsConnectionId::new(connection);
     streams
-        .bind(WsConnectionId::new(connection), Some(session))
-        .expect("an admitted session can subscribe")
+        .bind(connection, Some(session))
+        .expect("an admitted session can subscribe");
+    assert!(streams.set_enabled(connection, true));
+    streams.listener(connection).expect("still subscribed")
+}
+
+fn begin(streams: &mut ListenerStreams, session: &str, reply: &str) -> ReplyListeners {
+    streams.begin_reply(session, "conversation", reply, "spoken text")
 }
 
 fn acknowledge_all(
@@ -41,6 +53,16 @@ fn acknowledge_all(
         .collect()
 }
 
+/// One acknowledged chunk; returns the listeners that received it.
+fn chunk(
+    streams: &mut ListenerStreams,
+    reply: &mut ReplyListeners,
+    wire: &mut ScriptedListenerWire,
+) -> Vec<Listener> {
+    streams.push(reply, 24000, &[0, 1], wire);
+    acknowledge_all(streams, wire)
+}
+
 #[test]
 fn two_listeners_stop_focus_and_reconnect_are_isolated() {
     let mut streams = ListenerStreams::default();
@@ -48,9 +70,8 @@ fn two_listeners_stop_focus_and_reconnect_are_isolated() {
     let peer = bind(&mut streams, 2, "session-a");
     let other_session = bind(&mut streams, 3, "session-b");
     let mut wire = ScriptedListenerWire::default();
-    let mut reply = streams.begin_reply("session-a", "conversation-a", "reply-1");
-    streams.push(&mut reply, 24000, &[0, 1], &mut wire);
-    let first_writes = acknowledge_all(&mut streams, &mut wire);
+    let mut reply = begin(&mut streams, "session-a", "reply-1");
+    let first_writes = chunk(&mut streams, &mut reply, &mut wire);
     assert_eq!(first_writes.len(), 2);
     assert!(first_writes.contains(&first));
     assert!(first_writes.contains(&peer));
@@ -60,15 +81,13 @@ fn two_listeners_stop_focus_and_reconnect_are_isolated() {
     let focused = bind(&mut streams, 1, "session-b");
     streams.retire(focused);
     let reconnected = bind(&mut streams, 4, "session-a");
-    streams.push(&mut reply, 24000, &[2, 3], &mut wire);
-    assert_eq!(acknowledge_all(&mut streams, &mut wire), vec![peer]);
+    assert_eq!(chunk(&mut streams, &mut reply, &mut wire), vec![peer]);
     streams.finish(&mut reply, ListenerOutcome::Finished, &mut wire);
     assert_eq!(wire.terminal.len(), 1);
     assert_eq!(wire.terminal[0].0, peer);
 
-    let mut next = streams.begin_reply("session-a", "conversation-a", "reply-2");
-    streams.push(&mut next, 24000, &[4, 5], &mut wire);
-    let next_writes = acknowledge_all(&mut streams, &mut wire);
+    let mut next = begin(&mut streams, "session-a", "reply-2");
+    let next_writes = chunk(&mut streams, &mut next, &mut wire);
     assert_eq!(next_writes.len(), 2);
     assert!(next_writes.contains(&peer));
     assert!(next_writes.contains(&reconnected));
@@ -80,7 +99,7 @@ fn bounded_driver_keeps_other_listeners_live() {
     let slow = bind(&mut streams, 1, "session");
     let fast = bind(&mut streams, 2, "session");
     let mut wire = ScriptedListenerWire::default();
-    let mut reply = streams.begin_reply("session", "conversation", "reply");
+    let mut reply = begin(&mut streams, "session", "reply");
     streams.push(&mut reply, 24000, &[0, 1], &mut wire);
     assert_eq!(wire.audio.len(), 2);
     let fast_receipt = wire
@@ -92,10 +111,8 @@ fn bounded_driver_keeps_other_listeners_live() {
     streams.written(fast_receipt);
     wire.audio.clear();
 
-    streams.push(&mut reply, 24000, &[2, 3], &mut wire);
-    assert_eq!(acknowledge_all(&mut streams, &mut wire), vec![fast]);
-    streams.push(&mut reply, 24000, &[4, 5], &mut wire);
-    assert_eq!(acknowledge_all(&mut streams, &mut wire), vec![fast]);
+    assert_eq!(chunk(&mut streams, &mut reply, &mut wire), vec![fast]);
+    assert_eq!(chunk(&mut streams, &mut reply, &mut wire), vec![fast]);
     streams.finish(&mut reply, ListenerOutcome::Finished, &mut wire);
     assert_eq!(
         wire.terminal,
@@ -111,17 +128,16 @@ fn completion_and_failure_finish_once() {
     let mut streams = ListenerStreams::default();
     let listener = bind(&mut streams, 1, "session");
     let mut wire = ScriptedListenerWire::default();
-    let mut incremental = streams.begin_reply("session", "conversation", "incremental");
-    streams.push(&mut incremental, 24000, &[0, 1], &mut wire);
-    acknowledge_all(&mut streams, &mut wire);
+    let mut incremental = begin(&mut streams, "session", "incremental");
+    chunk(&mut streams, &mut incremental, &mut wire);
     streams.finish(&mut incremental, ListenerOutcome::Finished, &mut wire);
     streams.finish(&mut incremental, ListenerOutcome::Finished, &mut wire);
 
-    let mut completion = streams.begin_reply("session", "conversation", "completion");
+    let mut completion = begin(&mut streams, "session", "completion");
     streams.finish(&mut completion, ListenerOutcome::Finished, &mut wire);
     streams.finish(&mut completion, ListenerOutcome::Finished, &mut wire);
 
-    let mut failed = streams.begin_reply("session", "conversation", "failed");
+    let mut failed = begin(&mut streams, "session", "failed");
     streams.finish(&mut failed, ListenerOutcome::Failed, &mut wire);
     streams.finish(&mut failed, ListenerOutcome::Finished, &mut wire);
     streams.push(&mut failed, 24000, &[2, 3], &mut wire);
@@ -141,7 +157,7 @@ fn rejects_late_frame_from_old_subscription_generation() {
     let mut streams = ListenerStreams::default();
     let old = bind(&mut streams, 1, "session");
     let mut wire = ScriptedListenerWire::default();
-    let mut old_reply = streams.begin_reply("session", "conversation", "old");
+    let mut old_reply = begin(&mut streams, "session", "old");
     streams.push(&mut old_reply, 24000, &[0, 1], &mut wire);
     let old_receipt = wire
         .audio
@@ -152,7 +168,7 @@ fn rejects_late_frame_from_old_subscription_generation() {
     let fresh = bind(&mut streams, 1, "session");
     assert_ne!(old.generation(), fresh.generation());
 
-    let mut fresh_reply = streams.begin_reply("session", "conversation", "fresh");
+    let mut fresh_reply = begin(&mut streams, "session", "fresh");
     streams.push(&mut fresh_reply, 24000, &[2, 3], &mut wire);
     let fresh_receipt = wire
         .audio
@@ -178,11 +194,13 @@ fn rejects_late_frame_from_old_subscription_generation() {
 #[test]
 fn unadmitted_terminal_bind_refuses() {
     let mut streams = ListenerStreams::default();
-    let connection = WsConnectionId::new(1);
-    assert!(streams.bind(connection, None).is_none());
-    assert!(streams.bind(connection, Some(" ")).is_none());
+    assert!(streams.bind(CONNECTION, None).is_none());
+    assert!(streams.bind(CONNECTION, Some(" ")).is_none());
+    assert!(!streams.set_enabled(CONNECTION, true));
+    assert!(!streams.set_pinned(CONNECTION, true));
     let mut wire = ScriptedListenerWire::default();
-    let mut reply = streams.begin_reply("session", "conversation", "reply");
+    let mut reply = begin(&mut streams, "session", "reply");
+    assert!(reply.is_empty());
     streams.push(&mut reply, 24000, &[0, 1], &mut wire);
     streams.finish(&mut reply, ListenerOutcome::Finished, &mut wire);
     assert!(wire.audio.is_empty());
@@ -194,7 +212,7 @@ fn duplicate_receipt_cannot_clear_next_pair() {
     let mut streams = ListenerStreams::default();
     let listener = bind(&mut streams, 1, "session");
     let mut wire = ScriptedListenerWire::default();
-    let mut reply = streams.begin_reply("session", "conversation", "reply");
+    let mut reply = begin(&mut streams, "session", "reply");
 
     streams.push(&mut reply, 24000, &[0, 1], &mut wire);
     let first = wire.audio.pop().unwrap().0;
@@ -210,6 +228,251 @@ fn duplicate_receipt_cannot_clear_next_pair() {
 
     streams.retire(listener);
     assert!(!streams.is_pending(second));
+}
+
+#[test]
+fn speech_starts_off_for_a_bound_listener() {
+    let mut streams = ListenerStreams::default();
+    let listener = streams.bind(CONNECTION, Some("session")).unwrap();
+    assert!(!streams.is_spoken("session"));
+    let mut wire = ScriptedListenerWire::default();
+    let mut reply = begin(&mut streams, "session", "reply");
+    assert!(
+        reply.is_empty(),
+        "no synthesis for a listener with speech off"
+    );
+    streams.push(&mut reply, 24000, &[0, 1], &mut wire);
+    assert!(wire.audio.is_empty());
+
+    assert!(streams.set_enabled(CONNECTION, true));
+    assert!(streams.is_spoken("session"));
+    assert_eq!(
+        streams.listener(CONNECTION).unwrap().connection(),
+        listener.connection()
+    );
+    let mut next = begin(&mut streams, "session", "next");
+    assert!(!next.is_empty());
+    assert_eq!(chunk(&mut streams, &mut next, &mut wire).len(), 1);
+}
+
+#[test]
+fn focus_during_a_reply_waits_for_its_terminal_outcome() {
+    let mut streams = ListenerStreams::default();
+    let listener = bind(&mut streams, 1, "session-a");
+    let mut wire = ScriptedListenerWire::default();
+    let mut reply = begin(&mut streams, "session-a", "reply");
+    assert_eq!(chunk(&mut streams, &mut reply, &mut wire), vec![listener]);
+
+    // The move is deferred: the current reply keeps playing to the end.
+    assert_eq!(streams.bind(CONNECTION, Some("session-b")), Some(listener));
+    assert!(streams.is_spoken("session-a"));
+    assert!(streams.is_spoken("session-b"), "a pending move counts");
+    assert_eq!(chunk(&mut streams, &mut reply, &mut wire), vec![listener]);
+    streams.finish(&mut reply, ListenerOutcome::Finished, &mut wire);
+    assert_eq!(
+        wire.terminal,
+        vec![(listener, "reply".into(), ListenerOutcome::Finished)]
+    );
+
+    let moved = streams.listener(CONNECTION).unwrap();
+    assert_ne!(moved, listener, "the move takes a new generation");
+    assert!(!streams.is_spoken("session-a"));
+    assert!(streams.is_spoken("session-b"));
+    assert!(streams.take_due().is_empty(), "no reply was held");
+    let mut next = begin(&mut streams, "session-b", "next");
+    assert_eq!(chunk(&mut streams, &mut next, &mut wire), vec![moved]);
+}
+
+#[test]
+fn only_the_newest_held_reply_is_spoken_after_the_current_one() {
+    let mut streams = ListenerStreams::default();
+    let listener = bind(&mut streams, 1, "session-a");
+    let mut wire = ScriptedListenerWire::default();
+    let mut current = begin(&mut streams, "session-a", "current");
+    streams.bind(CONNECTION, Some("session-b"));
+    assert!(begin(&mut streams, "session-b", "older").is_empty());
+    assert!(
+        streams
+            .begin_reply("session-b", "conversation-b", "newest", "newest text")
+            .is_empty(),
+        "a held reply is not synthesized yet"
+    );
+    assert!(streams.take_due().is_empty(), "nothing is due mid-reply");
+
+    chunk(&mut streams, &mut current, &mut wire);
+    streams.finish(&mut current, ListenerOutcome::Finished, &mut wire);
+    let mut due = streams.take_due();
+    assert_eq!(due.len(), 1, "nothing older is replayed");
+    let mut held = due.pop().unwrap();
+    assert_eq!(held.text, "newest text");
+    assert_eq!(held.listeners.reply_id(), "newest");
+    assert_eq!(held.listeners.session_id(), "session-b");
+    let moved = streams.listener(CONNECTION).unwrap();
+    assert_ne!(moved, listener);
+    assert_eq!(held.listeners.listeners(), [moved]);
+    assert_eq!(
+        chunk(&mut streams, &mut held.listeners, &mut wire),
+        vec![moved]
+    );
+    let WsFrame::Text(metadata) = &wire_frames(&mut streams, &mut held.listeners)[0] else {
+        panic!("metadata comes first");
+    };
+    assert!(metadata.contains("\"conversation_id\":\"conversation-b\""));
+    assert!(
+        streams.take_due().is_empty(),
+        "a due reply is handed out once"
+    );
+}
+
+/// Push one more chunk and return its frames.
+fn wire_frames(streams: &mut ListenerStreams, reply: &mut ReplyListeners) -> [WsFrame; 2] {
+    let mut wire = ScriptedListenerWire::default();
+    streams.push(reply, 24000, &[9, 9], &mut wire);
+    let (receipt, frames) = wire.audio.pop().expect("one pair");
+    streams.written(receipt);
+    frames
+}
+
+/// A listener in a reply on session A with a reply held for session B.
+fn holding() -> (ListenerStreams, ReplyListeners, ScriptedListenerWire) {
+    let mut streams = ListenerStreams::default();
+    bind(&mut streams, 1, "session-a");
+    let current = begin(&mut streams, "session-a", "current");
+    streams.bind(CONNECTION, Some("session-b"));
+    assert!(begin(&mut streams, "session-b", "held").is_empty());
+    (streams, current, ScriptedListenerWire::default())
+}
+
+#[test]
+fn focus_moving_again_drops_the_held_reply() {
+    let (mut streams, mut current, mut wire) = holding();
+    streams.bind(CONNECTION, Some("session-c"));
+    streams.finish(&mut current, ListenerOutcome::Finished, &mut wire);
+    assert!(streams.take_due().is_empty());
+    assert!(streams.is_spoken("session-c"));
+    assert!(!streams.is_spoken("session-b"));
+}
+
+#[test]
+fn turning_off_drops_the_held_reply_and_stops_audio_at_once() {
+    let (mut streams, mut current, mut wire) = holding();
+    let listener = streams.listener(CONNECTION).unwrap();
+    assert!(streams.set_enabled(CONNECTION, false));
+    assert!(chunk(&mut streams, &mut current, &mut wire).is_empty());
+    streams.finish(&mut current, ListenerOutcome::Finished, &mut wire);
+    assert!(
+        wire.terminal.is_empty(),
+        "the listener already left the reply"
+    );
+    assert!(streams.take_due().is_empty());
+    assert!(!streams.is_spoken("session-a"));
+    assert!(!streams.is_spoken("session-b"));
+    let moved = streams.listener(CONNECTION).unwrap();
+    assert_ne!(moved, listener);
+    assert!(streams.set_enabled(CONNECTION, true));
+    assert!(
+        streams.is_spoken("session-b"),
+        "the move applied when it left"
+    );
+}
+
+#[test]
+fn pinning_drops_a_pending_move_and_ignores_focus() {
+    let (mut streams, mut current, mut wire) = holding();
+    let listener = streams.listener(CONNECTION).unwrap();
+    assert!(streams.set_pinned(CONNECTION, true));
+    assert!(!streams.is_spoken("session-b"));
+    assert_eq!(streams.bind(CONNECTION, Some("session-c")), Some(listener));
+    assert_eq!(chunk(&mut streams, &mut current, &mut wire), vec![listener]);
+    streams.finish(&mut current, ListenerOutcome::Finished, &mut wire);
+    assert!(streams.take_due().is_empty());
+    assert_eq!(streams.listener(CONNECTION), Some(listener));
+    assert!(streams.is_spoken("session-a"));
+    assert!(!streams.is_spoken("session-c"));
+
+    // Pinned and idle: focus still does not move it. Unpinned, it does.
+    assert_eq!(streams.bind(CONNECTION, Some("session-c")), Some(listener));
+    assert!(streams.set_pinned(CONNECTION, false));
+    let moved = streams.bind(CONNECTION, Some("session-c")).unwrap();
+    assert_ne!(moved, listener);
+    assert!(streams.is_spoken("session-c"));
+}
+
+#[test]
+fn failure_during_a_deferred_move_still_speaks_the_held_reply() {
+    let (mut streams, mut current, mut wire) = holding();
+    let listener = streams.listener(CONNECTION).unwrap();
+    streams.finish(&mut current, ListenerOutcome::Failed, &mut wire);
+    assert_eq!(
+        wire.terminal,
+        vec![(listener, "current".into(), ListenerOutcome::Failed)]
+    );
+    let due = streams.take_due();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].listeners.reply_id(), "held");
+}
+
+#[test]
+fn an_abandoned_reply_applies_the_move_without_a_terminal_frame() {
+    let (mut streams, mut current, mut wire) = holding();
+    streams.abandon(&mut current);
+    assert!(wire.terminal.is_empty());
+    let due = streams.take_due();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].listeners.session_id(), "session-b");
+    streams.push(&mut current, 24000, &[0, 1], &mut wire);
+    assert!(wire.audio.is_empty(), "an abandoned reply sends nothing");
+}
+
+#[test]
+fn stopping_a_session_drops_replies_held_for_it() {
+    let (mut streams, mut current, mut wire) = holding();
+    streams.stop_session("session-b");
+    streams.finish(&mut current, ListenerOutcome::Finished, &mut wire);
+    assert!(streams.take_due().is_empty());
+    assert!(streams.is_spoken("session-b"), "the move itself stands");
+}
+
+#[test]
+fn a_listener_that_fell_behind_keeps_speech_and_pin() {
+    let mut streams = ListenerStreams::default();
+    let listener = bind(&mut streams, 1, "session-a");
+    assert!(streams.set_pinned(CONNECTION, true));
+    let mut wire = ScriptedListenerWire::default();
+    let mut reply = begin(&mut streams, "session-a", "reply");
+    streams.push(&mut reply, 24000, &[0, 1], &mut wire);
+    streams.push(&mut reply, 24000, &[2, 3], &mut wire);
+    assert_eq!(
+        wire.terminal,
+        vec![(listener, "reply".into(), ListenerOutcome::FellBehind)]
+    );
+    let renewed = streams
+        .listener(CONNECTION)
+        .expect("the listener keeps its subscription");
+    assert_ne!(renewed, listener, "late receipts stay rejected");
+    assert!(streams.is_spoken("session-a"), "speech stays on");
+    assert_eq!(
+        streams.bind(CONNECTION, Some("session-b")),
+        Some(renewed),
+        "the pin stays"
+    );
+    wire.audio.clear();
+    let mut next = begin(&mut streams, "session-a", "next");
+    assert_eq!(chunk(&mut streams, &mut next, &mut wire), vec![renewed]);
+}
+
+#[test]
+fn a_second_reply_waits_for_a_listener_already_speaking() {
+    // One reply at a time per listener; the owner serializes a session's replies.
+    let mut streams = ListenerStreams::default();
+    let listener = bind(&mut streams, 1, "session");
+    let mut wire = ScriptedListenerWire::default();
+    let mut first = begin(&mut streams, "session", "first");
+    assert!(begin(&mut streams, "session", "second").is_empty());
+    streams.finish(&mut first, ListenerOutcome::Finished, &mut wire);
+    let mut third = begin(&mut streams, "session", "third");
+    assert_eq!(third.listeners(), [listener]);
+    streams.finish(&mut third, ListenerOutcome::Finished, &mut wire);
 }
 
 #[cfg(feature = "local-tts")]

@@ -11,13 +11,18 @@ use gobby_core::session_variables::mutate_in;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::counted_calls::{already_counted, remember_counted};
+
 const COUNT: &str = "subagent_count";
 const FLAG: &str = "is_subagent";
+/// The session's last counted tool call ids, so a replay of one counts nothing.
+const COUNTED_CALLS: &str = "subagent_count_call_ids";
 
 /// What counting the inherited subagent did to the session's stored variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InheritedTtyCount {
-    /// A native subagent was already in flight; nothing was written.
+    /// Nothing was written: a native subagent was already in flight, or this tool call id
+    /// already counted.
     AlreadyActive,
     /// The counter was adjusted and the flag derived from it.
     Counted {
@@ -26,7 +31,8 @@ pub enum InheritedTtyCount {
     },
 }
 
-/// Count one inherited-TTY subagent on `session_id` unless one is already active.
+/// Count one inherited-TTY subagent on `session_id` unless one is already active or the tool
+/// call `call_id` already counted it. With no call id it counts as Python does.
 ///
 /// Python checks (`session_has_active_native_subagent`) and adjusts
 /// (`adjust_counter_and_derive_boolean`) in two transactions; both run here on one
@@ -34,18 +40,31 @@ pub enum InheritedTtyCount {
 pub async fn count_inherited_tty_subagent(
     pool: &Pool,
     session_id: Uuid,
+    call_id: Option<&str>,
 ) -> Result<InheritedTtyCount, DomainError> {
+    let call_id = call_id.filter(|id| !id.is_empty());
     pool.transaction(None, async |txn| {
-        mutate_in(txn, session_id, &[COUNT, FLAG], false, count).await
+        mutate_in(
+            txn,
+            session_id,
+            &[COUNT, FLAG, COUNTED_CALLS],
+            false,
+            |variables| count(variables, call_id),
+        )
+        .await
     })
     .await
     .map_err(DomainError::internal)
 }
 
-fn count(variables: &mut Map<String, Value>) -> (InheritedTtyCount, bool) {
+fn count(variables: &mut Map<String, Value>, call_id: Option<&str>) -> (InheritedTtyCount, bool) {
     let flag = variables.get(FLAG).is_some_and(truthy);
-    if flag || variables.get(COUNT).is_some_and(positive_int) {
+    let counted = call_id.is_some_and(|id| already_counted(variables, COUNTED_CALLS, id));
+    if counted || flag || variables.get(COUNT).is_some_and(positive_int) {
         return (InheritedTtyCount::AlreadyActive, false);
+    }
+    if let Some(id) = call_id {
+        remember_counted(variables, COUNTED_CALLS, id);
     }
     // Only a stored JSON integer counts; anything else restarts from zero.
     let stored = variables.get(COUNT).and_then(Value::as_i64).unwrap_or(0);

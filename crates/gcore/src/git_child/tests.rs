@@ -2,6 +2,8 @@ use super::{
     CLONE_ENV_ALLOW, GitChildError, GitExit, GitHubRepository, clone_github, github_clone_command,
     is_git_variable, run_git,
 };
+#[cfg(unix)]
+use super::{run_git_in_c_locale, run_git_with_protocols};
 use crate::child::{EnvPolicy, ProviderEnvironment, compose_env};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -348,6 +350,242 @@ fn github_clone_policy_pins_isolated_profile_without_launch() {
     .map(|(name, value)| (OsString::from(name), OsString::from(value)))
     .collect();
     assert_eq!(child, expected);
+}
+
+#[cfg(unix)]
+fn write_program(path: &Path, body: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::write(path, format!("#!/bin/sh\n{body}\n"))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// A repository with one commit, and a marker file outside it that its programs append to.
+#[cfg(unix)]
+struct ProgramRepo {
+    _temp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    programs: std::path::PathBuf,
+    marker: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ProgramRepo {
+    fn new() -> anyhow::Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let repo = Self {
+            root: base.join("repo"),
+            programs: base.join("programs"),
+            marker: base.join("marker"),
+            _temp: temp,
+        };
+        fs::create_dir(&repo.root)?;
+        fs::create_dir(&repo.programs)?;
+        let programs = repo.programs.to_string_lossy().into_owned();
+        for args in [
+            &["init", "--quiet", "-b", "main"][..],
+            &["config", "user.name", "Fixture"],
+            &["config", "user.email", "fixture@example.invalid"],
+            &["config", "commit.gpgSign", "false"],
+            &["config", "core.hooksPath", &programs],
+        ] {
+            fixture_git(&repo.root, args)?;
+        }
+        repo.commit("tracked.txt", "one\n")?;
+        Ok(repo)
+    }
+
+    fn commit(&self, name: &str, text: &str) -> anyhow::Result<()> {
+        fs::write(self.root.join(name), text)?;
+        fixture_git(&self.root, &["add", name])?;
+        fixture_git(&self.root, &["commit", "--quiet", "-m", name])?;
+        Ok(())
+    }
+
+    /// Writes a program that records each run, then runs `body`.
+    fn program(&self, name: &str, body: &str) -> anyhow::Result<String> {
+        let path = self.programs.join(name);
+        let marker = self.marker.display();
+        write_program(&path, &format!("echo {name} >> '{marker}'\n{body}"))?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    /// The programs that ran since the last call.
+    fn take_runs(&self) -> anyhow::Result<String> {
+        let runs = match fs::read_to_string(&self.marker) {
+            Ok(runs) => runs,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+        fs::write(&self.marker, "")?;
+        Ok(runs)
+    }
+
+    /// Makes the index's stat data for the tracked file stale without a content change.
+    fn age_tracked_file(&self, seconds: u64) -> anyhow::Result<()> {
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        fs::File::options()
+            .write(true)
+            .open(self.root.join("tracked.txt"))?
+            .set_modified(time)?;
+        Ok(())
+    }
+
+    fn run(&self, args: &[&str]) -> anyhow::Result<super::GitOutput> {
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        let output = run_git(&self.root, &args, None, GIT_TIMEOUT)?;
+        anyhow::ensure!(output.status == GitExit::Code(0), "{output:?}");
+        Ok(output)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_git_overrides_the_repository_file_monitor() -> anyhow::Result<()> {
+    for scope in ["--local", "--worktree"] {
+        let repo = ProgramRepo::new()?;
+        let monitor = repo.program("monitor", r"printf 'token\0/\0'")?;
+        fixture_git(&repo.root, &["config", "extensions.worktreeConfig", "true"])?;
+        fixture_git(&repo.root, &["config", scope, "core.fsmonitor", &monitor])?;
+        fs::write(repo.root.join("tracked.txt"), "two\n")?;
+
+        fixture_git(&repo.root, &["status", "--porcelain"])?;
+        assert_ne!(repo.take_runs()?, "", "{scope}: the fixture program works");
+
+        let output = repo.run(&["status", "--porcelain"])?;
+        assert_eq!(output.stdout, b" M tracked.txt\n", "{scope}");
+        assert_eq!(repo.take_runs()?, "", "{scope}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_git_overrides_the_repository_signature_display() -> anyhow::Result<()> {
+    let repo = ProgramRepo::new()?;
+    let signer = repo.program(
+        "signer",
+        "cat > /dev/null\nprintf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n\
+         echo '-----BEGIN PGP SIGNATURE-----'",
+    )?;
+    fixture_git(&repo.root, &["config", "gpg.program", &signer])?;
+    fixture_git(&repo.root, &["config", "log.showSignature", "true"])?;
+    let commit = ["commit", "--quiet", "--allow-empty", "-S", "-m", "signed"];
+    fixture_git(&repo.root, &commit)?;
+
+    for args in [
+        ["log", "-1", "--format=%s"],
+        ["show", "--no-patch", "--format=%s"],
+    ] {
+        repo.take_runs()?;
+        fixture_git(&repo.root, &args)?;
+        assert_ne!(repo.take_runs()?, "", "{args:?}: the fixture program works");
+
+        let output = repo.run(&args)?;
+        assert_eq!(output.stdout, b"signed\n", "{args:?}");
+        assert_eq!(repo.take_runs()?, "", "{args:?}");
+    }
+    Ok(())
+}
+
+/// The runners that set a variable of their own keep it.
+#[cfg(unix)]
+#[test]
+fn every_git_runner_overrides_the_repository_file_monitor() -> anyhow::Result<()> {
+    let repo = ProgramRepo::new()?;
+    let monitor = repo.program("monitor", r"printf 'token\0/\0'")?;
+    fixture_git(&repo.root, &["config", "core.fsmonitor", &monitor])?;
+    fixture_git(
+        &repo.root,
+        &[
+            "config",
+            "alias.variables",
+            "!echo \"$LC_ALL.$GIT_ALLOW_PROTOCOL\"",
+        ],
+    )?;
+    let status = ["status", "--porcelain"].map(OsString::from);
+    let variables = [OsString::from("variables")];
+    fixture_git(&repo.root, &["status", "--porcelain"])?;
+    assert_ne!(repo.take_runs()?, "", "the fixture program works");
+
+    let locale = run_git_in_c_locale(&repo.root, &variables, GIT_TIMEOUT)?;
+    assert!(locale.stdout.starts_with(b"C."), "{locale:?}");
+    let protocols = run_git_with_protocols(&repo.root, &variables, GIT_TIMEOUT, "https")?;
+    assert!(protocols.stdout.ends_with(b".https\n"), "{protocols:?}");
+
+    repo.take_runs()?;
+    run_git_in_c_locale(&repo.root, &status, GIT_TIMEOUT)?;
+    let locale = repo.take_runs()?;
+    run_git_with_protocols(&repo.root, &status, GIT_TIMEOUT, "https")?;
+    assert_eq!([locale, repo.take_runs()?], ["", ""]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_git_overrides_a_submodules_file_monitor() -> anyhow::Result<()> {
+    let repo = ProgramRepo::new()?;
+    let sub = repo.root.join("sub");
+    fs::create_dir(&sub)?;
+    fixture_git(&sub, &["init", "--quiet", "-b", "main"])?;
+    for (name, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.invalid"),
+        ("commit.gpgSign", "false"),
+    ] {
+        fixture_git(&sub, &["config", name, value])?;
+    }
+    fs::write(sub.join("inner.txt"), "one\n")?;
+    fixture_git(&sub, &["add", "inner.txt"])?;
+    fixture_git(&sub, &["commit", "--quiet", "-m", "inner"])?;
+    fixture_git(&repo.root, &["add", "sub"])?;
+    fixture_git(&repo.root, &["commit", "--quiet", "-m", "sub"])?;
+    let monitor = repo.program("monitor", r"printf 'token\0/\0'")?;
+    fixture_git(&sub, &["config", "core.fsmonitor", &monitor])?;
+    fs::write(sub.join("inner.txt"), "two\n")?;
+
+    fixture_git(&repo.root, &["status", "--porcelain"])?;
+    assert_ne!(repo.take_runs()?, "", "the submodule program works");
+
+    let output = repo.run(&["status", "--porcelain"])?;
+    assert_eq!(output.stdout, b" M sub\n");
+    assert_eq!(repo.take_runs()?, "");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_git_status_leaves_a_stale_index_alone() -> anyhow::Result<()> {
+    let repo = ProgramRepo::new()?;
+    repo.program("post-index-change", "")?;
+
+    repo.age_tracked_file(1_600_000_000)?;
+    fixture_git(&repo.root, &["status", "--porcelain"])?;
+    assert_ne!(repo.take_runs()?, "", "the fixture hook works");
+
+    repo.age_tracked_file(1_500_000_000)?;
+    let output = repo.run(&["status", "--porcelain"])?;
+    assert_eq!(output.stdout, b"");
+    assert_eq!(repo.take_runs()?, "");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_git_merge_still_runs_the_owners_hook() -> anyhow::Result<()> {
+    let repo = ProgramRepo::new()?;
+    fixture_git(&repo.root, &["checkout", "--quiet", "-b", "topic"])?;
+    repo.commit("topic.txt", "topic\n")?;
+    fixture_git(&repo.root, &["checkout", "--quiet", "main"])?;
+    repo.program("post-merge", "")?;
+    repo.take_runs()?;
+
+    repo.run(&["merge", "--quiet", "--no-ff", "--no-edit", "topic"])?;
+    assert_eq!(repo.take_runs()?, "post-merge\n");
+    assert!(repo.root.join("topic.txt").is_file());
+    Ok(())
 }
 
 fn init_repo() -> anyhow::Result<tempfile::TempDir> {

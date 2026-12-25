@@ -10,7 +10,7 @@
 //! (`graph clear`, `graph rebuild`, `graph cleanup-orphans`, the index-time sweep) pass `None` and
 //! run to completion.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use gobby_core::falkor::GraphClient;
@@ -73,13 +73,15 @@ pub(crate) trait BatchExecutor {
 impl BatchExecutor for GraphClient {
     fn run_batch(&mut self, query: &TypedQuery) -> anyhow::Result<u64> {
         let rows = self.query(&query.cypher, Some(query.params.clone()))?;
-        let deleted = rows
-            .first()
-            .and_then(|row| row.get("deleted"))
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow::anyhow!("graph delete batch returned no `deleted` count"))?;
-        Ok(deleted)
+        deleted_count(&rows)
     }
+}
+
+fn deleted_count(rows: &[gobby_core::falkor::Row]) -> anyhow::Result<u64> {
+    rows.first()
+        .and_then(|row| row.get("deleted"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow::anyhow!("graph delete batch returned no `deleted` count"))
 }
 
 /// Re-asserted before every batch: the snapshot suspension in production.
@@ -124,6 +126,9 @@ pub(crate) fn execute_batched(
         query.insert_param("limit", TypedValue::Integer(limit))?;
         let deleted = match executor.run_batch(&query) {
             Ok(deleted) => deleted,
+            Err(error) if error.is::<OrphanGraphDeadline>() => {
+                return Ok(BatchOutcome::Deferred(total));
+            }
             Err(error) if limit > MIN_BATCH && format!("{error:#}").contains(SERVER_TIMEOUT) => {
                 // The timed-out batch was rolled back; past the deadline it is left for later.
                 if deadline_passed(deadline) {
@@ -140,6 +145,44 @@ pub(crate) fn execute_batched(
         }
         if deadline_passed(deadline) {
             return Ok(BatchOutcome::Deferred(total));
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct OrphanGraphDeadline;
+
+impl std::fmt::Display for OrphanGraphDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("orphan graph cleanup deadline reached")
+    }
+}
+
+impl std::error::Error for OrphanGraphDeadline {}
+
+pub(super) fn orphan_graph_budget(deadline: Instant) -> anyhow::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.as_millis() == 0 {
+        return Err(OrphanGraphDeadline.into());
+    }
+    Ok(remaining)
+}
+
+struct OrphanBatchExecutor<'a> {
+    client: &'a mut GraphClient,
+    deadline: Instant,
+}
+
+impl BatchExecutor for OrphanBatchExecutor<'_> {
+    fn run_batch(&mut self, query: &TypedQuery) -> anyhow::Result<u64> {
+        let budget = orphan_graph_budget(self.deadline)?;
+        match self
+            .client
+            .query_with_budget(&query.cypher, Some(query.params.clone()), budget)
+        {
+            Ok(rows) => deleted_count(&rows),
+            Err(_) if deadline_passed(Some(self.deadline)) => Err(OrphanGraphDeadline.into()),
+            Err(error) => Err(error),
         }
     }
 }
@@ -173,19 +216,19 @@ impl CodeGraph<'_> {
         gate: &mut impl BatchGate,
         deadline: Option<Instant>,
     ) -> anyhow::Result<BatchOutcome> {
-        let queries = clear_project_queries(self.project_id)?;
-        let relationship_queries = queries
-            .len()
-            .saturating_sub(super::deletion::NODE_LABELS.len());
-        let limited = queries.into_iter().enumerate().map(|(index, query)| {
-            let limit = if index < relationship_queries {
-                REL_BATCH
-            } else {
-                NODE_BATCH
-            };
-            (query, limit)
-        });
-        execute_all_batched(self.client, gate, limited, deadline)
+        clear_project_batches(self.project_id, self.client, gate, deadline)
+    }
+
+    pub(super) fn clear_orphan_in_batches(
+        &mut self,
+        gate: &mut impl BatchGate,
+        deadline: Instant,
+    ) -> anyhow::Result<BatchOutcome> {
+        let mut executor = OrphanBatchExecutor {
+            client: self.client,
+            deadline,
+        };
+        clear_project_batches(self.project_id, &mut executor, gate, Some(deadline))
     }
 
     /// Delete this project's orphan placeholders in bounded batches.
@@ -199,6 +242,27 @@ impl CodeGraph<'_> {
             .map(|query| (query, NODE_BATCH));
         execute_all_batched(self.client, gate, queries, deadline)
     }
+}
+
+fn clear_project_batches(
+    project_id: &str,
+    executor: &mut impl BatchExecutor,
+    gate: &mut impl BatchGate,
+    deadline: Option<Instant>,
+) -> anyhow::Result<BatchOutcome> {
+    let queries = clear_project_queries(project_id)?;
+    let relationship_queries = queries
+        .len()
+        .saturating_sub(super::deletion::NODE_LABELS.len());
+    let limited = queries.into_iter().enumerate().map(|(index, query)| {
+        let limit = if index < relationship_queries {
+            REL_BATCH
+        } else {
+            NODE_BATCH
+        };
+        (query, limit)
+    });
+    execute_all_batched(executor, gate, limited, deadline)
 }
 
 /// One bulk operation's hold on the store's snapshot schedule, released when it is dropped
@@ -217,6 +281,22 @@ impl SnapshotHold {
     /// later than `deadline`; refuses when none is configured or the store refuses the
     /// suspension.
     pub(crate) fn acquire(ctx: &Context, deadline: Option<Instant>) -> anyhow::Result<Self> {
+        Self::acquire_inner(ctx, deadline, None)
+    }
+
+    pub(crate) fn acquire_bounded(
+        ctx: &Context,
+        work: Instant,
+        cleanup: Instant,
+    ) -> anyhow::Result<Self> {
+        Self::acquire_inner(ctx, Some(work), Some(cleanup))
+    }
+
+    fn acquire_inner(
+        ctx: &Context,
+        deadline: Option<Instant>,
+        cleanup: Option<Instant>,
+    ) -> anyhow::Result<Self> {
         let config = ctx.falkordb.as_ref().ok_or(GraphReadError::NotConfigured)?;
         let store = (config.host.clone(), config.port);
         #[cfg(test)]
@@ -227,8 +307,14 @@ impl SnapshotHold {
                 ensures_before_failure: hold_observer::failure_after(),
             });
         }
-        let suspension = SnapshotSuspension::acquire(&config.connection_config(), deadline)
-            .context("suspend FalkorDB snapshots for a bulk graph delete")?;
+        let config = config.connection_config();
+        let suspension = match (deadline, cleanup) {
+            (Some(work), Some(cleanup)) => {
+                SnapshotSuspension::acquire_bounded(&config, work, cleanup)
+            }
+            _ => SnapshotSuspension::acquire(&config, deadline),
+        }
+        .context("suspend FalkorDB snapshots for a bulk graph delete")?;
         Ok(Self {
             suspension: Some(suspension),
             store,

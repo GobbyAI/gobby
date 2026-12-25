@@ -11,17 +11,36 @@ HOOK_TRANSPORT_WINDOW_SECONDS = 30.0
 
 
 class CodexHookObservationConfig(BaseModel):
-    """Byte budgets for reading an admitted local Codex rollout."""
+    """Read budgets for an admitted local Codex rollout."""
 
     pending_bytes: int = Field(
         default=16 * 1024 * 1024,
         gt=0,
-        description="Maximum complete rollout size for pending shell workdir evidence",
+        description=(
+            "Retired from use by #27188; kept until the Python config model retires. Bounds nothing"
+        ),
     )
     tail_bytes: int = Field(
         default=1024 * 1024,
         gt=0,
         description="Maximum rollout tail size for completed commands and reasoning effort",
+    )
+    rollout_reader_max_entries: int = Field(
+        default=64,
+        gt=0,
+        description="Rollouts whose verified prefix stays cached for pending shell workdir proof",
+    )
+    pending_record_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description="Re-reads of a rollout whose pending shell record may still be mid-write",
+    )
+    pending_record_retry_interval_ms: int = Field(
+        default=200,
+        ge=0,
+        le=1000,
+        description="Milliseconds between pending shell record re-reads",
     )
 
 
@@ -56,6 +75,24 @@ class HookTimeoutConfig(BaseModel):
         gt=0,
         description="Provider hook timeout in seconds emitted by supported installers.",
     )
+    inline_mcp_wait_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=30,
+        description="Maximum hook wait for an inline MCP call, capped by the effect's limit.",
+    )
+    inline_mcp_shared_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=120,
+        description="Timeout in seconds for a shared inline MCP execution.",
+    )
+    inline_mcp_credential_ttl_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=60,
+        description="Lifetime in seconds of a per-call credential for inline MCP compatibility.",
+    )
     additional_context_limit: int = Field(
         default=9_950,
         description=(
@@ -72,12 +109,37 @@ class HookTimeoutConfig(BaseModel):
             "use additional_context_limit."
         ),
     )
+    pending_message_context_budget: int = Field(
+        default=6_500,
+        gt=0,
+        description="Maximum characters of pending inter-session messages in a Native hook answer.",
+    )
+    pending_message_inline_limit: int = Field(
+        default=2_000,
+        gt=0,
+        description="Maximum characters of a pending message body before a Native hook uses a reference.",
+    )
+    grok_pending_message_selection: int = Field(
+        default=16,
+        gt=0,
+        description="Maximum pending inter-session messages considered for one Native Grok briefing.",
+    )
     claude_saved_result_bytes: int = Field(
         default=16 * 1024 * 1024,
         gt=0,
         description=(
             "Largest saved Claude MCP result, in bytes, that the native hook door reads "
             "back in place of its notice. A larger result keeps the notice."
+        ),
+    )
+    blocking_call_reserve: float = Field(
+        default=2.0,
+        ge=0,
+        description=(
+            "Seconds the native hook door keeps free at the end of adapter_timeout, so a "
+            "required rule call that runs out of time still blocks instead of timing the "
+            "hook out. Python's own dispatcher does not read it. The default was chosen, "
+            "not measured."
         ),
     )
 

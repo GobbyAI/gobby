@@ -1,5 +1,6 @@
 //! One delivery's adapter steps: the translation in and the rendering out.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::error::Error;
 use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom};
@@ -8,31 +9,43 @@ use std::sync::Arc;
 
 use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres_pool::Pool;
+use gobby_core::telemetry::Telemetry;
 use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission, AgyDispatches, render_hook};
+use gobby_ingress::adapters::capabilities::{ContextChannel, provider_capabilities};
 use gobby_ingress::adapters::claude::ClaudeAdapter;
 use gobby_ingress::adapters::codex::CodexAdapter;
 use gobby_ingress::adapters::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
-use gobby_ingress::adapters::degradation::{ContextEffect, ContextError};
+use gobby_ingress::adapters::degradation::{
+    AdapterDegradation, AdapterDegradationKind, ContextEffect, ContextError, ContextPiece,
+    carried_context, carried_context_variable,
+};
 use gobby_ingress::adapters::droid::DroidAdapter;
 use gobby_ingress::adapters::grok::{GrokAdapter, GrokSpillReader};
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::adapters::{Adapter, AdapterKind};
 use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::{AdapterDelivery, Envelope};
+use gobby_ingress::pipeline::response::count_adapter_degradation;
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::variables::stored_or_default;
 use gobby_workflows::engine::driver::SessionBinding;
+use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::{HookEvent, HookEventType, HookResponse};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use super::replay_evidence::DeliveryCaller;
 use super::{CodexObservationsPort, UnboundCheckoutBackend, failed};
-use crate::nodes::hooks::codex_observations::{CodexObservationLimits, ReadWindow, read_held};
+use crate::nodes::hooks::codex_observations::CodexObservationLimits;
+use crate::nodes::hooks::codex_observations::held_read::{ReadWindow, read_held};
 
 type NativeError = Box<dyn Error + Send + Sync>;
 type ContextEffects<'a> = dyn FnMut(ContextEffect) -> Result<(), String> + 'a;
+type Recorder<'a> = dyn Fn(AdapterDegradation<'_>) + 'a;
 
 /// The verified row as the proof a claim merge compares with the stored one. Its project is
 /// the row's own, never the delivery's.
@@ -43,6 +56,8 @@ pub(in crate::front_door) fn row_binding(row: &SessionRow) -> SessionBinding {
         project_id: row.project_id,
         source: row.source.clone(),
         external_id: row.external_id.clone(),
+        // The delivery's agent is not known here.
+        agent_matches: false,
     }
 }
 
@@ -50,6 +65,21 @@ pub(super) struct RenderedDecision {
     pub(super) response: Map<String, Value>,
     pub(super) context_shown: bool,
     pub(super) step_notice_ids: Vec<Uuid>,
+    /// The carried queue's remainder, staged under its channel's variable.
+    pub(super) queue: StagedEffects,
+}
+
+impl RenderedDecision {
+    /// The pass's `staged` effects as its receipt carries them. A receipt must not mark what the
+    /// CLI never saw as delivered; shown context stages its notices and the queue's remainder.
+    pub(super) fn carried(&self, staged: StagedEffects) -> StagedEffects {
+        if !self.context_shown {
+            return StagedEffects::default();
+        }
+        let mut staged = staged.merge(&self.queue);
+        staged.retain_rendered_step_notices(&self.step_notice_ids);
+        staged
+    }
 }
 
 /// What a Codex step reads its session's rollout with.
@@ -152,6 +182,9 @@ pub(super) struct Translator {
     pub(super) hub: Uuid,
     /// The delivery's checked session row, when it has one.
     pub(super) row: Option<SessionRow>,
+    pub(super) caller: DeliveryCaller,
+    /// Where the adapters count the degradations they report.
+    pub(super) telemetry: &'static Telemetry,
 }
 
 impl Translator {
@@ -173,7 +206,7 @@ impl Translator {
             None => self.codex_permit().await?,
             held => held,
         };
-        self.step(permit, |native, delivery| native.to_event(delivery))
+        self.step(permit, |native, delivery, _| native.to_event(delivery))
             .await
     }
 
@@ -190,10 +223,13 @@ impl Translator {
     /// observations again), and whether its context went with it. A denial whose
     /// context cannot be carried is rendered again without it, so the tool stays blocked; so
     /// is an AGY forced continuation, which is its denied turn end. Any other answer keeps
-    /// the error.
+    /// the error. A Grok or Droid answer pages through `carrier`'s session queue, read only
+    /// when a receipt can carry its remainder (degradation.py:168-221), and each paging is
+    /// counted under that queue's channel (degradation.py:201-213).
     pub(super) async fn render_decision(
         self: &Arc<Self>,
         response: HookResponse,
+        carrier: Option<(Uuid, &Pool)>,
     ) -> Result<RenderedDecision, AdapterExecutionError> {
         let bare = HookResponse {
             decision: response.decision,
@@ -202,25 +238,51 @@ impl Translator {
             ..HookResponse::default()
         };
         let agy = self.kind == AdapterKind::Agy;
+        let (channel, variable, pending) = match self.carried_queue(carrier).await {
+            Some((channel, variable, pending)) => (Some(channel), Some(variable), pending),
+            None => (None, None, None),
+        };
         let permit = self.codex_permit().await?;
-        self.step(permit, move |native, _| {
+        self.step(permit, move |native, delivery, record| {
             let mut step_notice_ids = Vec::new();
-            let error = match native.to_native(response, &mut |effect| {
-                if let ContextEffect::StepNoticesEmitted(ids) = effect {
-                    step_notice_ids.extend(ids);
+            let mut remainder = None;
+            let error = match native.to_native(response, pending, &mut |effect| {
+                match effect {
+                    ContextEffect::StepNoticesEmitted(ids) => step_notice_ids.extend(ids),
+                    ContextEffect::Stage(rows) => remainder = Some(rows),
+                    // The report's sizes stay out of the counter.
+                    ContextEffect::Report(_) => record(AdapterDegradation {
+                        provider: delivery.source,
+                        hook_type: delivery.hook_type,
+                        kind: AdapterDegradationKind::ContextPaged,
+                        response_field: "context",
+                        destination_channel: channel.unwrap_or(ContextChannel::None.as_str()),
+                        detail: None,
+                    }),
                 }
                 Ok(())
             }) {
                 Err(error) if error.is::<ContextError>() => error,
                 rendered => {
+                    let queue = match remainder.zip(variable) {
+                        // An emptied queue stages null, which clears it.
+                        Some((rows, variable)) => StagedEffects {
+                            session_variables: Some(json!({
+                                variable: if rows.is_empty() { Value::Null } else { json!(rows) },
+                            })),
+                            ..StagedEffects::default()
+                        },
+                        None => StagedEffects::default(),
+                    };
                     return rendered.map(|response| RenderedDecision {
                         response,
                         context_shown: true,
                         step_notice_ids,
+                        queue,
                     });
                 }
             };
-            match native.to_native(bare, &mut |_| Ok(())) {
+            match native.to_native(bare, None, &mut |_| Ok(())) {
                 Ok(denial) if encodes_denial(&denial) || agy && forces_continue(&denial) => {
                     // hooks.py:868-872. The error names context parts, never their text.
                     tracing::warn!("hook execution failed: {error}");
@@ -228,12 +290,52 @@ impl Translator {
                         response: denial,
                         context_shown: false,
                         step_notice_ids: Vec::new(),
+                        queue: StagedEffects::default(),
                     })
                 }
                 _ => Err(error),
             }
         })
         .await
+    }
+
+    /// Renders a person's `answer` in the provider's grammar. It carries no context.
+    pub(super) fn render_answer(
+        &self,
+        answer: HookResponse,
+    ) -> Result<Map<String, Value>, AdapterExecutionError> {
+        self.with_adapter(move |native, _, _| native.to_native(answer, None, &mut |_| Ok(())))
+    }
+
+    /// The channel and variable of a Grok or Droid hook's carried queue and its rows: the queue
+    /// is absent without a carrier or when it cannot be read (degradation.py:168-221), so
+    /// context that needs a second page keeps today's typed error.
+    async fn carried_queue(
+        &self,
+        carrier: Option<(Uuid, &Pool)>,
+    ) -> Option<(&'static str, Cow<'static, str>, Option<Vec<ContextPiece>>)> {
+        let hook_type = self.envelope.hook_type.as_str();
+        let channel = match self.kind {
+            AdapterKind::Grok => provider_capabilities(&self.envelope.source)?
+                .context_channel_for(hook_type)
+                .as_str(),
+            AdapterKind::Droid => DroidAdapter::context_channel(hook_type)?,
+            _ => return None,
+        };
+        let variable = carried_context_variable(channel)?;
+        let read = match carrier {
+            Some((session_id, pool)) => Some(
+                pool.read_snapshot(async |tx| stored_or_default(tx, session_id, &variable).await)
+                    .await,
+            ),
+            None => None,
+        };
+        let pending = carried_context(
+            read,
+            |read| read.map(Option::unwrap_or_default),
+            |error| tracing::warn!("the carried context queue could not be read: {error}"),
+        );
+        Some((channel, variable, pending))
     }
 
     /// The permit of a Codex step, whose observations read files. The caller owns the
@@ -254,7 +356,9 @@ impl Translator {
     async fn step<T: Send + 'static>(
         self: &Arc<Self>,
         permit: Option<OwnedSemaphorePermit>,
-        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>) -> Result<T, NativeError> + Send + 'static,
+        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>, &Recorder<'_>) -> Result<T, NativeError>
+        + Send
+        + 'static,
     ) -> Result<T, AdapterExecutionError> {
         let Some(permit) = permit else {
             return self.with_adapter(step);
@@ -270,7 +374,7 @@ impl Translator {
 
     fn with_adapter<T>(
         &self,
-        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>) -> Result<T, NativeError>,
+        step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>, &Recorder<'_>) -> Result<T, NativeError>,
     ) -> Result<T, AdapterExecutionError> {
         let delivery = self.delivery();
         let hook_type = self.envelope.hook_type.as_str();
@@ -283,13 +387,30 @@ impl Translator {
         let local = LocalCheckout::default();
         let mut backend = UnboundCheckoutBackend;
         let mut reads = CheckoutReads::new(self.scope, cwd, &local, &mut backend);
+        // Every adapter counts through this one sink. A hook its provider does not declare
+        // counts as `unknown`, and no detail reaches the counter.
+        let record = |degradation: AdapterDegradation<'_>| {
+            let hook_type = provider_capabilities(degradation.provider)
+                .and_then(|provider| provider.get_hook(degradation.hook_type))
+                .map_or("unknown", |hook| hook.hook_name);
+            count_adapter_degradation(
+                self.telemetry,
+                AdapterDegradation {
+                    hook_type,
+                    detail: None,
+                    ..degradation
+                },
+            );
+        };
         let result = match &self.codex {
             Some(codex) => {
                 let observations =
                     (codex.port.0)(self.scope, self.hub, self.row.as_ref(), codex.limits);
                 step(
-                    &CodexAdapter::new(hook_type, self.scope, &mut reads, observations.as_ref()),
+                    &CodexAdapter::new(hook_type, self.scope, &mut reads, observations.as_ref())
+                        .with_degradation_recorder(&record),
                     &delivery,
+                    &record,
                 )
             }
             None => match self.kind {
@@ -299,8 +420,10 @@ impl Translator {
                         scope: self.scope,
                         overflow: self.overflow.as_ref(),
                         reads: RefCell::new(&mut reads),
+                        record: &record,
                     },
                     &delivery,
+                    &record,
                 ),
                 AdapterKind::Droid => step(
                     &DroidStep {
@@ -308,8 +431,10 @@ impl Translator {
                         scope: self.scope,
                         transcript: self.transcript.as_ref(),
                         reads: RefCell::new(&mut reads),
+                        record: &record,
                     },
                     &delivery,
+                    &record,
                 ),
                 AdapterKind::Agy => step(
                     &AgyStep {
@@ -317,17 +442,20 @@ impl Translator {
                         scope: self.scope,
                         transcript: self.transcript.as_ref(),
                         reads: RefCell::new(&mut reads),
+                        record: &record,
                     },
                     &delivery,
+                    &record,
                 ),
                 _ => step(
-                    &ClaudeAdapter::new(hook_type, self.scope, &mut reads).with_spill_reader(
-                        &|_| match &self.saved_result {
+                    &ClaudeAdapter::new(hook_type, self.scope, &mut reads)
+                        .with_spill_reader(&|_| match &self.saved_result {
                             Ok(text) => Ok(text.clone()),
                             Err(error) => Err(error.kind().into()),
-                        },
-                    ),
+                        })
+                        .with_degradation_recorder(&record),
                     &delivery,
+                    &record,
                 ),
             },
         };
@@ -338,9 +466,12 @@ impl Translator {
 /// The two adapter steps the binding runs, over any adapter.
 trait Native {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError>;
+    /// `pending` is the session's carried queue for the hook's channel, absent when none
+    /// can be carried.
     fn to_native(
         &self,
         response: HookResponse,
+        pending: Option<Vec<ContextPiece>>,
         effects: &mut ContextEffects<'_>,
     ) -> Result<Map<String, Value>, NativeError>;
 }
@@ -353,9 +484,10 @@ impl Native for ClaudeAdapter<'_, '_, UnboundCheckoutBackend> {
     fn to_native(
         &self,
         response: HookResponse,
+        pending: Option<Vec<ContextPiece>>,
         effects: &mut ContextEffects<'_>,
     ) -> Result<Map<String, Value>, NativeError> {
-        self.render_with_context(response, None, ADDITIONAL_CONTEXT_LIMIT, effects)
+        self.render_with_context(response, pending, ADDITIONAL_CONTEXT_LIMIT, effects)
     }
 }
 
@@ -367,9 +499,10 @@ impl Native for CodexAdapter<'_, '_, UnboundCheckoutBackend> {
     fn to_native(
         &self,
         response: HookResponse,
+        pending: Option<Vec<ContextPiece>>,
         effects: &mut ContextEffects<'_>,
     ) -> Result<Map<String, Value>, NativeError> {
-        self.render_with_context(response, None, ADDITIONAL_CONTEXT_LIMIT, effects)
+        self.render_with_context(response, pending, ADDITIONAL_CONTEXT_LIMIT, effects)
     }
 }
 
@@ -379,6 +512,7 @@ struct GrokStep<'a, 'checkout> {
     scope: EpochScope,
     overflow: Option<&'a GrokOverflow>,
     reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+    record: &'a dyn Fn(AdapterDegradation<'_>),
 }
 
 impl Native for GrokStep<'_, '_> {
@@ -387,21 +521,26 @@ impl Native for GrokStep<'_, '_> {
         let reader = self
             .overflow
             .and_then(|overflow| GrokSpillReader::new(&overflow.root, &overflow.session).ok());
-        Ok(GrokAdapter::new(self.scope).translate_event(delivery, &mut reads, reader.as_ref())?)
+        Ok(GrokAdapter::new(self.scope)
+            .with_degradation_recorder(self.record)
+            .translate_event(delivery, &mut reads, reader.as_ref())?)
     }
 
     fn to_native(
         &self,
         response: HookResponse,
+        pending: Option<Vec<ContextPiece>>,
         effects: &mut ContextEffects<'_>,
     ) -> Result<Map<String, Value>, NativeError> {
-        Ok(GrokAdapter::new(self.scope).render_with_context(
-            self.hook_type,
-            &response,
-            None,
-            ADDITIONAL_CONTEXT_LIMIT,
-            effects,
-        )?)
+        Ok(GrokAdapter::new(self.scope)
+            .with_degradation_recorder(self.record)
+            .render_with_context(
+                self.hook_type,
+                &response,
+                pending,
+                ADDITIONAL_CONTEXT_LIMIT,
+                effects,
+            )?)
     }
 }
 
@@ -411,17 +550,16 @@ struct DroidStep<'a, 'checkout> {
     scope: EpochScope,
     transcript: Option<&'a TranscriptRead>,
     reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+    record: &'a dyn Fn(AdapterDegradation<'_>),
 }
 
 impl Native for DroidStep<'_, '_> {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
         let mut reads = self.reads.borrow_mut();
         let mut transcript = self.transcript.map(Transcript::new);
-        let event = DroidAdapter::new(self.scope, &UnboundHelp).translate_event(
-            delivery,
-            &mut reads,
-            transcript.as_mut(),
-        )?;
+        let event = DroidAdapter::new(self.scope, &UnboundHelp)
+            .with_degradation_recorder(self.record)
+            .translate_event(delivery, &mut reads, transcript.as_mut())?;
         // droid.py:131-138, key names only.
         if let Some(event) = &event
             && event.event_type == HookEventType::SessionStart
@@ -442,17 +580,18 @@ impl Native for DroidStep<'_, '_> {
     fn to_native(
         &self,
         response: HookResponse,
+        pending: Option<Vec<ContextPiece>>,
         effects: &mut ContextEffects<'_>,
     ) -> Result<Map<String, Value>, NativeError> {
-        Ok(
-            DroidAdapter::new(self.scope, &UnboundHelp).render_with_context(
+        Ok(DroidAdapter::new(self.scope, &UnboundHelp)
+            .with_degradation_recorder(self.record)
+            .render_with_context(
                 self.hook_type,
                 &response,
-                None,
+                pending,
                 ADDITIONAL_CONTEXT_LIMIT,
                 effects,
-            )?,
-        )
+            )?)
     }
 }
 
@@ -463,6 +602,7 @@ struct AgyStep<'a, 'checkout> {
     scope: EpochScope,
     transcript: Option<&'a TranscriptRead>,
     reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+    record: &'a dyn Fn(AdapterDegradation<'_>),
 }
 
 impl Native for AgyStep<'_, '_> {
@@ -470,25 +610,25 @@ impl Native for AgyStep<'_, '_> {
         let mut reads = self.reads.borrow_mut();
         let mut transcript = self.transcript.map(Transcript::new);
         Ok(
-            AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp).translate_event(
-                delivery,
-                &mut reads,
-                transcript.as_mut(),
-            )?,
+            AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp)
+                .with_degradation_recorder(self.record)
+                .translate_event(delivery, &mut reads, transcript.as_mut())?,
         )
     }
 
     fn to_native(
         &self,
         response: HookResponse,
+        pending: Option<Vec<ContextPiece>>,
         effects: &mut ContextEffects<'_>,
     ) -> Result<Map<String, Value>, NativeError> {
         Ok(
             AgyAdapter::new(self.scope, AgyAdmission::default(), &UnboundHelp)
+                .with_degradation_recorder(self.record)
                 .render_with_context(
                     self.hook,
                     &response,
-                    None,
+                    pending,
                     ADDITIONAL_CONTEXT_LIMIT,
                     effects,
                 )?,
@@ -513,3 +653,7 @@ impl HelpRouting for UnboundHelp {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "steps_tests.rs"]
+mod tests;

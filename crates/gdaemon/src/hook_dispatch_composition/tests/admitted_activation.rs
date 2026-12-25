@@ -56,6 +56,7 @@ impl SessionActivation for ActivationRecorder {
         session_id: Uuid,
         project: Option<Uuid>,
         scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             self.calls.lock().unwrap().push(ActivationCall {
@@ -149,7 +150,7 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
                 observers: fixture.as_ref(),
                 webhooks: fixture.as_ref(),
             };
-            let mut manager = HookManager::default();
+            let manager = HookManager::default();
             for (scope, session_id, refused) in [
                 (EpochScope::Local, FOREIGN_SESSION, true),
                 (EpochScope::Local, LOCAL_SESSION, false),
@@ -159,7 +160,7 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
                 let mut hook = event(session_id);
                 let response = composition
                     .dispatch_with_activation(
-                        &mut manager,
+                        &manager,
                         AdmittedDelivery {
                             event: &mut hook,
                             receipt_delivery_id: None,
@@ -243,7 +244,7 @@ fn dormant_dispatch_reconciles_admitted_activation_before_rules() -> anyhow::Res
             fixture.seen.lock().unwrap().clear();
             let response = composition
                 .dispatch_with_activation(
-                    &mut manager,
+                    &manager,
                     AdmittedDelivery {
                         event: &mut hook,
                         receipt_delivery_id: None,

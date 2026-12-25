@@ -44,9 +44,13 @@ pub(super) fn before_restore_exec(run: impl FnOnce() + 'static) {
     );
 }
 
-fn suspension_holder_exists(conn: &mut redis::Connection) -> anyhow::Result<bool> {
+fn suspension_holder_exists(
+    conn: &mut redis::Connection,
+    deadline: Option<Instant>,
+) -> anyhow::Result<bool> {
     let mut cursor: u64 = 0;
     loop {
+        limit_socket(conn, deadline)?;
         let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
             .arg(cursor)
             .arg("MATCH")
@@ -89,6 +93,57 @@ fn unwatch_snapshot_state(conn: &mut redis::Connection) -> anyhow::Result<()> {
         .context("unwatch snapshot suspension state")
 }
 
+fn require_holder(conn: &mut redis::Connection, holder: &str) -> anyhow::Result<()> {
+    let exists: bool = redis::cmd("EXISTS")
+        .arg(holder)
+        .query(conn)
+        .context("check snapshot suspension holder")?;
+    if !exists {
+        return Err(SnapshotWaitDeferred {
+            waited: Duration::ZERO,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn mutate_while_held(
+    conn: &mut redis::Connection,
+    holder: &str,
+    deadline: Instant,
+    transaction: &redis::Pipeline,
+) -> anyhow::Result<redis::Value> {
+    limit_socket(conn, Some(deadline))?;
+    redis::cmd("WATCH")
+        .arg(holder)
+        .query::<()>(conn)
+        .context("watch snapshot suspension holder")?;
+    // Await EXISTS before sending MULTI. A WATCH installed after cleanup deleted
+    // the holder would otherwise allow EXEC to run against the absent key.
+    limit_socket(conn, Some(deadline))?;
+    require_holder(conn, holder)?;
+    #[cfg(test)]
+    if let Some(run) = BEFORE_HOLDER_EXEC.with(std::cell::RefCell::take) {
+        run();
+    }
+    limit_socket(conn, Some(deadline))?;
+    let reply: Option<(redis::Value,)> = transaction
+        .query(conn)
+        .context("change snapshot schedule under the holder fence")?;
+    reply
+        .map(|(value,)| value)
+        .ok_or(SnapshotWaitDeferred {
+            waited: Duration::ZERO,
+        })
+        .context("snapshot suspension holder changed before EXEC")
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_HOLDER_EXEC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 fn delete_watched_schedule(conn: &mut redis::Connection) -> anyhow::Result<()> {
     redis::pipe()
         .atomic()
@@ -104,8 +159,11 @@ fn delete_restored_schedule(
     conn: &mut redis::Connection,
     generation: i64,
     saved: &str,
+    deadline: Option<Instant>,
 ) -> anyhow::Result<()> {
+    limit_socket(conn, deadline)?;
     watch_snapshot_state(conn)?;
+    limit_socket(conn, deadline)?;
     let current: redis::RedisResult<(Option<i64>, Option<String>)> = redis::cmd("MGET")
         .arg(GENERATION_KEY)
         .arg(SAVED_KEY)
@@ -114,9 +172,11 @@ fn delete_restored_schedule(
         Ok((Some(current_generation), Some(current_saved)))
             if current_generation == generation && current_saved == saved =>
         {
+            limit_socket(conn, deadline)?;
             delete_watched_schedule(conn)
         }
         current => {
+            limit_socket(conn, deadline)?;
             let unwatch = unwatch_snapshot_state(conn);
             current.context("read restored snapshot state")?;
             unwatch
@@ -127,10 +187,18 @@ fn delete_restored_schedule(
 /// The store commands snapshot suspension issues. [`GraphClient`] implements it over its Redis
 /// connection; tests supply a fake.
 pub trait SuspensionStore {
+    /// Limit the next store operation when the suspension has a work deadline.
+    fn limit_socket(&mut self, _deadline: Option<Instant>) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// `CONFIG GET save`.
     fn config_get_save(&mut self) -> anyhow::Result<String>;
     /// `CONFIG SET save <value>`.
     fn config_set_save(&mut self, value: &str) -> anyhow::Result<()>;
+    /// Check the holder and suspend saves without refreshing or recreating it.
+    fn suspend_save_before(&mut self, _holder: &str, _deadline: Instant) -> anyhow::Result<()> {
+        anyhow::bail!("this store does not support bounded snapshot suspension")
+    }
     /// Publish the holder and advance the generation together.
     fn publish_holder(&mut self, key: &str, ms: u64) -> anyhow::Result<()>;
     /// `SET <key> <value> NX`; true when the key was written.
@@ -139,13 +207,62 @@ pub trait SuspensionStore {
     fn delete_holder(&mut self, key: &str) -> anyhow::Result<()>;
     /// Restore the saved schedule only if the store still has no holders at commit time.
     fn restore_if_unheld(&mut self) -> anyhow::Result<()>;
+    /// Restore through this connection within the cleanup allowance.
+    fn restore_if_unheld_before(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
+        self.limit_socket(deadline)?;
+        self.restore_if_unheld()
+    }
     /// `rdb_bgsave_in_progress:1` in `INFO persistence`.
     fn bgsave_in_progress(&mut self) -> anyhow::Result<bool>;
 }
 
 impl SuspensionStore for GraphClient {
+    fn limit_socket(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
+        limit_socket(self.redis(), deadline)
+    }
     fn config_get_save(&mut self) -> anyhow::Result<String> {
         read_save_schedule(self.redis())
+    }
+
+    fn suspend_save_before(&mut self, holder: &str, deadline: Instant) -> anyhow::Result<()> {
+        let conn = self.redis();
+        limit_socket(conn, Some(deadline))?;
+        require_holder(conn, holder)?;
+        limit_socket(conn, Some(deadline))?;
+        let save = read_save_schedule(conn)?;
+        if !save.is_empty() {
+            let saved = mutate_while_held(
+                conn,
+                holder,
+                deadline,
+                redis::pipe()
+                    .atomic()
+                    .cmd("SET")
+                    .arg(SAVED_KEY)
+                    .arg(&save)
+                    .arg("NX"),
+            )?;
+            anyhow::ensure!(
+                matches!(saved, redis::Value::Okay | redis::Value::Nil),
+                "unexpected reply to saving the snapshot schedule: {saved:?}"
+            );
+            let disabled = mutate_while_held(
+                conn,
+                holder,
+                deadline,
+                redis::pipe()
+                    .atomic()
+                    .cmd("CONFIG")
+                    .arg("SET")
+                    .arg("save")
+                    .arg(""),
+            )?;
+            anyhow::ensure!(
+                disabled == redis::Value::Okay,
+                "unexpected reply to disabling snapshots: {disabled:?}"
+            );
+        }
+        Ok(())
     }
 
     fn config_set_save(&mut self, value: &str) -> anyhow::Result<()> {
@@ -192,10 +309,16 @@ impl SuspensionStore for GraphClient {
     }
 
     fn restore_if_unheld(&mut self) -> anyhow::Result<()> {
+        self.restore_if_unheld_before(None)
+    }
+
+    fn restore_if_unheld_before(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
         let conn = self.redis();
+        limit_socket(conn, deadline)?;
         watch_snapshot_state(conn)?;
 
         let candidate = (|| -> anyhow::Result<Option<(String, bool)>> {
+            limit_socket(conn, deadline)?;
             let saved: Option<String> = redis::cmd("GET")
                 .arg(SAVED_KEY)
                 .query(conn)
@@ -203,9 +326,10 @@ impl SuspensionStore for GraphClient {
             let Some(saved) = saved else {
                 return Ok(None);
             };
-            if suspension_holder_exists(conn)? {
+            if suspension_holder_exists(conn, deadline)? {
                 return Ok(None);
             }
+            limit_socket(conn, deadline)?;
             let already_restored = read_save_schedule(conn)? == saved;
             Ok(Some((saved, already_restored)))
         })();
@@ -215,6 +339,7 @@ impl SuspensionStore for GraphClient {
                 if let Some(run) = BEFORE_RESTORE_EXEC.with(std::cell::RefCell::take) {
                     run();
                 }
+                limit_socket(conn, deadline)?;
                 if already_restored {
                     return delete_watched_schedule(conn);
                 }
@@ -234,10 +359,11 @@ impl SuspensionStore for GraphClient {
                 let Some((generation,)) = generation else {
                     return Ok(());
                 };
-                delete_restored_schedule(conn, generation, &saved)
+                delete_restored_schedule(conn, generation, &saved, deadline)
             }
             candidate => {
-                let unwatch = unwatch_snapshot_state(conn);
+                let unwatch =
+                    limit_socket(conn, deadline).and_then(|()| unwatch_snapshot_state(conn));
                 candidate?;
                 unwatch
             }
@@ -275,6 +401,26 @@ impl std::fmt::Display for SnapshotWaitDeferred {
 
 impl std::error::Error for SnapshotWaitDeferred {}
 
+fn snapshot_budget(deadline: Instant) -> anyhow::Result<Duration> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(SnapshotWaitDeferred {
+            waited: Duration::ZERO,
+        }
+        .into());
+    }
+    Ok(deadline - now)
+}
+
+fn limit_socket(conn: &mut redis::Connection, deadline: Option<Instant>) -> anyhow::Result<()> {
+    if let Some(deadline) = deadline {
+        let budget = snapshot_budget(deadline)?;
+        conn.set_read_timeout(Some(budget))?;
+        conn.set_write_timeout(Some(budget))?;
+    }
+    Ok(())
+}
+
 impl SnapshotWaitDeferred {
     /// Whether `error`, or any error it wraps, is a [`SnapshotWaitDeferred`].
     pub fn is_in(error: &anyhow::Error) -> bool {
@@ -311,23 +457,27 @@ pub struct SnapshotSuspension<S: SuspensionStore + Send + 'static = GraphClient>
     store: S,
     holder: String,
     timing: SuspensionTiming,
-    heartbeat: Option<Heartbeat>,
+    heartbeat: Option<Heartbeat<S>>,
+    bounded: Option<BoundedCleanup<S>>,
+    deferred: bool,
+}
+
+struct BoundedCleanup<S> {
+    store: S,
+    work: Instant,
+    cleanup: Instant,
 }
 
 /// The thread that keeps the holder key alive between batches.
-struct Heartbeat {
+struct Heartbeat<S> {
     stop: Sender<()>,
-    handle: JoinHandle<()>,
+    handle: JoinHandle<Option<S>>,
     /// The last refresh error, cleared by the next successful refresh.
     failure: Arc<Mutex<Option<String>>>,
 }
 
-impl Heartbeat {
-    fn start<S: SuspensionStore + Send + 'static>(
-        mut store: S,
-        holder: String,
-        timing: SuspensionTiming,
-    ) -> anyhow::Result<Self> {
+impl<S: SuspensionStore + Send + 'static> Heartbeat<S> {
+    fn start(mut store: S, holder: String, timing: SuspensionTiming) -> anyhow::Result<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
         let failure = Arc::new(Mutex::new(None));
         let thread_failure = Arc::clone(&failure);
@@ -335,6 +485,7 @@ impl Heartbeat {
         let handle = thread::Builder::new()
             .name("snapshot-suspension-heartbeat".to_string())
             .spawn(move || {
+                let mut reusable = true;
                 while let Err(RecvTimeoutError::Timeout) =
                     stopped.recv_timeout(timing.heartbeat_interval)
                 {
@@ -345,6 +496,9 @@ impl Heartbeat {
                     match outcome {
                         Ok(()) => *slot = None,
                         Err(error) => {
+                            // A failed command may leave a reply on the socket. Even a later
+                            // successful refresh cannot prove that it is safe for cleanup.
+                            reusable = false;
                             log::warn!(
                                 "snapshot suspension heartbeat could not refresh {holder}: {error:#}"
                             );
@@ -352,6 +506,7 @@ impl Heartbeat {
                         }
                     }
                 }
+                reusable.then_some(store)
             })
             .context("start the snapshot suspension heartbeat thread")?;
         Ok(Self {
@@ -369,10 +524,14 @@ impl Heartbeat {
     }
 
     /// Stop the thread and wait for it, so no refresh can follow the holder's DEL.
-    fn stop(self) {
+    fn stop(self) -> Option<S> {
         let _ = self.stop.send(());
-        if self.handle.join().is_err() {
-            log::warn!("snapshot suspension heartbeat thread panicked");
+        match self.handle.join() {
+            Ok(store) => store,
+            Err(_) => {
+                log::warn!("snapshot suspension heartbeat thread panicked");
+                None
+            }
         }
     }
 }
@@ -388,15 +547,55 @@ impl SnapshotSuspension<GraphClient> {
     /// the hold and one for the heartbeat. The first wait for an in-progress `BGSAVE` ends no
     /// later than `deadline`.
     pub fn acquire(config: &FalkorConfig, deadline: Option<Instant>) -> anyhow::Result<Self> {
-        let store = GraphClient::from_config(config, "")?;
-        let heartbeat_store = GraphClient::from_config(config, "")?;
         Self::acquire_with(
-            store,
-            heartbeat_store,
+            GraphClient::from_config(config, "")?,
+            GraphClient::from_config(config, "")?,
             SuspensionTiming::default(),
             deadline,
         )
     }
+
+    /// Publish one holder whose lifetime exceeds both budgets. The separate cleanup
+    /// connection remains idle until release, even when the work connection times out.
+    pub fn acquire_bounded(
+        config: &FalkorConfig,
+        work_deadline: Instant,
+        cleanup_deadline: Instant,
+    ) -> anyhow::Result<Self> {
+        let timing = SuspensionTiming::default();
+        require_bounded_window(
+            Instant::now(),
+            work_deadline,
+            cleanup_deadline,
+            timing.holder_ttl,
+        )?;
+        let budget = snapshot_budget(work_deadline)?;
+        let store = GraphClient::from_config_with_timeouts(config, "", budget, budget)?;
+        let connect_budget = snapshot_budget(work_deadline)?;
+        let cleanup_store =
+            GraphClient::from_config_with_timeouts(config, "", connect_budget, connect_budget)?;
+        Self::acquire_without_refresh(
+            store,
+            cleanup_store,
+            timing,
+            work_deadline,
+            cleanup_deadline,
+        )
+    }
+}
+
+fn require_bounded_window(
+    now: Instant,
+    work: Instant,
+    cleanup: Instant,
+    holder_ttl: Duration,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(work < cleanup, "snapshot cleanup needs its own budget");
+    anyhow::ensure!(
+        cleanup.saturating_duration_since(now) < holder_ttl,
+        "snapshot holder TTL must outlast the combined work and cleanup budgets"
+    );
+    Ok(())
 }
 
 impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
@@ -416,6 +615,8 @@ impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
             holder,
             timing,
             heartbeat: None,
+            bounded: None,
+            deferred: false,
         };
         suspension
             .store
@@ -429,6 +630,34 @@ impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
         Ok(suspension)
     }
 
+    fn acquire_without_refresh(
+        store: S,
+        cleanup_store: S,
+        timing: SuspensionTiming,
+        work: Instant,
+        cleanup: Instant,
+    ) -> anyhow::Result<Self> {
+        let holder = format!("{HOLDER_KEY_PREFIX}{}", uuid::Uuid::new_v4());
+        let mut suspension = Self {
+            store,
+            holder,
+            timing,
+            heartbeat: None,
+            bounded: Some(BoundedCleanup {
+                store: cleanup_store,
+                work,
+                cleanup,
+            }),
+            deferred: false,
+        };
+        suspension.store.limit_socket(Some(work))?;
+        suspension
+            .store
+            .publish_holder(&suspension.holder, duration_ms(timing.holder_ttl))?;
+        suspension.ensure(Some(work))?;
+        Ok(suspension)
+    }
+
     /// The holder key this suspension owns.
     pub fn holder_key(&self) -> &str {
         &self.holder
@@ -439,23 +668,42 @@ impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
     /// reaches `deadline` returns [`SnapshotWaitDeferred`]; one that exhausts the maximum wait
     /// with no deadline is a plain error.
     pub fn ensure(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
+        let result = self.ensure_inner(deadline);
+        self.deferred |= result.as_ref().is_err_and(SnapshotWaitDeferred::is_in);
+        result
+    }
+
+    fn ensure_inner(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
         if let Some(failure) = self.heartbeat.as_ref().and_then(Heartbeat::failure) {
             anyhow::bail!("snapshot suspension heartbeat failed: {failure}");
         }
         let ttl_ms = duration_ms(self.timing.holder_ttl);
-        self.store.publish_holder(&self.holder, ttl_ms)?;
-        let save = self.store.config_get_save()?;
-        if !save.is_empty() {
-            // NX: a schedule recorded earlier (before a store restart) stays the one restored.
-            self.store.set_nx(SAVED_KEY, &save)?;
-            self.store.config_set_save("")?;
+        let work_socket_deadline = self
+            .bounded
+            .as_ref()
+            .map(|bounded| deadline.map_or(bounded.work, |deadline| bounded.work.min(deadline)));
+        let deadline = work_socket_deadline.or(deadline);
+        if let Some(work) = work_socket_deadline {
+            self.store.suspend_save_before(&self.holder, work)?;
+        } else {
+            self.store.publish_holder(&self.holder, ttl_ms)?;
+            let save = self.store.config_get_save()?;
+            if !save.is_empty() {
+                // A previously recorded schedule stays the one restored after a restart.
+                self.store.set_nx(SAVED_KEY, &save)?;
+                self.store.config_set_save("")?;
+            }
         }
-        let started = Instant::now();
-        let give_up_at = deadline.unwrap_or(started + self.timing.bgsave_max_wait);
-        while self.store.bgsave_in_progress()? {
+        let polling_started = Instant::now();
+        let give_up_at = deadline.unwrap_or(polling_started + self.timing.bgsave_max_wait);
+        loop {
+            self.store.limit_socket(work_socket_deadline)?;
+            if !self.store.bgsave_in_progress()? {
+                return Ok(());
+            }
             let now = Instant::now();
             if now >= give_up_at {
-                let waited = now.duration_since(started);
+                let waited = now.duration_since(polling_started);
                 if deadline.is_some() {
                     return Err(SnapshotWaitDeferred { waited }.into());
                 }
@@ -465,24 +713,43 @@ impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
                 );
             }
             thread::sleep(self.timing.bgsave_poll.min(give_up_at - now));
-            self.store.publish_holder(&self.holder, ttl_ms)?;
+            if work_socket_deadline.is_none() {
+                self.store.publish_holder(&self.holder, ttl_ms)?;
+            }
         }
-        Ok(())
     }
 }
 
 impl<S: SuspensionStore + Send + 'static> Drop for SnapshotSuspension<S> {
     fn drop(&mut self) {
-        if let Some(heartbeat) = self.heartbeat.take() {
-            heartbeat.stop();
-        }
-        if let Err(error) = self.store.delete_holder(&self.holder) {
+        let mut heartbeat_store = self.heartbeat.take().and_then(Heartbeat::stop);
+        let (store, cleanup_deadline) = if let Some(bounded) = &mut self.bounded {
+            (&mut bounded.store, Some(bounded.cleanup))
+        } else if self.deferred {
+            let Some(store) = heartbeat_store.as_mut() else {
+                log::warn!(
+                    "snapshot suspension has no clean connection for holder {}",
+                    self.holder
+                );
+                return;
+            };
+            (store, None)
+        } else {
+            (&mut self.store, None)
+        };
+        if let Err(error) = store
+            .limit_socket(cleanup_deadline)
+            .and_then(|()| store.delete_holder(&self.holder))
+        {
             log::warn!(
                 "snapshot suspension could not delete holder {}: {error:#}",
                 self.holder
             );
+            if cleanup_deadline.is_some() || self.deferred {
+                return; // The cleanup connection may now have an outstanding reply, too.
+            }
         }
-        if let Err(error) = heal(&mut self.store) {
+        if let Err(error) = store.restore_if_unheld_before(cleanup_deadline) {
             log::warn!("snapshot suspension could not restore the save schedule: {error:#}");
         }
     }

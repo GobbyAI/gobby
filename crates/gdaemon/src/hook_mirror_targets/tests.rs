@@ -174,16 +174,17 @@ impl StopPorts for Ports {
     fn suppress_stop_status(&self, _: Uuid) -> bool {
         true
     }
-    fn mirror_targets(&self, _: Uuid) -> MirrorTargets {
-        self.targets
-    }
     fn apply_stop_debug_echo(&self, _: &mut HookResponse) {}
     fn complete_turn<'a>(
         &'a self,
         session: Uuid,
         expected: Option<&'a str>,
     ) -> BoxFut<'a, anyhow::Result<()>> {
-        self.done(format!("complete {session} {expected:?}"))
+        if self.targets.telegram || self.targets.voice {
+            self.done(format!("complete {session} {expected:?}"))
+        } else {
+            Box::pin(async { Ok(()) })
+        }
     }
     fn end_turn(
         &self,
@@ -245,8 +246,24 @@ impl StopPorts for Ports {
 #[tokio::test]
 async fn stop_completes_the_turn_after_a_failed_telegram_read() {
     let voice = Listeners::new(SESSION, Ok(false), false);
+    let targets = resolve_mirror_targets(&Unbound, &voice, SESSION).await;
+    assert!(targets.telegram);
+    assert!(!targets.voice);
+    assert_stop_completes(targets).await;
+}
+
+#[tokio::test]
+async fn stop_completes_the_turn_for_a_voice_only_target() {
+    let listeners = Listeners::new(SESSION, Ok(false), true);
+    let targets = listeners.resolve(SESSION).await;
+    assert!(!targets.telegram);
+    assert!(targets.voice);
+    assert_stop_completes(targets).await;
+}
+
+async fn assert_stop_completes(targets: MirrorTargets) {
     let ports = Ports {
-        targets: resolve_mirror_targets(&Unbound, &voice, SESSION).await,
+        targets,
         calls: Mutex::default(),
     };
     let mut event = HookEvent {

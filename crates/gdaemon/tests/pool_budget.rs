@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use gobby_core::database_concurrency::PostgresCapacity;
 use gobby_core::database_concurrency::pool_budget::StoredKeys;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_daemon::native_pools::{build_serve, build_set, read_budget_inputs};
+use gobby_core::postgres_pool::{Pool, PoolSettings, RECYCLE_TIMEOUT_KEY, default_recycle_timeout};
+use gobby_daemon::native_pools::{
+    apply_recycle_timeout, build_serve, build_set, read_budget_inputs,
+};
 use gobby_test_support::hub_guard::TEST_HUB_PORTS;
 use tokio_postgres::NoTls;
 use uuid::Uuid;
@@ -171,4 +173,98 @@ async fn concurrent_checkouts_fit_the_share() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The stored reset bound reaches the reading pool and every pool built after it; a stored
+/// 0, negative, boolean or other non-integer runs on the default and reports itself unusable.
+#[tokio::test]
+async fn stored_recycle_timeout_reaches_the_pools() -> Result<()> {
+    let url = std::env::var("DATABASE_URL").context("DATABASE_URL names the test hub")?;
+    let config: tokio_postgres::Config = url.parse()?;
+    ensure!(
+        config.get_dbname() == Some("gobby_test")
+            && matches!(config.get_ports(), [port] if TEST_HUB_PORTS.contains(port))
+            && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
+        "the recycle timeout test requires the protected isolated test hub"
+    );
+    let (admin, driver) = config.connect(NoTls).await?;
+    let driver = tokio::spawn(driver);
+    let schema = format!("test_pool_recycle_{}", Uuid::new_v4().simple());
+    admin
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO gobby_daemon_runtime; \
+             CREATE TABLE {schema}.config_store(key text PRIMARY KEY, value text NOT NULL); \
+             GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO gobby_daemon_runtime"
+        ))
+        .await?;
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let pool = Pool::build(
+        &format!("{url}{separator}options=-csearch_path%3D{schema}"),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-pool-recycle-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let store = |raw: &'static str| {
+        let (admin, schema) = (&admin, &schema);
+        async move {
+            admin
+                .execute(
+                    &format!(
+                        "INSERT INTO {schema}.config_store(key, value) VALUES ($1, $2) \
+                         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+                    ),
+                    &[&RECYCLE_TIMEOUT_KEY, &raw],
+                )
+                .await
+        }
+    };
+
+    let outcome = async {
+        ensure!(
+            apply_recycle_timeout(&pool).await,
+            "an absent key is usable"
+        );
+        assert_eq!(pool.recycle_timeout(), default_recycle_timeout());
+
+        store("250").await?;
+        ensure!(apply_recycle_timeout(&pool).await, "a stored 250 is usable");
+        assert_eq!(pool.recycle_timeout(), Duration::from_millis(250));
+        assert_eq!(
+            build_serve(&url)?.recycle_timeout(),
+            Duration::from_millis(250),
+            "a pool built after the read takes the stored bound"
+        );
+
+        for invalid in ["0", "-1", "true", "\"auto\"", "1.5"] {
+            store(invalid).await?;
+            ensure!(
+                !apply_recycle_timeout(&pool).await,
+                "a stored {invalid} is unusable"
+            );
+            assert_eq!(
+                pool.recycle_timeout(),
+                default_recycle_timeout(),
+                "{invalid}"
+            );
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    let outcome = std::panic::AssertUnwindSafe(outcome);
+    let outcome = futures_util::FutureExt::catch_unwind(outcome).await;
+    drop(pool);
+    let cleanup = admin
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await;
+    drop(admin);
+    driver.abort();
+    let _ = driver.await;
+    match outcome {
+        Ok(result) => {
+            cleanup?;
+            result
+        }
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }

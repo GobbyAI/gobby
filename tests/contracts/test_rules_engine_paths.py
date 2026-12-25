@@ -50,7 +50,6 @@ INLINE_CALLER = "inline_run_command"
 BACKGROUND_CALLER = "background_delivery"
 CLI_INTERNAL_IDS = ("S-CLI-INTERNAL-BEFORE", "S-CLI-INTERNAL-AFTER")
 CLI_INTERNAL_KEY = "_cli_internal_request"
-SKIPPING_EVENT_TYPES = ("before_tool", "after_tool")
 ORDER_TRIGGER_ID = "S-ORDER-TRIGGER-INDEX"
 ORDER_PRIORITY_ID = "S-ORDER-PRIORITY"
 DEFAULT_PRIORITY = 100
@@ -691,28 +690,30 @@ def test_skipped_groups_reports_only_groups_with_no_reached_member() -> None:
     )
 
 
-# --- progressive-discovery partners ------------------------------------------------------
+# --- CLI-internal rule condition ------------------------------------------------------------
 
 
-def _expected_skips(case: Mapping[str, Any]) -> list[str]:
-    """The groups the engine must skip, derived from the case input alone."""
-    event = case["event"]
-    label = case.get("engine_skip_group")
-    internal = event.get("metadata", {}).get(CLI_INTERNAL_KEY) is True
-    if not internal or event.get("type") not in SKIPPING_EVENT_TYPES:
-        return []
-    return sorted({rule["group"] for rule in case["rules"] if rule.get("group") == label})
+def _assert_observations(expect: Mapping[str, Any], names: set[str], case_id: str) -> None:
+    assert "skipped_groups" not in expect, case_id
+    observed = {entry["rule"] for entry in expect["effect_log"] if entry.get("effect") == "observe"}
+    assert observed == names, case_id
+    assert {entry["rule"] for entry in expect["audit_records"]} == names, case_id
 
 
-def _audited_rules(case: Mapping[str, Any]) -> set[str]:
-    return {record["rule"] for record in case["expect"].get("audit_records", [])}
-
-
-def test_cli_internal_cases_have_absent_and_false_partners() -> None:
+def test_cli_internal_cases_apply_a_rule_condition() -> None:
     cases = _committed_cases()
+    obsolete = [case["id"] for case in cases if "engine_skip_group" in case]
+    assert not obsolete, f"cases with an obsolete engine_skip_group field: {obsolete}"
     mains = [case for case in cases if set(case["scenario_ids"]) & set(CLI_INTERNAL_IDS)]
-    assert len(mains) >= len(CLI_INTERNAL_IDS), f"cli-internal cases: {[c['id'] for c in mains]}"
+    assert {case["event"]["type"] for case in mains} == {"before_tool", "after_tool"}
     for main in mains:
+        event_type = main["event"]["type"]
+        assert main["event"]["metadata"].get(CLI_INTERNAL_KEY) is True, main["id"]
+        guard = "event.metadata.get('_cli_internal_request') is not True"
+        guarded = {rule["name"] for rule in main["rules"] if rule.get("when") == guard}
+        names = {rule["name"] for rule in main["rules"]}
+        assert len(guarded) == 1 and len(names) == 3, main["id"]
+        _assert_observations(main["expect"], names - guarded, main["id"])
         partners = [case for case in cases if case.get("pairs_with") == main["id"]]
         forms = {
             "absent"
@@ -720,27 +721,30 @@ def test_cli_internal_cases_have_absent_and_false_partners() -> None:
             else repr(partner["event"]["metadata"][CLI_INTERNAL_KEY])
             for partner in partners
         }
-        assert {"absent", "False"} <= forms, f"{main['id']}: partner metadata forms {forms}"
+        wanted = {"absent", "False"}
+        if event_type == "before_tool":
+            wanted.add("'true'")
+        assert forms == wanted, f"{main['id']}: partner metadata forms {forms}"
         for partner in partners:
             assert partner["rules"] == main["rules"], f"{partner['id']}: rules differ"
-            assert partner["event"]["type"] == main["event"]["type"], partner["id"]
-            assert "skipped_groups" not in partner["expect"], partner["id"]
-            unaudited = {rule["name"] for rule in partner["rules"]} - _audited_rules(partner)
-            assert not unaudited, f"{partner['id']}: rules without an audit record: {unaudited}"
-        label = main.get("engine_skip_group")
-        assert isinstance(label, str) and label, f"{main['id']}: no engine_skip_group"
-        others = {rule["name"] for rule in main["rules"] if rule.get("group", label) != label}
-        assert others, f"{main['id']}: no rule in another group"
-        unaudited = others - _audited_rules(main)
-        assert not unaudited, f"{main['id']}: other-group rules without an audit: {unaudited}"
-    labelled = [case for case in cases if "engine_skip_group" in case]
-    assert labelled, "no case carries engine_skip_group"
-    wrong = [
-        (case["id"], case["expect"].get("skipped_groups", []), _expected_skips(case))
-        for case in labelled
-        if case["expect"].get("skipped_groups", []) != _expected_skips(case)
-    ]
-    assert not wrong, f"recorded skipped groups differ from the input's: {wrong}"
+            assert partner["event"]["type"] == event_type, partner["id"]
+            _assert_observations(partner["expect"], names, partner["id"])
+
+    non_tool = next(case for case in cases if case["id"] == "synthetic-cli-internal-turn-start")
+    assert non_tool["event"]["type"] == "before_agent"
+    assert non_tool["event"]["metadata"].get(CLI_INTERNAL_KEY) is True
+    names = {rule["name"] for rule in non_tool["rules"]}
+    _assert_observations(non_tool["expect"], names, non_tool["id"])
+
+
+def test_cli_internal_after_tool_string_keeps_the_guarded_observation() -> None:
+    after = next(
+        case for case in _committed_cases() if "S-CLI-INTERNAL-AFTER" in case["scenario_ids"]
+    )
+    case = copy.deepcopy(after)
+    case["event"]["metadata"][CLI_INTERNAL_KEY] = "true"
+    names = {rule["name"] for rule in case["rules"]}
+    _assert_observations(rules_corpus.replay_case(case), names, case["id"])
 
 
 # --- ordering -------------------------------------------------------------------------------
@@ -1271,12 +1275,10 @@ def _engine_path_corpus() -> list[dict[str, Any]]:
             "synthetic-loader-main",
             posix_only=True,
             proxy={"rtk": "echo-prefix"},
-            engine_skip_group="synthetic-loader-group",
         ),
         _loader_case(
             "synthetic-loader-partner",
             pairs_with="synthetic-loader-main",
-            engine_skip_group="synthetic-loader-group",
         ),
         _inline_case(
             "synthetic-loader-boundary",
@@ -1316,16 +1318,6 @@ def _malformed_engine_path_members() -> list[tuple[str, dict[str, Any], str]]:
             "pairs_with names no case",
             _loader_case("synthetic-loader-partner", pairs_with="synthetic-no-such-case"),
             "pairs_with",
-        ),
-        (
-            "empty skip group",
-            _loader_case("synthetic-loader-partner", engine_skip_group=""),
-            "engine_skip_group",
-        ),
-        (
-            "skip group not a string",
-            _loader_case("synthetic-loader-partner", engine_skip_group=3),
-            "engine_skip_group",
         ),
         (
             "negative boundary duration",

@@ -122,7 +122,7 @@ impl StartLifecyclePorts for Script {
         _: &'a LifecycleScope,
         write: SessionStartWrite<'a>,
         transcript: Option<&'a str>,
-    ) -> BoxFut<'a, Result<Option<Uuid>, HandlerError>> {
+    ) -> BoxFut<'a, Result<StartWrite, HandlerError>> {
         Box::pin(async move {
             let call = match write {
                 SessionStartWrite::Refresh(row) => Call::Refresh(row.id),
@@ -141,7 +141,9 @@ impl StartLifecyclePorts for Script {
             };
             self.observe(call);
             assert_eq!(transcript, self.transcript.as_deref());
-            self.write.clone()
+            self.write
+                .clone()
+                .map(|id| id.map_or(StartWrite::Unavailable, StartWrite::Row))
         })
     }
 
@@ -207,6 +209,17 @@ fn materialized(external: &str, source: SessionSource) -> LifecycleRow {
         agent_run_id: None,
         transcript_path: Some(TRANSCRIPT.into()),
         terminal_context: None,
+        admission: RowAdmission::Live,
+    }
+}
+
+fn verified_resume() -> VerifiedResume {
+    VerifiedResume {
+        session_id: SESSION,
+        owner: ResumeOwner {
+            parent_pid: 4300,
+            parent_create_time: Some(1_700_000_000.5),
+        },
     }
 }
 
@@ -359,7 +372,7 @@ async fn recorded_resume_refreshes_verified_row_before_activation() {
     let (mut event, recorded) = recorded("claude-session-start-resumed", source);
     let external = event.session_id.clone();
     let mut scope = scope();
-    scope.verified_resume = Some(SESSION);
+    scope.verified_resume = Some(verified_resume());
     let row = identity(SESSION, &external, source, "expired");
     let mut calls = vec![
         derive(&external, Some(SESSION)),
@@ -798,12 +811,47 @@ async fn row_changed_after_registration_cannot_authorize_activation() {
     script.assert_exhausted();
 }
 
+/// C1 (RED 5376, PASS guard). A startup may keep an expired row only when that row was already
+/// expired when the start selected it. A row selected active that reads back expired changed
+/// under the start, so it is refused before any effect.
+#[tokio::test]
+async fn startup_over_an_active_row_that_reads_back_expired_is_refused() {
+    let source = SessionSource::Claude;
+    let mut row = materialized(EXTERNAL, source);
+    row.identity.status = Some("expired".into());
+    let prior = identity(SESSION, EXTERNAL, source, "active");
+    let script = Script::new(
+        vec![
+            derive(EXTERNAL, None),
+            Call::Register {
+                prior: Some(prior.id),
+                predecessor: None,
+            },
+            Call::Read(SESSION),
+        ],
+        row,
+    );
+    let mut event = start(source, EXTERNAL, "startup");
+    let result = materialize_session_start(
+        &mut event,
+        &scope(),
+        select(StartMode::Startup, Some(prior), None),
+        &script,
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(MaterializedStart::Refuse(_))),
+        "{result:?}"
+    );
+    script.assert_exhausted();
+}
+
 #[tokio::test]
 async fn ineligible_resume_refuses_before_read_or_activation() {
     let source = SessionSource::Claude;
     let row = identity(SESSION, EXTERNAL, source, "expired");
     let mut scope = scope();
-    scope.verified_resume = Some(SESSION);
+    scope.verified_resume = Some(verified_resume());
     let mut event = start(source, EXTERNAL, "resume");
     let mut script = Script::new(
         vec![derive(EXTERNAL, Some(SESSION)), Call::Resume(SESSION)],
@@ -817,7 +865,13 @@ async fn ineligible_resume_refuses_before_read_or_activation() {
         &script,
     )
     .await;
-    assert!(matches!(result, Ok(MaterializedStart::Refuse(_))));
+    // S21: Python's rebind returning nothing raises this text, and the start blocks with it
+    // (src/gobby/hooks/event_handlers/_session_start/handoff.py:248, flow.py:374-376).
+    let expected = format!("Session {SESSION} is ineligible for explicit resume");
+    assert!(
+        matches!(&result, Ok(MaterializedStart::Refuse(reason)) if *reason == expected),
+        "{result:?}"
+    );
     script.assert_exhausted();
 }
 
@@ -934,7 +988,49 @@ async fn absent_compact_write_target_blocks_before_activation() {
         &script,
     )
     .await;
-    assert!(matches!(result, Ok(MaterializedStart::Refuse(_))));
+    // S22: Python blocks a compact start whose reactivation returned no session id
+    // (src/gobby/hooks/event_handlers/_session_start/flow.py:412-416), with this text.
+    assert!(
+        matches!(
+            &result,
+            Ok(MaterializedStart::Refuse(reason))
+                if reason == "Compact reactivation did not return a session ID."
+        ),
+        "{result:?}"
+    );
+    script.assert_exhausted();
+}
+
+/// Parity (operator Q1, lead 5909dc81): when the compact identity lookup fails, Python keeps
+/// source compact with no session (handoff.py:89-90, :113-119) and registers a new session
+/// (flow.py:382-401). Native must allow and register; it must not refuse as unverified.
+#[tokio::test]
+async fn compact_without_a_selected_row_registers_a_new_session() {
+    let source = SessionSource::Claude;
+    let mut event = start(source, EXTERNAL, "compact");
+    let mut calls = vec![
+        derive(EXTERNAL, None),
+        Call::Register {
+            prior: None,
+            predecessor: None,
+        },
+        Call::Read(SESSION),
+    ];
+    calls.extend(common_effects(false, false, false));
+    let script = Script::new(calls, materialized(EXTERNAL, source));
+
+    let result = materialize_session_start(
+        &mut event,
+        &scope(),
+        select(StartMode::Compact, None, None),
+        &script,
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        Ok(ready(EXTERNAL, source, StartMode::Compact, false))
+    );
     script.assert_exhausted();
 }
 

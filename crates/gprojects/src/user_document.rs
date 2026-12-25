@@ -144,6 +144,16 @@ async fn get(home: &Path) -> Result<String, Refused> {
     blocking(move || read_document(root.as_deref())).await
 }
 
+/// The stored document as a session start seeds it (profile.py:66-77), read as `GET` reads it:
+/// an absent document is empty. A daemon that is not the files owner reads nothing and says so.
+pub async fn read_user_profile(home: &Path) -> Result<String, String> {
+    get(home).await.map_err(|refused| match refused {
+        Refused::RemoteTarget => "this daemon is not the files owner".to_owned(),
+        Refused::Detail(_, detail) => detail,
+        Refused::Internal(cause) => cause,
+    })
+}
+
 pub(crate) async fn check_put(
     services: &ProjectServices,
     headers: &HeaderMap,
@@ -377,15 +387,28 @@ pub(crate) fn reply(status: StatusCode, body: &Value) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
     use gobby_core::files_home::Identity;
 
     /// A write that failed before publication is a conflict, and one that published with an
     /// uncertain result is an internal error. Python answers 500 to a failed staging write.
     #[test]
     fn write_outcomes_separate_unpublished_from_uncertain() {
+        #[cfg(not(windows))]
+        let identity = Identity { dev: 1, ino: 2 };
+        #[cfg(windows)]
+        let identity = {
+            use gobby_core::files_home::ReadOnlyFilesHome;
+
+            let dir = tempfile::tempdir().expect("create a temporary files home");
+            ReadOnlyFilesHome::hold(dir.path())
+                .expect("hold the temporary files home")
+                .root_identity()
+                .expect("read the temporary files home identity")
+        };
         let stored = |durability| {
             published(Ok(Published {
-                identity: Identity { dev: 1, ino: 2 },
+                identity,
                 durability,
             }))
         };

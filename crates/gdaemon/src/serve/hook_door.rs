@@ -1,0 +1,399 @@
+//! Serve's hook door: composes `hook_extensions` once the configuration watch exists, binds
+//! the adapter port from the final context, and drains the allow audit after the doors close.
+//! Dormant: the hooks family resolves Proxy until activation.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
+use gobby_agents::messaging::wake::LiveWakeDispatcher;
+use gobby_chat::lifecycle::LifecyclePort;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::{ContextParts, Extensions, FamilyContext};
+use gobby_core::recovery_step::RecoveryRegistry;
+use gobby_ingress::sessions::coordinator::SessionCoordinator;
+use gobby_sessions::activity_pulse::ActivityPulse;
+use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_sessions::{StatusWorker, status_sink};
+use gobby_terminals::write_api::Route;
+use tokio::runtime::Handle;
+
+use crate::admin_lifecycle::ports::AdminLifecyclePorts;
+use crate::front_door::hook_execution::lanes::{DoorLifecycle, Interactions, LaneHandles};
+use crate::front_door::hook_runtime::gateway_slot;
+use crate::front_door::hook_runtime::hook_extensions::{
+    HookDoor, HookExtensionInputs, hook_extensions_with_backend,
+};
+use crate::front_door::hook_runtime::observer_host::ObserverHost;
+use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use crate::hook_inbox_drain::{BARRIER_HARD_LIMIT, HubInboxDrain};
+use crate::lifecycle::worker_ops::WorkerOps;
+use crate::mcp::dispatch::PreDispatch;
+use crate::mcp::registry_hook::NativeToolsSlot;
+use crate::native_seat_repair::SystemProbe;
+use crate::wake_host::{
+    ComposerFeed, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
+    TerminalHandles, TranscriptTurn, focus_observer,
+};
+use crate::websocket::broker::BroadcastBroker;
+
+const TARGET: &str = "gobby.hooks";
+
+/// The most shutdown waits for the allow audit to drain. The audit stops sooner at its own
+/// configured deadline (2 s unless set; allow_audit.rs:27).
+const AUDIT_DRAIN_BOUND: Duration = Duration::from_secs(5);
+
+/// The composed door and the hub inbox drain its recovery step bound, kept by serve for the
+/// daemon's lifetime.
+pub(super) struct ServedDoor {
+    /// None once [`shutdown`] or the drop has taken it.
+    door: Option<HookDoor>,
+    drain: Option<Arc<HubInboxDrain>>,
+    /// Rebuilt by the drop for its one spawned shutdown.
+    dropped: bool,
+}
+
+/// A door that never reached [`shutdown`] still shuts down, on the current runtime if there is
+/// one. A runtime that is itself stopping drops that shutdown unrun, and `dropped` keeps the
+/// door inside it from spawning another.
+impl Drop for ServedDoor {
+    fn drop(&mut self) {
+        if self.dropped {
+            return;
+        }
+        let Some(door) = self.door.take() else {
+            return;
+        };
+        let drain = self.drain.take();
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(shutdown(Some(ServedDoor {
+                door: Some(door),
+                drain,
+                dropped: true,
+            })));
+        }
+    }
+}
+
+/// Carries the composed door from family start to serve, which takes it once. After the take
+/// the context holds no path back to the door's execution.
+struct HookDoorHandoff(Mutex<Option<ServedDoor>>);
+
+/// Composes the hook door into `parts`, read through `ctx`, the context built from them.
+/// Without the hub pool, a UUID machine id, the user's home, the transcript host or the native
+/// tools slot nothing is inserted, and the door answers unbound.
+pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
+    let Some(inputs) = inputs(ctx, parts) else {
+        return;
+    };
+    let handles = lane_handles(ctx, parts, &inputs);
+    let mut composer_feed = None;
+    let wake_host = Arc::new_cyclic(|host| {
+        let terminal = handles
+            .as_ref()
+            .and_then(|handles| terminal_handles(ctx, handles, host.clone(), &mut composer_feed));
+        NativeAttentionHost::new(
+            Arc::clone(&inputs.pool),
+            inputs.hub,
+            terminal,
+            status_sink(ctx),
+        )
+    });
+    let backend = if parts
+        .extensions
+        .get::<gateway_slot::GatewaySlot>()
+        .is_some()
+    {
+        RouteBackend::Native
+    } else {
+        RouteBackend::Proxy
+    };
+    let door = hook_extensions_with_backend(inputs, &mut parts.extensions, backend).await;
+    parts.extensions.insert_shared(wake_host);
+    if let Some(feed) = composer_feed {
+        parts.extensions.insert(feed);
+    }
+    let mut lane_drain = None;
+    let served = bind_drain_consumers(ctx, parts, door, |_, _, drain| {
+        lane_drain = drain;
+    });
+    let hold_open_interactions = interactions(ctx, parts).await;
+    if let Some(handles) = handles {
+        parts.extensions.insert(LaneHandles {
+            drain: lane_drain,
+            hold_open_interactions,
+            ..handles
+        });
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        crate::unhealthy_ports::install(&mut parts.extensions);
+    }
+    if let Some(door) = &served.door {
+        lifecycle_feeds(ctx, parts, door);
+    }
+    parts
+        .extensions
+        .insert(HookDoorHandoff(Mutex::new(Some(served))));
+}
+
+fn bind_drain_consumers(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    door: HookDoor,
+    publish_lane: impl FnOnce(&mut ContextParts, &HookDoor, Option<Arc<HubInboxDrain>>),
+) -> ServedDoor {
+    let drain = recovery_steps(ctx, parts, &door);
+    if let Some(drain) = &drain {
+        match parts.extensions.get::<RecoveryRegistry>() {
+            Some(registry) => match drain.register_shared(&registry) {
+                Ok(()) => parts.extensions.insert_shared(drain.clone()),
+                Err(error) => {
+                    tracing::warn!(target: TARGET, ?error, "native inbox recovery registration refused")
+                }
+            },
+            None => tracing::warn!(target: TARGET, "native inbox recovery has no registry"),
+        }
+    }
+    publish_lane(parts, &door, drain.clone());
+    ServedDoor {
+        door: Some(door),
+        drain,
+        dropped: false,
+    }
+}
+
+/// The composition's inputs from serve's handles, or None when one is missing.
+fn inputs(ctx: &FamilyContext, parts: &ContextParts) -> Option<HookExtensionInputs> {
+    let pool = present(ctx.serve_pool(), DOOR_UNBOUND, "serve pool");
+    let transcripts = present(
+        ctx.extension::<TranscriptHost>(),
+        DOOR_UNBOUND,
+        "TranscriptHost",
+    );
+    let tools = present(
+        ctx.extension::<NativeToolsSlot>(),
+        DOOR_UNBOUND,
+        "NativeToolsSlot",
+    );
+    let (Some(pool), Some(transcripts), Some(tools)) = (pool, transcripts, tools) else {
+        return None;
+    };
+    let hub = gobby_core::machine::read_machine_id_from_home(&parts.home)
+        .ok()
+        .and_then(|id| id.parse().ok());
+    let (Some(hub), Some(user_home)) = (hub, std::env::home_dir()) else {
+        tracing::warn!(target: TARGET, "the hook door needs a UUID machine id and a user home; it stays unbound");
+        return None;
+    };
+    // The unconfigured default; each pass reads a configured archive from the epoch.
+    let archive_dir = transcripts.archive_root(None);
+    Some(HookExtensionInputs {
+        pool,
+        hub,
+        home: parts.home.clone(),
+        user_home: Some(user_home.clone()),
+        environment: std::env::vars_os().collect(),
+        observer: ObserverHost {
+            user_home,
+            archive_dir,
+            transcript_permits: std::sync::Arc::clone(transcripts.permits()),
+            config: parts.config.clone(),
+            // One cache for the daemon: serve composes the door once.
+            native_failures: Default::default(),
+        },
+        tools: NativeToolsSlot::clone(&tools),
+        coordinator: Arc::new(SessionCoordinator::default()),
+    })
+}
+
+/// The lanes' shared handles from values already in hand: no I/O and no await. The daemon's
+/// one wake dispatcher and recovery owner are built here; the session coordinator is the one
+/// the hook extensions' activation shares. None when serve
+/// published no worker operations, activity pulse, transcript host, native tools slot, status
+/// worker, broadcast broker or lifecycle ports, which only Rust mode has; each missing handle is
+/// warned by type name.
+fn lane_handles(
+    ctx: &FamilyContext,
+    parts: &ContextParts,
+    inputs: &HookExtensionInputs,
+) -> Option<LaneHandles> {
+    let worker_ops = present(ctx.extension::<WorkerOps>(), LANES_UNBOUND, "WorkerOps");
+    let activity = present(
+        ctx.extension::<ActivityPulse>(),
+        LANES_UNBOUND,
+        "ActivityPulse",
+    );
+    let transcripts = present(
+        ctx.extension::<TranscriptHost>(),
+        LANES_UNBOUND,
+        "TranscriptHost",
+    );
+    let tools = present(
+        ctx.extension::<NativeToolsSlot>(),
+        LANES_UNBOUND,
+        "NativeToolsSlot",
+    );
+    let status = present(
+        ctx.extension::<StatusWorker>(),
+        LANES_UNBOUND,
+        "StatusWorker",
+    );
+    let broker = present(
+        ctx.extension::<BroadcastBroker>(),
+        LANES_UNBOUND,
+        "BroadcastBroker",
+    );
+    let lifecycle = present(
+        ctx.extension::<AdminLifecyclePorts>(),
+        LANES_UNBOUND,
+        "AdminLifecyclePorts",
+    );
+    Some(LaneHandles {
+        comms_mirror_read: None,
+        pool: Arc::clone(&inputs.pool),
+        home: inputs.home.clone(),
+        user_home: inputs.observer.user_home.clone(),
+        hub: inputs.hub,
+        config: parts.config.clone(),
+        publisher: Arc::clone(&parts.publisher),
+        worker_ops: worker_ops?,
+        activity: activity?,
+        transcripts: transcripts?,
+        tools: tools?,
+        status: status?,
+        wake: Arc::new(LiveWakeDispatcher::default()),
+        recovery: Arc::new(RecoveryJobs::new()),
+        stop: lifecycle?.stop.clone(),
+        drain: None,
+        coordinator: Arc::clone(&inputs.coordinator),
+        hold_open_interactions: None,
+        broker: BroadcastBroker::clone(&*broker?),
+        attention: Arc::new(AttentionStore::with_frame_publisher(
+            Arc::clone(&inputs.pool),
+            || (Utc::now(), Instant::now()),
+            Arc::clone(&parts.publisher),
+        )),
+    })
+}
+
+/// The local terminal services of the wake host over the lanes' dispatcher and attention, or
+/// None while serve publishes no route slot.
+fn terminal_handles(
+    ctx: &FamilyContext,
+    handles: &LaneHandles,
+    host: Weak<NativeAttentionHost>,
+    feed: &mut Option<ComposerFeed>,
+) -> Option<TerminalHandles> {
+    let slot = present(
+        ctx.extension::<RwLock<Option<Arc<Route>>>>(),
+        LANES_UNBOUND,
+        "TerminalRouteSlot",
+    )?;
+    let observer = focus_observer(host, Arc::clone(&handles.wake), Arc::new(NativeWebChatWake));
+    let (receiver, ledger, probe) =
+        ComposerFeed::start(handles.home.clone(), Arc::clone(&handles.pool), handles.hub);
+    *feed = Some(receiver);
+    Some(TerminalHandles {
+        route: Arc::new(SlotRoute::new(slot, observer)),
+        ledger,
+        probe,
+        turn: Arc::new(TranscriptTurn::new(
+            Arc::clone(&handles.pool),
+            handles.hub,
+            handles.user_home.clone(),
+            handles.config.clone(),
+        )),
+        foreground: Arc::new(SeatForeground::new(
+            Arc::clone(&handles.pool),
+            Arc::new(SystemProbe),
+        )),
+        attention: Arc::clone(&handles.attention),
+    })
+}
+
+const DOOR_UNBOUND: &str = "the hook door needs a serve handle that is missing; it stays unbound";
+const LANES_UNBOUND: &str = "the hook lanes need a serve handle that is missing; they stay unbound";
+
+/// `value`, warning with `unbound` and the handle's type name when it is missing.
+fn present<T>(value: Option<T>, unbound: &str, handle: &str) -> Option<T> {
+    if value.is_none() {
+        tracing::warn!(target: TARGET, handle, "{unbound}");
+    }
+    value
+}
+
+/// The hub's recovery steps on the bound path. Unbound: no inbox drain.
+fn recovery_steps(
+    _ctx: &FamilyContext,
+    _parts: &mut ContextParts,
+    door: &HookDoor,
+) -> Option<Arc<HubInboxDrain>> {
+    door.shared_drain()
+}
+
+/// The lifecycle feeds the bound door serves: the web-chat lifecycle port over the door's own
+/// execution, read lazily through its slot, for the hub's own machine.
+fn lifecycle_feeds(ctx: &FamilyContext, parts: &mut ContextParts, door: &HookDoor) {
+    let hub = gobby_core::machine::read_machine_id_from_home(&parts.home)
+        .ok()
+        .and_then(|id| id.parse().ok());
+    let (Some(pool), Some(hub)) = (ctx.serve_pool(), hub) else {
+        return;
+    };
+    let port: Arc<dyn LifecyclePort> =
+        Arc::new(DoorLifecycle::new(door.lifecycle_execution(), pool, hub));
+    parts.extensions.insert(port);
+}
+
+/// The pending interactions the bound door holds open. Unbound: none.
+async fn interactions(
+    _ctx: &FamilyContext,
+    _parts: &mut ContextParts,
+) -> Option<Arc<dyn Interactions>> {
+    None
+}
+
+/// The gateway's pre-dispatch policy for the front door's routes: this door's when hooks are
+/// Native, otherwise the preflight as given.
+pub fn gateway(
+    routes: &BTreeMap<String, RouteBackend>,
+    preflight: Option<Arc<dyn PreDispatch>>,
+    extensions: &mut Extensions,
+) -> Option<Arc<dyn PreDispatch>> {
+    gateway_slot::gateway(routes, preflight, extensions)
+}
+
+/// Takes the composed door out of the final context and binds its adapter port from it. Serve
+/// keeps the door for the daemon's lifetime.
+pub(super) fn bind(ctx: &FamilyContext) -> Option<ServedDoor> {
+    let served = ctx.extension::<HookDoorHandoff>()?.0.lock().ok()?.take()?;
+    served.door.as_ref()?.bind(ctx);
+    Some(served)
+}
+
+/// Drains the allow audit once the doors have closed, then stops the hub's recovery. Logs
+/// counts only.
+pub(super) async fn shutdown(served: Option<ServedDoor>) {
+    let Some(mut served) = served else {
+        return;
+    };
+    let drain = served.drain.take();
+    if let Some(door) = served.door.take() {
+        let counts = door.shutdown_audit(AUDIT_DRAIN_BOUND).await;
+        tracing::info!(target: TARGET, ?counts, "hook door allow audit drained");
+        stop_recovery(drain).await;
+    }
+}
+
+/// Stops the hub inbox drain after the allow audit. Unbound: nothing to stop.
+async fn stop_recovery(drain: Option<Arc<HubInboxDrain>>) {
+    if let Some(drain) = drain
+        && let Err(error) = drain.stop(BARRIER_HARD_LIMIT).await
+    {
+        tracing::error!(target: TARGET, ?error, "hook inbox drain did not stop");
+    }
+}
+
+#[cfg(test)]
+mod tests;

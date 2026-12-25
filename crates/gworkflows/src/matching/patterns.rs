@@ -85,6 +85,8 @@ pub enum IncompatibleReason {
     /// A backreference sits where IGNORECASE applies. Python compares the captured text
     /// case-insensitively there, which neither native engine does.
     CaseInsensitiveBackreference,
+    /// The caller of [`compile_bounded`] declined to pay for the programs the pattern builds.
+    OverBudget,
 }
 
 /// A refused user pattern. The error retains only source-free details.
@@ -104,6 +106,7 @@ impl fmt::Display for PatternIncompatible {
             IncompatibleReason::CaseInsensitiveBackreference => {
                 f.write_str("pattern refused: case-insensitive backreference")
             }
+            IncompatibleReason::OverBudget => f.write_str("pattern refused: compile budget"),
         }
     }
 }
@@ -135,6 +138,35 @@ impl Error for PatternRuntimeError {}
 /// Compile the user pattern as Python reads it (see `python`), trying the fallback only on a
 /// linear-engine error.
 pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
+    compile_within(pattern, None)
+}
+
+/// [`compile`] with every engine's compiled program held to `size_limit` bytes: the linear
+/// engine's program and lazy DFA, and the fallback's delegated programs ([`fallback_plan`]
+/// checks those before the fallback builds them). A pattern over the limit is refused by both
+/// engines instead of falling back to an unbounded one. Each linear build is tried within the
+/// [`size_classes`] of `size_limit`, smallest first, and `pay` is asked for the bytes of a
+/// class before a build within it; the fallback's delegates are asked for together, each at
+/// the largest class its runs needed. When `pay` declines, the pattern is refused as over
+/// budget.
+pub fn compile_bounded(
+    pattern: &str,
+    size_limit: usize,
+    pay: &mut dyn FnMut(usize) -> bool,
+) -> Result<CompiledPattern, PatternIncompatible> {
+    compile_within(pattern, Some(Bound { size_limit, pay }))
+}
+
+/// The limit on each compiled program and the payment asked before each batch of builds.
+struct Bound<'a> {
+    size_limit: usize,
+    pay: &'a mut dyn FnMut(usize) -> bool,
+}
+
+fn compile_within(
+    pattern: &str,
+    mut bound: Option<Bound<'_>>,
+) -> Result<CompiledPattern, PatternIncompatible> {
     let verbose = uses_verbose_flag(pattern);
     let python::Translated {
         pattern,
@@ -149,43 +181,232 @@ pub fn compile(pattern: &str) -> Result<CompiledPattern, PatternIncompatible> {
         });
     }
     Ok(CompiledPattern {
-        engine: compile_engine(&pattern, verbose)?,
+        engine: compile_engine(&pattern, verbose, bound.as_mut())?,
         exact: exact
-            .map(|exact| compile_engine(&exact, verbose))
+            .map(|exact| compile_engine(&exact, verbose, bound.as_mut()))
             .transpose()?,
         verbose,
         final_newline,
     })
 }
 
-/// The linear engine for a translated pattern, or the fallback on a linear-engine error.
-fn compile_engine(pattern: &str, verbose: bool) -> Result<CompiledEngine, PatternIncompatible> {
-    Ok(match regex::Regex::new(pattern) {
+/// The linear engine for a translated pattern, or the fallback on a linear-engine error; both
+/// within the bound when one is given.
+fn compile_engine(
+    pattern: &str,
+    verbose: bool,
+    mut bound: Option<&mut Bound<'_>>,
+) -> Result<CompiledEngine, PatternIncompatible> {
+    let over_budget = PatternIncompatible {
+        reason: IncompatibleReason::OverBudget,
+        verbose,
+    };
+    let linear = match bound.as_mut() {
+        None => regex::Regex::new(pattern),
+        Some(bound) => match build_in_classes(pattern, bound) {
+            Some((built, _)) => built,
+            None => return Err(over_budget),
+        },
+    };
+    Ok(match linear {
         Ok(regex) => CompiledEngine::Linear(regex),
         Err(linear) => {
-            let regex =
-                fancy_regex::Regex::new(pattern).map_err(|fallback| PatternIncompatible {
-                    reason: IncompatibleReason::Engines {
-                        linear: match linear {
-                            regex::Error::Syntax(_) => LinearCompileErrorKind::Syntax,
-                            regex::Error::CompiledTooBig(_) => {
-                                LinearCompileErrorKind::CompiledTooBig
-                            }
-                            _ => LinearCompileErrorKind::Other,
-                        },
-                        fallback: match fallback {
-                            fancy_regex::Error::ParseError(..) => FallbackCompileErrorKind::Parse,
-                            fancy_regex::Error::CompileError(_) => {
-                                FallbackCompileErrorKind::Compile
-                            }
-                            _ => FallbackCompileErrorKind::Other,
-                        },
+            let fallback = match bound {
+                None => fancy_regex::Regex::new(pattern).map_err(fallback_kind),
+                Some(bound) => {
+                    let plan = fallback_plan(pattern);
+                    // Each delegate is a subtree of a run, so it is paid at the largest class
+                    // any run needed, and never below the smallest.
+                    let mut largest = size_classes(bound.size_limit).next().unwrap_or(0);
+                    let mut fits = true;
+                    for run in &plan.runs {
+                        let Some((built, class)) = build_in_classes(run, bound) else {
+                            return Err(over_budget);
+                        };
+                        if matches!(built, Err(regex::Error::CompiledTooBig(_))) {
+                            fits = false;
+                            break;
+                        }
+                        largest = largest.max(class);
+                    }
+                    if !fits {
+                        Err(FallbackCompileErrorKind::Compile)
+                    } else if !(bound.pay)(plan.delegates.saturating_mul(largest)) {
+                        return Err(over_budget);
+                    } else {
+                        fancy_regex::RegexBuilder::new(pattern)
+                            .delegate_size_limit(bound.size_limit)
+                            .delegate_dfa_size_limit(bound.size_limit)
+                            .build()
+                            .map_err(fallback_kind)
+                    }
+                }
+            };
+            let regex = fallback.map_err(|fallback| PatternIncompatible {
+                reason: IncompatibleReason::Engines {
+                    linear: match linear {
+                        regex::Error::Syntax(_) => LinearCompileErrorKind::Syntax,
+                        regex::Error::CompiledTooBig(_) => LinearCompileErrorKind::CompiledTooBig,
+                        _ => LinearCompileErrorKind::Other,
                     },
-                    verbose,
-                })?;
+                    fallback,
+                },
+                verbose,
+            })?;
             CompiledEngine::Fancy(regex)
         }
     })
+}
+
+fn fallback_kind(error: fancy_regex::Error) -> FallbackCompileErrorKind {
+    match error {
+        fancy_regex::Error::ParseError(..) => FallbackCompileErrorKind::Parse,
+        fancy_regex::Error::CompileError(_) => FallbackCompileErrorKind::Compile,
+        _ => FallbackCompileErrorKind::Other,
+    }
+}
+
+/// The programs the bounded fallback builds for one pattern. fancy-regex 0.11 drops the
+/// builder's delegate limits for a pattern with one of its own constructs (its `compile`
+/// builds the compiler with default options, compile.rs:500 and :104), so each maximal run of
+/// linear-engine nodes is compiled here first within the limit, before the fallback builds its
+/// delegates unbounded. A run is bounded whole, which over-approximates the delegates the
+/// fallback splits it into. fancy-regex builds one delegate per linear subtree it hands to the
+/// linear engine, each holding at least one node that is not a case-sensitive literal (all-
+/// literal subtrees become literal instructions), so counting those nodes bounds the
+/// delegates. Counted repeats of its own constructs use a counter, not an unrolled copy.
+struct FallbackPlan {
+    /// The text of each maximal run, compiled within the limit before the fallback build.
+    runs: Vec<String>,
+    /// An upper bound on the delegates the fallback build compiles.
+    delegates: usize,
+}
+
+/// Plans the fallback's builds from its parse tree, which costs only the pattern text. A
+/// pattern the fallback cannot parse plans no build: its build reports the parse error.
+fn fallback_plan(pattern: &str) -> FallbackPlan {
+    let mut plan = FallbackPlan {
+        runs: Vec::new(),
+        delegates: 0,
+    };
+    if let Ok(tree) = fancy_regex::Expr::parse_tree(pattern)
+        && plan_node(&tree.expr, &mut plan)
+    {
+        plan.runs.push(run_text(std::slice::from_ref(&tree.expr)));
+    }
+    plan
+}
+
+/// Walks `expr` once and returns whether it holds only linear-engine nodes. The runs inside a
+/// node that is not linear are recorded here; a linear node is left to its parent, which
+/// records it as part of a run.
+fn plan_node(expr: &fancy_regex::Expr, plan: &mut FallbackPlan) -> bool {
+    use fancy_regex::Expr;
+    let linear = match expr {
+        Expr::LookAround(child, _) | Expr::AtomicGroup(child) => {
+            plan_alone(child, plan);
+            false
+        }
+        Expr::Conditional {
+            condition,
+            true_branch,
+            false_branch,
+        } => {
+            for child in [condition, true_branch, false_branch] {
+                plan_alone(child, plan);
+            }
+            false
+        }
+        Expr::Backref(_)
+        | Expr::KeepOut
+        | Expr::ContinueFromPreviousMatchEnd
+        | Expr::BackrefExistsCondition(_) => false,
+        Expr::Concat(children) => plan_children(children, plan, true),
+        Expr::Alt(children) => plan_children(children, plan, false),
+        Expr::Group(child) | Expr::Repeat { child, .. } => plan_node(child, plan),
+        _ => true,
+    };
+    if linear && !matches!(expr, Expr::Literal { casei: false, .. }) {
+        plan.delegates = plan.delegates.saturating_add(1);
+    }
+    linear
+}
+
+/// Plans `child` of a node that is not linear, recording it as a run when it is linear.
+fn plan_alone(child: &fancy_regex::Expr, plan: &mut FallbackPlan) {
+    if plan_node(child, plan) {
+        plan.runs.push(run_text(std::slice::from_ref(child)));
+    }
+}
+
+/// Plans `children` and returns whether all are linear. When some are not, the linear ones are
+/// recorded as runs: adjacent ones together in a concatenation (`adjacent`), else each alone.
+fn plan_children(children: &[fancy_regex::Expr], plan: &mut FallbackPlan, adjacent: bool) -> bool {
+    let linear: Vec<bool> = children
+        .iter()
+        .map(|child| plan_node(child, plan))
+        .collect();
+    if linear.iter().all(|linear| *linear) {
+        return true;
+    }
+    let mut start = 0;
+    for (index, child_linear) in linear.iter().enumerate() {
+        if !*child_linear {
+            if start < index {
+                plan.runs.push(run_text(&children[start..index]));
+            }
+            start = index + 1;
+        } else if !adjacent {
+            plan.runs
+                .push(run_text(std::slice::from_ref(&children[index])));
+            start = index + 1;
+        }
+    }
+    if start < children.len() {
+        plan.runs.push(run_text(&children[start..]));
+    }
+    false
+}
+
+/// The regex text of the concatenation of `run`, all linear nodes.
+fn run_text(run: &[fancy_regex::Expr]) -> String {
+    let mut text = String::from("(?:");
+    run.iter().for_each(|node| node.to_str(&mut text, 2));
+    text.push(')');
+    text
+}
+
+/// The program sizes a bounded build tries, smallest first: a sixteenth of `limit`, growing
+/// fourfold up to `limit` (16, 64 and 256 KiB at the validation render's 256 KiB).
+fn size_classes(limit: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some((limit / 16).max(1).min(limit)), move |&class| {
+        (class < limit).then(|| class.saturating_mul(4).min(limit))
+    })
+}
+
+/// Builds `pattern` on the linear engine within each of `bound`'s size classes in turn, paying
+/// for a class before building within it and moving up only when the program is too big for
+/// it. Returns the last build with the class it was built within, or `None` when `pay`
+/// declines. The lazy DFA keeps the whole limit: its cache grows only while a search runs.
+fn build_in_classes(
+    pattern: &str,
+    bound: &mut Bound<'_>,
+) -> Option<(Result<regex::Regex, regex::Error>, usize)> {
+    let mut last = None;
+    for class in size_classes(bound.size_limit) {
+        if !(bound.pay)(class) {
+            return None;
+        }
+        let built = regex::RegexBuilder::new(pattern)
+            .size_limit(class)
+            .dfa_size_limit(bound.size_limit)
+            .build();
+        if !matches!(built, Err(regex::Error::CompiledTooBig(_))) {
+            return Some((built, class));
+        }
+        last = Some((built, class));
+    }
+    last
 }
 
 impl CompiledPattern {

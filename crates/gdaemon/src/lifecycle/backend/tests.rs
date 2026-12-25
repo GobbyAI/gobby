@@ -29,6 +29,8 @@ use tokio::{process::Command, time::timeout};
 async fn backend_exec_seals_inherited_descriptors() -> anyhow::Result<()> {
     use std::os::fd::{FromRawFd, OwnedFd};
 
+    // Descriptor 512 lies past launchd's default soft limit of 256.
+    raise_soft_nofile()?;
     let home = tempfile::tempdir()?;
     let source = std::fs::File::open("/dev/null")?;
     // SAFETY: F_DUPFD duplicates a live owned descriptor. The successful result
@@ -66,6 +68,25 @@ assert os.read(int(os.environ['GOBBY_SUPERVISOR_FD']),4096).endswith(b'\n')
     Ok(())
 }
 
+/// Raise this process's soft `RLIMIT_NOFILE` toward 2^20, capped by its hard limit.
+fn raise_soft_nofile() -> io::Result<libc::rlimit> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable rlimit for getrlimit to fill.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    limit.rlim_cur = (1 << 20).min(limit.rlim_max);
+    // SAFETY: `limit` is initialized and its soft value does not exceed its hard value; nextest
+    // runs each test in its own process.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(limit)
+}
+
 /// CPU time, user and system, of this process's reaped children.
 fn children_cpu_time() -> io::Result<Duration> {
     // SAFETY: rusage is plain data; getrusage fills the zeroed value it is handed.
@@ -90,20 +111,7 @@ fn children_cpu_time() -> io::Result<Duration> {
 /// child's own CPU time, which load does not stretch; a spawn at a 4096 limit spends about 6 ms.
 #[tokio::test]
 async fn backend_seal_work_does_not_follow_the_descriptor_limit() -> anyhow::Result<()> {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid, writable rlimit for getrlimit to fill.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    limit.rlim_cur = (1 << 20).min(limit.rlim_max);
-    // SAFETY: `limit` is initialized and its soft value does not exceed its hard value; nextest
-    // runs this test in its own process.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    let limit = raise_soft_nofile()?;
     let home = tempfile::tempdir()?;
     let command = serde_json::to_string(&["/usr/bin/true"])?;
     let config = BackendConfig::from_command_json(home.path(), Some(&command))?;

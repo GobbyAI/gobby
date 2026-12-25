@@ -16,10 +16,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::{Method, Request};
+use axum::body::Body;
+use axum::http::request::Parts;
+use axum::http::{Method, Request, Response};
 use bytes::Bytes;
 use gobby_core::admission::{
-    AgentClaims, DispatchAuthority, InProcessDispatch, InProcessDispatchError,
+    AgentClaims, DispatchAuthority, InProcessDispatch, InProcessDispatchError, InternalCall,
+    InternalCallError, OutboundRequest,
 };
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{
@@ -37,13 +40,16 @@ use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire};
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
+use gobby_daemon::mcp::caller_sessions::HubCallerSessions;
 use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CompatClient};
 use gobby_daemon::mcp::dispatch::PreDispatch;
-use gobby_daemon::mcp::intercept::NativeTools;
+use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::preflight::{Preflight, WorkerHandle};
 use gobby_daemon::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
+use gobby_daemon::mcp::resolve::AliasTable;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::mcp::{serve_completion, serve_proxy};
 use gobby_test_support::credentials::{
@@ -62,13 +68,17 @@ use tokio::sync::{mpsc, watch};
 
 use crate::common::fixture_args::fixture_args;
 use crate::fixture_database::migrated_database;
-use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION, FixedKey, auth};
+use crate::mcp_intercept::{
+    CALLER_PROJECT, CALLER_SESSION, FixedKey, SESSION, api_key_owner, auth, json_response,
+};
 use crate::mcp_mount::CLASS_A_USER;
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 /// The Native fixture server and the Proxy fixture server, which has no entry.
 pub(crate) const NATIVE: &str = "fixture-rest-native";
 pub(crate) const REMOTE: &str = "fixture-rest-remote";
+/// A synthetic alias of [`NATIVE`] in the fixture's alias table.
+pub(crate) const NATIVE_ALIAS: &str = "fixture-rest-native-alias";
 /// Python's brief of each Native fixture tool: its one-sentence description.
 pub(crate) const NATIVE_BRIEF: &str = "A REST fixture tool";
 const KEY: &str = "fixture-rest-key";
@@ -279,6 +289,8 @@ struct Script {
     compat: Mutex<VecDeque<(u16, Value)>>,
     /// What Python's own routes answer, by method and target; any other answers as relayed.
     routes: Mutex<BTreeMap<String, (u16, Value)>>,
+    /// How long Python's own routes wait before they answer.
+    relay_delay: Mutex<Duration>,
 }
 
 fn dispatched(request: &Value, project: &str, result_type: &str, result: Value) -> Value {
@@ -390,7 +402,8 @@ fn reply(
         .cloned();
     let (status, body) =
         routed.unwrap_or_else(|| (200, json!({"relayed": format!("{method} {target}")})));
-    (status, body, Duration::ZERO)
+    let delay = *script.relay_delay.lock().expect("the relay delay");
+    (status, body, delay)
 }
 
 async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
@@ -449,13 +462,34 @@ enum Extra {
     ConfigWrite,
     Relay,
     TaskClaim,
+    SessionArgument,
+    Operator,
 }
+
+/// The four operator tools an operating fixture composes Native on `gobby-tasks-ops`.
+pub(crate) const OPERATOR_TOOLS: [&str; 4] = [
+    "doctor_tasks",
+    "get_task_stats",
+    "get_validation_history",
+    "restore_tasks",
+];
 
 /// The synthetic configuration write a configuring fixture adds to the Native server.
 pub(crate) const CONFIG_WRITE: &str = "config_write";
 
 /// The relay tool a relaying fixture adds to the Native server.
 pub(crate) const RELAY: &str = "relay_tool";
+
+/// The read-only tool [`RELAY`] calls in process. In-process calls reach only read-only,
+/// nested-callable tools.
+pub(crate) const NESTED_READ: &str = "nested_read_tool";
+
+/// A session-argument fixture's Native tool that takes any `session_id`.
+pub(crate) const SESSION_TOOL: &str = "session_tool";
+/// A session-argument fixture's Native tool whose argument check accepts only
+/// [`UUID_TOOL_SESSION`] as its `session_id`.
+pub(crate) const UUID_TOOL: &str = "uuid_tool";
+pub(crate) const UUID_TOOL_SESSION: &str = "4e000000-0000-4000-8000-000000000c07";
 
 fixture_args!(FixtureArgs { "a", "class", "machine_id", "user_id" });
 
@@ -498,7 +532,26 @@ impl Family {
         )
     }
 
-    /// The relay tool: logged as every Native tool is, it then calls `native_tool` in process
+    /// A tool publishing `schema` that logs what it was handed and echoes its arguments.
+    fn schema_tool(log: &Arc<Log>, name: &'static str, schema: Value) -> ToolDefinition {
+        let log = Arc::clone(log);
+        ToolDefinition::from_input_schema(
+            name,
+            "A REST fixture tool",
+            schema,
+            move |context: ToolContext, arguments: Value| {
+                log.note(format!("native {name}"));
+                log.handed.lock().expect("the handed log").push((
+                    context.session_id.clone(),
+                    context.project_id.clone(),
+                    arguments.clone(),
+                ));
+                async move { Ok(json!({"success": true, "echo": arguments})) }
+            },
+        )
+    }
+
+    /// The relay tool: logged as every Native tool is, it then calls [`NESTED_READ`] in process
     /// under the carrier it was given.
     fn relay(log: &Arc<Log>) -> ToolDefinition {
         let log = Arc::clone(log);
@@ -532,9 +585,7 @@ impl Family {
                             let Value::Object(arguments) = arguments else {
                                 unreachable!("an object literal")
                             };
-                            log.slot
-                                .call(NATIVE, "native_tool", arguments, carrier)
-                                .await
+                            log.slot.call(NATIVE, NESTED_READ, arguments, carrier).await
                         }
                         None => Err(InProcessDispatchError::Unauthorized),
                     };
@@ -586,11 +637,33 @@ impl ToolFamily for Family {
             ]
             .into_iter()
             .chain(match self.1 {
-                Extra::None | Extra::TaskClaim => None,
-                Extra::ConfigWrite => Some(Family::tool(&self.0, CONFIG_WRITE, |_, principal| {
+                Extra::None | Extra::TaskClaim | Extra::Operator => Vec::new(),
+                Extra::ConfigWrite => vec![Family::tool(&self.0, CONFIG_WRITE, |_, principal| {
                     config_write(principal)
-                })),
-                Extra::Relay => Some(Family::relay(&self.0)),
+                })],
+                Extra::Relay => vec![
+                    Family::relay(&self.0),
+                    Family::tool(
+                        &self.0,
+                        NESTED_READ,
+                        |arguments, _| json!({"success": true, "echo": arguments}),
+                    )
+                    .read_only(true),
+                ],
+                Extra::SessionArgument => vec![
+                    Family::schema_tool(
+                        &self.0,
+                        SESSION_TOOL,
+                        json!({"type": "object", "properties": {"session_id": {}, "a": {}}}),
+                    ),
+                    Family::schema_tool(
+                        &self.0,
+                        UUID_TOOL,
+                        json!({"type": "object", "properties": {
+                            "session_id": {"type": "string", "enum": [UUID_TOOL_SESSION]},
+                        }}),
+                    ),
+                ],
             })
             .collect(),
         )
@@ -623,6 +696,32 @@ impl LeaseStore for CountingLeases {
                 .expect("the listed log")
                 .push((session.to_owned(), server.to_owned()));
             Ok(())
+        })
+    }
+}
+
+/// An internal caller that answers every probe's `ping` with its result.
+struct PingAnswered;
+
+impl InternalCall for PingAnswered {
+    fn forward<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        outbound: OutboundRequest,
+    ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>> {
+        Box::pin(async move {
+            let bytes = outbound
+                .body
+                .collect()
+                .await
+                .map(|body| body.to_bytes())
+                .unwrap_or_default();
+            let message: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            Ok(json_response(
+                200,
+                &json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+            ))
         })
     }
 }
@@ -878,6 +977,34 @@ impl Fixture {
         Self::built(hub, GatewayMount::Native, None, Extra::TaskClaim).await
     }
 
+    /// The native mount with `operator_fragments` composed Native on `gobby-tasks-ops`.
+    pub(crate) async fn operating(hub: &Hub) -> Self {
+        Self::built(hub, GatewayMount::Native, None, Extra::Operator).await
+    }
+
+    /// The native mount with [`SESSION_TOOL`] and [`UUID_TOOL`] compiled Native, `/mcp`
+    /// callers resolved against the hub, and every probe answered.
+    pub(crate) async fn session_argument(hub: &Hub) -> Self {
+        Self::built(hub, GatewayMount::Native, None, Extra::SessionArgument).await
+    }
+
+    /// Opens the `/mcp` entry [`SESSION`] for the fixture's API key: whether one is held.
+    pub(crate) fn open_mcp_entry(&self) -> bool {
+        let Some(sessions) = self
+            .state
+            .context
+            .extension::<NativeRuntime>()
+            .and_then(|runtime| runtime.sessions().cloned())
+        else {
+            return false;
+        };
+        if sessions.entry(SESSION).is_none() {
+            let snapshot = sessions.snapshot();
+            sessions.admit(SESSION, api_key_owner(KEY), &snapshot);
+        }
+        sessions.entry(SESSION).is_some()
+    }
+
     async fn built(
         hub: &Hub,
         mount: GatewayMount,
@@ -916,6 +1043,24 @@ impl Fixture {
                 ),
             ));
         }
+        if extra == Extra::Operator {
+            let pool = Pool::build(
+                hub.run.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-operator-fixture".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )
+            .expect("the operator fixture pool")
+            .with_fence(gobby_core::write_fence::WriteFence::new(
+                "operator-fixture",
+                1,
+            ));
+            families.extend(gobby_tasks::mcp::compose(
+                gobby_tasks::mcp::operator_fragments(Arc::new(pool)),
+            ));
+        }
         let registry = ToolRegistry::new(families).expect("the fixture family composes");
         let entries = [
             "native_tool",
@@ -923,21 +1068,38 @@ impl Fixture {
             "failing_tool",
             CONFIG_WRITE,
             RELAY,
+            NESTED_READ,
+            SESSION_TOOL,
+            UUID_TOOL,
         ]
         .into_iter()
         .filter(|tool| match *tool {
             CONFIG_WRITE => extra == Extra::ConfigWrite,
-            RELAY => extra == Extra::Relay,
+            RELAY | NESTED_READ => extra == Extra::Relay,
+            SESSION_TOOL | UUID_TOOL => extra == Extra::SessionArgument,
             _ => true,
         })
         .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native))
         .chain(
             (extra == Extra::TaskClaim)
                 .then_some((ToolKey::new("gobby-tasks", "claim_task"), Backend::Native)),
+        )
+        .chain(
+            OPERATOR_TOOLS
+                .into_iter()
+                .filter(|_| extra == Extra::Operator)
+                .map(|tool| {
+                    let server = gobby_tasks::mcp::OPS_SERVER;
+                    (ToolKey::new(server, tool), Backend::Native)
+                }),
         );
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
-            .expect("Native entries build with the preflight bound");
+            .expect("Native entries build with the preflight bound")
+            .with_aliases(
+                AliasTable::new([(NATIVE_ALIAS.into(), NATIVE.into())])
+                    .expect("a single-hop alias table"),
+            );
         let script = Arc::new(Script::default());
         let address = python(Arc::clone(&log), Arc::clone(&script)).await;
         let secret = AuthState::new("compat-boot-secret".into(), None, Default::default())
@@ -955,22 +1117,26 @@ impl Fixture {
             Some((slack, route)) => client.with_deadlines(slack, route),
             None => client,
         };
-        let tools = NativeTools::new(
-            registry,
-            table,
-            Arc::new(crate::mcp_intercept::FixtureSessions),
-        )
-        .with_leases(Arc::new(Leases::new(Arc::new(CountingLeases(Arc::clone(
-            &log,
-        ))))))
-        .with_post_dispatch(serve_completion(
-            WorkerHandle::new(current.clone()),
-            Arc::clone(&hub.pool),
-        ))
-        .with_proxy(serve_proxy(WorkerHandle::new(current), client));
+        let sessions: Arc<dyn CallerSessions> = if extra == Extra::SessionArgument {
+            Arc::new(HubCallerSessions::new(Arc::clone(&hub.pool)))
+        } else {
+            Arc::new(crate::mcp_intercept::FixtureSessions)
+        };
+        let tools = NativeTools::new(registry, table, sessions)
+            .with_leases(Arc::new(Leases::new(Arc::new(CountingLeases(Arc::clone(
+                &log,
+            ))))))
+            .with_post_dispatch(serve_completion(
+                WorkerHandle::new(current.clone()),
+                Arc::clone(&hub.pool),
+            ))
+            .with_proxy(serve_proxy(WorkerHandle::new(current), client));
         let mut extensions = Extensions::new();
         extensions.insert(tools);
         extensions.insert(log.slot.clone());
+        if extra == Extra::SessionArgument {
+            extensions.insert(Arc::new(PingAnswered) as Arc<dyn InternalCall>);
+        }
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
         let mut handles = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished());
         handles.serve_pool = Some(Arc::clone(&hub.pool));
@@ -1020,6 +1186,11 @@ impl Fixture {
             .lock()
             .expect("the route script")
             .insert(request.to_owned(), (status, body));
+    }
+
+    /// Python's own routes answer only after `delay`.
+    pub(crate) fn relay_late(&self, delay: Duration) {
+        *self.script.relay_delay.lock().expect("the relay delay") = delay;
     }
 
     pub(crate) fn endpoint(&self, step: Ep) {

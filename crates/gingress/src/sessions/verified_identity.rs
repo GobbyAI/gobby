@@ -5,6 +5,7 @@ use gobby_core::{
     admission::{self, Admission, Caller},
     postgres_pool::{Pool, Transaction},
 };
+use gobby_sessions::hook_rows::resume::ResumeOwner;
 use gobby_workflows::event::SessionSource;
 use uuid::Uuid;
 
@@ -25,6 +26,7 @@ pub struct VerifiedSession {
     source: SessionSource,
     external_id: String,
     witness: Witness,
+    resume_owner: Option<ResumeOwner>,
 }
 
 impl VerifiedSession {
@@ -57,6 +59,7 @@ impl VerifiedSession {
             source,
             external_id: external_id.to_owned(),
             witness: Witness::AgentToken,
+            resume_owner: None,
         };
         let matches = pool
             .transaction(None, async |txn: &Transaction<'_>| {
@@ -88,6 +91,12 @@ impl VerifiedSession {
 
     pub fn witness(&self) -> Witness {
         self.witness
+    }
+
+    /// The stored owner a resume proof saw on the row, which a resume rebind requires the
+    /// row to still store. Only a resume proof records one.
+    pub fn resume_owner(&self) -> Option<ResumeOwner> {
+        self.resume_owner
     }
 
     /// Recheck the canonical row and lock it before taking any receipt lock.

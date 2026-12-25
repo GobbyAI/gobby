@@ -503,6 +503,324 @@ impl crate::hook_handoff_delivery::command::CompactComposer for HeldCompact {
     }
 }
 
+async fn seed_compact_attempt(fixture: &Fixture) -> anyhow::Result<String> {
+    let handoff = Uuid::new_v4();
+    let attempt = handoff.simple().to_string();
+    let next_steps = json!(["Continue fixture"]);
+    fixture.pool.transaction(None, async |tx| {
+        tx.execute(
+            "INSERT INTO session_handoffs (id, session_id, payload_version, current_state,
+                next_steps_json, what_was_accomplished_json, key_decisions_json,
+                problems_encountered_json, what_didnt_work_json, blockers_json, notes_json,
+                references_json, rendered_markdown, content_sha256, authored_at)
+             VALUES ($1,$2,1,'fixture',$3,'[]','[]','[]','[]','[]','[]','[]','fixture',repeat('0',64),$4)",
+            &[&handoff, &SESSION, &next_steps, &fixture.now],
+        ).await?;
+        tx.execute(
+            "INSERT INTO session_variables (session_id, variables, updated_at) VALUES ($1,$2,$3)
+             ON CONFLICT (session_id) DO UPDATE
+                 SET variables = EXCLUDED.variables, updated_at = EXCLUDED.updated_at",
+            &[&SESSION, &json!({"set_handoff_pending": {
+                "attempt_id": attempt, "clear_session": false, "handoff_record_id": handoff,
+            }, "_handoff_turn_end_pending": true, "fixture_unrelated": "keep"}), &fixture.now],
+        ).await
+    }).await?;
+    Ok(attempt)
+}
+
+#[derive(Clone, Copy)]
+enum AgyCompactOutcome {
+    Boundary,
+    EmptyConversation,
+    Cancelled,
+    MissingBoundary,
+    Refused,
+}
+
+fn exercise_held_agy_compact(
+    outcome: AgyCompactOutcome,
+    submitted: TypedDelivery,
+) -> anyhow::Result<Option<Uuid>> {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_sessions::{
+        handoff_dispatch::{ClaimSite, claim_staged_compact, fail_staged_compact},
+        handoff_read::{HandoffRead, get_handoff},
+    };
+    use gobby_terminals::family::{RouteLatch, WsRoutes};
+    use tokio::{sync::Notify, time::timeout};
+
+    use crate::hook_handoff_delivery::{
+        ContinuationTarget, Owner as DeliveryOwner, StagedDelivery, agy,
+        boundary::{BoundaryBinding, TerminalProcess},
+    };
+
+    with_fixture(async move |fixture| {
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET source = 'agy' WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        let stale_claim = if matches!(outcome, AgyCompactOutcome::MissingBoundary) {
+            let earlier = seed_compact_attempt(&fixture).await?;
+            let claim = claim_staged_compact(
+                &fixture.pool,
+                SESSION,
+                &earlier,
+                Uuid::new_v4(),
+                ClaimSite::Stop,
+            )
+            .await?
+            .expect("fixture earlier same-session attempt can be claimed");
+            assert!(
+                fail_staged_compact(&fixture.pool, &claim, "dispatch_failed", "fixture retry")
+                    .await?
+            );
+            Some(claim)
+        } else {
+            None
+        };
+        let attempt_id = seed_compact_attempt(&fixture).await?;
+        let latch = RouteLatch::new(RouteBackend::Native, WsRoutes::Registered)?;
+        let owner = DeliveryOwner::bind(&latch).expect("fixture native owner");
+        let ports = Arc::new(Ports {
+            submitted,
+            ..Ports::default()
+        });
+        let composer_requested = Arc::new(Notify::new());
+        let allow_composer = Arc::new(Notify::new());
+        let released = Arc::new(Notify::new());
+        let observe_attempt = Arc::new(Notify::new());
+        let allow_observation = Arc::new(Notify::new());
+        let composer = {
+            let requested = composer_requested.clone();
+            let allowed = allow_composer.clone();
+            let composer = HeldCompact(released.clone());
+            async move {
+                requested.notify_one();
+                allowed.notified().await;
+                (!matches!(outcome, AgyCompactOutcome::Refused)).then_some(composer)
+            }
+        };
+        let binding = BoundaryBinding {
+            session_id: SESSION,
+            machine_id: SCOPE.machine_id,
+            project_id: Some(SCOPE.project_id),
+            source: "agy".to_owned(),
+            external_id: SESSION.to_string(),
+            process: Some(TerminalProcess {
+                terminal_id: SESSION,
+                pid: 123,
+                started_at: 145.5,
+            }),
+        };
+        let observation = {
+            let observed = observe_attempt.clone();
+            let allowed = allow_observation.clone();
+            let mut binding = binding.clone();
+            let attempt_id = attempt_id.clone();
+            agy::Observer::fixture(Box::pin(async move {
+                allowed.notified().await;
+                let outcome = match outcome {
+                    AgyCompactOutcome::Boundary => agy::Outcome::Boundary,
+                    AgyCompactOutcome::EmptyConversation => agy::Outcome::EmptyConversation,
+                    AgyCompactOutcome::Cancelled => agy::Outcome::Cancelled,
+                    AgyCompactOutcome::MissingBoundary => {
+                        binding
+                            .process
+                            .as_mut()
+                            .expect("fixture process")
+                            .started_at -= 1.0;
+                        agy::Outcome::Boundary
+                    }
+                    AgyCompactOutcome::Refused => agy::Outcome::MissingBoundary,
+                };
+                observed.notify_one();
+                agy::Observation {
+                    binding,
+                    attempt_id,
+                    outcome,
+                }
+            }))
+        };
+        let first_read = || {
+            get_handoff(
+                &fixture.pool,
+                Some(SESSION),
+                HandoffRead::default(),
+                None,
+                None,
+            )
+        };
+
+        assert!(
+            owner
+                .schedule(
+                    fixture.pool.clone(),
+                    StagedDelivery {
+                        binding: binding.clone(),
+                        attempt_id: attempt_id.clone(),
+                        site: ClaimSite::Stop,
+                        composer,
+                        observe_boundary: std::future::pending(),
+                        agy_observer: Some(observation),
+                        codex_readiness: None,
+                        continuation_owner: Arc::new(fixture.owner(&ports)),
+                        continuation_target: |session_id| async move {
+                            (session_id == SESSION).then(|| ContinuationTarget {
+                                target: Target {
+                                    source: SessionSource::Agy,
+                                    ..target()
+                                },
+                                proof: None,
+                            })
+                        },
+                        transcripts: None,
+                    }
+                )
+                .await
+        );
+        let deadline = Duration::from_secs(5);
+        timeout(deadline, composer_requested.notified())
+            .await
+            .expect("AGY delivery must reach the hosted composer");
+        assert!(!owner.notify_compact(&fixture.pool, &binding).await?);
+        assert_eq!(first_read().await?["found"], false);
+        assert!(
+            ports.trace().is_empty(),
+            "held composer must remain untouched"
+        );
+
+        allow_composer.notify_one();
+        timeout(deadline, released.notified()).await?;
+        assert_eq!(first_read().await?["found"], false);
+        assert!(
+            ports.trace().is_empty(),
+            "no continuation before the boundary"
+        );
+        let mut wrong_source = binding.clone();
+        wrong_source.source = "codex".to_owned();
+        assert!(!owner.notify_compact(&fixture.pool, &wrong_source).await?);
+        if let Some(stale) = stale_claim {
+            assert_eq!(stale.session_id, binding.session_id);
+            assert_ne!(stale.attempt_id, attempt_id);
+            assert!(owner.boundary.has_submitted(SESSION).await);
+            let accepted = owner
+                .boundary
+                .confirm_observed(&stale, |_, _| async { Ok::<_, DomainError>(true) })
+                .await?;
+            assert!(
+                !accepted,
+                "the earlier same-session attempt cannot confirm the armed one"
+            );
+            assert_eq!(first_read().await?["found"], false);
+            assert!(ports.trace().is_empty());
+        }
+        if !matches!(outcome, AgyCompactOutcome::Refused) {
+            allow_observation.notify_one();
+            timeout(deadline, observe_attempt.notified()).await?;
+        }
+
+        if matches!(outcome, AgyCompactOutcome::Boundary) {
+            timeout(deadline, ports.enqueued.notified()).await?;
+            assert!(
+                !owner.notify_compact(&fixture.pool, &binding).await?,
+                "a duplicate completion must be rejected while the owner is live"
+            );
+            assert_eq!(ports.trace(), ["ack /compact", "enqueue"]);
+            ports.run_job(false).await?;
+            assert_eq!(
+                ports.trace(),
+                [
+                    "ack /compact",
+                    "enqueue",
+                    "submit Call `get_handoff()` on `gobby-sessions`."
+                ],
+                "a confirmed AGY boundary must schedule exactly one retrieval-only continuation"
+            );
+            assert!(fixture.mailbox.pending(SESSION).await?.is_empty());
+            let (left, right) = tokio::join!(first_read(), first_read());
+            let reads = [left?, right?];
+            assert_eq!(reads.iter().filter(|read| read["found"] == true).count(), 1);
+            assert!(reads.iter().any(|read| read["handoff"] == "fixture"));
+            owner.stop().await;
+        } else {
+            owner.stop().await;
+            assert!(!owner.notify_compact(&fixture.pool, &binding).await?);
+            assert!(ports.trace().is_empty(), "idle without a compact boundary");
+            assert_eq!(first_read().await?["found"], false);
+            let expected = match outcome {
+                AgyCompactOutcome::Refused => "dispatch_failed",
+                AgyCompactOutcome::EmptyConversation => "compact_empty_conversation",
+                AgyCompactOutcome::Cancelled => "compact_cancelled",
+                AgyCompactOutcome::MissingBoundary => "compact_unconfirmed",
+                AgyCompactOutcome::Boundary => unreachable!(),
+            };
+            let failure: Option<String> = fixture
+                .pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT variables -> 'context_compact_handoff_result' ->> 'error_code'
+                 FROM session_variables WHERE session_id = $1",
+                    &[&SESSION],
+                )
+                .await?
+                .get(0);
+            assert_eq!(failure.as_deref(), Some(expected));
+        }
+        let receipt = fixture.pool.get().await?.query_opt(
+            "SELECT continuation_session_id FROM session_handoff_deliveries WHERE attempt_id = $1",
+            &[&attempt_id],
+        ).await?;
+        Ok(receipt.map(|row| row.get(0)))
+    })
+}
+
+#[test]
+fn agy_continues_once_after_receipt_and_hold() -> anyhow::Result<()> {
+    for submitted in [
+        TypedDelivery::ConfirmedBeforeAgent,
+        TypedDelivery::SubmittedUnconfirmed,
+    ] {
+        assert_eq!(
+            exercise_held_agy_compact(AgyCompactOutcome::Boundary, submitted)?,
+            Some(SESSION)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_compact_boundary_is_bound_to_the_attempt() -> anyhow::Result<()> {
+    assert_eq!(
+        exercise_held_agy_compact(
+            AgyCompactOutcome::MissingBoundary,
+            TypedDelivery::ConfirmedBeforeAgent,
+        )?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn agy_idle_without_compact_keeps_handoff_unconsumed() -> anyhow::Result<()> {
+    for outcome in [
+        AgyCompactOutcome::Refused,
+        AgyCompactOutcome::EmptyConversation,
+        AgyCompactOutcome::Cancelled,
+    ] {
+        assert_eq!(
+            exercise_held_agy_compact(outcome, TypedDelivery::ConfirmedBeforeAgent)?,
+            None
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn staged_owner_releases_hold_then_waits_for_receipt_and_codex_readiness() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -518,25 +836,7 @@ fn staged_owner_releases_hold_then_waits_for_receipt_and_codex_readiness() -> an
     };
 
     with_fixture(async |fixture| {
-        let handoff = Uuid::new_v4();
-        let attempt = handoff.simple().to_string();
-        let next_steps = json!(["Continue fixture"]);
-        fixture.pool.transaction(None, async |tx| {
-            tx.execute(
-                "INSERT INTO session_handoffs (id, session_id, payload_version, current_state,
-                    next_steps_json, what_was_accomplished_json, key_decisions_json,
-                    problems_encountered_json, what_didnt_work_json, blockers_json, notes_json,
-                    references_json, rendered_markdown, content_sha256, authored_at)
-                 VALUES ($1,$2,1,'fixture',$3,'[]','[]','[]','[]','[]','[]','[]','fixture',repeat('0',64),$4)",
-                &[&handoff, &SESSION, &next_steps, &fixture.now],
-            ).await?;
-            tx.execute(
-                "INSERT INTO session_variables (session_id, variables, updated_at) VALUES ($1,$2,$3)",
-                &[&SESSION, &json!({"set_handoff_pending": {
-                    "attempt_id": attempt, "clear_session": false, "handoff_record_id": handoff,
-                }, "_handoff_turn_end_pending": true, "fixture_unrelated": "keep"}), &fixture.now],
-            ).await
-        }).await?;
+        let attempt = seed_compact_attempt(&fixture).await?;
         let latch = RouteLatch::new(RouteBackend::Native, WsRoutes::Registered)?;
         let owner = DeliveryOwner::bind(&latch).expect("fixture native owner");
         let ports = Arc::new(Ports::default());
@@ -564,6 +864,7 @@ fn staged_owner_releases_hold_then_waits_for_receipt_and_codex_readiness() -> an
                         site: ClaimSite::Stop,
                         composer: async move { Some(composer) },
                         observe_boundary: std::future::pending::<bool>(),
+                        agy_observer: None,
                         codex_readiness: Some(Box::new(move || {
                             observe_checked.notify_one();
                             let outcome = if observe_ready.load(Ordering::Acquire) {
@@ -580,6 +881,7 @@ fn staged_owner_releases_hold_then_waits_for_receipt_and_codex_readiness() -> an
                                 proof: None,
                             })
                         },
+                        transcripts: None,
                     }
                 )
                 .await

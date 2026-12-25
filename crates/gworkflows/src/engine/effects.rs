@@ -6,6 +6,7 @@ mod command;
 mod external;
 mod inline;
 
+use gobby_core::postgres_pool::FenceCapture;
 use serde_json::{Map, Value as Json};
 
 use crate::definitions::{Delivery, EffectType, RuleEffect, ToolScope};
@@ -15,7 +16,7 @@ use super::PassError;
 use super::agent_tools::is_reserved;
 use super::compiled::{CompiledEffect, CompiledRule};
 use super::pass::{DeferredProxyHook, Run};
-use super::selection::tool_input;
+use super::selection::event_tool_input;
 use super::skill_loading::single_directive;
 
 /// `_TOOL_INPUT_FIELD_ALIASES`: provider field, canonical field.
@@ -27,6 +28,18 @@ const TOOL_INPUT_FIELD_ALIASES: [(&str, &str); 6] = [
     ("AbsolutePath", "file_path"),
     ("DirectoryPath", "file_path"),
 ];
+
+/// Whether a `set_variable` string value is an expression (`EffectsMixin.is_expression`): a
+/// marker appears once whitespace outside string literals is collapsed, as YAML folding leaves
+/// newlines Python's `_normalize_expr` removes. Text the normalizer refuses (Python raises
+/// `IndentationError` there) counts as an expression, so evaluation reports the refusal.
+pub(crate) fn is_expression(text: &str) -> bool {
+    crate::condition::normalize(text).map_or(true, |normalized| {
+        EXPRESSION_MARKERS
+            .iter()
+            .any(|mark| normalized.contains(mark))
+    })
+}
 
 /// Substrings that mark a `set_variable` string value as an expression.
 const EXPRESSION_MARKERS: [&str; 11] = [
@@ -149,6 +162,11 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
                 Ok(true)
             }
             EffectType::Observe => self.observe(rule, effect).await,
+            // A hook whose write fence refused it starts nothing more: the fence cannot stop a
+            // call or a process, and a replay runs the hook again.
+            EffectType::McpCall | EffectType::RunCommand if FenceCapture::current_refused() => {
+                Ok(false)
+            }
             EffectType::McpCall => {
                 let arguments = self.mcp_arguments(effect).await?;
                 if let Some(arguments) = self.inline_mcp_call(rule, effect, arguments).await {
@@ -176,12 +194,10 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
         }
         let value = match &effect.value {
             Json::String(text) if text.contains("{{") => coerce(self.render(text).await?),
-            Json::String(text) if EXPRESSION_MARKERS.iter().any(|mark| text.contains(mark)) => {
-                match self.expression(text).await? {
-                    Some(value) => value,
-                    None => return Ok(false),
-                }
-            }
+            Json::String(text) if is_expression(text) => match self.expression(text).await? {
+                Some(value) => value,
+                None => return Ok(false),
+            },
             literal => literal.clone(),
         };
         self.variables.insert(name.clone(), value.clone());
@@ -193,18 +209,22 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
     }
 
     /// `modified_input = {**base, **provider_native_input_updates(raw, updates)}`, where the
-    /// base is the input an earlier effect already rewrote, else the event's tool input.
+    /// base is the input an earlier effect already rewrote, else the event's own tool input
+    /// (`_raw_tool_input`, else `tool_input`). With neither an object, the updates stand alone
+    /// (evaluation.py:202-206); `arguments` is never a base.
     async fn rewrite_input(&mut self, updates: &Map<String, Json>) -> Result<(), PassError> {
         let updates = self.render_map(updates).await?;
         let data = self.data();
         let raw = data
             .get("_raw_tool_input")
             .and_then(Json::as_object)
-            .or_else(|| tool_input(data))
-            .cloned()
-            .unwrap_or_default();
-        let native = provider_native_input_updates(&raw, updates);
-        let mut modified = self.response.modified_input.take().unwrap_or(raw);
+            .or_else(|| event_tool_input(data))
+            .cloned();
+        let (native, base) = match raw {
+            Some(raw) => (provider_native_input_updates(&raw, updates), raw),
+            None => (updates, Map::new()),
+        };
+        let mut modified = self.response.modified_input.take().unwrap_or(base);
         modified.extend(native);
         self.response.modified_input = Some(modified);
         Ok(())

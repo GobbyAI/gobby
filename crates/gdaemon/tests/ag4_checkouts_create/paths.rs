@@ -57,6 +57,7 @@ async fn paths_outside_the_root_are_refused() -> Result<()> {
     let root = fixture.managed_root();
     let outside = fixture.root.join("outside");
     std::fs::create_dir(&outside)?;
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, root.join("escape"))?;
     let before = fixture.snapshot().await?;
     let expected = refusal(
@@ -69,6 +70,7 @@ async fn paths_outside_the_root_are_refused() -> Result<()> {
         root.join("../scratchpad/clean"),
         root.join("checkout/../../outside/seat"),
         fixture.root.join("elsewhere/seat"),
+        #[cfg(unix)]
         root.join("escape/seat"),
     ] {
         let answer = fixture

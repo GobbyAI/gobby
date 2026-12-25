@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
+from typing import Literal
 
 from gobby.hooks._ansi_c import opens_ansi_c_quote
 from gobby.hooks._normalization_compound import (
@@ -31,6 +32,11 @@ from gobby.hooks._shell_execution_words import _unwrap
 from gobby.hooks.provider_launch_guard import _python_name, _python_program
 
 from .approval_git_scripts import git_shell_scripts
+from .approval_git_subcommands import (
+    _GIT_BUILTIN_SUBCOMMANDS,
+    _GIT_READ_ONLY_SUBCOMMANDS,
+    git_runs_configured_command,
+)
 from .condition_helpers import _GIT_GLOBAL_FLAGS, _GIT_GLOBAL_VALUE_OPTIONS
 from .engine.command_matching import (
     LanguageBodies,
@@ -55,60 +61,33 @@ _UV_ENVIRONMENT = re.compile(r"UV_PROJECT_ENVIRONMENT=[\w./-]+")
 _PYTHON_STDIN_OPTIONS = frozenset({"-B", "-E", "-I", "-O", "-OO", "-P", "-q", "-s", "-S", "-u"})
 # Script arguments: no operator, redirection, quote, expansion, brace, glob or tilde.
 _PLAIN_ARGUMENT = re.compile(r"[\w./@%+=:,-]+")
-# Git subcommands whose operands are revisions or pathspecs. Git runs a program
-# from a positional only for subcommands such as `bisect run`, so these stay data.
-_GIT_READ_ONLY_SUBCOMMANDS = frozenset(
-    {
-        "blame",
-        "cat-file",
-        "describe",
-        "diff",
-        "log",
-        "ls-files",
-        "ls-tree",
-        "rev-list",
-        "rev-parse",
-        "show",
-        "shortlog",
-        "status",
-    }
-)
-_GIT_BUILTIN_SUBCOMMANDS = _GIT_READ_ONLY_SUBCOMMANDS | {
-    "add",
-    "am",
-    "apply",
-    "archive",
-    "bisect",
-    "branch",
-    "checkout",
-    "cherry-pick",
-    "clean",
-    "clone",
-    "commit",
-    "config",
-    "fetch",
-    "gc",
-    "grep",
-    "init",
-    "merge",
-    "mv",
-    "notes",
-    "pull",
-    "push",
-    "rebase",
-    "reflog",
-    "remote",
-    "reset",
-    "restore",
-    "revert",
-    "rm",
-    "stash",
-    "submodule",
-    "switch",
-    "tag",
-    "worktree",
-}
 _ASSIGNMENT_HEADS = frozenset({"export", "declare", "local", "readonly", "typeset"})
+# A double-quoted expansion that can still yield one word per element: "$@", "${a[@]}", and
+# any indirect "${!a}", since a may name arr[@] or @.
+_SPLITTING_EXPANSION = re.compile(r"\$(?:@|\{(?:!|@|\w+(?:\[@\]|@)))")
+
+
+def _env_option(word: str) -> Literal["split", "value", "flag"]:
+    """How env reads an option word: ``split`` (-S), ``value`` (next word) or ``flag``.
+
+    getopt accepts any unambiguous long prefix (``--spl``, ``--uns``). In a short
+    cluster the first value letter takes the rest, or the next word when it is last.
+    """
+    if word.startswith("--"):
+        name, separator, _ = word[2:].partition("=")
+        if name and "split-string".startswith(name):
+            return "split"
+        if name and not separator and ("unset".startswith(name) or "chdir".startswith(name)):
+            return "value"
+        return "flag"
+    for index in range(1, len(word)):
+        if word[index] == "S":
+            return "split"
+        if word[index] in "uCP":
+            return "value" if index == len(word) - 1 else "flag"
+    return "flag"
+
+
 # Reserved words that introduce a simple command, so the command word follows them.
 _COMPOUND_PREFIXES = frozenset({"!", "{", "do", "else", "elif", "if", "then", "until", "while"})
 type _Character = tuple[str, bool]
@@ -457,12 +436,41 @@ def _protected_word(raw: str, *, data_operand: bool = False) -> bool:
     return any(_matches(chars, target, data_operand=data_operand) for target in _TARGETS)
 
 
+def _single_field(raw: str) -> bool:
+    """Whether a word stays one field: no unquoted expansion, brace or glob character.
+
+    An env operand is an ordinary argument, so an unquoted expansion in it is split
+    into words, any of which can become the command env runs. Quoting does not join
+    the elements of an ``@`` expansion.
+    """
+    if _SPLITTING_EXPANSION.search(raw):
+        return False
+    try:
+        characters = _characters(raw, parameter_wildcard=False, quoted_expansions=False)
+    except _AmbiguousSyntax:
+        return False
+    return not any(active and char in "{}$`*?[" for char, active in characters)
+
+
 def _slot_hazard(raw: str, *, quoted_expansions: bool = True) -> bool:
     return any(
         active and char in "{}$`"
         for char, active in _characters(
             raw, parameter_wildcard=False, quoted_expansions=quoted_expansions
         )
+    )
+
+
+def _git_word_expands(raw: str) -> bool:
+    """Whether a word expands: a parameter, substitution, brace, glob or process substitution.
+
+    ``$'...'`` is quoting, so it does not expand. A word that opens with an unquoted
+    parenthesis is the body of ``<(...)`` or ``>(...)``.
+    """
+    if any(_word_syntax(raw)) or raw.startswith("("):
+        return True
+    return any(
+        active and char in "*?[" for char, active in _characters(raw, parameter_wildcard=False)
     )
 
 
@@ -491,9 +499,15 @@ def _git_alias_stage(words: list[str]) -> bool:
     unwrapped = _unwrap(words)
     if not unwrapped or unwrapped[0].rsplit("/", 1)[-1] != "git":
         return False
-    prefix = True
+    # Assignments before Git count whether the shell or env sets them.
+    prefix, env, env_value = True, False, False
     for index, word in enumerate(words):
-        if prefix and _ASSIGNMENT.match(word):
+        if prefix and env_value:
+            env_value = False
+        elif prefix and (word.rsplit("/", 1)[-1] == "env" or (env and word.startswith("-"))):
+            env = True
+            env_value = _env_option(word) == "value"
+        elif prefix and _ASSIGNMENT.match(word):
             name = word.partition("=")[0]
             if name in {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}:
                 return True
@@ -568,6 +582,10 @@ def _stage_slots(words: list[str], raw: list[str], *, strict: bool = False) -> b
             and len(argv) <= len(words)
             and argv[1:] == words[len(words) - len(argv) + 1 :]
         ):
+            # A subcommand that is not built in runs what a config file defines for it.
+            expands = [_git_word_expands(word) for word in raw[len(words) - len(argv) :]]
+            if git_runs_configured_command(argv, expands):
+                return True
             cursor = 1
             while cursor < len(argv):
                 word = argv[cursor]
@@ -690,10 +708,13 @@ def _data_operands(subject: str, scan: ShellScan) -> dict[tuple[int, int], int]:
     redirection_value = False
     git_read_only: bool | None = None
     git_value_pending = False
+    # env reads options and NAME=value operands until the command it runs.
+    env_operands = env_value = False
     for token, span in zip(scan.tokens, scan.spans, strict=True):
         raw = subject[span[0] : span[1]]
         if not token.quoted and token.value in {"|", "&&", "||", ";", "&", "\n"}:
             head, redirection_value, git_read_only, git_value_pending = None, False, None, False
+            env_operands = env_value = False
             continue
         if redirection_value:
             redirection_value = False
@@ -704,9 +725,26 @@ def _data_operands(subject: str, scan: ShellScan) -> dict[tuple[int, int], int]:
             redirection_value = True
             continue
         assignment = _ASSIGNMENT.match(raw)
-        if assignment and (head is None or head in _ASSIGNMENT_HEADS):
+        if assignment and (
+            head is None
+            or head in _ASSIGNMENT_HEADS
+            or (env_operands and not env_value and _single_field(raw))
+        ):
             operands[span] = assignment.end()
             continue
+        if env_operands:
+            if env_value:
+                # An option's value (a name, directory or search path) stays strict.
+                env_value = False
+                continue
+            option = _env_option(token.value) if raw.startswith("-") else "split"
+            if option == "value":
+                env_value = True
+                continue
+            if option == "flag":
+                continue
+            # The command env runs, a split string that builds one, or a value that splits.
+            env_operands = False
         if head is None:
             if not token.quoted and token.value in _COMPOUND_PREFIXES:
                 continue
@@ -714,6 +752,7 @@ def _data_operands(subject: str, scan: ShellScan) -> dict[tuple[int, int], int]:
                 active and char in "*?[" for char, active in _characters(raw)
             )
             head = token.value if literal else ""
+            env_operands = head == "env"
         elif head == "git":
             # Global options precede the subcommand; a read-only one's later operands are data.
             if git_read_only is not None:

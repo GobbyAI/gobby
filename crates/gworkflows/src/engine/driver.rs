@@ -1,7 +1,8 @@
 //! Caller-facing driver declarations; no driver implementation or route activation.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
 use serde::{Deserialize, Serialize};
@@ -10,10 +11,11 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::FactReads;
-use super::pass::Outcome;
+use super::pass::{Outcome, PassDriver};
 use super::receipt_effects::StagedEffects;
 use super::tool_class::ToolClassPolicy;
 use crate::condition::helpers::sessions::HelperQueries;
+use crate::condition::rule_queries::TaskQueries;
 use crate::event::{HookEvent, HookResponse};
 
 /// Verified caller scope, never derived from event metadata.
@@ -37,6 +39,9 @@ pub struct SessionBinding {
     pub project_id: Uuid,
     pub source: String,
     pub external_id: String,
+    /// Whether the delivery's verified agent, if any, is this row's own: same session, project
+    /// and machine, and the same run when it names one. Only the door's rule driver sets it true.
+    pub agent_matches: bool,
 }
 
 pub struct DriverInput<'a> {
@@ -59,6 +64,9 @@ pub struct DriverInput<'a> {
     /// The session reads this delivery's condition helpers answer from. Absent, each session
     /// helper answers that its reader is unavailable.
     pub session_queries: Option<&'a mut (dyn HelperQueries + Send)>,
+    /// The task reads this delivery's task helpers answer from, within the admitted project.
+    /// Absent, each task helper answers that its reader is unavailable.
+    pub task_queries: Option<&'a mut (dyn TaskQueries + Send)>,
 }
 
 /// Ownership reads the caller built for one delivery, only after the project's checkout row
@@ -130,6 +138,55 @@ pub struct OutcomeCounts {
 /// Aggregate counts keyed by the event's stable wire value.
 pub type OutcomeSnapshot = BTreeMap<String, OutcomeCounts>;
 
+/// The time one hook's blocking effects share (effect_deadline.py:6).
+const BLOCKING_EFFECT_BUDGET: Duration = Duration::from_secs(20);
+
+/// The end of one hook's shared blocking effect time (effect_deadline.py:9-22).
+///
+/// Command effects draw on it too (run_command_effects.py:126): whoever binds their host fills
+/// `RunCommandScope::blocking_deadline` from [`Self::instant`].
+///
+/// The reserve (`hooks.blocking_call_reserve`) is the time kept free at the end of the hook's
+/// deadline for its answer, so an effect that uses up its time still ends in an answer, never a
+/// timed-out hook. Python declares the key and never reads it: this native difference is chosen,
+/// not measured.
+#[derive(Debug)]
+pub struct BlockingBudget {
+    end: Mutex<Instant>,
+    reserve: Mutex<Duration>,
+}
+
+impl BlockingBudget {
+    /// The budget of a hook whose handling starts at `now`, with nothing reserved.
+    pub fn starting(now: Instant) -> Self {
+        Self {
+            end: Mutex::new(now + BLOCKING_EFFECT_BUDGET),
+            reserve: Mutex::new(Duration::ZERO),
+        }
+    }
+
+    /// Exclude time the hook spent on no effect.
+    pub fn extend(&self, waited: Duration) {
+        *self.end.lock().unwrap_or_else(PoisonError::into_inner) += waited;
+    }
+
+    /// Keep `reserve` free at the end of the hook's deadline, as the active config sets it.
+    pub fn reserve(&self, reserve: Duration) {
+        *self.reserve.lock().unwrap_or_else(PoisonError::into_inner) = reserve;
+    }
+
+    /// The instant every blocking effect of the hook stops at: the end of the shared time, and
+    /// never later than the hook's own deadline less the reserve. A reserve that leaves nothing
+    /// gives an instant already passed, so no effect starts.
+    pub fn instant(&self, hook_deadline: Instant) -> Instant {
+        let reserve = *self.reserve.lock().unwrap_or_else(PoisonError::into_inner);
+        let usable = hook_deadline
+            .checked_sub(reserve)
+            .unwrap_or_else(Instant::now);
+        (*self.end.lock().unwrap_or_else(PoisonError::into_inner)).min(usable)
+    }
+}
+
 pub trait RuleDriver: Send + Sync {
     /// Run one pass. Implementations must discard staged updates and release their FIFO
     /// ownership on cancellation, including when the returned future is dropped.
@@ -138,5 +195,24 @@ pub trait RuleDriver: Send + Sync {
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>>;
 
+    /// Run one pass whose blocking effects share `budget` with the hook's other effects.
+    ///
+    /// A driver that wraps another must implement this and forward `budget`. The default drops
+    /// it, and each effect of the wrapped pass then runs to the hook's deadline.
+    fn evaluate_within<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+        _budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate(input)
+    }
+
     fn outcome_snapshot(&self) -> OutcomeSnapshot;
+
+    /// The compiled pass this driver evaluates, which a host reads to classify a call the way
+    /// the pass would. A wrapper a host binds as its rule pass must forward it; the default has
+    /// none.
+    fn installed_pass(&self) -> Option<Arc<PassDriver>> {
+        None
+    }
 }

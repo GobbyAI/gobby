@@ -486,6 +486,31 @@ async fn retry_enter_confirms_before_any_second_paste() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn agy_defers_while_held_and_never_retries_an_ambiguous_write() {
+    let target = Target {
+        source: SessionSource::Agy,
+        ..target()
+    };
+    let host = TestHost::new(Script {
+        has_wait: true,
+        ..Script::default()
+    });
+    let delivery = ContinuationDelivery::new(&host);
+    assert_eq!(
+        delivery.submit(&target, PROMPT).await.unwrap(),
+        TypedDelivery::Deferred
+    );
+    assert!(host.script().operations.is_empty());
+
+    host.script().has_wait = false;
+    assert_eq!(
+        delivery.submit(&target, PROMPT).await.unwrap(),
+        TypedDelivery::SubmittedUnconfirmed
+    );
+    assert_eq!(host.script().operations, [Operation::Paste]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn screen_success_alone_exhausts_bounded_confirmation_windows() {
     let host = TestHost::new(Script::default());
     let delivery = ContinuationDelivery::new(&host);
@@ -1076,9 +1101,39 @@ fn run_native_with_hold(
     mode: NativeMode,
     custody: NativeHold,
 ) -> anyhow::Result<(TypedDelivery, Vec<Kind>)> {
+    run_native_held_by(mode, custody, Some(SESSION))
+}
+
+/// Runs the native continuation with the pane held by `holder`; the session's stored context
+/// still names the pane.
+fn run_native_held_by(
+    mode: NativeMode,
+    custody: NativeHold,
+    holder: Option<Uuid>,
+) -> anyhow::Result<(TypedDelivery, Vec<Kind>)> {
     use gobby_terminals::write_api::{Route, TokenSlot};
 
     with_native(async |pool| {
+        if holder != Some(SESSION) {
+            let target = target();
+            pool.transaction(None, async |tx| {
+                if let Some(other) = holder {
+                    tx.execute(
+                        "INSERT INTO sessions(id,external_id,machine_id,project_id,source,session_type,status)
+                         VALUES ($1,$2,$3,$4,$5,'terminal','active')",
+                        &[&other, &other.to_string(), &target.scope.machine_id,
+                          &target.scope.project_id, &target.source.as_str()],
+                    )
+                    .await?;
+                }
+                tx.execute(
+                    "UPDATE terminals SET session_id = $2 WHERE id = $1",
+                    &[&NATIVE_ID, &holder],
+                )
+                .await
+            })
+            .await?;
+        }
         let mut ledger = ComposerLedger::default();
         ledger.record_spawn(&NATIVE_ID.to_string(), NATIVE_EPOCH);
         let ledger = Arc::new(AsyncMutex::new(ledger));
@@ -1144,6 +1199,23 @@ fn native_continuation_with_live_action_hold_submits() -> anyhow::Result<()> {
 fn native_continuation_with_rotated_action_hold_writes_nothing() -> anyhow::Result<()> {
     let (outcome, writes) = run_native_with_hold(NativeMode::Confirm, NativeHold::Rotated)?;
     assert_eq!((outcome, writes), (TypedDelivery::NotSent, Vec::new()));
+    Ok(())
+}
+
+/// Guard: the continuation types only into the pane bound to the session. A pane that only the
+/// stored context names, whether unbound or held by another session, takes nothing, even with a
+/// proven pane. `native_paste_arms_only_on_separate_enter` is the bound control.
+#[test]
+fn native_continuation_types_nothing_into_a_pane_the_session_does_not_hold() -> anyhow::Result<()> {
+    for holder in [None, Some(Uuid::from_u128(6))] {
+        let (outcome, writes) =
+            run_native_held_by(NativeMode::Confirm, NativeHold::Absent, holder)?;
+        assert_eq!(
+            (outcome, writes),
+            (TypedDelivery::NotSent, Vec::new()),
+            "{holder:?}"
+        );
+    }
     Ok(())
 }
 

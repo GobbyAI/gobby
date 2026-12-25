@@ -14,6 +14,7 @@ pub async fn record_tool_start(
     session_id: Uuid,
     tool_name: &str,
     data: &Value,
+    call_id: Option<&str>,
 ) {
     let Some(pool) = pool else {
         return;
@@ -21,7 +22,7 @@ pub async fn record_tool_start(
     let empty_input = Value::Object(Map::new());
     let input = data.get("tool_input").unwrap_or(&empty_input);
     let progress = classify_tool_start(tool_name, input, Utc::now());
-    persist(pool, session_id, progress).await;
+    persist(pool, session_id, call_id, progress).await;
 }
 
 /// Record a completion for the session resolved by hook admission.
@@ -30,6 +31,7 @@ pub async fn record_tool_completion(
     session_id: Uuid,
     tool_name: &str,
     data: &Value,
+    call_id: Option<&str>,
 ) {
     let Some(pool) = pool else {
         return;
@@ -42,12 +44,12 @@ pub async fn record_tool_completion(
         .or_else(|| data.get("tool_response").filter(|value| truthy(value)))
         .unwrap_or(&data["tool_result"]);
     let progress = classify_tool_call(tool_name, input, result, Utc::now());
-    persist(pool, session_id, progress).await;
+    persist(pool, session_id, call_id, progress).await;
 }
 
-async fn persist(pool: &Pool, session_id: Uuid, progress: ProgressEvent) {
+async fn persist(pool: &Pool, session_id: Uuid, call_id: Option<&str>, progress: ProgressEvent) {
     let kind = progress.kind;
-    if let Err(error) = record_event(pool, session_id, progress).await {
+    if let Err(error) = record_event(pool, session_id, call_id, progress).await {
         tracing::warn!(
             target: "gobby.sessions",
             %session_id,

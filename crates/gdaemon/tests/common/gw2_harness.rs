@@ -96,6 +96,19 @@ impl GatewayHarness {
 
     /// [`GatewayHarness::start`] with each `server:tool` key in `native_tools` compiled Native.
     pub fn start_with_native_tools(options: HarnessOptions, native_tools: &[&str]) -> Self {
+        match Self::try_start_with_native_tools(options, native_tools) {
+            Ok(harness) => harness,
+            Err(error @ (FullDaemonError::Guard(_) | FullDaemonError::Database(_))) => {
+                panic!("GW-2 harness needs the isolated test hub: {error}")
+            }
+            Err(error) => panic!("start the isolated Rust runner: {error}"),
+        }
+    }
+
+    pub fn try_start_with_native_tools(
+        options: HarnessOptions,
+        native_tools: &[&str],
+    ) -> Result<Self, FullDaemonError> {
         if let Some(dir) = std::env::var_os(RECORDING_VARIABLE) {
             run_recording_server(Path::new(&dir));
         }
@@ -153,13 +166,7 @@ impl GatewayHarness {
         if options.backend_script == Some(POLICY_PROBE_BOOTSTRAP) {
             builder = builder.ready_on_file(WORKER_ATTACHED);
         }
-        let daemon = match builder.start() {
-            Ok(daemon) => daemon,
-            Err(error @ (FullDaemonError::Guard(_) | FullDaemonError::Database(_))) => {
-                panic!("GW-2 harness needs the isolated test hub: {error}")
-            }
-            Err(error) => panic!("start the isolated Rust runner: {error}"),
-        };
+        let daemon = builder.start()?;
         let database_url = database_url.lock().expect("the run database URL").clone();
         let harness = Self {
             daemon,
@@ -169,7 +176,7 @@ impl GatewayHarness {
         if connect_fixture {
             harness.connect_fixture();
         }
-        harness
+        Ok(harness)
     }
 
     pub fn get(&self, path: &str) -> (u16, Value) {
@@ -291,11 +298,21 @@ impl GatewayHarness {
         headers: &[(&'static str, String)],
         body: &Value,
     ) -> (u16, String) {
+        self.post_with_deadline(path, headers, body, None)
+    }
+
+    pub fn post_with_deadline(
+        &self,
+        path: &str,
+        headers: &[(&'static str, String)],
+        body: &Value,
+        deadline: Option<Instant>,
+    ) -> (u16, String) {
         let lines: String = headers
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
-        let (status, _, body) = self.send_post(path, &lines, body, None);
+        let (status, _, body) = self.send_post(path, &lines, body, deadline);
         (status, body)
     }
 
@@ -581,8 +598,8 @@ impl GatewayHarness {
         GmcpStdio(Arc::clone(self), test)
     }
 
-    /// The daemon's Gobby home.
-    fn gobby_home(&self) -> PathBuf {
+    /// The daemon's Gobby home, which is also its `HOME`.
+    pub fn gobby_home(&self) -> PathBuf {
         self.daemon.home().join("home")
     }
 

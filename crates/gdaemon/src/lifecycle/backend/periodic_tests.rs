@@ -9,10 +9,16 @@
 //! group whose step counts its runs, and op groups named for the slot that gates them. The
 //! startup row is the process's shared row; nextest runs each test in its own process.
 
+#[path = "periodic_tests/code_index_registration.rs"]
+mod code_index_registration;
 #[path = "periodic_tests/cron_ownership.rs"]
 mod cron_ownership;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
+#[path = "periodic_tests/unhealthy_runs.rs"]
+mod unhealthy_runs;
+#[path = "periodic_tests/workflow_audit_retention.rs"]
+mod workflow_audit_retention;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1818,6 +1824,9 @@ mod stop_tests;
 #[path = "periodic_tests/construct.rs"]
 mod construct;
 
+#[path = "periodic_tests/prune_startup_marks.rs"]
+mod prune_startup_marks;
+
 // The daemon's own lease, read from the bootstrap file under its home.
 
 /// A worker port whose `periodic.schedule` builds every op group of `groups` with one Python
@@ -1995,6 +2004,7 @@ fn unused() -> NativeContext<'static> {
         home: Path::new("/unused"),
         fence: None,
         family: None,
+        native_families: None,
         clock: None,
     }
 }
@@ -3309,6 +3319,38 @@ fn native_context_carries_lease_fence() {
     );
     assert_eq!(lock(&SEEN).take(), Some(fence));
 }
+
+/// R48, reshaped under C: the set is in the context before any constructor runs, so a step
+/// built from a lease's context sees that lease's family set, and a second lease with another
+/// set gives its steps that set (23402's lease X / lease Y).
+#[test]
+fn r48_native_context_carries_the_lease_family_set() {
+    static SEEN: Mutex<Vec<Option<BTreeSet<&'static str>>>> = Mutex::new(Vec::new());
+    fn recording(context: &NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>> {
+        lock(&SEEN).push(context.native_families.cloned());
+        probe_native(context)
+    }
+    let entries = [NativeEntry::generation(
+        NATIVE_GROUP,
+        NATIVE_STEP,
+        None,
+        false,
+        native_group,
+        recording,
+    )];
+    let lease_x: BTreeSet<&'static str> = ["agents", "tasks"].into_iter().collect();
+    let lease_y: BTreeSet<&'static str> = ["tasks"].into_iter().collect();
+    for set in [&lease_x, &lease_y] {
+        let home = lease_home(HUB_BOOTSTRAP);
+        let _ = super::daemon_lease(home.path(), &entries, set, None, None, false, None);
+    }
+    assert_eq!(
+        std::mem::take(&mut *lock(&SEEN)),
+        [Some(lease_x), Some(lease_y)],
+        "each lease's steps are built from a context carrying that lease's own family set"
+    );
+}
+
 #[test]
 fn spec_declared_row_admits_only_its_declaring_entry() {
     const BORROWED_STEP: &str = "probe-borrowed-step";
@@ -3794,6 +3836,7 @@ fn chat_sweep_context<'a>(home: &'a Path, family: &'a FamilyContext) -> NativeCo
         home,
         fence: None,
         family: Some(family),
+        native_families: None,
         clock: None,
     }
 }

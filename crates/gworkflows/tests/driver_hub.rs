@@ -1,5 +1,7 @@
 #[path = "driver_hub/base_merge_authority.rs"]
 mod base_merge_authority;
+#[path = "driver_hub/bundled_bindings.rs"]
+mod bundled_bindings;
 #[path = "driver_hub/checkout_roots.rs"]
 mod checkout_roots;
 #[path = "driver_hub/claim_binding.rs"]
@@ -10,12 +12,16 @@ mod claim_merge_parity;
 mod dirty_facts;
 #[path = "support/driver_cases.rs"]
 pub mod driver_cases;
+#[path = "driver_hub/fence_audit.rs"]
+mod fence_audit;
 #[path = "driver_hub/ledger_reconcile.rs"]
 mod ledger_reconcile;
 #[path = "support/lifecycle_fixtures.rs"]
 pub mod lifecycle_fixtures;
 #[path = "support/lifecycle_rewrite.rs"]
 pub mod lifecycle_rewrite;
+#[path = "driver_hub/native_gate.rs"]
+mod native_gate;
 #[path = "driver_hub/observer_projections.rs"]
 mod observer_projections;
 #[path = "driver_hub/observer_variables.rs"]
@@ -30,6 +36,8 @@ mod path_host;
 mod release_bounds;
 #[path = "driver_hub/review_facts.rs"]
 mod review_facts;
+#[path = "driver_hub/rule_bindings.rs"]
+mod rule_bindings;
 #[path = "driver_hub/step_completion.rs"]
 mod step_completion;
 #[path = "support/step_state_fixtures.rs"]
@@ -42,7 +50,11 @@ mod stop_analysis;
 mod stop_refusal;
 #[path = "driver_hub/stop_wait.rs"]
 mod stop_wait;
+#[path = "support/stored_seat.rs"]
+pub mod stored_seat;
 mod support;
+#[path = "driver_hub/tool_error_replay.rs"]
+mod tool_error_replay;
 #[path = "driver_hub/unclaimed_work.rs"]
 mod unclaimed_work;
 

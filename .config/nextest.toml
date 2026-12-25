@@ -99,8 +99,10 @@ test-group = 'gdaemon-native-ws'
 
 [[profile.default.overrides]]
 # Applying the schema writes the shared hub roles (pg_authid), which the catalog
-# lock test takes NOWAIT, so every schema-applying test runs in this group.
-filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract) | (binary(suite) & test(/^tool_results_store::/)))'
+# lock test takes NOWAIT, so every schema-applying test runs in this group: each
+# gobby-core test module or binary that calls SchemaRunner (grep SchemaRunner over
+# crates/gcore/src and crates/gcore/tests) belongs in this filter.
+filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^schema::preload_reader_tests::/) | test(/^schema::retired_config_tests::/) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract) | binary(embedding_generation_state) | binary(embedding_generation_binding) | (binary(suite) & (test(/^tool_results_store::/) | test(/^project_fence::/) | test(/^session_variables::/))))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -202,7 +204,8 @@ test-group = 'recovery-crash-points'
 [[profile.default.overrides]]
 # Full-daemon and loopback tests each start gdaemon and a Python worker on their
 # own database. One at a time keeps the shared test hub's tmpfs and ports bounded.
-filter = 'binary(suite) & (test(/^full_daemon::/) | test(/^loopback_network::/) | test(/^recovery_serve::/) | test(/^recovery_crash_points::/) | test(/^service_lifecycle::/) | test(/^service_drain::/))'
+# The gw2 rows start a full daemon each too; run in parallel, 18 of them stalled together.
+filter = 'binary(suite) & (test(/^full_daemon(_hook_claims|_session_token)?::/) | test(/^loopback_network::/) | test(/^recovery_serve::/) | test(/^recovery_crash_points::/) | test(/^service_lifecycle::/) | test(/^service_drain::/) | test(/^mcp_gw2_(agent|harness|native)::/))'
 test-group = 'harness-full-daemon'
 
 [[profile.default.overrides]]
@@ -279,7 +282,7 @@ command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervi
 
 [[profile.default.scripts]]
 filter = '''package(gobby-daemon) & binary(suite) & (
-    test(/^full_daemon::/) |
+    test(/^full_daemon(_hook_claims|_session_token)?::/) |
     test(/^loopback_network::/) |
     test(/^startup_no_worker::/) |
     test(/^lifecycle::/) |

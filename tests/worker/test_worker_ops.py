@@ -335,6 +335,12 @@ def test_op_table_at_this_head() -> None:
         "release_composer",
         "finalize_resume_handoff",
         "consume_and_schedule_handoff_compact_continuation",
+        "handoff_delivery",
+        "composer.record_submit",
+        "composer.record_queued_submit",
+        "composer.open_wait",
+        "composer.close_wait",
+        "composer.block",
         "recovery.hook_inbox_drain",
         "recovery.hook_barrier_classification",
         "recovery.restart_recovery_ready",
@@ -396,6 +402,7 @@ def test_op_table_at_this_head() -> None:
         "communications.transcript_mirror_start_offset",
         "communications.hold_transcript_message",
         "communications.get_transcript_delivery",
+        "communications.send",
         # The lifecycle ops: DAEMON BACK, the restart start proof and managed activation.
         "restart_notice",
         "restart_start_proof",
@@ -416,6 +423,8 @@ def test_op_table_at_this_head() -> None:
         # The native completion deliverer's two delivery ops.
         "agents.deliver_existing_terminal_run",
         "agents.deliver_composed_terminal_run",
+        # The remote run reconcile the native unhealthy-run sweep calls after each pass.
+        "agents.reconcile_remote_runs",
         # The interim closure-policy evaluation for native closes (D41), dormant until bound.
         "evaluate_closure_policy",
     }

@@ -1,5 +1,6 @@
 //! Per-tool comparisons. The endpoint supplies the client answer and the registry
-//! supplies a shadow result for tools explicitly marked read-only.
+//! supplies a shadow result for tools explicitly marked read-only that declare no effect
+//! (`nested_callable`), so a shadow never repeats one.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -95,17 +96,18 @@ impl CompareBackend {
             return None;
         }
         let server = text_param(arguments, "server_name")??;
+        // Both lookups resolve an alias and select by its target, as Python's do; Python is
+        // sent the caller's name.
+        let table = call.tools.table();
+        let target = table.aliases().target(&server).unwrap_or(&server);
         let tool = match method {
             "get_tool_schema" => {
                 let tool = text_param(arguments, "tool_name")??;
-                (call.tools.table().backend(&server, &tool) == Backend::Compare)
-                    .then_some(Some(tool))?
+                (table.backend(target, &tool) == Backend::Compare).then_some(Some(tool))?
             }
-            _ => call
-                .tools
-                .table()
+            _ => table
                 .entries()
-                .any(|(key, backend)| key.server == server && backend == Backend::Compare)
+                .any(|(key, backend)| key.server == target && backend == Backend::Compare)
                 .then_some(None)?,
         };
         let reference = text_param(arguments, "session_id")??;
@@ -159,7 +161,8 @@ impl CompareBackend {
         ))
     }
 
-    /// Serve Python's schema while comparing it with the registered definition.
+    /// Serve Python's schema while comparing it with the registered definition, which an
+    /// alias names under its target.
     pub async fn schema(
         &self,
         tools: &Arc<NativeTools>,
@@ -173,13 +176,15 @@ impl CompareBackend {
         let python = answer.get("tool").cloned();
         let tools = Arc::clone(tools);
         self.detach(move |compare| {
-            let native = tools.registry().tool(&server, &tool).map(discovery::schema);
+            let server = tools.table().aliases().target(&server).unwrap_or(&server);
+            let native = tools.registry().tool(server, &tool).map(discovery::schema);
             compare.record(ledger, native.as_ref(), python.as_ref());
         });
         Ok(answer)
     }
 
-    /// Serve Python's list unchanged, comparing Compare entries by server and tool name.
+    /// Serve Python's list unchanged, comparing Compare entries by server and tool name, an
+    /// alias's under its target.
     pub async fn list(
         &self,
         tools: &Arc<NativeTools>,
@@ -193,7 +198,10 @@ impl CompareBackend {
         if let Some(server) = server {
             let listed = answer.get("tools").and_then(Value::as_array).cloned();
             let tools = Arc::clone(tools);
-            self.detach(move |compare| compare.listed(&tools, &server, listed.as_deref(), ledger));
+            self.detach(move |compare| {
+                let server = tools.table().aliases().target(&server).unwrap_or(&server);
+                compare.listed(&tools, server, listed.as_deref(), ledger);
+            });
         }
         Ok(answer)
     }
@@ -320,7 +328,7 @@ impl CompareBackend {
         if !tools
             .registry()
             .tool(&call.server, &call.tool)
-            .is_some_and(|tool| tool.read_only())
+            .is_some_and(|tool| tool.read_only() && tool.nested_callable())
         {
             return;
         }

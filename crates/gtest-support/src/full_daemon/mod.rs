@@ -732,12 +732,9 @@ impl FullDaemon {
                 Err(error) => first_error = first_error.or(Some(error.into())),
             }
         }
-        if let Some(root) = self.root.take() {
-            if self.keep {
-                let _kept = root.keep();
-            } else {
-                drop(root);
-            }
+        if let Some(root) = self.root.take()
+            && diagnostics::cleanup_run_root(root, self.keep)
+        {
             steps.push(TeardownStep::HomeRemoved);
         }
         if let Some(host_dir) = self.host_dir.take() {

@@ -57,7 +57,25 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
                             .insert(name.clone(), Json::Bool(true));
                     }
                 }
-                self.context.extend(injected(port, &call, &result));
+                match injected(port, &call, &result).await {
+                    Ok(part) => self.context.extend(part),
+                    // effects.py:228-239. The error never quotes the result.
+                    Err(error) => {
+                        tracing::warn!(
+                            "Inline mcp_call {}/{} raised (rule {}): {error}",
+                            call.server,
+                            call.tool,
+                            rule.name
+                        );
+                        if call.block_on_failure {
+                            self.inline_blocks.push(format!(
+                                "Auto-heal prerequisite failed: {}/{}: {error}",
+                                call.server, call.tool
+                            ));
+                        }
+                        return None;
+                    }
+                }
                 if call.block_on_success {
                     self.inline_blocks.push(format!(
                         "Intercepted by {}/{} — see context below.",

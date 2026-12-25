@@ -33,6 +33,7 @@ use gobby_core::route_family::RouteFamily;
 
 mod generation_host;
 mod native_host;
+mod providers;
 mod tool_chat;
 
 pub(super) fn bind_routes(
@@ -89,6 +90,7 @@ pub(super) fn bind_routes(
             .ok_or_else(|| anyhow::anyhow!("AI route installation requires the AI family slot"))?;
         *ai_slot = Box::leak(Box::new(ai));
     }
+    providers::select(&mut families, extensions, &config.routes);
     let families = mount.families(&families);
     for name in crate::front_door::routes::unimplemented_families(&families, &config.routes) {
         tracing::warn!(
@@ -442,6 +444,7 @@ mod tests {
     use gobby_ai::host::HostTimeouts;
     use gobby_ai::{AiFamily, EndpointHealthHttp};
     use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::config::embedding_keys;
     use gobby_core::family::lifecycle::{
         ActivationEntry, StopMode, activate_families, deactivate_families,
     };
@@ -630,8 +633,8 @@ mod tests {
         let active = active_state(
             1,
             json!({
-                "ai.embeddings.model": "synthetic-embed",
-                "ai.embeddings.dim": 2,
+                (embedding_keys::AI_MODEL): "synthetic-embed",
+                (embedding_keys::AI_DIM): 2,
                 "ai.generation.endpoints.synthetic.protocol": "openai-compatible",
                 "ai.generation.endpoints.synthetic.api_base": format!("{origin}/v1"),
                 "ai.generation.endpoints.synthetic.model": "synthetic-model",
@@ -802,7 +805,10 @@ mod tests {
     fn ai_config_rejection_preserves_the_general_epoch_and_clears_the_snapshot() {
         let (snapshots, config) = watch::channel(None);
         let rejected = AtomicBool::new(false);
-        let valid = json!({"ai.embeddings.model": "synthetic-embed", "ai.embeddings.dim": 2});
+        let valid = json!({
+            (embedding_keys::AI_MODEL): "synthetic-embed",
+            (embedding_keys::AI_DIM): 2,
+        });
         let epoch = publish_ai_config(
             Some(active_state(1, valid)),
             "fixture",
@@ -812,7 +818,7 @@ mod tests {
         assert_eq!(epoch.revision, 1);
         assert_eq!(config.borrow().as_ref().map(|s| s.revision()), Some(1));
 
-        let invalid = json!({"ai.embeddings.dim": "invalid", "test.value": true});
+        let invalid = json!({(embedding_keys::AI_DIM): "invalid", "test.value": true});
         let epoch = publish_ai_config(
             Some(active_state(2, invalid)),
             "fixture",
@@ -836,9 +842,9 @@ mod tests {
         let (publisher, mut config) = watch::channel(None);
         let rejected = AtomicBool::new(false);
         let values = json!({
-            "ai.embeddings.api_base": format!("{origin}/v1"),
-            "ai.embeddings.dim": 2,
-            "ai.embeddings.model": "synthetic",
+            (embedding_keys::AI_API_BASE): format!("{origin}/v1"),
+            (embedding_keys::AI_DIM): 2,
+            (embedding_keys::AI_MODEL): "synthetic",
         });
         publish_ai_config(
             Some(active_state(1, values.clone())),

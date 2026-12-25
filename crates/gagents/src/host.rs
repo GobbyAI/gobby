@@ -77,6 +77,8 @@ pub enum WakeEffect {
     Refused(&'static str),
     Failed(&'static str),
     Indeterminate,
+    /// No channel exists for this route, as when no SDK resumer is registered.
+    Unavailable,
 }
 
 /// The holder of the shared composer lock for a local terminal.
@@ -158,11 +160,28 @@ pub trait AttentionHost: Send + Sync {
         Box::pin(async { Err(ResponseTargetError::Unavailable) })
     }
 
+    /// The wake state, after any reconcile that may idle the session. Called once, before
+    /// any terminal lock.
     fn wake_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>>;
+    /// The wake state read with no reconcile, probe or write, for reads under a terminal lock.
+    fn read_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
+        self.wake_state(session)
+    }
     fn lock_terminal<'a>(
         &'a self,
         terminal_id: &'a str,
     ) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>>;
+    /// Locks `terminal_id` for a focus replay, only while it is still the pane `withheld`
+    /// names: the host's own record of the pane the wake was withheld from. Every write of
+    /// the locked terminal keeps that authority. A host that cannot honour the record locks
+    /// nothing, so a replay never writes under ordinary authority.
+    fn lock_withheld_terminal<'a>(
+        &'a self,
+        _terminal_id: &'a str,
+        _withheld: &'a (dyn std::any::Any + Send + Sync),
+    ) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
+        Box::pin(async { None })
+    }
     /// Reads only the owning node's current report. Missing or stale reports read as unknown.
     fn node_composer<'a>(
         &'a self,

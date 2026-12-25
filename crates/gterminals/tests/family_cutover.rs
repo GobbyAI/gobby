@@ -46,6 +46,8 @@ fn options() -> HostOptions {
         retry_ceiling: Duration::from_secs(1),
         shutdown_grace: Duration::from_secs(1),
         spawn_args: Vec::new(),
+        #[cfg(unix)]
+        launchctl: None,
     }
 }
 

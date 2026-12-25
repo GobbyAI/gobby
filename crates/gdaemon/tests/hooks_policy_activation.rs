@@ -74,6 +74,7 @@ impl SessionActivation for Recording {
         session_id: Uuid,
         project: Option<Uuid>,
         _hook_scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             if let Ok(mut calls) = self.calls.lock() {
@@ -427,6 +428,18 @@ fn a_mismatched_binding_gets_no_reconcile() -> Result<()> {
     )?
     .map_err(|error| anyhow!("the other-project delivery failed: {error:?}"))?;
     ensure!(outcome.evaluated, "the other-project hook is still decided");
+    // The header row is proven on its id and the hub machine, so the pass runs in the row's own
+    // project and reconciles that stored pair (session_lookup.py:141-153).
+    let stored = vec![(
+        HookEventType::BeforeTool,
+        uuid(SESSION)?,
+        Some(uuid(PROJECT)?),
+    )];
+    assert_eq!(
+        activation.calls()?,
+        stored,
+        "the hook reconciles its stored pair"
+    );
     gateway_answer(&gateway, SESSION, Some(NODE_PROJECT), None)?;
     gateway_answer(
         &gateway,
@@ -436,8 +449,8 @@ fn a_mismatched_binding_gets_no_reconcile() -> Result<()> {
     )?;
     assert_eq!(
         activation.calls()?,
-        Vec::new(),
-        "no reconcile runs without the stored session and project pair"
+        stored,
+        "no gateway reconcile runs without the stored session and project pair"
     );
     Ok(())
 }
@@ -492,11 +505,7 @@ impl RuleDriver for TranscriptAtRuleEntry {
 }
 
 /// The reported rollout lives under the fixture home's configured Codex root, or beside it.
-fn session_start_transcript_fixture(
-    delivery_project: &str,
-    under_codex_root: bool,
-    expect_repair: bool,
-) -> Result<()> {
+fn session_start_transcript_fixture(under_codex_root: bool, expect_repair: bool) -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let thread = Uuid::new_v4().to_string();
     hub.session(SESSION, &thread, HUB, "codex", PROJECT)?;
@@ -542,7 +551,7 @@ fn session_start_transcript_fixture(
         "SessionStart",
         EpochScope::Local,
         json!({"session_id": thread, "source": "startup", "cwd": hub.project_dir,
-            "project_id": delivery_project, "transcript_path": transcript}),
+            "machine_id": HUB, "project_id": PROJECT, "transcript_path": transcript}),
     )
     .source("codex")
     .header(SESSION);
@@ -556,7 +565,7 @@ fn session_start_transcript_fixture(
         .ok_or_else(|| anyhow!("the SessionStart did not reach the rule pass"))?;
     assert_eq!(entry.event, HookEventType::SessionStart);
     assert_eq!(entry.session, Some(uuid(SESSION)?));
-    assert_eq!(entry.project, PassProject::Project(uuid(delivery_project)?));
+    assert_eq!(entry.project, PassProject::Project(uuid(PROJECT)?));
     let expected = expect_repair.then(|| transcript.to_string_lossy().into_owned());
     assert_eq!(
         entry.transcript, expected,
@@ -575,17 +584,12 @@ fn session_start_transcript_fixture(
 
 #[test]
 fn dormant_session_start_repairs_transcript_before_rules() -> Result<()> {
-    session_start_transcript_fixture(PROJECT, true, true)
-}
-
-#[test]
-fn dormant_session_start_leaves_foreign_project_transcript_unwritten() -> Result<()> {
-    session_start_transcript_fixture(NODE_PROJECT, true, false)
+    session_start_transcript_fixture(true, true)
 }
 
 #[test]
 fn dormant_session_start_leaves_out_of_root_codex_transcript_unwritten() -> Result<()> {
-    session_start_transcript_fixture(PROJECT, false, false)
+    session_start_transcript_fixture(false, false)
 }
 
 #[test]
@@ -661,10 +665,10 @@ fn dormant_session_start_persists_only_the_admitted_definition_binding() -> Resu
         .transpose()
     };
 
+    // The header row is proven on its id and the hub machine, so a payload naming another
+    // project still runs in the row's own project and binds only that admitted pair
+    // (session_lookup.py:141-153); nothing is written for the payload's project.
     deliver(NODE_PROJECT)?;
-    assert_eq!(read_binding(&mut admin)?, None, "foreign project binding");
-
-    deliver(PROJECT)?;
     let first = read_binding(&mut admin)?.expect("admitted SessionStart must write its binding");
     assert_eq!((first.0, first.1), (definition_id, Some(project_id)));
     deliver(PROJECT)?;

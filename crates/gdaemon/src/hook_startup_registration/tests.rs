@@ -4,6 +4,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::WriteFence;
 use gobby_ingress::sessions::coordinator::{SessionCoordinator, register_startup};
 use gobby_ingress::sessions::lookup::{BindingOrigin, bind_lookup_row};
 use gobby_ingress::sessions::preparation::{PreparationEffect, PreparationOwner};
@@ -27,6 +28,8 @@ const MACHINE: &str = "7c300000-0000-4000-8000-000000000002";
 const PROJECT: &str = "7c300000-0000-4000-8000-000000000003";
 const FOREIGN: &str = "7c300000-0000-4000-8000-000000000004";
 const THREAD: &str = "startup-registration-fixture";
+/// The write fence the startup-mark writes hold arms the fixture pools with this deployment.
+const DEPLOYMENT: &str = "startup-registration-deployment";
 
 fn database() -> anyhow::Result<RunDatabase> {
     let url = database_url_for_tests()?;
@@ -54,7 +57,9 @@ fn database() -> anyhow::Result<RunDatabase> {
             ('7c300000-0000-4000-8000-000000000002', '7c300000-0000-4000-8000-000000000001'),
             ('7c300000-0000-4000-8000-000000000004', '7c300000-0000-4000-8000-000000000001');
          INSERT INTO projects (id, name) VALUES
-            ('7c300000-0000-4000-8000-000000000003', 'startup-registration-fixture');",
+            ('7c300000-0000-4000-8000-000000000003', 'startup-registration-fixture');
+         INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+            VALUES ('startup-registration-deployment', 1, 'synthetic');",
     )?;
     for (machine, pid, birth) in [(MACHINE, 701, 1234.5), (FOREIGN, 702, 2345.5)] {
         client.execute(
@@ -104,7 +109,8 @@ fn startup_registration_commits_durable_pin_before_consuming_own_mark() -> anyho
                     application_name: "gobby-gdaemon-hook-startup-registration-test".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
-            )?;
+            )?
+            .with_fence(WriteFence::new(DEPLOYMENT, 1));
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, Uuid::parse_str(MACHINE)?);
             let owner = HookStartupRegistration::new(&pool, &rows);
@@ -503,6 +509,97 @@ fn preparation_bounds_unresolved_transcript_rechecks_per_session() -> anyhow::Re
         })
 }
 
+#[cfg(unix)]
+#[test]
+fn preparation_replaces_a_stored_transcript_whose_folder_became_a_link() -> anyhow::Result<()> {
+    let database = database()?;
+    let directory = tempfile::tempdir()?;
+    let folders =
+        gobby_sessions::transcripts::paths::TranscriptFolders::new(directory.path(), None);
+    let month = directory.path().join(".codex/sessions/2026/12");
+    let record =
+        json!({"type": "session_meta", "payload": {"id": THREAD, "originator": "fixture"}})
+            .to_string();
+    let stored = month.join("17/rollout.jsonl");
+    let reported = month.join("18/rollout.jsonl");
+    for transcript in [&stored, &reported] {
+        std::fs::create_dir_all(transcript.parent().expect("rollout folder"))?;
+        std::fs::write(transcript, &record)?;
+    }
+    let elsewhere = directory.path().join("elsewhere");
+    std::fs::rename(month.join("17"), &elsewhere)?;
+    std::os::unix::fs::symlink(&elsewhere, month.join("17"))?;
+    assert!(stored.is_file(), "the stored path leads to a transcript");
+    let stored = stored.to_str().expect("UTF-8 fixture path");
+    let reported = reported.to_str().expect("UTF-8 fixture path");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-transcript-link-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let machine = Uuid::parse_str(MACHINE)?;
+            let project = Uuid::parse_str(PROJECT)?;
+            let id = Uuid::new_v4();
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, transcript_path)
+                     VALUES ($1, $2, $3, 'codex', $4, $5)",
+                    &[&id, &THREAD, &machine, &project, &stored],
+                )
+                .await?;
+            let status: StatusSink = Arc::new(|_| {});
+            let rows = HookRows::new(&pool, &status, None, machine);
+            let coordinator = SessionCoordinator::default();
+            let mut owner = HookPreparationOwner::new(
+                &pool,
+                &rows,
+                &coordinator,
+                machine,
+                PassProject::Project(project),
+            );
+            owner.attach_transcript_folders(&folders);
+            let scope = EpochScope::Local;
+            let mut event = event();
+            event.event_type = HookEventType::BeforeTool;
+            event.data.insert("transcript_path".into(), json!(reported));
+            let binding = bind_lookup_row(
+                &mut event,
+                scope,
+                MACHINE,
+                Some(BindingRow {
+                    id: id.to_string(),
+                    machine_id: Some(MACHINE.into()),
+                    project_id: project.to_string(),
+                    source: "codex".into(),
+                    external_id: THREAD.into(),
+                    session_type: "terminal".into(),
+                    terminal_context: None,
+                }),
+                BindingOrigin::Ordinary,
+            )
+            .expect("fixture owns the session row");
+            owner
+                .effect(
+                    &mut event,
+                    scope,
+                    Some(&binding),
+                    PreparationEffect::RecheckTranscript,
+                )
+                .await?;
+            let row = rows.get(id).await?.expect("admitted row");
+            assert_eq!(row.transcript_path.as_deref(), Some(reported));
+            Ok(())
+        })
+}
+
 fn mark_writer_runtime<T>(
     database: &RunDatabase,
     test: impl AsyncFnOnce(&Pool, &HookStartupRegistration<'_>, &HookRows<'_>) -> anyhow::Result<T>,
@@ -518,7 +615,8 @@ fn mark_writer_runtime<T>(
                     application_name: "gobby-gdaemon-startup-mark-writer-test".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
-            )?;
+            )?
+            .with_fence(WriteFence::new(DEPLOYMENT, 1));
             let status: StatusSink = Arc::new(|_| {});
             let rows = HookRows::new(&pool, &status, None, Uuid::parse_str(MACHINE)?);
             let owner = HookStartupRegistration::new(&pool, &rows);

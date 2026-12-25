@@ -5,216 +5,171 @@
 //! Every read binds the admitted machine. A missing piece answers `Unavailable`, so the
 //! door fails closed instead of treating it as an allow that skips the rule pass.
 
+use std::collections::HashSet;
 use std::io::{self, ErrorKind};
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gobby_core::admission::AgentClaims;
 use gobby_core::family::FamilyContext;
 use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::BoxFut;
+use gobby_core::telemetry::Telemetry;
 use gobby_ingress::adapter_execution::{
-    AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
+    AdapterExecutionError, AdapterOutcome, AdmittedDelivery, AnswerHold, InteractionAuthority,
+    PendingHold,
 };
 use gobby_ingress::adapters::agy::{
-    self, AgyDispatches, execution_num, merge_start, start_clears_help_deferral,
-    strip_unbudgeted_force_continue,
+    self, AgyDispatches, execution_num, merge_start, strip_unbudgeted_force_continue,
 };
-use gobby_ingress::adapters::capabilities::{hook_supports_model_context, is_tool_decision};
+use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::{is_post_tool, spill_path};
-use gobby_ingress::adapters::codex::CodexObservations;
 use gobby_ingress::adapters::droid;
 use gobby_ingress::adapters::grok::names_overflow;
 use gobby_ingress::adapters::{AdapterKind, select};
-use gobby_ingress::cwd_marker_checkout::{
-    CheckoutRegistrationError, CwdMarker, CwdMarkerCheckoutPort, register_marker,
-};
+use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::Envelope;
-use gobby_ingress::pipeline::receipt::{
-    ReceiptPreparation, ReceiptRequest, UnboundReceiptPreparation, prepare_delivery_receipt,
-};
-use gobby_ingress::project::{
-    HookProjectReads, OwnedRow, ProjectError, Resolution, resolve_hook_project,
-};
-use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
-use gobby_ingress::receipt_store::HubReceiptPreparation;
-use gobby_sessions::hook_rows::{HookExternalSession, HookRows};
+use gobby_ingress::handlers::agent::messages::PendingMessageReservations;
+use gobby_ingress::pipeline::ordering::HookManager;
+use gobby_ingress::pipeline::receipt::{ReceiptPreparation, UnboundReceiptPreparation};
+use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::SessionRow;
-use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::transcript_service::TranscriptHost;
-use gobby_sessions::transcripts::raw_read::TranscriptRoots;
-use gobby_workflows::engine::driver::{
-    AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver,
-};
-use gobby_workflows::engine::lifecycle::tool_identity;
-use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
+use gobby_workflows::engine::driver::AdmissionRelease;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
-use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
+use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
-use super::hook_runtime::helper_queries::HookRuleHelperQueries;
-use super::hook_runtime::policy::{SessionActivation, reconcile_ahead, status_sink};
-use crate::hook_definition_reads::hook_definition_reads;
-use crate::hook_rule_queries::HookRuleSessionQueries;
+use super::hook_runtime::policy::status_sink;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
-use crate::nodes::hooks::codex_observations::{CodexObservationLimits, SessionCodexObservations};
+use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 
+mod answer;
+mod binding_reads;
+mod failures;
+pub mod lanes;
+mod lifecycle_route;
+mod origin;
+mod pending_messages;
+mod ports;
+pub(crate) mod replay;
+mod replay_evidence;
+mod session_claim;
 mod steps;
 
+use crate::hook_inbox_drain::ReplayBinding;
+use answer::{LaneHold, broadcast};
+use binding_reads::{bound_session, proven_session};
+pub use failures::project_error;
+use failures::{failed, failed_pass, registration_error, unavailable};
+use lanes::{LaneHandles, Lanes, SweepMode};
+pub use ports::{
+    AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsFactory, CodexObservationsPort,
+    CwdMarkerCheckouts, DroidSessionsRoot, GrokSessionsRoot, ReceiptStore, RulePass,
+    UnboundCheckoutBackend, agy_brain_root, claude_projects_root, droid_sessions_root,
+    grok_sessions_root, receipt_store, session_codex_observations,
+};
+use session_claim::{Attribution, HookCaller, ProvenClaim, attributed_session, claim};
 pub(super) use steps::row_binding;
 use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continue};
-
-/// The rule pass a delivery runs through. The driver owns audit records and session
-/// variables, and derives whether it may rewrite tool input from the event's source.
-pub struct RulePass {
-    pub driver: Arc<dyn RuleDriver>,
-    pub tool_classes: ToolClassPolicy,
-    pub activation: Arc<dyn SessionActivation>,
-}
-
-/// Builds the Codex observations for one delivery from its admitted scope, this hub's
-/// machine id, its checked session row and the active configuration's read limits. Without
-/// a row they must observe nothing. No delivery is passed, because a path in a hook is not
-/// a trusted file location.
-pub type CodexObservationsFactory = dyn Fn(EpochScope, Uuid, Option<&SessionRow>, CodexObservationLimits) -> Box<dyn CodexObservations>
-    + Send
-    + Sync;
-
-/// The Codex observations factory, as a context extension.
-pub struct CodexObservationsPort(pub Arc<CodexObservationsFactory>);
-
-/// The production factory. It trusts only Codex's sessions directory under the OS `home`
-/// (Python's `CODEX_SESSIONS_DIR`, codex_impl/client.py:35); without a home it observes
-/// nothing.
-pub fn session_codex_observations(home: Option<&Path>) -> CodexObservationsPort {
-    let trusted: Vec<PathBuf> = home
-        .map(|home| home.join(".codex/sessions"))
-        .into_iter()
-        .collect();
-    CodexObservationsPort(Arc::new(move |scope, hub, row, limits| {
-        let roots = TranscriptRoots {
-            transcript_roots: &trusted,
-            // The observations never read the archive.
-            archive_dir: Path::new(""),
-        };
-        Box::new(
-            SessionCodexObservations::from_session(scope, hub, row, &roots).with_limits(limits),
-        )
-    }))
-}
-
-/// The one directory a Claude saved result may be read back under, as a context extension.
-/// While none is bound, every saved result's notice stays as it arrived.
-pub struct ClaudeProjectsRoot(pub Option<PathBuf>);
-
-/// The production root: Claude's projects directory under the OS `home`. A delivery never
-/// names it; without a home no saved result is read.
-pub fn claude_projects_root(home: Option<&Path>) -> ClaudeProjectsRoot {
-    ClaudeProjectsRoot(home.map(|home| home.join(".claude/projects")))
-}
-
-/// The one directory a Grok overflow file may be read back under, as a context extension.
-/// While none is bound, every truncated Grok result stays as it arrived.
-pub struct GrokSessionsRoot(pub Option<PathBuf>);
-
-/// The production root: Grok's sessions directory under the OS `home`. A delivery never
-/// names it; without a home no overflow file is read.
-pub fn grok_sessions_root(home: Option<&Path>) -> GrokSessionsRoot {
-    GrokSessionsRoot(home.map(|home| home.join(".grok/sessions")))
-}
-
-/// The one directory a Droid session's transcript may be read under, as a context extension.
-/// While none is bound, no Droid transcript is read.
-pub struct DroidSessionsRoot(pub Option<PathBuf>);
-
-/// The production root: Droid's sessions directory under the OS `home`. A delivery never
-/// names it; without a home no transcript is read.
-pub fn droid_sessions_root(home: Option<&Path>) -> DroidSessionsRoot {
-    DroidSessionsRoot(home.map(|home| home.join(".factory/sessions")))
-}
-
-/// The one directory an AGY conversation's transcript may be read under, as a context
-/// extension. While none is bound, no AGY transcript is read.
-pub struct AgyBrainRoot(pub Option<PathBuf>);
-
-/// The production root: AGY's brain directory under the OS `home`. A delivery never names
-/// it; without a home no transcript is read.
-pub fn agy_brain_root(home: Option<&Path>) -> AgyBrainRoot {
-    AgyBrainRoot(home.map(|home| home.join(".gemini/antigravity-cli/brain")))
-}
-
-/// The projects domain's cwd-marker checkout writer, as a context extension.
-pub struct CwdMarkerCheckouts(pub Arc<dyn CwdMarkerCheckoutPort + Send>);
-
-/// The hub's delivery receipt preparation, as a context extension.
-pub struct ReceiptStore(pub Arc<dyn ReceiptPreparation>);
-
-/// The production receipt store: the hub's own `hook_receipt_effects` over `pool`, the armed
-/// serve pool, on the wall clock. Nothing binds it yet.
-pub fn receipt_store(pool: Arc<Pool>) -> ReceiptStore {
-    ReceiptStore(Arc::new(HubReceiptPreparation::new(
-        pool,
-        Arc::new(chrono::Utc::now),
-    )))
-}
-
-/// The node checkout transport, until the node hook transport binds it. Every node read
-/// fails closed as a closed channel.
-pub struct UnboundCheckoutBackend;
-
-impl NodeCheckoutBackend for UnboundCheckoutBackend {
-    fn read(
-        &mut self,
-        _machine_id: Uuid,
-        _request: NodeRequest,
-    ) -> Result<NodeReply, NodeReadError> {
-        Err(NodeReadError::TransportClosed)
-    }
-}
-
-/// The door's answer for a project the hook could not resolve: a refused request for a
-/// project nothing names (hooks.py:730), a failed hook for a failed read (hooks.py:863).
-pub fn project_error(error: &ProjectError) -> AdapterExecutionError {
-    match error {
-        ProjectError::NoCheckoutRow { .. } | ProjectError::NoProjectJson(_) => {
-            AdapterExecutionError::InvalidRequest {
-                message: error.to_string(),
-            }
-        }
-        ProjectError::ReadUnavailable(_) => failed(error.to_string()),
-    }
-}
 
 /// The adapter execution binding over the daemon's handles.
 pub struct HookExecution {
     context: FamilyContext,
+    door: OnceLock<DoorLanes>,
+    mailbox_reservations: PendingMessageReservations,
+}
+
+/// What every delivery of one door shares: the lanes, and the manager that remembers a held
+/// compaction between deliveries.
+struct DoorLanes {
+    lanes: Arc<Lanes>,
+    manager: HookManager,
+}
+
+fn merge_rendered_mail_effects(staged: &StagedEffects, mail: &StagedEffects) -> StagedEffects {
+    let mut merged = staged.merge(mail);
+    if let Some(mail_ids) = mail.grok_context_ids.as_ref().and_then(Value::as_array) {
+        // Both the represented turn context and the rendered mail share this receipt.
+        let represented_ids = staged
+            .grok_context_ids
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        let mut seen = HashSet::new();
+        let ids = represented_ids
+            .chain(mail_ids)
+            .filter_map(Value::as_str)
+            .filter(|id| seen.insert(*id))
+            .map(|id| Value::String(id.to_owned()))
+            .collect();
+        merged.grok_context_ids = Some(Value::Array(ids));
+    }
+    merged
 }
 
 impl HookExecution {
     pub fn new(context: FamilyContext) -> Self {
-        Self { context }
+        Self {
+            context,
+            door: OnceLock::new(),
+            mailbox_reservations: PendingMessageReservations::default(),
+        }
     }
 
-    async fn run(
+    /// The door's lanes, built by the first delivery that finds serve's handles.
+    fn door(&self) -> Option<&DoorLanes> {
+        if let Some(door) = self.door.get() {
+            return Some(door);
+        }
+        let lanes = match self.context.extension::<Lanes>() {
+            Some(lanes) => lanes,
+            None => {
+                let handles = self.context.extension::<LaneHandles>()?;
+                return Some(self.door.get_or_init(|| {
+                    DoorLanes {
+                        lanes: Arc::new(
+                            Lanes::build(LaneHandles::clone(&handles), None)
+                                .announcing_labels(self.context.extension()),
+                        ),
+                        manager: HookManager::default(),
+                    }
+                }));
+            }
+        };
+        Some(self.door.get_or_init(|| DoorLanes {
+            lanes,
+            manager: HookManager::default(),
+        }))
+    }
+
+    async fn adapt(
         &self,
         delivery: AdmittedDelivery,
+        mode: SweepMode,
+        proven: &mut Option<ProvenClaim>,
+        replay: Option<ReplayBinding>,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        let (hub, admitted_machine) = origin::bind(delivery.hub, delivery.scope)?;
         let AdmittedDelivery {
-            envelope,
+            mut envelope,
             admitted_header,
             live_decision_id,
             platform_session_id,
             verified_agent,
+            key_machine,
+            agent_run,
+            replayed,
+            peer,
             scope,
+            hub: _,
             deadline,
+            interaction_authority,
             mut admission,
         } = delivery;
         let source = envelope.source.clone();
@@ -239,10 +194,50 @@ impl HookExecution {
         // The session family's own sink; it exists exactly when the pool does.
         let sink = status_sink(&self.context)
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
-        let hub = read_machine_id_from_home(self.context.home())
-            .ok()
-            .and_then(|id| Uuid::parse_str(&id).ok())
-            .ok_or_else(|| unavailable("hub machine id unavailable"))?;
+        let rows = HookRows::new(&pool, &sink, None, hub);
+        let caller = HookCaller {
+            scope,
+            key_machine: key_machine.as_deref(),
+            agent_run,
+            verified_run: verified_agent
+                .as_ref()
+                .is_some_and(|agent| agent.agent_run_id.is_some()),
+            names_session: platform_session_id.is_some(),
+            peer: peer.as_ref(),
+        };
+        // Python lets a replayed hook's rules call (recorded difference).
+        let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
+        let Attribution {
+            session: platform_session_id,
+            proven: proven_session_id,
+        } = if replay.is_some() {
+            Attribution {
+                session: platform_session_id,
+                proven: false,
+            }
+        } else {
+            *proven = claim(&pool, &rows, &caller, &mut envelope).await?;
+            attributed_session(
+                &pool,
+                &rows,
+                verified_agent.as_ref(),
+                platform_session_id,
+                &envelope.input_data,
+            )
+            .await?
+        };
+        let mutation_scope = replay.and_then(|binding| binding.mutation_scope());
+        let replay_row = match mutation_scope {
+            Some(scope) => Some(replay::scoped_row(&rows, scope).await?),
+            None => None,
+        };
+        let tool_decision = is_tool_decision(&source, &envelope.hook_type);
+        if !tool_decision
+            && let Some(door) = self.door()
+            && let Err(error) = door.lanes.receipt_sweep().sweep(&scope, mode).await
+        {
+            tracing::warn!(target: "gobby.hooks", %error, "receipt sweep failed");
+        }
         let codex = match kind {
             AdapterKind::CodexHooks => {
                 let port = self
@@ -263,11 +258,6 @@ impl HookExecution {
             }
             _ => None,
         };
-        let rows = HookRows::new(&pool, &sink, None, hub);
-        let admitted_machine = match scope {
-            EpochScope::Local => hub,
-            EpochScope::Remote(machine) => machine,
-        };
         let header = platform_session_id.clone();
         // Codex observations are built to translate, so a Codex row is checked before the
         // event exists, on the id the adapter copies into it.
@@ -278,14 +268,20 @@ impl HookExecution {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            bound_session(
-                &rows,
-                header.as_deref(),
-                admitted_machine,
-                &external_id,
-                SessionSource::Codex,
-            )
-            .await
+            if replay.is_some() {
+                replay_row.clone().filter(|row| {
+                    row.external_id == external_id && row.source == SessionSource::Codex.as_str()
+                })
+            } else {
+                bound_session(
+                    &rows,
+                    header.as_deref(),
+                    admitted_machine,
+                    &external_id,
+                    SessionSource::Codex,
+                )
+                .await
+            }
         } else {
             None
         };
@@ -329,10 +325,14 @@ impl HookExecution {
             codex,
             hub,
             row: codex_row,
+            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref()),
+            telemetry: Telemetry::global(),
         });
         let empty = AdapterOutcome {
             response: Map::new(),
             evaluated: false,
+            credential: None,
+            hold: None,
         };
         let Some(event) = adapter
             .translate(overflow_permit.or(transcript_permit))
@@ -345,7 +345,11 @@ impl HookExecution {
             AgyDispatches::One(event) => (None, event),
             AgyDispatches::Pair { start, original } => (Some(start), original),
         };
+        let (mut delivery, delivery_id) =
+            replay_evidence::AdmittedHookDelivery::project(&adapter, replayed);
+        delivery.mutation_scope = mutation_scope;
         let binding = PassBinding {
+            delivery: &delivery,
             rows: &rows,
             pool: &pool,
             pass: &pass,
@@ -354,6 +358,9 @@ impl HookExecution {
             scope,
             admitted_machine,
             header: header.as_deref(),
+            proven_header: proven_session_id,
+            agent: verified_agent.as_ref(),
+            matches_no_row,
             deadline,
         };
         // agy.py:146-204: the start pass leaves the delivery's admission to the original's.
@@ -361,57 +368,147 @@ impl HookExecution {
             Some(mut start) => Some(self.pass(&binding, &mut start, &mut Held).await?),
             None => None,
         };
-        let (mut decision, mut staged_effects, session_id) =
-            self.pass(&binding, &mut event, &mut *admission).await?;
-        if let Some((start, start_effects, start_session)) = started {
-            // agy.py:178-187, staged with the receipt (recorded difference).
-            let clear = StagedEffects {
-                session_variables: Some(json!({"_help_deferred_activation": false})),
-                ..StagedEffects::default()
-            };
-            let cleared = if start_session.is_some() && start_clears_help_deferral(&start) {
-                start_effects.merge(&clear)
-            } else {
-                start_effects
-            };
-            staged_effects = cleared.merge(&staged_effects);
+        let Passed {
+            response: mut decision,
+            staged: mut staged_effects,
+            session: session_id,
+            verdict,
+            skipped_begin,
+            row,
+            exported,
+        } = self.pass(&binding, &mut event, &mut *admission).await?;
+        let mut receipt_owner = session_id;
+        if let Some(Passed {
+            response: start,
+            staged: start_effects,
+            session: start_session,
+            ..
+        }) = started
+        {
+            receipt_owner = replay_evidence::carry_paired_start(
+                receipt_owner,
+                start_session,
+                &start,
+                start_effects,
+                &mut staged_effects,
+            )
+            .map_err(|error| unavailable(error.to_string()))?;
             decision = merge_start(start, decision);
         }
-        let tool_decision = is_tool_decision(&source, &adapter.envelope.hook_type);
-        let rendered = adapter.render_decision(decision).await?;
-        let mut response = rendered.response;
-        if !rendered.context_shown {
-            // A receipt must not mark what the CLI never saw as delivered.
-            staged_effects = StagedEffects::default();
-        } else {
-            staged_effects.retain_rendered_step_notices(&rendered.step_notice_ids);
+        if let (Some(exported), Some(door)) = (exported, self.door()) {
+            broadcast(&door.lanes, scope, hub, row.as_ref(), &event, &exported).await;
         }
+        let store = self.context.extension::<ReceiptStore>();
+        // A stale prompt leaves the queued context for the next admitted turn.
+        let carrier =
+            receipt_owner.filter(|_| !skipped_begin && delivery_id.is_some() && store.is_some());
+        let recipient = carrier.zip(row.as_ref()).filter(|(session, row)| {
+            !replayed
+                && mode == SweepMode::Live
+                && scope == EpochScope::Local
+                && *session == row.id
+                && (verified_agent.as_ref().is_some_and(|agent| {
+                    Uuid::parse_str(&agent.machine_id).ok() == Some(row.machine_id)
+                        && Uuid::parse_str(&agent.project_id).ok() == Some(row.project_id)
+                        && (Uuid::parse_str(&agent.session_id).ok() == Some(row.id)
+                            || (proven_session_id
+                                && header.as_deref().and_then(|id| Uuid::parse_str(id).ok())
+                                    == Some(row.id)))
+                }) || proven.as_ref().is_some_and(|claim| claim.matches_row(row)))
+        });
+        let mut mail = if let Some((recipient, _)) = recipient {
+            pending_messages::Delivery::prepare(
+                &self.context,
+                &pool,
+                &self.mailbox_reservations,
+                &lanes::HubSessionRefs {
+                    pool: Arc::clone(&pool),
+                },
+                hub,
+                recipient,
+                &event,
+            )
+            .await
+        } else {
+            None
+        };
+        let carrier_pool = carrier.map(|id| (id, &*pool));
+        let enriched = if let Some(mail) = &mail {
+            let mut with_mail = decision.clone();
+            mail.add_to(&mut with_mail);
+            match adapter.render_decision(with_mail, carrier_pool).await {
+                Ok(rendered)
+                    if rendered.context_shown
+                        && mail.appeared_in(&rendered.response)
+                        && pending_messages::open(&self.context)
+                        && mail.pin() =>
+                {
+                    Some(rendered)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let rendered = match enriched {
+            Some(rendered) => {
+                if let Some(mail) = &mail {
+                    staged_effects = merge_rendered_mail_effects(&staged_effects, &mail.effects());
+                }
+                rendered
+            }
+            None => {
+                mail = None;
+                adapter
+                    .render_decision(decision.clone(), carrier_pool)
+                    .await?
+            }
+        };
+        staged_effects = rendered.carried(staged_effects);
+        let mut response = rendered.response;
         // hooks.py:282-284: only a forced continuation spends its execution's budget.
         let execution_num = forces_continue(&response)
             .then(|| execution_num(&adapter.envelope.input_data))
             .flatten();
-        // The store picks receipts by session id alone, so only a bound session asks it.
-        let receipt_session = session_id.map(|id| id.to_string());
-        // hooks.py:261-263: `Envelope::delivery` names it `live-<id>`, else the stripped header.
-        let delivery_id = adapter.delivery().input_data["source_event_id"]
-            .as_str()
-            .map(str::to_owned);
-        let request = receipt_session.as_deref().zip(delivery_id.as_deref()).map(
-            |(session_id, envelope_id)| ReceiptRequest {
-                scope,
-                session_id,
-                envelope_id,
-                execution_num,
-                staged_effects: &staged_effects,
-                skip_empty_receipt: tool_decision,
-            },
+        let receipt_session = receipt_owner.map(|id| id.to_string());
+        let request = replay_evidence::receipt_request(
+            scope,
+            receipt_session.as_deref().zip(delivery_id.as_deref()),
+            execution_num,
+            &staged_effects,
+            tool_decision,
+            skipped_begin,
         );
-        let store = self.context.extension::<ReceiptStore>();
         let port = store.as_ref().map_or(
             &UnboundReceiptPreparation as &dyn ReceiptPreparation,
             |store| store.0.as_ref(),
         );
-        let receipt = prepare_delivery_receipt(port, request).await;
+        let (receipt, shown_mail) = match (request, recipient, mail.is_some()) {
+            (Some(request), Some((session, row)), true) => {
+                let binding = (
+                    session,
+                    HookMutationScope {
+                        machine_id: row.machine_id,
+                        project_id: row.project_id,
+                    },
+                );
+                replay::prepare_mailbox_receipt(port, request, binding, &|| {
+                    pending_messages::open(&self.context)
+                })
+                .await?
+            }
+            (request, _, _) => (
+                replay::prepare_receipt(port, request, mutation_scope).await?,
+                false,
+            ),
+        };
+        if !shown_mail && mail.is_some() {
+            mail = None;
+            response = adapter
+                .render_decision(decision, carrier_pool)
+                .await?
+                .response;
+        }
         // receipt_redelivery.py:113-148: a forced continuation stands only within a counted
         // budget. Python keeps an uncounted one; it is stripped here (recorded difference).
         let count = receipt
@@ -420,6 +517,9 @@ impl HookExecution {
         response = strip_unbudgeted_force_continue(response, count);
         // receipt_redelivery.py:113-114, :138-144: without a receipt the response stands.
         if let Some(receipt) = receipt {
+            if let Some(mail) = &mut mail {
+                mail.keep_for_receipt();
+            }
             response.insert(
                 "_gobby_delivery_receipt".to_owned(),
                 json!({
@@ -429,117 +529,60 @@ impl HookExecution {
                 }),
             );
         }
-        // hook_manager.py:759-760: a tool decision with a bound session is a verdict.
+        let hold = self
+            .hold(
+                scope,
+                &event,
+                row,
+                &adapter,
+                &response,
+                interaction_authority,
+            )
+            .await;
+        // hook_manager.py:488-506, :759-760: a tool decision its own pass evaluated is a verdict.
         Ok(AdapterOutcome {
             response,
-            evaluated: tool_decision && session_id.is_some(),
+            evaluated: tool_decision && verdict.is_some(),
+            credential: None,
+            hold,
         })
     }
 
-    /// One rule pass over `event`: its project, its bound session and the driver's answer,
-    /// as the decision, its staged effects and its session. A hook that names no project
-    /// answers an allow with no session; a failed pass answers as `failed_pass` does.
-    async fn pass(
+    /// The hold a tool decision's answer still waits on. An after-tool hook ends its question's
+    /// wait here instead, and keeps its own answer whatever comes of it (hooks.py:607-646).
+    async fn hold(
         &self,
-        binding: &PassBinding<'_>,
-        event: &mut HookEvent,
-        admission: &mut dyn AdmissionRelease,
-    ) -> Result<(HookResponse, StagedEffects, Option<Uuid>), AdapterExecutionError> {
-        let reads = BindingReads {
-            rows: binding.rows,
-            pool: binding.pool,
+        scope: EpochScope,
+        event: &HookEvent,
+        row: Option<SessionRow>,
+        translator: &Arc<Translator>,
+        response: &Map<String, Value>,
+        authority: Option<InteractionAuthority>,
+    ) -> Option<PendingHold> {
+        let lanes = &self.door()?.lanes;
+        let row = row.filter(|_| lanes.hold_open().can_hold(&scope))?;
+        let hold = LaneHold {
+            lanes: Arc::clone(lanes),
+            scope,
+            row,
+            translator: Arc::clone(translator),
+            authority,
+            write_timeout: gobby_ingress::adapter_timeout(&self.context),
         };
-        let hub_machine = binding.hub.to_string();
-        let resolution = resolve_hook_project(event, binding.scope, &hub_machine, &reads)
-            .await
-            .map_err(|error| project_error(&error))?;
-        let project = match resolution {
-            Resolution::Skipped { .. } => {
-                return Ok((HookResponse::default(), StagedEffects::default(), None));
+        match event.event_type {
+            HookEventType::BeforeTool | HookEventType::PermissionRequest
+                if !encodes_denial(response) =>
+            {
+                Some(PendingHold(Arc::new(hold)))
             }
-            Resolution::Project { id, marker, .. } => {
-                // Only a hub cwd marker carries one: Python registers its checkout inside
-                // resolution (project_context.py:65), on the hub's own machine id.
-                if let Some(marker) = marker {
-                    let writer = self
-                        .context
-                        .extension::<CwdMarkerCheckouts>()
-                        .ok_or_else(|| unavailable("no checkout registration port is bound"))?;
-                    register_marker(writer.0.as_ref(), binding.hub, &marker)
-                        .await
-                        .map_err(|refusal| registration_error(&refusal))?;
+            HookEventType::AfterTool => {
+                if hold.hold(response).await.is_err() {
+                    tracing::warn!(target: "gobby.hooks", "a question could not be settled after its tool");
                 }
-                Uuid::parse_str(&id)
-                    .map_err(|_| failed(format!("invalid hook project id: {id}")))?
+                None
             }
-        };
-        let adapter = binding.adapter;
-        let bound = if adapter.codex.is_some() {
-            adapter.row.as_ref().map(row_binding)
-        } else {
-            bound_session(
-                binding.rows,
-                binding.header,
-                binding.admitted_machine,
-                &event.session_id,
-                event.source,
-            )
-            .await
-            .map(|row| row_binding(&row))
-        };
-        let session_id = bound.as_ref().map(|bound| bound.session_id);
-        if session_id.is_none() {
-            refuse_missing_claude_node_session(binding, event, project).await?;
+            _ => None,
         }
-        // Python reconciles only a session with a platform id (session_activation.py:136-142);
-        // the repair writes, so it runs only for the bound row's own project.
-        if let Some(own) = bound.as_ref().filter(|row| row.project_id == project) {
-            reconcile_ahead(
-                binding.pass.activation.as_ref(),
-                event,
-                own.session_id,
-                Some(project),
-                Some(binding.scope),
-                binding.deadline,
-            )
-            .await;
-        }
-        // The pass's session helpers read the hub's rows within the resolved project.
-        let definitions = hook_definition_reads(Arc::clone(binding.pool));
-        let mut helpers = HookRuleHelperQueries::new(
-            HookRuleSessionQueries::new(binding.pool, ProjectScope::Confined(project)),
-            definitions(),
-        );
-        let supports_model_context = hook_supports_model_context(
-            event.source.as_str(),
-            event.event_type.as_str(),
-            &Value::Object(event.metadata.clone()),
-        );
-        let evaluated = binding
-            .pass
-            .driver
-            .evaluate(DriverInput {
-                event: &mut *event,
-                supports_model_context,
-                session_id,
-                session_binding: bound,
-                project: PassProject::Project(project),
-                checkout_origin: binding.scope,
-                tool_classes: &binding.pass.tool_classes,
-                deadline: binding.deadline,
-                admission,
-                ownership: None,
-                session_queries: Some(&mut helpers),
-            })
-            .await;
-        Ok(match evaluated {
-            Ok(outcome) => (outcome.response, outcome.staged_effects, session_id),
-            Err(error) => (
-                failed_pass(binding.pool, event, session_id, error).await?,
-                StagedEffects::default(),
-                session_id,
-            ),
-        })
     }
 
     /// The saved result a local post-tool delivery's notice names, read on the blocking pool
@@ -694,8 +737,25 @@ impl HookExecution {
     }
 }
 
+/// What one rule pass answered.
+#[derive(Default)]
+struct Passed {
+    skipped_begin: bool,
+    response: HookResponse,
+    staged: StagedEffects,
+    /// The session the rules ran for.
+    session: Option<Uuid>,
+    /// The session the live event's own pass ran for: a tool decision with one is a verdict.
+    verdict: Option<Uuid>,
+    /// The row the door bound, or the one the dispatcher picked.
+    row: Option<SessionRow>,
+    /// What the feed shows of a hook that ran to its end.
+    exported: Option<HookResponse>,
+}
+
 /// What every rule pass of one delivery runs with.
 struct PassBinding<'a> {
+    delivery: &'a replay_evidence::AdmittedHookDelivery,
     rows: &'a HookRows<'a>,
     pool: &'a Arc<Pool>,
     pass: &'a RulePass,
@@ -704,6 +764,11 @@ struct PassBinding<'a> {
     scope: EpochScope,
     admitted_machine: Uuid,
     header: Option<&'a str>,
+    /// The credential alone proves the header's session: the body names no conversation.
+    proven_header: bool,
+    agent: Option<&'a AgentClaims>,
+    /// The delivery vouches for no row: it is replayed, or it names an agent run nobody verified.
+    matches_no_row: bool,
     deadline: Instant,
 }
 
@@ -720,279 +785,28 @@ fn refused_read() -> io::Error {
     ErrorKind::PermissionDenied.into()
 }
 
-impl AdapterExecution for HookExecution {
-    fn execute(
-        &self,
-        delivery: AdmittedDelivery,
-    ) -> BoxFut<'_, Result<AdapterOutcome, AdapterExecutionError>> {
-        Box::pin(self.run(delivery))
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// The row of the session `id` names, only when it belongs to `machine` and carries this
-/// hook's CLI session id and source.
-async fn bound_session(
-    rows: &HookRows<'_>,
-    id: Option<&str>,
-    machine: Uuid,
-    external_id: &str,
-    source: SessionSource,
-) -> Option<SessionRow> {
-    let id = Uuid::parse_str(id?).ok()?;
-    let row = rows.get(id).await.ok().flatten()?;
-    (row.machine_id == machine && row.external_id == external_id && row.source == source.as_str())
-        .then_some(row)
-}
-
-/// Claude's node pre-tool delivery cannot auto-register a missing session on the hub.
-async fn refuse_missing_claude_node_session(
-    binding: &PassBinding<'_>,
-    event: &HookEvent,
-    project: Uuid,
-) -> Result<(), AdapterExecutionError> {
-    let EpochScope::Remote(machine) = binding.scope else {
-        return Ok(());
-    };
-    if machine == binding.hub
-        || event.source != SessionSource::Claude
-        || event.event_type != HookEventType::BeforeTool
-        || event.session_id.is_empty()
-        || event
-            .data
-            .get("terminal_context")
-            .and_then(|context| context.get("gobby_acp_child"))
-            .and_then(Value::as_str)
-            == Some("1")
-    {
-        return Ok(());
-    }
-    let query = HookExternalSession {
-        external_id: &event.session_id,
-        source: event.source.as_str(),
-        project_id: Some(project),
-        session_type: Some("terminal"),
-    };
-    let lookup_error = |error| failed(format!("could not look up hook session: {error}"));
-    if binding
-        .rows
-        .find_by_external_id(query)
-        .await
-        .map_err(lookup_error)?
-        .is_some()
-        || binding
-            .rows
-            .recover_session(query)
-            .await
-            .map_err(lookup_error)?
-            .is_some()
-    {
-        return Ok(());
-    }
-    Err(failed(format!(
-        "Session {} belongs to machine {machine}, not current machine {}",
-        event.session_id, binding.hub
-    )))
-}
-
-/// The hub's row of the CLI session `external_id`, which a token minted on the hub proves.
-async fn proven_session(
-    rows: &HookRows<'_>,
-    hub: Uuid,
-    agent: Option<&AgentClaims>,
-    external_id: &str,
-    source: SessionSource,
-) -> Option<SessionRow> {
-    let agent =
-        agent.filter(|agent| Uuid::parse_str(&agent.machine_id).is_ok_and(|id| id == hub))?;
-    bound_session(rows, Some(&agent.session_id), hub, external_id, source).await
-}
-
-/// The hub reads resolution runs on. A failed session read answers `None`, as Python's
-/// do; the checkout read and the cwd read fail closed.
-struct BindingReads<'a> {
-    rows: &'a HookRows<'a>,
-    pool: &'a Pool,
-}
-
-impl HookProjectReads for BindingReads<'_> {
-    fn session<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Option<OwnedRow>> {
-        Box::pin(async move {
-            let id = Uuid::parse_str(session_id).ok()?;
-            owned(self.rows.get(id).await.ok().flatten())
-        })
-    }
-
-    /// Documented difference: Python's process-wide registration cache has no binding
-    /// here, so the cached read answers nothing and the hub reads below decide.
-    fn cached_session<'a>(
-        &'a self,
-        _external_id: &'a str,
-        _source: &'a str,
-    ) -> BoxFut<'a, Option<OwnedRow>> {
-        Box::pin(async { None })
-    }
-
-    /// Python's `find_active_by_external_id`: an ended session names no project here.
-    fn active_session<'a>(
-        &'a self,
-        external_id: &'a str,
-        source: &'a str,
-    ) -> BoxFut<'a, Option<OwnedRow>> {
-        Box::pin(async move {
-            let row = self
-                .rows
-                .find_active_by_external_id(external_id, source, "terminal")
-                .await;
-            owned(row.ok().flatten())
-        })
-    }
-
-    fn recover_session<'a>(
-        &'a self,
-        external_id: &'a str,
-        source: &'a str,
-    ) -> BoxFut<'a, Option<OwnedRow>> {
-        Box::pin(async move {
-            let row = self
-                .rows
-                .recover_session(HookExternalSession {
-                    external_id,
-                    source,
-                    project_id: None,
-                    session_type: Some("terminal"),
-                })
-                .await;
-            owned(row.ok().flatten())
-        })
-    }
-
-    fn checkout_rows(&self, machine: Uuid) -> BoxFut<'_, Result<Vec<CheckoutRow>, ProjectError>> {
-        Box::pin(async move {
-            checkouts_for_machine(self.pool, machine)
-                .await
-                .map_err(|error| ProjectError::ReadUnavailable(error.to_string()))
-        })
-    }
-
-    /// Documented difference (ruling e764e5f9): no current project context binds here.
-    fn current_context(&self) -> Option<String> {
-        None
-    }
-
-    fn cwd_project(&self, cwd: &str) -> Result<CwdMarker, ProjectError> {
-        project_json_marker(Path::new(cwd))
-            .ok_or_else(|| ProjectError::NoProjectJson(cwd.to_owned()))
-    }
-}
-
-fn owned(row: Option<SessionRow>) -> Option<OwnedRow> {
-    row.map(|row| OwnedRow {
-        project_id: Some(row.project_id.to_string()),
-        machine_id: Some(row.machine_id.to_string()),
-    })
-}
-
-/// Python's `find_project_root` and `get_project_context` for a hook cwd
-/// (src/gobby/utils/project_context.py:67-146): resolve the cwd, walk up to the first
-/// `.gobby/project.json`, and read its `id`, stripped and non-empty (`_as_nonempty_str`),
-/// its root (`project_path`) and its string `name`. Only `project.json` counts.
-fn project_json_marker(cwd: &Path) -> Option<CwdMarker> {
-    let resolved = std::fs::canonicalize(cwd)
-        .or_else(|_| std::path::absolute(cwd))
-        .ok()?;
-    let root = resolved
-        .ancestors()
-        .find(|dir| dir.join(".gobby").join("project.json").exists())?;
-    let text = std::fs::read_to_string(root.join(".gobby").join("project.json")).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let id = value
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())?;
-    Some(CwdMarker {
-        id: id.to_owned(),
-        root: root.to_string_lossy().into_owned(),
-        name: value.get("name").and_then(Value::as_str).map(str::to_owned),
-    })
-}
-
-/// Python's answer to a failed rule pass (rule_evaluator.py:185-203): a timeout is retried
-/// except on Stop and StopFailure, any other failure blocks a tool decision, and every other
-/// hook continues. Stop blocks when its session variables cannot be read
-/// (workflows/hooks.py:389-405). A block is audited under the bound session.
-async fn failed_pass(
-    pool: &Pool,
-    event: &HookEvent,
-    session_id: Option<Uuid>,
-    error: DriverError,
-) -> Result<HookResponse, AdapterExecutionError> {
-    let kind = event.event_type;
-    let stopping = matches!(kind, HookEventType::Stop | HookEventType::StopFailure);
-    if error == DriverError::DeadlineExceeded && !stopping {
-        return Err(AdapterExecutionError::EvaluationTimedOut {
-            message: format!("{error:?}"),
-        });
-    }
-    tracing::warn!("Workflow evaluation failed: {error:?}");
-    let (rule_name, reason) = if error == DriverError::StopLoadFailure {
-        (
-            "variable-load-failure",
-            "Could not load session state. Try again.".to_owned(),
-        )
-    } else if matches!(
-        kind,
-        HookEventType::BeforeTool | HookEventType::PermissionRequest
-    ) {
-        (
-            "hook-before-tool-safety",
-            format!("Workflow evaluation failed; blocking tool call for safety: {error:?}"),
-        )
-    } else {
-        return Ok(HookResponse::default());
-    };
-    if let Some(session_id) = session_id {
-        let tool = tool_identity(&event.data);
-        let row = BlockAuditRow {
-            rule_name,
-            condition: None,
-            reason: &reason,
+    #[test]
+    fn rendered_grok_mail_keeps_represented_context_ids_in_order() {
+        let staged = StagedEffects {
+            grok_context_ids: Some(json!(["turn:second", "turn:first", "p2p:seen"])),
+            ..Default::default()
         };
-        HubDriverStore::new(pool)
-            .audit(
-                session_id,
-                "-",
-                if tool.is_empty() { "-" } else { &tool },
-                &[row],
-            )
-            .await;
-    }
-    Ok(HookResponse {
-        decision: HookDecision::Block,
-        reason: Some(reason),
-        ..HookResponse::default()
-    })
-}
+        let mail = StagedEffects {
+            grok_context_ids: Some(json!(["p2p:new", "p2p:seen", "p2p:new"])),
+            pending_message_ids: Some(json!(["new", "seen"])),
+            ..Default::default()
+        };
 
-/// The door's answer for a writer's typed refusal (hooks.py:730 and :863).
-fn registration_error(refusal: &CheckoutRegistrationError) -> AdapterExecutionError {
-    if refusal.is_runtime() {
-        failed(refusal.to_string())
-    } else {
-        AdapterExecutionError::InvalidRequest {
-            message: refusal.to_string(),
-        }
-    }
-}
+        let merged = merge_rendered_mail_effects(&staged, &mail);
 
-fn unavailable(message: impl Into<String>) -> AdapterExecutionError {
-    AdapterExecutionError::Unavailable {
-        message: message.into(),
-    }
-}
-
-fn failed(message: impl Into<String>) -> AdapterExecutionError {
-    AdapterExecutionError::Failed {
-        message: message.into(),
+        assert_eq!(
+            merged.grok_context_ids,
+            Some(json!(["turn:second", "turn:first", "p2p:seen", "p2p:new"]))
+        );
+        assert_eq!(merged.pending_message_ids, mail.pending_message_ids);
     }
 }

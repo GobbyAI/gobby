@@ -1,7 +1,9 @@
 """Bounded protected-name recognition, independent of launcher position."""
 
+import json
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -952,3 +954,41 @@ def test_literal_git_alias_and_non_alias_config_controls_stay_allowed(command: s
     context = {"tool_input": {"command": command}}
     evaluator = SafeExpressionEvaluator(context, build_condition_helpers(context=context))
     assert not evaluator.evaluate("approval_command_word_expansion(tool_input['command'])")
+
+
+# Shared with crates/gworkflows/tests/rule_1h_args_approval_guard.rs so both guards
+# answer each row alike. An env operand with a literal NAME= prefix is an assignment:
+# env never runs it, so only the commands env goes on to run can refuse.
+_ENV_ASSIGNMENT_ROWS: list[dict[str, object]] = json.loads(
+    (
+        Path(__file__).resolve().parents[2]
+        / "crates/gworkflows/tests/fixtures/approval_env_assignments.json"
+    ).read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize(
+    "row", _ENV_ASSIGNMENT_ROWS, ids=[str(row["source"]) for row in _ENV_ASSIGNMENT_ROWS]
+)
+def test_env_assignment_values_are_not_command_words(row: dict[str, object]) -> None:
+    assert approval_command_word_expansion(row["command"]) is row["refused"]
+
+
+# Shared with the Rust guard test. A Git subcommand that is not built in runs whatever a
+# config file defines for it, and no guard reads config files, so it refuses when a later
+# word of its stage expands.
+_GIT_UNKNOWN_SUBCOMMAND_ROWS: list[dict[str, object]] = json.loads(
+    (
+        Path(__file__).resolve().parents[2]
+        / "crates/gworkflows/tests/fixtures/approval_git_unknown_subcommands.json"
+    ).read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize(
+    "row",
+    _GIT_UNKNOWN_SUBCOMMAND_ROWS,
+    ids=[str(row["source"]) for row in _GIT_UNKNOWN_SUBCOMMAND_ROWS],
+)
+def test_expanded_unknown_git_subcommands_refuse(row: dict[str, object]) -> None:
+    assert approval_command_word_expansion(row["command"]) is row["refused"]

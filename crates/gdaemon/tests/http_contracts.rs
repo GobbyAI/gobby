@@ -6,6 +6,7 @@
 //! backend, `down` against `common::refused_addr`, which refuses connections at once.
 
 use super::common;
+use super::http_replay::Door;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -23,7 +24,6 @@ use gobby_daemon::front_door::routes::{FAMILIES, RouteFamily, unimplemented_fami
 use gobby_daemon::front_door::waivers::{WaiverManifest, is_native_extension, surface_matches};
 use gobby_daemon::serve::{PublicListener, serve};
 use gobby_projects::PROJECTS;
-use gobby_skills::family::SKILLS;
 use gobby_test_support::corpus_v2::{
     CORPUS_DIR, RESPONSE_HEADER_ALLOWLIST, apply_masks, cite_http_fixtures, http_cited_citations,
     is_json, load_all_cases, load_manifest, normalized_response, read_json, redact_secrets,
@@ -472,7 +472,18 @@ async fn replay_in_declared_backend_state(
         BTreeMap::new()
     } else {
         let backend = parity(family_field(manifest, family, "parity"));
-        BTreeMap::from([(family.to_owned(), backend)])
+        // A proxy family forwards every request unchanged, so the live family whose prefix
+        // owns the request path is proxied with it, whatever its compiled default (#27132).
+        let owner = (backend == RouteBackend::Proxy)
+            .then(|| {
+                Door::compiled().path_owner(case["request"]["path"].as_str().expect("request path"))
+            })
+            .flatten();
+        [Some(family), owner]
+            .into_iter()
+            .flatten()
+            .map(|name| (name.to_owned(), backend))
+            .collect()
     };
     let front_door = start_front_door(backend_addr, routes).await;
 
@@ -661,16 +672,8 @@ fn search_run_database(
     let url = database_url_for_tests().expect("DATABASE_URL must name the isolated test hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("isolated test hub");
-    let run = gobby_test_support::database::start_run_database(&guard).expect("start run database");
+    let run = crate::fixture_database::migrated_database(&guard).expect("start run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect run database");
-    gobby_core::schema::SchemaRunner::new(&mut client, "public")
-        .expect("schema runner")
-        .with_catalog_lock_wait(
-            gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-        )
-        .apply()
-        .expect("apply schema");
     for (home, active_values) in [
         (home, json!({"code_index.graph_enabled": false})),
         (disabled_home, json!({"code_index.enabled": false})),
@@ -1136,6 +1139,10 @@ fn every_native_family_has_corpus_cases() {
             .into_iter()
             .map(|case| case.family),
     );
+    // The v3 corpus records the Skills routes under its `catalog_skills` family.
+    if case_families.contains("catalog_skills") {
+        case_families.insert("skills".to_owned());
+    }
     for (name, family) in v3["families"].as_object().expect("v3 manifest families") {
         // A proxy recording in one corpus does not undo native coverage in the other.
         if family["parity"] == "native" {
@@ -1194,29 +1201,29 @@ fn precheck_rejects_missing_or_mismatched_parity() {
         ["tasks: native parity but gdaemon registers no such family"]
     );
 
-    let no_surface: &[&dyn RouteFamily<FrontDoorState>] = &[&SKILLS];
+    let no_surface: &[&dyn RouteFamily<FrontDoorState>] = &[&NoSurfaceFamily];
 
     let proxy_without_case = parity_violations(
-        &families(json!({"skills": {"parity": "proxy", "origin": "python"}})),
+        &families(json!({"no_surface": {"parity": "proxy", "origin": "python"}})),
         &cases(&[]),
         no_surface,
     );
     assert_eq!(proxy_without_case, Vec::<String>::new());
 
     let native_without_case = parity_violations(
-        &families(json!({"skills": {"parity": "native", "origin": "python"}})),
+        &families(json!({"no_surface": {"parity": "native", "origin": "python"}})),
         &cases(&[]),
         no_surface,
     );
     assert_eq!(
         native_without_case,
-        ["skills: registered family has no corpus case"]
+        ["no_surface: registered family has no corpus case"]
     );
 
     let absent = parity_violations(&families(json!({})), &cases(&[]), no_surface);
     assert_eq!(
         absent,
-        ["skills: registered family has parity None, expected \"native\" or \"proxy\""]
+        ["no_surface: registered family has parity None, expected \"native\" or \"proxy\""]
     );
 
     // A family whose compiled default is Native and whose only surface is route claims
@@ -1231,6 +1238,23 @@ fn precheck_rejects_missing_or_mismatched_parity() {
         proxied_claims,
         ["native_claims: registered family has parity Some(\"proxy\") but serves native routes"]
     );
+}
+
+/// A family with no router routes and no route claims, on the Proxy default.
+struct NoSurfaceFamily;
+
+impl RouteFamily<FrontDoorState> for NoSurfaceFamily {
+    fn name(&self) -> &'static str {
+        "no_surface"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn router(&self) -> axum::Router<FrontDoorState> {
+        axum::Router::new()
+    }
 }
 
 /// A family with no router routes, the Projects claim rows and a compiled Native default.

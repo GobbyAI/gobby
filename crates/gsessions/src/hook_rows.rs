@@ -1,11 +1,13 @@
 //! Storage boundary for the hook session manager.
 
+mod activity;
 mod compact_recovery;
 mod launch_binding;
 mod preparation_reads;
 mod registration;
 pub mod resume;
 pub mod start_refresh;
+mod terminal_backfill;
 mod transcript;
 
 pub use compact_recovery::CompactRecovery;
@@ -37,9 +39,10 @@ use crate::mutate::{
 };
 use crate::ports::TerminalBinding;
 use crate::refs::{SessionReference, resolve_session_ref};
-use crate::register::{past_revival_horizon, revive_terminal, revive_terminal_row};
+use crate::register::{revive_terminal, revive_terminal_row};
 use crate::store::{RowLock, SELECT_SESSIONS, SessionSelector, session_row, session_rows};
 use crate::usage_ledger::{write_context_usage, write_session_usage};
+use terminal_backfill::{terminal_backfill, terminal_fields};
 
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CACHE_LIMIT: usize = 4096;
@@ -260,16 +263,19 @@ impl<'a> HookRows<'a> {
         Ok(rows.pop())
     }
 
+    /// The session matching the external identity across projects: the latest on `machine`, else the
+    /// latest on any other. Callers still check the machine of the row they get.
     pub async fn find_by_external_id_any_project(
         &self,
         external_id: &str,
         source: &str,
         session_type: Option<&str>,
+        machine: Uuid,
     ) -> Row {
         let mut rows = self.query_rows(
             "WHERE s.external_id = $1 AND s.source = $2 AND ($3::text IS NULL OR s.session_type = $3)
-             ORDER BY s.updated_at DESC LIMIT 1",
-            &[&external_id, &source, &session_type],
+             ORDER BY (s.machine_id = $4) DESC, s.updated_at DESC LIMIT 1",
+            &[&external_id, &source, &session_type, &machine],
         ).await?;
         Ok(rows.pop())
     }
@@ -324,28 +330,33 @@ impl<'a> HookRows<'a> {
         .await;
         match result {
             Ok(id) => Ok(id),
-            Err(error) => {
-                tracing::debug!(%error, "Failed to look up hook session ID");
+            Err(_) => {
+                tracing::debug!("Failed to look up hook session ID");
                 Ok(None)
             }
         }
     }
 
     pub async fn recover_session(&self, query: HookExternalSession<'_>) -> Row {
-        let mut candidates = match self
+        match self.try_recover_session(query).await {
+            Ok(row) => Ok(row),
+            Err(_) => {
+                tracing::debug!("Failed to recover hook session ID across sources");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Recover across sources and propagate storage failures to the caller.
+    /// Callers must not log the raw `DomainError`.
+    pub async fn try_recover_session(&self, query: HookExternalSession<'_>) -> Row {
+        let mut candidates = self
             .query_rows(
                 "WHERE s.external_id = $1 AND ($2::uuid IS NULL OR s.project_id = $2)
                AND ($3::text IS NULL OR s.session_type = $3)",
                 &[&query.external_id, &query.project_id, &query.session_type],
             )
-            .await
-        {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::debug!(%error, "Failed to recover hook session ID across sources");
-                return Ok(None);
-            }
-        };
+            .await?;
         if let Some(first) = candidates.first()
             && query.project_id.is_none()
             && candidates
@@ -476,7 +487,7 @@ impl<'a> HookRows<'a> {
 
     pub async fn update_status_if_non_terminal(&self, session_id: Uuid, status: &str) -> Row {
         validate_transition(None, status)?;
-        self.status_from_hook(session_id, status, false).await
+        self.status_from_hook(session_id, status, false, None).await
     }
 
     /// Update the supplied summary fields. `None` leaves the corresponding field unchanged.
@@ -541,7 +552,7 @@ impl<'a> HookRows<'a> {
                         ),
                     ));
                 }
-                self.status_from_hook(session_id, status, true).await
+                self.status_from_hook(session_id, status, true, None).await
             } else {
                 self.update_status(session_id, status).await
             }
@@ -576,17 +587,50 @@ impl<'a> HookRows<'a> {
         Ok(status_succeeded(session_id, "expired", result))
     }
 
+    /// Expires the parent a start registered under (flow.py:418-425), only when it is a row of
+    /// the admitted machine and project; `Ok(false)` for any other.
+    pub async fn expire_registered_parent(
+        &self,
+        parent: Uuid,
+        scope: HookMutationScope,
+    ) -> Result<bool, DomainError> {
+        if !self
+            .get(parent)
+            .await?
+            .is_some_and(|row| scope.matches(&row))
+        {
+            return Ok(false);
+        }
+        self.mark_session_expired(parent, ContestedExpiryCause::ParentRegistration)
+            .await
+    }
+
     /// Revive a terminal row only if its ownership still matches the admitted scope.
     pub async fn revive_expired_terminal_session_in_scope(
         &self,
         session_id: Uuid,
         scope: HookMutationScope,
     ) -> Row {
+        Ok(self
+            .revive_expired_terminal_session_reporting(session_id, Some(scope), false)
+            .await?
+            .map(|(row, _)| row))
+    }
+
+    /// Revive a terminal row and report whether this call brought it back. A hook of the row's
+    /// own session revives within the activity horizon while no other live row records its CLI;
+    /// the CLI the row records (`for_owner`) reclaims it past both.
+    pub async fn revive_expired_terminal_session_reporting(
+        &self,
+        session_id: Uuid,
+        scope: Option<HookMutationScope>,
+        for_owner: bool,
+    ) -> Result<Option<(SessionRow, bool)>, DomainError> {
         revive_terminal_row(
             self.pool,
             session_id,
-            Some(scope),
-            true,
+            scope,
+            !for_owner,
             self.terminal,
             self.status,
         )
@@ -804,37 +848,6 @@ impl<'a> HookRows<'a> {
             .map_err(DomainError::internal)
     }
 
-    async fn status_from_hook(&self, session_id: Uuid, status: &str, activity: bool) -> Row {
-        self.pool
-            .transaction(None, async |tx| -> Result<_, TransactionError> {
-                let Some(current) = locked_row(tx, session_id).await? else {
-                    return Ok(None);
-                };
-                let now = Utc::now();
-                if activity && past_revival_horizon(&current, now) {
-                    return Ok(Some(current));
-                }
-                let current_status = current.status.as_deref();
-                if current_status.is_none()
-                    || current_status == Some("deleted")
-                    || (!activity && current_status == Some("expired"))
-                {
-                    return Ok(None);
-                }
-                tx.execute(
-                    "UPDATE sessions SET status = $2, updated_at = $3,
-                    transcript_processed = CASE WHEN $4 THEN FALSE ELSE transcript_processed END,
-                    last_activity = CASE WHEN $4 THEN $3 ELSE last_activity END WHERE id = $1",
-                    &[&session_id, &status, &now, &activity],
-                )
-                .await?;
-                self.updated_status_row(tx, &current, Some(status), now)
-                    .await
-            })
-            .await
-            .map_err(DomainError::internal)
-    }
-
     async fn updated_status_row(
         &self,
         tx: &Transaction<'_>,
@@ -960,25 +973,6 @@ fn status_succeeded(session_id: Uuid, status: &str, result: Row) -> bool {
             false
         }
     }
-}
-
-fn terminal_backfill(context: Option<&Map<String, Value>>, current: &SessionRow) -> Option<Value> {
-    let incoming = terminal_fields(context.into_iter().flatten());
-    let stored = terminal_context(current.terminal_context.as_ref());
-    incoming
-        .iter()
-        .any(|(key, value)| stored.as_ref().and_then(|ctx| ctx.get(key)) != Some(value))
-        .then_some(Value::Object(incoming))
-}
-
-fn terminal_fields<'a>(
-    incoming: impl IntoIterator<Item = (&'a String, &'a Value)>,
-) -> Map<String, Value> {
-    incoming
-        .into_iter()
-        .filter(|(_, value)| !value.is_null())
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }
 
 fn recovery_score(row: &SessionRow) -> (bool, bool, bool) {

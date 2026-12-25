@@ -7,7 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{
-    WsClaim, WsClaimPort, WsConnection, WsDisconnectReason, WsFrame, WsHandlerError,
+    WsClaim, WsClaimPort, WsConnection, WsDisconnectReason, WsFamilyPorts, WsFrame, WsHandlerError,
     WsLifecyclePort, WsSchedule,
 };
 use gobby_core::route_family::BoxFut;
@@ -23,12 +23,14 @@ const NO_AUDIO: &str = "No audio data provided";
 const STT_FAILED: &str = "Speech-to-text failed";
 const STT_TIMED_OUT: &str = "Speech-to-text timed out";
 
-static CLAIMS: [WsClaim; 5] = [
+static CLAIMS: [WsClaim; 6] = [
     claim("voice_audio"),
     claim("voice_mode_toggle"),
     claim("voice_status_request"),
     claim("voice_prepare"),
     claim("tts_stop"),
+    // Not in Python: pins this connection's speech to the session it hears.
+    claim("tts_pin"),
 ];
 
 const fn claim(message_type: &'static str) -> WsClaim {
@@ -101,10 +103,6 @@ pub trait VoiceWsHost: Send + Sync {
         text: &'a str,
     ) -> BoxFut<'a, Result<(), WsHandlerError>>;
 
-    /// Return the speech scope that loses its final listener on this disconnect.
-    /// The connection owner answers before removing its attachment metadata.
-    fn detaching_session(&self, connection: &WsConnection) -> Option<String>;
-
     /// Check for idle Voice resources after an owner event releases speech state.
     fn unload_if_idle(&self);
 
@@ -117,6 +115,10 @@ pub trait VoiceWsHost: Send + Sync {
     ) -> BoxFut<'a, ()>;
 }
 
+/// The daemon's Voice WebSocket host, as a `FamilyContext` extension. The newtype gives the
+/// unsized `dyn VoiceWsHost` a sized extension key.
+pub struct VoiceWsHostPort(pub Arc<dyn VoiceWsHost>);
+
 /// The dormant claim and lifecycle port. Construction never registers it with the front door.
 pub struct VoiceWs {
     host: Arc<dyn VoiceWsHost>,
@@ -125,6 +127,15 @@ pub struct VoiceWs {
 }
 
 impl VoiceWs {
+    /// The claim and lifecycle ports the front door registers for a Native Voice family.
+    pub fn ports(self: Arc<Self>) -> WsFamilyPorts {
+        WsFamilyPorts {
+            claims: Some(self.clone()),
+            lifecycle: Some(self),
+            conversation_ids: None,
+        }
+    }
+
     /// Construct Voice's WebSocket handler with a trusted host and optional STT service.
     pub fn new(
         host: Arc<dyn VoiceWsHost>,
@@ -193,22 +204,40 @@ impl VoiceWs {
                 let want_stt = frame.get("stt_enabled").and_then(Value::as_bool);
                 let want_tts = frame.get("tts_enabled").and_then(Value::as_bool);
                 if want_tts == Some(true) {
-                    self.attached.set_mode(&target.session_id, true);
+                    self.attached
+                        .set_speech(connection.id, &target.session_id, true)
+                        .await;
                 }
                 self.host.prepare(want_stt, want_tts);
                 ("preparing", want_stt, want_tts)
+            }
+            "tts_pin" => {
+                let pinned = frame
+                    .get("pinned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.attached.set_pinned(connection.id, pinned);
+                return Ok(());
             }
             "voice_mode_toggle" => {
                 let enabled = frame
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                self.attached
+                    .set_speech(connection.id, &target.session_id, enabled)
+                    .await;
                 if enabled {
-                    self.attached.set_mode(&target.session_id, true);
                     self.host.prepare(Some(false), Some(true));
                 } else {
-                    self.attached.disable(&target.session_id).await;
-                    self.speech_idle(&target).await;
+                    // Speech off is this connection's alone; the others keep
+                    // listening, so only it hears idle (named difference).
+                    let idle = json!({
+                        "type": "tts_status",
+                        "conversation_id": target.conversation_id,
+                        "status": "idle",
+                    });
+                    send(connection, idle).await?;
                 }
                 let status = if enabled {
                     "voice_mode_on"
@@ -389,10 +418,12 @@ impl WsLifecyclePort for VoiceWs {
         _reason: WsDisconnectReason,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
+            // Only this connection's listener leaves; a session that lost its last
+            // listener has its speech retired first.
             if !matches!(connection.caller, Caller::BrowserConfined(_))
-                && let Some(session) = self.host.detaching_session(connection)
+                && self.attached.disconnect(connection.id).await.is_some()
             {
-                self.release_session(&session).await;
+                self.host.unload_if_idle();
             }
             Ok(())
         })

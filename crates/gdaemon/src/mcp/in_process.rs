@@ -23,12 +23,15 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_memory::{MemoryFamily, MemoryWritePolicy};
 use gobby_workflows::definitions::ToolScope;
+use gobby_workflows::engine::driver::SessionBinding;
 use serde_json::{Map, Value};
 
-use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority};
+use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority, EffectAuthority};
 use super::call_tool;
 use super::compat_client::{CallReq, CompatError};
-use super::dispatch::{CallContext, CanonicalCall, PolicyError, PreDispatch, ToolScopeEvaluation};
+use super::dispatch::{
+    CallContext, CanonicalCall, InstalledScope, PolicyError, PreDispatch, ToolScopeEvaluation,
+};
 use super::intercept::{self, Invoked, NativeTools};
 use super::registry_hook::NativeToolsSlot;
 use super::routing::Dispatch;
@@ -37,7 +40,10 @@ use crate::front_door::internal_call::VerifiedCredential;
 pub mod config;
 mod decisions;
 pub use decisions::DecisionsFamily;
+mod hook_compat;
+pub(crate) use hook_compat::{DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall};
 pub mod memory;
+pub mod review_learning;
 
 /// What the gateway verified for one invocation. It has no `Debug` and no serde, because it
 /// holds the outbound credential.
@@ -57,6 +63,9 @@ struct Receipt {
 enum Outbound {
     Credential(VerifiedCredential),
     DaemonOwned(DaemonOwnedAuthority),
+    /// No credential proves this caller outside the daemon, so its receipt serves native tools
+    /// only: a Proxy call is unavailable before any frame is sent.
+    NativeOnly,
 }
 
 /// A carrier's hold on its receipt.
@@ -96,8 +105,9 @@ pub(crate) fn memory_write_policy(
     context: &ToolContext,
     call: &CanonicalCall,
 ) -> Result<MemoryWritePolicy, PolicyError> {
-    let Some(
-        caller @ (ToolCaller::Session {
+    let caller = context.caller.as_ref().ok_or(PolicyError::Refused)?;
+    let (session_id, project_id) = match caller {
+        ToolCaller::Session {
             session_id,
             project_id,
             ..
@@ -106,13 +116,24 @@ pub(crate) fn memory_write_policy(
             session_id,
             project_id,
             ..
-        }),
-    ) = context.caller.as_ref()
-    else {
-        return Err(PolicyError::Refused);
+        } => (session_id.as_str(), project_id.as_str()),
+        // A pipeline step: the run session the gateway dispatched it for, in the project of
+        // the run fact its launcher carries.
+        ToolCaller::DaemonOwned { launcher } => {
+            let fact = launcher.run_fact().ok_or(PolicyError::Refused)?;
+            let session = context
+                .session_id
+                .as_deref()
+                .filter(|session| !session.is_empty())
+                .ok_or(PolicyError::Refused)?;
+            (session, fact.project_id())
+        }
+        ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. } => {
+            return Err(PolicyError::Refused);
+        }
     };
-    if context.session_id.as_ref() != Some(session_id)
-        || context.project_id.as_ref() != Some(project_id)
+    if context.session_id.as_deref() != Some(session_id)
+        || context.project_id.as_deref() != Some(project_id)
     {
         return Err(PolicyError::Refused);
     }
@@ -214,6 +235,16 @@ impl<'a> VerifiedScopeCaller<'a> {
     pub(super) fn run_id(&self) -> Option<&'a str> {
         self.run_id
     }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(session_id: &'a str, project_id: &'a str, machine_id: &'a str) -> Self {
+        Self {
+            session_id,
+            project_id,
+            machine_id,
+            run_id: None,
+        }
+    }
 }
 
 /// Binds the ordinary receipt and evaluates scope for this native invocation's final call.
@@ -261,12 +292,7 @@ pub(super) async fn bind_native_dispatch(
         if tokio::time::Instant::now() >= *deadline {
             return Err(PolicyError::Unavailable);
         }
-        if matches!(
-            tool_scope,
-            ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
-        ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
-            && visible_global_memory_policy(call).is_some())
-        {
+        if admits(tool_scope, call) {
             bound.authority = DispatchAuthority::new(Lease(
                 Arc::downgrade(&bound.receipt),
                 Some((call.clone(), tool_scope)),
@@ -281,7 +307,16 @@ pub(super) async fn bind_native_dispatch(
     }
 }
 
-fn requires_memory_write_scope(server: &str, tool: &str) -> bool {
+/// Whether the evaluation `tool_scope` of `call` admits it, and so is stamped on its lease.
+fn admits(tool_scope: ToolScopeEvaluation, call: &CanonicalCall) -> bool {
+    matches!(
+        tool_scope,
+        ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
+    ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
+        && visible_global_memory_policy(call).is_some())
+}
+
+pub(super) fn requires_memory_write_scope(server: &str, tool: &str) -> bool {
     server == "gobby-memory" && MemoryFamily::is_write_tool(tool)
 }
 
@@ -334,13 +369,6 @@ pub(crate) fn bind_verified_dispatch(
 }
 
 /// Mints the dispatch authority of daemon-owned execution authorized under `scope`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon-owned producer binds it in a later chunk"
-    )
-)]
 pub(crate) fn bind_daemon_owned(
     scope: AuthorizedScope,
 ) -> Result<BoundDispatch, InProcessDispatchError> {
@@ -348,6 +376,201 @@ pub(crate) fn bind_daemon_owned(
         return Err(InProcessDispatchError::Unauthorized);
     };
     Ok(BoundDispatch::mint(&scope, Outbound::DaemonOwned(owned)))
+}
+
+/// Runs one tool call that a hook's rules make, as the session the hook is bound to. Its receipt
+/// is minted from the stored row and ends with the call, dropped or finished; a row that gives no
+/// caller makes no call. Arguments the tool does not declare are stripped
+/// (tool_execution.py:556-560). The caller has already refused a remote delivery, and a verified
+/// agent that is not the row's.
+///
+/// A memory write the table serves Native is classified here by `installed`, as the bound
+/// session, on its final arguments and by `deadline`, and its handler gets that classification.
+/// An inline hook pass may also carry the verified owner for the authenticated compatibility leg.
+pub(crate) async fn call_for_hook_session(
+    db: &Pool,
+    slot: &NativeToolsSlot,
+    session: &SessionBinding,
+    (server, tool): (&str, &str),
+    mut args: Map<String, Value>,
+    (installed, deadline, proxy): (
+        &InstalledScope,
+        tokio::time::Instant,
+        Option<HookProxyCall<'_>>,
+    ),
+) -> Result<Value, InProcessDispatchError> {
+    let tools = slot.get().ok_or(InProcessDispatchError::SeamUnavailable)?;
+    let routed = super::resolve::routed(tools.table(), server, tool);
+    let registered = tools.registry().tool(&routed, tool);
+    if let Some(registered) = registered {
+        let declared = registered
+            .input_schema()
+            .get("properties")
+            .and_then(Value::as_object);
+        args.retain(|name, _| declared.is_some_and(|declared| declared.contains_key(name)));
+    }
+    if let Some(proxy) = proxy
+        && matches!(
+            tools.table().resolved_dispatch(&routed, tool),
+            Dispatch::Proxy
+        )
+    {
+        let backend = tools
+            .proxy()
+            .ok_or(InProcessDispatchError::SeamUnavailable)?;
+        // Without a schema, pass only what the rule wrote. Ambient fields could be invalid
+        // for a tool registered solely by the worker.
+        if registered.is_none()
+            && let Some(rule_arguments) = proxy.rule_arguments
+        {
+            args = rule_arguments.clone();
+        }
+        return hook_compat::call(backend.client(), db, session, (&routed, tool), args, proxy)
+            .await;
+    }
+    let authority = EffectAuthority::hook_session(db, session)
+        .await
+        .ok_or(InProcessDispatchError::SeamUnavailable)?;
+    let (session_id, project_id) = (
+        session.session_id.to_string(),
+        session.project_id.to_string(),
+    );
+    let scope = AuthorizedScope::new(
+        authority,
+        Some(session_id.clone()),
+        Some(project_id.clone()),
+        Some(project_id.clone()),
+    );
+    let mut bound = BoundDispatch::mint(&scope, Outbound::NativeOnly);
+    let native_write = requires_memory_write_scope(&routed, tool)
+        && matches!(
+            tools.table().resolved_dispatch(&routed, tool),
+            Dispatch::Native(_)
+        );
+    if !native_write {
+        return dispatch(
+            Some(tools),
+            Some(db),
+            (server, tool),
+            args,
+            bound.authority(),
+        )
+        .await;
+    }
+    // The handler's own inject is then a no-op, so the classified call is the call it runs.
+    if let Some(registered) = registered {
+        super::argument_check::inject(
+            &mut args,
+            registered.input_schema(),
+            Some(&session_id),
+            Some(&project_id),
+        );
+    }
+    let call = CanonicalCall {
+        server: routed.clone(),
+        tool: tool.to_owned(),
+        arguments: args.clone(),
+    };
+    let run = match scope.authority().tool_caller() {
+        ToolCaller::Agent { agent_run_id, .. } => agent_run_id,
+        ToolCaller::Session { .. }
+        | ToolCaller::ApiKey { .. }
+        | ToolCaller::Browser { .. }
+        | ToolCaller::DaemonOwned { .. } => None,
+    };
+    let machine = session.machine_id.to_string();
+    let caller = VerifiedScopeCaller {
+        session_id: &session_id,
+        project_id: &project_id,
+        machine_id: &machine,
+        run_id: run.as_deref(),
+    };
+    let tool_scope =
+        match tokio::time::timeout_at(deadline, installed.memory_write_scope(&caller, &call)).await
+        {
+            Ok(Ok(tool_scope)) => tool_scope,
+            Ok(Err(PolicyError::Refused)) => return Err(InProcessDispatchError::Unauthorized),
+            Ok(Err(PolicyError::Unavailable)) | Err(_) => {
+                return Err(InProcessDispatchError::SeamUnavailable);
+            }
+        };
+    if tokio::time::Instant::now() >= deadline {
+        return Err(InProcessDispatchError::SeamUnavailable);
+    }
+    if !admits(tool_scope, &call) {
+        return Err(InProcessDispatchError::Unauthorized);
+    }
+    bound.authority = DispatchAuthority::new(Lease(
+        Arc::downgrade(&bound.receipt),
+        Some((call, tool_scope)),
+    ));
+    invoke_native(
+        &tools,
+        Some(db),
+        (&routed, tool),
+        args,
+        &bound.receipt,
+        bound.authority().clone(),
+    )
+    .await
+}
+
+/// Binds a pipeline step's memory write under its daemon-owned scope: the run fact its
+/// launcher carries, the step's session and project, and the policy pass's own deadline.
+///
+/// The scope is evaluated for the run session in the run's project, on this daemon's own
+/// machine, with no agent run, and admitted on the outcomes `bind_native_dispatch` admits.
+/// A scope without a run fact, a session or a deadline, or whose project is not the run's,
+/// is refused; an evaluation still unanswered at the deadline is unavailable. Generic
+/// nested dispatch never reaches this path.
+pub(crate) async fn bind_daemon_owned_step(
+    context: &CallContext,
+    call: &CanonicalCall,
+    policy: &dyn PreDispatch,
+) -> Result<BoundDispatch, PolicyError> {
+    let scope = context.authorized_scope.get().ok_or(PolicyError::Refused)?;
+    if context.effect_authority.as_ref() != Some(scope.authority()) {
+        return Err(PolicyError::Refused);
+    }
+    let ToolCaller::DaemonOwned { launcher } = scope.authority().tool_caller() else {
+        return Err(PolicyError::Refused);
+    };
+    let fact = launcher.run_fact().ok_or(PolicyError::Refused)?;
+    let session = scope
+        .session_id()
+        .filter(|session| !session.is_empty() && *session == context.session_id)
+        .ok_or(PolicyError::Refused)?;
+    let project = fact.project_id();
+    if context.project_id.as_deref() != Some(project)
+        || scope.project_id() != Some(project)
+        || scope.dispatch_project_id() != Some(project)
+    {
+        return Err(PolicyError::Refused);
+    }
+    let deadline = *context.policy_not_after.get().ok_or(PolicyError::Refused)?;
+    let machine = gobby_core::machine::read_local_machine_id().map_err(|_| PolicyError::Refused)?;
+    let mut bound = bind_daemon_owned(scope.clone()).map_err(|_| PolicyError::Refused)?;
+    let caller = VerifiedScopeCaller {
+        session_id: session,
+        project_id: project,
+        machine_id: &machine,
+        run_id: None,
+    };
+    let tool_scope =
+        tokio::time::timeout_at(deadline, policy.evaluate_tool_scope(context, &caller, call))
+            .await
+            .map_err(|_| PolicyError::Unavailable)??;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(PolicyError::Unavailable);
+    }
+    if admits(tool_scope, call) {
+        bound.authority = DispatchAuthority::new(Lease(
+            Arc::downgrade(&bound.receipt),
+            Some((call.clone(), tool_scope)),
+        ));
+        return Ok(bound);
+    }
+    Err(PolicyError::Refused)
 }
 
 /// The dispatcher over the daemon's `NativeTools` table, recording native calls in its
@@ -400,8 +623,12 @@ impl InProcessDispatch for NativeDispatch {
         args: Map<String, Value>,
         authority: &'a DispatchAuthority,
     ) -> BoxFut<'a, Result<Value, InProcessDispatchError>> {
+        let tools = self.slot.get();
+        if refuses_nested(tools.as_deref(), (server, tool)) {
+            return Box::pin(async { Err(InProcessDispatchError::Unauthorized) });
+        }
         Box::pin(dispatch(
-            self.slot.get(),
+            tools,
             self.metrics.as_deref(),
             (server, tool),
             args,
@@ -419,8 +646,28 @@ impl InProcessDispatch for NativeToolsSlot {
         args: Map<String, Value>,
         authority: &'a DispatchAuthority,
     ) -> BoxFut<'a, Result<Value, InProcessDispatchError>> {
-        Box::pin(dispatch(self.get(), None, (server, tool), args, authority))
+        let tools = self.get();
+        if refuses_nested(tools.as_deref(), (server, tool)) {
+            return Box::pin(async { Err(InProcessDispatchError::Unauthorized) });
+        }
+        Box::pin(dispatch(tools, None, (server, tool), args, authority))
     }
+}
+
+/// A nested call reaches a native tool only when the routed registration declares it
+/// read-only and nested-callable; an unregistered native entry is refused too. A proxied tool keeps its worker's
+/// own policy, and absent tools are left to `dispatch`, which answers `SeamUnavailable`.
+fn refuses_nested(tools: Option<&NativeTools>, (server, tool): (&str, &str)) -> bool {
+    tools.is_some_and(|tools| {
+        let server = super::resolve::routed(tools.table(), server, tool);
+        matches!(
+            tools.table().resolved_dispatch(&server, tool),
+            Dispatch::Native(_)
+        ) && !tools
+            .registry()
+            .tool(&server, tool)
+            .is_some_and(|registration| registration.read_only() && registration.nested_callable())
+    })
 }
 
 /// Dispatches `server`/`tool` on the backend the table selects, under the receipt
@@ -445,34 +692,46 @@ async fn dispatch(
     let Some(tools) = tools else {
         return Err(InProcessDispatchError::SeamUnavailable);
     };
-    match tools.table().dispatch(server, tool) {
+    let server = &super::resolve::routed(tools.table(), server, tool);
+    match tools.table().resolved_dispatch(server, tool) {
         // This path does not evaluate the nested call's own policy.
         Dispatch::Native(_) if requires_memory_write_scope(server, tool) => {
             Err(InProcessDispatchError::Unauthorized)
         }
         Dispatch::Native(_) => {
-            let context = ToolContext {
-                session_id: receipt.session_id.clone(),
-                project_id: receipt.dispatch_project_id.clone(),
-                principal: receipt.principal.clone(),
-                caller: Some(receipt.caller.clone()),
-                // A nested call keeps the underlying identity, but starts a new operation.
-                dispatch_authority: Some(if lease.1.is_some() {
-                    DispatchAuthority::new(Lease(lease.0.clone(), None))
-                } else {
-                    authority.clone()
-                }),
-                ..ToolContext::default()
+            // A nested call keeps the underlying identity, but starts a new operation.
+            let handler = if lease.1.is_some() {
+                DispatchAuthority::new(Lease(lease.0.clone(), None))
+            } else {
+                authority.clone()
             };
-            let arguments = Value::Object(args);
-            match intercept::invoke(tools.registry(), server, tool, context, arguments, metrics)
-                .await
-            {
-                Invoked::Dispatched(result) => Ok(result),
-                Invoked::Refused(refusal) => Err(InProcessDispatchError::ArgumentsRefused(refusal)),
-            }
+            invoke_native(&tools, metrics, (server, tool), args, &receipt, handler).await
         }
         Dispatch::Proxy => proxy(&tools, (server, tool), args, &receipt).await,
+    }
+}
+
+/// Runs the Native handler of `server`/`tool` as the receipt's caller, under `authority`.
+async fn invoke_native(
+    tools: &NativeTools,
+    metrics: Option<&Pool>,
+    (server, tool): (&str, &str),
+    args: Map<String, Value>,
+    receipt: &Receipt,
+    authority: DispatchAuthority,
+) -> Result<Value, InProcessDispatchError> {
+    let context = ToolContext {
+        session_id: receipt.session_id.clone(),
+        project_id: receipt.dispatch_project_id.clone(),
+        principal: receipt.principal.clone(),
+        caller: Some(receipt.caller.clone()),
+        dispatch_authority: Some(authority),
+        ..ToolContext::default()
+    };
+    let arguments = Value::Object(args);
+    match intercept::invoke(tools.registry(), server, tool, context, arguments, metrics).await {
+        Invoked::Dispatched(result) => Ok(result),
+        Invoked::Refused(refusal) => Err(InProcessDispatchError::ArgumentsRefused(refusal)),
     }
 }
 
@@ -506,6 +765,7 @@ async fn proxy(
             backend.client().call(&inbound, request).await
         }
         Outbound::DaemonOwned(owned) => backend.client().call_daemon_owned(owned, request).await,
+        Outbound::NativeOnly => return Err(InProcessDispatchError::SeamUnavailable),
     };
     let mut reply = reply.map_err(compat_error)?;
     tool_result(std::mem::take(&mut reply.reply))

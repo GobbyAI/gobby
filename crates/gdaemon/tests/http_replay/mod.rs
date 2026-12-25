@@ -17,7 +17,7 @@ mod adapters;
 mod admin_auth_binding;
 #[cfg(unix)]
 mod admin_lifecycle;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod ai_switch;
 #[cfg(test)]
 mod auth_bootstrap;
@@ -25,7 +25,7 @@ mod auth_bootstrap;
 mod auth_keys;
 #[cfg(test)]
 mod auth_login;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod auth_sign_in;
 #[cfg(test)]
 mod auth_status;
@@ -47,6 +47,7 @@ mod cli_native_tests;
 mod cli_observe;
 #[cfg(test)]
 mod cli_replay_tests;
+#[cfg(unix)]
 mod cli_sandbox;
 mod cli_send_policy;
 #[cfg(test)]
@@ -71,6 +72,8 @@ mod mcp_stdio;
 mod native_answer_tests;
 pub(crate) mod normalize;
 #[cfg(test)]
+mod path_owner_tests;
+#[cfg(test)]
 mod pilot_format_tests;
 mod platform_http;
 mod post_answer_wait;
@@ -93,7 +96,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub(crate) use backend::{AgentBearer, Backends, Door, Presents, start_door_task};
+#[cfg(unix)]
+pub(crate) use backend::AgentBearer;
+pub(crate) use backend::{Backends, Door, Presents, start_door_task};
 use backend::{Leg, WsHop, start_ws_hop};
 use body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use compare::{first_difference, normalized_document, recorded_document};
@@ -108,6 +113,7 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+#[cfg(unix)]
 use crate::common::gw2_harness::GmcpStdio;
 use crate::common::{TIMEOUT, frame, read_exact_into, start_front_door, ws_backend, ws_client};
 
@@ -137,6 +143,8 @@ pub enum DriverError {
     Waiver(String),
     Io(std::io::Error),
     Shape(String),
+    #[cfg(not(unix))]
+    UnsupportedSealedCli,
     /// The `gobby` entry point the CLI case `case` runs needs `path`, which does not exist.
     MissingCli {
         case: String,
@@ -154,6 +162,8 @@ impl std::fmt::Display for DriverError {
             Self::Waiver(detail) => write!(f, "waiver: {detail}"),
             Self::Io(error) => write!(f, "io: {error}"),
             Self::Shape(detail) => write!(f, "shape: {detail}"),
+            #[cfg(not(unix))]
+            Self::UnsupportedSealedCli => f.write_str("sealed live CLI replay requires Unix"),
             Self::MissingCli { case, path } => write!(
                 f,
                 "cli: {case} needs {}, which does not exist; {SYNC_HINT}",
@@ -173,6 +183,8 @@ impl std::fmt::Debug for DriverError {
             Self::Waiver(detail) => f.debug_tuple("Waiver").field(detail).finish(),
             Self::Io(error) => f.debug_tuple("Io").field(error).finish(),
             Self::Shape(detail) => f.debug_tuple("Shape").field(detail).finish(),
+            #[cfg(not(unix))]
+            Self::UnsupportedSealedCli => f.write_str("UnsupportedSealedCli"),
             Self::MissingCli { case, path } => f
                 .debug_struct("MissingCli")
                 .field("case", case)
@@ -208,6 +220,7 @@ pub struct Transports {
     pub http_backend: Option<std::net::SocketAddr>,
     /// Drive stdio MCP cases against the harness daemon. When unset, the standalone
     /// gmcp driver handles the two recorded `gobby:list_tools` cases.
+    #[cfg(unix)]
     pub gmcp: Option<GmcpStdio>,
 }
 
@@ -223,6 +236,7 @@ impl Transports {
             ws_after_reply: Vec::new(),
             ws_after_reply_delay: Duration::ZERO,
             http_backend: None,
+            #[cfg(unix)]
             gmcp: None,
         }
     }
@@ -263,11 +277,11 @@ pub async fn observe_on(
                 mcp_session::mcp_session_observe(case, home, window, backend, door).await
             }
             Some("stdio") => {
+                #[cfg(unix)]
                 if transports.gmcp.is_some() {
-                    observe_stdio(case, window, transports).await
-                } else {
-                    mcp_stdio::observe(case, window, backend).await
+                    return observe_stdio(case, window, transports).await;
                 }
+                mcp_stdio::observe(case, window, backend).await
             }
             _ => {
                 let request = mcp_request(case)?;
@@ -289,6 +303,7 @@ pub async fn observe_on(
 /// `transports.gmcp` against its harness daemon, answers the case's call, and that JSON-RPC
 /// reply is the observation. The caller selects the standalone stdio driver when this harness
 /// driver is absent.
+#[cfg(unix)]
 async fn observe_stdio(
     case: &Case,
     window: &Window,
@@ -472,7 +487,8 @@ async fn observe_request(
     let addr = if case.target == "backend" {
         target
     } else {
-        let backends = Backends::all_proxied(&case.family);
+        let path = request["path"].as_str().unwrap_or_default();
+        let backends = Backends::all_proxied(&case.family, door.path_owner(path));
         let (addr, task) = start_door_task(door, &backends, target, home).await;
         leg.0.push(task);
         addr

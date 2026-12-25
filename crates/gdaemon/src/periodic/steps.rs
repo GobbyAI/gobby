@@ -199,6 +199,16 @@ pub(crate) fn python_rule(group: &str, step: &str) -> (bool, &'static str) {
         .unwrap_or((false, "pass"))
 }
 
+/// Whether the native step `step` of `group`, in `error_scope`, still runs after a Python
+/// segment of the group ended with `skip_rest`: only when no Python step of the group shares
+/// its scope, neither the rule it keeps for `step` nor any rule the loop list gives the group.
+pub(crate) fn outlasts_python_skip(group: &str, step: &str, error_scope: &str) -> bool {
+    error_scope != python_rule(group, step).1
+        && !RULES
+            .iter()
+            .any(|&(name, _, _, scope)| name == group && scope == error_scope)
+}
+
 /// The lease's group table: the native test-schema sweep, then every op group.
 pub fn groups() -> Vec<GroupSpec> {
     std::iter::once(sweep_group())

@@ -147,10 +147,16 @@ def create_communications_router(server: HTTPServer) -> APIRouter:
         if not _ATTACHMENT_FILENAME.fullmatch(request.filename):
             raise HTTPException(status_code=400, detail="filename must be a bare .txt or .log name")
         data = request.content.encode("utf-8")
-        if len(data) > MAX_LOG_ATTACHMENT_BYTES:
+        config = server.config
+        cap = (
+            config.communications.attachment_max_bytes
+            if config is not None
+            else MAX_LOG_ATTACHMENT_BYTES
+        )
+        if len(data) > cap:
             raise HTTPException(
                 status_code=413,
-                detail=f"content exceeds {MAX_LOG_ATTACHMENT_BYTES} bytes",
+                detail=f"content exceeds {cap} bytes",
             )
 
         with tempfile.TemporaryDirectory(prefix="gobby-comms-") as tmp:

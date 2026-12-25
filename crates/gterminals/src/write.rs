@@ -222,6 +222,16 @@ pub trait Runtime: Send + Sync {
         step: &'a Step,
     ) -> BoxFuture<'a, Result<Delivery, WriteFailure>>;
 
+    /// A guarded composer write can require a receipt joined to the host event stream.
+    fn write_with_composer<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        _composer: Option<Arc<tokio::sync::Mutex<crate::composer_ledger::ComposerLedger>>>,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        self.write(terminal, step)
+    }
+
     /// The native host's atomic multi-terminal write, when this runtime has one.
     fn batch(&self) -> Option<&dyn BatchRuntime> {
         None
@@ -353,6 +363,11 @@ impl Coordinator {
             runtimes,
             node: None,
         }
+    }
+
+    /// The lease registry this coordinator was built with.
+    pub fn leases(&self) -> &Arc<Registry> {
+        &self.leases
     }
 
     /// Configure the local machine identity and the runtime for node destinations.

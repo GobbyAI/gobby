@@ -9,9 +9,13 @@ use crate::models::{CallRelation, ImportRelation, InheritanceRelation, Symbol};
 use gobby_core::falkor::GraphClient;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
+use std::time::Instant;
 
 use super::connection::with_required_core_graph;
-use crate::graph::report::hotspot_snapshot::{invalidate_after_write, invalidate_snapshots};
+use crate::graph::report::hotspot_snapshot::{
+    invalidate_after_write, invalidate_snapshots, invalidate_snapshots_query,
+};
+use crate::graph::typed_query::cypher_string_literal;
 
 mod bulk;
 mod deletion;
@@ -489,14 +493,51 @@ pub(crate) fn cleanup_deleted_files(
     })
 }
 
-/// Clear the project's namespace in bounded batches, `gate` re-asserted before each batch. It
-/// takes no deadline: a partial clear must never read as a finished one.
-pub(crate) fn clear_project(ctx: &Context, gate: &mut impl BatchGate) -> anyhow::Result<()> {
+/// Clear the project's namespace, re-asserting the gate before each batch.
+pub(crate) fn clear_project(
+    ctx: &Context,
+    gate: &mut impl BatchGate,
+    deadline: Option<Instant>,
+) -> anyhow::Result<BatchOutcome> {
+    if let Some(deadline) = deadline {
+        let mut bounded = || -> anyhow::Result<BatchOutcome> {
+            let config = ctx
+                .falkordb
+                .as_ref()
+                .ok_or(super::GraphReadError::NotConfigured)?;
+            let budget = bulk::orphan_graph_budget(deadline)?;
+            let mut client = GraphClient::from_config_with_timeouts(
+                &config.connection_config(),
+                &config.graph_name,
+                budget,
+                budget,
+            )?;
+            // Invalidate before a partial delete can leave a previously cached snapshot stale.
+            gate.ensure(Some(deadline))?;
+            let (query, params) = invalidate_snapshots_query(&ctx.project_id);
+            let params = params
+                .into_iter()
+                .map(|(key, value)| (key, cypher_string_literal(&value)))
+                .collect();
+            client.query_with_budget(&query, Some(params), bulk::orphan_graph_budget(deadline)?)?;
+            CodeGraph::new(&ctx.project_id, &mut client).clear_orphan_in_batches(gate, deadline)
+        };
+        return match bounded() {
+            Err(error)
+                if error.is::<bulk::OrphanGraphDeadline>()
+                    || gobby_core::falkor::suspension::SnapshotWaitDeferred::is_in(&error)
+                    || Instant::now() >= deadline =>
+            {
+                Ok(BatchOutcome::Deferred(0))
+            }
+            result => result,
+        };
+    }
     with_required_core_graph(ctx, |client| {
         let result = CodeGraph::new(&ctx.project_id, client)
             .clear_project_in_batches(gate, None)
             .and_then(BatchOutcome::require_done)
-            .map(drop);
+            .map(BatchOutcome::Done);
         invalidate_after_write(&ctx.project_id, result, |project| {
             invalidate_snapshots(client, project)
         })

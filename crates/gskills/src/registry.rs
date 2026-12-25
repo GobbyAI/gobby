@@ -1,5 +1,6 @@
 //! Skill registry operations: one transaction each, events only after commit.
 
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
@@ -48,7 +49,7 @@ pub async fn purge_soft_deleted_before(
 
 /// The dormant registry surface used by the storage contract tests.
 pub struct Registry {
-    pool: Pool,
+    pool: Arc<Pool>,
     publish: Box<dyn Fn(RegistryEvent) + Send + Sync>,
 }
 
@@ -103,6 +104,14 @@ fn missing(id: Uuid) -> Failure {
 
 impl Registry {
     pub fn new(pool: Pool, publish: impl Fn(RegistryEvent) + Send + Sync + 'static) -> Self {
+        Self::with_shared_pool(Arc::new(pool), publish)
+    }
+
+    /// Use a pool shared by the registry's host without opening another connection pool.
+    pub fn with_shared_pool(
+        pool: Arc<Pool>,
+        publish: impl Fn(RegistryEvent) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             pool,
             publish: Box::new(publish),
@@ -259,6 +268,34 @@ pub async fn visible_skill_metadata(
             })
         })
         .collect()
+}
+
+/// The body of the live installed skill that bundled sync wrote from `source_path`.
+pub async fn installed_bundled_body(
+    pool: &Pool,
+    source_path: &str,
+) -> Result<Option<String>, DomainError> {
+    let body = pool
+        .transaction(None, async |tx| -> Result<_, Failure> {
+            Ok(repo::installed_bundled_body(tx, source_path).await?)
+        })
+        .await?;
+    Ok(body)
+}
+
+/// The content of `file` in the live installed skill that bundled sync wrote from
+/// `source_path`. More than one such skill is ambiguous and an error.
+pub async fn installed_bundled_file(
+    pool: &Pool,
+    source_path: &str,
+    file: &str,
+) -> Result<Option<String>, DomainError> {
+    let content = pool
+        .read_snapshot(async |tx| -> Result<_, Failure> {
+            Ok(repo::installed_bundled_file(tx, source_path, file).await?)
+        })
+        .await?;
+    Ok(content)
 }
 
 /// Resolve presence into column changes. Python stores an empty `allowed_tools` list or

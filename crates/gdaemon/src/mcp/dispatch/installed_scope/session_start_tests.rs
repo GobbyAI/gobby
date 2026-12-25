@@ -62,6 +62,7 @@ pub(super) async fn activate_spawned_session(
                 session_id,
                 Some(project_id),
                 Some(EpochScope::Local),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
             )
             .await
             .map_err(|error| anyhow::anyhow!("admitted SessionStart failed: {error:?}"))

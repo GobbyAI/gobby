@@ -1,14 +1,19 @@
 use gobby_agents::{
     clear_identity::{OperatorIdentityResetScope, reset_operator_identity},
     runs::completion::CompletionDelivery,
+    session_end_decision::{SessionEndAction, SessionEndDecision},
     spawned_clear::{ClearedSession, schedule_spawned_clear},
+    termination::{EndedRunAction, SandboxViolations},
 };
+use std::time::Duration;
+
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::{
     handlers::session_end::SessionEndStatus, seams::HandlerError,
     sessions::managed::AdmittedSessionEndRun,
 };
 use gobby_sessions::{end_status::EndDisposition, mutate::StatusSink, processor::Processor};
+use uuid::Uuid;
 
 use super::provider_recovery::{WakeBinding, still_admitted};
 use crate::{
@@ -41,7 +46,21 @@ pub trait EndServices: Sync {
         &'a self,
         owner: WakeBinding<'a>,
     ) -> BoxFut<'a, Result<Option<EndRun<'a>>, HandlerError>>;
-    fn termination(&self, attested_turns: Option<u32>) -> SessionEndTermination<'_>;
+    /// How the admitted run settles. An error ends no run.
+    fn decision<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+        run_id: Uuid,
+        attested_turns: Option<u32>,
+    ) -> BoxFut<'a, Result<EndDecision, HandlerError>>;
+}
+
+/// The decided settlement of one admitted run, with the facts read before the run is locked.
+pub struct EndDecision {
+    pub decision: SessionEndDecision,
+    pub sandbox_violations: Option<SandboxViolations>,
+    /// Terminals another owner still holds. An uncertain answer is an error, never a guess.
+    pub held_terminals: Vec<Uuid>,
 }
 
 pub struct EndRun<'a> {
@@ -55,7 +74,8 @@ pub struct NativeEnd<'a, L> {
     pub status: &'a StatusSink,
     pub processor: &'a Processor,
     pub services: &'a dyn EndServices,
-    pub receipts: &'a ShellReceiptOwner<L>,
+    /// Unbound, a graceful end settles nothing.
+    pub receipts: Option<&'a ShellReceiptOwner<L>>,
     pub binding: Option<(WakeBinding<'a>, SessionEndBinding)>,
 }
 
@@ -89,8 +109,7 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
             };
             let session_id = owner.session;
             match step {
-                SessionEndStep::MarkRecentlyHandled => {
-                    self.services.apply(owner, step).await?;
+                SessionEndStep::UnregisterProcessor => {
                     unregister_session_end_processor(self.processor, session_id);
                 }
                 SessionEndStep::CancelSpawnedClear => {
@@ -122,10 +141,12 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
                     .map_err(|_| unavailable())?;
                 }
                 SessionEndStep::SettleGracefulOwner => {
-                    self.receipts
-                        .settle_graceful_owner(&session_id)
-                        .await
-                        .map_err(|_| unavailable())?;
+                    if let Some(receipts) = self.receipts {
+                        receipts
+                            .settle_graceful_owner(&session_id)
+                            .await
+                            .map_err(|_| unavailable())?;
+                    }
                 }
                 SessionEndStep::CompleteAdmittedRun { attested_turns } => {
                     let run = self
@@ -134,12 +155,32 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
                         .await?
                         .filter(|run| run.admission.session_id() == session_id)
                         .ok_or_else(unavailable)?;
+                    flush_before_decision(self.processor, session_id).await;
+                    let EndDecision {
+                        decision,
+                        sandbox_violations,
+                        held_terminals,
+                    } = self
+                        .services
+                        .decision(owner, run.admission.run_id(), attested_turns)
+                        .await?;
+                    let action = match &decision.action {
+                        SessionEndAction::Complete => EndedRunAction::Complete,
+                        SessionEndAction::Fail { reason } => EndedRunAction::Fail { reason },
+                    };
                     terminate_admitted_session_end(
                         self.pool,
                         run.delivery,
                         self.status.clone(),
                         run.admission,
-                        self.services.termination(attested_turns),
+                        SessionEndTermination {
+                            action,
+                            result: Some(&decision.result),
+                            tool_calls_count: decision.tool_calls_count,
+                            turns_used: decision.turns_used,
+                            sandbox_violations,
+                            held_terminals: &held_terminals,
+                        },
                         run.releases,
                     )
                     .await
@@ -191,6 +232,19 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
         })
     }
 }
+
+/// The decision reads the transcript's counts, so the unread tail is processed first. As in
+/// Python, a refused, failed or slow flush is only logged and the decision goes on.
+async fn flush_before_decision(processor: &Processor, session_id: Uuid) {
+    match tokio::time::timeout(FLUSH_BOUND, processor.flush(session_id)).await {
+        Ok(Ok(result)) if result.flushed => {}
+        Ok(Ok(_)) => tracing::warn!(%session_id, "SessionEnd flush was refused"),
+        Ok(Err(_)) => tracing::warn!(%session_id, "SessionEnd flush failed"),
+        Err(_) => tracing::warn!(%session_id, "SessionEnd flush timed out"),
+    }
+}
+
+const FLUSH_BOUND: Duration = Duration::from_secs(5);
 
 fn unavailable() -> HandlerError {
     HandlerError::SeamUnavailable {

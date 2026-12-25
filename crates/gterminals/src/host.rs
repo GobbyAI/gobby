@@ -1,31 +1,51 @@
 //! Authenticated, single-owner lifecycle for the persistent gterm host.
+#[cfg(unix)]
 mod connect;
 mod epochs;
+#[cfg(unix)]
+pub mod launchd;
+#[cfg(unix)]
 mod process;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(unix)]
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
+#[cfg(unix)]
 use tokio::task::JoinHandle;
+#[cfg(unix)]
 use tokio::time::timeout;
 
+#[cfg(unix)]
 use crate::control::{ControlClient, ControlError};
+#[cfg(unix)]
+pub(crate) use connect::dial_control;
+#[cfg(unix)]
 pub use connect::open_control;
-pub(crate) use connect::{CONNECT_RETRY, dial_control};
 
+#[cfg(unix)]
 mod recovery;
+#[cfg(unix)]
 use connect::{adopt_or_spawn, connect, handshake, read_pid, verify_pid};
+#[cfg(unix)]
 use process::{process_is_host, process_start_fingerprint};
 
 pub const READY_DEADLINE: Duration = Duration::from_millis(2500);
+/// The pause between tries at a host that is not ready yet.
+pub(crate) const CONNECT_RETRY: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone)]
 pub struct HostOptions {
@@ -37,6 +57,9 @@ pub struct HostOptions {
     pub retry_ceiling: Duration,
     pub shutdown_grace: Duration,
     pub spawn_args: Vec<String>,
+    /// `Some` starts the host as a launchd job (macOS); `None` is the plain spawn.
+    #[cfg(unix)]
+    pub launchctl: Option<Arc<dyn launchd::Launchctl>>,
 }
 
 impl HostOptions {
@@ -130,6 +153,8 @@ impl HostOptions {
             retry_ceiling: seconds("terminal_host.restart_backoff_ceiling_seconds", 30.0, false)?,
             shutdown_grace: seconds("terminal_host.shutdown_grace_seconds", 10.0, true)?,
             spawn_args,
+            #[cfg(unix)]
+            launchctl: launchd::launchctl_from_config(values.get("terminal_host.launchd_job"))?,
         }))
     }
 }
@@ -145,6 +170,8 @@ impl Default for HostOptions {
             retry_ceiling: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(10),
             spawn_args: Vec::new(),
+            #[cfg(unix)]
+            launchctl: None,
         }
     }
 }
@@ -279,6 +306,19 @@ pub struct HostInfo {
     pub start_fingerprint: Option<u64>,
 }
 
+/// The live start fingerprint of `pid`, as [`HostInfo::start_fingerprint`] records it. `None`
+/// when no such process exists or its start cannot be read, which proves nothing.
+#[cfg(unix)]
+pub fn host_start_fingerprint(pid: u32) -> Option<u64> {
+    process_start_fingerprint(pid).ok().flatten()
+}
+
+/// No process start identity is available through the unsupported host transport.
+#[cfg(not(unix))]
+pub fn host_start_fingerprint(_pid: u32) -> Option<u64> {
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostStatus {
     Starting,
@@ -311,15 +351,21 @@ pub enum HostFailure {
     Authority(String),
     #[error("host_manager_stopped")]
     Stopped,
+    #[error("unsupported_platform")]
+    UnsupportedPlatform,
 }
 
 struct Inner {
     options: HostOptions,
     authority: Arc<dyn EpochAuthority>,
     status: watch::Sender<HostStatus>,
+    #[cfg(unix)]
     stopped: AtomicBool,
+    #[cfg(unix)]
     retry_armed: AtomicBool,
+    #[cfg(unix)]
     task: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(unix)]
     last_host: Mutex<Option<HostInfo>>,
 }
 
@@ -329,20 +375,29 @@ pub struct HostSupervisor {
 
 impl HostSupervisor {
     pub fn new(options: HostOptions, authority: Arc<dyn EpochAuthority>) -> Self {
-        let (status, _) = watch::channel(HostStatus::Starting);
+        #[cfg(unix)]
+        let initial_status = HostStatus::Starting;
+        #[cfg(not(unix))]
+        let initial_status = HostStatus::Unavailable(HostFailure::UnsupportedPlatform);
+        let (status, _) = watch::channel(initial_status);
         Self {
             inner: Arc::new(Inner {
                 options,
                 authority,
                 status,
+                #[cfg(unix)]
                 stopped: AtomicBool::new(false),
+                #[cfg(unix)]
                 retry_armed: AtomicBool::new(false),
+                #[cfg(unix)]
                 task: Mutex::new(None),
+                #[cfg(unix)]
                 last_host: Mutex::new(None),
             }),
         }
     }
 
+    #[cfg(unix)]
     pub async fn start(&self) -> Result<HostInfo, HostFailure> {
         let mut status = self.subscribe();
         {
@@ -380,6 +435,7 @@ impl HostSupervisor {
         .unwrap_or(Err(HostFailure::HostStartTimeout))
     }
 
+    #[cfg(unix)]
     pub fn retry_armed(&self) -> bool {
         self.inner.retry_armed.load(Ordering::Acquire)
     }
@@ -394,6 +450,7 @@ impl HostSupervisor {
         self.inner.authority.epoch_snapshot(machine).await
     }
 
+    #[cfg(unix)]
     pub async fn stop(&self) {
         let task = {
             let mut task = self
@@ -414,6 +471,7 @@ impl HostSupervisor {
     }
 
     /// Only the runner's explicit terminal-drain intent calls this boundary.
+    #[cfg(unix)]
     pub async fn drain(&self) -> Result<(), HostFailure> {
         // Disarm retries and close the owner before opening the drain connection.
         self.stop().await;
@@ -424,16 +482,24 @@ impl HostSupervisor {
             .shutdown_grace
             .saturating_mul(3)
             .saturating_add(Duration::from_secs(4));
-        timeout(budget, async {
+        let drained = timeout(budget, async {
             if let Some(pid) = self.drain_host().await? {
                 epochs::record_confirmed_exit(&self.inner, pid).await?;
             }
             Ok(())
         })
         .await
-        .map_err(|_| HostFailure::PostAdoptionIo("drain deadline exceeded".into()))?
+        .map_err(|_| HostFailure::PostAdoptionIo("drain deadline exceeded".into()))?;
+        if drained.is_ok()
+            && let Some(launchctl) = &self.inner.options.launchctl
+        {
+            // launchd keeps a finished job's record; a running one is never touched.
+            launchd::bootout_after_drain(launchctl.as_ref(), &self.inner.options.socket_dir);
+        }
+        drained
     }
 
+    #[cfg(unix)]
     async fn drain_host(&self) -> Result<Option<u32>, HostFailure> {
         let handshake = timeout(READY_DEADLINE, async {
             let Some(stream) = connect(&self.inner.options).await? else {
@@ -520,6 +586,24 @@ impl HostSupervisor {
     }
 }
 
+#[cfg(not(unix))]
+impl HostSupervisor {
+    pub async fn start(&self) -> Result<HostInfo, HostFailure> {
+        Err(HostFailure::UnsupportedPlatform)
+    }
+
+    pub fn retry_armed(&self) -> bool {
+        false
+    }
+
+    pub async fn stop(&self) {}
+
+    pub async fn drain(&self) -> Result<(), HostFailure> {
+        Err(HostFailure::UnsupportedPlatform)
+    }
+}
+
+#[cfg(unix)]
 async fn await_host_exit(
     pid: u32,
     socket_dir: &Path,
@@ -543,6 +627,7 @@ async fn await_host_exit(
     }
 }
 
+#[cfg(unix)]
 impl Drop for HostSupervisor {
     fn drop(&mut self) {
         let mut task = self
@@ -559,10 +644,11 @@ impl Drop for HostSupervisor {
     }
 }
 
+#[cfg(unix)]
 async fn supervise(inner: Arc<Inner>) {
     let mut client = None;
     let mut adopted = true;
-    let mut child: Option<Child> = None;
+    let mut child: Option<SpawnedHost> = None;
     let mut known: Option<epochs::ObservedHost> = None;
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -640,8 +726,10 @@ async fn supervise(inner: Arc<Inner>) {
     }
 }
 
+#[cfg(unix)]
 type Adoption = (Option<ControlClient<UnixStream>>, HostInfo);
 
+#[cfg(unix)]
 async fn health(
     client: &mut ControlClient<UnixStream>,
     options: &HostOptions,
@@ -668,6 +756,7 @@ async fn health(
     ))
 }
 
+#[cfg(unix)]
 fn check_socket_paths(socket_dir: &std::path::Path) -> Result<(), HostFailure> {
     // Supported Unix pathname sockets reserve a byte for the terminating NUL.
     let limit = if cfg!(any(target_os = "linux", target_os = "android")) {
@@ -689,7 +778,8 @@ fn check_socket_paths(socket_dir: &std::path::Path) -> Result<(), HostFailure> {
     Ok(())
 }
 
-async fn spawn(inner: &Inner) -> Result<Child, HostFailure> {
+#[cfg(unix)]
+async fn spawn(inner: &Inner) -> Result<SpawnedHost, HostFailure> {
     let options = &inner.options;
     if !tokio::fs::try_exists(&options.binary_path)
         .await
@@ -730,7 +820,17 @@ async fn spawn(inner: &Inner) -> Result<Child, HostFailure> {
     if inner.stopped.load(Ordering::Acquire) {
         return Err(HostFailure::Stopped);
     }
-    command.spawn().map_err(|error| {
+    if let Some(launchctl) = &options.launchctl {
+        // launchctl answers locally and is bounded by LAUNCHCTL_TIMEOUT, so it
+        // runs under the same guard as the plain spawn.
+        if let Some(label) = launchd::spawn_job(options, launchctl.as_ref())? {
+            return Ok(SpawnedHost::Job {
+                label,
+                launchctl: Arc::clone(launchctl),
+            });
+        }
+    }
+    command.spawn().map(SpawnedHost::Process).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             HostFailure::GtermMissing
         } else {
@@ -739,13 +839,74 @@ async fn spawn(inner: &Inner) -> Result<Child, HostFailure> {
     })
 }
 
+/// A host this lifecycle started: a plain child, or a launchd job whose
+/// parent is launchd. A job's host writes its own pidfile, so it has no pid here.
+#[cfg(unix)]
+pub(super) enum SpawnedHost {
+    Process(Child),
+    Job {
+        label: String,
+        launchctl: Arc<dyn launchd::Launchctl>,
+    },
+}
+
+/// What exit observation needs from an owned host.
+#[cfg(unix)]
+pub(super) trait OwnedHost {
+    /// The pid the handshake must match, when this process knows it.
+    fn pid(&self) -> Option<u32>;
+    /// Whether the host is still this lifecycle's to wait on.
+    fn is_owned(&self) -> bool;
+    fn try_exited(&mut self) -> Result<bool, HostFailure>;
+}
+
+#[cfg(unix)]
+impl OwnedHost for Child {
+    fn pid(&self) -> Option<u32> {
+        self.id()
+    }
+
+    fn is_owned(&self) -> bool {
+        self.id().is_some()
+    }
+
+    fn try_exited(&mut self) -> Result<bool, HostFailure> {
+        Ok(self.try_wait().map_err(pre_io)?.is_some())
+    }
+}
+
+#[cfg(unix)]
+impl OwnedHost for SpawnedHost {
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Process(child) => child.id(),
+            Self::Job { .. } => None,
+        }
+    }
+
+    fn is_owned(&self) -> bool {
+        match self {
+            Self::Process(child) => child.is_owned(),
+            Self::Job { .. } => true,
+        }
+    }
+
+    fn try_exited(&mut self) -> Result<bool, HostFailure> {
+        match self {
+            Self::Process(child) => child.try_exited(),
+            // An unreadable launchd record keeps the job counted as running.
+            Self::Job { label, launchctl } => Ok(launchd::job_state(launchctl.as_ref(), label)
+                .is_ok_and(|state| state.pid.is_none())),
+        }
+    }
+}
+
+#[cfg(unix)]
 fn host_command(options: &HostOptions, log: std::fs::File, stderr: std::fs::File) -> Command {
-    let mut command = Command::new(&options.binary_path);
+    let argv = launchd::host_argv(options);
+    let mut command = Command::new(&argv[0]);
     command
-        .arg("host")
-        .arg("--socket-dir")
-        .arg(&options.socket_dir)
-        .args(&options.spawn_args)
+        .args(&argv[1..])
         .env_remove("GOBBY_PANE_ID")
         .env_remove("GOBBY_PANE_REF")
         .env(
@@ -764,17 +925,30 @@ fn host_command(options: &HostOptions, log: std::fs::File, stderr: std::fs::File
     command
 }
 
+#[cfg(unix)]
 fn pre_io(error: std::io::Error) -> HostFailure {
     HostFailure::PreAdoptionIo(error.to_string())
 }
 
+#[cfg(unix)]
 fn post_adoption_failure(error: HostFailure) -> HostFailure {
     match error {
         HostFailure::PreAdoptionIo(message) => HostFailure::PostAdoptionIo(message),
-        error => error,
+        unchanged @ (HostFailure::EpochRefused
+        | HostFailure::TokenMismatch
+        | HostFailure::PidMismatch
+        | HostFailure::ProtocolMismatch
+        | HostFailure::Authentication
+        | HostFailure::PostAdoptionIo(_)
+        | HostFailure::GtermMissing
+        | HostFailure::HostStartTimeout
+        | HostFailure::Authority(_)
+        | HostFailure::Stopped
+        | HostFailure::UnsupportedPlatform) => unchanged,
     }
 }
 
+#[cfg(unix)]
 fn control_failure(error: ControlError, adopted: bool) -> HostFailure {
     match error {
         ControlError::Host { error, .. } if error == "invalid_token" => HostFailure::TokenMismatch,
@@ -791,6 +965,6 @@ fn control_failure(error: ControlError, adopted: bool) -> HostFailure {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "host/tests.rs"]
 mod tests;

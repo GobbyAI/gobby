@@ -1176,9 +1176,9 @@ mod leg_free {
         const LEFT: Duration = Duration::from_millis(500);
         let native = unbound();
         let (mut client, socket, work, mut seen) = holding(&native).await;
-        let home = tempfile::tempdir().expect("home");
+        let home = gobby_test_support::signed_bash::launch_dir().expect("home");
         let binary = host_binary(home.path()).expect("host binary");
-        let (mut host, family) =
+        let (mut host, _stdin, family) =
             running_host(home.path(), &binary, Duration::from_millis(100)).expect("host");
         let (task, _abort) = hanging_retention();
         let start = Instant::now();

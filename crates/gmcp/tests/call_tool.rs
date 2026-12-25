@@ -155,6 +155,11 @@ fn ordinary_call_completes_during_wait() -> Result<()> {
                 respond(&mut stream, json!({"status": "healthy"}))?;
                 continue;
             }
+            // gmcp's one runtime config read is its own lookup, not one of the counted calls.
+            if path == "/api/runtime/config" {
+                respond(&mut stream, json!({"config_revision": 1, "settings": {}}))?;
+                continue;
+            }
             remaining -= 1;
             requests.send((path.clone(), headers, body))?;
             if path == "/api/mcp/tools/call" {

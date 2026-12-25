@@ -21,7 +21,22 @@ pub mod family_invalidate;
 pub mod family_lifecycle;
 pub mod family_search;
 pub mod graph_views;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Dormant until the community label job is activated"
+    )
+)]
+pub(crate) mod job_labels;
+pub mod job_maintenance;
 pub mod job_prune;
+pub mod job_reconcile;
+pub mod job_summaries;
+pub mod job_sync;
+pub mod job_trigger;
+
+pub use crate::bm25_health::repair::{DEFAULT_LOCK_POLL, REPAIR_LOCK_NAME, RepairOptions, repair};
 
 /// The verified principal a hub read runs as.
 #[derive(Debug, Clone)]

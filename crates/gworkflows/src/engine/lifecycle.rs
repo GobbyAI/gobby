@@ -15,10 +15,11 @@ mod current_step;
 mod dirty_facts;
 mod ledger_reconcile;
 mod recovery;
+mod repeat_reason;
 mod response;
 mod review_facts;
 mod rewrite;
-mod state;
+pub(in crate::engine) mod state;
 mod stop_accounting;
 mod stop_analysis;
 mod stop_refusal;
@@ -145,6 +146,7 @@ pub trait ActiveStepRead: Send + Sync {
 pub struct StepCompletion {
     pub changes: Map<String, Value>,
     pub notice: Option<String>,
+    pub processed: bool,
 }
 
 /// Agent then step tool enforcement on the current input (core.py:541-602, :746-781).
@@ -364,7 +366,7 @@ impl NativeLifecycle {
                     name if name.is_empty() => "-".to_owned(),
                     name => name,
                 };
-                let (response, result) = response::assemble(
+                let (mut response, result) = response::assemble(
                     HookResponse::default(),
                     Outcome::ZeroMatch,
                     Assembly {
@@ -376,6 +378,7 @@ impl NativeLifecycle {
                         mcp_calls,
                     },
                 );
+                repeat_reason::finalize(&mut state, None, true, &mut response);
                 return Ok(outcome(response, state, result));
             }
         }
@@ -400,7 +403,7 @@ impl NativeLifecycle {
             }
         }
 
-        let step_notice = current_step::complete(
+        let (step_notice, step_processed) = current_step::complete(
             self.active_step.as_deref(),
             &context,
             &data,
@@ -425,18 +428,21 @@ impl NativeLifecycle {
         let anchored = dirty_facts::anchored(&context, pass);
         dirty_facts::write(&context, anchored, &data, &state.vars, target, &mut facts);
         stop_analysis::supply(&context, pass, &data, &mut state, &mut facts).await;
-        let stop_wait = match (pass.stop_analysis_host(), context.session_id) {
+        let looked_up = match (pass.stop_analysis_host(), context.session_id) {
             (Some(host), Some(session_id)) => Some(
                 stop_wait_facts(host.reads, turn_end, &session_id.to_string(), &state.vars).await,
             ),
-            (Some(_), None) if !turn_end => Some(StopWaitFacts::default()),
             _ => None,
         };
-        if let Some(stop_wait) = &stop_wait {
+        // core.py:351-354 and :396-399: Python binds the four wait defaults on every pass, and
+        // only a turn end with a session looks them up. A bound turn end without the host
+        // stays unknown, so a blocking rule that reads them fails closed.
+        let defaults = (!turn_end || context.session_id.is_none()).then(StopWaitFacts::default);
+        if let Some(stop_wait) = looked_up.as_ref().or(defaults.as_ref()) {
             stop_wait.write_facts(&mut facts);
         }
         unclaimed_work::write_facts(unclaimed, &mut facts);
-        if turn_end && let Some(stop_wait) = &stop_wait {
+        if turn_end && let Some(stop_wait) = &looked_up {
             stop_accounting::charge(&mut state, stop_wait.has_durable_stop_wait);
         }
         let first = pass
@@ -474,15 +480,18 @@ impl NativeLifecycle {
             {
                 Recheck::Unchanged => {}
                 Recheck::ProxyBlocked(mut denial) => {
+                    drop_shown_items(pass);
                     // No gate made the block, so its row takes the proxy stage's name.
                     pass.refused(PROXY_STAGE, &data, &state.vars);
                     let reason = proxy_reason(denial.reason.as_deref());
                     recovery::remember_block(&mut state, &data, Some(PROXY_STAGE), &reason, &[]);
                     denial.reason = Some(reason);
                     response::scrub_block(&mut denial);
+                    repeat_reason::finalize(&mut state, Some(PROXY_STAGE), true, &mut denial);
                     return Ok(outcome(*denial, state, Outcome::Block));
                 }
                 Recheck::EnforcementBlocked(denial) => {
+                    drop_shown_items(pass);
                     return Ok(refuse(denial, pass, &data, state, armed));
                 }
                 Recheck::Replayed(replayed) => {
@@ -509,7 +518,16 @@ impl NativeLifecycle {
                             .insert(name.clone(), Value::Bool(true));
                     }
                 }
-                response.add_context(injected(port, &late.call, &late.result), false);
+                match injected(port, &late.call, &late.result).await {
+                    Ok(part) => response.add_context(part, false),
+                    // S6: logged without the result; nothing injected.
+                    Err(error) => tracing::warn!(
+                        "Late mcp_call result {}/{} (rule {}) was not injected: {error}",
+                        late.call.server,
+                        late.call.tool,
+                        late.call.rule_name
+                    ),
+                }
             }
         }
 
@@ -547,6 +565,9 @@ impl NativeLifecycle {
             let reason = response.reason.as_deref().unwrap_or_default();
             recovery::remember_block(&mut state, &data, None, reason, &gates);
         }
+        // evaluation.py:396-412 on every block exit, after the recovery state keeps the full
+        // reason.
+        repeat_reason::finalize(&mut state, None, before_tool, &mut response);
         if let (Some(reader), Some(session_id)) = (&self.active_step, context.session_id)
             && current_step::can_deliver_notice(&context)
         {
@@ -554,7 +575,10 @@ impl NativeLifecycle {
         } else if let Some(notice) = step_notice {
             response.add_context([("step_transition".into(), notice)], true);
         }
-        Ok(outcome(response, state, result))
+        let mut outcome = outcome(response, state, result);
+        outcome.staged_effects.direct_step_processed =
+            step_processed && current_step::direct_after_tool(event);
+        Ok(outcome)
     }
 }
 
@@ -564,7 +588,23 @@ impl DriverLifecycle for NativeLifecycle {
         context: LifecycleContext<'a>,
         pass: &'a mut dyn PassRunner,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        Box::pin(self.evaluate(context, pass))
+        Box::pin(async move {
+            let session = context.session_id;
+            let mut outcome = self.evaluate(context, pass).await?;
+            // The shown-item record joins the receipt once, before the driver persists (S1). It
+            // belongs to the session the rules ran for; any other is refused, never written (C3).
+            if let Some(port) = pass.inline_mcp() {
+                let staged = port.take_staged();
+                if let Some(bound) = &staged.session_id {
+                    let ran_for = session.map(|session| Value::String(session.to_string()));
+                    if ran_for.as_ref() != Some(bound) {
+                        return Err(DriverError::SessionBindingRefused);
+                    }
+                    outcome.staged_effects = outcome.staged_effects.merge(&staged);
+                }
+            }
+            Ok(outcome)
+        })
     }
 
     fn enforces_tools(&self) -> bool {
@@ -628,7 +668,18 @@ fn refuse(
         &denial.reason,
         &[],
     );
-    outcome(denial.into_response(), state, Outcome::Block)
+    let rule_name = denial.rule_name;
+    let mut response = denial.into_response();
+    repeat_reason::finalize(&mut state, Some(rule_name), true, &mut response);
+    outcome(response, state, Outcome::Block)
+}
+
+/// A block that answers without the first pass's context drops the record of what that context
+/// showed, so the items show again on the next hook (S1).
+fn drop_shown_items(pass: &dyn PassRunner) {
+    if let Some(port) = pass.inline_mcp() {
+        port.take_staged();
+    }
 }
 
 /// `ensure_block_reason` (blocked_tool_recovery.py:146-170) for the proxy-hook block

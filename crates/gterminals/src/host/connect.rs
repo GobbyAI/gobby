@@ -1,20 +1,14 @@
 //! Connecting to and authenticating the gterm host's control socket.
 
-use std::time::Duration;
-
 use tokio::net::UnixStream;
-use tokio::process::Child;
 use tokio::time::timeout;
 
 use super::process::{process_is_host, process_start_fingerprint};
 use super::{
-    Adoption, HostFailure, HostInfo, HostOptions, Inner, READY_DEADLINE, control_failure, pre_io,
-    spawn,
+    Adoption, CONNECT_RETRY, HostFailure, HostInfo, HostOptions, Inner, OwnedHost, READY_DEADLINE,
+    SpawnedHost, control_failure, pre_io, spawn,
 };
 use crate::control::ControlClient;
-
-/// The pause between tries at a host that is not ready yet.
-pub(crate) const CONNECT_RETRY: Duration = Duration::from_millis(25);
 
 /// Dial and authenticate a running host's control socket within `READY_DEADLINE`.
 /// It never spawns a host.
@@ -48,12 +42,13 @@ pub(crate) async fn dial_control(
 
 pub(super) async fn adopt_or_spawn(
     inner: &Inner,
-    child: &mut Option<Child>,
+    child: &mut Option<SpawnedHost>,
 ) -> Result<Adoption, HostFailure> {
     match connect(&inner.options).await? {
         Some(stream) => {
-            let owned_pid = child.as_ref().and_then(Child::id);
-            authenticate(inner, stream, owned_pid.is_none(), owned_pid).await
+            let owned = child.as_ref().is_some_and(OwnedHost::is_owned);
+            let owned_pid = child.as_ref().and_then(OwnedHost::pid);
+            authenticate(inner, stream, !owned, owned_pid).await
         }
         None => {
             // A host spawned by this lifecycle may still be binding its socket.
@@ -61,14 +56,14 @@ pub(super) async fn adopt_or_spawn(
             if child.is_none() {
                 *child = Some(spawn(inner).await?);
             }
-            let pid = child
-                .as_ref()
-                .and_then(Child::id)
-                .ok_or(HostFailure::Stopped)?;
+            let Some(host) = child.as_ref().filter(|host| host.is_owned()) else {
+                return Err(HostFailure::Stopped);
+            };
+            let pid = host.pid();
             loop {
                 match UnixStream::connect(inner.options.socket_dir.join("gterm-control.sock")).await
                 {
-                    Ok(stream) => return authenticate(inner, stream, false, Some(pid)).await,
+                    Ok(stream) => return authenticate(inner, stream, false, pid).await,
                     Err(error)
                         if matches!(
                             error.kind(),

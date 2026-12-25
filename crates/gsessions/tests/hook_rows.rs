@@ -547,10 +547,15 @@ fn active_hook_lookup_filters_before_newest_across_projects() -> Result<()> {
             SESSION
         );
         assert_eq!(
-            rows.find_by_external_id_any_project("fixture-session", "codex", Some("terminal"))
-                .await?
-                .expect("newer closed terminal")
-                .id,
+            rows.find_by_external_id_any_project(
+                "fixture-session",
+                "codex",
+                Some("terminal"),
+                MACHINE
+            )
+            .await?
+            .expect("newer closed terminal")
+            .id,
             newer
         );
         pool.transaction(None, async |tx| -> Result<_, TransactionError> {
@@ -666,10 +671,15 @@ fn live_hook_lookup_matches_python() -> Result<()> {
             SESSION
         );
         assert_eq!(
-            rows.find_by_external_id_any_project("fixture-session", "codex", Some("terminal"))
-                .await?
-                .expect("newest unscoped session")
-                .id,
+            rows.find_by_external_id_any_project(
+                "fixture-session",
+                "codex",
+                Some("terminal"),
+                MACHINE
+            )
+            .await?
+            .expect("newest unscoped session")
+            .id,
             foreign_session
         );
         assert_eq!(rows.get_session_id(matched).await?, None);
@@ -1781,6 +1791,78 @@ fn hook_registration_recovery_refuses_a_row_another_machine_owns() -> Result<()>
         assert!(effects.lock().expect("hook effects").is_empty());
         let owner = rows.get(SESSION).await?.expect("fixture row");
         assert_eq!(owner.machine_id, MACHINE);
+        Ok(())
+    })
+}
+
+/// Adds a terminal `fixture-session` row in a project of its own, updated `seconds` from now.
+async fn add_collision(pool: &Pool, id: Uuid, machine: Uuid, seconds: f64) -> Result<()> {
+    let project = Uuid::new_v4();
+    let name = project.to_string();
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            "INSERT INTO machines (id, owner_user_id)
+             SELECT $1::uuid, owner_user_id FROM machines WHERE id = $2
+             ON CONFLICT (id) DO NOTHING",
+            &[&machine, &MACHINE],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, $2)",
+            &[&project, &name],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                                   session_type, updated_at)
+             VALUES ($1, 'fixture-session', $2, 'codex', $3, 'active', 'terminal',
+                     now() + make_interval(secs => $4))",
+            &[&id, &machine, &project, &seconds],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+async fn found_across_projects(pool: &Pool, machine: Uuid) -> Result<Option<Uuid>> {
+    let (sink, _) = collect_effects();
+    Ok(HookRows::new(pool, &sink, None, MACHINE)
+        .find_by_external_id_any_project("fixture-session", "codex", Some("terminal"), machine)
+        .await?
+        .map(|row| row.id))
+}
+
+/// RED: the newer row of another machine hides the caller's own.
+#[test]
+fn cross_project_lookup_prefers_the_callers_machine_over_a_newer_row() -> Result<()> {
+    with_session("active", async |pool| {
+        add_collision(&pool, Uuid::new_v4(), Uuid::new_v4(), 60.0).await?;
+        assert_eq!(found_across_projects(&pool, MACHINE).await?, Some(SESSION));
+        Ok(())
+    })
+}
+
+/// Control: the machine is a preference, so another machine's only row is still returned.
+#[test]
+fn cross_project_lookup_returns_another_machines_only_row() -> Result<()> {
+    with_session("active", async |pool| {
+        assert_eq!(
+            found_across_projects(&pool, Uuid::new_v4()).await?,
+            Some(SESSION)
+        );
+        Ok(())
+    })
+}
+
+/// Control: between two rows of the caller's machine, the most recently updated wins.
+#[test]
+fn cross_project_lookup_takes_the_newest_row_of_the_callers_machine() -> Result<()> {
+    with_session("active", async |pool| {
+        let newer = Uuid::new_v4();
+        add_collision(&pool, newer, MACHINE, 60.0).await?;
+        assert_eq!(found_across_projects(&pool, MACHINE).await?, Some(newer));
         Ok(())
     })
 }

@@ -1,0 +1,185 @@
+//! Delivery facts supplied by the admitted door, independent of the translated event.
+
+use gobby_agents::turn::KeylessBeginReplay;
+use gobby_core::admission::VerifiedSocketPeer;
+use gobby_core::hook_ledger::EpochScope;
+use gobby_ingress::{
+    adapters::{agy::start_clears_help_deferral, parse_enqueued_at},
+    envelope::EnvelopeKey,
+    pipeline::{DispatchError, receipt::ReceiptRequest},
+    sessions::cli_claim::ProvenCli,
+};
+use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_workflows::{
+    engine::{driver::DriverError, receipt_effects::StagedEffects},
+    event::HookResponse,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::session_claim::ProvenClaim;
+use super::steps::Translator;
+
+/// The kernel-verified socket peer of a delivery, and the CLI its claim proved to own the
+/// session it names. Neither is ever read from the payload.
+#[derive(Clone, Default)]
+pub(in crate::front_door::hook_execution) struct DeliveryCaller {
+    pub peer: Option<VerifiedSocketPeer>,
+    pub claim: Option<ProvenCli>,
+    /// The claim brought the session back.
+    pub revived: bool,
+}
+
+impl DeliveryCaller {
+    pub(super) fn new(peer: Option<VerifiedSocketPeer>, proven: Option<&ProvenClaim>) -> Self {
+        Self {
+            peer,
+            claim: proven.and_then(ProvenClaim::owner),
+            revived: proven.is_some_and(ProvenClaim::revived),
+        }
+    }
+}
+
+pub(in crate::front_door::hook_execution) struct AdmittedHookDelivery {
+    spool_key: Option<EnvelopeKey>,
+    detached_replay: bool,
+    replay: KeylessBeginReplay,
+    caller: DeliveryCaller,
+    receipt_id: Option<String>,
+    pub(super) mutation_scope: Option<(Uuid, HookMutationScope)>,
+}
+
+impl AdmittedHookDelivery {
+    /// An in-process delivery: no spool key and never a detached replay, so no begin is skipped.
+    /// No kernel proved a caller and no receipt addresses it.
+    pub(super) fn in_process() -> Self {
+        Self {
+            spool_key: None,
+            detached_replay: false,
+            replay: KeylessBeginReplay { enqueued_at: None },
+            caller: DeliveryCaller::new(None, None),
+            receipt_id: None,
+            mutation_scope: None,
+        }
+    }
+
+    pub(super) fn project(adapter: &Translator, detached_replay: bool) -> (Self, Option<String>) {
+        let delivery = adapter.delivery();
+        let mut provenance = Self {
+            spool_key: delivery.key,
+            detached_replay,
+            replay: KeylessBeginReplay {
+                enqueued_at: delivery
+                    .enqueued_at
+                    .as_deref()
+                    .and_then(parse_enqueued_at)
+                    .map(|time| time.to_utc()),
+            },
+            caller: adapter.caller.clone(),
+            receipt_id: None,
+            mutation_scope: None,
+        };
+        // Receipts address the live decision when present, while replay consumers always
+        // receive the canonical spool key. No receipt ID was projected for a non-object body.
+        let receipt_id = if !delivery.input_data.is_object() {
+            None
+        } else if adapter
+            .live_decision_id
+            .as_ref()
+            .is_some_and(|id| !id.is_empty())
+        {
+            delivery.input_data["source_event_id"]
+                .as_str()
+                .map(str::to_owned)
+        } else {
+            provenance.spool_key().map(|key| key.as_str().to_owned())
+        };
+        provenance.receipt_id.clone_from(&receipt_id);
+        (provenance, receipt_id)
+    }
+
+    pub(in crate::front_door::hook_execution) fn spool_key(&self) -> Option<&EnvelopeKey> {
+        self.spool_key.as_ref()
+    }
+
+    pub(in crate::front_door::hook_execution) fn caller(&self) -> &DeliveryCaller {
+        &self.caller
+    }
+
+    /// The id the delivery's receipt goes under, when it has one.
+    pub(in crate::front_door::hook_execution) fn receipt_id(&self) -> Option<&str> {
+        self.receipt_id.as_deref()
+    }
+
+    pub(in crate::front_door::hook_execution) fn is_detached_replay(&self) -> bool {
+        self.detached_replay
+    }
+
+    pub(in crate::front_door::hook_execution) fn turn_replay(&self) -> Option<KeylessBeginReplay> {
+        self.is_detached_replay().then_some(self.replay)
+    }
+}
+
+/// The session a delivery's one receipt goes to: its live pass's, or that of the deferred start
+/// that ended the delivery before it (hook_manager.py:484-506). Two sessions in one delivery, or
+/// startup effects no receipt would carry, refuse it, so nothing staged is dropped.
+pub(super) fn receipt_session(
+    live: Option<Uuid>,
+    start: Option<Uuid>,
+    carried: &StagedEffects,
+) -> Result<Option<Uuid>, DispatchError> {
+    let session = match (live, start) {
+        (Some(live), Some(start)) if live != start => None,
+        (live, start) => Some(live.or(start)),
+    };
+    match session {
+        Some(None) if *carried != StagedEffects::default() => None,
+        session => session,
+    }
+    .ok_or(DispatchError::Rule(DriverError::SeamUnavailable))
+}
+
+/// AGY's paired start carries independent effects into the original delivery's receipt.
+pub(super) fn carry_paired_start(
+    live_session: Option<Uuid>,
+    start_session: Option<Uuid>,
+    start: &HookResponse,
+    mut start_effects: StagedEffects,
+    live_effects: &mut StagedEffects,
+) -> Result<Option<Uuid>, DispatchError> {
+    if start_session.is_some() && start_clears_help_deferral(start) {
+        // agy.py:178-187: clear the help deferral with the receipt.
+        start_effects = start_effects.merge(&StagedEffects {
+            session_variables: Some(json!({"_help_deferred_activation": false})),
+            ..StagedEffects::default()
+        });
+    }
+    let owner = receipt_session(live_session, start_session, &start_effects)?;
+    if start_effects == StagedEffects::default() {
+        return Ok(live_session);
+    }
+    *live_effects = start_effects.merge(live_effects);
+    Ok(owner)
+}
+
+pub(super) fn receipt_request<'a>(
+    scope: EpochScope,
+    ids: Option<(&'a str, &'a str)>,
+    execution_num: Option<i64>,
+    staged_effects: &'a StagedEffects,
+    tool_decision: bool,
+    skipped_begin: bool,
+) -> Option<ReceiptRequest<'a>> {
+    let (session_id, envelope_id) = ids?;
+    if skipped_begin && *staged_effects == StagedEffects::default() {
+        return None;
+    }
+    Some(ReceiptRequest {
+        scope,
+        session_id,
+        envelope_id,
+        execution_num,
+        staged_effects,
+        skip_empty_receipt: tool_decision,
+    })
+}

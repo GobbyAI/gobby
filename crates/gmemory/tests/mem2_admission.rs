@@ -6,11 +6,13 @@ use axum::{
     Json, Router,
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get as route_get, post, put},
 };
 use gobby_core::{
-    admission::{Admission, AgentClaims, Caller, Confinement},
+    admission::{
+        ADMISSION_UNAVAILABLE, Admission, AgentClaims, Caller, Confinement, ObjectScope, Refusal,
+    },
     config::{EmbeddingConfig, FalkorConfig},
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
@@ -228,18 +230,29 @@ async fn request(
     path: &str,
     admission: Admission,
 ) -> (StatusCode, Value) {
+    send(router, method, path, Some(admission)).await
+}
+
+/// One request, with the admission attached as the front door would, or with none.
+async fn send(
+    router: &Router,
+    method: Method,
+    path: &str,
+    admission: Option<Admission>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(admission) = admission {
+        builder = builder.extension(admission);
+    }
     let response = router
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .extension(admission)
-                .body(Body::empty())
-                .expect("build fixture request"),
-        )
+        .oneshot(builder.body(Body::empty()).expect("build fixture request"))
         .await
         .expect("dispatch memory request");
+    answer(response).await
+}
+
+async fn answer(response: Response) -> (StatusCode, Value) {
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, 1024 * 1024)
         .await
@@ -297,88 +310,88 @@ fn assert_relayed(path: &str) {
     }
 }
 
-mod confined_requests_cannot_touch_foreign_memory {
+/// A managed browser reads the graph and the rebuild status as the operator does for the
+/// same request, as Python serves it: native code confines no browser to its project, and
+/// the door has already refused a selector naming another project. Classes Python refuses
+/// a read get admit_read's answer before any graph or job state is read.
+mod managed_browser_reads_as_python {
     use super::*;
 
-    #[tokio::test]
-    async fn confined_status_refuses_foreign_or_all_project_job() {
-        assert_relayed(REBUILD_STATUS);
+    const GRAPH: &str = "/api/memories/graph";
+    const COUNTS: &str = "/api/memories/graph/counts";
+    const ENTITIES: &str = "/api/memories/graph/entities";
+    const NEIGHBORS: &str = "/api/memories/graph/entities/shared/neighbors";
+    const SECOND_GLOBAL_MEMORY: &str = "00000000-0000-4000-8000-000000000004";
+    const UNKNOWN_JOB: &str = "00000000-0000-4000-8000-00000000ffff";
+    /// A second global entity beside `shared`, backed by a global memory: the global neighbor
+    /// of `shared`, whose cross-scope neighbor is `own`.
+    const SECOND_GLOBAL_SEED: &str = "MATCH (shared:_Entity {entity_key: 'shared'})
+        CREATE
+        (shared2:_Entity {entity_key: 'shared2', name: 'Second global entity', is_global: true, updated_at: 4}),
+        (memory:Memory {memory_id: '00000000-0000-4000-8000-000000000004', is_global: true}),
+        (shared2)-[:MENTIONED_IN]->(memory),
+        (shared)-[:RELATED_TO {updated_at: 3}]->(shared2)";
+
+    /// Fields drop in order: the router and context release the pool before the graph and
+    /// the database go.
+    struct Fixture {
+        router: Router,
+        context: FamilyContext,
+        _graph: GraphFixture,
+        _db: RunDatabase,
+    }
+
+    async fn fixture() -> Fixture {
         let db = database().await;
-        let graph = GraphFixture::seed(&db);
+        let mut graph = GraphFixture::seed(&db);
+        graph
+            .client
+            .query(SECOND_GLOBAL_SEED, None)
+            .expect("seed the second global entity");
         let context = context(&db, graph.settings.clone());
-        seed_rebuild_prompts(&context).await;
-        let connection = context
+        seed_memories(&context).await;
+        context
             .serve_pool()
             .expect("fixture pool")
             .get()
             .await
-            .expect("fixture connection");
-        connection.batch_execute(&format!(
-            "INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'Admitted'), ('{FOREIGN_PROJECT}', 'Foreign');"
-        )).await.expect("seed both project selectors");
-        let router = maintenance_fixture(&context);
-        let (status, idle) = get(&router, REBUILD_STATUS, confined_browser()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(idle["status"], "idle");
-        assert!(idle["job_id"].is_null());
-
-        for (selector, allowed) in [
-            (Some(PROJECT), true),
-            (Some(FOREIGN_PROJECT), false),
-            (None, false),
-        ] {
-            connection
-                .batch_execute("BEGIN; LOCK TABLE memories IN ACCESS EXCLUSIVE MODE")
-                .await
-                .expect("hold the rebuild query while reading the active job");
-            let mut start = format!("{REBUILD}?background=true");
-            if let Some(project) = selector {
-                start.push_str(&format!("&project_id={project}"));
-            }
-            let (status, started) = request(
-                &router,
-                Method::POST,
-                &start,
-                Admission::Admitted(Caller::BreakGlass),
-            )
-            .await;
-            assert_eq!(status, StatusCode::ACCEPTED, "start rebuild: {started}");
-            let id = started["job_id"].as_str().expect("started job ID");
-            let explicit = format!("{REBUILD_STATUS}?job_id={id}");
-            let active_without_id = get(&router, REBUILD_STATUS, confined_browser()).await;
-            let active_with_id = get(&router, &explicit, confined_browser()).await;
-            connection
-                .batch_execute("ROLLBACK")
-                .await
-                .expect("release rebuild query");
-            let retained = retained_job(&router, id).await;
-            assert_eq!(retained["status"], "completed");
-            let retained_without_id = get(&router, REBUILD_STATUS, confined_browser()).await;
-            let retained_with_id = get(&router, &explicit, confined_browser()).await;
-            if allowed {
-                assert_eq!(active_without_id, active_with_id);
-                assert_eq!(active_with_id.0, StatusCode::OK);
-                assert_eq!(active_with_id.1["job_id"], id);
-                assert_eq!(active_with_id.1["status"], "running");
-                assert_eq!(retained_with_id, (StatusCode::OK, retained));
-                assert_eq!(retained_without_id, retained_with_id);
-            } else {
-                for (status, body) in [
-                    active_without_id,
-                    active_with_id,
-                    retained_without_id,
-                    retained_with_id,
-                ] {
-                    assert_eq!(
-                        status,
-                        StatusCode::NOT_FOUND,
-                        "selector {selector:?} returned a job snapshot"
-                    );
-                    assert!(body.get("project_id").is_none());
-                    assert!(body.get("status_counts").is_none());
-                }
-            }
+            .expect("fixture connection")
+            .batch_execute(&format!(
+                "INSERT INTO memories (id, project_id, content, is_global, updated_at) VALUES
+                     ('{SECOND_GLOBAL_MEMORY}', '{FOREIGN_PROJECT}', 'Second global memory', true, '2026-01-04 00:00:00Z');"
+            ))
+            .await
+            .expect("back the second global entity");
+        let router = graph_router(&context).await;
+        Fixture {
+            router,
+            context,
+            _graph: graph,
+            _db: db,
         }
+    }
+
+    /// The operator's answer, after asserting the browser gets exactly the same one.
+    async fn as_operator(router: &Router, path: &str) -> Value {
+        let operator = get(router, path, Admission::Admitted(Caller::BreakGlass)).await;
+        assert_eq!(operator.0, StatusCode::OK, "{path}: {}", operator.1);
+        let browser = get(router, path, confined_browser()).await;
+        assert_eq!(
+            browser, operator,
+            "the browser reads {path} as the operator"
+        );
+        operator.1
+    }
+
+    fn keys(rows: &Value, field: &str) -> Vec<String> {
+        let mut keys: Vec<_> = rows
+            .as_array()
+            .expect("graph rows")
+            .iter()
+            .map(|row| row[field].as_str().expect("row key").to_owned())
+            .collect();
+        keys.sort();
+        keys
     }
 
     pub(super) async fn seed_memories(context: &FamilyContext) {
@@ -401,142 +414,429 @@ mod confined_requests_cannot_touch_foreign_memory {
     }
 
     #[tokio::test]
-    async fn confined_graph_filters_project_and_global() {
-        let db = database().await;
-        let context = context(&db, json!({}));
-        seed_memories(&context).await;
-        let router = graph_router(&context).await;
-        let path = "/api/memories/graph?memory_limit=2";
-        let (status, unconfined) =
-            get(&router, path, Admission::Admitted(Caller::BreakGlass)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(unconfined["memories"][0]["id"], FOREIGN_MEMORY);
-        let (agent_status, agent) = get(&router, path, agent_caller()).await;
-        assert_eq!(agent_status, StatusCode::OK);
-        assert_eq!(
-            agent, unconfined,
-            "agent callers retain their existing scope"
+    async fn graph_without_selector_reads_every_project() {
+        let fixture = fixture().await;
+        let graph = as_operator(&fixture.router, GRAPH).await;
+        assert!(
+            keys(&graph["memories"], "id").contains(&FOREIGN_MEMORY.to_owned()),
+            "/graph with no selector reads every project: {graph}"
         );
-
-        let (status, confined) = get(&router, path, confined_browser()).await;
-        assert_eq!(status, StatusCode::OK);
-        let memories = confined["memories"].as_array().expect("visible memories");
-        let ids: Vec<_> = memories
-            .iter()
-            .map(|row| row["id"].as_str().expect("memory ID"))
-            .collect();
-        assert_eq!(
-            ids,
-            [OWN_MEMORY, GLOBAL_MEMORY],
-            "scope filters before the graph limit"
-        );
-        let edges = confined["crossrefs"].as_array().expect("visible edges");
-        assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0]["source_id"], OWN_MEMORY);
-        assert_eq!(edges[0]["target_id"], GLOBAL_MEMORY);
     }
 
     #[tokio::test]
-    async fn confined_counts_filter_project_and_global() {
-        let db = database().await;
-        let graph = GraphFixture::seed(&db);
-        let context = context(&db, graph.settings.clone());
-        seed_memories(&context).await;
-        let router = graph_router(&context).await;
-        let path = "/api/memories/graph/counts";
-        let (status, unconfined) =
-            get(&router, path, Admission::Admitted(Caller::BreakGlass)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(unconfined["total_nodes"], 6);
-        assert_eq!(unconfined["relationships"], 5);
-
-        let (status, scoped) = get(&router, path, confined_browser()).await;
-        assert_eq!(status, StatusCode::OK);
+    async fn counts_without_selector_are_unfiltered() {
+        let fixture = fixture().await;
+        let counts = as_operator(&fixture.router, COUNTS).await;
+        assert_eq!(counts["total_nodes"], 8, "every node is counted: {counts}");
         assert_eq!(
-            scoped["total_nodes"], 4,
-            "exclude foreign graph nodes from counts"
+            counts["relationships"], 7,
+            "every edge is counted: {counts}"
         );
-        assert_eq!(scoped["memory_nodes"], 2);
-        assert_eq!(scoped["entity_nodes"], 2);
-        assert_eq!(scoped["relationships"], 3);
-        assert_eq!(scoped["entity_relationships"], 1);
-        assert_eq!(scoped["mentioned_in_relationships"], 2);
     }
 
     #[tokio::test]
-    async fn confined_entities_filter_project_and_global() {
-        let db = database().await;
-        let graph = GraphFixture::seed(&db);
-        let context = context(&db, graph.settings.clone());
-        seed_memories(&context).await;
-        let router = graph_router(&context).await;
-        let (status, scoped) = get(
-            &router,
-            "/api/memories/graph/entities?limit=2&relationship_limit=1",
-            confined_browser(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let entities = scoped["entities"].as_array().expect("visible entities");
-        let keys: Vec<_> = entities
-            .iter()
-            .map(|entity| entity["entity_key"].as_str().expect("entity key"))
-            .collect();
+    async fn entities_without_selector_read_global_rows() {
+        let fixture = fixture().await;
+        let entities = as_operator(&fixture.router, ENTITIES).await;
         assert_eq!(
-            keys,
-            ["own", "shared"],
-            "scope filters before the entity limit"
+            keys(&entities["entities"], "entity_key"),
+            ["shared", "shared2"]
         );
-        assert_eq!(entities[0]["memory_preview"], "Project memory");
-        assert_eq!(entities[1]["memory_preview"], "Global memory");
-        let relationships = scoped["relationships"]
+    }
+
+    #[tokio::test]
+    async fn neighbors_without_selector_read_the_global_neighbor() {
+        assert_relayed(NEIGHBORS);
+        let fixture = fixture().await;
+        let neighbors = as_operator(&fixture.router, NEIGHBORS).await;
+        let relationships = neighbors["relationships"]
             .as_array()
-            .expect("visible relationships");
-        assert_eq!(relationships.len(), 1);
-        assert_eq!(relationships[0]["source_key"], "own");
-        assert_eq!(relationships[0]["target_key"], "shared");
+            .expect("neighbor relationships");
+        assert_eq!(relationships.len(), 1, "{neighbors}");
+        assert_eq!(relationships[0]["source_key"], "shared");
+        assert_eq!(relationships[0]["target_key"], "shared2");
+        assert!(
+            !keys(&neighbors["entities"], "entity_key").contains(&"own".to_owned()),
+            "the cross-scope neighbor stays out of a global read: {neighbors}"
+        );
+    }
+
+    const HIDDEN_MEMORY: &str = "00000000-0000-4000-8000-000000000005";
+    const NEWER_OWN_MEMORY: &str = "00000000-0000-4000-8000-000000000006";
+    /// `own` gains a newer active memory and a soft-deleted one; `stale`, its neighbor in the
+    /// same project, is mentioned only by the soft-deleted memory.
+    const BACKING_SEED: &str = "MATCH (own:_Entity {entity_key: 'own'})
+        CREATE
+        (stale:_Entity {entity_key: 'stale', name: 'Stale entity', project_id: '00000000-0000-4000-8000-0000000000a1', is_global: false, updated_at: 5}),
+        (hidden:Memory {memory_id: '00000000-0000-4000-8000-000000000005', project_id: '00000000-0000-4000-8000-0000000000a1', is_global: false}),
+        (newer:Memory {memory_id: '00000000-0000-4000-8000-000000000006', project_id: '00000000-0000-4000-8000-0000000000a1', is_global: false}),
+        (stale)-[:MENTIONED_IN]->(hidden),
+        (own)-[:MENTIONED_IN]->(hidden),
+        (own)-[:MENTIONED_IN]->(newer),
+        (own)-[:RELATED_TO {updated_at: 5}]->(stale)";
+
+    /// The module fixture plus `BACKING_SEED` and its memory rows. The soft-deleted memory
+    /// is the most recently updated, so only the active-row check keeps it off the cards.
+    async fn backing_fixture() -> Fixture {
+        let mut fixture = fixture().await;
+        fixture
+            ._graph
+            .client
+            .query(BACKING_SEED, None)
+            .expect("seed the stale neighbor and own's extra backing");
+        fixture
+            .context
+            .serve_pool()
+            .expect("fixture pool")
+            .get()
+            .await
+            .expect("fixture connection")
+            .batch_execute(&format!(
+                "INSERT INTO memories (id, project_id, content, is_global, updated_at, deleted_at) VALUES
+                     ('{HIDDEN_MEMORY}', '{PROJECT}', 'Hidden memory', false, '2026-03-01 00:00:00Z', '2026-03-02 00:00:00Z'),
+                     ('{NEWER_OWN_MEMORY}', '{PROJECT}', 'Newer own\n  memory', false, '2026-02-01 00:00:00Z', NULL);"
+            ))
+            .await
+            .expect("back own and stale");
+        fixture
+    }
+
+    /// The card fields of the entity with `key` among `rows`.
+    fn card(rows: &Value, key: &str) -> (Value, Value) {
+        let row = rows
+            .as_array()
+            .expect("graph rows")
+            .iter()
+            .find(|row| row["entity_key"] == key)
+            .unwrap_or_else(|| panic!("no {key} entity in {rows}"));
+        (row["memory_count"].clone(), row["memory_preview"].clone())
+    }
+
+    /// With a selector, neighbors keep the center's own and global targets and drop the
+    /// foreign target and the one backed only by a soft-deleted memory, as Python's
+    /// post-query active-backing filter does below the 50-row window.
+    #[tokio::test]
+    async fn neighbors_with_selector_keep_own_and_global_targets() {
+        let fixture = backing_fixture().await;
+        let path = format!("/api/memories/graph/entities/own/neighbors?project_id={PROJECT}");
+        let neighbors = as_operator(&fixture.router, &path).await;
+        assert_eq!(
+            keys(&neighbors["entities"], "entity_key"),
+            ["own", "shared"]
+        );
+        let edges: Vec<_> = neighbors["relationships"]
+            .as_array()
+            .expect("neighbor relationships")
+            .iter()
+            .map(|row| (row["source_key"].clone(), row["target_key"].clone()))
+            .collect();
+        assert_eq!(edges, [(json!("own"), json!("shared"))]);
+        assert_eq!(
+            card(&neighbors["entities"], "own"),
+            (json!(2), json!("Newer own memory"))
+        );
+        assert_eq!(
+            card(&neighbors["entities"], "shared"),
+            (json!(1), json!("Global memory"))
+        );
+    }
+
+    /// An entity card counts only distinct active backing memories and previews the most
+    /// recently updated active one.
+    #[tokio::test]
+    async fn entity_cards_count_active_backing_and_preview_latest() {
+        let fixture = backing_fixture().await;
+        let path = format!("{ENTITIES}?project_id={PROJECT}");
+        let entities = as_operator(&fixture.router, &path).await;
+        assert_eq!(keys(&entities["entities"], "entity_key"), ["own"]);
+        assert_eq!(
+            card(&entities["entities"], "own"),
+            (json!(2), json!("Newer own memory"))
+        );
     }
 
     #[tokio::test]
-    async fn confined_neighbors_match_python_without_exposing_other_projects() {
-        assert_relayed("/api/memories/graph/entities/own/neighbors");
-        let db = database().await;
-        let graph = GraphFixture::seed(&db);
-        let context = context(&db, graph.settings.clone());
-        seed_memories(&context).await;
-        let router = graph_router(&context).await;
-        let (own_status, own) = get(
-            &router,
-            "/api/memories/graph/entities/own/neighbors",
-            confined_browser(),
-        )
-        .await;
-        assert_eq!(own_status, StatusCode::OK);
-        let (missing_status, missing) = get(
-            &router,
-            "/api/memories/graph/entities/missing/neighbors",
-            confined_browser(),
-        )
-        .await;
-        let (foreign_status, foreign) = get(
-            &router,
-            "/api/memories/graph/entities/foreign/neighbors",
-            confined_browser(),
+    async fn graph_with_own_selector_reads_as_operator() {
+        let fixture = fixture().await;
+        let graph = as_operator(&fixture.router, &format!("{GRAPH}?project_id={PROJECT}")).await;
+        let ids = keys(&graph["memories"], "id");
+        assert!(ids.contains(&OWN_MEMORY.to_owned()), "{graph}");
+        assert!(!ids.contains(&FOREIGN_MEMORY.to_owned()), "{graph}");
+    }
+
+    #[tokio::test]
+    async fn counts_with_own_selector_read_as_operator() {
+        let fixture = fixture().await;
+        let counts = as_operator(&fixture.router, &format!("{COUNTS}?project_id={PROJECT}")).await;
+        assert_eq!(
+            (
+                &counts["total_nodes"],
+                &counts["memory_nodes"],
+                &counts["entity_nodes"]
+            ),
+            (&json!(2), &json!(1), &json!(1)),
+            "only the project's entity and memory are counted: {counts}"
+        );
+    }
+
+    #[tokio::test]
+    async fn entities_with_own_selector_read_project_rows_only() {
+        let fixture = fixture().await;
+        let entities =
+            as_operator(&fixture.router, &format!("{ENTITIES}?project_id={PROJECT}")).await;
+        assert_eq!(keys(&entities["entities"], "entity_key"), ["own"]);
+    }
+
+    #[tokio::test]
+    async fn neighbors_with_own_selector_read_as_operator() {
+        let fixture = fixture().await;
+        let neighbors = as_operator(
+            &fixture.router,
+            &format!("{NEIGHBORS}?project_id={PROJECT}"),
         )
         .await;
         assert_eq!(
-            foreign_status, missing_status,
-            "foreign and absent centers must be indistinguishable"
+            neighbors,
+            json!({"entities": [], "relationships": []}),
+            "a project selector does not reach the global center"
         );
-        assert_eq!(foreign, missing);
-        assert_eq!(missing_status, StatusCode::OK, "{missing}");
-        assert_eq!(missing, json!({"entities": [], "relationships": []}));
-        let relationships = own["relationships"]
-            .as_array()
-            .expect("visible relationships");
-        assert_eq!(relationships.len(), 1);
-        assert_eq!(relationships[0]["source_key"], "own");
-        assert_eq!(relationships[0]["target_key"], "shared");
+    }
+
+    /// The memory browser scope serves a managed browser the five reads with its selectors,
+    /// as Python does, and names no graph write. The door consults it on a claimed request
+    /// only, so this is where the scope is pinned while the graph routes stay relayed.
+    #[test]
+    fn browser_scope_serves_the_graph_reads() {
+        let family: &dyn RouteFamily<()> = &gobby_memory::MEMORY;
+        let scope = family.browser_scope().expect("the memory browser scope");
+        for path in [GRAPH, COUNTS, ENTITIES, NEIGHBORS, REBUILD_STATUS] {
+            assert_eq!(
+                scope.object_scope(&Method::GET, path),
+                Some(ObjectScope::ProjectSelector),
+                "GET {path}"
+            );
+        }
+        for path in [REBUILD, "/api/memories/graph/clear"] {
+            assert_eq!(scope.object_scope(&Method::POST, path), None, "POST {path}");
+        }
+    }
+
+    /// Holds a started rebuild running until the holder rolls back.
+    const LOCK: &str = "BEGIN; LOCK TABLE memories IN ACCESS EXCLUSIVE MODE";
+
+    /// Starts a rebuild for `selector` as the operator.
+    async fn start_job(router: &Router, selector: Option<&str>) -> String {
+        let mut start = format!("{REBUILD}?background=true");
+        if let Some(project) = selector {
+            start.push_str(&format!("&project_id={project}"));
+        }
+        let (status, started) = request(
+            router,
+            Method::POST,
+            &start,
+            Admission::Admitted(Caller::BreakGlass),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "start rebuild: {started}");
+        started["job_id"]
+            .as_str()
+            .expect("started job ID")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn status_reads_any_job_as_operator() {
+        assert_relayed(REBUILD_STATUS);
+        let fixture = fixture().await;
+        seed_rebuild_prompts(&fixture.context).await;
+        let router = maintenance_fixture(&fixture.context);
+        let connection = fixture
+            .context
+            .serve_pool()
+            .expect("fixture pool")
+            .get()
+            .await
+            .expect("fixture connection");
+        // Every answer is collected first, each lock released and each job drained, so one
+        // mismatch cannot hide the rest of the matrix.
+        let mut reads = Vec::new();
+        for selector in [Some(FOREIGN_PROJECT), None] {
+            connection
+                .batch_execute(LOCK)
+                .await
+                .expect("hold the rebuild query");
+            let id = start_job(&router, selector).await;
+            let explicit = format!("{REBUILD_STATUS}?job_id={id}");
+            let unknown = format!("{REBUILD_STATUS}?job_id={UNKNOWN_JOB}");
+            for (path, state) in [
+                (REBUILD_STATUS, Some("running")),
+                (explicit.as_str(), Some("running")),
+                (unknown.as_str(), None),
+            ] {
+                reads.push(status_read(&router, selector, &id, path, state).await);
+            }
+            connection
+                .batch_execute("ROLLBACK")
+                .await
+                .expect("release rebuild query");
+            retained_job(&router, &id).await;
+            for path in [REBUILD_STATUS, explicit.as_str()] {
+                reads.push(status_read(&router, selector, &id, path, Some("completed")).await);
+            }
+        }
+        for read in reads {
+            let StatusRead {
+                label,
+                id,
+                state,
+                operator,
+                browser,
+            } = read;
+            match state {
+                Some(state) => {
+                    assert_eq!(operator.0, StatusCode::OK, "{label}: {}", operator.1);
+                    assert_eq!(operator.1["job_id"], id.as_str(), "{label}");
+                    assert_eq!(operator.1["status"], state, "{label}");
+                }
+                None => assert_eq!(operator.0, StatusCode::NOT_FOUND, "{label}: {}", operator.1),
+            }
+            assert_eq!(
+                browser, operator,
+                "the browser reads {label} as the operator"
+            );
+        }
+    }
+
+    /// One status read by the operator and by the browser, with the job state the operator
+    /// should see, or `None` for an unknown job.
+    struct StatusRead {
+        label: String,
+        id: String,
+        state: Option<&'static str>,
+        operator: (StatusCode, Value),
+        browser: (StatusCode, Value),
+    }
+
+    async fn status_read(
+        router: &Router,
+        selector: Option<&str>,
+        id: &str,
+        path: &str,
+        state: Option<&'static str>,
+    ) -> StatusRead {
+        StatusRead {
+            label: format!("{path} for selector {selector:?} ({state:?})"),
+            id: id.to_owned(),
+            state,
+            operator: get(router, path, Admission::Admitted(Caller::BreakGlass)).await,
+            browser: get(router, path, confined_browser()).await,
+        }
+    }
+
+    /// The operator's answer and those of an agent, an unauthenticated caller and a request
+    /// the door sent without an admission, collected before any assertion.
+    async fn gate_reads(router: &Router, path: &str) -> [(StatusCode, Value); 4] {
+        [
+            get(router, path, Admission::Admitted(Caller::BreakGlass)).await,
+            get(router, path, agent_caller()).await,
+            get(router, path, Admission::Unauthenticated).await,
+            send(router, Method::GET, path, None).await,
+        ]
+    }
+
+    /// Python's answer to each of `gate_reads`. Python's agent capability matrix lets an
+    /// agent read graph counts and rebuild status (auth_service.py:158-159), as the operator
+    /// does; it refuses every other graph read. Every route refuses the other two.
+    async fn assert_read_gate(path: &str, answers: [(StatusCode, Value); 4], agent_reads: bool) {
+        let forbidden = answer(Refusal::new(StatusCode::FORBIDDEN, None).into_response()).await;
+        let unavailable = answer(
+            Refusal::new(StatusCode::SERVICE_UNAVAILABLE, Some(ADMISSION_UNAVAILABLE))
+                .into_response(),
+        )
+        .await;
+        let unauthenticated = (
+            StatusCode::UNAUTHORIZED,
+            json!({"detail": "Authentication required"}),
+        );
+        let [operator, agent, anonymous, absent] = answers;
+        if agent_reads {
+            assert_eq!(operator.0, StatusCode::OK, "{path}: {}", operator.1);
+            assert_eq!(agent, operator, "an agent reads {path} as the operator");
+        } else {
+            assert_eq!(agent, forbidden, "an agent is refused {path}");
+        }
+        assert_eq!(
+            anonymous, unauthenticated,
+            "an unauthenticated caller is refused {path}"
+        );
+        assert_eq!(
+            absent, unavailable,
+            "a read without an admission is refused {path}"
+        );
+    }
+
+    #[tokio::test]
+    async fn entities_refuse_other_classes_before_the_graph_read() {
+        let db = database().await;
+        let context = context(
+            &db,
+            json!({
+                "databases.falkordb.host": "127.0.0.1",
+                "databases.falkordb.port": 9,
+                "databases.falkordb.password": "synthetic-unused-graph-password",
+                "databases.falkordb.graph_name": "unreachable_graph",
+            }),
+        );
+        let router = graph_router(&context).await;
+        let answers = gate_reads(&router, ENTITIES).await;
+        assert_eq!(
+            [answers[1].0, answers[2].0],
+            [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED],
+            "the agent and the unauthenticated caller are refused"
+        );
+        assert_read_gate(ENTITIES, answers, false).await;
+    }
+
+    #[tokio::test]
+    async fn counts_admit_an_agent_and_refuse_other_classes() {
+        let fixture = fixture().await;
+        let answers = gate_reads(&fixture.router, COUNTS).await;
+        assert_eq!(
+            answers[1].1["total_nodes"], 8,
+            "the agent reads the unfiltered counts"
+        );
+        assert_read_gate(COUNTS, answers, true).await;
+    }
+
+    #[tokio::test]
+    async fn status_admits_an_agent_and_refuses_other_classes() {
+        let fixture = fixture().await;
+        seed_rebuild_prompts(&fixture.context).await;
+        let router = maintenance_fixture(&fixture.context);
+        let connection = fixture
+            .context
+            .serve_pool()
+            .expect("fixture pool")
+            .get()
+            .await
+            .expect("fixture connection");
+        connection
+            .batch_execute(LOCK)
+            .await
+            .expect("hold the rebuild query");
+        let id = start_job(&router, Some(PROJECT)).await;
+        let answers = gate_reads(&router, REBUILD_STATUS).await;
+        connection
+            .batch_execute("ROLLBACK")
+            .await
+            .expect("release rebuild query");
+        retained_job(&router, &id).await;
+        assert_eq!(
+            answers[0].1["job_id"],
+            id.as_str(),
+            "the running job is read"
+        );
+        assert_read_gate(REBUILD_STATUS, answers, true).await;
     }
 }
 
@@ -850,7 +1150,7 @@ mod internal_errors_are_safe_and_waived {
         source: ReadSource,
         sentinel: &str,
     ) {
-        confined_requests_cannot_touch_foreign_memory::seed_memories(context).await;
+        managed_browser_reads_as_python::seed_memories(context).await;
         let table = match source {
             ReadSource::Memories => "memories",
             ReadSource::Projects => "projects",
@@ -1412,7 +1712,7 @@ mod internal_errors_are_safe_and_waived {
         let mut vectors =
             VectorFixture::start(operation, case["sentinel"].as_str().expect("sentinel")).await;
         let context = vectors.context(&db, json!({})).await;
-        confined_requests_cannot_touch_foreign_memory::seed_memories(&context).await;
+        managed_browser_reads_as_python::seed_memories(&context).await;
         let router = maintenance_fixture(&context);
         let (status, body) = request(
             &router,
@@ -1496,7 +1796,7 @@ mod internal_errors_are_safe_and_waived {
         let db = database().await;
         let vectors = VectorFixture::start(VectorOperation::None, "").await;
         let context = vectors.context(&db, json!({})).await;
-        confined_requests_cannot_touch_foreign_memory::seed_memories(&context).await;
+        managed_browser_reads_as_python::seed_memories(&context).await;
         fixture_ddl(&db, format!(
             "CREATE FUNCTION fixture_memory_load_error() RETURNS boolean LANGUAGE plpgsql AS $$
              BEGIN
@@ -1573,7 +1873,7 @@ mod internal_errors_are_safe_and_waived {
         )
         .await;
         let context = vectors.context(&db, json!({})).await;
-        confined_requests_cannot_touch_foreign_memory::seed_memories(&context).await;
+        managed_browser_reads_as_python::seed_memories(&context).await;
         let body = if project {
             project_reindex_tool_fixture(&context, PROJECT.parse().expect("project ID")).await
         } else {
@@ -1660,7 +1960,7 @@ mod internal_errors_are_safe_and_waived {
         });
         let context = generation_context(&db, graph.settings.clone(), Arc::clone(&generator));
         seed_rebuild_prompts(&context).await;
-        confined_requests_cannot_touch_foreign_memory::seed_memories(&context).await;
+        managed_browser_reads_as_python::seed_memories(&context).await;
         // Keep two owned inputs so the coalesced response can observe the first failure.
         context
             .serve_pool()

@@ -1,10 +1,15 @@
 //! Row types of the communications tables, as Python's `communications/models.py` reads them.
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+
+use crate::inbound::OPERATOR_QUESTION_KEY;
+use crate::inbound::files::ATTACHMENT_SHA256_KEY;
 
 /// The direction a message travelled, `comms_messages_direction_check`'s two values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -40,7 +45,39 @@ pub struct CommsMessage {
     pub session_id: Option<Uuid>,
     pub status: String,
     pub error: Option<String>,
+    #[serde(serialize_with = "serialize_message_metadata")]
     pub metadata_json: Value,
+}
+
+pub(crate) const SINK_METADATA_KEYS: [&str; 2] = [ATTACHMENT_SHA256_KEY, OPERATOR_QUESTION_KEY];
+
+pub(crate) fn strip_sink_metadata(metadata: &mut Map<String, Value>) {
+    for key in SINK_METADATA_KEYS {
+        metadata.remove(key);
+    }
+}
+
+/// Exclude sink-owned metadata from untrusted writes and public projections.
+pub(crate) fn without_sink_metadata(metadata: &Value) -> Cow<'_, Value> {
+    match metadata.as_object() {
+        Some(values)
+            if SINK_METADATA_KEYS
+                .iter()
+                .any(|key| values.contains_key(*key)) =>
+        {
+            let mut values = values.clone();
+            strip_sink_metadata(&mut values);
+            Cow::Owned(Value::Object(values))
+        }
+        _ => Cow::Borrowed(metadata),
+    }
+}
+
+fn serialize_message_metadata<S: Serializer>(
+    metadata: &Value,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    without_sink_metadata(metadata).serialize(serializer)
 }
 
 /// The `comms_identities` columns Python's `list_identities` answers with.
@@ -87,6 +124,34 @@ impl CommsMessage {
     /// `created_at` as Python's `datetime.isoformat()` writes it.
     pub fn python_created_at(&self) -> String {
         python_isoformat(&self.created_at)
+    }
+
+    /// Delivery state of a responder-delivered decision answer, else `None` (Python's
+    /// `answer_outcome`).
+    pub fn answer_outcome(&self) -> Option<&str> {
+        self.metadata_json
+            .get("answer_outcome")
+            .and_then(Value::as_str)
+    }
+
+    /// Which delivery attempt of a decision answer is current; 1 until a retry, and 1 for a
+    /// stored value that is not an integer (a boolean included) or does not fit an `i64`.
+    pub fn answer_attempt(&self) -> i64 {
+        self.metadata_json
+            .get("answer_attempt")
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+    }
+
+    /// The answer status its decision message should show, or `None` when it needs none. A
+    /// first attempt that is pending, running or delivered looks like any answered decision;
+    /// every other state is shown on the decision message.
+    pub fn answer_status_key(&self) -> Option<String> {
+        let outcome = self.answer_outcome()?;
+        let attempt = self.answer_attempt();
+        let shown = matches!(outcome, "failed" | "in_doubt" | "blocked")
+            || (attempt > 1 && matches!(outcome, "pending" | "delivered"));
+        shown.then(|| format!("{attempt}:{outcome}"))
     }
 }
 

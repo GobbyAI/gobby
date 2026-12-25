@@ -10,6 +10,7 @@ use gobby_skills::mcp::{DeliveryFamily, ScriptMaterializer};
 use gobby_skills::runtime::{ChildCommand, ChildEnd, ChildRun, ChildRunner, StderrHead};
 use sha2::{Digest, Sha256};
 use std::future::Future;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -298,6 +299,7 @@ fn materialize_generated_matches_python_and_reuses_the_generation() {
         std::fs::read_to_string(&script).ok().as_deref(),
         Some("console.log('ok');\n")
     );
+    #[cfg(unix)]
     let inode = std::fs::metadata(&script).map(|meta| meta.ino()).ok();
     let tools = bound(seeded.hub.run.url(), seeded.home.path(), &runner);
     let again = seeded
@@ -311,6 +313,7 @@ fn materialize_generated_matches_python_and_reuses_the_generation() {
         ))
         .expect("the second call answers");
     assert_eq!(again, reply);
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&script).map(|meta| meta.ino()).ok(),
         inode

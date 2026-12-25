@@ -1,6 +1,9 @@
 //! The native steps bound before admission at each lease's start.
 
+mod comms_retention;
+mod hook_retention;
 mod skills_retention;
+mod workflow_audit_retention;
 
 use std::io;
 use std::sync::Arc;
@@ -12,14 +15,20 @@ use gobby_core::family::{ConfigEpoch, FamilyContext};
 pub use gobby_core::periodic::NativeContext;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 
+#[cfg(not(windows))]
+use crate::hook_inbox_drain::periodic as hook_inbox;
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+use crate::periodic::run_recovery;
+use gobby_codeindex::jobs::native as code_index;
+
 use crate::periodic::registry::{
-    AttemptContext, CapturedCadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep,
-    NativeStop, ReadyReceipt,
+    AttemptContext, Cadence, CapturedCadence, GroupOrigin, GroupSpec, NativeFuture, NativeOutcome,
+    NativeStep, NativeStop, ReadyReceipt, SegmentSpec,
 };
 use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
+use crate::periodic::unhealthy_agents;
 use crate::sessions_jobs;
 
 /// Builds a native step from the lease's context.
@@ -29,6 +38,7 @@ pub type Construct = fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>;
 pub type CutPredicate = fn(&str, &NativeContext<'_>) -> bool;
 
 /// The stable cut identity and its owner's activation predicate.
+#[derive(Clone, Copy)]
 pub struct StepCut {
     pub id: &'static str,
     pub active: CutPredicate,
@@ -45,6 +55,7 @@ pub enum CohortPolicy {
 
 /// One native step: the loop-list step it runs, its group, the family whose activity gates
 /// its binding (`None`: no family gate), and whether it binds only on a hub.
+#[derive(Clone, Copy)]
 pub struct NativeEntry {
     pub step: &'static str,
     pub group: &'static str,
@@ -415,9 +426,25 @@ impl NativeStep for CompactWorkflowPrune {
     }
 }
 
-/// Every native step, in the order they bind.
+/// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
+    NativeEntry::existing(
+        agent_monitor::GROUP,
+        unhealthy_agents::STEP,
+        Some("agents"),
+        false,
+        unhealthy_agents::step,
+    )
+    .cut(unhealthy_agents::CUT, unhealthy_agents::cut_active),
+    NativeEntry::existing(
+        agent_monitor::GROUP,
+        run_recovery::RUN_RECOVERY_STEP,
+        Some(claim_sweep::RUN_RECOVERY_FAMILY),
+        false,
+        run_recovery::step,
+    )
+    .cut(claim_sweep::RUN_RECOVERY_CUT, run_recovery::cut_active),
     NativeEntry::existing(
         agent_monitor::GROUP,
         ROTATION_STEP,
@@ -434,6 +461,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         claim_sweep::step,
     )
     .cut(CLAIM_SWEEP_CUT, claim_sweep::cut_active),
+    NativeEntry::existing(
+        workflow_audit_retention::GROUP,
+        workflow_audit_retention::STEP,
+        Some("hooks"),
+        true,
+        workflow_audit_retention::step,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
     NativeEntry::existing(
         LOOP_PROGRESS_CLEANUP,
         LOOP_PROGRESS_CLEANUP,
@@ -453,6 +488,22 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cut(PIPELINES_CUT, pipelines_cut_active),
     expiry(sessions_jobs::stale_sessions, "expire-stale-sessions"),
+    NativeEntry::existing(
+        "session-expire",
+        hook_retention::RETIRE_HOOK_EFFECTS,
+        Some("hooks"),
+        true,
+        hook_retention::retire_effects,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
+        "session-expire",
+        hook_retention::PRUNE_STARTUP_MARKS,
+        Some("hooks"),
+        true,
+        hook_retention::startup_marks,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
     expiry(sessions_jobs::empty_sessions, "expire-empty-sessions"),
     expiry(sessions_jobs::prune_empty, "prune-empty-sessions"),
     NativeEntry::existing(
@@ -489,7 +540,133 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cadence(chat_attachment_cadence)
     .cut(CHAT_ATTACHMENT_CUT, chat_attachment_cut_active),
+    NativeEntry::existing(
+        hook_retention::RECEIPT_RETENTION,
+        hook_retention::RECEIPT_RETENTION,
+        Some("hooks"),
+        true,
+        hook_retention::receipt_retention,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
+    NativeEntry::existing(
+        hook_inbox::DRAIN,
+        hook_inbox::DRAIN,
+        Some("hooks"),
+        true,
+        hook_inbox::drain,
+    )
+    .atomic_row()
+    .cadence(hook_inbox::cadence)
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
+    NativeEntry::existing(
+        hook_inbox::DRAIN,
+        hook_inbox::PRUNE,
+        Some("hooks"),
+        true,
+        hook_inbox::prune,
+    )
+    .atomic_row()
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
+    NativeEntry::existing(
+        hook_inbox::QUARANTINE,
+        hook_inbox::QUARANTINE,
+        Some("hooks"),
+        false,
+        hook_inbox::quarantine,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
+        comms_retention::GROUP,
+        comms_retention::MESSAGES,
+        Some(comms_retention::FAMILY),
+        true,
+        comms_retention::messages,
+    )
+    .cohort(comms_retention::COHORT)
+    .cut(comms_retention::CUT, comms_retention::cut_active),
+    NativeEntry::existing(
+        comms_retention::GROUP,
+        comms_retention::ATTACHMENT_FILES,
+        Some(comms_retention::FAMILY),
+        true,
+        comms_retention::attachment_files,
+    )
+    .cohort(comms_retention::COHORT)
+    .cut(comms_retention::CUT, comms_retention::cut_active),
+    NativeEntry::existing(
+        code_index::MAINTENANCE_GROUP,
+        code_index::MAINTENANCE_STEP,
+        Some(code_index::FAMILY),
+        true,
+        code_index::maintenance_step,
+    )
+    .cut(code_index::CUT, code_index::cut_active),
 ];
+
+/// Every native step whose group no row of the loop inventory holds: each entry declares its
+/// own generation group. They bind after [`NATIVE_STEPS`], in this order.
+pub static GENERATION_STEPS: &[NativeEntry] = &[
+    NativeEntry::generation(
+        code_index::SYNC_GROUP,
+        code_index::SYNC_STEP,
+        Some(code_index::FAMILY),
+        false,
+        code_index_sync_group,
+        code_index::sync_step,
+    )
+    .cut(code_index::CUT, code_index::cut_active),
+    NativeEntry::generation(
+        code_index::TRIGGER_GROUP,
+        code_index::TRIGGER_STEP,
+        Some(code_index::FAMILY),
+        true,
+        code_index_trigger_group,
+        code_index::trigger_step,
+    )
+    .cut(code_index::CUT, code_index::cut_active),
+];
+
+/// Every registered native step: [`NATIVE_STEPS`], then [`GENERATION_STEPS`].
+pub fn registered() -> impl Iterator<Item = &'static NativeEntry> {
+    NATIVE_STEPS.iter().chain(GENERATION_STEPS)
+}
+
+/// The sync worker's own group: Python's daemon task (runner_startup_code_index.py:143-160)
+/// polled every `code_index.sync_worker_interval_seconds` (default 5 s); each pass reports
+/// the configured interval as its next delay.
+fn code_index_sync_group() -> GroupSpec {
+    code_index_group(code_index::SYNC_GROUP, code_index::SYNC_STEP, false)
+}
+
+/// The edit trigger's own group. Python's trigger ran on the daemon's event loop, and the hub
+/// indexes through its own disk, so only the hub runs it. It starts due batches every 5 s.
+fn code_index_trigger_group() -> GroupSpec {
+    code_index_group(code_index::TRIGGER_GROUP, code_index::TRIGGER_STEP, true)
+}
+
+/// A code-index group of one step that runs at start and then every 5 s.
+fn code_index_group(group: &str, step: &str, hub_only: bool) -> GroupSpec {
+    GroupSpec {
+        group: group.to_owned(),
+        origin: GroupOrigin::GenerationNative,
+        segments: vec![SegmentSpec::Native {
+            step: step.to_owned(),
+            skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
+        }],
+        slots: Vec::new(),
+        node_slots: None,
+        hub_only,
+        iteration_timeout: None,
+        cadence: Cadence {
+            first_run: Duration::ZERO,
+            next: Duration::from_secs(5),
+        },
+    }
+}
 
 #[cfg(test)]
 mod compact_workflow_prune_tests {
@@ -535,6 +712,7 @@ mod compact_workflow_prune_tests {
             home: Path::new("/unused"),
             fence: None,
             family: None,
+            native_families: None,
             clock: None,
         };
         assert!((entry.construct)(&context).is_err());

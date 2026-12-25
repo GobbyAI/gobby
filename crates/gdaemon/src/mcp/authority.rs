@@ -72,13 +72,14 @@ use gobby_core::admission::{self, Admission, Caller, LauncherScope};
 use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
+use gobby_workflows::engine::driver::SessionBinding;
 use serde_json::{Value as Json, json};
 use uuid::Uuid;
 
 use crate::front_door::internal_call::VerifiedCredential;
 
-/// The authority of one call. Only [`EffectAuthority::from_verified`] and
-/// [`EffectAuthority::daemon_owned`] build one.
+/// The authority of one call. Only [`EffectAuthority::from_verified`],
+/// [`EffectAuthority::daemon_owned`] and [`EffectAuthority::hook_session`] build one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectAuthority(Kind);
 
@@ -183,6 +184,39 @@ impl EffectAuthority {
         EffectAuthority(Kind::DaemonOwned(authority))
     }
 
+    /// The authority of the session a hook is bound to, read from its stored row: agent class
+    /// when the row names a run, session class otherwise. `None` when the row is no longer in
+    /// the bound project and machine, its machine has no owner, or the read fails.
+    pub(super) async fn hook_session(
+        db: &Pool,
+        session: &SessionBinding,
+    ) -> Option<EffectAuthority> {
+        let client = db.get().await.ok()?;
+        let row = client
+            .query_opt(
+                "SELECT s.agent_run_id, m.owner_user_id
+                 FROM sessions s JOIN machines m ON m.id = s.machine_id
+                 WHERE s.id = $1 AND s.project_id = $2 AND s.machine_id = $3",
+                &[
+                    &session.session_id,
+                    &session.project_id,
+                    &session.machine_id,
+                ],
+            )
+            .await
+            .ok()??;
+        let run: Option<Uuid> = row.try_get(0).ok()?;
+        let owner: Option<Uuid> = row.try_get(1).ok()?;
+        Some(EffectAuthority(Kind::Agent {
+            session_id: session.session_id.to_string(),
+            agent_run_id: run.map(|run| run.to_string()),
+            project_id: session.project_id.to_string(),
+            machine_id: session.machine_id.to_string(),
+            scope_user_id: Some(owner?.to_string()),
+            session_token: run.is_none(),
+        }))
+    }
+
     /// The authority's kind.
     pub fn class(&self) -> AuthorityClass {
         match &self.0 {
@@ -191,6 +225,77 @@ impl EffectAuthority {
             Kind::Agent { .. } => AuthorityClass::Agent,
             Kind::DaemonOwned(_) => AuthorityClass::DaemonOwned,
         }
+    }
+
+    /// Whether this is an agent or session bearer whose verified claims name exactly this
+    /// session, project and machine. Claims that do not parse as ids match nothing.
+    pub(crate) fn binds(&self, session: Uuid, project: Uuid, machine: Uuid) -> bool {
+        let Kind::Agent {
+            session_id,
+            project_id,
+            machine_id,
+            ..
+        } = &self.0
+        else {
+            return false;
+        };
+        let is = |claim: &str, id: Uuid| Uuid::parse_str(claim).is_ok_and(|claim| claim == id);
+        is(session_id, session) && is(project_id, project) && is(machine_id, machine)
+    }
+
+    /// Whether this agent bearer speaks for the stored `(session, project, machine)` row as
+    /// its run's recorded successor, after a `/clear` gave the run a new session while the
+    /// pane kept its token. Consulted only where [`EffectAuthority::binds`] fails.
+    ///
+    /// Python's rule (`clear_run_lineage.py:8-28`, applied by `mcp_policy.py:197-214`): the
+    /// run named by the verified claims is pending or running, its child is `session`, and
+    /// the child names the run back in the claims' project, which is also `dispatch_project`.
+    /// The run, the child and the claims share one machine, a check Python does not make. A
+    /// session token or claims without a run never take this path, and a failed read refuses.
+    pub(crate) async fn binds_run_successor(
+        &self,
+        db: &Pool,
+        (session, project, machine): (Uuid, Uuid, Uuid),
+        dispatch_project: Uuid,
+    ) -> bool {
+        let Kind::Agent {
+            agent_run_id: Some(run),
+            project_id,
+            machine_id,
+            session_token: false,
+            ..
+        } = &self.0
+        else {
+            return false;
+        };
+        let (Ok(run), Ok(claimed_project), Ok(claimed_machine)) = (
+            Uuid::parse_str(run),
+            Uuid::parse_str(project_id),
+            Uuid::parse_str(machine_id),
+        ) else {
+            return false;
+        };
+        if claimed_project != project
+            || claimed_project != dispatch_project
+            || claimed_machine != machine
+        {
+            return false;
+        }
+        let Ok(client) = db.get().await else {
+            return false;
+        };
+        client
+            .query_opt(
+                "SELECT 1 FROM agent_runs run
+                 JOIN sessions child ON child.id = run.child_session_id
+                 WHERE run.id = $1 AND run.status IN ('pending', 'running')
+                   AND run.child_session_id = $2 AND run.machine_id = $4
+                   AND child.agent_run_id = run.id AND child.project_id = $3
+                   AND child.machine_id = $4",
+                &[&run, &session, &project, &machine],
+            )
+            .await
+            .is_ok_and(|row| row.is_some())
     }
 
     /// The daemon-owned authority this is, if it is one.

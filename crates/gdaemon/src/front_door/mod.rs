@@ -22,7 +22,7 @@ pub mod request_path;
 pub mod routes;
 pub mod sessions;
 pub mod surfaces;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod terminal_api;
 pub mod tls;
 pub mod waivers;
@@ -40,7 +40,7 @@ use axum::body::Body;
 use axum::http::header::{CONNECTION, HeaderName, HeaderValue, ORIGIN, UPGRADE};
 use axum::http::{HeaderMap, Request, Response, StatusCode};
 use gobby_core::family::FamilyContext;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use gobby_projects::files_owner::AttachmentRoute;
 
 use health::BackendState;
@@ -54,7 +54,7 @@ use crate::websocket::transport::NativeWs;
 #[derive(Clone)]
 pub struct FrontDoorState {
     pub native: crate::nodes::NativeRoutes,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub runtime: Option<Arc<crate::state::RuntimeState>>,
     pub admission: Option<worker_admission::AdmissionHandle>,
     pub target: SocketAddr,
@@ -73,6 +73,9 @@ pub struct FrontDoorState {
     pub browser_testing: admission::browser::BrowserTesting,
     /// The CORS policy for preflights the front door owns and the responses it makes.
     pub cors: Arc<cors::CorsPolicy>,
+    /// How long a body a handler dropped unread may take to arrive and be discarded before
+    /// its connection closes.
+    pub body_drain: std::time::Duration,
     /// The class A `gobby_session` verifier; without one a class A cookie is refused as a
     /// lookup that cannot be made.
     pub session_cookies: Option<Arc<admission::cookie::SessionCookieVerifier>>,
@@ -92,7 +95,7 @@ impl FrontDoorState {
     ) -> Self {
         Self {
             native: crate::nodes::NativeRoutes::default(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             runtime: None,
             admission: None,
             target,
@@ -105,6 +108,7 @@ impl FrontDoorState {
             context: Arc::new(FamilyContext::unconfigured()),
             browser_testing: admission::browser::BrowserTesting::Python,
             cors: Arc::new(cors::CorsPolicy::default()),
+            body_drain: crate::serve::drain::DEFAULT_BODY_DRAIN,
             session_cookies: None,
             credential_home: None,
             agent_authority: None,
@@ -177,13 +181,13 @@ impl FrontDoorState {
     /// The supervisor's current wait reason for the backend, reported beside its state when
     /// the supervisor is waiting. Read from the runtime so the listener state stays small.
     pub fn backend_wait(&self) -> Option<String> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.runtime
                 .as_ref()
                 .and_then(|runtime| runtime.backend_wait.borrow().clone())
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             None
         }
@@ -215,7 +219,7 @@ enum Door {
         state: Arc<FrontDoorState>,
         table: Arc<RouteTable>,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Node {
         node: Arc<crate::state::NodeServices>,
         ws_listener: bool,
@@ -232,7 +236,17 @@ impl FrontDoor {
         }
     }
 
-    #[cfg(unix)]
+    /// The bound on draining a body a handler dropped unread: the backend door's start
+    /// epoch value, and the default on a node door.
+    pub fn body_drain(&self) -> std::time::Duration {
+        match &self.door {
+            Door::Backend { state, .. } => state.body_drain,
+            #[cfg(any(unix, windows))]
+            Door::Node { .. } => crate::serve::drain::DEFAULT_BODY_DRAIN,
+        }
+    }
+
+    #[cfg(any(unix, windows))]
     pub fn node(node: Arc<crate::state::NodeServices>, ws_listener: bool) -> Self {
         Self {
             door: Door::Node { node, ws_listener },
@@ -255,7 +269,7 @@ impl FrontDoor {
         }
         let (backend_state, table) = match &self.door {
             Door::Backend { state, table } => (&**state, table),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Door::Node { node, ws_listener } => {
                 // The node's own arms read the decoded path; the relay keeps the raw one.
                 let decoded = request_path::DecodedPath::decode(request.uri().path());
@@ -370,6 +384,9 @@ async fn serve_backend(
     peer: SocketAddr,
     request: Request<Body>,
 ) -> Response<Body> {
+    if let Some(response) = table.hook_shutdown_refusal(backend_state, &request) {
+        return response;
+    }
     let mut state = backend_state.clone();
     let mut request = match claims::run_claims(table, &mut state, peer, request).await {
         claims::Flow::Answer(response) => return response,

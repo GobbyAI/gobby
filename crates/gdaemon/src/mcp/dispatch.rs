@@ -8,14 +8,17 @@ use std::time::Duration;
 
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::pending_tool_context::{ContextScope, PendingToolContexts};
 use gobby_workflows::definitions::ToolScope;
 use gobby_workflows::engine::pass::PassDriver;
+use gobby_workflows::evidence::tool_errors::{OpenToolErrorIdentity, gateway_identity};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::authority::{AuthorizedScope, EffectAuthority};
 use super::completion::CompletionInput;
 use super::in_process::VerifiedScopeCaller;
+use crate::front_door::hook_runtime::pre_dispatch_failure::{FailureAttempt, FailureWriter};
 
 mod installed_scope;
 
@@ -39,6 +42,45 @@ pub struct CallContext {
     native_rewrite_stamp: OnceLock<CanonicalCall>,
     /// The scope an allowing policy pass authorized, set by the policy.
     pub authorized_scope: OnceLock<AuthorizedScope>,
+    /// Where completion records the call's gateway step completion, set by an allowing hook
+    /// door policy pass whose authority binds the caller's session row.
+    direct_completion: OnceLock<DirectCompletionTarget>,
+    pub(crate) failure_attempt: OnceLock<Arc<FailureAttempt>>,
+    original_failure_identity: OnceLock<OpenToolErrorIdentity>,
+}
+
+/// The provider-context store and verified scope a gateway step completion is recorded in,
+/// with the caller's call as its own after-tool will report it.
+#[derive(Clone)]
+pub(crate) struct DirectCompletionTarget {
+    store: Arc<PendingToolContexts>,
+    scope: ContextScope,
+    data: Map<String, Value>,
+}
+
+impl DirectCompletionTarget {
+    pub(crate) fn new(
+        store: Arc<PendingToolContexts>,
+        scope: ContextScope,
+        data: Map<String, Value>,
+    ) -> Self {
+        Self { store, scope, data }
+    }
+
+    /// Records the completion, so the provider's after-tool for the call is a duplicate.
+    pub(crate) fn mark(&self) {
+        self.store.mark_direct_completion(self.scope, &self.data);
+    }
+}
+
+/// The scope ids only: the call data holds arguments, which are never printed.
+impl std::fmt::Debug for DirectCompletionTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectCompletionTarget")
+            .field("session", &self.scope.session)
+            .field("project", &self.scope.project)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CallContext {
@@ -55,7 +97,42 @@ impl CallContext {
             policy_stamp: OnceLock::new(),
             native_rewrite_stamp: OnceLock::new(),
             authorized_scope: OnceLock::new(),
+            direct_completion: OnceLock::new(),
+            failure_attempt: OnceLock::new(),
+            original_failure_identity: OnceLock::new(),
         }
+    }
+
+    /// Sets where completion records this call's step completion; a second offer is ignored,
+    /// so a call is marked at most once.
+    pub(crate) fn offer_direct_completion(&self, target: DirectCompletionTarget) {
+        let _ = self.direct_completion.set(target);
+    }
+
+    /// Where completion records this call's step completion, if the policy pass offered one.
+    pub(crate) fn direct_completion(&self) -> Option<&DirectCompletionTarget> {
+        self.direct_completion.get()
+    }
+
+    pub(crate) fn bind_failure_writer(&self, writer: Arc<FailureWriter>) {
+        let attempt = self
+            .failure_attempt
+            .get_or_init(|| Arc::new(FailureAttempt::new(writer)));
+        if let Some(budget) = &self.request_budget {
+            let _ = budget.failure_attempt.set(Arc::clone(attempt));
+        }
+    }
+
+    pub(super) fn preserve_failure_identity(&self, call: &CanonicalCall) {
+        self.original_failure_identity
+            .get_or_init(|| gateway_identity(&call.server, &call.tool, &call.arguments));
+    }
+
+    pub(crate) fn failure_identity(&self, call: &CanonicalCall) -> OpenToolErrorIdentity {
+        self.original_failure_identity
+            .get()
+            .cloned()
+            .unwrap_or_else(|| gateway_identity(&call.server, &call.tool, &call.arguments))
     }
 
     pub(super) fn policy_deadline(&self, limit: std::time::Duration) -> tokio::time::Instant {
@@ -282,6 +359,56 @@ struct ScopeRun {
     definition_name: String,
 }
 
+/// The installed-scope evaluator the gateway policy and a hook's inline calls share: the hook
+/// driver's own pass over the hub. It answers only for a memory write; every other call is
+/// not evaluated, so a session without a definition binding keeps its other Native tools.
+pub(crate) struct InstalledScope {
+    driver: Arc<PassDriver>,
+    pool: Arc<Pool>,
+}
+
+impl InstalledScope {
+    pub(crate) fn new(driver: Arc<PassDriver>, pool: Arc<Pool>) -> Self {
+        Self { driver, pool }
+    }
+
+    /// An evaluator over `pool` with a pass of its own, for a fixture with no hook driver.
+    #[cfg(test)]
+    pub(crate) fn fixture(pool: Arc<Pool>) -> Self {
+        use gobby_workflows::engine::compiled::{CompiledRules, rule_functions};
+        use gobby_workflows::templates::Templates;
+        let rules = CompiledRules::new(Arc::new(rule_functions), Arc::new(Templates::new()));
+        Self::new(Arc::new(PassDriver::new(rules)), pool)
+    }
+
+    /// The installed scope of `caller`'s memory write `call`: `NoMatch` when no rule
+    /// classifies it, and `NotEvaluated` for any call that is not a memory write.
+    pub(crate) async fn memory_write_scope(
+        &self,
+        caller: &VerifiedScopeCaller<'_>,
+        call: &CanonicalCall,
+    ) -> Result<ToolScopeEvaluation, PolicyError> {
+        if !super::in_process::requires_memory_write_scope(&call.server, &call.tool) {
+            return Ok(ToolScopeEvaluation::NotEvaluated);
+        }
+        evaluate_scope(&self.driver, &self.pool, caller, call).await
+    }
+}
+
+/// The installed scope of `caller`'s `call`, with no rule matching it read as `NoMatch`.
+async fn evaluate_scope(
+    driver: &PassDriver,
+    pool: &Arc<Pool>,
+    caller: &VerifiedScopeCaller<'_>,
+    call: &CanonicalCall,
+) -> Result<ToolScopeEvaluation, PolicyError> {
+    Ok(
+        evaluate_verified_installed_scope(driver, pool, caller, call)
+            .await?
+            .map_or(ToolScopeEvaluation::NoMatch, ToolScopeEvaluation::Decision),
+    )
+}
+
 #[cfg(test)]
 struct FixtureEffectPolicy<'a> {
     driver: &'a PassDriver,
@@ -308,13 +435,7 @@ impl PreDispatch for FixtureEffectPolicy<'_> {
         caller: &'a VerifiedScopeCaller<'_>,
         call: &'a CanonicalCall,
     ) -> BoxFut<'a, Result<ToolScopeEvaluation, PolicyError>> {
-        Box::pin(async move {
-            Ok(
-                evaluate_verified_installed_scope(self.driver, self.pool, caller, call)
-                    .await?
-                    .map_or(ToolScopeEvaluation::NoMatch, ToolScopeEvaluation::Decision),
-            )
-        })
+        Box::pin(evaluate_scope(self.driver, self.pool, caller, call))
     }
 }
 
@@ -396,6 +517,14 @@ fn installed_scope_refuses_owner_drift_after_evaluation() {
 /// The hook point after a native dispatch: called once per dispatched call with the call
 /// as dispatched and the tool's raw result, before that result is shaped for the client.
 pub trait PostDispatch: Send + Sync {
+    /// Verify the native completion authority before entering the handler.
+    fn arm_native<'a>(
+        &'a self,
+        _finish: &'a super::completion::Finish<'_>,
+    ) -> BoxFut<'a, Result<Option<super::completion::native_after::ArmedNativeAfter>, Value>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Observes one dispatched call and its result.
     fn after<'a>(
         &'a self,

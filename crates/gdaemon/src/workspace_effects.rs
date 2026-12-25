@@ -12,14 +12,14 @@ use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 
 pub(crate) mod composition;
-mod owners;
+pub(crate) mod owners;
 mod read_service;
 
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "dormant until workspace placement activation")
 )]
-mod placement;
+pub(crate) mod placement;
 pub(crate) use placement::restore as restore_occupancy;
 
 /// Asks one owner set within the per-call bound. Every op error, and every reply that

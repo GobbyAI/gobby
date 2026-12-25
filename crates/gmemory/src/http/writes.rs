@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::{PREFIX, StoreState, error, internal_error, unavailable};
 use crate::{
+    mark_due::Scheduled,
     store::{MemoryStore, MemoryType, StoreError},
     write::{
         policy::{MAX_SUPERSEDES, ScopeError, WriteScope, over_content_cap},
@@ -58,7 +59,7 @@ pub(super) fn router() -> Router<StoreState> {
 }
 
 async fn create(State(state): State<StoreState>, parts: Parts, body: Bytes) -> WriteReply {
-    let scope = scope(&parts)?;
+    scope(&parts)?;
     let mut fields = Fields::required(&parts.headers, &body)?;
     let content = fields.required_text("content", None);
     let rationale = fields.required_text("rationale", Some(500));
@@ -74,15 +75,9 @@ async fn create(State(state): State<StoreState>, parts: Parts, body: Bytes) -> W
     fields.finish()?;
 
     // An empty project selects the default, as Python's `or` does.
-    let project_id = match (project_id.filter(|id| !id.is_empty()), scope.owner()) {
-        (Some(id), _) if !scope.may_target(&id) => return Err(forbidden()),
-        (_, Some(owner)) => owner.to_string(),
-        (Some(id), None) => id,
-        (None, None) => PERSONAL_PROJECT_ID.to_owned(),
-    };
-    if !scope.may_claim_session(source_session_id.as_deref()) {
-        return Err(forbidden());
-    }
+    let project_id = project_id
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| PERSONAL_PROJECT_ID.to_owned());
     // Python answers every create failure past validation with a 500.
     if over_content_cap(&content).is_some() {
         return Err(internal_error().into());
@@ -109,10 +104,12 @@ async fn create(State(state): State<StoreState>, parts: Parts, body: Bytes) -> W
         for id in &new.supersedes {
             projection::purge_hidden(store, *id).await;
         }
+        let wake = store.mark_due_wake(&created.record, created.wake_outcome());
         let mut record = created.record;
         if !created.deduped {
             projection::reconcile(store, &mut record, None, false).await;
         }
+        wake.and_then(Scheduled::start);
         Ok((StatusCode::CREATED, Json(record)).into_response())
     })
     .await
@@ -124,7 +121,7 @@ async fn update(
     parts: Parts,
     body: Bytes,
 ) -> WriteReply {
-    let scope = scope(&parts)?;
+    scope(&parts)?;
     let id = parse_id(&raw_id)?;
     let mut fields = Fields::required(&parts.headers, &body)?;
     let content = fields.optional_text("content");
@@ -140,7 +137,7 @@ async fn update(
         memory_type,
         rationale: None,
     };
-    apply(state, raw_id, id, scope, change).await
+    apply(state, raw_id, id, change).await
 }
 
 async fn restore(
@@ -148,9 +145,9 @@ async fn restore(
     Path(raw_id): Path<String>,
     parts: Parts,
 ) -> WriteReply {
-    let scope = scope(&parts)?;
+    scope(&parts)?;
     let id = parse_id(&raw_id)?;
-    apply(state, raw_id, id, scope, Change::Restore).await
+    apply(state, raw_id, id, Change::Restore).await
 }
 
 async fn promote(
@@ -159,13 +156,13 @@ async fn promote(
     parts: Parts,
     body: Bytes,
 ) -> WriteReply {
-    let scope = scope(&parts)?;
+    scope(&parts)?;
     let id = parse_id(&raw_id)?;
     if let Some(mut fields) = Fields::optional_body(&parts.headers, &body)? {
         fields.forbid_all();
         fields.finish()?;
     }
-    apply(state, raw_id, id, scope, Change::SetGlobal(true)).await
+    apply(state, raw_id, id, Change::SetGlobal(true)).await
 }
 
 async fn demote(
@@ -173,9 +170,9 @@ async fn demote(
     Path(raw_id): Path<String>,
     parts: Parts,
 ) -> WriteReply {
-    let scope = scope(&parts)?;
+    scope(&parts)?;
     let id = parse_id(&raw_id)?;
-    apply(state, raw_id, id, scope, Change::SetGlobal(false)).await
+    apply(state, raw_id, id, Change::SetGlobal(false)).await
 }
 
 async fn move_project(
@@ -184,22 +181,12 @@ async fn move_project(
     parts: Parts,
     body: Bytes,
 ) -> WriteReply {
-    let scope = scope(&parts)?;
+    scope(&parts)?;
     let id = parse_id(&raw_id)?;
     let mut fields = Fields::required(&parts.headers, &body)?;
     let project_id = fields.required_text("new_project_id", None);
     fields.finish()?;
-    if !scope.may_target(&project_id) {
-        // A memory the caller does not own stays concealed, whatever the target is.
-        return Err(
-            match started(&state)?.is_owned_by(id, scope.owner()).await {
-                Ok(true) => forbidden(),
-                Ok(false) => failure(&raw_id, &StoreError::NotFound),
-                Err(error) => failure(&raw_id, &error),
-            },
-        );
-    }
-    apply(state, raw_id, id, scope, Change::Move(project_id)).await
+    apply(state, raw_id, id, Change::Move(project_id)).await
 }
 
 async fn delete(
@@ -207,11 +194,11 @@ async fn delete(
     Path(raw_id): Path<String>,
     parts: Parts,
 ) -> WriteReply {
-    let scope = scope(&parts)?;
+    scope(&parts)?;
     let id = parse_id(&raw_id)?;
     detached(async move {
         let store = started(&state)?;
-        let previous = match store.delete(id, scope.owner()).await {
+        let previous = match store.delete(id, None).await {
             Ok(previous) => previous,
             Err(StoreError::NotFound) => {
                 return Err(error(StatusCode::NOT_FOUND, "Memory not found").into());
@@ -224,17 +211,11 @@ async fn delete(
     .await
 }
 
-async fn apply(
-    state: StoreState,
-    raw_id: String,
-    id: Uuid,
-    scope: WriteScope,
-    change: Change,
-) -> WriteReply {
+async fn apply(state: StoreState, raw_id: String, id: Uuid, change: Change) -> WriteReply {
     detached(async move {
         let store = started(&state)?;
         let changed = store
-            .change(id, scope.owner(), &change)
+            .change(id, None, &change)
             .await
             .map_err(|error| failure(&raw_id, &error))?;
         let mut record = changed.record;

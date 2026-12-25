@@ -81,6 +81,7 @@ pub async fn resolve_task_repo_path(
         current_machine: scope.current_machine,
         caller_machine: scope.caller_machine,
         project_path: scope.project_path,
+        any_registered_root: false,
     };
     resolve_checkout(client, Some(scope.task_id), &project_scope).await
 }
@@ -96,12 +97,14 @@ pub struct ProjectCheckoutScope<'a> {
     pub caller_machine: Option<&'a str>,
     /// An explicit `project_path` argument.
     pub project_path: Option<&'a str>,
+    /// Also accept an explicit path under any project's root on this machine
+    /// (`_registered_project_roots`).
+    pub any_registered_root: bool,
 }
 
 /// Return the validated, symlink-free working directory of `scope`'s project: its checkout
-/// root on this machine, or an explicit path under that root or a registered overlay of it.
-/// Python also admits any other project's root on the machine; a project-scoped scan never
-/// reads another project's repository here.
+/// root on this machine, or an explicit path under that root, a registered overlay of it or,
+/// when the scope allows it, any project's root on this machine.
 pub async fn resolve_project_repo_path(
     client: &Client,
     scope: &ProjectCheckoutScope<'_>,
@@ -136,17 +139,17 @@ async fn resolve_checkout(
             resolve_existing_dir(&root, "project checkout root").map_err(RepoPathRefusal::Path)
         );
     };
-    validated_explicit_path(client, task_id, project, machine, project_path).await
+    validated_explicit_path(client, task_id, scope, project_path).await
 }
 
 /// `_validated_explicit_path`.
 async fn validated_explicit_path(
     client: &Client,
     task_id: Option<&str>,
-    project: &str,
-    machine: &str,
+    scope: &ProjectCheckoutScope<'_>,
     project_path: &str,
 ) -> Refusable<PathBuf> {
+    let (project, machine) = (scope.project_id, scope.current_machine);
     let candidate = match resolve_existing_dir(project_path, "project_path") {
         Ok(candidate) => candidate,
         Err(message) => return Ok(Err(RepoPathRefusal::Path(message))),
@@ -164,18 +167,34 @@ async fn validated_explicit_path(
     if let Some(registered) = registered_overlay(client, machine, project, project_path).await? {
         return Ok(Ok(PathBuf::from(registered)));
     }
-    let Some(task_id) = task_id else {
-        return Ok(Err(RepoPathRefusal::Path(
-            PROJECT_OUTSIDE_MESSAGE.to_owned(),
-        )));
-    };
     let mut roots: Vec<String> = primary.into_iter().collect();
-    roots.extend(task_allowed_roots(client, task_id, machine).await?);
+    let outside = if let Some(task_id) = task_id {
+        roots.extend(task_allowed_roots(client, task_id, machine).await?);
+        OUTSIDE_MESSAGE
+    } else {
+        if scope.any_registered_root {
+            roots.extend(registered_project_roots(client, machine).await?);
+        }
+        PROJECT_OUTSIDE_MESSAGE
+    };
     Ok(if is_under_any_root(&candidate, &roots) {
         Ok(candidate)
     } else {
-        Err(RepoPathRefusal::Path(OUTSIDE_MESSAGE.to_owned()))
+        Err(RepoPathRefusal::Path(outside.to_owned()))
     })
+}
+
+/// `_registered_project_roots`: every project's checkout root on this machine.
+async fn registered_project_roots(client: &Client, machine: &str) -> Result<Vec<String>, Error> {
+    client
+        .query(
+            "SELECT root_path FROM project_checkouts WHERE machine_id = $1::text::uuid",
+            &[&machine],
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect()
 }
 
 /// A `require_root` refusal.

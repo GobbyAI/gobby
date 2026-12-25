@@ -181,6 +181,26 @@ impl RouteTable {
         Self { entries, websocket }
     }
 
+    /// Answer live Native hook requests during a committed admission gap, before auth.
+    pub(super) fn hook_shutdown_refusal(
+        &self,
+        state: &FrontDoorState,
+        request: &Request,
+    ) -> Option<Response<Body>> {
+        (!state.ws_listener
+            && super::worker_admission::hook_shutdown_gap(
+                state.admission.as_ref(),
+                request.method(),
+                request.uri().path(),
+                request.headers(),
+            )
+            && self.lookup(request.uri().path()).is_some_and(|entry| {
+                entry.backend == RouteBackend::Native
+                    && entry.family.name() == gobby_ingress::family::HOOKS_FAMILY
+            }))
+        .then(crate::admin_lifecycle::bodies::shutdown_in_progress)
+    }
+
     /// Serve one non-upgrade request.
     pub async fn dispatch(&self, state: &FrontDoorState, mut request: Request) -> Response<Body> {
         self.mark_screen(&mut request);
@@ -196,7 +216,7 @@ impl RouteTable {
         // The class B step runs before any forward, so under the native owner a failing
         // candidate is refused even where no entry, or a Proxy entry, would proxy it.
         // Under the Python owner the step declines every candidate, which is forwarded.
-        let request = match browser_testing::step(state, request).await {
+        let mut request = match browser_testing::step(state, request).await {
             Step::Proceed(request) => request,
             Step::Decline(request) => return unclaimed(state, request, false).await,
             Step::Answer(response) => return response,
@@ -204,6 +224,23 @@ impl RouteTable {
         let Some(entry) = entry.filter(|entry| entry.backend != RouteBackend::Proxy) else {
             return unclaimed(state, request, entry.is_some()).await;
         };
+        if let Some(refusal) = self.hook_shutdown_refusal(state, &request) {
+            return refusal;
+        }
+        let Ok(open) = super::worker_admission::hooks_admission(
+            state,
+            entry.family.name(),
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+        ) else {
+            return state.backend_unavailable();
+        };
+        if entry.backend == RouteBackend::Native
+            && let Some(open) = open
+        {
+            request.extensions_mut().insert(open);
+        }
         // The family reads the admission in `claims()`. A claimed refusal is answered and
         // the handler never runs; a request the family does not claim reaches the proxy
         // unchanged, since the proxy forwards no extension. The family and its router see
@@ -230,6 +267,31 @@ impl RouteTable {
             ),
             refusal => refusal,
         };
+        if refusal.is_none()
+            && entry.backend == RouteBackend::Native
+            && entry.family.name() == gobby_ingress::family::HOOKS_FAMILY
+            && request.method() == Method::POST
+            && request.uri().path() == "/api/hooks/execute"
+        {
+            use crate::hold_open_interactions::IngressAuthority;
+            use gobby_ingress::adapter_execution::InteractionAuthority;
+
+            let authority = match &state.admission {
+                Some(handle) => Some(IngressAuthority::Worker(
+                    super::worker_admission::LegFence::capture(handle),
+                )),
+                None if !state.client.forwards() => {
+                    gobby_core::postgres_pool::FenceCapture::current().map(IngressAuthority::Native)
+                }
+                None => None,
+            };
+            request.extensions_mut().remove::<InteractionAuthority>();
+            if let Some(authority) = authority {
+                request
+                    .extensions_mut()
+                    .insert(InteractionAuthority::new(authority));
+            }
+        }
         let (parts, body) = request.into_parts();
         // Compare can claim an admitted operator after decoding the path. Native PATCH
         // requires the exact raw route, so an alias keeps its existing fallback.
@@ -823,7 +885,7 @@ mod tests {
         // The terminal default is paired with the host-mode assertion above.
         for family in FAMILIES {
             let expected = match family.name() {
-                "admin_lifecycle" | "startup_progress" => RouteBackend::Native,
+                "admin_lifecycle" | "hooks" | "rules" | "startup_progress" => RouteBackend::Native,
                 "terminal_ws" => continue,
                 _ => RouteBackend::Proxy,
             };

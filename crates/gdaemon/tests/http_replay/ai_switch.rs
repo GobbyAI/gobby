@@ -48,6 +48,7 @@ use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, mint_session_token, write_capability_signing_key,
 };
 use gobby_test_support::hub_guard::{HARNESS_DATABASE_PREFIX, check_derived_url, run_database_pid};
+use gobby_test_support::ports;
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -504,6 +505,21 @@ fn replay_vector_url(vectors: SocketAddr) -> anyhow::Result<String> {
         "invalid replay vector endpoint"
     );
     Ok(format!("http://{vectors}"))
+}
+
+/// Binds the fixture vector server on a kernel-chosen loopback port that [`replay_vector_url`]
+/// accepts. A port gtest-support's picker excludes (a shared or hub port) stays bound while the
+/// next one is taken, so the kernel cannot hand it back, and the kept listener is never dropped
+/// and rebound.
+async fn vector_listener() -> anyhow::Result<tokio::net::TcpListener> {
+    let mut passed_over = Vec::new();
+    loop {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        if !ports::is_excluded(listener.local_addr()?.port()) {
+            return Ok(listener);
+        }
+        passed_over.push(listener);
+    }
 }
 
 fn replay_pool(url: &str) -> anyhow::Result<Arc<Pool>> {
@@ -1263,7 +1279,7 @@ fn observe_native(
             let door = native_door(home.path(), pool, extensions, &operator_key, live)?;
             return send(&door, request(spec, credential, &operator_key)?).await;
         }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let listener = vector_listener().await?;
         let endpoint = listener.local_addr()?;
         let gate: CrashGate = Default::default();
         let router = vector_router(Arc::clone(&vectors)).layer(middleware::from_fn_with_state(gate.clone(), vector_boundary));

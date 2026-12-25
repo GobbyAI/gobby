@@ -4,12 +4,13 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::admin_lifecycle::blockers::PgBlockerCounts;
 use gobby_daemon::admin_lifecycle::ports::{BlockerCounts, Blockers, PortUnavailable};
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use uuid::Uuid;
+
+use crate::fixture_database::migrated_database;
 
 const MACHINE: Uuid = Uuid::from_u128(1);
 const OTHER_MACHINE: Uuid = Uuid::from_u128(2);
@@ -28,14 +29,8 @@ async fn fixture(seed: fn(&mut postgres::Client) -> Result<()>) -> Result<Option
     );
     tokio::task::spawn_blocking(move || {
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
-        let run = start_run_database(&guard)?;
+        let run = migrated_database(&guard)?;
         let mut client = connect_readwrite_without_grant(run.url())?;
-        SchemaRunner::new(&mut client, "public")?
-            .with_catalog_lock_wait(
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            )
-            .apply()?;
         client.execute(
             "INSERT INTO users (id, email, name, password_hash) \
              VALUES ($1, 'blockers@example.test', 'Fixture', 'fixture')",

@@ -1,16 +1,20 @@
 //! Which loaded rules apply to this event (`rule_selection.py`), and which effects the event
 //! selects (`_effect_matches_event`).
 
-use serde_json::{Map, Value as Json};
+use serde_json::{Map, Value as Json, json};
 
 use crate::definitions::EffectType;
 use crate::matching::selectors::{
     RuleFacts, Selection, agent_scope_matches, binds_named_definition,
 };
 use crate::matching::{CommandPatterns, command_patterns_match};
-use crate::normalize::is_shell_tool;
+use crate::normalize::{
+    call_tool_arguments_refusal, canonical_call_tool_input, is_shell_tool, rule_tool_input_error,
+};
 
 use super::compiled::{CompiledEffect, CompiledRule, PatternSlot};
+use super::injected_text::truthy;
+use super::lifecycle::is_gobby_call_tool;
 
 /// Active rules (`_filter_by_active_rules`, rule_selection.py:110-139) whose audience, agent
 /// scope and rule-level tools admit this event. Mandatory rules are always active; a resolved
@@ -77,11 +81,62 @@ fn rule_tools_match(tools: Option<&[String]>, data: &Map<String, Json>) -> bool 
         .is_some_and(|name| tools.iter().any(|tool| tool == name))
 }
 
-/// The tool input the event carries: `tool_input`, else `arguments`, when it is an object.
+/// The event's own tool input, when it is an object: what the command selector and an input
+/// rewrite read (effects.py:384-389, evaluation.py:202-206). `arguments` is never read here.
+pub(super) fn event_tool_input(data: &Map<String, Json>) -> Option<&Map<String, Json>> {
+    data.get("tool_input").and_then(Json::as_object)
+}
+
+/// The input rule conditions and the target task read: the first of `tool_input` and
+/// `arguments` that carries anything, when it is an object, and `None` (read as `{}`)
+/// otherwise (`tool_input or arguments or {}`, templating.py:222-224, event_utils.py:61-63).
 pub(super) fn tool_input(data: &Map<String, Json>) -> Option<&Map<String, Json>> {
-    data.get("tool_input")
+    ["tool_input", "arguments"]
+        .into_iter()
+        .filter_map(|field| data.get(field))
+        .find(|value| truthy(value))
         .and_then(Json::as_object)
-        .or_else(|| data.get("arguments").and_then(Json::as_object))
+}
+
+/// The tool input rule conditions read (`_rule_tool_input`, templating.py:213-251), or `None`
+/// when normalization marked it unavailable or it is a non-object: Python then hands
+/// conditions an `UnavailableToolInput` whose every read raises, and a rule naming
+/// `tool_input` fails closed for block effects and open for others. A proxied `call_tool`
+/// shows its target's arguments with the routing pair overlaid, or, when the proxy refuses
+/// them, the wrapper without them plus a typed `call_tool_arguments_error`.
+pub(super) fn rule_tool_input(data: &Map<String, Json>) -> Option<Map<String, Json>> {
+    if rule_tool_input_error(data).is_some() {
+        return None;
+    }
+    let raw = tool_input(data).cloned().unwrap_or_default();
+    let name = data.get("tool_name").and_then(Json::as_str);
+    if !name.is_some_and(is_gobby_call_tool) {
+        return Some(raw);
+    }
+    let wrapper = canonical_call_tool_input(&raw);
+    if let Some((field, code)) = call_tool_arguments_refusal(&raw) {
+        let mut input: Map<String, Json> = wrapper
+            .into_iter()
+            .filter(|(key, _)| key != "arguments" && key != "args")
+            .collect();
+        input.insert(
+            "call_tool_arguments_error".to_owned(),
+            json!({"field": field, "code": code}),
+        );
+        return Some(input);
+    }
+    Some(match wrapper.get("arguments") {
+        Some(Json::Object(inner)) => {
+            let mut input = inner.clone();
+            for field in ["server_name", "tool_name"] {
+                if let Some(value) = wrapper.get(field) {
+                    input.insert(field.to_owned(), value.clone());
+                }
+            }
+            input
+        }
+        _ => wrapper,
+    })
 }
 
 /// `_effect_matches_event`: the effect's tool, MCP tool and command selectors.
@@ -121,7 +176,7 @@ pub(super) fn effect_matches_event(effect: &CompiledEffect, data: &Map<String, J
 /// The command selector. A refused `command_pattern` selects (it fails closed); a refused
 /// `command_not_pattern` exempts nothing, so an unresolved pattern never grants authority.
 fn command_selects(effect: &CompiledEffect, data: &Map<String, Json>) -> bool {
-    let command = match tool_input(data).and_then(|input| input.get("command")) {
+    let command = match event_tool_input(data).and_then(|input| input.get("command")) {
         Some(command) => Some(command),
         None => data.get("command"),
     };

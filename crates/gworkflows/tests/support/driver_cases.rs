@@ -167,6 +167,7 @@ pub fn step_binding(session_id: Uuid) -> SessionBinding {
         project_id: Uuid::from_u128(45),
         source: "codex".into(),
         external_id: "step-fixture".into(),
+        agent_matches: false,
     }
 }
 
@@ -188,6 +189,7 @@ pub fn input<'a>(
         admission,
         ownership: None,
         session_queries: None,
+        task_queries: None,
     }
 }
 

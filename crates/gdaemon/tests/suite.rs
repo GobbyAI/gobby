@@ -14,11 +14,9 @@ mod admin_lifecycle;
 #[path = "agent_workspace_maintenance.rs"]
 mod agent_workspace_maintenance;
 mod agent_workspaces;
+mod agent_workspaces_routed;
 mod fixture_database;
 mod hook_session_end_termination;
-
-#[path = "fixtures/host_process.rs"]
-mod host_process_fixture;
 
 #[path = "node_support/mod.rs"]
 mod node_support;
@@ -72,12 +70,17 @@ mod ag4_checkouts_admission;
 mod ag4_checkouts_cleanup;
 mod ag4_checkouts_delete;
 
+#[path = "ag4_cargo_target_link.rs"]
+#[cfg(unix)]
+mod ag4_cargo_target_link;
 #[path = "ag4_checkouts_attribution.rs"]
 mod ag4_checkouts_attribution;
 #[path = "ag4_checkouts_create.rs"]
 mod ag4_checkouts_create;
 #[path = "ag4_checkouts_mcp_callers.rs"]
 mod ag4_checkouts_mcp_callers;
+#[path = "ag4_checkouts_merge.rs"]
+mod ag4_checkouts_merge;
 #[path = "ag4_checkouts_read.rs"]
 mod ag4_checkouts_read;
 #[path = "ag4_checkouts_status.rs"]
@@ -113,6 +116,19 @@ mod child_watchdog;
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
+#[cfg(unix)]
+mod comms_activation_attachments;
+#[cfg(unix)]
+mod comms_activation_lifecycle;
+mod comms_activation_logging;
+mod comms_activation_operator;
+#[cfg(unix)]
+mod comms_activation_providers;
+#[cfg(unix)]
+mod comms_activation_telegram;
+#[cfg(unix)]
+mod comms_send_ops;
+
 #[path = "compare.rs"]
 mod compare;
 
@@ -136,6 +152,9 @@ mod cron_runtime;
 #[path = "cron_system_jobs.rs"]
 mod cron_system_jobs;
 
+#[path = "cwd_marker_checkouts.rs"]
+mod cwd_marker_checkouts;
+
 #[path = "decoded_path.rs"]
 mod decoded_path;
 
@@ -153,6 +172,10 @@ mod front_door;
 
 #[path = "full_daemon.rs"]
 mod full_daemon;
+
+#[cfg(unix)]
+#[path = "full_daemon_hook_claims.rs"]
+mod full_daemon_hook_claims;
 
 #[path = "full_daemon_session_token.rs"]
 mod full_daemon_session_token;
@@ -175,6 +198,9 @@ mod hook_execution;
 #[path = "hook_inbox_drain.rs"]
 mod hook_inbox_drain;
 
+#[path = "hook_receipt_retention.rs"]
+mod hook_receipt_retention;
+
 #[path = "hook_skill_metadata.rs"]
 mod hook_skill_metadata;
 
@@ -190,6 +216,9 @@ mod hooks_ingress;
 #[path = "hooks_node.rs"]
 mod hooks_node;
 
+#[path = "hooks_node_door.rs"]
+mod hooks_node_door;
+
 #[path = "hooks_policy.rs"]
 mod hooks_policy;
 
@@ -198,6 +227,9 @@ mod hooks_receipts;
 
 #[path = "hooks_replay.rs"]
 mod hooks_replay;
+
+#[path = "hooks_thread_credential.rs"]
+mod hooks_thread_credential;
 
 #[path = "hooks_webhooks.rs"]
 mod hooks_webhooks;
@@ -304,6 +336,7 @@ mod mcp_discovery;
 #[path = "mcp_gateway.rs"]
 mod mcp_gateway;
 mod mem2_dispatch_gateway;
+mod memory_cutover;
 mod memory_dream;
 
 #[cfg(unix)]
@@ -352,6 +385,9 @@ mod mcp_proxy_compat;
 #[path = "mcp_registry_hook.rs"]
 mod mcp_registry_hook;
 
+#[path = "mcp_resolve.rs"]
+mod mcp_resolve;
+
 #[cfg(unix)]
 #[path = "native_daemon_notices.rs"]
 mod native_daemon_notices;
@@ -374,11 +410,19 @@ mod mcp_runtime;
 #[cfg(unix)]
 mod mcp_session;
 
+#[cfg(unix)]
+#[path = "mcp_session_argument.rs"]
+mod mcp_session_argument;
+
 #[path = "native_ws_transport.rs"]
 mod native_ws_transport;
 
 #[path = "node_agents.rs"]
 mod node_agents;
+
+#[cfg(windows)]
+#[path = "node_support/launch_tests.rs"]
+mod windows_node_launch;
 
 #[path = "node_checkouts.rs"]
 mod node_checkouts;
@@ -424,6 +468,9 @@ mod node_terminate_run;
 #[path = "node_terminate_verdict.rs"]
 mod node_terminate_verdict;
 
+#[path = "node_workspace_bind.rs"]
+mod node_workspace_bind;
+
 #[path = "nodes.rs"]
 mod nodes;
 
@@ -435,6 +482,9 @@ mod obs_observations;
 
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
+
+#[path = "obs_status.rs"]
+mod obs_status;
 
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
@@ -530,6 +580,9 @@ mod startup_identity;
 #[cfg(unix)]
 mod startup_no_worker;
 
+#[cfg(windows)]
+mod windows_native_start;
+
 #[path = "startup_progress_row.rs"]
 #[cfg(unix)]
 mod startup_progress_row;
@@ -544,8 +597,14 @@ mod startup_sequence;
 #[path = "tasks_read.rs"]
 mod tasks_read;
 
+#[path = "tasks_operator.rs"]
+mod tasks_operator;
+
+#[cfg(unix)]
+mod task_candidates;
 #[cfg(unix)]
 mod task_checkout_probe;
+mod task_session_activity;
 mod task_write_replay;
 #[path = "tasks_write.rs"]
 mod tasks_write;

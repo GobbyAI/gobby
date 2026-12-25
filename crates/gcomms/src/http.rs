@@ -67,7 +67,7 @@ async fn list_messages(family: &CommsFamily, request: Request) -> Response<Body>
 /// not, is refused as off its matrix. No request to these rows produces a runtime grant, an
 /// in-process call or daemon-owned work, and the family declares no browser scope, so the
 /// front door has refused a confined caller before this runs.
-fn admit(parts: &Parts) -> Result<&Caller, Refusal> {
+pub(crate) fn admit(parts: &Parts) -> Result<&Caller, Refusal> {
     match admission::of(parts) {
         Admission::Rejected(refusal) => Err(refusal.clone()),
         Admission::Unauthenticated => {
@@ -109,7 +109,7 @@ fn python_row(message: &CommsMessage) -> Value {
         "session_id": message.session_id.map(|id| id.to_string()),
         "status": message.status,
         "error": message.error,
-        "metadata_json": message.metadata_json,
+        "metadata_json": crate::model::without_sink_metadata(&message.metadata_json),
     })
 }
 
@@ -124,4 +124,41 @@ fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::inbound::files::ATTACHMENT_SHA256_KEY;
+    use crate::model::Direction;
+
+    #[test]
+    fn message_projection_keeps_sink_owned_metadata_internal() {
+        let row = CommsMessage {
+            id: Uuid::nil(),
+            channel_id: Uuid::nil(),
+            direction: Direction::Inbound,
+            content: "fixture".into(),
+            created_at: Utc::now(),
+            identity_id: None,
+            content_type: "text".into(),
+            platform_message_id: None,
+            platform_thread_id: None,
+            session_id: None,
+            status: "received".into(),
+            error: None,
+            metadata_json: json!({
+                "platform_channel_id": "room",
+                (ATTACHMENT_SHA256_KEY): {"fixture": "private"},
+                "operator_question": {"kind": "terminal"},
+            }),
+        };
+        assert_eq!(
+            python_row(&row)["metadata_json"],
+            json!({"platform_channel_id": "room"})
+        );
+    }
 }

@@ -581,6 +581,12 @@ class TestDaemonConfig:
         assert config.hooks.provider_timeout == 120
         assert config.hooks.additional_context_limit == 9_950
         assert config.hooks.additional_context_limits == {}
+        assert config.hooks.blocking_call_reserve == 2
+
+    @pytest.mark.unit
+    def test_blocking_call_reserve_is_never_negative(self) -> None:
+        with pytest.raises(ValidationError, match="blocking_call_reserve"):
+            DaemonConfig.model_validate({"hooks": {"blocking_call_reserve": -0.5}})
 
     @pytest.mark.unit
     def test_default_hook_timeouts_expire_inside_the_transport_window(self) -> None:
@@ -1577,3 +1583,19 @@ class TestAllConfigClassesInstantiate:
         assert len(configs) == 24
         for config in configs:
             assert config is not None
+
+
+class TestHttpBodyDrainTimeout:
+    """The front door's bound on discarding a body its handler left unread."""
+
+    def test_default_is_one_second(self) -> None:
+        assert DaemonConfig().http_body_drain_timeout_ms == 1000
+
+    @pytest.mark.parametrize("value", [1, 2000])
+    def test_accepts_its_bounds(self, value: int) -> None:
+        assert DaemonConfig(http_body_drain_timeout_ms=value).http_body_drain_timeout_ms == value
+
+    @pytest.mark.parametrize("value", [0, -1, 2001, "1000", 1000.0, True])
+    def test_rejects_out_of_range_and_non_integer_values(self, value: object) -> None:
+        with pytest.raises(ValidationError, match="http_body_drain_timeout_ms"):
+            DaemonConfig.model_validate({"http_body_drain_timeout_ms": value})

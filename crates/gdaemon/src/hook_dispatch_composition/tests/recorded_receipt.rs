@@ -25,12 +25,16 @@ use serde_json::{Map, Value};
 use super::*;
 use crate::{
     front_door::{
-        hook_execution::{HookExecution, ReceiptStore, RulePass},
+        hook_execution::{
+            HookExecution, ReceiptStore, RulePass,
+            lanes::{LaneHandles, fixture_handles},
+        },
         hook_runtime::policy::UnboundActivation,
     },
     hook_deferred_activation::{
         HubDeferredMaterialization, MaterializedActivation, TranscriptRederive, UnboundStep,
     },
+    mcp::registry_hook::NativeToolsSlot,
     websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher},
 };
 
@@ -121,7 +125,7 @@ impl ProcessIdentity for ReceiptLifecyclePorts {
     }
 }
 
-fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
+pub(super) fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
     let ports = Arc::new(ReceiptLifecyclePorts);
     Arc::new(NativeLifecycle::new(
         ports.clone(),
@@ -131,7 +135,7 @@ fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
     ))
 }
 
-fn recorded_staged_case() -> Result<Value> {
+pub(super) fn recorded_staged_case() -> Result<Value> {
     let delivery: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/contracts/rules/cases/delivery.json"
@@ -205,6 +209,7 @@ impl MaterializedActivation for DeferredStartupFailure {
         _: &'a mut HookEvent,
         _: &'a SessionRow,
         _: Option<&'a str>,
+        _: Instant,
     ) -> BoxFut<'a, Result<Vec<ContextPart>, HandlerError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
@@ -300,6 +305,7 @@ fn deferred_activation_error_prepares_staged_startup_effects() -> Result<()> {
                 status: Arc::clone(&status),
                 hub_machine: HUB,
                 rules: startup.clone(),
+                tools: Arc::new(NativeToolsSlot::default()),
                 webhooks: startup.clone(),
                 help: startup.clone(),
                 body: startup.clone(),
@@ -336,11 +342,11 @@ fn deferred_activation_error_prepares_staged_startup_effects() -> Result<()> {
                 requests: Mutex::default(),
                 prepared: Mutex::default(),
             });
-            let mut manager = HookManager::default().with_receipt_preparation(probe.clone());
+            let manager = HookManager::default().with_receipt_preparation(probe.clone());
             let mut delivery = event(LOCAL_SESSION);
             let response = composition
                 .dispatch(
-                    &mut manager,
+                    &manager,
                     AdmittedDelivery {
                         event: &mut delivery,
                         receipt_delivery_id: Some(DORMANT_DELIVERY_ID),
@@ -490,7 +496,7 @@ fn dormant_native_receipt(
                 requests: Mutex::default(),
                 prepared: Mutex::default(),
             });
-            let mut manager = HookManager::default().with_receipt_preparation(probe.clone());
+            let manager = HookManager::default().with_receipt_preparation(probe.clone());
             let mut delivery = before_tool(LOCAL_SESSION);
             delivery.data = serde_json::from_value(case["event"]["data"].clone())?;
             delivery.data.insert(
@@ -499,7 +505,7 @@ fn dormant_native_receipt(
             );
             let result = composition
                 .dispatch(
-                    &mut manager,
+                    &manager,
                     AdmittedDelivery {
                         event: &mut delivery,
                         receipt_delivery_id: Some(DORMANT_DELIVERY_ID),
@@ -571,7 +577,11 @@ async fn seed_recorded_rule(pool: &Pool, recorded: &Value, native: bool) -> Resu
     Ok(())
 }
 
-async fn insert_recorded_rule(pool: &Pool, name: &str, definition: &Value) -> Result<()> {
+pub(super) async fn insert_recorded_rule(
+    pool: &Pool,
+    name: &str,
+    definition: &Value,
+) -> Result<()> {
     pool.get()
         .await?
         .execute(
@@ -597,13 +607,19 @@ async fn execute_recorded_after_tool(
             hook_definition_reads(Arc::clone(pool)),
             lifecycle,
         )),
-        tool_classes: ToolClassPolicy::default(),
+        tools: Arc::new(NativeToolsSlot::default()),
         activation: Arc::new(UnboundActivation),
     });
     extensions.insert(ReceiptStore(Arc::new(HubReceiptPreparation::new(
         Arc::clone(pool),
         Arc::new(chrono::Utc::now),
     ))));
+    let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
+    extensions.insert(LaneHandles {
+        comms_mirror_read: None,
+        hub: HUB,
+        ..fixture_handles(Arc::clone(pool), publisher)
+    });
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let execution = HookExecution::new(FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
@@ -651,7 +667,13 @@ async fn execute_recorded_after_tool(
             live_decision_id: None,
             platform_session_id: Some(LOCAL_SESSION.to_string()),
             verified_agent: None,
+            key_machine: None,
+            agent_run: false,
+            replayed: false,
+            interaction_authority: None,
+            peer: None,
             scope: EpochScope::Local,
+            hub: Some(HUB),
             deadline: Instant::now() + Duration::from_secs(5),
             admission: Box::new(Release),
         })
@@ -660,7 +682,7 @@ async fn execute_recorded_after_tool(
     Ok(Value::Object(outcome.response))
 }
 
-fn before_tool(session: Uuid) -> HookEvent {
+pub(super) fn before_tool(session: Uuid) -> HookEvent {
     let mut event = event(session);
     event.event_type = HookEventType::BeforeTool;
     event.data.insert("tool_name".into(), json!("Read"));

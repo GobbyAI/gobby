@@ -1,35 +1,65 @@
 use super::*;
 use crate::app::{Backend, Pane};
 use crate::daemon::LiveDaemon;
+#[cfg(unix)]
 use crate::frame_source::{AttachLocator, UnixSocketFrameSource};
+#[cfg(unix)]
 use gobby_terminal::protocol::{
-    read_message_async, write_message_async, ClientMessage, ServerMessage, TerminalFrame,
-    MAX_FRAME_SIZE,
+    read_message_async, write_message_async, ClientMessage, MAX_FRAME_SIZE,
 };
+use gobby_terminal::protocol::{ServerMessage, TerminalFrame};
+#[cfg(unix)]
 use serde_json::json;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
+#[cfg(unix)]
 async fn retired_direct_attach() -> (Workspace<LiveDaemon>, super::super::DirectAttach) {
     let (workspace, attached, _host) = direct_attach_with_host().await;
     (workspace, attached)
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn direct_capacity_defers_only_the_refused_pane() {
-    capacity_defers_only_the_refused_pane(Transport::Direct).await;
+    let (received, frame) = capacity_defers_only_the_refused_pane(Transport::Direct).await;
+    assert!(matches!(received, ServerMessage::Terminal(received) if received == frame));
 }
 
 #[tokio::test]
 async fn proxy_capacity_defers_only_the_refused_pane() {
-    capacity_defers_only_the_refused_pane(Transport::Proxy).await;
+    let (received, frame) = capacity_defers_only_the_refused_pane(Transport::Proxy).await;
+    assert!(matches!(received, ServerMessage::Terminal(received) if received == frame));
 }
 
-async fn capacity_defers_only_the_refused_pane(transport: Transport) {
+async fn capacity_defers_only_the_refused_pane(
+    transport: Transport,
+) -> (ServerMessage, TerminalFrame) {
     use crate::app::attach::ATTACH_RETRY_BASE;
     use crate::frame_source::PaneFrameSource;
     use crate::mock_daemon::MockDaemon;
 
+    let live = PaneId(1);
+    #[cfg(unix)]
     let (mut workspace, (_, attachment, _, source), mut host) = direct_attach_with_host().await;
+    #[cfg(unix)]
+    let (attachment, source) = (attachment, PaneFrameSource::Direct(source));
+    #[cfg(windows)]
+    let (mut workspace, attachment, source) = {
+        let daemon = LiveDaemon::unconnected("http://127.0.0.1:1", "test-token")
+            .expect("unconnected daemon handle");
+        let mut workspace = Workspace::live(daemon);
+        workspace.panes.insert(
+            live,
+            Pane::new(live, "terminal-1", Backend::Native, "epoch-1"),
+        );
+        let source = crate::frame_source::ScriptedFrameSource::new(Transport::Direct);
+        (
+            workspace,
+            "attachment-1".into(),
+            PaneFrameSource::Scripted(source),
+        )
+    };
     let mock = MockDaemon::start("local-token").await;
     workspace.daemon = LiveDaemon::connect(mock.url(), "local-token")
         .await
@@ -37,16 +67,9 @@ async fn capacity_defers_only_the_refused_pane(transport: Transport) {
     workspace.daemon_ready = true;
     let generation = workspace.daemon.generation();
 
-    let live = PaneId(1);
     let pane = workspace.panes.get_mut(&live).expect("live pane");
     pane.tombstones.clear();
-    pane.install_attachment(
-        attachment,
-        Transport::Direct,
-        generation,
-        0,
-        PaneFrameSource::Direct(source),
-    );
+    pane.install_attachment(attachment, Transport::Direct, generation, 0, source);
     let refused = PaneId(2);
     let mut pane = Pane::new(refused, "terminal-2", Backend::Native, "epoch-1");
     let request_id = "request-2".to_owned();
@@ -105,9 +128,18 @@ async fn capacity_defers_only_the_refused_pane(transport: Transport) {
         full: true,
         bytes: b"still rendering".to_vec(),
     };
+    #[cfg(unix)]
     write_message_async(&mut host, &ServerMessage::Terminal(frame.clone()))
         .await
         .expect("send unrelated pane frame");
+    #[cfg(windows)]
+    workspace
+        .panes
+        .get_mut(&live)
+        .expect("live pane")
+        .scripted_source_mut()
+        .expect("scripted frame source")
+        .queue(ServerMessage::Terminal(frame.clone()));
     let received = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         workspace.recv_pane_frame(live),
@@ -115,14 +147,15 @@ async fn capacity_defers_only_the_refused_pane(transport: Transport) {
     .await
     .expect("unrelated frame arrived")
     .expect("live pane frame");
-    assert!(matches!(received, ServerMessage::Terminal(received) if received == frame));
     assert_eq!(workspace.daemon.generation(), generation);
     assert_eq!(
         workspace.panes[&live].attached_generation(),
         Some(generation)
     );
+    (received, frame)
 }
 
+#[cfg(unix)]
 async fn direct_attach_with_host() -> (
     Workspace<LiveDaemon>,
     super::super::DirectAttach,
@@ -182,11 +215,13 @@ async fn direct_attach_with_host() -> (
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn daemon_errors_never_retire_a_live_host_stream() {
     assert_eq!(deliver_after_daemon_failure("frame").await, b"still typing");
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn failed_daemon_registration_never_retires_a_live_host_stream() {
     assert_eq!(
         deliver_after_daemon_failure("reregister").await,
@@ -194,6 +229,7 @@ async fn failed_daemon_registration_never_retires_a_live_host_stream() {
     );
 }
 
+#[cfg(unix)]
 async fn deliver_after_daemon_failure(failure: &str) -> Vec<u8> {
     let (mut workspace, (_, attachment, locator, source), mut host) =
         direct_attach_with_host().await;
@@ -266,6 +302,7 @@ async fn deliver_after_daemon_failure(failure: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_direct_recovery_with_a_retired_attachment_is_not_current() {
     let (workspace, outcome) = retired_direct_attach().await;
     let step = RecoveryStep::DirectAttached {
@@ -277,6 +314,7 @@ async fn a_direct_recovery_with_a_retired_attachment_is_not_current() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn finishing_a_direct_attach_refuses_a_retired_attachment() {
     let (mut workspace, outcome) = retired_direct_attach().await;
     let generation = workspace.daemon.generation();
@@ -291,6 +329,7 @@ async fn finishing_a_direct_attach_refuses_a_retired_attachment() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_retired_direct_result_finishes_only_its_own_flight() {
     for request_id in ["request-1", "superseded-request"] {
         let (mut workspace, outcome) = retired_direct_attach().await;

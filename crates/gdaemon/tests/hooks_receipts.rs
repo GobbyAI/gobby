@@ -265,7 +265,7 @@ fn send(
     body: Vec<u8>,
 ) -> Value {
     let (status, body) = runtime.block_on(receipts(
-        &hub.pool,
+        Some(hub.pool.as_ref()),
         uuid(HUB),
         caller.map(uuid),
         Body::from(body),
@@ -633,8 +633,8 @@ fn dormant_receipt_ack_preserves_machine_generation_and_commit_outcomes() -> any
     let lost_fence = build_pool(2)?;
     let current_fence = build_pool(1)?;
     let runtime = runtime();
-    let lost = HubReceiptAck::new(&lost_fence);
-    let ack = HubReceiptAck::new(&current_fence);
+    let lost = HubReceiptAck::new(Arc::new(lost_fence));
+    let ack = HubReceiptAck::new(Arc::new(current_fence));
     let node = uuid(NODE);
     let receipt = uuid(RECEIPT_ACK);
     let initial = hub.snapshot();

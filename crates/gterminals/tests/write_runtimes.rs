@@ -2,18 +2,25 @@
 
 use super::common;
 
+#[cfg(unix)]
 use std::future::Future;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::pin::Pin;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use gobby_terminals::control::{MAX_CONTROL_LINE, PROTOCOL_VERSION};
-use gobby_terminals::host::{
-    EpochAuthority, EpochBinding, HostFailure, HostOptions, HostSupervisor,
-};
+use gobby_terminals::host::HostOptions;
+#[cfg(unix)]
+use gobby_terminals::host::{EpochAuthority, EpochBinding, HostFailure, HostSupervisor};
 use gobby_terminals::leases::Registry;
 use gobby_terminals::native_write::NativeWrite;
 use gobby_terminals::repository::{State, Terminal};
@@ -21,15 +28,25 @@ use gobby_terminals::write::{
     BatchOp, BatchTarget, BoxFuture, Coordinator, Delivery, Kind, Origin, Outcome, Refusal,
     Runtime, Runtimes, Stage, Step, WriteFailure, WriteRequest,
 };
-use serde_json::{Value, json};
+#[cfg(unix)]
+use gobby_test_support::signed_bash::{LaunchDir, launch_dir};
+#[cfg(unix)]
+use serde_json::Value;
+use serde_json::json;
+#[cfg(unix)]
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixListener;
+#[cfg(unix)]
 use tokio::task::JoinHandle;
+#[cfg(unix)]
 use tokio::time::Instant;
 use uuid::Uuid;
 
 const EPOCH: &str = "epoch-E";
+#[cfg(unix)]
 const TOKEN: &str = "fixture-token";
 const MACHINE: &str = "10000000-0000-4000-8000-000000000001";
 
@@ -71,7 +88,12 @@ impl Runtime for NodeWriteProbe {
 #[tokio::test]
 async fn terminal_write_selects_remote_machine_before_local_backend() -> anyhow::Result<()> {
     let hub = common::Hub::new().await?;
+    #[cfg(unix)]
     let host = FakeHost::new(|_| ok());
+    #[cfg(unix)]
+    let options = host.options();
+    #[cfg(not(unix))]
+    let options = HostOptions::default();
     let node = Arc::new(NodeWriteProbe::default());
     let (leases, _events) = Registry::new(16);
     let mut local = row(Some("local"), Some(EPOCH));
@@ -92,7 +114,7 @@ async fn terminal_write_selects_remote_machine_before_local_backend() -> anyhow:
         hub.coordinator_pool()?,
         Arc::new(leases),
         Runtimes {
-            native: Some(Arc::new(NativeWrite::new(host.options()))),
+            native: Some(Arc::new(NativeWrite::new(options))),
         },
     )
     .with_node_runtime(local.machine_id, node.clone());
@@ -109,6 +131,7 @@ async fn terminal_write_selects_remote_machine_before_local_backend() -> anyhow:
         coordinator.write(request(remote.id, "remote")).await?,
         Outcome::Delivered
     );
+    #[cfg(unix)]
     assert!(
         host.logged("write").is_empty(),
         "no remote write reaches the local host"
@@ -135,30 +158,35 @@ async fn terminal_write_selects_remote_machine_before_local_backend() -> anyhow:
             step(Kind::Text, payload, true)
         ))
     );
-    assert!(host.logged("write").is_empty());
-
-    assert_eq!(
-        coordinator.write(request(local.id, "local")).await?,
-        Outcome::Delivered
-    );
-    let writes = host.writes_to("local");
-    assert_eq!(writes.len(), 2, "local text then Enter");
-    assert_eq!(writes[0].request["kind"], "text");
-    assert_eq!(writes[1].request["kind"], "key");
-    assert_eq!(node.0.lock().expect("node writes").len(), 4);
+    #[cfg(unix)]
+    {
+        assert!(host.logged("write").is_empty());
+        assert_eq!(
+            coordinator.write(request(local.id, "local")).await?,
+            Outcome::Delivered
+        );
+        let writes = host.writes_to("local");
+        assert_eq!(writes.len(), 2, "local text then Enter");
+        assert_eq!(writes[0].request["kind"], "text");
+        assert_eq!(writes[1].request["kind"], "key");
+        assert_eq!(node.0.lock().expect("node writes").len(), 4);
+    }
     Ok(())
 }
 
 /// What the fixture host does with one request other than hello and ping.
+#[cfg(unix)]
 enum Answer {
     Reply(Value),
     ReplyThenClose(Value),
     Hangup,
 }
 
+#[cfg(unix)]
 type Script = Arc<dyn Fn(&Value) -> Answer + Send + Sync>;
 
 #[derive(Debug, Clone)]
+#[cfg(unix)]
 struct Logged {
     at: Instant,
     connection: usize,
@@ -167,8 +195,9 @@ struct Logged {
 
 /// A gterm control socket served in-process beside a live process named
 /// gterm, so the opener's pid identity check passes or fails for real.
+#[cfg(unix)]
 struct FakeHost {
-    dir: TempDir,
+    dir: LaunchDir,
     process: Child,
     epoch: Arc<Mutex<&'static str>>,
     log: Arc<Mutex<Vec<Logged>>>,
@@ -176,6 +205,7 @@ struct FakeHost {
     task: JoinHandle<()>,
 }
 
+#[cfg(unix)]
 impl FakeHost {
     fn new(script: impl Fn(&Value) -> Answer + Send + Sync + 'static) -> Self {
         Self::start(Arc::new(script), false)
@@ -186,21 +216,11 @@ impl FakeHost {
     }
 
     fn start(script: Script, bad_pid: bool) -> Self {
-        let dir = TempDir::new().unwrap();
+        let dir = launch_dir().unwrap();
         let binary = dir.path().join("gterm");
         // A shell builtin keeps the named host alive without multicall dispatch.
-        std::fs::copy("/bin/bash", &binary).unwrap();
-        #[cfg(target_os = "macos")]
-        assert!(
-            Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&binary)
-                .output()
-                .unwrap()
-                .status
-                .success(),
-            "identity fixture executable must be signed before launch"
-        );
+        gobby_test_support::signed_bash::link_signed_bash(&binary)
+            .expect("place identity fixture executable");
         let process = Command::new(&binary)
             .args(["-c", "read -r line"])
             .stdin(Stdio::piped())
@@ -275,6 +295,7 @@ impl FakeHost {
     }
 }
 
+#[cfg(unix)]
 impl Drop for FakeHost {
     fn drop(&mut self) {
         self.task.abort();
@@ -283,6 +304,7 @@ impl Drop for FakeHost {
     }
 }
 
+#[cfg(unix)]
 async fn serve(
     listener: UnixListener,
     ping_pid: u32,
@@ -335,8 +357,10 @@ async fn serve(
     }
 }
 
+#[cfg(unix)]
 struct NoBindings;
 
+#[cfg(unix)]
 impl EpochAuthority for NoBindings {
     fn bindings<'a>(
         &'a self,
@@ -346,10 +370,12 @@ impl EpochAuthority for NoBindings {
     }
 }
 
+#[cfg(unix)]
 fn ok() -> Answer {
     Answer::Reply(json!({"ok": true, "written": true}))
 }
 
+#[cfg(unix)]
 fn refuse(code: &str) -> Answer {
     Answer::Reply(
         json!({"ok": false, "written": false, "error": code, "code": code, "stage": "none"}),
@@ -373,6 +399,7 @@ fn step(kind: Kind, payload: &str, submit: bool) -> Step {
 }
 
 /// A request's verb fields, without the per-connection id and sequence.
+#[cfg(unix)]
 fn body(entry: &Logged) -> Value {
     let mut request = entry.request.clone();
     let object = request.as_object_mut().unwrap();
@@ -389,6 +416,7 @@ fn refusal(outcome: Result<Delivery, WriteFailure>) -> (Stage, String) {
 }
 
 /// The host refuses or drops each write by the host terminal it names.
+#[cfg(unix)]
 fn by_terminal(request: &Value) -> Answer {
     let enter = request["kind"] == "key";
     match request["host_terminal_id"].as_str() {
@@ -401,6 +429,7 @@ fn by_terminal(request: &Value) -> Answer {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn native_write_matches_python_stage_semantics() {
     let host = FakeHost::new(by_terminal);
     let runtime = NativeWrite::new(host.options());
@@ -566,6 +595,7 @@ async fn native_write_matches_python_stage_semantics() {
     assert_eq!(refusal(outcome).0, Stage::None);
 }
 
+#[cfg(unix)]
 fn fixture(name: &str) -> Value {
     let path = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -591,6 +621,7 @@ fn target(result_id: &str, terminal: Terminal, operations: &[(Kind, &str, u64)])
 }
 
 /// Each result's id and outcome, in the order returned.
+#[cfg(unix)]
 fn outcomes(results: Vec<gobby_terminals::write::BatchResult>) -> Vec<(String, Value)> {
     results
         .into_iter()
@@ -606,6 +637,7 @@ fn outcomes(results: Vec<gobby_terminals::write::BatchResult>) -> Vec<(String, V
 }
 
 /// The host answers a batch by the first target's host terminal.
+#[cfg(unix)]
 fn by_first_target(request: &Value) -> Answer {
     match request["targets"][0]["host_terminal_id"].as_str() {
         Some("ht-1") => Answer::Reply(json!({"ok": true, "results": [
@@ -622,6 +654,7 @@ fn by_first_target(request: &Value) -> Answer {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn native_batch_matches_gterm_write_batch_fixture() {
     let host = FakeHost::new(by_first_target);
     let runtime = NativeWrite::new(host.options());
@@ -712,6 +745,7 @@ async fn native_batch_matches_gterm_write_batch_fixture() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn open_control_authenticates_an_independent_connection() {
     let host = FakeHost::new(|_| ok());
     let token = std::fs::read(host.token_path()).unwrap();
@@ -803,6 +837,7 @@ async fn open_control_authenticates_an_independent_connection() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn native_write_reopens_once_after_host_epoch_changes() {
     let host = FakeHost::new(|_| ok());
     let runtime = NativeWrite::new(host.options());
@@ -830,6 +865,7 @@ async fn native_write_reopens_once_after_host_epoch_changes() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn native_write_retries_unwritten_request_after_same_epoch_connection_closes() {
     let host = FakeHost::new(|request| {
         if request["host_terminal_id"] == "before" {
@@ -863,6 +899,7 @@ async fn native_write_retries_unwritten_request_after_same_epoch_connection_clos
 }
 
 /// The host delivers every target of a batch in order.
+#[cfg(unix)]
 fn batch_ok(request: &Value) -> Answer {
     let results: Vec<Value> = request["targets"]
         .as_array()
@@ -881,6 +918,7 @@ fn batch_ok(request: &Value) -> Answer {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn native_batch_reopens_once_after_host_epoch_changes() {
     let host = FakeHost::new(batch_ok);
     let runtime = NativeWrite::new(host.options());
@@ -913,6 +951,7 @@ async fn native_batch_reopens_once_after_host_epoch_changes() {
 /// Named keys reach the PTY as the bytes `encode_named_key` produces, not as
 /// their names. `ctrl_c` is `\x03`, `up` is `ESC [ A` and `insert` is `ESC [ 2 ~`.
 #[tokio::test]
+#[cfg(unix)]
 async fn native_write_encodes_named_keys_as_terminal_bytes() {
     let host = FakeHost::new(|_| ok());
     let runtime = NativeWrite::new(host.options());
@@ -934,6 +973,7 @@ async fn native_write_encodes_named_keys_as_terminal_bytes() {
 /// have landed, so it is uncertain and drops the connection; the next write
 /// reopens and is delivered.
 #[tokio::test]
+#[cfg(unix)]
 async fn native_write_oversized_reply_is_uncertain_and_reopens() {
     let calls = AtomicUsize::new(0);
     let host = FakeHost::new(move |_| {
@@ -969,6 +1009,7 @@ async fn native_write_oversized_reply_is_uncertain_and_reopens() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn native_write_refuses_oversized_request_before_any_byte() {
     let host = FakeHost::new(|_| ok());
     let runtime = NativeWrite::new(host.options());
@@ -993,4 +1034,46 @@ async fn native_write_refuses_oversized_request_before_any_byte() {
         1,
         "a refused request keeps the connection"
     );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_host_writer_is_unavailable() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let runtime = NativeWrite::new(HostOptions {
+        socket_dir: temp.path().join("host"),
+        ..HostOptions::default()
+    });
+    let missing_locator = row(None, Some(EPOCH));
+    let with_locator = row(Some("ht-1"), Some(EPOCH));
+    let text = step(Kind::Text, "hello", true);
+    for terminal in [&with_locator, &missing_locator] {
+        assert_eq!(
+            refusal(runtime.write(terminal, &text).await),
+            (Stage::None, "host_unavailable".into())
+        );
+    }
+
+    let batch = runtime.batch().expect("native batch runtime");
+    let results = batch
+        .write_batch(vec![
+            target("with-locator", with_locator, &[(Kind::Text, "hello", 0)]),
+            target(
+                "without-locator",
+                missing_locator,
+                &[(Kind::Text, "hello", 0)],
+            ),
+        ])
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(results.len(), 2);
+    for (result, expected_id) in results.into_iter().zip(["with-locator", "without-locator"]) {
+        assert_eq!(result.result_id, expected_id);
+        assert_eq!(
+            refusal(result.outcome),
+            (Stage::None, "host_unavailable".into())
+        );
+    }
+    assert!(!temp.path().join("host").try_exists()?);
+    Ok(())
 }

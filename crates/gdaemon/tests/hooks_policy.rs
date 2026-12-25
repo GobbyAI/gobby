@@ -4,22 +4,49 @@
 
 #[path = "hooks_policy/allow_audit.rs"]
 mod allow_audit;
+#[path = "hooks_policy/direct_completion.rs"]
+mod direct_completion;
+#[path = "hooks_policy/flip_lifecycle.rs"]
+mod flip_lifecycle;
+#[path = "hooks_policy/gateway_activation.rs"]
+mod gateway_activation;
+#[path = "hooks_policy/gateway_admission.rs"]
+mod gateway_admission;
+#[path = "hooks_policy/gateway_agreement.rs"]
+mod gateway_agreement;
 #[path = "hooks_policy/gateway_boundary.rs"]
 mod gateway_boundary;
 #[path = "hooks_policy/host_lending.rs"]
 mod host_lending;
+#[path = "hooks_policy/injected_text.rs"]
+mod injected_text;
+#[path = "hooks_policy/inline_mcp.rs"]
+mod inline_mcp;
+#[path = "hooks_policy/inline_memory_scope.rs"]
+mod inline_memory_scope;
 #[path = "hooks_policy/observer_host.rs"]
 mod observer_host;
 #[path = "hooks_policy/proxy_block_audit.rs"]
 mod proxy_block_audit;
+#[path = "hooks_policy/queued_calls.rs"]
+mod queued_calls;
+#[path = "hooks_policy/runtime_state.rs"]
+mod runtime_state;
 #[path = "hooks_policy/step_helper_reads.rs"]
 mod step_helper_reads;
 #[path = "hooks_policy/terminal_denial_recheck.rs"]
 mod terminal_denial_recheck;
+#[path = "hooks_policy/tool_classes.rs"]
+pub(crate) mod tool_classes;
 
-use std::collections::{BTreeSet, HashMap};
+#[cfg(unix)]
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,14 +64,19 @@ use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, Too
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+#[cfg(unix)]
+use gobby_daemon::front_door::hook_execution::UnboundCheckoutBackend;
+use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, Lanes};
 use gobby_daemon::front_door::hook_execution::{
-    CwdMarkerCheckouts, RulePass, UnboundCheckoutBackend, session_codex_observations,
+    CwdMarkerCheckouts, ReceiptStore, RulePass, receipt_store, session_codex_observations,
 };
 use gobby_daemon::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
 use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
+#[cfg(unix)]
 use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host};
 use gobby_daemon::front_door::hook_runtime::policy::{
-    PendingToolContexts, PolicySeams, UnboundActivation, adapter_execution, rule_pass, status_sink,
+    PendingToolContexts, PolicySeams, RegisteredTools, UnboundActivation, adapter_execution,
+    rule_pass, status_sink,
 };
 use gobby_daemon::front_door::hook_runtime::proxy_hooks::native_proxy_hooks;
 use gobby_daemon::front_door::internal_call::VerifiedCredential;
@@ -54,17 +86,21 @@ use gobby_daemon::mcp::cancel::{CallEntry, EntryCall, Registry, Upstream};
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyOutcome, PostDispatch};
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
+use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_ingress::adapter_execution::{AdapterExecutionPort, AdapterOutcome};
 use gobby_sessions::StatusWorker;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
 use gobby_sessions::ports::ProjectScope;
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
+#[cfg(unix)]
 use gobby_workflows::condition::helpers::{self, read_path_patterns::HostEnvironment};
+#[cfg(unix)]
 use gobby_workflows::condition::regex_specs::NativeCompiler;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture, SessionQueries, SessionRole,
 };
+#[cfg(unix)]
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::engine::driver::DriverError;
@@ -73,7 +109,9 @@ use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
 use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::SessionSource;
+#[cfg(unix)]
 use gobby_workflows::normalize::PROVIDER_USER_DIRECTORIES;
+#[cfg(unix)]
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
@@ -81,7 +119,7 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::hook_execution::{
-    Checkouts, Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, SESSION, admitted, uuid,
+    Checkouts, Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, SESSION, admitted, lane_handles, uuid,
 };
 
 const BLOCK_RULE: &str = "fixture-policy-block-read";
@@ -1013,6 +1051,7 @@ fn rule_pass_reads_session_helpers_from_the_hub() -> Result<()> {
 }
 
 /// A fixture RTK: version 0.45.0 with the rewrite contract, and scripted rewrites.
+#[cfg(unix)]
 const FIXTURE_RTK: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo "rtk 0.45.0"; exit 0; fi
 if [ "$1" = rewrite ] && [ "$2" = --help ]; then echo "Raw command to rewrite"; exit 0; fi
@@ -1030,6 +1069,7 @@ esac
 "#;
 
 #[test]
+#[cfg(unix)]
 fn native_proxy_hooks_rewrite_through_rtk() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
@@ -1220,18 +1260,94 @@ fn context_with_config(
     frames: &Arc<Frames>,
     worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
     pass: RulePass,
+    config: (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
+) -> Result<FamilyContext> {
+    context_with_lanes(hub, frames, worker, pass, config, None)
+}
+
+/// [`context`] with the production receipt store over the hub pool, so a bound delivery that
+/// names its envelope gets a receipt, and with `tools` as the lanes' tools, so the calls a pass
+/// queues run on them.
+fn context_with_receipts(
+    hub: &Hub,
+    pass: RulePass,
+    tools: &NativeToolsSlot,
+) -> Result<FamilyContext> {
+    let receipts = receipt_store(Arc::clone(&hub.pool));
+    context_parts(
+        hub,
+        &Arc::default(),
+        &Arc::default(),
+        pass,
+        config_channel(ConfigEpoch::unpublished()),
+        (None, Some(tools.clone()), Some(receipts)),
+    )
+}
+
+/// [`context_with_config`] with the lane parts `lanes` replaces.
+fn context_with_lanes(
+    hub: &Hub,
+    frames: &Arc<Frames>,
+    worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pass: RulePass,
+    config: (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
+    lanes: Option<Arc<dyn LaneOverrides>>,
+) -> Result<FamilyContext> {
+    context_parts(hub, frames, worker, pass, config, (lanes, None, None))
+}
+
+/// [`context`] whose lanes call through `tools`, as serve's lanes share the pass's native tools:
+/// a call a pass queues for after it reaches them through the lanes.
+fn context_with_tools(
+    hub: &Hub,
+    frames: &Arc<Frames>,
+    worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pass: RulePass,
+    tools: NativeToolsSlot,
+) -> Result<FamilyContext> {
+    context_parts(
+        hub,
+        frames,
+        worker,
+        pass,
+        config_channel(ConfigEpoch::unpublished()),
+        (None, Some(tools), None),
+    )
+}
+
+/// The lane parts: replaced lanes, the lanes' tools, and a receipt store. With a receipt store
+/// the context also carries the tools, as serve's does for a delivery that gets a receipt.
+type LaneParts = (
+    Option<Arc<dyn LaneOverrides>>,
+    Option<NativeToolsSlot>,
+    Option<ReceiptStore>,
+);
+
+fn context_parts(
+    hub: &Hub,
+    frames: &Arc<Frames>,
+    worker: &Arc<Mutex<Vec<(&'static str, Value)>>>,
+    pass: RulePass,
     (config_publisher, config): (Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>),
+    (lanes, tools, receipts): LaneParts,
 ) -> Result<FamilyContext> {
     let mut extensions = ContextExtensions::new();
-    assert_eq!(
-        pass.tool_classes,
-        ToolClassPolicy::default(),
-        "no tool class source is bound yet"
-    );
     extensions.insert(pass);
     extensions.insert(session_codex_observations(None));
     extensions.insert(hub.transcripts.clone());
     extensions.insert(CwdMarkerCheckouts(Checkouts::new(admitted)));
+    let mut handles = lane_handles(&hub.pool, &hub.transcripts, &hub.home, uuid(HUB)?);
+    if let Some(tools) = tools {
+        handles.tools = Arc::new(tools.clone());
+        if let Some(receipts) = receipts {
+            extensions.insert(receipts);
+            extensions.insert(tools);
+        }
+    }
+    if let Some(lanes) = lanes {
+        extensions.insert(Lanes::build(handles.clone(), Some(lanes)));
+    }
+    extensions.insert(handles);
     let calls = Arc::clone(worker);
     extensions.insert(StatusWorker(Arc::new(move |op, params| {
         if let Ok(mut calls) = calls.lock() {
@@ -1308,12 +1424,14 @@ fn seams_with_config(hub: &Hub, config: watch::Receiver<ConfigEpoch>) -> PolicyS
             archive_dir: hub.home.join("fixture-transcript-archive"),
             transcript_permits: Arc::clone(hub.transcripts.permits()),
             config,
+            native_failures: Default::default(),
         },
         registrations: Arc::new(NoRegistrations),
         helpers: Arc::new(NoHelpers),
         runs: Arc::new(NoRuns),
         pending_tool_contexts: Arc::new(NotPending),
         activation: Arc::new(UnboundActivation),
+        inline_tools: NativeToolsSlot::default(),
     }
 }
 
@@ -1398,6 +1516,12 @@ struct NoRegistrations;
 impl ToolRegistrations for NoRegistrations {
     fn is_read_only<'a>(&'a self, _: &'a str, _: &'a str) -> QueryFuture<'a, bool> {
         Box::pin(async { Ok(false) })
+    }
+}
+
+impl RegisteredTools for NoRegistrations {
+    fn tool_classes(&self) -> ToolClassPolicy {
+        ToolClassPolicy::default()
     }
 }
 

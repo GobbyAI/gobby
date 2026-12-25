@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::body::Body;
 use gobby_core::bootstrap::TlsMode;
+use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -19,9 +20,9 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
-use super::TARGET;
+use super::{TARGET, drain};
 use crate::front_door::FrontDoor;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::lifecycle::stop::control::StopControl;
 #[cfg(any(unix, windows))]
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -249,9 +250,20 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let Connection { peer, local } = connection;
-    let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+    let deadline = front_door.body_drain();
+    // HTTP/1 reads no next request until the previous body is done, so one slot holds
+    // every body this connection can have waiting.
+    let (unread, mut dropped) = tokio::sync::mpsc::channel::<Incoming>(1);
+    let service = service_fn(move |request: hyper::Request<Incoming>| {
         let front_door = front_door.clone();
-        let mut request = request.map(Body::new);
+        let expects_continue = request.headers().contains_key(hyper::header::EXPECT);
+        let mut request = request.map(|body| {
+            if drain::drains(&body, expects_continue) {
+                Body::new(drain::DrainOnDrop::new(body, unread.clone()))
+            } else {
+                Body::new(body)
+            }
+        });
         if let Some(local) = local {
             request
                 .extensions_mut()
@@ -259,10 +271,21 @@ where
         }
         async move { Ok::<_, Infallible>(front_door.handle(request, peer, https).await) }
     });
-    let _ = http1::Builder::new()
+    let connection = http1::Builder::new()
         .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await;
+        .with_upgrades();
+    // A dropped body is read here, beside the connection: hyper keeps reading it only
+    // while this task polls it, and both end when the connection does.
+    let drains = async move {
+        while let Some(body) = dropped.recv().await {
+            drain::discard(body, deadline).await;
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        _ = connection => {}
+        () = drains => {}
+    }
 }
 
 /// Resolves on SIGTERM or SIGINT, and on SIGHUP under the Rust runner. Every handler is
@@ -292,7 +315,7 @@ pub(super) fn shutdown_signal(mode: RunnerMode) -> impl Future<Output = ()> {
 
 /// Resolves with `signal`. With a stop control, which only the Rust runner has here, the
 /// signal's stop is reserved and committed first, so its clock starts at the signal's arrival.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) async fn signal_stop(signal: impl Future<Output = ()>, control: Option<StopControl>) {
     signal.await;
     if let Some(control) = control {
@@ -301,14 +324,18 @@ pub(super) async fn signal_stop(signal: impl Future<Output = ()>, control: Optio
 }
 
 #[cfg(windows)]
-#[allow(dead_code, reason = "Windows serve has no configured supervisor yet")]
-pub(super) async fn shutdown_signal(_mode: RunnerMode) {
+pub(super) fn shutdown_signal(_mode: RunnerMode) -> impl Future<Output = ()> {
     use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_shutdown};
 
-    tokio::select! {
-        () = wait_signal("Ctrl-C", ctrl_c(), async |s| s.recv().await) => {}
-        () = wait_signal("CTRL_CLOSE", ctrl_close(), async |s| s.recv().await) => {}
-        () = wait_signal("CTRL_SHUTDOWN", ctrl_shutdown(), async |s| s.recv().await) => {}
+    let interrupt = ctrl_c();
+    let close = ctrl_close();
+    let shutdown = ctrl_shutdown();
+    async move {
+        tokio::select! {
+            () = wait_signal("Ctrl-C", interrupt, async |s| s.recv().await) => {}
+            () = wait_signal("CTRL_CLOSE", close, async |s| s.recv().await) => {}
+            () = wait_signal("CTRL_SHUTDOWN", shutdown, async |s| s.recv().await) => {}
+        }
     }
 }
 

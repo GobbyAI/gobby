@@ -354,12 +354,12 @@ async fn hub_channel(mut socket: WebSocket, nodes: Arc<HubNodes>, machine: Uuid,
     nodes.registry.remove(machine, connection);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 trait ChannelIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ChannelIo for T {}
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn connect_client(
     node: &crate::state::NodeServices,
     skills_local: bool,
@@ -418,7 +418,7 @@ fn command_frame(text: &str) -> Option<serde_json::Value> {
         .filter(|frame| frame["type"] == "command")
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub async fn run_client(node: Arc<crate::state::NodeServices>, timing: ChannelTiming) {
     run_client_inner(node, timing, None, None).await;
 }
@@ -435,7 +435,7 @@ pub async fn run_client_with_skills(
     run_client_inner(node, timing, Some(effect), Some(shutdown)).await;
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn run_client_inner(
     node: Arc<crate::state::NodeServices>,
     timing: ChannelTiming,
@@ -485,7 +485,7 @@ async fn run_client_inner(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn client_shutdown(shutdown: Option<&mut tokio::sync::watch::Receiver<bool>>) {
     match shutdown {
         Some(shutdown) => {
@@ -533,7 +533,7 @@ pub async fn serve_channel_with_skills<S>(
     .await;
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn serve_channel_inner<S>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     agents: Arc<crate::nodes::agents::NodeAgents>,
@@ -632,7 +632,7 @@ async fn serve_channel_inner<S>(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn send_skills_reply<S>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
     idle: Instant,

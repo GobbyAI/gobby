@@ -30,6 +30,11 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod read_only;
+pub use read_only::ReadOnlyFilesHome;
+#[cfg(windows)]
+pub use windows::{WindowsCacheDir, WindowsCacheStage, cache_component};
+
 /// An object's (dev, ino), the identity every anchor and conditional unlink compares.
 #[cfg(not(windows))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -308,6 +313,15 @@ pub(crate) mod windows;
 mod windows_grammar;
 #[cfg(all(unix, feature = "route-family"))]
 pub(crate) use unix::check_ancestor;
+
+/// The named account's home from the passwd database, as Python's `expanduser` reads `~name`;
+/// `None` when the account has no entry. No environment variable is consulted.
+#[cfg(unix)]
+pub fn named_account_home(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    export_unix::account_home(Some(name.as_bytes()))
+        .map(|home| std::path::PathBuf::from(std::ffi::OsString::from_vec(home)))
+}
 
 /// A held files_home root, owned per operation.
 pub struct FilesHome {
@@ -668,61 +682,6 @@ impl FilesHome {
             let _ = (rel, expected);
             Err(FilesHomeError::Unsupported)
         }
-    }
-}
-
-/// A held files_home root that admits descriptor reads only.
-///
-/// `hold` walks and checks the root and its ancestors exactly as [`FilesHome::hold`] does, but
-/// opens, creates and lists no capture directory, so holding it changes nothing on disk. Reads
-/// keep [`FilesHome::open_read`]'s admission: a regular file with one link, reached without
-/// following a symlink. No writing, unlinking or directory-creating operation is reachable.
-#[derive(Debug)]
-pub struct ReadOnlyFilesHome {
-    home: FilesHome,
-}
-
-impl ReadOnlyFilesHome {
-    /// Holds `path` as a read-only root after checking the writer boundary.
-    pub fn hold(path: &Path) -> Result<Self, FilesHomeError> {
-        #[cfg(any(unix, windows))]
-        {
-            FilesHome::hold_with(path, false, false, Hooks::default()).map(|home| Self { home })
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = path;
-            Err(FilesHomeError::Unsupported)
-        }
-    }
-
-    /// Holds `path` as a read-only root that group and other may read and search but never
-    /// write. The owner and every ancestor are checked as [`Self::hold`] checks them.
-    pub fn hold_readable(path: &Path) -> Result<Self, FilesHomeError> {
-        #[cfg(any(unix, windows))]
-        {
-            FilesHome::hold_with(path, false, true, Hooks::default()).map(|home| Self { home })
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = path;
-            Err(FilesHomeError::Unsupported)
-        }
-    }
-
-    /// Opens `rel` for reading and admits it only when it is a regular file with one link.
-    pub fn open_read(&self, rel: &RelPath) -> Result<Admitted<File>, FilesHomeError> {
-        self.home.open_read(rel)
-    }
-
-    /// Copies exactly `range` of the admitted file into `out` and returns the byte count.
-    pub fn read_range(
-        &self,
-        file: &Admitted<File>,
-        range: Range<u64>,
-        out: &mut impl Write,
-    ) -> Result<u64, FilesHomeError> {
-        self.home.read_range(file, range, out)
     }
 }
 

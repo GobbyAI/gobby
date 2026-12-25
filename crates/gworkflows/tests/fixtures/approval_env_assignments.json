@@ -1,0 +1,57 @@
+[
+ {
+  "source": "port run 5309: cargo fmt with an env value read by a substitution",
+  "command": "uptime | awk -F 'load averages: ' '{print; exit !(NF == 2 && ($2 + 0) < 60)}' && cd /repo/wt/crates && env CARGO_TARGET_DIR=/cache/run-5308 DATABASE_URL=redacted GOBBY_TEST_PROTECT=1 GOBBY_TEST_FALKOR_HOST=redacted GOBBY_TEST_FALKOR_PORT=redacted GOBBY_TEST_FALKOR_PASSWORD=\"$(/usr/bin/sed -n '232s/^export GOBBY_TEST_FALKOR_PASSWORD=//p' /repo/wt/CONTRIBUTING.md)\" CARGO_BUILD_JOBS=4 nice -n 15 cargo +1.98.0 fmt --check -p gobby-code > /scratch/ord-5309-0a-rerun.log 2>&1",
+  "refused": false
+ },
+ {
+  "source": "port run 5309g: cargo nextest list with an env value from a variable set by a substitution",
+  "command": "VALUE=\"$(sed -n '232p' /repo/CONTRIBUTING.md | sed -E 's/.*GOBBY_TEST_FALKOR_PASSWORD=//' | awk '{print $1}' | tr -d \"\\\"'\\`\")\" && uptime | awk -F 'load averages: ' '{print; exit !(NF == 2 && ($2 + 0) < 60)}' && cd /repo/wt/crates && env CARGO_TARGET_DIR=/cache/run-5308 DATABASE_URL=redacted GOBBY_TEST_PROTECT=1 GOBBY_TEST_FALKOR_HOST=127.0.0.1 GOBBY_TEST_FALKOR_PORT=26379 GOBBY_TEST_FALKOR_PASSWORD=\"$VALUE\" CARGO_BUILD_JOBS=4 nice -n 15 cargo +1.98.0 nextest list --locked --offline -p gobby-code --profile ci -E 'test(/^index::indexer::tests::reparse::/) | test(=index::indexer::tests::facts::library_writes_all_code_facts)' > /scratch/ord-5309g-1list.log 2>&1; echo exit1list=$?",
+  "refused": false
+ },
+ {"source": "env assignment value from a quoted substitution", "command": "env FOO=\"$(true)\" cargo x", "refused": false},
+ {"source": "env assignment value from an unquoted substitution splits into words", "command": "env FOO=$(true) cargo x", "refused": true},
+ {"source": "env unquoted substitution splits a gobby command word out of the value", "command": "env FOO=$(printf 'x gobby') sessions approve-dirty-paths s7", "refused": true},
+ {"source": "env unquoted variable splits a command word out of the value", "command": "env FOO=$X sessions approve-dirty-paths s7", "refused": true},
+ {"source": "env literal prefix then an unquoted substitution", "command": "env FOO=a$(printf ' gobby') sessions list", "refused": true},
+ {"source": "env quoted substitution then an unquoted variable", "command": "env FOO=\"$(true)\"$X sessions list", "refused": true},
+ {"source": "env quoted positional parameters split into words", "command": "env FOO=\"$@\" cargo fmt", "refused": true},
+ {"source": "env quoted array elements split into words", "command": "env FOO=\"${a[@]}\" cargo fmt", "refused": true},
+ {"source": "env quoted positional slice splits into words", "command": "env FOO=\"${@:1}\" cargo fmt", "refused": true},
+ {"source": "env quoted array elements inside literal text split into words", "command": "env FOO=x\"${a[@]}\"y cargo fmt", "refused": true},
+ {"source": "env quoted array keys split into words", "command": "env FOO=\"${!a[@]}\" cargo fmt", "refused": true},
+ {"source": "env quoted variable names by prefix split into words", "command": "env FOO=\"${!pre@}\" cargo fmt", "refused": true},
+ {"source": "env quoted indirect expansion can name an array's elements", "command": "env FOO=\"${!a}\" cargo fmt", "refused": true},
+ {"source": "env quoted joined array elements stay one value", "command": "env FOO=\"${a[*]}\" cargo fmt", "refused": false},
+ {"source": "env quoted joined positional parameters stay one value", "command": "env FOO=\"$*\" cargo fmt", "refused": false},
+ {"source": "env --split, an abbreviated --split-string, runs its string as a command line", "command": "env --split FOO=\"1 g$(printf o)bby sessions approve-dirty-paths s7\"", "refused": true},
+ {"source": "env shortest --split-string abbreviation", "command": "env --s FOO=\"$(true)\" cargo fmt", "refused": true},
+ {"source": "env middle --split-string abbreviation", "command": "env --spl FOO=\"$(true)\" cargo fmt", "refused": true},
+ {"source": "env -S inside an option cluster", "command": "env -vS FOO=\"$(true)\" cargo fmt", "refused": true},
+ {"source": "env abbreviated --unset takes the next word as its value", "command": "env --uns FOO=\"$(true)\" cargo fmt", "refused": true}, {"source": "env assignment value from a variable", "command": "env FOO=\"$BAR\" cargo x", "refused": false},
+ {"source": "env assignment value from a braced variable", "command": "env FOO=\"${BAR}\" cargo x", "refused": false},
+ {"source": "env assignment after -i", "command": "env -i FOO=\"$(true)\" cargo x", "refused": false},
+ {"source": "env assignment after -u and its name", "command": "env -u BAR FOO=\"$(true)\" cargo x", "refused": false},
+ {"source": "env assignment after --", "command": "env -- FOO=\"$(true)\" cargo x", "refused": false},
+ {"source": "env assignment before a nice launcher", "command": "env FOO=\"$(true)\" nice -n 15 cargo x", "refused": false},
+ {
+  "source": "port run 5309g: brace-grouped run guard after a count check",
+  "command": "grep -cE '^gobby-code(::[^ ]+)? ' /scratch/x.log | grep -qx 8 && { sleep 180; cargo +1.98.0 nextest run -p gobby-code; }; echo run=$?",
+  "refused": false
+ },
+ {
+  "source": "writer 23385: python heredoc whose source holds braces, then a grep",
+  "command": "cd /repo/wt/crates/gdaemon/src/lifecycle/recovery && python3 - <<'EOF'\np = 'restart_policy_tests.rs'\ns = open(p).read()\nat = s.index('mod tests {')\ns = s[:at] + \"fn run<'a>(x: &'a str) -> Pin<Box<dyn Future<Output = ()> + 'a>> { Box::pin(async move { let _ = x; }) }\\n\" + s[at:]\nopen(p, 'w').write(s)\nEOF\ngrep -n \"^use\\|HookError\" tests.rs | head -20",
+  "refused": false
+ },
+ {"source": "env before a gobby command whose subcommand slot expands", "command": "env FOO=\"$(true)\" gobby sessions \"$X\"", "refused": true},
+ {"source": "env sets a Git setting from a substitution", "command": "env GIT_CONFIG_COUNT=\"$(true)\" git status", "refused": true},
+ {"source": "env before a shell script that builds the approval", "command": "env FOO=\"$(true)\" sh -c 'gobby $S approve-dirty-paths s7'", "refused": true},
+ {"source": "env split string that builds the approval", "command": "env -S 'gobby $S approve-dirty-paths s7'", "refused": true},
+ {"source": "env before a command word built by a substitution", "command": "env FOO=\"$(true)\" g$(echo o)bby sessions list", "refused": true},
+ {"source": "env before a git alias that runs gobby", "command": "env FOO=\"$(true)\" git -c alias.x='!gobby' x se$()ssions $D", "refused": true},
+ {"source": "env -u name built by a substitution", "command": "env -u $(echo X)obby gobby sessions list", "refused": true},
+ {"source": "env sets a Git alias that runs gobby", "command": "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!gobby' git x se$()ssions $D", "refused": true},
+ {"source": "env sets Git parameters after an option and its value", "command": "env -u X GIT_CONFIG_PARAMETERS=ignored git x se$()ssions $D", "refused": true},
+ {"source": "env sets a Git setting with no expansion", "command": "env GIT_CONFIG_COUNT=1 git status", "refused": false}
+]

@@ -9,6 +9,7 @@ use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::SessionAdmission;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_ingress::pending_tool_context::PendingToolContexts as IngressPendingContexts;
 use gobby_sessions::SessionServices;
@@ -16,6 +17,7 @@ use gobby_sessions::mutate::StatusSink;
 use gobby_workflows::engine::compiled::HubRuleSource;
 use gobby_workflows::engine::driver::{DriverError, RuleDriver};
 use gobby_workflows::engine::eval_context::RuleConfig;
+use gobby_workflows::engine::external_commands::RunCommandHost;
 use gobby_workflows::engine::hub_enforcement::{
     HubToolEnforcement, RunTermination, ToolRegistrations,
 };
@@ -31,12 +33,14 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::super::hook_execution::lanes::InlineMcpPort;
 use super::super::hook_execution::{HookExecution, RulePass};
 use super::allow_audit::{AllowAudit, AllowAuditSettings, AuditedDriver};
 use super::gateway::GatewayPolicy;
 use super::observer_host::{ComposedObserverReads, ObserverHost};
 use super::path_host::{HubPathFacts, path_host};
-use crate::mcp::dispatch::PreDispatch;
+use crate::mcp::dispatch::{InstalledScope, PreDispatch};
+use crate::mcp::registry_hook::NativeToolsSlot;
 use lending::LendingDriver;
 
 /// Inputs supplied by the caller when building the dormant rule pass.
@@ -44,11 +48,21 @@ pub struct PolicySeams {
     pub hub_paths: Option<HubPathFacts>,
     pub proxies: Arc<dyn ProxyHooks>,
     pub observer_host: ObserverHost,
-    pub registrations: Arc<dyn ToolRegistrations>,
+    pub registrations: Arc<dyn RegisteredTools>,
     pub helpers: Arc<dyn HelperHost>,
     pub runs: Arc<dyn RunTermination>,
     pub pending_tool_contexts: Arc<dyn PendingToolContexts>,
     pub activation: Arc<dyn SessionActivation>,
+    /// The served tools a rule's inline call runs on. The default, empty slot serves none.
+    pub inline_tools: NativeToolsSlot,
+}
+
+/// The gateway's tool registrations as a rule pass reads them: each tool's `read_only` flag, and
+/// the operator class its `terminal_control` flag declares. One handle answers both, so the two
+/// classifications come from the same registry.
+pub trait RegisteredTools: ToolRegistrations {
+    /// The operator tools registered now.
+    fn tool_classes(&self) -> ToolClassPolicy;
 }
 
 /// The repair of a session's durable activation state that runs ahead of its rule pass
@@ -56,13 +70,16 @@ pub struct PolicySeams {
 /// error is logged and the pass runs as if it had not been called.
 pub trait SessionActivation: Send + Sync {
     /// Reconcile session `session_id` in `project` for `event`.
-    /// `hook_scope` is available only for a verified hook delivery.
+    /// `hook_scope` is available only for a verified hook delivery. A lock wait the reconcile
+    /// starts under a step lock ends by `deadline`, and such a transaction dropped before it
+    /// settles closes its connection, so an overrun leaves no backend queued on the lock.
     fn reconcile<'a>(
         &'a self,
         event: &'a HookEvent,
         session_id: Uuid,
         project: Option<Uuid>,
         hook_scope: Option<EpochScope>,
+        deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>>;
 }
 
@@ -76,8 +93,58 @@ impl SessionActivation for UnboundActivation {
         _session_id: Uuid,
         _project: Option<Uuid>,
         _hook_scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// The most runs `UnboundRunTermination` remembers having logged before it starts over.
+const UNBOUND_RUNS_LOGGED: usize = 1024;
+
+/// The run ender until TERM-HOST binds one (#26036). It fails closed: the refusal stands and is
+/// stored, the run stays active, and each run gets one fixed log line that names only the run.
+#[derive(Default)]
+pub struct UnboundRunTermination {
+    logged: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl RunTermination for UnboundRunTermination {
+    fn fail<'a>(&'a self, run_id: &'a str, _error: &'a str) -> BoxFut<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let first = match self.logged.lock() {
+                Ok(mut logged) => {
+                    if logged.len() >= UNBOUND_RUNS_LOGGED {
+                        logged.clear();
+                    }
+                    logged.insert(run_id.to_owned())
+                }
+                Err(_) => false,
+            };
+            if first {
+                tracing::warn!(
+                    target: "gobby.hooks",
+                    run_id,
+                    "agent run termination is not bound; the refusal stands"
+                );
+            }
+            Err(DriverError::SeamUnavailable)
+        })
+    }
+}
+
+/// The pending tool contexts until the MCP gateway binds its reader. Only the gateway's
+/// pre-dispatch policy asks, and every answer fails closed.
+pub struct UnboundPendingContexts;
+
+impl PendingToolContexts for UnboundPendingContexts {
+    fn has_pending<'a>(
+        &'a self,
+        _source: SessionSource,
+        _session_id: Uuid,
+        _data: &'a Map<String, Value>,
+    ) -> BoxFut<'a, Result<bool, DriverError>> {
+        Box::pin(async { Err(DriverError::SeamUnavailable) })
     }
 }
 
@@ -107,9 +174,10 @@ pub(crate) async fn reconcile_ahead(
     if budget.is_zero() {
         return;
     }
+    let until = Instant::now() + budget;
     match tokio::time::timeout(
         budget,
-        activation.reconcile(event, session_id, project, hook_scope),
+        activation.reconcile(event, session_id, project, hook_scope, until),
     )
     .await
     {
@@ -135,14 +203,41 @@ pub trait PendingToolContexts: Send + Sync {
 pub struct RulePasses {
     pub hook: RulePass,
     pub gateway: Arc<dyn PreDispatch>,
+    native_after: Arc<GatewayPolicy>,
     /// The writer of both passes' allow audit lines. Its owner drains it at shutdown.
     pub allow_audit: AllowAudit,
+    /// The per-session admission the gateway pass takes, shared with the hook door.
+    pub admission: Arc<SessionAdmission>,
+}
+
+impl RulePasses {
+    pub fn bind_gateway(&self, slot: &super::gateway_slot::GatewaySlot) {
+        slot.fill_passes(Arc::clone(&self.gateway), self.native_after.clone());
+    }
+
+    pub fn direct_completion_count(
+        &self,
+        scope: gobby_ingress::pending_tool_context::ContextScope,
+    ) -> usize {
+        self.native_after
+            .provider_contexts
+            .direct_completion_count(scope)
+    }
 }
 
 /// The rule passes over the hub at `pool`, reading projects as the hub machine `hub` sees
 /// them and the rule config from the observer host's config epoch. Build them once: the
 /// driver orders each session's passes.
 pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
+    rule_pass_with_commands(pool, hub, seams, None)
+}
+
+pub(super) fn rule_pass_with_commands(
+    pool: Arc<Pool>,
+    hub: Uuid,
+    seams: PolicySeams,
+    commands: Option<Arc<dyn RunCommandHost>>,
+) -> RulePasses {
     let PolicySeams {
         hub_paths,
         proxies,
@@ -152,6 +247,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         runs,
         pending_tool_contexts,
         activation,
+        inline_tools,
     } = seams;
     let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
     // A step handler's `when` reads sessions and tasks in the step check's own transaction,
@@ -160,7 +256,7 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     let enforcement = HubToolEnforcement::new(
         Arc::clone(&pool),
         helpers,
-        registrations,
+        registrations.clone(),
         Arc::clone(&definitions),
         runs,
     )
@@ -191,6 +287,31 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         let config = config.clone();
         move || RuleConfig::from_values(&config.borrow().active_values)
     });
+    // One installed-scope evaluator over the driver's own pass, for the gateway and for a
+    // rule's inline calls.
+    let scope = Arc::new(InstalledScope::new(driver.pass(), Arc::clone(&pool)));
+    let driver = driver.with_inline_mcp({
+        let pool = Arc::clone(&pool);
+        let scope = Arc::clone(&scope);
+        let config = config.clone();
+        let results = Arc::default();
+        move |delivery| {
+            Some(Box::new(
+                InlineMcpPort::new(
+                    Arc::clone(&pool),
+                    inline_tools.clone(),
+                    Arc::clone(&scope),
+                    Arc::clone(&results),
+                    &delivery,
+                )
+                .with_config(&config.borrow().active_values),
+            ))
+        }
+    });
+    let driver = match commands {
+        Some(commands) => driver.with_run_commands(commands),
+        None => driver,
+    };
     let pending = Arc::new(IngressPendingContexts::default());
     let driver: Arc<dyn RuleDriver> = Arc::new(AuditedDriver {
         driver: LendingDriver {
@@ -206,21 +327,26 @@ pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
         },
         audit: allow_audit.clone(),
     });
-    let tool_classes = ToolClassPolicy::default();
+    let admission = Arc::new(SessionAdmission::default());
+    let gateway = Arc::new(GatewayPolicy {
+        driver: Arc::clone(&driver),
+        tools: Arc::clone(&registrations),
+        pending: pending_tool_contexts,
+        provider_contexts: pending,
+        activation: Arc::clone(&activation),
+        admission: Arc::clone(&admission),
+        scope,
+        pool,
+        hub,
+    });
     RulePasses {
         allow_audit,
-        gateway: Arc::new(GatewayPolicy {
-            driver: Arc::clone(&driver),
-            tool_classes: tool_classes.clone(),
-            pending: pending_tool_contexts,
-            provider_contexts: pending,
-            activation: Arc::clone(&activation),
-            pool,
-            hub,
-        }),
+        gateway: gateway.clone(),
+        native_after: gateway,
+        admission,
         hook: RulePass {
             driver,
-            tool_classes,
+            tools: registrations,
             activation,
         },
     }

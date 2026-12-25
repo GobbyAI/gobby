@@ -67,8 +67,8 @@ Deleted: `agy_models_v1.0.10.txt`, `model-cache-summary.json` (superseded by
    `HOME=$(mktemp -d)` (1.1.15). `<PANE_CTL> set-option remain-on-exit on` keeps the dead
    pane readable for the exit captures. `<PANE_CTL> kill-session` and orphan check at the end.
 4. **Daemon-receipt run.** `gate0-capture.sh` additionally pipes the same stdin into
-   the real hook binary, `GOBBY_PROJECT_ID=<PROJECT_ID> GOBBY_DAEMON_URL=http://127.0.0.1:60899
-   ~/.gobby/bin/ghook --gobby-owned --cli=agy --type=<Event>`, where `:60899` is a
+   the real hook binary, `GOBBY_PROJECT_ID=<PROJECT_ID> GOBBY_DAEMON_URL=http://127.0.0.1:60950
+   ~/.gobby/bin/ghook --gobby-owned --cli=agy --type=<Event>`, where `:60950` is a
    loopback recording proxy (`receipt_proxy.py`) in front of the daemon's
    `:60887`. The proxy logs the `X-Gobby-Envelope-Id` header, the envelope, and the
    daemon's HTTP status + body; afterwards the daemon's processed marker for each

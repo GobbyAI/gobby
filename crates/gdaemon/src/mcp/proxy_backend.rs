@@ -304,7 +304,8 @@ pub fn error_answer(call: &CanonicalCall, error: &CompatError) -> Value {
         CompatError::Unavailable | CompatError::NoOutboundForm => {
             ("the MCP backend is unavailable", "BACKEND_UNAVAILABLE")
         }
-        CompatError::Status(status, _) if *status < 500 => (
+        // The admission gate's refusal comes before any route, so the call never ran.
+        CompatError::Status(status, _) if *status < 500 || error.is_shutdown_refusal() => (
             "the compatibility endpoint refused the call",
             "COMPAT_REFUSED",
         ),
@@ -510,6 +511,13 @@ pub(super) async fn dispatch_rest(
         }
         Ok(Proxied::Answered(answer)) => return RestAnswer::answered(answer),
         Ok(Proxied::Dispatched(dispatched)) => *dispatched,
+        // Python's admission gate refused before any route ran: nothing was dispatched.
+        Err(error) if error.is_shutdown_refusal() => {
+            return RestAnswer {
+                result: Value::Null,
+                form: RestForm::ShutdownRefusal,
+            };
+        }
         // An endpoint that failed unexpectedly is the route's own unexpected error.
         Err(CompatError::Status(status, _)) if status >= 500 => {
             return RestAnswer {
@@ -594,6 +602,9 @@ pub enum RestForm {
     Answered,
     /// An unexpected endpoint failure.
     InternalError,
+    /// Python's admission gate refused the call before any route ran, once the stop closed
+    /// admission.
+    ShutdownRefusal,
     /// The compatibility endpoint was unreachable before dispatch.
     BackendUnavailable,
     /// The HTTP owner's deadline elapsed before the gateway admitted dispatch.

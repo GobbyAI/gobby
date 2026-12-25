@@ -150,6 +150,29 @@ async fn unfiltered_list_has_the_recorded_shape() -> Result<()> {
 
 /// Channel by name, direction and limit each narrow the list as Python's do.
 #[tokio::test]
+async fn operator_question_is_internal_to_the_message_store() -> Result<()> {
+    let Some(tools) = Tools::open().await? else {
+        return Ok(());
+    };
+    let message_id = tools.rows[0]["id"].as_str().context("planted message id")?;
+    tools
+        ._db
+        .client
+        .execute(
+            "UPDATE comms_messages
+         SET metadata_json = jsonb_set(metadata_json, '{operator_question}', $1)
+         WHERE id::text = $2",
+            &[&json!({"kind": "terminal"}), &message_id],
+        )
+        .await?;
+    assert_eq!(
+        tools.call(None, json!({})).await?,
+        tools.newest_first(&[0, 1, 2])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn filters_and_limit() -> Result<()> {
     let Some(tools) = Tools::open().await? else {
         return Ok(());

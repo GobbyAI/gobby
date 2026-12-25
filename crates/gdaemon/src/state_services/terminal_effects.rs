@@ -1,6 +1,7 @@
 //! Backend adapters for terminal WebSocket effects and node writes.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gobby_terminals::repository::Terminal;
 use gobby_terminals::turn_observer::OperatorWriteOutcome;
@@ -20,7 +21,11 @@ use crate::node_commands::{
 };
 use crate::nodes::{HubNodes, internal_api};
 
-pub(crate) struct TerminalToolEffects<C>(pub WorkerOps<C>);
+/// The terminal tools' worker effects, each invoke held to `invoke_budget`.
+pub(crate) struct TerminalToolEffects<C> {
+    pub ops: WorkerOps<C>,
+    pub invoke_budget: Duration,
+}
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Capture {
@@ -55,8 +60,8 @@ pub(crate) struct Termination {
 
 impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
     async fn invoke(&self, op: &str, params: Value) -> Result<Value, OpError> {
-        self.0
-            .invoke(op, params, Instant::now() + INVOKE_DEADLINE)
+        self.ops
+            .invoke(op, params, Instant::now() + self.invoke_budget)
             .await
     }
 

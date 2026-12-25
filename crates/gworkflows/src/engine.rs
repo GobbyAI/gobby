@@ -14,19 +14,22 @@ pub mod denial;
 pub mod denial_count;
 pub mod driver;
 mod effects;
+pub(crate) use effects::is_expression;
 pub mod enforcement;
 pub mod enforcement_completion;
 pub mod eval_context;
 pub mod external_commands;
 #[allow(dead_code, reason = "the lifecycle assembly consumes these facts")]
 mod facts;
-pub use facts::read_status_paths;
 pub use facts::reads::{
     ClaimedTaskCarriers, CleanLedgerRelease, FactReads, ForeignPathOwner, FoundWorkAssistantRow,
     FoundWorkLinkedTask, OwnershipReadError, PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
 };
+pub use facts::{CheckoutChanges, git_changed_paths, git_conflicted_paths, read_status_paths};
 mod git_lone_command;
 pub mod hub_enforcement;
+pub mod incomplete_step;
+pub mod injected_text;
 pub mod lifecycle;
 pub mod mcp_injection_cache;
 pub mod native_driver;
@@ -38,6 +41,7 @@ pub use pass::config_patch::{
 };
 pub mod receipt_effects;
 mod selection;
+pub mod shown_items;
 mod skill_loading;
 pub mod step_audit;
 mod step_handlers;

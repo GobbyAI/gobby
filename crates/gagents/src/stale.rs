@@ -1,9 +1,10 @@
 //! The lifecycle monitor's stale run sweeps, `cleanup_stale_pending_runs` and
 //! `cleanup_stale_runs` in `src/gobby/storage/agents/_cleanup.py`.
 //!
-//! Dormant. The caller hands each failed or timed out run to the completion deliverer.
-//! Nothing may bind the running sweep until the caller revokes each timed out run's
-//! credentials after commit, as Python's terminal transition does.
+//! Dormant. Nothing may bind either sweep until the caller hands each failed or timed out run
+//! to the daemon's completion deliverer after commit, which also revokes the run's
+//! credentials. Python revokes a timed out run's in its terminal transition; its cleanup of
+//! pending runs revokes nothing, so revoking a failed pending run's is a named difference.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};

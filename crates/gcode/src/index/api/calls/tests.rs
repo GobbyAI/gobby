@@ -64,7 +64,7 @@ fn upsert_calls_batches_commands_and_preserves_row_semantics() {
         callee_target_kind: CallTargetKind::Unresolved,
         callee_external_module: None,
         file_path: rel.to_string(),
-        content_hash: "ignored-domain-hash".to_string(),
+        content_hash: "hash-a".to_string(),
         line: 11,
     };
     let external_a = CallRelation {
@@ -225,6 +225,30 @@ fn upsert_calls_batches_commands_and_preserves_row_semantics() {
         .expect("verify empty replacement scope");
     assert_eq!((empty_hash_count, retained_hash_count), (0, 1));
 
+    let foreign_hash = CallRelation {
+        content_hash: "hash-b".to_string(),
+        ..CallRelation::new(String::new(), "foreign".to_string(), rel.to_string(), 3)
+    };
+    let refusal = upsert_calls(&mut tx, &project_id, rel, "hash-a", &[foreign_hash])
+        .expect_err("a call row stamped with another content hash is refused");
+    assert!(
+        refusal
+            .to_string()
+            .contains("call row for content hash-b cannot be written to content hash-a")
+    );
+    let (refused_hash_count, foreign_hash_count): (i64, i64) = tx
+        .query_one(
+            "SELECT
+                COUNT(*) FILTER (WHERE content_hash = 'hash-a'),
+                COUNT(*) FILTER (WHERE content_hash = 'hash-b')
+             FROM code_calls
+             WHERE project_id = $1 AND file_path = $2",
+            &[&project_uuid, &rel],
+        )
+        .map(|row| (row.get(0), row.get(1)))
+        .expect("verify the refused write changed nothing");
+    assert_eq!((refused_hash_count, foreign_hash_count), (0, 1));
+
     tx.rollback().expect("rollback call batch transaction");
 }
 
@@ -279,9 +303,10 @@ fn caller_transaction_rolls_back_batches_before_late_invalid_uuid() {
             "SELECT COUNT(*) FROM code_calls WHERE project_id = $1 AND content_hash = 'hash-a'",
             &[&project_uuid],
         )
-        .expect("count rows written before the late error")
+        .expect("count rows after the late error")
         .get(0);
-    assert_eq!(partial_count, 500);
+    // The whole proposal is validated before any write, so only the preexisting row remains.
+    assert_eq!(partial_count, 1);
     tx.rollback().expect("rollback caller-owned transaction");
 
     let retained_names = conn

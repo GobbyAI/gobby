@@ -19,7 +19,11 @@ use super::install::caller_project;
 use super::require_caller;
 use crate::delivery::is_external_source;
 use crate::files::sha256_hex;
-use crate::materialize::{MaterializeError, ScriptSnapshot, publish_scripts};
+#[cfg(windows)]
+use crate::materialize::publish_pinned;
+#[cfg(not(windows))]
+use crate::materialize::publish_scripts;
+use crate::materialize::{MaterializeError, ScriptSnapshot};
 use crate::registry::{Failure, Registry};
 use crate::repo;
 use crate::runtime::{self, ChildRunner};
@@ -27,6 +31,9 @@ use crate::scanner::ScanFile;
 use crate::script_cache::blocking;
 
 const TOOL: &str = "materialize_skill_scripts";
+
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 /// A shared run's answer: the tool reply, or a database failure's code and message.
 type Outcome = Result<Value, (String, String)>;
@@ -222,6 +229,21 @@ impl<R: ChildRunner + Send + Sync + 'static> Inner<R> {
 
     /// Python `_materialize_snapshot`: publish the generation, then prepare its runtime.
     async fn prepare(&self, skill: StoredSkill) -> Result<Value, String> {
+        self.prepare_with(
+            skill,
+            #[cfg(all(test, windows))]
+            |_| {},
+        )
+        .await
+    }
+
+    async fn prepare_with(
+        &self,
+        skill: StoredSkill,
+        #[cfg(all(test, windows))] mut before_verify: impl FnMut(
+            &mut crate::materialize::PinnedPublishedScripts,
+        ) + Send,
+    ) -> Result<Value, String> {
         let mut scripts = Vec::with_capacity(skill.files.len());
         for file in &skill.files {
             let (Some(path), Some(content), Some(hash)) =
@@ -236,29 +258,43 @@ impl<R: ChildRunner + Send + Sync + 'static> Inner<R> {
         }
         let external = is_external_source(skill.source_type.as_deref());
         let home = self.home.clone();
-        let (home, published) = blocking(move || -> Result<_, MaterializeError> {
+        let (home, publication) = blocking(move || -> Result<_, MaterializeError> {
+            #[cfg(not(windows))]
             let home = std::fs::canonicalize(&home)?;
             let files: Vec<ScanFile<'_>> = scripts
                 .iter()
                 .map(|(path, content)| ScanFile { path, content })
                 .collect();
-            let published = publish_scripts(
-                &home,
-                &ScriptSnapshot {
-                    skill_id: &skill.id,
-                    skill_name: &skill.name,
-                    source_type: skill.source_type.as_deref(),
-                    external,
-                    body: &skill.content,
-                    files: &files,
-                    metadata: skill.metadata.as_ref(),
-                },
-            )?;
+            let snapshot = ScriptSnapshot {
+                skill_id: &skill.id,
+                skill_name: &skill.name,
+                source_type: skill.source_type.as_deref(),
+                external,
+                body: &skill.content,
+                files: &files,
+                metadata: skill.metadata.as_ref(),
+            };
+            #[cfg(windows)]
+            let published = publish_pinned(&home, &snapshot)?;
+            #[cfg(not(windows))]
+            let published = publish_scripts(&home, &snapshot)?;
             Ok((home, published))
         })
         .await
         .map_err(|error| MaterializeError::from(error).to_string())?
         .map_err(|error| error.to_string())?;
+        #[cfg(all(test, windows))]
+        let mut publication = publication;
+        #[cfg(all(test, windows))]
+        before_verify(&mut publication);
+        #[cfg(windows)]
+        publication
+            .verify_path()
+            .map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        let published = &publication.published;
+        #[cfg(not(windows))]
+        let published = &publication;
         let node = runtime::node_state(
             &self.runner,
             published.scripts_dir(),
@@ -267,18 +303,13 @@ impl<R: ChildRunner + Send + Sync + 'static> Inner<R> {
         .await;
         let browser_cache = home.join("cache").join("puppeteer");
         let dependencies =
-            runtime::ensure_dependencies(&self.runner, &published, external, &node, &browser_cache)
+            runtime::ensure_dependencies(&self.runner, published, external, &node, &browser_cache)
                 .await
                 .map_err(|error| error.to_string())?;
-        let browser = runtime::ensure_browser(
-            &self.runner,
-            &home,
-            &published,
-            dependencies.ready,
-            external,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let browser =
+            runtime::ensure_browser(&self.runner, &home, published, dependencies.ready, external)
+                .await
+                .map_err(|error| error.to_string())?;
         let parser_warning = join_warnings(
             published
                 .runtime_warning
@@ -287,6 +318,14 @@ impl<R: ChildRunner + Send + Sync + 'static> Inner<R> {
                 .chain(&dependencies.warning)
                 .chain(&published.warnings),
         );
+        #[cfg(all(test, windows))]
+        before_verify(&mut publication);
+        #[cfg(windows)]
+        publication
+            .verify_path()
+            .map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        let published = &publication.published;
         Ok(json!({
             "scripts_dir": published.scripts_dir().to_string_lossy(),
             "files_written": published.files_written,

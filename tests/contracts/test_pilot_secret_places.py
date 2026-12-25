@@ -229,7 +229,7 @@ def test_an_echo_of_a_dsn_password_is_redacted(vector: dict[str, Any]) -> None:
     )
 
 
-@pytest.mark.parametrize("port", [60892, 60893, 60894, 60895, 60896, 60897])
+@pytest.mark.parametrize("port", [60892, 60893, 60894, 60895, 60896, 60897, 60898, 60899, 60900])
 def test_the_scan_forms_cover_each_test_hub_base_url(port: int) -> None:
     user = TEST_HUB_USER
     base = f"postgresql://{user}:{user}@127.0.0.1:{port}/{TEST_HUB_DBNAME}".encode()

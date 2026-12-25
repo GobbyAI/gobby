@@ -1,6 +1,8 @@
 mod support;
 
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,10 +16,14 @@ use gobby_tasks::family::TasksFamily;
 use gobby_tasks::write::create::{NewTask, create_task};
 use gobby_tasks::write::crud::{DeleteMode, Deleted, TaskPatch, Updated, delete_task, update_task};
 use gobby_tasks::write::dependencies::{DependencyType, add_dependency, remove_dependency};
+#[cfg(unix)]
+use gobby_tasks::write::update::{UpdateCheck, update_checked};
 use gobby_tasks::write::{ProtectionRefusal, WriteError, protection_refusal};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
+#[cfg(unix)]
+use support::FOREIGN_PROJECT;
 use support::{BLOCKED, BLOCKED_CHILD, BLOCKER, CHILD, FOREIGN, PROJECT, ROOT, with_database_url};
 
 macro_rules! recording {
@@ -654,6 +660,10 @@ struct Checkout(PathBuf);
 
 impl Checkout {
     async fn create(client: &Client, metadata: &str) -> Result<Self> {
+        Self::create_for(client, PROJECT, metadata).await
+    }
+
+    async fn create_for(client: &Client, project: &str, metadata: &str) -> Result<Self> {
         let root = std::env::temp_dir().join(format!("gobby-task-write-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
         let checkout = Self(root);
@@ -663,10 +673,21 @@ impl Checkout {
             .execute(
                 "INSERT INTO project_checkouts (machine_id, project_id, root_path)
                  VALUES ($1::text::uuid, $2::text::uuid, $3)",
-                &[&MACHINE, &PROJECT, &checkout.0.to_str().unwrap()],
+                &[&MACHINE, &project, &checkout.0.to_str().unwrap()],
             )
             .await?;
         Ok(checkout)
+    }
+
+    /// Leaves one project update recovery entry pending, and returns its directory.
+    #[cfg(unix)]
+    fn pend_recovery(&self) -> Result<PathBuf> {
+        let recovery = self.0.join(".gobby/.project-update-recovery");
+        fs::create_dir(&recovery)?;
+        // Any other mode is refused as RecoveryInvalid before the entries are read.
+        fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700))?;
+        fs::write(recovery.join("pending.json"), "{}")?;
+        Ok(recovery)
     }
 }
 
@@ -781,15 +802,91 @@ async fn assert_policy_unavailable(client: &Client, pool: &Pool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn seam_policy_refuses_pending_recovery() -> Result<()> {
     with_write_database(async |client, pool| {
         seed_policy_sessions(&client, PROJECT).await?;
         let checkout = Checkout::create(&client, "{}").await?;
-        let recovery = checkout.0.join(".gobby/.project-update-recovery");
-        fs::create_dir(&recovery)?;
-        fs::write(recovery.join("pending.json"), "{}")?;
-        assert_policy_unavailable(&client, &pool).await
+        checkout.pend_recovery()?;
+        let before = snapshot_tasks(&client).await?;
+        assert_pending_recovery(&protection_refusal(&pool, ROOT, CALLER, MACHINE).await);
+        assert_eq!(snapshot_tasks(&client).await?, before);
+        Ok(())
+    })
+}
+
+/// CHILD's own project has a readable policy; its parent is FOREIGN, whose project has a
+/// recovery entry pending. Returns both checkouts and the recovery directory.
+#[cfg(unix)]
+async fn seed_ancestor_recovery(client: &Client) -> Result<([Checkout; 2], PathBuf)> {
+    let own = Checkout::create(client, "{}").await?;
+    let ancestor = Checkout::create_for(client, FOREIGN_PROJECT, "{}").await?;
+    let recovery = ancestor.pend_recovery()?;
+    client
+        .execute(
+            "UPDATE tasks SET parent_task_id = $1::text::uuid WHERE id = $2::text::uuid",
+            &[&FOREIGN, &CHILD],
+        )
+        .await?;
+    Ok(([own, ancestor], recovery))
+}
+
+#[cfg(unix)]
+fn assert_pending_recovery<T: std::fmt::Debug>(result: &Result<T, WriteError>) {
+    assert!(
+        matches!(result, Err(WriteError::PolicyUnavailable(cause)) if cause.contains("PendingRecovery")),
+        "a pending recovery must fail closed: {result:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn seam_policy_refuses_pending_recovery_in_an_ancestors_project() -> Result<()> {
+    with_write_database(async |client, pool| {
+        seed_policy_sessions(&client, PROJECT).await?;
+        let (_checkouts, recovery) = seed_ancestor_recovery(&client).await?;
+        let before = snapshot_tasks(&client).await?;
+        assert_pending_recovery(&protection_refusal(&pool, CHILD, CALLER, MACHINE).await);
+        assert_eq!(snapshot_tasks(&client).await?, before);
+        // The recovery entry alone refused: without it the same walk admits the task.
+        fs::remove_dir_all(recovery)?;
+        assert_policy_refusal(&client, &pool, CHILD, None).await
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn seam_update_refuses_pending_recovery_in_an_ancestors_project() -> Result<()> {
+    with_write_database(async |client, pool| {
+        seed_policy_sessions(&client, PROJECT).await?;
+        client
+            .batch_execute(&format!(
+                r#"INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+                   VALUES (gen_random_uuid(), 'synthetic-guarded', TRUE,
+                     '{{"respect_task_protections": true, "prompts": {{"agent": "Synthetic."}},
+                       "workflows": {{"rule_selectors": {{}}}}}}', 'installed');
+                   INSERT INTO session_variables (session_id, variables)
+                   VALUES ('{CALLER}', '{{"_agent_type": "synthetic-guarded"}}')"#
+            ))
+            .await?;
+        let (_checkouts, recovery) = seed_ancestor_recovery(&client).await?;
+        let patch = TaskPatch {
+            title: Some("title under pending recovery".into()),
+            ..TaskPatch::default()
+        };
+        let check = UpdateCheck {
+            session: Some(CALLER.parse()?),
+            ..UpdateCheck::default()
+        };
+        let before = snapshot_tasks(&client).await?;
+        assert_pending_recovery(&update_checked(&pool, CHILD, &patch, &check).await);
+        assert_eq!(snapshot_tasks(&client).await?, before);
+        // The recovery entry alone refused: without it the same update commits.
+        fs::remove_dir_all(recovery)?;
+        update_checked(&pool, CHILD, &patch, &check).await?;
+        assert_ne!(snapshot_tasks(&client).await?, before);
+        Ok(())
     })
 }
 

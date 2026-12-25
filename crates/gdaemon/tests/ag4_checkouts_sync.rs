@@ -22,10 +22,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-const PROJECT: Uuid = uuid::uuid!("b4481904-7270-4b2d-af72-4b5ce8bf119a");
-const MACHINE: Uuid = uuid::uuid!("87a74ce1-9d33-469a-b5dc-22b0a940e11f");
+pub(crate) const PROJECT: Uuid = uuid::uuid!("b4481904-7270-4b2d-af72-4b5ce8bf119a");
+pub(crate) const MACHINE: Uuid = uuid::uuid!("87a74ce1-9d33-469a-b5dc-22b0a940e11f");
 const OWNER: Uuid = uuid::uuid!("326fbe4c-eacf-4b4d-b3d0-cac0bdf60ab2");
-const WORKTREE: Uuid = uuid::uuid!("14cde9ed-4cea-47d0-a25e-88885193de13");
+pub(crate) const WORKTREE: Uuid = uuid::uuid!("14cde9ed-4cea-47d0-a25e-88885193de13");
 const CLONE: Uuid = uuid::uuid!("996f5aec-3241-4fb5-9093-4bae1e91885d");
 const REMOTE: Uuid = uuid::uuid!("5e3a1c4d-0b6f-4f0e-9a51-2d7c8e9f0a1b");
 const FOREIGN: Uuid = uuid::uuid!("7b2e4d6f-8a1c-4e3b-9d5f-0c2a4e6b8d1f");
@@ -33,14 +33,14 @@ const SESSION: Uuid = uuid::uuid!("aafdb44d-3b57-4685-94e5-9b2f91529e90");
 const SEEDED_AT: &str = "2020-01-02T03:04:05+00:00";
 const GIT_DATE: &str = "2026-01-02T03:04:05+00:00";
 const PROJECT_HOME: &str = "synthetic-launch-project";
-const BASE: &str = "edfec7f859e31764b26adba1c5e8e917620b0a94";
+pub(crate) const BASE: &str = "edfec7f859e31764b26adba1c5e8e917620b0a94";
 const ADVANCED: &str = "bca2921252db424450b77d702845f7c8046c9cec";
 const REFERENCE: &str =
     include_str!("../../../tests/contracts/checkouts_remote/cases/reference.json");
 
 /// Git as the recorder ran it: no global or system config, file protocol only, pinned
 /// identity and date.
-fn git(directory: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(directory: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .current_dir(directory)
         .args(args)
@@ -68,21 +68,24 @@ fn git(directory: &Path, args: &[&str]) -> Result<String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Base {
+pub(crate) enum Base {
     /// Checkouts at the first commit, as every non-default recorded case leaves them.
     Unchanged,
     /// The recorder's sync setup: `main` and the clone's remote branch advance one commit.
     Advanced,
     /// Advanced, and the worktree holds its own edit of the same line.
     Diverged,
+    /// The recorder's merge and push setup: `main` stays at the first commit and the
+    /// worktree commits its own edit.
+    WorktreeAhead,
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     family: CheckoutsFamily,
-    context: FamilyContext,
-    pool: Arc<Pool>,
-    root: PathBuf,
-    worktree: PathBuf,
+    pub(crate) context: FamilyContext,
+    pub(crate) pool: Arc<Pool>,
+    pub(crate) root: PathBuf,
+    pub(crate) worktree: PathBuf,
     clone: PathBuf,
     _temp: TempDir,
     _database: RunDatabase,
@@ -95,7 +98,7 @@ impl Fixture {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let home = root.join("gobby");
-        let repo = root.join("repo");
+        let repo = root.join("checkout");
         let bare = root.join("remote.git");
         let worktree = home
             .join("worktrees")
@@ -148,7 +151,7 @@ impl Fixture {
         )?;
         git(&clone, &["config", "user.name", "Synthetic Checkout"])?;
         git(&clone, &["config", "user.email", "checkout@example.test"])?;
-        if base != Base::Unchanged {
+        if matches!(base, Base::Advanced | Base::Diverged) {
             std::fs::write(repo.join("tracked.txt"), b"updated base\n")?;
             git(&repo, &["commit", "-am", "Advance synthetic base"])?;
             git(
@@ -156,7 +159,7 @@ impl Fixture {
                 &["push", "origin", "main", "main:refs/heads/existing-clone"],
             )?;
         }
-        if base == Base::Diverged {
+        if matches!(base, Base::Diverged | Base::WorktreeAhead) {
             std::fs::write(worktree.join("tracked.txt"), b"worktree edit\n")?;
             git(&worktree, &["commit", "-am", "Synthetic worktree change"])?;
         }
@@ -206,7 +209,7 @@ impl Fixture {
         })
     }
 
-    async fn open(base: Base) -> Result<Self> {
+    pub(crate) async fn open(base: Base) -> Result<Self> {
         let fixture = tokio::task::spawn_blocking(move || Self::prepare(base)).await??;
         <CheckoutsFamily as RouteFamily<()>>::start(&fixture.family, &fixture.context)
             .await
@@ -214,7 +217,7 @@ impl Fixture {
         Ok(fixture)
     }
 
-    fn materialize(&self, value: &Value) -> Result<Value> {
+    pub(crate) fn materialize(&self, value: &Value) -> Result<Value> {
         let root = self.root.to_str().context("fixture root")?;
         let mut text = value.to_string().replace("<case>", root);
         for (marker, id) in [
@@ -230,7 +233,7 @@ impl Fixture {
 
     /// The two checkout rows with times as `<datetime>`, and which time columns left the
     /// seeded value.
-    async fn rows(&self) -> Result<(Value, Value)> {
+    pub(crate) async fn rows(&self) -> Result<(Value, Value)> {
         let conn = self.pool.get().await?;
         let row = conn
             .query_one(
@@ -270,10 +273,10 @@ impl Fixture {
     }
 
     /// The recorder's Git view of each repository, keyed as the recording keys it.
-    fn git_state(&self) -> Result<Value> {
+    pub(crate) fn git_state(&self) -> Result<Value> {
         let mut state = serde_json::Map::new();
         for (key, path) in [
-            ("source".to_owned(), self.root.join("repo")),
+            ("source".to_owned(), self.root.join("checkout")),
             (self.relative(&self.worktree)?, self.worktree.clone()),
             (self.relative(&self.clone)?, self.clone.clone()),
         ] {
@@ -295,7 +298,13 @@ impl Fixture {
             .to_owned())
     }
 
-    async fn mcp(&self, caller: &Caller, server: &str, tool: &str, arguments: &Value) -> Value {
+    pub(crate) async fn mcp(
+        &self,
+        caller: &Caller,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Value {
         let result =
             gobby_agents::mcp::call(&self.context, PROJECT, caller, server, tool, arguments)
                 .await
@@ -386,7 +395,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// The recorded Git state reduced to the keys `repository_state` reads.
-fn recorded_git(state: &Value) -> Value {
+pub(crate) fn recorded_git(state: &Value) -> Value {
     let mut reduced = serde_json::Map::new();
     for (key, repository) in state.as_object().into_iter().flatten() {
         let value = if key == "bare_refs" {
@@ -414,7 +423,7 @@ fn operation_in_progress(checkout: &Path) -> Result<bool> {
         .any(|marker| git_dir.join(marker).exists()))
 }
 
-fn api_key() -> Caller {
+pub(crate) fn api_key() -> Caller {
     Caller::ApiKey {
         user_id: OWNER.to_string(),
         machine_id: MACHINE.to_string(),
@@ -756,21 +765,25 @@ async fn sync_clone(fixture: &Fixture) -> Value {
         .await
 }
 
+#[cfg(unix)]
 fn spawn_sync(fixture: &Arc<Fixture>) -> tokio::task::JoinHandle<Value> {
     let fixture = Arc::clone(fixture);
     tokio::spawn(async move { sync_clone(&fixture).await })
 }
 
+#[cfg(unix)]
 fn sync_in_progress() -> Value {
     json!({"result": {"success": false, "id": CLONE.to_string(), "error_code": "clone_sync_in_progress"}})
 }
 
+#[cfg(unix)]
 fn synced() -> Value {
     json!({"result": {"message": format!("Synced clone {CLONE} (pull)")}})
 }
 
 /// Make the clone's fetches wait: Git runs the clone's own upload-pack command, which marks
 /// `started` and serves only once `release` exists.
+#[cfg(unix)]
 fn hold_clone_fetch(fixture: &Fixture) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let root = fixture.root.to_str().context("fixture root")?;
@@ -793,6 +806,7 @@ fn hold_clone_fetch(fixture: &Fixture) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 async fn wait_for_fetch(fixture: &Fixture) -> Result<()> {
     let started = fixture.root.join("started");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -806,6 +820,7 @@ async fn wait_for_fetch(fixture: &Fixture) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn release_fetch(fixture: &Fixture) -> Result<()> {
     Ok(std::fs::write(fixture.root.join("release"), b"")?)
 }
@@ -842,6 +857,7 @@ async fn sync_clone_takes_over_an_unheld_mark() -> Result<()> {
 /// One sync holds a clone at a time: a second sync while the first runs Git is refused and
 /// the row stays `syncing`. No pool connection is held across Git: both of the pool's two
 /// connections answer while it runs.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_clone_refuses_a_second_sync_while_git_runs() -> Result<()> {
     let fixture = Arc::new(Fixture::open(Base::Advanced).await?);
@@ -863,6 +879,7 @@ async fn sync_clone_refuses_a_second_sync_while_git_runs() -> Result<()> {
 
 /// A request dropped while its sync runs Git leaves the sync running: the clone stays held
 /// until Git ends, then is handed back `active` and released, and the next sync succeeds.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_clone_cancelled_during_git_releases_the_clone_when_git_ends() -> Result<()> {
     let fixture = Arc::new(Fixture::open(Base::Advanced).await?);
@@ -888,6 +905,7 @@ async fn sync_clone_cancelled_during_git_releases_the_clone_when_git_ends() -> R
 
 /// Any other writer of the clone's status during Git wins: the sync records nothing, answers
 /// `clone_sync_unsettled`, and the row keeps the other writer's status.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_clone_yields_to_a_status_written_during_git() -> Result<()> {
     for status in ["deleting", "stale", "merged"] {

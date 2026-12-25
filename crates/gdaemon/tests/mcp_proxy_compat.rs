@@ -32,7 +32,6 @@ use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, Too
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::InternalCaller;
@@ -51,9 +50,11 @@ use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::EffectBarrier;
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::mcp::{serve_completion, serve_proxy};
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
+
+use crate::fixture_database::migrated_database;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -402,17 +403,9 @@ impl Hub {
         let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("DATABASE_URL names the isolated test hub");
-        let run = start_run_database(&guard).expect("start a run database");
+        let run = migrated_database(&guard).expect("start a migrated run database");
         let mut client =
             connect_readwrite_without_grant(run.url()).expect("connect the run database");
-        SchemaRunner::new(&mut client, "public")
-            .expect("a schema runner")
-            .with_catalog_lock_wait(
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            )
-            .apply()
-            .expect("apply the schema");
         client
             .batch_execute(&format!(
                 "INSERT INTO projects (id, name) VALUES ('{CALLER_PROJECT}', 'fixture-caller'), \
@@ -980,6 +973,42 @@ fn an_endpoint_failure_answers_that_the_call_may_have_run() {
             assert_eq!(fixture.log.events(), ["op before", "endpoint"], "{status}");
         }
     });
+}
+
+/// After the stop closes admission, Python's admission gate refuses the endpoint 503
+/// `shutdown_in_progress` before any route runs, so the call never ran: it answers the
+/// refusal. Only that exact status and code is the gate's; any other 5xx may have run.
+#[test]
+fn the_admission_gates_refusal_answers_the_refusal_and_never_that_the_call_may_have_run() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let gate = json!({"error": "Daemon is shutting down", "code": "shutdown_in_progress"});
+        for (status, body, answer) in [
+            (
+                503,
+                gate.clone(),
+                "Error: the compatibility endpoint refused the call",
+            ),
+            (
+                503,
+                json!({"error": "Service Unavailable"}),
+                "Error: the call may have run; its reply was lost",
+            ),
+            (
+                500,
+                gate,
+                "Error: the call may have run; its reply was lost",
+            ),
+        ] {
+            let fixture = Fixture::new(&hub, true).await;
+            fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+            fixture.endpoint(Ep::Status(status, body.clone()));
+            let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+            assert_eq!(text(&result), answer, "{status} {body}");
+            assert_eq!(fixture.log.events(), ["op before", "endpoint"], "{status}");
+        }
+    });
+    assert!(hub.stored().is_empty());
 }
 
 /// The first wait tool the wrapper contract names: a call the wrapper guards with a limit.

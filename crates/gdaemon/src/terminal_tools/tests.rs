@@ -9,12 +9,15 @@ use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_sessions::transcript_service::{HubTranscripts, HubTranscriptsSource};
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use uuid::Uuid;
 
-use super::family;
+use super::{family, family_with};
 use crate::front_door::FrontDoorState;
 use crate::front_door::admission;
 use crate::front_door::auth::{AuthState, PostgresKeyResolver};
@@ -24,6 +27,10 @@ use crate::lifecycle::worker_ops::tests::{Answer, rig};
 use crate::mcp::caller_sessions::HubCallerSessions;
 use crate::mcp::intercept::CallerSessions;
 
+#[path = "bound_pane.rs"]
+mod bound_pane;
+#[path = "capture_scope.rs"]
+mod capture_scope;
 #[cfg(unix)]
 #[path = "replay.rs"]
 mod replay;
@@ -34,6 +41,9 @@ const PROJECT: &str = "26000000-0000-4000-8000-000000000003";
 const CALLER: &str = "26000000-0000-4000-8000-000000000004";
 const TARGET: &str = "26000000-0000-4000-8000-000000000005";
 const TERMINAL: &str = "26000000-0000-4000-8000-000000000006";
+/// How long the fixture waits for the scripted worker's reply: every script answers at once
+/// except a wedged one, which this bound ends.
+const WORKER_REPLY_BUDGET: Duration = Duration::from_secs(2);
 const OTHER_USER: &str = "26000000-0000-4000-8000-000000000007";
 const OTHER_MACHINE: &str = "26000000-0000-4000-8000-000000000008";
 
@@ -41,7 +51,14 @@ enum State<'a> {
     Sessions,
     LiveTerminal,
     ForeignTerminal,
-    Transcript(&'a Path),
+    /// `path` stored on a recipient of `source`, read on the hub `machine` with the user home
+    /// `home`.
+    Transcript {
+        home: &'a Path,
+        machine: &'a str,
+        source: &'a str,
+        path: &'a Path,
+    },
 }
 
 fn open_database() -> Result<Option<RunDatabase>> {
@@ -117,13 +134,13 @@ fn database(key: &str, state: State<'_>) -> Result<Option<RunDatabase>> {
             ))?;
             insert_terminal(&mut client, OTHER_MACHINE)?;
         }
-        State::Transcript(path) => {
+        State::Transcript { source, path, .. } => {
             let path = path
                 .to_str()
                 .ok_or_else(|| anyhow!("non-UTF-8 transcript path"))?;
             client.execute(
-                "UPDATE sessions SET transcript_path = $1 WHERE id = $2::text::uuid",
-                &[&path, &TARGET],
+                "UPDATE sessions SET transcript_path = $1, source = $2 WHERE id = $3::text::uuid",
+                &[&path, &source, &TARGET],
             )?;
         }
     }
@@ -212,12 +229,20 @@ fn invoke_with(
     adjust: impl FnOnce(&mut ToolContext),
 ) -> Result<Option<ToolResult>> {
     let key = api_key_format::generate();
+    let transcripts = match &state {
+        State::Transcript { home, machine, .. } => Some(HubTranscripts {
+            hub: Uuid::parse_str(machine)?,
+            folders: TranscriptFolders::new(home, None),
+        }),
+        _ => None,
+    };
     let Some(run) = database(&key, state)? else {
         return Ok(None);
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let source: HubTranscriptsSource = Arc::new(move || transcripts.clone());
     runtime.block_on(async {
         let pool = pool_for(&run)?;
         let mut context = verified_context(Arc::clone(&pool), &key).await?;
@@ -233,7 +258,8 @@ fn invoke_with(
         adjust(&mut context);
         let script = rig(answers);
         let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
-        let registry = ToolRegistry::new(vec![family(pool, ops)])?;
+        let registry =
+            ToolRegistry::new(vec![family_with(pool, ops, source, WORKER_REPLY_BUDGET)])?;
         let response = registry
             .call("gobby-sessions", tool, context, arguments)
             .await?;
@@ -751,12 +777,19 @@ fn capture_output_preserves_unknown_byte_counts_and_reports_backend() -> Result<
 #[test]
 fn capture_output_reads_the_transcript_tail_without_a_terminal() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("transcript.jsonl");
+    let day = dir.path().join(".codex/sessions/2026/12/17");
+    std::fs::create_dir_all(&day)?;
+    let path = day.join("transcript.jsonl");
     std::fs::write(&path, "first\nsecond\nthird\n")?;
     let Some(result) = invoke(
         "capture_output",
         json!({"session_id": TARGET, "lines": 2}),
-        State::Transcript(&path),
+        State::Transcript {
+            home: dir.path(),
+            machine: MACHINE,
+            source: "codex",
+            path: &path,
+        },
         [],
     )?
     else {
@@ -768,6 +801,65 @@ fn capture_output_reads_the_transcript_tail_without_a_terminal() -> Result<()> {
         "transcript_path": path, "note": "No live pane was capturable; returned transcript tail instead."})
     );
     assert!(result.frames.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_output_refuses_a_transcript_outside_its_own_folder() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let month = home.join(".codex/sessions/2026/12");
+    let owned = month.join("17/owned.jsonl");
+    let outside = home.join("elsewhere/secret.jsonl");
+    let claude = home.join(".claude/projects/project/secret.jsonl");
+    for file in [&owned, &outside, &claude] {
+        std::fs::create_dir_all(file.parent().expect("a fixture folder"))?;
+        std::fs::write(file, "private text\n")?;
+    }
+    let linked_file = month.join("17/linked.jsonl");
+    symlink(&outside, &linked_file)?;
+    symlink(home.join("elsewhere"), month.join("18"))?;
+    let linked_folder = month.join("18/secret.jsonl");
+
+    let mut outcomes = Vec::new();
+    for (case, machine, source, path) in [
+        ("linked file", MACHINE, "codex", &linked_file),
+        ("linked folder", MACHINE, "codex", &linked_folder),
+        ("another machine", OTHER_MACHINE, "codex", &owned),
+        ("another provider", MACHINE, "codex", &claude),
+        ("unknown source", MACHINE, "unknown", &owned),
+        ("missing root", MACHINE, "grok", &owned),
+    ] {
+        assert!(path.is_file(), "{case}: the stored path leads to a file");
+        let Some(result) = invoke(
+            "capture_output",
+            json!({"session_id": TARGET, "lines": 2}),
+            State::Transcript {
+                home,
+                machine,
+                source,
+                path,
+            },
+            [],
+        )?
+        else {
+            return Err(anyhow!("this row needs the test hub"));
+        };
+        outcomes.push((case, result.response));
+    }
+    let refused = json!({
+        "success": false, "error_code": "no_live_pane_or_transcript",
+        "error": format!("No live managed terminal for session {TARGET}"),
+        "transcript_error": "transcript_not_found",
+    });
+    let expected: Vec<_> = outcomes
+        .iter()
+        .map(|(case, _)| (*case, refused.clone()))
+        .collect();
+    assert_eq!(outcomes, expected);
     Ok(())
 }
 
@@ -806,5 +898,40 @@ fn terminate_terminal_reports_worker_exit_refusal_and_failure() -> Result<()> {
         }
         assert_eq!(result.ops(), ["terminate_terminal"]);
     }
+    Ok(())
+}
+
+/// Unbound, the terminal tools' transcripts are none, and a capture refuses them as it refuses
+/// an absent source. Only the first bind takes.
+#[test]
+fn terminal_transcripts_refuse_unbound_and_bind_once() -> Result<()> {
+    let holder = super::TerminalTranscripts::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let stored = super::transcript::Stored {
+        machine: Uuid::from_u128(1),
+        source: "codex",
+        path: Some("/absent/transcript.jsonl"),
+    };
+    let unbound = runtime.block_on(super::transcript::capture(
+        Some(stored),
+        10,
+        holder.current(),
+    ));
+    assert_eq!(unbound, Err("transcript_not_found".to_owned()));
+    let bound = |hub: u128| -> HubTranscriptsSource {
+        let transcripts = HubTranscripts {
+            hub: Uuid::from_u128(hub),
+            folders: TranscriptFolders::new(Path::new("/absent"), None),
+        };
+        Arc::new(move || Some(transcripts.clone()))
+    };
+    holder.bind(bound(1));
+    holder.bind(bound(2));
+    assert_eq!(
+        holder.current().map(|transcripts| transcripts.hub),
+        Some(Uuid::from_u128(1))
+    );
     Ok(())
 }

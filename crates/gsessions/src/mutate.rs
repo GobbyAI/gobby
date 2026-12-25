@@ -11,6 +11,7 @@ use gobby_tasks::session_refs::{TASK_REFS_BY_SESSION, task_refs_from_rows};
 use uuid::Uuid;
 
 use crate::activity_pulse::next_pulse_order;
+use crate::compact_continuation::confirmed_compact_wait;
 use crate::events::{StatusEffects, StatusTransition};
 use crate::model::{SessionRow, session_ref};
 use crate::refs::python_uuid;
@@ -43,7 +44,7 @@ const ALLOWED_STATUSES: [&str; 13] = [
 ];
 
 /// Python's session advisory locks, with its keys and priorities.
-pub(crate) enum SessionLock<'a> {
+pub enum SessionLock<'a> {
     /// First registration of one external identity.
     Registration {
         external_id: &'a str,
@@ -180,6 +181,17 @@ pub async fn update_status_in(
     };
     let previous: Option<String> = previous.try_get(0).map_err(DomainError::internal)?;
     validate_transition(previous.as_deref(), status)?;
+    if previous.as_deref() == Some("awaiting_handoff")
+        && matches!(status, "idle" | "waiting" | "interrupted")
+        && confirmed_compact_wait(transaction, session_id)
+            .await
+            .map_err(DomainError::internal)?
+            .is_some()
+    {
+        return session_row(transaction, session_id)
+            .await
+            .map_err(DomainError::internal);
+    }
     let now = Utc::now();
     transaction
         .execute(

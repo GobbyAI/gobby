@@ -3,6 +3,7 @@ pub mod adapters;
 pub mod cwd_marker_checkout;
 pub mod envelope;
 mod execute;
+pub use execute::{SessionAdmission, SessionSlot, adapter_timeout};
 pub mod family;
 pub mod handlers;
 mod hook_responses;
@@ -21,6 +22,9 @@ pub mod receipt_store;
 pub mod replay_decision;
 pub mod seams;
 pub mod sessions;
+pub mod thread_credential;
 pub mod webhooks;
 
+pub use execute::{Door, REPLAYED_HOLD_REASON, Replay, ReplayOutcome};
 pub use hook_responses::encodes_denial;
+pub use thread_credential::{ExchangeThreadCredential, ThreadCredentialExchange};

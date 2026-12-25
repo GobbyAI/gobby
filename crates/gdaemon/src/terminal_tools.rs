@@ -1,29 +1,70 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use gobby_core::mcp::{
     LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolServer,
 };
 use gobby_core::postgres_pool::Pool;
+use gobby_sessions::transcript_service::{HubTranscripts, HubTranscriptsSource};
 use gobby_terminals::repository::{self, Backend, State, Terminal};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 use crate::state_services::terminal_effects::{RecipientPolicy, TargetGate, TerminalToolEffects};
 use gobby_core::session_ref;
 
+mod caller_scope;
 mod transcript;
+
+/// The hub's transcripts as the terminal tools read them. The family is built before the
+/// daemon's transcript host and configuration exist, so serve binds the source once they do,
+/// whatever route the Sessions family takes.
+#[derive(Clone, Default)]
+pub(crate) struct TerminalTranscripts(Arc<OnceLock<HubTranscriptsSource>>);
+
+impl TerminalTranscripts {
+    /// Binds `source`. Only the first bind takes; a later one is ignored.
+    pub(crate) fn bind(&self, source: HubTranscriptsSource) {
+        let _ignored = self.0.set(source);
+    }
+
+    /// The bound source's transcripts. Unbound, there are none, and a capture refuses them as
+    /// it refuses an absent source.
+    fn current(&self) -> Option<HubTranscripts> {
+        self.0.get().and_then(|source| source())
+    }
+}
 
 pub(crate) fn family<C: WorkerChannel + Send + 'static>(
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
+    transcripts: TerminalTranscripts,
+) -> Box<dyn ToolFamily> {
+    family_with(
+        pool,
+        ops,
+        Arc::new(move || transcripts.current()),
+        INVOKE_DEADLINE,
+    )
+}
+
+/// The family over a given source of the hub's transcripts, each worker invoke held to
+/// `invoke_budget`.
+fn family_with<C: WorkerChannel + Send + 'static>(
+    pool: Arc<Pool>,
+    ops: WorkerOps<C>,
+    transcripts: HubTranscriptsSource,
+    invoke_budget: Duration,
 ) -> Box<dyn ToolFamily> {
     Box::new(TerminalTools(Arc::new(TerminalService {
         pool,
-        effects: TerminalToolEffects(ops),
+        effects: TerminalToolEffects { ops, invoke_budget },
+        transcripts,
     })))
 }
 
@@ -32,6 +73,7 @@ struct TerminalTools<C>(Arc<TerminalService<C>>);
 struct TerminalService<C> {
     pool: Arc<Pool>,
     effects: TerminalToolEffects<C>,
+    transcripts: HubTranscriptsSource,
 }
 
 #[derive(Deserialize)]
@@ -155,9 +197,9 @@ impl<C: WorkerChannel + Send + 'static> ToolFamily for TerminalTools<C> {
                      terminal output. Useful for inspecting permission dialogs, trust prompts, \
                      or other state not visible through hooks. For terminal-pattern waits, use \
                      gobby-agents:wait_for_output instead of repeated capture_output calls.",
-                    move |_, args| {
+                    move |ctx, args| {
                         let service = Arc::clone(&capture);
-                        async move { Ok(service.capture_output(args).await) }
+                        async move { Ok(service.capture_output(&ctx, args).await) }
                     },
                 )
                 .read_only(true)
@@ -228,6 +270,8 @@ struct Session {
     project_id: Option<Uuid>,
     session_type: String,
     terminal_context: Option<Value>,
+    machine_id: Uuid,
+    source: String,
     transcript_path: Option<String>,
 }
 
@@ -243,7 +287,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         };
         client
             .query_opt(
-                "SELECT project_id, session_type, terminal_context::text, transcript_path
+                "SELECT project_id, session_type, terminal_context::text, transcript_path,
+                        machine_id, source
                  FROM sessions WHERE id = $1::text::uuid",
                 &[&id],
             )
@@ -259,6 +304,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                         .map(serde_json::from_str)
                         .transpose()?,
                     transcript_path: row.try_get(3)?,
+                    machine_id: row.try_get(4)?,
+                    source: row.try_get(5)?,
                 })
             })
             .transpose()
@@ -323,7 +370,11 @@ pub(crate) async fn terminal_for_session(
 }
 
 impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
-    async fn capture_output(&self, args: CaptureArgs) -> Value {
+    async fn capture_output(&self, ctx: &ToolContext, args: CaptureArgs) -> Value {
+        let reader = match self.capture_reader(ctx).await {
+            Ok(reader) => reader,
+            Err(refusal) => return refusal,
+        };
         let session = match Uuid::parse_str(&args.session_id) {
             Ok(id) => {
                 let canonical = id.to_string();
@@ -335,8 +386,14 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             }
             Err(_) => None,
         };
+        if let (Some(reader), Some(target)) = (&reader, &session)
+            && let Err(refusal) = self.capture_admits(reader, target).await
+        {
+            return refusal;
+        }
+        // Only the pane bound to the session is read; a pane its stored context names is not.
         if let Some(session) = &session
-            && let Ok(Some(terminal)) = self.terminal_for_session(session, true).await
+            && let Ok(Some(terminal)) = self.terminal_for_session(session, false).await
             && let Ok(Some(snapshot)) = self.effects.capture_terminal(terminal.id, args.lines).await
         {
             let via = match terminal.backend {
@@ -349,8 +406,13 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             });
         }
         let transcript_error = match transcript::capture(
-            session.as_ref().map(|row| row.transcript_path.as_deref()),
+            session.as_ref().map(|row| transcript::Stored {
+                machine: row.machine_id,
+                source: &row.source,
+                path: row.transcript_path.as_deref(),
+            }),
             args.lines,
+            (self.transcripts)(),
         )
         .await
         {
@@ -427,6 +489,17 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 Err(_) => return unconfirmed(),
             }
         }
+        // The gate and the write act only on the pane bound to the target. Python's gate falls
+        // back to the pane the stored context names (storage/terminals.py:430); native never
+        // gates, clears or types into that pane.
+        let bound = match self.terminal_for_session(&target, false).await {
+            Ok(Some(terminal)) => terminal,
+            Ok(None) => {
+                return json!({"success": false, "error_code": "send_keys_no_live_terminal",
+                    "error": NO_LIVE_TERMINAL, "recovery": null});
+            }
+            Err(_) => return unconfirmed(),
+        };
 
         let named = (!args.literal).then(|| crate::casefold::casefold(keys));
         let clear_held = named
@@ -455,11 +528,11 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             }
             Err(_) => return unconfirmed(),
         }
-        let Ok(Some(terminal)) = self.terminal_for_session(&target, true).await else {
-            return refused(
-                "terminal_target_unavailable",
-                format!("No live managed terminal for session {}", target.id),
-            );
+        // The gate awaits the worker, so the binding is read again: the write goes only to the
+        // pane that was bound when the gate ran, and only while it still is.
+        let terminal = match self.terminal_for_session(&target, false).await {
+            Ok(Some(terminal)) if terminal.id == bound.id => terminal,
+            _ => return unconfirmed(),
         };
         let (kind, payload, submit) = match named.as_deref() {
             Some(key) if named_key(key) => ("key", key, false),
@@ -655,28 +728,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         if bound == actor.id {
             return true;
         }
-        // UNION drops repeated rows, so a parent_session_id cycle ends the walk.
-        let related = async {
-            let client = self.pool.get().await?;
-            let row = client
-                .query_one(
-                    "WITH RECURSIVE chain(origin, id) AS (
-                         SELECT id, parent_session_id FROM sessions
-                         WHERE id IN ($1, $2) AND parent_session_id IS NOT NULL
-                         UNION
-                         SELECT chain.origin, sessions.parent_session_id
-                         FROM chain JOIN sessions ON sessions.id = chain.id
-                         WHERE sessions.parent_session_id IS NOT NULL
-                     )
-                     SELECT EXISTS (SELECT 1 FROM chain
-                         WHERE (origin = $1 AND id = $2) OR (origin = $2 AND id = $1))",
-                    &[&actor.id, &bound],
-                )
-                .await?;
-            anyhow::Ok(row.try_get::<_, bool>(0)?)
-        }
-        .await;
-        related.unwrap_or(false)
+        self.related(actor.id, bound).await.unwrap_or(false)
     }
 
     async fn resolve_terminal(
@@ -753,6 +805,11 @@ fn named_key(key: &str) -> bool {
 const RECIPIENT_REFUSAL: &str = "The recipient definition does not admit this sender's \
     capabilities. Report to the report_to session named in your launch prompt, or through \
     your report route. Use gobby-agents:send_message(target='session', target_id=<report route>).";
+
+/// The gate's refusal for a target with no live terminal (_terminal_send_keys_gate.py:38,
+/// :82-83, :352).
+const NO_LIVE_TERMINAL: &str = "send_keys refused: the target has no live terminal. \
+    Use gobby-agents:send_message for cross-session communication.";
 
 fn refused(code: &'static str, error: impl Into<String>) -> Value {
     json!({"success": false, "error_code": code, "error": error.into()})

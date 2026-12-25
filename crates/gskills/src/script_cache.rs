@@ -10,11 +10,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use gobby_core::durable_file::{FileLock, durable_replace, try_exclusive_lock};
+#[cfg(not(windows))]
+use gobby_core::durable_file::try_exclusive_lock;
+use gobby_core::durable_file::{FileLock, durable_replace};
 use gobby_core::json::{self, Json, Style};
 use gobby_core::process_identity::{process_birth_identity, recorded_process_is_alive};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+#[cfg(windows)]
+pub(crate) mod windows;
 
 pub const OWNER_FILE: &str = "owner.json";
 pub const PROVENANCE_FILE: &str = "provenance.json";
@@ -30,7 +35,7 @@ const FILE_MODE: u32 = 0o600;
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// `json.dumps(value, sort_keys=True)`.
-const SORTED: Style = Style {
+pub(crate) const SORTED: Style = Style {
     ensure_ascii: true,
     compact: false,
     sort_keys: true,
@@ -53,8 +58,11 @@ pub fn scripts_root(home: &Path, skill_id: &str) -> PathBuf {
 #[derive(Debug)]
 pub struct CacheLock {
     _held: FileLock,
+    #[cfg(windows)]
+    _boundary: gobby_core::files_home::WindowsCacheDir,
 }
 
+#[cfg(not(windows))]
 impl From<FileLock> for CacheLock {
     fn from(lock: FileLock) -> Self {
         Self { _held: lock }
@@ -86,6 +94,8 @@ fn root_lock_site(root: &Path) -> io::Result<LockSite> {
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(invalid)?;
+    #[cfg(windows)]
+    windows::validate_lock_path(root, name)?;
     lock_site(
         root.parent().ok_or_else(invalid)?,
         &format!("{name}.gobby-root"),
@@ -94,6 +104,13 @@ fn root_lock_site(root: &Path) -> io::Result<LockSite> {
 
 /// A `.{target}.lock` sidecar at `<cache>/<child>/`, the path `exclusive_export_file_lock`
 /// and the Python writer use for the same target.
+#[cfg_attr(
+    not(any(unix, windows)),
+    expect(
+        dead_code,
+        reason = "only supported platforms open the validated lock site"
+    )
+)]
 struct LockSite {
     cache: PathBuf,
     child: String,
@@ -106,6 +123,8 @@ fn lock_site(directory: &Path, target: &str) -> io::Result<LockSite> {
         .and_then(OsStr::to_str)
         .filter(|child| is_plain_component(child))
         .ok_or_else(invalid)?;
+    #[cfg(windows)]
+    windows::validate_lock_path(directory, child)?;
     Ok(LockSite {
         cache: directory.parent().ok_or_else(invalid)?.to_path_buf(),
         child: child.to_owned(),
@@ -113,7 +132,13 @@ fn lock_site(directory: &Path, target: &str) -> io::Result<LockSite> {
     })
 }
 
+#[cfg(windows)]
+fn lock_blocking(site: &LockSite) -> io::Result<CacheLock> {
+    windows::open_lock_file(site)?.lock_blocking()
+}
+
 /// Python's blocking `flock(LOCK_EX)` on the sidecar.
+#[cfg(not(windows))]
 fn lock_blocking(site: &LockSite) -> io::Result<CacheLock> {
     let file = open_lock_file(site)?;
     #[cfg(unix)]
@@ -127,7 +152,13 @@ fn lock_blocking(site: &LockSite) -> io::Result<CacheLock> {
     Ok(CacheLock::from(FileLock::from_locked(file)))
 }
 
+#[cfg(windows)]
+async fn lock_async(site: &LockSite) -> io::Result<CacheLock> {
+    windows::open_lock_file(site)?.lock_async().await
+}
+
 /// The same flock, taken with Python's 0.05 s non-blocking retry.
+#[cfg(not(windows))]
 async fn lock_async(site: &LockSite) -> io::Result<CacheLock> {
     let file = open_lock_file(site)?;
     while !try_exclusive_lock(&file)? {
@@ -171,8 +202,7 @@ fn open_lock_file(site: &LockSite) -> io::Result<fs::File> {
     }
 }
 
-/// Native Windows publication and runtime preparation are refused before any lock.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_lock_file(_site: &LockSite) -> io::Result<fs::File> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -210,7 +240,11 @@ struct OwnerRecord {
 
 /// Read a versioned root owner; anything unreadable or malformed proves no ownership.
 pub fn read_scripts_owner(root: &Path) -> Option<ScriptsOwner> {
-    let record: OwnerRecord = serde_json::from_slice(&read_plain(&root.join(OWNER_FILE))?).ok()?;
+    parse_scripts_owner(&read_plain(&root.join(OWNER_FILE))?)
+}
+
+pub(crate) fn parse_scripts_owner(bytes: &[u8]) -> Option<ScriptsOwner> {
+    let record: OwnerRecord = serde_json::from_slice(bytes).ok()?;
     (record.schema_version == SCHEMA_VERSION
         && !record.skill_id.is_empty()
         && !record.skill_name.is_empty())
@@ -222,8 +256,12 @@ pub fn read_scripts_owner(root: &Path) -> Option<ScriptsOwner> {
 }
 
 pub fn write_scripts_owner(root: &Path, owner: &ScriptsOwner) -> io::Result<()> {
+    write_json(&root.join(OWNER_FILE), &scripts_owner_value(owner), SORTED)
+}
+
+pub(crate) fn scripts_owner_value(owner: &ScriptsOwner) -> Json {
     let origin = owner.source_origin.clone().map_or(Json::Null, Json::Str);
-    let value = Json::Object(vec![
+    Json::Object(vec![
         (
             "schema_version".into(),
             Json::Int(SCHEMA_VERSION.to_string()),
@@ -231,8 +269,7 @@ pub fn write_scripts_owner(root: &Path, owner: &ScriptsOwner) -> io::Result<()> 
         ("skill_id".into(), Json::Str(owner.skill_id.clone())),
         ("skill_name".into(), Json::Str(owner.skill_name.clone())),
         ("source_origin".into(), origin),
-    ]);
-    write_json(&root.join(OWNER_FILE), &value, SORTED)
+    ])
 }
 
 /// Publish normalized revision provenance beside one generation.
@@ -782,9 +819,13 @@ fn read_plain(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn write_json(path: &Path, value: &Json, style: Style) -> io::Result<()> {
+    durable_replace(path, json_line(value, style)?.as_bytes(), FILE_MODE)
+}
+
+pub(crate) fn json_line(value: &Json, style: Style) -> io::Result<String> {
     let mut text = json::dumps(value, style).map_err(|_| invalid())?;
     text.push('\n');
-    durable_replace(path, text.as_bytes(), FILE_MODE)
+    Ok(text)
 }
 
 fn invalid() -> io::Error {

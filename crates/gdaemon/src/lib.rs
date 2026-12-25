@@ -17,15 +17,21 @@ pub mod ai_transport;
 mod ai_transport_tests;
 pub mod auth_family;
 mod casefold;
+pub mod checkout_cargo_link;
 pub mod checkout_create_effects;
 pub mod closure_evaluator;
 pub mod codex_thread_credential;
 pub mod codex_thread_hosts;
+pub mod comms_activation;
+#[cfg(unix)]
+pub mod comms_send_ops;
 pub mod completion_delivery;
 pub mod cron_runtime;
+pub mod cwd_marker_checkouts;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
+pub mod hold_open_interactions;
 pub mod hook_activation_reconcile;
 pub mod hook_agent_prompts;
 pub mod hook_clear_seat;
@@ -35,6 +41,7 @@ pub mod hook_definition_reads;
 pub mod hook_dispatch_composition;
 pub mod hook_edit_owners;
 pub mod hook_fact_reads;
+pub mod hook_flip_lifecycle;
 pub mod hook_handlers;
 pub mod hook_handoff_delivery;
 pub mod hook_inbox_drain;
@@ -63,6 +70,7 @@ pub mod logging;
 pub mod mcp;
 pub mod mcp_client;
 pub mod native_pools;
+pub mod native_seat_repair;
 pub mod node_commands;
 pub mod nodes;
 pub mod pane_detection;
@@ -70,6 +78,8 @@ pub mod periodic;
 pub mod pipeline_host;
 pub mod provider_project_hooks;
 mod retention;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod run_terminal;
 pub mod serve;
 #[cfg(unix)]
 pub mod session_terminals;
@@ -77,19 +87,25 @@ pub mod sessions_jobs;
 pub mod sessions_ports;
 pub mod sessions_windows;
 pub mod startup;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod state;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod state_services;
 #[cfg(unix)]
+pub mod task_candidates;
+#[cfg(unix)]
 pub mod task_checkout_probe;
+pub mod task_session_activity;
 #[cfg(unix)]
 mod terminal_tools;
-#[cfg(unix)]
 pub mod transcript_mirror_ops;
+#[cfg(unix)]
 pub mod tree_adoption;
 pub mod ui_serving;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod unhealthy_ports;
 pub mod voice_audio;
+pub mod wake_host;
 pub mod web_chat_health;
 pub mod websocket;
 mod workspace_effects;

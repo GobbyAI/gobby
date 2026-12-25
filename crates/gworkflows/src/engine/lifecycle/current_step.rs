@@ -74,14 +74,14 @@ pub(super) async fn complete(
     data: &Map<String, Value>,
     state: &mut State,
     pass: &mut dyn PassRunner,
-) -> Result<Option<String>, DriverError> {
+) -> Result<(Option<String>, bool), DriverError> {
     let event = context.event;
     let Some(reader) = reader.filter(|_| {
         context.is_spawned_agent
             && event.event_type == HookEventType::AfterTool
             && !truthy(event.metadata.get("_mcp_proxy_duplicate_after_tool"))
     }) else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let result = reader
         .complete(
@@ -90,7 +90,7 @@ pub(super) async fn complete(
         )
         .await?;
     state.absorb(result.changes);
-    Ok(result.notice)
+    Ok((result.notice, result.processed))
 }
 
 pub(super) fn direct_after_tool(event: &super::HookEvent) -> bool {

@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use gobby_agents::turn::{enter_wait, resolve_wait, resumed_work};
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::handlers::turns::project_turn_evidence;
@@ -9,10 +11,21 @@ use gobby_workflows::event::{HookEvent, SessionSource};
 use uuid::Uuid;
 
 use super::provider_recovery::{WakeBinding, still_admitted};
-use crate::hook_handlers::{
-    observation::{ObservationPorts, TurnEffect},
-    session_start::response::native::SessionStartRuntime,
+use crate::{
+    front_door::hook_runtime::git_operation_ownership::{
+        GitOperationScope, settle_hub_denied_call,
+    },
+    hook_handlers::{
+        observation::{ObservationPorts, TurnEffect},
+        session_start::response::native::SessionStartRuntime,
+    },
 };
+
+#[cfg(test)]
+mod tests;
+
+/// The longest a denial waits on the pool and the session's variable lock.
+const DENIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub trait UsageBroadcast: Sync {
     fn publish<'a>(&'a self, binding: WakeBinding<'a>, model: Option<&'a str>) -> BoxFut<'a, ()>;
@@ -91,6 +104,23 @@ impl ObservationPorts for NativeObservation<'_> {
         };
         if result.is_err() {
             tracing::warn!(%session, "Observed hook turn transition failed");
+        }
+    }
+
+    async fn settle_denied_call(&self, session: Uuid, call_id: &str) {
+        let Some(binding) = self.checked_binding(session).await else {
+            return;
+        };
+        let scope = GitOperationScope {
+            session_id: binding.session,
+            machine_id: binding.scope.machine_id,
+        };
+        let deadline = Instant::now() + DENIAL_TIMEOUT;
+        if settle_hub_denied_call(self.pool, scope, deadline, binding.source, call_id)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Could not settle a denied call");
         }
     }
 

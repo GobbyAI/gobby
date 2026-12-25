@@ -23,6 +23,10 @@ use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, Node
 use serde_json::{Map, json};
 use uuid::Uuid;
 
+#[cfg(unix)]
+#[path = "hook_fact_reads_checkout_tests.rs"]
+mod checkout_changes;
+
 const PROJECT: Uuid = Uuid::from_u128(101);
 const OTHER_PROJECT: Uuid = Uuid::from_u128(102);
 const MACHINE: Uuid = Uuid::from_u128(201);
@@ -70,7 +74,7 @@ fn checkout_command(path: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-async fn checkout_database() -> Result<(RunDatabase, Arc<Pool>)> {
+pub(super) async fn checkout_database() -> Result<(RunDatabase, Arc<Pool>)> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = tokio::task::spawn_blocking(move || {
@@ -1563,6 +1567,56 @@ mod ownership {
         assert!(
             matches!(&actual, Ok(owners) if owners == &expected),
             "{actual:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ownership_projections_share_one_delivery_snapshot() -> Result<()> {
+        let (_database, pool) = checkout_database().await?;
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let root = temp.path().canonicalize()?;
+        ownership_checkout(&root)?;
+        let root = root.to_str().expect("UTF-8 fixture checkout");
+        seed_ownership_ledger(&pool, root).await?;
+        let reads = host(
+            Arc::clone(&pool),
+            EpochScope::Local,
+            Instant::now() + BUDGET,
+        );
+        let session = SESSION.to_string();
+        let first_paths = BTreeSet::from(["fixture.txt".into()]);
+        let second_paths = BTreeSet::from(["unselected.txt".into()]);
+        let first = reads
+            .live_path_owners(root, &session, Some(&first_paths))
+            .await?;
+        assert_eq!(
+            first["fixture.txt"][0].owner_session_id,
+            LEDGER_OWNER.to_string()
+        );
+
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET status = 'completed' WHERE id = $1",
+                &[&LEDGER_OWNER],
+            )
+            .await?;
+
+        let second = reads
+            .live_path_owners(root, &session, Some(&second_paths))
+            .await?;
+        assert_eq!(second.keys().collect::<Vec<_>>(), vec!["unselected.txt"]);
+        assert_eq!(
+            second["unselected.txt"][0].owner_session_id,
+            LEDGER_OWNER.to_string()
+        );
+
+        let next = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+        assert!(
+            next.live_path_owners(root, &session, Some(&second_paths))
+                .await?
+                .is_empty()
         );
         Ok(())
     }

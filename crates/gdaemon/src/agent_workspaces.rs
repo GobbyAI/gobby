@@ -3,7 +3,6 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use gobby_agents::workspaces::definition_binding::{
@@ -16,11 +15,18 @@ use gobby_core::git_child::{GitExit, run_git};
 use gobby_core::postgres_pool::Transaction;
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::merge_variables_in;
-use regex::Regex;
-use serde_json::{Map, Number, Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::front_door::admission::agent::LIVE_SESSION_STATUSES;
+
+pub(crate) mod folders;
+pub mod routed;
+
+use folders::{
+    FolderBinding, bind_folder, canonical_path, checked_absolute_path, checked_workspace_path,
+    directory_exists, prepare_hub_project, within,
+};
 
 /// Binds a session's definition workspace under the supplied root.
 pub struct AgentWorkspaceBinding {
@@ -56,37 +62,41 @@ impl AgentWorkspaceBinding {
             return Err(unavailable());
         }
         let name = project_name(tx, project_id).await?;
-        let (project_dir, git_dir) = prepare_project(&self.root, project_id, &name)?;
+        let (project_dir, git_dir) = prepare_hub_project(&self.root, project_id, &name)?;
         if !valid_component(definition, false) {
             return Err(unavailable());
         }
-        let definition_dir = project_dir.join(definition);
         if request.persistent {
-            let current = definition_dir.join("current");
+            let current = project_dir.join(definition).join("current");
             let current_text = current.to_str().ok_or_else(unavailable)?;
-            lock_persistent(tx, request, project_id, definition, current_text).await?;
-            // Keep filesystem operations on the caller's task while its lock is held.
-            directory_exists(&self.root)?;
-            directory_exists(&project_dir)?;
-            directory_exists(&git_dir)?;
-            let metadata = git_dir
-                .join("workspace-owners")
-                .join(format!("{definition}.json"));
-            bind_persistent(&current, &definition_dir, &metadata, request)?;
-            return Ok(current_text.to_owned());
+            lock_persistent(
+                tx,
+                request,
+                project_id,
+                definition,
+                Some(current_text),
+                None,
+            )
+            .await?;
         }
-        let folder = definition_dir.join(format!("session-{}", request.seq_num));
-        for path in folder.ancestors() {
-            directory_exists(path)?;
-            if path == self.root {
-                break;
-            }
-        }
-        fs::create_dir_all(&folder).map_err(|_| unavailable())?;
-        folder
-            .into_os_string()
-            .into_string()
-            .map_err(|_| unavailable())
+        // Keep the folder operation on the caller's task while its lock is held.
+        bind_folder(
+            &self.root,
+            &project_dir,
+            &git_dir,
+            &FolderBinding {
+                project_id,
+                project_name: &name,
+                definition,
+                session_id: &request.session_id,
+                seq: request.seq_num.into(),
+                persistent: request.persistent,
+                fence: None,
+            },
+        )?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| unavailable())
     }
 }
 
@@ -132,13 +142,7 @@ async fn project_name(
         .ok_or_else(unavailable)?
         .try_get(0)
         .map_err(|_| unavailable())?;
-    let mut uuid_digits = name.bytes().filter(|byte| *byte != b'-');
-    if !valid_component(&name, true)
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("git"))
-        || (uuid_digits.clone().count() == 32 && uuid_digits.all(|byte| byte.is_ascii_hexdigit()))
-    {
+    if !valid_project_name(&name) {
         return Err(unavailable());
     }
     let collision = tx
@@ -154,40 +158,20 @@ async fn project_name(
     Ok(name)
 }
 
-fn valid_component(name: &str, allow_initial_underscore: bool) -> bool {
+pub(crate) fn valid_project_name(name: &str) -> bool {
+    let mut uuid_digits = name.bytes().filter(|byte| *byte != b'-');
+    valid_component(name, true)
+        && !name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("git"))
+        && !(uuid_digits.clone().count() == 32 && uuid_digits.all(|byte| byte.is_ascii_hexdigit()))
+}
+
+pub(crate) fn valid_component(name: &str, allow_initial_underscore: bool) -> bool {
     let mut bytes = name.bytes();
     bytes.next().is_some_and(|byte| {
         byte.is_ascii_alphanumeric() || (allow_initial_underscore && byte == b'_')
     }) && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-}
-
-fn prepare_project(
-    root: &Path,
-    project_id: Uuid,
-    name: &str,
-) -> Result<(PathBuf, PathBuf), WorkspaceUnavailable> {
-    let project_dir = root.join(name);
-    let git_dir = root.join(format!("{name}.git"));
-    directory_exists(root)?;
-    let project_exists = directory_exists(&project_dir)?;
-    directory_exists(&git_dir)?;
-
-    let marker = git_dir.join("workspace-project.json");
-    let expected = json!({"project_id": project_id.to_string(), "name": name});
-    let recorded = match fs::symlink_metadata(&marker) {
-        Ok(metadata) if metadata.is_file() => {
-            let bytes = fs::read(&marker).map_err(|_| unavailable())?;
-            serde_json::from_slice::<Value>(&bytes).map_err(|_| unavailable())?
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Value::Null,
-        _ => return Err(unavailable()),
-    };
-    if recorded.is_null() && !project_exists {
-        save_workspace_json(&git_dir, &marker, &expected)?;
-    } else if recorded != expected {
-        return Err(unavailable());
-    }
-    Ok((project_dir, git_dir))
 }
 
 async fn lock_persistent(
@@ -195,7 +179,8 @@ async fn lock_persistent(
     request: &DefinitionBindingRequest,
     project_id: Uuid,
     definition: &str,
-    current: &str,
+    current: Option<&str>,
+    machine: Option<Uuid>,
 ) -> Result<(), WorkspaceUnavailable> {
     let session_id = Uuid::parse_str(&request.session_id).map_err(|_| unavailable())?;
     let lock = format!("persistent-workspace:{project_id}:{definition}");
@@ -206,6 +191,7 @@ async fn lock_persistent(
         .query_opt(
             "SELECT 1 FROM sessions s JOIN session_variables v ON v.session_id = s.id \
              WHERE s.project_id = $1 AND s.id <> $2 AND s.status = ANY($3) \
+             AND ($6::uuid IS NULL OR s.machine_id = $6) \
              AND v.variables ->> '_agent_workspace_dir' IS NOT NULL \
              AND (v.variables ->> '_agent_type' = $4 \
                   OR v.variables ->> '_agent_workspace_dir' = $5) LIMIT 1",
@@ -215,6 +201,7 @@ async fn lock_persistent(
                 &&LIVE_SESSION_STATUSES[..],
                 &definition,
                 &current,
+                &machine,
             ],
         )
         .await
@@ -223,223 +210,6 @@ async fn lock_persistent(
         return Err(unavailable());
     }
     Ok(())
-}
-
-fn bind_persistent(
-    current: &Path,
-    folder: &Path,
-    metadata: &Path,
-    request: &DefinitionBindingRequest,
-) -> Result<(), WorkspaceUnavailable> {
-    let owners = metadata.parent().ok_or_else(unavailable)?;
-    directory_exists(owners)?;
-    let mut state = read_ownership(metadata)?;
-    let mut owner = truthy(state.get("owner")).map(owner_id).transpose()?;
-    let mut seq = state.get("seq").map(sequence).transpose()?;
-    let history = folder.join("history");
-    directory_exists(folder)?;
-    directory_exists(&history)?;
-    directory_exists(current)?;
-
-    if let Some(pending) = truthy(state.get("pending")) {
-        let archive = pending
-            .get("archive")
-            .and_then(Value::as_str)
-            .filter(|name| archive_name(name))
-            .ok_or_else(unavailable)?;
-        let next_owner = owner_id(pending.get("owner").ok_or_else(unavailable)?)?;
-        let next_seq = sequence(pending.get("seq").ok_or_else(unavailable)?)?;
-        finish_rotation(folder, current, &history, archive)?;
-        state = Map::from_iter([
-            ("owner".into(), json!(next_owner)),
-            ("seq".into(), json!(next_seq)),
-        ]);
-        save_workspace_json(owners, metadata, &json!(state))?;
-        owner = state.get("owner").and_then(Value::as_str);
-        seq = state.get("seq").and_then(Value::as_number);
-    }
-
-    fs::create_dir_all(folder).map_err(|_| unavailable())?;
-    migrate_legacy(folder, &history)?;
-    if owner == Some(request.session_id.as_str()) {
-        return fs::create_dir_all(current).map_err(|_| unavailable());
-    }
-    if directory_exists(current)? {
-        if owner.is_some() {
-            let name = format!("session-{}", seq.ok_or_else(unavailable)?);
-            if !archive_name(&name) {
-                return Err(unavailable());
-            }
-            preserve_previous_archive(&history, &name)?;
-            state.insert(
-                "pending".into(),
-                json!({"archive": name, "owner": request.session_id, "seq": request.seq_num}),
-            );
-            save_workspace_json(owners, metadata, &Value::Object(state))?;
-            finish_rotation(folder, current, &history, &name)?;
-        } else if directory_has_entries(current)? {
-            return Err(unavailable());
-        }
-    }
-    fs::create_dir_all(current).map_err(|_| unavailable())?;
-    save_workspace_json(
-        owners,
-        metadata,
-        &json!({"owner": request.session_id, "seq": request.seq_num}),
-    )
-}
-
-fn read_ownership(path: &Path) -> Result<Map<String, Value>, WorkspaceUnavailable> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => {
-            let bytes = fs::read(path).map_err(|_| unavailable())?;
-            serde_json::from_slice(&bytes).map_err(|_| unavailable())
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Map::new()),
-        _ => Err(unavailable()),
-    }
-}
-
-fn owner_id(value: &Value) -> Result<&str, WorkspaceUnavailable> {
-    value
-        .as_str()
-        .filter(|owner| !owner.is_empty())
-        .ok_or_else(unavailable)
-}
-
-fn sequence(value: &Value) -> Result<&Number, WorkspaceUnavailable> {
-    value
-        .as_number()
-        .filter(|seq| seq.is_i64() || seq.is_u64())
-        .ok_or_else(unavailable)
-}
-
-fn truthy(value: Option<&Value>) -> Option<&Value> {
-    value.filter(|value| match value {
-        Value::Null => false,
-        Value::Bool(flag) => *flag,
-        Value::Number(number) => number.as_f64() != Some(0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(fields) => !fields.is_empty(),
-    })
-}
-
-fn archive_name(name: &str) -> bool {
-    static PATTERN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\Asession-\d+\z").expect("valid archive pattern"));
-    PATTERN.is_match(name)
-}
-
-fn preserve_previous_archive(history: &Path, name: &str) -> Result<(), WorkspaceUnavailable> {
-    let archive = history.join(name);
-    if directory_exists(&archive)? {
-        for suffix in 1..=u64::MAX {
-            let candidate = history.join(format!("{name}.{suffix}"));
-            if !path_exists(&candidate)? {
-                fs::rename(&archive, candidate).map_err(|_| unavailable())?;
-                return sync_directory(history);
-            }
-        }
-        return Err(unavailable());
-    }
-    Ok(())
-}
-
-fn finish_rotation(
-    folder: &Path,
-    current: &Path,
-    history: &Path,
-    name: &str,
-) -> Result<(), WorkspaceUnavailable> {
-    let archive = history.join(name);
-    let current_exists = directory_exists(current)?;
-    if directory_exists(&archive)? {
-        if current_exists && directory_has_entries(current)? {
-            return Err(unavailable());
-        }
-    } else if current_exists {
-        fs::create_dir_all(history).map_err(|_| unavailable())?;
-        fs::rename(current, archive).map_err(|_| unavailable())?;
-    } else {
-        return Err(unavailable());
-    }
-    sync_directory(history)?;
-    fs::create_dir_all(current).map_err(|_| unavailable())?;
-    sync_directory(folder)
-}
-
-fn migrate_legacy(folder: &Path, history: &Path) -> Result<(), WorkspaceUnavailable> {
-    let mut entries = fs::read_dir(folder)
-        .map_err(|_| unavailable())?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| unavailable())?;
-    entries.sort_unstable();
-    for legacy in entries {
-        let Some(name) = legacy
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| archive_name(name))
-        else {
-            continue;
-        };
-        let file_type = fs::symlink_metadata(&legacy)
-            .map_err(|_| unavailable())?
-            .file_type();
-        if file_type.is_symlink() && legacy.is_dir() {
-            return Err(unavailable());
-        }
-        if file_type.is_dir() {
-            let archive = history.join(name);
-            if path_exists(&archive)? {
-                return Err(unavailable());
-            }
-            fs::create_dir_all(history).map_err(|_| unavailable())?;
-            fs::rename(legacy, archive).map_err(|_| unavailable())?;
-            sync_directory(history)?;
-            sync_directory(folder)?;
-        }
-    }
-    Ok(())
-}
-
-fn directory_has_entries(path: &Path) -> Result<bool, WorkspaceUnavailable> {
-    fs::read_dir(path)
-        .and_then(|mut entries| entries.next().transpose())
-        .map(|entry| entry.is_some())
-        .map_err(|_| unavailable())
-}
-
-fn path_exists(path: &Path) -> Result<bool, WorkspaceUnavailable> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(unavailable()),
-    }
-}
-
-fn directory_exists(path: &Path) -> Result<bool, WorkspaceUnavailable> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(true),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        _ => Err(unavailable()),
-    }
-}
-
-fn save_workspace_json(dir: &Path, path: &Path, value: &Value) -> Result<(), WorkspaceUnavailable> {
-    fs::create_dir_all(dir).map_err(|_| unavailable())?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| unavailable())?;
-    serde_json::to_writer(&mut temp, value).map_err(|_| unavailable())?;
-    temp.as_file().sync_all().map_err(|_| unavailable())?;
-    temp.persist(path).map_err(|_| unavailable())?;
-    sync_directory(dir)
-}
-
-fn sync_directory(path: &Path) -> Result<(), WorkspaceUnavailable> {
-    fs::File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|_| unavailable())
 }
 
 fn unavailable() -> WorkspaceUnavailable {
@@ -567,55 +337,6 @@ impl AgentWorkspaceBinding {
             extra_write_paths,
         })
     }
-}
-
-fn checked_absolute_path(path: &Path) -> Result<(), WorkspaceUnavailable> {
-    let text = path.to_str().ok_or_else(unavailable)?;
-    if !path.is_absolute()
-        || text.contains(['*', '?', '[', '{'])
-        || path.components().any(|part| part == Component::ParentDir)
-    {
-        return Err(unavailable());
-    }
-    Ok(())
-}
-
-fn canonical_path(path: &Path) -> Result<PathBuf, WorkspaceUnavailable> {
-    for ancestor in path.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(_) => {
-                let canonical = ancestor.canonicalize().map_err(|_| unavailable())?;
-                let suffix = path.strip_prefix(ancestor).map_err(|_| unavailable())?;
-                return Ok(canonical.join(suffix));
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(unavailable()),
-        }
-    }
-    Err(unavailable())
-}
-
-fn checked_workspace_path(
-    path: &Path,
-    lexical_root: &Path,
-    root: &Path,
-) -> Result<(), WorkspaceUnavailable> {
-    checked_absolute_path(path)?;
-    let relative = path.strip_prefix(lexical_root).map_err(|_| unavailable())?;
-    if canonical_path(path)? != root.join(relative) {
-        return Err(unavailable());
-    }
-    Ok(())
-}
-
-fn within(path: &Path, parent: &Path) -> bool {
-    let mut parts = path.components();
-    parent.components().all(|expected| {
-        parts.next().is_some_and(|actual| {
-            crate::casefold::casefold(&actual.as_os_str().to_string_lossy())
-                == crate::casefold::casefold(&expected.as_os_str().to_string_lossy())
-        })
-    })
 }
 
 fn verified_checkout(path: PathBuf) -> Result<Option<PathBuf>, WorkspaceUnavailable> {

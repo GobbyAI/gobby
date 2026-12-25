@@ -21,12 +21,17 @@ use crate::commands::telegram_bot_commands;
 use crate::model::ChannelConfig;
 use crate::telegram_attachments;
 use crate::telegram_callbacks::{KeyboardScope, TelegramCallbackRegistry};
+use crate::telegram_decisions::{EditError, StoredEdit};
 use crate::telegram_formatting::{TELEGRAM_MAX_MESSAGE_LENGTH, labeled_chunks, py_strip};
 use crate::telegram_http::{TelegramHttp, TelegramHttpError};
-use crate::telegram_inbound::{TelegramBot, parse_telegram_update, parse_telegram_webhook};
+use crate::telegram_inbound::{TelegramBot, parse_telegram_update};
 use crate::telegram_link_previews::{normalize_link_preview_options, resolve_link_preview_options};
 use crate::telegram_proxy::resolve_telegram_proxy_url;
 use crate::webhook::verify_telegram;
+
+mod callback_admission;
+pub(crate) use callback_admission::CallbackOrigin;
+pub use callback_admission::{CallbackAdmission, CallbackCandidate, CallbackGrant};
 
 /// Where every Telegram Bot API call goes.
 pub use crate::telegram_http::TELEGRAM_API_ROOT;
@@ -40,10 +45,11 @@ const ALLOWED_UPDATES: [&str; 4] = [
 /// How long Telegram holds a long poll open, and how long the call may take in all.
 const LONG_POLL_SECONDS: u64 = 30;
 const LONG_POLL_LIMIT: Duration = Duration::from_secs(35);
-/// The most sent keyboards whose message is remembered (Python's `_MAX_TRACKED_EDIT_STATE`).
-const MAX_TRACKED_KEYBOARDS: usize = 1_024;
+/// The most messages whose keyboard, overflow chunks or link preview options are
+/// remembered, each (Python's `_MAX_TRACKED_EDIT_STATE`).
+const MAX_TRACKED_EDIT_STATE: usize = 1_024;
 const SECRET_PREFIX: &str = "$secret:";
-const NOT_CONNECTED: &str = "Telegram adapter is not connected";
+pub(crate) const NOT_CONNECTED: &str = "Telegram adapter is not connected";
 
 /// Stores configuration values the adapter changes, such as the poll offset (Python's
 /// `_update_channel_config`).
@@ -57,14 +63,21 @@ pub trait ChannelConfigWriter: Send + Sync {
 }
 
 /// What a successful connect set up.
-struct Session {
-    http: Arc<TelegramHttp>,
+pub(crate) struct Session {
+    pub(crate) http: Arc<TelegramHttp>,
     channel_id: Uuid,
+    callback_mode: CallbackMode,
     bot_username: Option<String>,
     bot_user_id: Option<String>,
     /// The channel's webhook secret with any `$secret:` reference resolved.
     webhook_secret: Option<String>,
-    link_preview_options: Option<Map<String, Value>>,
+    pub(crate) link_preview_options: Option<Map<String, Value>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackMode {
+    Legacy,
+    Native,
 }
 
 /// The poll offset as a contiguous watermark (Python's `_advance_acknowledged_offset`).
@@ -94,16 +107,31 @@ impl Offsets {
     }
 }
 
-struct State {
-    session: Option<Session>,
+/// A sent message's `(chat, root message)` key (Python's `message_key`).
+pub(crate) type MessageKey = (String, String);
+
+pub(crate) struct State {
+    pub(crate) session: Option<Session>,
     offsets: Offsets,
-    callbacks: TelegramCallbackRegistry,
+    pub(crate) callbacks: TelegramCallbackRegistry,
     /// The keyboard last sent on each `(chat, root message)`, oldest first.
-    keyboards: VecDeque<((String, String), Value)>,
+    keyboards: VecDeque<(MessageKey, Value)>,
+    /// The chunk ids after the root of each multi-chunk `(chat, root message)`, least
+    /// recently written first (Python's `_edit_overflow_ids`).
+    pub(crate) overflow_ids: VecDeque<(MessageKey, Vec<String>)>,
+    /// The link preview options of each `(chat, root message)` sent with options other than
+    /// the channel's, least recently written first; `None` is a message sent with none
+    /// (Python's `_message_link_preview_options`).
+    pub(crate) link_previews: VecDeque<(MessageKey, Option<Map<String, Value>>)>,
 }
 
 impl State {
-    fn remember_keyboard(&mut self, key: (String, String), markup: Value, message_id: &str) {
+    pub(crate) fn remember_keyboard(
+        &mut self,
+        key: (String, String),
+        markup: Value,
+        message_id: &str,
+    ) {
         self.callbacks.bind_keyboard(&markup, message_id);
         if let Some(at) = self.keyboards.iter().position(|(held, _)| *held == key)
             && let Some((_, previous)) = self.keyboards.remove(at)
@@ -111,7 +139,7 @@ impl State {
             self.callbacks.discard_keyboard(&previous);
         }
         self.keyboards.push_back((key, markup));
-        if self.keyboards.len() > MAX_TRACKED_KEYBOARDS
+        if self.keyboards.len() > MAX_TRACKED_EDIT_STATE
             && let Some((_, oldest)) = self.keyboards.pop_front()
         {
             self.callbacks.discard_keyboard(&oldest);
@@ -123,6 +151,7 @@ impl State {
 pub struct TelegramAdapter {
     api_root: String,
     writer: Arc<dyn ChannelConfigWriter>,
+    callback_admission: Option<Arc<dyn CallbackAdmission>>,
     state: Mutex<State>,
 }
 
@@ -138,26 +167,35 @@ impl TelegramAdapter {
         Self {
             api_root: api_root.to_owned(),
             writer,
+            callback_admission: None,
             state: Mutex::new(State {
                 session: None,
                 offsets: Offsets::default(),
                 callbacks: TelegramCallbackRegistry::new(),
                 keyboards: VecDeque::new(),
+                overflow_ids: VecDeque::new(),
+                link_previews: VecDeque::new(),
             }),
         }
     }
 
+    /// Requires the trusted native policy before consuming a callback entry.
+    pub fn with_callback_admission(mut self, admission: Arc<dyn CallbackAdmission>) -> Self {
+        self.callback_admission = Some(admission);
+        self
+    }
+
     /// The state. No caller holds it across an `.await`.
-    fn state(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// A registered keyboard not yet bound to a sent message; dropping it discards the
 /// keyboard's callback entries, so a failed or cancelled send leaves none behind.
-struct PendingKeyboard<'a> {
-    adapter: &'a TelegramAdapter,
-    markup: Option<Value>,
+pub(crate) struct PendingKeyboard<'a> {
+    pub(crate) adapter: &'a TelegramAdapter,
+    pub(crate) markup: Option<Value>,
 }
 
 impl Drop for PendingKeyboard<'_> {
@@ -181,7 +219,9 @@ impl TelegramAdapter {
         &self,
         channel: &ChannelConfig,
         secrets: &dyn SecretLookup,
+        callback_mode: CallbackMode,
     ) -> Result<(), AdapterError> {
+        let webhook_secret = resolve_webhook_setting(channel.webhook_secret.as_deref(), secrets)?;
         let config = &channel.config_json;
         let token = match config.get("bot_token") {
             Some(Value::String(reference)) if !reference.is_empty() => {
@@ -238,12 +278,6 @@ impl TelegramAdapter {
             }
         }
 
-        let webhook_secret = channel
-            .webhook_secret
-            .as_deref()
-            .filter(|secret| !secret.is_empty())
-            .and_then(|secret| resolve_reference(secret, secrets))
-            .filter(|secret| !secret.is_empty());
         match config.get("webhook_base_url") {
             Some(Value::String(base)) if !base.is_empty() => {
                 let mut payload = json!({
@@ -277,6 +311,7 @@ impl TelegramAdapter {
         state.session = Some(Session {
             http,
             channel_id: channel.id,
+            callback_mode,
             bot_username,
             bot_user_id,
             webhook_secret,
@@ -317,25 +352,30 @@ impl TelegramAdapter {
             }
         };
 
+        let mut decoded = Vec::with_capacity(updates.len());
+        for update in updates {
+            decoded.push((
+                update.get("update_id").and_then(py_int),
+                self.decode_update(update, &http).await,
+            ));
+        }
         let (messages, unsaved) = {
-            let mut guard = self.state();
-            let state = &mut *guard;
-            let Some(session) = state.session.as_ref() else {
-                return Err(AdapterError::Platform(NOT_CONNECTED.to_owned()));
-            };
-            let bot = TelegramBot {
-                username: session.bot_username.as_deref(),
-                user_id: session.bot_user_id.as_deref(),
-            };
+            let mut state = self.state();
+            if !state
+                .session
+                .as_ref()
+                .is_some_and(|session| Arc::ptr_eq(&session.http, &http))
+            {
+                return Ok(Vec::new());
+            }
             state.offsets.pending.clear();
             state.offsets.acknowledged.clear();
             let mut messages = Vec::new();
-            for update in updates {
-                let update_id = update.get("update_id").and_then(py_int);
+            for (update_id, message) in decoded {
                 if let Some(id) = update_id {
                     state.offsets.pending.push_back(id);
                 }
-                match parse_telegram_update(update, bot, &mut state.callbacks) {
+                match message {
                     Some(message) => messages.push(message),
                     None => {
                         if let Some(id) = update_id {
@@ -355,27 +395,32 @@ impl TelegramAdapter {
         Ok(messages)
     }
 
-    fn pushed(
+    async fn pushed(
         &self,
         payload: &[u8],
         headers: &[(String, String)],
     ) -> Result<Vec<InboundMessage>, AdapterError> {
-        let mut guard = self.state();
-        let state = &mut *guard;
-        let Some(session) = state.session.as_ref() else {
-            return Err(config_error(NOT_CONNECTED));
+        let connection = {
+            let state = self.state();
+            let session = state
+                .session
+                .as_ref()
+                .ok_or_else(|| config_error(NOT_CONNECTED))?;
+            let secret = session
+                .webhook_secret
+                .as_deref()
+                .ok_or_else(|| config_error("Telegram webhook secret is not configured"))?;
+            if !verify_telegram(headers, secret) {
+                return Err(config_error("Telegram webhook signature did not verify"));
+            }
+            Arc::clone(&session.http)
         };
-        let Some(secret) = session.webhook_secret.as_deref() else {
-            return Err(config_error("Telegram webhook secret is not configured"));
+        let Ok(update) = serde_json::from_slice(payload) else {
+            return Ok(Vec::new());
         };
-        if !verify_telegram(headers, secret) {
-            return Err(config_error("Telegram webhook signature did not verify"));
-        }
-        let bot = TelegramBot {
-            username: session.bot_username.as_deref(),
-            user_id: session.bot_user_id.as_deref(),
-        };
-        Ok(parse_telegram_webhook(payload, bot, &mut state.callbacks)
+        Ok(self
+            .decode_update(&update, &connection)
+            .await
             .into_iter()
             .collect())
     }
@@ -509,10 +554,20 @@ impl TelegramAdapter {
         let (Some(root), Some(last)) = (message_ids.first(), message_ids.last()) else {
             return Ok(None);
         };
+        let key = (chat_id.to_owned(), root.clone());
+        let mut state = self.state();
         if let Some(markup) = pending.markup.take() {
-            self.state()
-                .remember_keyboard((chat_id.to_owned(), root.clone()), markup, last);
+            state.remember_keyboard(key.clone(), markup, last);
         }
+        // What an in-place edit of this message reuses (the tail of Python's send_message).
+        if link_preview_options != default_previews {
+            remember_last(&mut state.link_previews, key.clone(), link_preview_options);
+        }
+        if let Some(overflow) = message_ids.get(1..).filter(|ids| !ids.is_empty()) {
+            remember_last(&mut state.overflow_ids, key, overflow.to_vec());
+        }
+        // Released before `pending` drops, since its drop takes the same lock.
+        drop(state);
         Ok(Some(root.clone()))
     }
 
@@ -584,7 +639,20 @@ impl ChannelAdapter for TelegramAdapter {
         channel: &'a ChannelConfig,
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()> {
-        Box::pin(self.open(channel, secrets))
+        let mode = if self.callback_admission.is_some() {
+            CallbackMode::Native
+        } else {
+            CallbackMode::Legacy
+        };
+        Box::pin(self.open(channel, secrets, mode))
+    }
+
+    fn connect_native<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        secrets: &'a dyn SecretLookup,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(self.open(channel, secrets, CallbackMode::Native))
     }
 
     fn disconnect(&self) -> AdapterCall<'_, ()> {
@@ -603,7 +671,7 @@ impl ChannelAdapter for TelegramAdapter {
         Box::pin(async move {
             match delivery {
                 InboundDelivery::Poll => self.poll().await,
-                InboundDelivery::Pushed { payload, headers } => self.pushed(payload, headers),
+                InboundDelivery::Pushed { payload, headers } => self.pushed(payload, headers).await,
             }
         })
     }
@@ -632,15 +700,19 @@ impl ChannelAdapter for TelegramAdapter {
         Box::pin(self.send(message))
     }
 
+    fn edit_stored<'a>(&'a self, edit: StoredEdit<'a>) -> BoxFut<'a, Result<(), EditError>> {
+        Box::pin(self.edit_stored_message(edit))
+    }
+
     fn send_attachment<'a>(
         &'a self,
         message: &'a OutboundMessage,
         attachment: &'a OutboundAttachment,
-        file: &'a Path,
+        bytes: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async move {
             let http = self.http()?;
-            telegram_attachments::send_attachment(&http, message, attachment, file).await
+            telegram_attachments::send_attachment(&http, message, attachment, bytes).await
         })
     }
 
@@ -659,12 +731,30 @@ impl ChannelAdapter for TelegramAdapter {
 
 /// A `$secret:` reference resolved as Python's `replace("$secret:", "")` reads it; any other
 /// text is the value itself.
-fn resolve_reference(value: &str, secrets: &dyn SecretLookup) -> Option<String> {
+pub(crate) fn resolve_reference(value: &str, secrets: &dyn SecretLookup) -> Option<String> {
     if value.starts_with(SECRET_PREFIX) {
         secrets.resolve(&value.replace(SECRET_PREFIX, ""))
     } else {
         Some(value.to_owned())
     }
+}
+
+fn resolve_webhook_setting(
+    configured: Option<&str>,
+    secrets: &dyn SecretLookup,
+) -> Result<Option<String>, AdapterError> {
+    let Some(configured) = configured else {
+        return Ok(None);
+    };
+    let name = configured
+        .strip_prefix(SECRET_PREFIX)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| config_error("Telegram webhook secret must be a secret-store reference"))?;
+    let secret = secrets
+        .resolve(name)
+        .filter(|secret| !secret.is_empty())
+        .ok_or_else(|| config_error("Could not resolve Telegram webhook secret"))?;
+    Ok(Some(secret))
 }
 
 /// The bot's username and user id from `getMe`'s result.
@@ -720,6 +810,23 @@ fn py_int(value: &Value) -> Option<i64> {
         Value::Bool(flag) => Some(i64::from(*flag)),
         Value::Number(number) => number.as_i64(),
         _ => None,
+    }
+}
+
+/// Writes `value` for `key` as the most recent entry and drops the least recent past
+/// [`MAX_TRACKED_EDIT_STATE`] (Python's `OrderedDict` assignment, `move_to_end` and
+/// `popitem(last=False)`).
+pub(crate) fn remember_last<V>(
+    held: &mut VecDeque<((String, String), V)>,
+    key: (String, String),
+    value: V,
+) {
+    if let Some(at) = held.iter().position(|(known, _)| *known == key) {
+        held.remove(at);
+    }
+    held.push_back((key, value));
+    if held.len() > MAX_TRACKED_EDIT_STATE {
+        held.pop_front();
     }
 }
 

@@ -1,0 +1,226 @@
+{
+  "interaction_id": "00000000-0000-4000-8000-000000000001",
+  "question_action": "ask_user_question",
+  "question_timeout_seconds": 110,
+  "tool_input": {
+    "questions": [
+      {
+        "question": "Which framework?",
+        "header": "Framework",
+        "options": [
+          {
+            "label": "React",
+            "description": "Component library"
+          },
+          {
+            "label": "Vue",
+            "description": "Progressive framework"
+          }
+        ],
+        "multiSelect": false
+      }
+    ]
+  },
+  "second_question": {
+    "question": "Which second framework?",
+    "header": "Framework",
+    "options": [
+      {
+        "label": "React",
+        "description": "Component library"
+      },
+      {
+        "label": "Vue",
+        "description": "Progressive framework"
+      }
+    ],
+    "multiSelect": false
+  },
+  "invalid_tool_inputs": [
+    {},
+    {
+      "questions": "invalid"
+    },
+    {
+      "questions": [
+        {
+          "question": "Which?",
+          "options": []
+        }
+      ]
+    },
+    {
+      "questions": [
+        {
+          "question": "Which framework?",
+          "header": "Framework",
+          "options": [
+            {
+              "label": "React",
+              "description": "Component library"
+            },
+            {
+              "label": "Vue",
+              "description": "Progressive framework"
+            }
+          ],
+          "multiSelect": false
+        },
+        {
+          "question": "Which framework?",
+          "header": "Framework",
+          "options": [
+            {
+              "label": "React",
+              "description": "Component library"
+            },
+            {
+              "label": "Vue",
+              "description": "Progressive framework"
+            }
+          ],
+          "multiSelect": false
+        }
+      ]
+    }
+  ],
+  "renders": {
+    "single": {
+      "content": "Which framework?\nReact: Component library\nVue: Progressive framework\nChoose an option, or choose Other and reply with your answer.",
+      "keyboard": [
+        [
+          {
+            "text": "React",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, 0]"
+          },
+          {
+            "text": "Vue",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, 1]"
+          },
+          {
+            "text": "Other",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, \"other\"]"
+          }
+        ]
+      ]
+    },
+    "single_answered": {
+      "content": "Which framework?\nAnswer: React\nChoose an option, or choose Other and reply with your answer.",
+      "keyboard": []
+    },
+    "two": {
+      "content": "1. Which framework?\nReact: Component library\nVue: Progressive framework\n2. Which second framework?\nReact: Component library\nVue: Progressive framework\nChoose an option, or choose Other and reply with your answer.",
+      "keyboard": [
+        [
+          {
+            "text": "1. React",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, 0]"
+          },
+          {
+            "text": "1. Vue",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, 1]"
+          },
+          {
+            "text": "1. Other",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, \"other\"]"
+          }
+        ],
+        [
+          {
+            "text": "2. React",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 1, 0]"
+          },
+          {
+            "text": "2. Vue",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 1, 1]"
+          },
+          {
+            "text": "2. Other",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 1, \"other\"]"
+          }
+        ]
+      ]
+    },
+    "two_first_answered": {
+      "content": "1. Which framework?\nAnswer: React\n2. Which second framework?\nReact: Component library\nVue: Progressive framework\nChoose an option, or choose Other and reply with your answer.",
+      "keyboard": [
+        [
+          {
+            "text": "2. React",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 1, 0]"
+          },
+          {
+            "text": "2. Vue",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 1, 1]"
+          },
+          {
+            "text": "2. Other",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 1, \"other\"]"
+          }
+        ]
+      ]
+    },
+    "multi": {
+      "content": "Which framework?\nReact: Component library\nVue: Progressive framework\nChoose an option, or choose Other and reply with your answer.",
+      "keyboard": [
+        [
+          {
+            "text": "React",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, 0]"
+          },
+          {
+            "text": "Vue",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, 1]"
+          },
+          {
+            "text": "Other",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, \"other\"]"
+          },
+          {
+            "text": "Done",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, \"done\"]"
+          }
+        ]
+      ]
+    },
+    "multi_react_selected": {
+      "content": "Which framework?\nReact: Component library\nVue: Progressive framework\nChoose an option, or choose Other and reply with your answer.",
+      "keyboard": [
+        [
+          {
+            "text": "✓ React",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, 0]"
+          },
+          {
+            "text": "Vue",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, 1]"
+          },
+          {
+            "text": "Other",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, \"other\"]"
+          },
+          {
+            "text": "Done",
+            "value": "[\"00000000-0000-4000-8000-000000000001\", 0, \"done\"]"
+          }
+        ]
+      ]
+    }
+  },
+  "resolutions": {
+    "telegram": "This question is resolved.",
+    "terminal": "This question is resolved in the terminal.",
+    "window_closed": "Telegram answer window closed. Answer in the terminal."
+  },
+  "feedback": {
+    "already_resolved": "This question is already resolved.",
+    "choose_other": "Choose Other on the question to answer.",
+    "reply_with_answer": "Reply with your answer.",
+    "select_first": "Select an option first.",
+    "answered": "Answered.",
+    "answer_remaining": "Answer saved. Answer the remaining questions.",
+    "selected_react": "Selected: React",
+    "selected_react_vue": "Selected: React, Vue",
+    "selected_none": "Selected: none"
+  }
+}

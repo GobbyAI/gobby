@@ -16,11 +16,15 @@ use super::super::reads::{
     PathOwners, StopSessionRow, UnclaimedFoundWorkRow,
 };
 use crate::engine::observers::{Read, arm_time};
+use crate::engine::{CheckoutChanges, git_changed_paths, git_conflicted_paths};
 use crate::evidence::{
     EvidenceReadUnavailable, ReverseRequest, SuffixRequest, TranscriptEvidenceReads,
     TranscriptHandle, TranscriptScope,
 };
 use crate::seams::PathKind;
+
+#[path = "ownership_evidence_tests.rs"]
+mod ownership_evidence_tests;
 
 #[derive(Deserialize)]
 pub(in crate::engine::facts) struct Step {
@@ -31,9 +35,18 @@ pub(in crate::engine::facts) struct Step {
 pub(in crate::engine::facts) struct FakeReads<'a> {
     pub(in crate::engine::facts) name: &'a str,
     pub(in crate::engine::facts) steps: Mutex<VecDeque<Step>>,
+    local: Option<ownership_evidence_tests::LocalReads>,
 }
 
-impl FakeReads<'_> {
+impl<'a> FakeReads<'a> {
+    pub(in crate::engine::facts) fn scripted(name: &'a str, steps: VecDeque<Step>) -> Self {
+        Self {
+            name,
+            steps: Mutex::new(steps),
+            local: None,
+        }
+    }
+
     fn next(&self, call: Value) -> Value {
         let Step {
             call: expected,
@@ -129,9 +142,27 @@ impl FactReads for FakeReads<'_> {
         timeout: Duration,
     ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
         Box::pin(async move {
+            if let Some(local) = &self.local {
+                return local.git(cwd, args, timeout);
+            }
             assert_eq!(timeout.subsec_nanos(), 0, "whole-second Git deadline");
             git_reply(&self.next(json!(["git", cwd, args, timeout.as_secs()])))
         })
+    }
+
+    fn changed_paths<'a>(
+        &'a self,
+        cwd: &'a str,
+        changes: CheckoutChanges<'a>,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+        Box::pin(git_changed_paths(self, cwd, changes))
+    }
+
+    fn conflicted_paths<'a>(
+        &'a self,
+        root: &'a str,
+    ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+        Box::pin(git_conflicted_paths(self, root))
     }
 
     fn main_checkout_target<'a>(
@@ -170,6 +201,9 @@ impl FactReads for FakeReads<'_> {
         paths: &'a [&'a str],
     ) -> BoxFut<'a, Result<Vec<PathKind>, OwnershipReadError>> {
         Box::pin(async move {
+            if let Some(local) = &self.local {
+                return local.path_kinds(cwd.expect("rooted inspection"), paths);
+            }
             let reply = self.next(json!(["kinds", cwd, paths]));
             ownership_error(&reply)?;
             let kinds: Vec<String> = serde_json::from_value(reply).expect("scripted path kinds");

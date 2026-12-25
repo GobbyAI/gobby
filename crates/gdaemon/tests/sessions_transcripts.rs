@@ -283,6 +283,56 @@ fn raw_transcripts_preserve_stream_contract() -> Result<()> {
     Ok(())
 }
 
+/// `source=archive` skips a present live file, marks its answer as the archive, and keeps
+/// the owner checks. Only that selector carries the marker, so a route that ignores the
+/// query cannot pass a live file off as the archive.
+#[test]
+fn archive_only_download_skips_the_live_file_and_marks_its_answer() -> Result<()> {
+    let text = small_transcript()?;
+    let archived_text = format!("{text}{{\"type\":\"archived-only\"}}\n");
+    let answers = row_fixture(&text, async |home, pool, _, _| {
+        let door = front_door(home, pool, RouteBackend::Native)?;
+        let selected = "transcript?source=archive";
+        let without_archive = request_with_range(&door, "GET", SESSION, selected, None).await?;
+        archive_text(home, &archived_text)?;
+        let archive = request_with_range(&door, "GET", SESSION, selected, None).await?;
+        let live = request_with_range(&door, "GET", SESSION, "transcript", None).await?;
+        let unknown = request(&door, "GET", SESSION, "transcript?source=live").await?;
+        let remote = request(&door, "GET", REMOTE_SESSION, selected).await?;
+        let missing = request(&door, "GET", MISSING_SESSION, selected).await?;
+        Ok((without_archive, archive, live, unknown, remote, missing))
+    })?;
+    let (without_archive, archive, live, unknown, remote, missing) = answers;
+    let marker = "x-gobby-transcript-source";
+    assert_eq!(
+        response_json((without_archive.0, without_archive.2))?,
+        (404, json!({"detail": "No transcript archive found"}))
+    );
+    assert!(without_archive.1.get(marker).is_none());
+    assert_eq!(archive.0, 200);
+    assert_eq!(archive.1[marker], "archive");
+    assert_eq!(archive.1["content-type"], "application/x-ndjson");
+    assert_eq!(archive.2, archived_text.as_bytes());
+    assert_eq!((live.0, live.2.as_slice()), (200, text.as_bytes()));
+    assert!(
+        live.1.get(marker).is_none(),
+        "the default answer is unmarked"
+    );
+    assert_eq!(
+        response_json(unknown)?,
+        (422, json!({"detail": "Invalid transcript source"}))
+    );
+    assert_eq!(
+        response_json(remote)?,
+        (403, json!({"detail": "Session belongs to another machine"}))
+    );
+    assert_eq!(
+        response_json(missing)?,
+        (404, json!({"detail": "Session not found"}))
+    );
+    Ok(())
+}
+
 /// A filesystem without a no-replace rename.
 struct NoRename {
     copy_fails: bool,
@@ -1397,7 +1447,6 @@ async fn record_path(pool: &Pool, path: &Path) -> Result<()> {
 }
 
 /// Archive `text` as the fixture session's transcript.
-#[cfg(unix)]
 fn archive_text(home: &Path, text: &str) -> Result<()> {
     let archives = home.join("session_transcripts");
     fs::create_dir_all(&archives)?;
@@ -1586,3 +1635,8 @@ fn an_allowed_restore_creates_its_folders() -> Result<()> {
     );
     Ok(())
 }
+
+/// `gobby sessions restore --all` (#26880), on this file's fixtures.
+#[cfg(unix)]
+#[path = "sessions_restore_all.rs"]
+mod restore_all;

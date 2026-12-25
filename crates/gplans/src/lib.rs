@@ -7,6 +7,13 @@ pub mod completion;
 pub mod coverage_owners;
 pub mod document;
 #[cfg(unix)]
+pub mod plan_answer;
+#[cfg(unix)]
+pub mod plan_file;
+#[cfg(unix)]
 pub mod plan_validation;
 pub mod registry;
+pub mod semantic_lint;
+pub mod structure_errors;
+pub mod symbol_targets;
 pub mod validation;

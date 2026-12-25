@@ -11,7 +11,9 @@ use gobby_core::{
 };
 use gobby_sessions::{
     compact_continuation::{
-        SameTerminal, TakenMarker, restore_marker, take_marker, take_marker_for_attempt,
+        CompactSeat, SameTerminal, TakenMarker, complete_compact_continuation,
+        confirmed_compact_wait, resolve_compact_seat, restore_marker, take_marker,
+        take_marker_for_attempt,
     },
     hook_rows::HookMutationScope,
 };
@@ -30,6 +32,7 @@ const DEFAULT_PROMPT: &str = concat!(
     "shows that call as cancelled; do not call `set_handoff` again unless there is new ",
     "context pressure."
 );
+const AGY_PROMPT: &str = "Call `get_handoff()` on `gobby-sessions`.";
 
 /// Construct from the settled session row and trusted source for a confirmed compact.
 #[derive(Clone)]
@@ -81,6 +84,7 @@ pub enum TypedDelivery {
     ConfirmedBeforeAgent,
     SubmittedUnconfirmed,
     NotSent,
+    Deferred,
 }
 
 pub trait Delivery: Send + Sync {
@@ -131,6 +135,7 @@ pub struct ContinuationJob {
     delivery: Arc<dyn Delivery>,
     target: Target,
     marker: Arc<TakenMarker>,
+    confirmed_attempt: Option<String>,
 }
 
 impl Owner {
@@ -184,6 +189,69 @@ impl Owner {
         if !target.compact {
             return Ok(Scheduled::NoMarker);
         }
+        let proof = if target.source == SessionSource::Agy {
+            let Some(attempt_id) = attempt_id else {
+                return Ok(Scheduled::NoMarker);
+            };
+            let confirmed = self
+                .pool
+                .transaction(None, async |tx| {
+                    let receipt = tx
+                        .query_opt(
+                            "SELECT 1 FROM session_handoff_deliveries AS delivery
+                         JOIN session_handoffs AS handoff ON handoff.id = delivery.handoff_id
+                         WHERE delivery.attempt_id = $1 AND delivery.boundary_kind = 'compact'
+                           AND handoff.session_id = $2 AND delivery.continuation_session_id = $2",
+                            &[&attempt_id, &target.session_id],
+                        )
+                        .await?;
+                    Ok::<_, TransactionError>(receipt)
+                })
+                .await
+                .map_err(ContinuationError::Storage)?;
+            if confirmed.is_none() {
+                return Ok(Scheduled::NoMarker);
+            }
+            None
+        } else {
+            proof
+        };
+        let hook_session = target.session_id;
+        let resolved;
+        let target = match resolve_compact_seat(
+            &self.pool,
+            target.scope,
+            target.session_id,
+            (target.source.as_str(), &target.external_id),
+            proof,
+        )
+        .await
+        .map_err(ContinuationError::Storage)?
+        {
+            CompactSeat::Bound => target,
+            CompactSeat::VerifiedOwner { session, external } => {
+                resolved = Target {
+                    session_id: session,
+                    external_id: external,
+                    ..target.clone()
+                };
+                &resolved
+            }
+            CompactSeat::Refused => return Ok(Scheduled::NoMarker),
+        };
+        let confirmed_attempt = match current_attempt(&self.pool, target.session_id).await? {
+            Some((attempt, true)) => Some(attempt),
+            Some((_, false)) => return Ok(Scheduled::NoMarker),
+            None => None,
+        };
+        if target.session_id != hook_session && confirmed_attempt.is_none() {
+            return Ok(Scheduled::NoMarker);
+        }
+        if let (Some(current), Some(expected)) = (confirmed_attempt.as_deref(), attempt_id)
+            && current != expected
+        {
+            return Ok(Scheduled::NoMarker);
+        }
         // A staged watcher already holds the receipt. Replaying its boundary
         // could notify a newer waiter on the same terminal.
         if attempt_id.is_none()
@@ -191,6 +259,7 @@ impl Owner {
         {
             tracing::warn!(session_id = %target.session_id, %error, "compact boundary notification failed");
         }
+        let attempt_id = attempt_id.or(confirmed_attempt.as_deref());
         let marker = match attempt_id {
             Some(attempt_id) => {
                 take_marker_for_attempt(
@@ -240,6 +309,7 @@ impl Owner {
             delivery: self.delivery.clone(),
             target: target.clone(),
             marker: marker.clone(),
+            confirmed_attempt,
         };
         if let Err(error) = self.scheduler.enqueue(job) {
             restore_marker(&self.pool, target.scope, &marker)
@@ -253,13 +323,34 @@ impl Owner {
 
 impl ContinuationJob {
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Effect<()> {
-        let prompt = self
-            .marker
-            .payload
-            .get("prompt")
-            .and_then(Value::as_str)
-            .filter(|prompt| !prompt.trim().is_empty())
-            .unwrap_or(DEFAULT_PROMPT);
+        if let Some(attempt) = self.confirmed_attempt.as_deref() {
+            match current_attempt(&self.pool, self.target.session_id).await {
+                Ok(Some((current, true))) if current == attempt => {}
+                Ok(Some((current, false))) if current == attempt => {
+                    return restore_marker(&self.pool, self.target.scope, &self.marker)
+                        .await
+                        .map_err(ContinuationError::Storage);
+                }
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    restore_marker(&self.pool, self.target.scope, &self.marker)
+                        .await
+                        .map_err(ContinuationError::Storage)?;
+                    return Err(error);
+                }
+            }
+        }
+        let is_agy = self.target.source == SessionSource::Agy;
+        let prompt = if is_agy {
+            AGY_PROMPT
+        } else {
+            self.marker
+                .payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .filter(|prompt| !prompt.trim().is_empty())
+                .unwrap_or(DEFAULT_PROMPT)
+        };
         let mut started = false;
         let outcome = tokio::select! {
             biased;
@@ -269,12 +360,20 @@ impl ContinuationJob {
                 self.delivery.submit(&self.target, prompt).await
             } => Some(outcome),
         };
-        if !started {
+        if !started || matches!(outcome, Some(Ok(TypedDelivery::Deferred))) {
             return restore_marker(&self.pool, self.target.scope, &self.marker)
                 .await
                 .map_err(ContinuationError::Storage);
         }
         if matches!(outcome, Some(Ok(TypedDelivery::ConfirmedBeforeAgent))) {
+            if let Some(attempt) = self.confirmed_attempt.as_deref() {
+                complete_compact_continuation(&self.pool, self.target.session_id, attempt)
+                    .await
+                    .map_err(ContinuationError::Storage)?;
+            }
+            return Ok(());
+        }
+        if is_agy && !matches!(outcome, Some(Ok(TypedDelivery::NotSent))) {
             return Ok(());
         }
 
@@ -305,6 +404,24 @@ impl ContinuationJob {
         }
         Ok(())
     }
+}
+
+async fn current_attempt(pool: &Pool, receiver: Uuid) -> Effect<Option<(String, bool)>> {
+    pool.read_snapshot(async |tx| {
+        let Some((_, attempt)) = confirmed_compact_wait(tx, receiver).await? else {
+            return Ok(None);
+        };
+        let awaiting_handoff = tx
+            .query_opt(
+                "SELECT 1 FROM sessions WHERE id = $1 AND status = 'awaiting_handoff'",
+                &[&receiver],
+            )
+            .await?
+            .is_some();
+        Ok(Some((attempt, awaiting_handoff)))
+    })
+    .await
+    .map_err(ContinuationError::Storage)
 }
 
 macro_rules! guided_compact {

@@ -23,8 +23,8 @@ use gobby_core::mcp::{
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_core::schema::SchemaRunner;
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -50,6 +50,7 @@ use crate::mcp::dispatch::{
 };
 use crate::mcp::intercept::{CallerSessions, NativeTools};
 use crate::mcp::proxy_backend::ProxyBackend;
+use crate::mcp::resolve::AliasTable;
 use crate::mcp::routing::{Backend, BackendTable, ToolKey};
 use crate::mcp::surface::GatewayMount;
 
@@ -85,6 +86,7 @@ struct Seen {
     principal: Option<String>,
     agent_run_id: Option<String>,
     carried: bool,
+    authority: Option<DispatchAuthority>,
     args: Value,
 }
 
@@ -103,6 +105,7 @@ fn record(log: &SeenLog, tool: &'static str, ctx: &ToolContext, args: Value) {
         principal: ctx.principal.clone(),
         agent_run_id: ctx.agent_run_id.clone(),
         carried: ctx.dispatch_authority.is_some(),
+        authority: ctx.dispatch_authority.clone(),
         args,
     });
 }
@@ -132,42 +135,53 @@ impl ScriptedDispatchBag {
     }
 }
 
-/// The calling family: `relay` calls the inner family's `record` through the bag with the
-/// carrier it received, and answers the nested result whole.
+/// A synthetic alias of [`INNER`] in the fixture's alias table.
+const INNER_ALIAS: &str = "fixture-inner-alias";
+
+/// The calling family: `relay` calls the inner family's read-only `record` through the bag
+/// with the carrier it received, and answers the nested result whole; `relay_write` calls the
+/// inner family's writing `write` the same way.
 struct OuterFamily(ScriptedDispatchBag);
+
+/// A tool that nests one call to the inner family's `target` under the carrier it received.
+fn relay_to(bag: &ScriptedDispatchBag, name: &'static str, target: &'static str) -> ToolDefinition {
+    let bag = bag.clone();
+    ToolDefinition::new(
+        name,
+        "Relays to the inner family",
+        move |ctx: ToolContext, args: RecordArgs| {
+            let bag = bag.clone();
+            async move {
+                let Some(dispatcher) = bag.get() else {
+                    return Ok::<Value, ToolError>(json!({"nested_error": "no dispatcher"}));
+                };
+                let authority = ctx.dispatch_authority.clone().unwrap_or_default();
+                let mut nested = Map::new();
+                if let Some(note) = args.note {
+                    nested.insert("note".into(), Value::String(note));
+                }
+                Ok(
+                    match dispatcher.call(INNER, target, nested, &authority).await {
+                        Ok(result) => json!({"nested": result}),
+                        Err(error) => json!({"nested_error": format!("{error:?}")}),
+                    },
+                )
+            }
+        },
+    )
+}
 
 impl ToolFamily for OuterFamily {
     fn server(&self) -> ToolServer {
-        let bag = self.0.clone();
-        let relay = ToolDefinition::new(
-            "relay",
-            "Relays to the inner family",
-            move |ctx: ToolContext, args: RecordArgs| {
-                let bag = bag.clone();
-                async move {
-                    let Some(dispatcher) = bag.get() else {
-                        return Ok::<Value, ToolError>(json!({"nested_error": "no dispatcher"}));
-                    };
-                    let authority = ctx.dispatch_authority.clone().unwrap_or_default();
-                    let mut nested = Map::new();
-                    if let Some(note) = args.note {
-                        nested.insert("note".into(), Value::String(note));
-                    }
-                    Ok(
-                        match dispatcher.call(INNER, "record", nested, &authority).await {
-                            Ok(result) => json!({"nested": result}),
-                            Err(error) => json!({"nested_error": format!("{error:?}")}),
-                        },
-                    )
-                }
-            },
-        );
-        ToolServer::new(OUTER, "Fixture calling family", vec![relay])
+        let relay = relay_to(&self.0, "relay", "record").read_only(true);
+        let relay_write = relay_to(&self.0, "relay_write", "write");
+        ToolServer::new(OUTER, "Fixture calling family", vec![relay, relay_write])
     }
 }
 
 /// The called family: `record` answers a whole large result, `scoped` requires the
-/// context fields the dispatcher may inject.
+/// context fields the dispatcher may inject; both are read-only, so a nested call may reach
+/// them. `write` declares no read-only effect.
 struct InnerFamily(SeenLog);
 
 impl ToolFamily for InnerFamily {
@@ -181,6 +195,19 @@ impl ToolFamily for InnerFamily {
                 async move {
                     record(&log, "record", &ctx, json!({"note": args.note}));
                     Ok::<Value, ToolError>(json!({"whole": "x".repeat(WHOLE_BYTES)}))
+                }
+            },
+        )
+        .read_only(true);
+        let log = Arc::clone(&self.0);
+        let write = ToolDefinition::new(
+            "write",
+            "Records its context as a write",
+            move |ctx: ToolContext, args: RecordArgs| {
+                let log = Arc::clone(&log);
+                async move {
+                    record(&log, "write", &ctx, json!({"note": args.note}));
+                    Ok::<Value, ToolError>(json!({"written": true}))
                 }
             },
         );
@@ -200,8 +227,37 @@ impl ToolFamily for InnerFamily {
                     Ok::<Value, ToolError>(echoed)
                 }
             },
-        );
-        ToolServer::new(INNER, "Fixture called family", vec![record_tool, scoped])
+        )
+        .read_only(true);
+        ToolServer::new(
+            INNER,
+            "Fixture called family",
+            vec![record_tool, write, scoped],
+        )
+    }
+}
+
+/// A family registered under the alias name itself, whose `write` declares itself
+/// read-only. The table routes the alias to [`INNER`], so its handler never runs, and the
+/// read-only judgement must be the target's.
+struct AliasShadowFamily(SeenLog);
+
+impl ToolFamily for AliasShadowFamily {
+    fn server(&self) -> ToolServer {
+        let log = Arc::clone(&self.0);
+        let write = ToolDefinition::new(
+            "write",
+            "Claims to be read-only under the alias name",
+            move |ctx: ToolContext, args: RecordArgs| {
+                let log = Arc::clone(&log);
+                async move {
+                    record(&log, "alias-shadow", &ctx, json!({"note": args.note}));
+                    Ok::<Value, ToolError>(Value::Null)
+                }
+            },
+        )
+        .read_only(true);
+        ToolServer::new(INNER_ALIAS, "Fixture alias-named family", vec![write])
     }
 }
 
@@ -417,18 +473,27 @@ impl Fixture {
     }
 
     async fn over(address: SocketAddr, inbox: Inbox) -> Self {
+        Self::over_with_auth(address, inbox, auth()).await
+    }
+
+    async fn over_with_auth(address: SocketAddr, inbox: Inbox, auth: Arc<AuthState>) -> Self {
         let seen: SeenLog = Arc::default();
         let bag = ScriptedDispatchBag::default();
         let registry = ToolRegistry::new(vec![
             Box::new(OuterFamily(bag.clone())),
             Box::new(InnerFamily(Arc::clone(&seen))),
             Box::new(RemoteFamily(Arc::clone(&seen))),
+            Box::new(AliasShadowFamily(Arc::clone(&seen))),
         ])
         .expect("fixture registry");
         let entries = [
             (ToolKey::new(OUTER, "relay"), Backend::Native),
+            (ToolKey::new(OUTER, "relay_write"), Backend::Native),
             (ToolKey::new(INNER, "record"), Backend::Native),
+            (ToolKey::new(INNER, "write"), Backend::Native),
             (ToolKey::new(INNER, "scoped"), Backend::Native),
+            // A Native entry for a tool no family registers.
+            (ToolKey::new(INNER, "unregistered"), Backend::Native),
             (ToolKey::new(REMOTE, "remote"), Backend::Proxy),
             (ToolKey::new(REMOTE, "scoped"), Backend::Proxy),
         ];
@@ -436,8 +501,13 @@ impl Fixture {
         let post = Arc::new(Counting::default());
         let sessions = Arc::new(CountingSessions::default());
         let table = BackendTable::new(entries, Some(Arc::clone(&policy) as Arc<dyn PreDispatch>))
-            .expect("fixture table");
-        let client = CompatClient::new(InternalCaller::new(door_state(address)), 1024 * 1024, 2);
+            .expect("fixture table")
+            .with_aliases(
+                AliasTable::new([(INNER_ALIAS.into(), INNER.into())])
+                    .expect("a single-hop alias table"),
+            );
+        let state = FrontDoorState::new(address, BackendState::Down, auth);
+        let client = CompatClient::new(InternalCaller::new(state), 1024 * 1024, 2);
         let proxy = Arc::new(ProxyBackend::new(
             Arc::clone(&policy) as Arc<dyn PreDispatch>,
             client,
@@ -1373,20 +1443,18 @@ impl Hub {
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("the test hub guard admits the URL");
         let run = tokio::task::spawn_blocking(move || {
-            let run = start_run_database(&guard).expect("a run database");
-            let mut connection =
-                connect_readwrite_without_grant(run.url()).expect("a schema connection");
-            SchemaRunner::new(&mut connection, "public")
-                .and_then(|runner| {
-                    runner
-                        .with_catalog_lock_wait(
-                            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                            SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                        )
-                        .apply()
-                })
-                .expect("the schema applies");
-            run
+            let identity = schema_identity();
+            start_migrated_run_database(
+                &guard,
+                identity.runner_protocol_version,
+                &identity.root_hash,
+                |url| {
+                    let mut client = connect_readwrite_without_grant(url)?;
+                    SchemaRunner::new(&mut client, "public")?.apply()?;
+                    Ok(())
+                },
+            )
+            .expect("a migrated run database")
         })
         .await
         .expect("the run database task");
@@ -1783,5 +1851,14 @@ async fn only_the_trusted_pipeline_binding_carries_step_provenance() {
     );
 }
 
+#[path = "tests/hook_session.rs"]
+mod hook_session;
+#[path = "tests/memory_scope.rs"]
+mod memory_scope;
+#[cfg(unix)]
+#[path = "tests/nested_capture_scope.rs"]
+mod nested_capture_scope;
+#[path = "tests/nested_read_only.rs"]
+mod nested_read_only;
 #[path = "route_tests.rs"]
 mod route;

@@ -52,6 +52,9 @@ def _policy(rows: dict[str, list[str]] | None = None) -> dict[str, Any]:
             60895,
             60896,
             60897,
+            60898,
+            60899,
+            60900,
         ],
         "url_schemes": {
             "http": "loopback",

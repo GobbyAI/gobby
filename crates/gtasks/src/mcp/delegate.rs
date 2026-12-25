@@ -37,7 +37,7 @@ async fn delegate_task(
     context: ToolContext,
     arguments: Arguments<DelegateTask>,
 ) -> Result<Value, ToolError> {
-    let Some(caller) = caller(&context, "delegate_task")? else {
+    let Some(caller) = caller(&pool, &context, "delegate_task").await? else {
         return Ok(failure(
             "No session context available. Ensure session_id is set.",
         ));

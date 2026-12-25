@@ -66,6 +66,32 @@ pub enum CompatError {
     NoOutboundForm,
 }
 
+impl CompatError {
+    /// The variant's name for a log line, with no status or body.
+    fn variant(&self) -> &'static str {
+        match self {
+            CompatError::Unavailable => "unavailable",
+            CompatError::Timeout => "timeout",
+            CompatError::DispatchUnknown => "dispatch_unknown",
+            CompatError::Status(..) => "status",
+            CompatError::TooLarge => "too_large",
+            CompatError::Decode => "decode",
+            CompatError::NoOutboundForm => "no_outbound_form",
+        }
+    }
+
+    /// Whether the endpoint answered Python's admission gate's refusal: 503 with the code
+    /// `shutdown_in_progress`. The gate refuses before any route runs, so nothing was
+    /// dispatched. Any other status or code is not the gate's.
+    pub fn is_shutdown_refusal(&self) -> bool {
+        matches!(
+            self,
+            CompatError::Status(503, body)
+                if body.get("code").and_then(Json::as_str) == Some("shutdown_in_progress")
+        )
+    }
+}
+
 /// A `tools/context` request.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ContextReq {
@@ -213,6 +239,10 @@ pub struct CompatClient {
 }
 
 impl CompatClient {
+    pub(crate) fn capability_home(&self) -> Option<&std::path::Path> {
+        self.caller.capability_home()
+    }
+
     /// A client over `caller` reading `tools/call` replies up to `call_reply_max` bytes,
     /// with `large_reply_permits` large replies at once. Each connect is bounded by
     /// [`CONNECT_TIMEOUT`].
@@ -235,7 +265,8 @@ impl CompatClient {
     }
 
     /// The same client with `slack` over the external tool timeout and a separate
-    /// `route_deadline` for metadata requests and reading a reply body.
+    /// `route_deadline` for metadata requests, from send through the last body byte. A tool
+    /// call's reply body is bounded by the call's own deadline.
     pub fn with_deadlines(mut self, slack: Duration, route_deadline: Duration) -> Self {
         self.slack = slack;
         self.route_deadline = route_deadline;
@@ -275,12 +306,8 @@ impl CompatClient {
     pub async fn call(&self, inbound: &Parts, req: CallReq) -> Result<CallReply, CompatError> {
         let deadline = self.reply_deadline(&req);
         let outbound = outbound(inbound, inbound.uri.query(), COMPAT_CALL_PATH, &req)?;
-        self.exchange(
-            Effect::Call,
-            deadline,
-            self.caller.forward(inbound, outbound),
-        )
-        .await
+        self.call_exchange(&req, deadline, self.caller.forward(inbound, outbound))
+            .await
     }
 
     /// One daemon-owned tool call under `authority`, through the fixed-destination
@@ -303,12 +330,52 @@ impl CompatClient {
         let wire = serde_json::to_vec(&authority.to_wire()).map_err(|_| CompatError::Decode)?;
         within_request_bound(call.len() + ",\"authority\":".len() + wire.len())?;
         drop(call);
-        self.exchange(
-            Effect::Call,
+        self.call_exchange(
+            &req,
             deadline,
             self.caller.forward_daemon_owned(authority, body),
         )
         .await
+    }
+
+    /// One tool call's exchange. A failed exchange logs one warning that names the server,
+    /// the tool, the error's variant, a refusal's status and the elapsed time, and nothing
+    /// from the arguments or the reply.
+    async fn call_exchange<F>(
+        &self,
+        req: &CallReq,
+        deadline: Instant,
+        send: F,
+    ) -> Result<CallReply, CompatError>
+    where
+        F: Future<Output = Result<Response<Body>, InternalCallError>>,
+    {
+        let start = Instant::now();
+        let outcome = self.exchange(Effect::Call, deadline, send).await;
+        if let Err(error) = &outcome {
+            let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (server_name, tool_name) = (&req.server_name, &req.tool_name);
+            match error {
+                CompatError::Status(status, _) => tracing::warn!(
+                    target: "gobby.mcp",
+                    server_name = ?server_name,
+                    tool_name = ?tool_name,
+                    error = error.variant(),
+                    status = *status,
+                    elapsed_ms,
+                    "MCP compat call failed"
+                ),
+                _ => tracing::warn!(
+                    target: "gobby.mcp",
+                    server_name = ?server_name,
+                    tool_name = ?tool_name,
+                    error = error.variant(),
+                    elapsed_ms,
+                    "MCP compat call failed"
+                ),
+            }
+        }
+        outcome
     }
 
     /// One request with no effect to `route` carrying `query`, answered with its decoded reply.
@@ -371,7 +438,7 @@ impl CompatClient {
             .await
             .map_err(elapsed)?
             .map_err(|error| effect.unsent_or_lost(error))?;
-        let body_deadline = deadline.min(Instant::now() + self.route_deadline);
+        let body_deadline = deadline;
         let bound = match effect {
             Effect::Call => self.call_reply_max,
             Effect::None => LARGE_REPLY_BYTES,

@@ -1,4 +1,7 @@
-use gobby_agents::turn::{TurnEvidence, TurnTransition, begin_turn, end_turn::end_turn};
+use gobby_agents::turn::{
+    KeylessBeginReplay, TurnEvidence, TurnTransition, begin_replayed_turn, begin_turn,
+    end_turn::end_turn,
+};
 use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::{
@@ -63,17 +66,14 @@ impl AgentHostEffects for NativeAgentHost<'_> {
     ) -> BoxFut<'a, Result<(), HandlerError>> {
         Box::pin(async move {
             if let Some(session) = self.stop.admitted_session() {
-                let targets = self.stop.mirror_targets(session);
-                if targets.telegram || targets.voice {
-                    let expected = event
-                        .data
-                        .get("last_assistant_message")
-                        .and_then(Value::as_str);
-                    self.stop
-                        .complete_turn(session, expected)
-                        .await
-                        .map_err(|_| unavailable())?;
-                }
+                let expected = event
+                    .data
+                    .get("last_assistant_message")
+                    .and_then(Value::as_str);
+                self.stop
+                    .complete_turn(session, expected)
+                    .await
+                    .map_err(|_| unavailable())?;
             }
             Ok(())
         })
@@ -177,7 +177,7 @@ impl AgentSessionEffects for NativeAgent<'_> {
                         .map_err(|_| unavailable())?;
                 }
                 EnsureNativeSubagent => {
-                    count_inherited_tty_subagent(self.pool, session.id)
+                    count_inherited_tty_subagent(self.pool, session.id, None)
                         .await
                         .map_err(|_| unavailable())?;
                 }
@@ -188,20 +188,8 @@ impl AgentSessionEffects for NativeAgent<'_> {
                             &row,
                             &["subagent_count", "is_subagent"],
                             |variables| {
-                                let prior = variables
-                                    .get("subagent_count")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0)
-                                    .max(0);
-                                let count = match action {
-                                    AdjustSubagents(SubagentAdjustment::Increment) => {
-                                        prior.saturating_add(1)
-                                    }
-                                    AdjustSubagents(SubagentAdjustment::Decrement) => {
-                                        prior.saturating_sub(1).max(0)
-                                    }
-                                    _ => 0,
-                                };
+                                let count =
+                                    subagent_count(variables.get("subagent_count"), &action);
                                 variables.insert("subagent_count".into(), Value::from(count));
                                 variables.insert("is_subagent".into(), Value::from(count > 0));
                                 true
@@ -233,6 +221,23 @@ impl AgentTurns for NativeAgent<'_> {
         })
     }
 
+    fn begin_replay(
+        &self,
+        session: Uuid,
+        evidence: TurnEvidence,
+        replay: KeylessBeginReplay,
+    ) -> BoxFut<'_, Result<Option<TurnTransition>, HandlerError>> {
+        Box::pin(async move {
+            if self.checked_binding(session).await?.is_none() {
+                return Ok(None);
+            }
+            begin_replayed_turn(self.pool, session, evidence, self.status.clone(), replay)
+                .await
+                .map(Some)
+                .map_err(|_| unavailable())
+        })
+    }
+
     fn end(
         &self,
         session: Uuid,
@@ -255,6 +260,22 @@ impl AgentTurns for NativeAgent<'_> {
             Ok(())
         })
     }
+}
+
+/// The subagent counter after `action`, from its stored value: a non-integer stored value
+/// counts as 0, the delta applies first, and the result clamps at 0, as Python's
+/// `max(0, stored + delta)` does. A reset gives 0.
+pub(crate) fn subagent_count(stored: Option<&Value>, action: &AgentSessionAction<'_>) -> i64 {
+    let delta = match action {
+        AgentSessionAction::AdjustSubagents(SubagentAdjustment::Increment) => 1,
+        AgentSessionAction::AdjustSubagents(SubagentAdjustment::Decrement) => -1,
+        _ => return 0,
+    };
+    stored
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .saturating_add(delta)
+        .max(0)
 }
 
 fn unavailable() -> HandlerError {

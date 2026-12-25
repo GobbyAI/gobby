@@ -57,3 +57,6 @@ mod user_document;
 #[cfg(unix)]
 #[path = "verification_refresh.rs"]
 mod verification_refresh;
+#[cfg(unix)]
+#[path = "verification_route.rs"]
+mod verification_route;

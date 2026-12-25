@@ -35,6 +35,9 @@ mod sessions_dirty_paths;
 #[path = "sessions_restore.rs"]
 mod sessions_restore;
 
+#[path = "sessions_restore_path.rs"]
+mod sessions_restore_path;
+
 #[path = "sessions_summarize.rs"]
 mod sessions_summarize;
 
@@ -54,6 +57,7 @@ mod frame_source_live;
 mod held_workspace_ops;
 
 #[path = "host_upgrade_recovery.rs"]
+#[cfg(unix)]
 mod host_upgrade_recovery;
 
 #[path = "info_dialogs.rs"]

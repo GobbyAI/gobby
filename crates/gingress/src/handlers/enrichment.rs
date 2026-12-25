@@ -1,8 +1,7 @@
-//! Response metadata enrichment, the metadata half of Python's `EventEnricher`.
+//! Response enrichment, the metadata and workflow-context halves of Python's `EventEnricher`.
 //!
-//! Dormant: nothing in production constructs it yet. The workflow-context merge
-//! and inter-session message piggyback halves of the Python enricher are not
-//! ported here.
+//! The daemon's observation lane constructs it. The inter-session message
+//! piggyback half of the Python enricher is not ported here.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
@@ -26,15 +25,22 @@ pub trait SessionRefRead: Send + Sync {
     fn session_ref<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Option<String>>;
 }
 
-/// Copies session identity into hook responses for adapter injection.
-pub struct ResponseEnricher<'a> {
-    refs: &'a dyn SessionRefRead,
+impl<T: SessionRefRead + ?Sized> SessionRefRead for &T {
+    fn session_ref<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Option<String>> {
+        (**self).session_ref(session_id)
+    }
+}
+
+/// Copies session identity into hook responses for adapter injection. It owns its reference
+/// reader, so an owner can hold the enricher, and its first-hook set, for its own lifetime.
+pub struct ResponseEnricher<R> {
+    refs: R,
     /// `<platform session>:<source>` keys whose first context-building hook has passed.
     injected: Mutex<HashSet<String>>,
 }
 
-impl<'a> ResponseEnricher<'a> {
-    pub fn new(refs: &'a dyn SessionRefRead) -> Self {
+impl<R: SessionRefRead> ResponseEnricher<R> {
+    pub fn new(refs: R) -> Self {
         Self {
             refs,
             injected: Mutex::default(),
@@ -42,12 +48,12 @@ impl<'a> ResponseEnricher<'a> {
     }
 }
 
-impl ResponseObservers for ResponseEnricher<'_> {
+impl<R: SessionRefRead> ResponseObservers for ResponseEnricher<R> {
     fn enrich<'a>(
         &'a self,
         event: &'a HookEvent,
         response: &'a mut HookResponse,
-        _workflow_context: &'a [ContextPart],
+        workflow_context: &'a [ContextPart],
     ) -> BoxFut<'a, Result<(), DispatchError>> {
         Box::pin(async move {
             let metadata = &mut response.metadata;
@@ -91,6 +97,10 @@ impl ResponseObservers for ResponseEnricher<'_> {
                     metadata.insert(key.into(), value.clone());
                 }
             }
+            // The pass's context reaches the agent after the metadata (event_enrichment.py:136-138).
+            // A help prompt's caller passes none, so its context waits for the next work turn
+            // (event_enrichment.py:130-134).
+            response.add_context(workflow_context.iter().cloned(), false);
             Ok(())
         })
     }

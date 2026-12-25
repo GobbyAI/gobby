@@ -7,10 +7,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 const GROUP_USAGE: &str = "Usage: gobby skills [OPTIONS] COMMAND [ARGS]...";
 const LIST_USAGE: &str = "Usage: gobby skills list [OPTIONS]";
+/// The long options Click knows for `skills list`, for its suggestion.
+const LIST_LONG_OPTIONS: &[&str] = &[
+    "--category",
+    "--disabled",
+    "--enabled",
+    "--help",
+    "--json",
+    "--limit",
+    "--tags",
+];
 
 const GROUP_HELP: &str = concat!(
     "Usage: gobby skills [OPTIONS] COMMAND [ARGS]...\n",
@@ -68,7 +79,14 @@ async fn execute(
         match args.next() {
             Some("--help") => help = true,
             Some("--") | None => break,
-            Some(arg) => return Err(unknown_option(arg, GROUP_USAGE, "gobby skills")),
+            Some(arg) => {
+                return Err(unknown_option(
+                    arg,
+                    &["--help"],
+                    GROUP_USAGE,
+                    "gobby skills",
+                ))
+            }
         }
     }
     if help {
@@ -80,6 +98,11 @@ async fn execute(
             Some(options) => list(client, options).await,
             None => Ok(stdout(LIST_HELP.into())),
         },
+        Some("show") => show::run(args, client).await,
+        Some("doc") => doc::run(args, client).await,
+        Some("enable") => mutate::toggle(args, client, true).await,
+        Some("disable") => mutate::toggle(args, client, false).await,
+        Some("meta") => mutate::meta(args, client).await,
         Some(command) => Err(usage_error(
             GROUP_USAGE,
             "gobby skills",
@@ -145,7 +168,7 @@ fn parse_list<'a>(
                     _ => limit = Some(value),
                 }
             }
-            _ => return Err(unknown_option(arg, LIST_USAGE, COMMAND)),
+            _ => return Err(unknown_option(arg, LIST_LONG_OPTIONS, LIST_USAGE, COMMAND)),
         }
     }
 
@@ -192,12 +215,12 @@ fn split_option(arg: &str) -> (&str, Option<&str>) {
     (arg, None)
 }
 
-fn unknown_option(arg: &str, usage: &str, command: &str) -> CommandError {
+fn unknown_option(arg: &str, long_options: &[&str], usage: &str, command: &str) -> CommandError {
     let (option, inline) = split_option(arg);
     if option == "--help" && inline.is_some() {
         return CommandError::usage("Error: Option '--help' does not take a value.");
     }
-    usage_error(usage, command, &format!("No such option '{option}'."))
+    usage_error(usage, command, &no_such_option(option, long_options))
 }
 
 fn usage_error(usage: &str, command: &str, message: &str) -> CommandError {
@@ -304,6 +327,13 @@ async fn list(
 }
 
 fn list_json(skills: &[Skill]) -> Result<String, CommandError> {
+    let mut output = summaries_json(skills)?;
+    output.push('\n');
+    Ok(output)
+}
+
+/// Python's `json.dumps(..., indent=2)` of each skill's list projection, unterminated.
+fn summaries_json(skills: &[Skill]) -> Result<String, CommandError> {
     let summaries: Vec<_> = skills
         .iter()
         .map(|skill| SkillSummary {
@@ -315,11 +345,21 @@ fn list_json(skills: &[Skill]) -> Result<String, CommandError> {
             tags: skill.tags(),
         })
         .collect();
-    let pretty = serde_json::to_string_pretty(&summaries)
-        .map_err(|_| CommandError::connection("could not encode skills list as JSON"))?;
-    // Only JSON string content can contain DEL or non-ASCII characters.
-    let mut output = String::with_capacity(pretty.len() + 1);
-    for character in pretty.chars() {
+    pretty_json(&summaries)
+}
+
+/// Python's `json.dumps(value, indent=2)`: two-space indent with ASCII escapes.
+fn pretty_json(value: &impl Serialize) -> Result<String, CommandError> {
+    serde_json::to_string_pretty(value)
+        .map(|pretty| ascii_json(&pretty))
+        .map_err(|_| CommandError::connection("could not encode skills as JSON"))
+}
+
+/// Escape DEL and non-ASCII characters of encoded JSON as `\uXXXX`, as Python's
+/// `ensure_ascii` does. Only JSON string content can contain them.
+fn ascii_json(encoded: &str) -> String {
+    let mut output = String::with_capacity(encoded.len());
+    for character in encoded.chars() {
         if character < '\u{7f}' {
             output.push(character);
         } else {
@@ -328,8 +368,7 @@ fn list_json(skills: &[Skill]) -> Result<String, CommandError> {
             }
         }
     }
-    output.push('\n');
-    Ok(output)
+    output
 }
 
 fn list_text(skills: &[Skill]) -> String {
@@ -368,6 +407,37 @@ fn stdout(stdout: String) -> OperatorOutput {
         ..OperatorOutput::default()
     }
 }
+
+/// Python's lookup of a skill by name: the first global row. The list route without a
+/// project id lists only global rows, and every row is fetched so none is cut off by a
+/// page limit.
+async fn global_row(client: &OperatorClient, name: &str) -> Result<Option<Value>, CommandError> {
+    let reply = client
+        .request(
+            Method::GET,
+            &["api", "skills"],
+            &[("limit", "-1")],
+            None,
+            None,
+        )
+        .await?
+        .into_json()?;
+    let Some(Value::Array(skills)) = reply.get("skills") else {
+        return Err(CommandError::connection("invalid skills list response"));
+    };
+    Ok(skills
+        .iter()
+        .find(|skill| {
+            skill.get("name").and_then(Value::as_str) == Some(name)
+                && skill.get("project_id").is_none_or(Value::is_null)
+        })
+        .cloned())
+}
+
+mod doc;
+mod meta_value;
+mod mutate;
+mod show;
 
 #[cfg(test)]
 mod tests;

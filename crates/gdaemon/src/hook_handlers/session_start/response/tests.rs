@@ -18,6 +18,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use super::*;
+use crate::hook_handlers::session_start::materialize::RowAdmission;
 use crate::hook_handlers::{
     session_start::admission::{StartRow, StartRowKind},
     test_support::event,
@@ -193,6 +194,7 @@ fn ready(event: &HookEvent, mode: StartMode, pre_created: bool) -> MaterializedS
             agent_run_id: None,
             transcript_path: None,
             terminal_context: json!({"cwd": "/fixture/work"}).as_object().cloned(),
+            admission: RowAdmission::Live,
         }),
         mode,
         pre_created,
@@ -1019,6 +1021,7 @@ fn native_adapter_uses_the_settled_row_and_persists_owned_context() -> anyhow::R
                 agent_run_id: None,
                 transcript_path: None,
                 terminal_context: None,
+                admission: RowAdmission::Live,
             }),
             mode: StartMode::Startup,
             pre_created: false,
@@ -1097,6 +1100,7 @@ fn precreated_active_task_is_returned_without_rendering_or_writing_context() -> 
             agent_run_id: None,
             transcript_path: None,
             terminal_context: None,
+            admission: RowAdmission::Live,
         };
 
         let context = ports
@@ -1174,6 +1178,7 @@ fn native_adapter_renders_owned_claims_and_repairs_cache() -> anyhow::Result<()>
             agent_run_id: None,
             transcript_path: None,
             terminal_context: None,
+            admission: RowAdmission::Live,
         };
         for (label, cached, renders_second) in [
             ("missing", Value::Null, true),

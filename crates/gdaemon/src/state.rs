@@ -8,14 +8,16 @@ use crate::{
     lease::{ActiveDaemonLease, LeaseLifetime, LeaseState, NamedLock},
     lifecycle::{
         backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit},
-        pid_file::{PidFileClaim, claim_from_environment},
+        pid_file::PidFileClaim,
         worker_handshake::{RUNNER_DEFAULT, RunnerMode},
     },
     startup::gate::PgStartGate,
     websocket::transport::NativeWs,
 };
 use anyhow::{Context, Result};
-use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
+#[cfg(unix)]
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::bootstrap::{HubDatabaseBootstrap, RunMode};
 use gobby_core::postgres_pool::Pool;
 use gobby_terminals::write_api::{Route, TokenSlot};
 use std::{
@@ -28,9 +30,20 @@ use tokio::sync::watch;
 /// The adopted claim when one was handed over, else a direct claim of `home`'s `gobby.pid`.
 /// A refused adoption never reaches here, so no refusal falls back to a direct claim.
 fn held_or_direct(home: &Path, claim: Option<PidFileClaim>) -> Result<Option<PidFileClaim>> {
+    #[cfg(windows)]
+    let _ = home;
     match claim {
         Some(claim) => Ok(Some(claim)),
-        None => Ok(claim_from_environment(&home.join("gobby.pid"))?),
+        #[cfg(unix)]
+        None => Ok(crate::lifecycle::pid_file::claim_from_environment(
+            &home.join("gobby.pid"),
+        )?),
+        #[cfg(windows)]
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Windows daemon startup requires an existing PID claim",
+        )
+        .into()),
     }
 }
 
@@ -231,19 +244,28 @@ impl RuntimeState {
             .with_heartbeat_timeout(bootstrap.lease_heartbeat_timeout);
         let lease_state = Some(lease.subscribe());
         let lease = Some(Arc::new(NamedLock::new(lease)));
-        let mut config = BackendConfig::from_environment(home)?;
-        config.front_door_secret = Some(secret.to_owned());
-        // The route serve.rs latched from this bootstrap; the backend refuses a
-        // bootstrap that names another route as restart-required.
-        let route =
-            match crate::front_door::routes::terminal_host_route(&bootstrap.front_door.routes) {
+        #[cfg(unix)]
+        let config = {
+            let mut config = BackendConfig::from_environment(home)?;
+            config.front_door_secret = Some(secret.to_owned());
+            // The route serve.rs latched from this bootstrap; the backend refuses a
+            // bootstrap that names another route as restart-required.
+            let route = match crate::front_door::routes::terminal_host_route(
+                &bootstrap.front_door.routes,
+            ) {
                 RouteBackend::Proxy => "proxy",
                 RouteBackend::Native => "native",
                 RouteBackend::Compare => "compare",
             };
-        config
-            .environment
-            .insert("GOBBY_TERMINAL_ROUTE".into(), route.into());
+            config
+                .environment
+                .insert("GOBBY_TERMINAL_ROUTE".into(), route.into());
+            config
+        };
+        #[cfg(windows)]
+        let config = BackendConfig::native(home);
+        #[cfg(windows)]
+        let _ = secret;
         let write_token = config.write_token.clone();
         let mut supervisor = BackendSupervisor::with_runner(lease.clone(), claim, config, runner);
         // The Rust runner fences its predecessors on the held lease; Python's worker runs its

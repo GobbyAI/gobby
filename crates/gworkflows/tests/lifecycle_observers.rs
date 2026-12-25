@@ -784,6 +784,8 @@ async fn edit_write_epoch_survives_only_its_process() {
             "edit_write_pending": true,
             "edit_write_pending_process": "fixture-process-a",
             "edit_write_stop_blocks": 1,
+            // evaluation.py:396-406: the block's verbose-once signature lands in its own scope.
+            "_block_reasons_shown": ["edit-write-recovery:b9603a84c440638d"],
         }}))
     );
     assert_eq!(own.eager_changes.get("edit_write_pending"), None);
@@ -4213,6 +4215,86 @@ async fn codex_and_denial_interrupts_match_python() {
         .await;
         assert_eq!(result, interrupted(expected), "{lines:?}");
     }
+}
+
+// The turn shapes of the sessions corpus case cursor_turn_interrupt_initiated that the rows
+// above do not hold (sessions/transcript_interrupt.py:85-97, 124-156, 186-197).
+#[tokio::test]
+async fn corpus_turn_shapes_match_python() {
+    use gobby_workflows::event::SessionSource;
+    use observer_reads::{Read, ScriptedReads, changed, event, observe};
+
+    let prompt = r#"{"type":"user","message":{"role":"user","content":"Prompt 0."}}"#;
+    let answer = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}"#;
+    let interrupt =
+        r#"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#;
+    let user = r#"{"type":"response_item","payload":{"type":"message","role":"user"}}"#;
+    let assistant = r#"{"type":"response_item","payload":{"type":"message","role":"assistant"}}"#;
+    let started = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
+    let stop = |source: SessionSource, path: serde_json::Value| {
+        event(
+            HookEventType::Stop,
+            source,
+            json!({"transcript_path": path}),
+        )
+    };
+    let none = Map::new();
+
+    let mut actual = Vec::new();
+    for (name, source, lines) in [
+        (
+            "a prompt after an interrupt",
+            SessionSource::Claude,
+            vec![interrupt, prompt],
+        ),
+        (
+            "an interrupt after an answer",
+            SessionSource::Claude,
+            vec![prompt, answer, interrupt],
+        ),
+        (
+            "two plain turns",
+            SessionSource::Claude,
+            vec![prompt, answer, prompt, answer],
+        ),
+        (
+            "a Codex turn start alone",
+            SessionSource::Codex,
+            vec![user, assistant, started],
+        ),
+    ] {
+        let (result, _) = observe(
+            ScriptedReads {
+                transcript: Read::Available(lines.join("\n")),
+                ..Default::default()
+            },
+            Kind::Interrupt,
+            &stop(source, json!("fixture/transcript.jsonl")),
+            &none,
+        )
+        .await;
+        actual.push((name, result));
+    }
+    let interrupted = |flag: bool| changed(json!({"turn_interrupt_initiated": flag}));
+    assert_eq!(
+        actual,
+        vec![
+            ("a prompt after an interrupt", interrupted(true)),
+            ("an interrupt after an answer", interrupted(true)),
+            ("two plain turns", interrupted(false)),
+            ("a Codex turn start alone", interrupted(false)),
+        ]
+    );
+
+    // A Claude stop without a transcript path reads nothing and is no interrupt.
+    let (result, reads) = observe(
+        ScriptedReads::default(),
+        Kind::Interrupt,
+        &stop(SessionSource::Claude, serde_json::Value::Null),
+        &none,
+    )
+    .await;
+    assert_eq!((result, reads), (interrupted(false), Vec::new()));
 }
 
 // Red 9e. A truthy MCP server or tool name that is not a string raises in Python, an observer
@@ -8086,8 +8168,11 @@ mod eval_context {
         ("unclaimed_found_work_tasks", || json!([])),
     ];
 
-    /// The names Python sets before every pass, with no default (hooks.py:739-745,
-    /// core.py:396-399).
+    /// The names Python sets before every pass (hooks.py:739-745, core.py:396-399). The dirty
+    /// and edit facts come from a read. The last four are the wait facts: Python starts them at
+    /// False, False, None and False on every pass and reads them only on a turn end
+    /// (core.py:351-354), so native binds those defaults off a turn end or without a session,
+    /// and a bound turn end without its host leaves them unknown (#27173 F6).
     const OWED_ALWAYS: [OwedFact; 7] = [
         ("has_dirty_files", || json!(false)),
         ("has_target_task_dirty_files", || json!(false)),
@@ -8397,6 +8482,10 @@ mod eval_context {
             "terminal_validation_failure_commands": [],
             "unclaimed_found_work": false,
             "unclaimed_found_work_tasks": [],
+            "_has_active_agent_wait": false,
+            "_has_active_coordination_wait": false,
+            "_active_coordination_wait_count": null,
+            "_has_durable_stop_wait": false,
         }));
         for name in owed {
             assert!(facts.remove(*name).is_some(), "{name}");
@@ -8404,12 +8493,16 @@ mod eval_context {
         Value::Object(facts)
     }
 
+    /// Off a turn end the wait facts take Python's defaults (core.py:351-354, :396-399). A bound
+    /// turn end without its host leaves them and the found-work facts unknown.
     #[tokio::test]
     async fn facts_default_only_where_python_computes_none() {
         use HookEventType::{AfterAgent, AfterTool, BeforeAgent, BeforeTool, Stop};
 
         let names = OWED.map(|(name, _)| name);
-        let turn_end = &names[2..];
+        let waits = OWED_ALWAYS.map(|(name, _)| name);
+        let turn_end: Vec<&str> = names[2..].iter().chain(&waits[3..]).copied().collect();
+        let turn_end = &turn_end[..];
         // A global-only event fails Python's project gate before any host read, so both
         // ownership facts are "" (hooks.py:582, :586-591, :619-620).
         for (kind, owed) in [
@@ -8476,9 +8569,58 @@ mod eval_context {
                 statement_ms: 5000,
             },
             checkout_root_cache_max_entries: 1024,
+            blocking_call_reserve: std::time::Duration::from_secs(2),
         };
         assert_eq!(read(json!({})), defaults);
         assert_eq!(RuleConfig::default(), defaults);
+
+        // hooks.blocking_call_reserve is seconds, read as a Duration.
+        let reserve = "hooks.blocking_call_reserve";
+        assert_eq!(
+            read(json!({reserve: 0.25})).blocking_call_reserve,
+            std::time::Duration::from_millis(250)
+        );
+        assert_eq!(
+            read(json!({reserve: 0})).blocking_call_reserve,
+            std::time::Duration::ZERO
+        );
+        // A valid reserve too large for a Duration saturates and fails closed, never the default.
+        assert_eq!(
+            read(json!({reserve: 1e30})).blocking_call_reserve,
+            std::time::Duration::MAX
+        );
+        // Config validation refuses these at write (ge=0; JSON carries no NaN, so NaN arrives
+        // as null). One that reaches the read anyway keeps the default with one WARN naming
+        // the key: never a negative Duration, never a panic.
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for value in [json!(-1), json!(-0.5), json!("2"), json!(null), json!([2])] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let config =
+                tracing::subscriber::with_default(subscriber, || read(json!({reserve: value})));
+            assert_eq!(config, defaults, "{value}");
+            let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let warnings = output
+                .lines()
+                .filter(|line| line.contains("WARN") && line.contains(reserve))
+                .count();
+            assert_eq!(warnings, 1, "{value}: {output}");
+        }
 
         // Each release bound is a positive integer of milliseconds; anything else keeps its
         // default.
@@ -8970,9 +9112,9 @@ mod ownership_facts {
     use gobby_workflows::engine::observers::Read;
     use gobby_workflows::engine::tool_class::ToolClassPolicy;
     use gobby_workflows::engine::{
-        ClaimedTaskCarriers, CleanLedgerRelease, FactReads, ForeignPathOwner,
+        CheckoutChanges, ClaimedTaskCarriers, CleanLedgerRelease, FactReads, ForeignPathOwner,
         FoundWorkAssistantRow, FoundWorkLinkedTask, OwnershipReadError, PathOwners, StopSessionRow,
-        UnclaimedFoundWorkRow,
+        UnclaimedFoundWorkRow, git_changed_paths, git_conflicted_paths,
     };
     use gobby_workflows::event::{HookEvent, SessionSource};
     use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
@@ -9044,7 +9186,10 @@ mod ownership_facts {
             let reply = if has("--verify") {
                 git_reply(128, "")
             } else if has("--git-path") {
-                git_reply(0, ".git/rebase-merge\n.git/rebase-apply\n")
+                git_reply(
+                    0,
+                    "/main/.git\n/main/.git\n/main/.git/rebase-merge\n/main/.git/rebase-apply\n",
+                )
             } else if has("--show-toplevel") {
                 git_reply(0, "/main\n")
             } else if has("ls-files") {
@@ -9055,6 +9200,21 @@ mod ownership_facts {
                 Err(GitChildError::SpawnFailed)
             };
             Box::pin(async move { reply })
+        }
+
+        fn changed_paths<'a>(
+            &'a self,
+            cwd: &'a str,
+            changes: CheckoutChanges<'a>,
+        ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+            Box::pin(git_changed_paths(self, cwd, changes))
+        }
+
+        fn conflicted_paths<'a>(
+            &'a self,
+            root: &'a str,
+        ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
+            Box::pin(git_conflicted_paths(self, root))
         }
 
         fn main_checkout_target<'a>(

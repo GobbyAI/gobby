@@ -2,9 +2,12 @@
 //! (`gobby_test_support::falkor_store`). The snapshot hold is observed, never taken, so the
 //! store's save schedule is not touched. Skipped when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use super::clear_project_graph;
+use crate::commands::graph::projects::read_graph_project_ids;
 use crate::config::{Context, FalkorConfig, ProjectIndexScope};
 use crate::db;
 use crate::graph::code_graph::hold_observer::{HoldEvent, observe_holds};
@@ -221,6 +224,273 @@ fn orphan_clear_preserves_an_adopted_namespace_that_gained_a_registry_row() -> a
 #[serial_test::serial(serial_db)]
 fn orphan_clear_removes_a_namespace_that_stayed_orphaned() -> anyhow::Result<()> {
     exercise_orphan_clear("still_orphaned")?;
+    Ok(())
+}
+
+/// The vector clear entry point a no-embedding row drives.
+#[derive(Debug, Clone, Copy)]
+enum VectorClear {
+    Clear,
+    Drop,
+    Scheduled,
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn vector_clear_needs_no_embedding_source() -> anyhow::Result<()> {
+    exercise_vector_clear_without_embedding(VectorClear::Clear)
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn vector_drop_needs_no_embedding_source() -> anyhow::Result<()> {
+    exercise_vector_clear_without_embedding(VectorClear::Drop)
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn scheduled_clear_needs_no_embedding_source() -> anyhow::Result<()> {
+    exercise_vector_clear_without_embedding(VectorClear::Scheduled)
+}
+
+/// Clears one project's vectors with a vector store configured and no embedding source.
+/// Clearing never embeds, so it must reach the store and reset the vector sync stamp.
+fn exercise_vector_clear_without_embedding(entry: VectorClear) -> anyhow::Result<()> {
+    let graph = match entry {
+        VectorClear::Scheduled => {
+            // The scheduled clear covers the graph projection too, so this row fails rather
+            // than skips when the isolated graph store is absent.
+            let store = gobby_test_support::falkor_store::isolated_falkor()?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "scheduled clear row requires the isolated graph store; isolated_falkor() found none"
+                )
+            })?;
+            Some(FalkorConfig {
+                host: store.host,
+                port: store.port,
+                password: Some(store.password),
+                graph_name: gobby_test_support::falkor_store::unique_graph_name(
+                    "gcode_vector_clear",
+                ),
+            })
+        }
+        VectorClear::Clear | VectorClear::Drop => None,
+    };
+    let mut target = projected_pin_fixture()?;
+    let overlay = target.ctx.project_id.clone();
+    let project_id = db::id_param(&overlay)?;
+    target.version(&overlay, "own.rs", "own-hash", "own_fn")?;
+    target.conn.execute(
+        "UPDATE code_indexed_files SET vectors_synced = true WHERE project_id = $1",
+        &[&project_id],
+    )?;
+    let mut graph_client = match &graph {
+        Some(graph) => {
+            let mut client = LiveGraph(GraphClient::from_config(
+                &graph.connection_config(),
+                &graph.graph_name,
+            )?);
+            client.0.query(
+                &format!("CREATE (:CodeFile {{project: '{project_id}', path: 'own.rs'}})"),
+                None,
+            )?;
+            Some(client)
+        }
+        None => None,
+    };
+    let owner_url = target.ctx.database_url.clone();
+    let principal = MaintenancePrincipal::issue(&mut target.conn, &owner_url, &overlay, None)?;
+    let responses = match entry {
+        VectorClear::Drop => vec![(200, serde_json::json!({"result": true}))],
+        VectorClear::Clear | VectorClear::Scheduled => vec![
+            (
+                200,
+                serde_json::json!({"result": {"config": {"params": {"vectors": {"size": 3, "distance": "Cosine"}}}}}),
+            ),
+            (200, serde_json::json!({"result": {"count": 1}})),
+            (200, serde_json::json!({"result": {"operation_id": 1}})),
+        ],
+    };
+    let (qdrant_url, vector_requests) =
+        crate::vector::code_symbols::tests::spawn_http_responses(responses);
+    let ctx = Context {
+        database_url: principal.database_url.clone(),
+        project_root: PathBuf::new(),
+        falkordb: graph,
+        qdrant: Some(crate::config::QdrantConfig {
+            url: Some(qdrant_url),
+            api_key: None,
+        }),
+        embedding: None,
+        code_vectors: crate::config::CodeVectorSettings::with_vector_dim(Some(3)),
+        index_scope: ProjectIndexScope::Single,
+        ..target.ctx.clone()
+    };
+    let format = crate::output::Format::Json;
+    let result = match entry {
+        VectorClear::Clear => crate::commands::vector::clear_with_mode(&ctx, false, format, false),
+        VectorClear::Drop => crate::commands::vector::clear_with_mode(&ctx, true, format, false),
+        VectorClear::Scheduled => crate::node::hub::job_maintenance::clear_projections(&ctx),
+    };
+    assert!(
+        result.is_ok(),
+        "{entry:?}: clearing vectors must not need an embedding source; \
+         missing_embedding_config={}",
+        missing_embedding_config(&result)
+    );
+
+    let requests = vector_requests
+        .join()
+        .expect("collect vector store requests");
+    let collection = format!("code_symbols_{overlay}");
+    let expected = match entry {
+        VectorClear::Drop => vec![format!("DELETE /collections/{collection} HTTP/1.1")],
+        VectorClear::Clear | VectorClear::Scheduled => vec![
+            format!("GET /collections/{collection} HTTP/1.1"),
+            format!("POST /collections/{collection}/points/count HTTP/1.1"),
+            format!("POST /collections/{collection}/points/delete?wait=true HTTP/1.1"),
+        ],
+    };
+    assert_eq!(
+        requests.len(),
+        expected.len(),
+        "{entry:?}: vector store requests"
+    );
+    for (request, line) in requests.iter().zip(&expected) {
+        assert!(
+            request.contains(line.as_str()),
+            "{entry:?}: expected {line}, got {}",
+            request.lines().next().unwrap_or_default()
+        );
+    }
+    assert!(
+        requests.iter().all(|request| !request.contains("embed")),
+        "{entry:?}: clearing must issue no embedding request"
+    );
+    let synced: bool = target
+        .conn
+        .query_one(
+            "SELECT vectors_synced FROM code_indexed_files
+             WHERE project_id = $1 AND file_path = 'own.rs'",
+            &[&project_id],
+        )?
+        .get(0);
+    assert!(!synced, "{entry:?}: clear must reset the vector sync stamp");
+    if let Some(client) = graph_client.as_mut() {
+        assert_eq!(
+            namespace_node_count(&mut client.0, &overlay)?,
+            0,
+            "scheduled clear must clear the graph projection"
+        );
+    }
+    Ok(())
+}
+
+/// Whether a clear failed on the typed missing embedding source, and nothing else.
+fn missing_embedding_config(result: &anyhow::Result<()>) -> bool {
+    matches!(
+        result.as_ref().err().and_then(|error| {
+            error.downcast_ref::<crate::vector::code_symbols::VectorLifecycleError>()
+        }),
+        Some(crate::vector::code_symbols::VectorLifecycleError::MissingEmbeddingConfig)
+    )
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn orphan_graph_reap_removes_only_the_retired_overlay() -> anyhow::Result<()> {
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
+        return Ok(());
+    };
+    let graph = FalkorConfig {
+        host: store.host,
+        port: store.port,
+        password: Some(store.password),
+        graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_orphan_reap"),
+    };
+    let mut client = LiveGraph(GraphClient::from_config(
+        &graph.connection_config(),
+        &graph.graph_name,
+    )?);
+    let mut overlay = projected_pin_fixture()?;
+    let project_id = db::id_param(&overlay.ctx.project_id)?;
+    let parent_id = uuid::Uuid::new_v4();
+    let live_id = uuid::Uuid::new_v4();
+    overlay.conn.execute(
+        "DELETE FROM code_indexed_project_states WHERE project_id = $1",
+        &[&project_id],
+    )?;
+    let owner_url = overlay.ctx.database_url.clone();
+    let principal =
+        MaintenancePrincipal::issue(&mut overlay.conn, &owner_url, &overlay.ctx.project_id, None)?;
+    for id in [project_id, parent_id, live_id] {
+        client.0.query(
+            &format!(
+                "CREATE (f:CodeFile {{project: '{id}', path: 'lib.rs'}})
+                        -[:DEFINES]->(:CodeSymbol {{project: '{id}', id: 'symbol'}})"
+            ),
+            None,
+        )?;
+    }
+    let context = Context {
+        database_url: principal.database_url.clone(),
+        project_root: PathBuf::new(),
+        falkordb: Some(graph),
+        index_scope: ProjectIndexScope::Single,
+        ..overlay.ctx.clone()
+    };
+    let before: BTreeSet<_> = read_graph_project_ids(&mut client.0)?.into_iter().collect();
+    assert_eq!(
+        before,
+        BTreeSet::from([
+            project_id.to_string(),
+            parent_id.to_string(),
+            live_id.to_string()
+        ])
+    );
+
+    let now = Instant::now();
+    let (result, events) = observe_holds(|| {
+        super::clear_orphan_with_deadline(
+            &context,
+            crate::output::Format::Json,
+            super::OrphanGraphDeadlines {
+                work: now,
+                cleanup: now + Duration::from_secs(15),
+            },
+        )
+    });
+    result?;
+    assert!(events.is_empty());
+    assert_eq!(
+        namespace_node_count(&mut client.0, &project_id.to_string())?,
+        2
+    );
+
+    let (result, _) = observe_holds(|| {
+        super::clear_orphan_with_deadline(
+            &context,
+            crate::output::Format::Json,
+            super::OrphanGraphDeadlines {
+                work: now + Duration::from_secs(15),
+                cleanup: now + Duration::from_secs(30),
+            },
+        )
+    });
+    result?;
+
+    let after: BTreeSet<_> = read_graph_project_ids(&mut client.0)?.into_iter().collect();
+    assert_eq!(
+        after,
+        BTreeSet::from([parent_id.to_string(), live_id.to_string()])
+    );
+    for id in [parent_id, live_id] {
+        assert_eq!(namespace_node_count(&mut client.0, &id.to_string())?, 2);
+    }
     Ok(())
 }
 

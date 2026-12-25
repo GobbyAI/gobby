@@ -3,45 +3,39 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::{
-    hook_handlers::{
-        agent::AgentPrompts,
-        compaction::{
-            CompactionAttention, CompactionEffect, CompactionSession, CompactionSummaries,
-            CompactionTarget, CompactionTerminal,
-        },
-        composer::{
-            agent_ports::{AgentHostServices, AgentPromptEffects},
-            compaction_ports::CompactTaskContext,
-            end_ports::{EndRun, EndServices},
-            observation_ports::UsageBroadcast,
-            provider_recovery::WakeBinding,
-            stop_ports::StopTerminal,
-            tool_ports::ToolServices,
-            worktree_ports::WorktreeServices,
-        },
-        session_end::{SessionEndStep, SessionEndTerminal},
-        session_start::response::{StartEffect, context_variables::UserProfileReader},
-        shell_receipts::{OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger},
-        tool::BeforeToolOwnershipError,
-        worktree::{
-            CreateCheckout, CreateProject, Effect, PinnedBase, Record, WorktreeFailure,
-            native::{Owner, Registry},
-            setup::{
-                ProviderHookError, ProviderHookInstalled, ProviderHookInstaller,
-                ProviderHookRequest,
-            },
+use crate::hook_handlers::{
+    agent::AgentPrompts,
+    compaction::{
+        CompactionAttention, CompactionEffect, CompactionSession, CompactionSummaries,
+        CompactionTarget, CompactionTerminal,
+    },
+    composer::{
+        agent_ports::{AgentHostServices, AgentPromptEffects},
+        compaction_ports::CompactTaskContext,
+        end_ports::{EndDecision, EndRun, EndServices},
+        observation_ports::UsageBroadcast,
+        provider_recovery::WakeBinding,
+        stop_ports::{ProviderResumeWake, StopTerminal},
+        tool_ports::ToolServices,
+        worktree_ports::WorktreeServices,
+    },
+    session_end::{SessionEndStep, SessionEndTerminal},
+    session_start::response::{StartEffect, context_variables::UserProfileReader},
+    shell_receipts::{OwnedPath, ShellCheckout, ShellEdits, ShellWriteLedger},
+    stop::WakeOutcome,
+    tool::BeforeToolOwnershipError,
+    worktree::{
+        CreateCheckout, CreateProject, Effect, PinnedBase, Record, WorktreeFailure,
+        native::{Owner, Registry},
+        setup::{
+            ProviderHookError, ProviderHookInstalled, ProviderHookInstaller, ProviderHookRequest,
         },
     },
-    hook_session_end::SessionEndTermination,
 };
 use gobby_agents::{
-    host::{AttentionHost, NodeComposer, WakeEffect, WakeState, WakeTerminal},
-    messaging::wake::WebChatWake,
-    termination::EndedRunAction,
-    turn::QueuedPromptObservation,
+    messaging::mailbox::provider_resume::ProviderErrorResume, turn::QueuedPromptObservation,
 };
-use gobby_core::{domain_error::DomainError, postgres_pool::Transaction};
+use gobby_core::postgres_pool::Transaction;
 use gobby_ingress::{
     handlers::skill_interceptor::{InstalledSkill, SkillInterceptionError, SkillMetadataSource},
     sessions::lookup::BoundSession,
@@ -226,12 +220,16 @@ impl ToolServices for ReplayHost<'_> {
         })
     }
 
-    fn normalize<'a>(&'a self, event: &'a mut HookEvent) -> BoxFut<'a, Result<(), HandlerError>> {
-        Box::pin(async {
+    fn normalize<'a>(
+        &'a self,
+        scope: EpochScope,
+        event: &'a mut HookEvent,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
             let local = LocalCheckout::default();
             let mut backend = ScriptedCheckout::default();
             let mut reads = CheckoutReads::new(
-                EpochScope::Local,
+                scope,
                 self.checkout.to_str().ok_or_else(unavailable)?,
                 &local,
                 &mut backend,
@@ -302,15 +300,13 @@ impl EndServices for ReplayHost<'_> {
     ) -> BoxFut<'a, Result<Option<EndRun<'a>>, HandlerError>> {
         Box::pin(async { Ok(None) })
     }
-    fn termination(&self, _: Option<u32>) -> SessionEndTermination<'_> {
-        SessionEndTermination {
-            action: EndedRunAction::Complete,
-            result: None,
-            tool_calls_count: 0,
-            turns_used: 0,
-            sandbox_violations: None,
-            held_terminals: &[],
-        }
+    fn decision<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: Uuid,
+        _: Option<u32>,
+    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+        Box::pin(async { Err(unavailable()) })
     }
 }
 
@@ -349,27 +345,9 @@ impl StopTerminal for ReplayTerminal {
     }
 }
 
-impl AttentionHost for ReplayTerminal {
-    fn wake_state(&self, _: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn lock_terminal<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
-        Box::pin(async { None })
-    }
-    fn node_composer<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFut<'a, NodeComposer> {
-        Box::pin(async { NodeComposer::Unknown })
-    }
-    fn wake_sdk<'a>(&'a self, _: Uuid, _: &'a str) -> BoxFut<'a, WakeEffect> {
-        Box::pin(async { WakeEffect::Refused("No replay SDK") })
-    }
-    fn record_wake(&self, _: Uuid, _: DateTime<Utc>) -> BoxFut<'_, ()> {
-        Box::pin(async {})
-    }
-}
-
-impl WebChatWake for ReplayTerminal {
-    fn wake_web_chat(&self, _: Uuid) -> BoxFut<'_, WakeEffect> {
-        Box::pin(async { WakeEffect::Refused("No replay web chat") })
+impl ProviderResumeWake for ReplayTerminal {
+    fn resume<'a>(&'a self, _: ProviderErrorResume<'a>) -> BoxFut<'a, WakeOutcome> {
+        Box::pin(async { WakeOutcome::Failed }) // no worker wakes a recorded seat
     }
 }
 
@@ -417,8 +395,8 @@ impl WorktreeServices for ReplayHost<'_> {
     fn base<'a>(&'a self, _: &'a CreateProject) -> BoxFut<'a, Effect<PinnedBase>> {
         Box::pin(async { Err(registry_unavailable()) })
     }
-    fn branch<'a>(&'a self, _: Uuid, _: &'a str) -> BoxFut<'a, Option<Record>> {
-        Box::pin(async { None })
+    fn branch<'a>(&'a self, _: Uuid, _: &'a str) -> BoxFut<'a, Effect<Option<Record>>> {
+        Box::pin(async { Ok(None) })
     }
     fn checkout_head<'a>(
         &'a self,

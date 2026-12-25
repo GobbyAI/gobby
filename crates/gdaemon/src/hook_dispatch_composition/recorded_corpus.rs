@@ -23,6 +23,7 @@ use gobby_core::{
     project::GLOBAL_PROJECT_ID,
     route_family::BoxFut,
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_ingress::{
     adapters::{
@@ -93,6 +94,11 @@ use super::{
 use crate::{hook_definition_reads::hook_definition_reads, lifecycle::worker_ops::WorkerOps};
 
 const HUB: Uuid = Uuid::from_u128(301);
+/// The delivery deadline of a replay that asserts its outcome. A replay dispatches against
+/// the isolated hub on a shared host, so the bound tolerates host load; the deadline
+/// tests set their own.
+const REPLAY_DEADLINE: Duration = Duration::from_secs(60);
+const REPLAY_DEPLOYMENT: &str = "recorded-hook-replay";
 const FOREIGN_MACHINE: Uuid = Uuid::from_u128(302);
 const PROJECT: Uuid = Uuid::from_u128(303);
 const LOCAL_SESSION: Uuid = Uuid::from_u128(304);
@@ -643,7 +649,7 @@ async fn dispatch(
         composition,
         manager,
         event,
-        Instant::now() + Duration::from_secs(5),
+        Instant::now() + REPLAY_DEADLINE,
     )
     .await
 }
@@ -721,14 +727,27 @@ fn with_replay_lifecycle<T>(
         .enable_all()
         .build()?
         .block_on(async {
-            let pool = Arc::new(Pool::build(
-                database.url(),
-                PoolSettings {
-                    max_size: 2,
-                    application_name: "gobby-gdaemon-recorded-hook-test".into(),
-                    acquire_timeout: Duration::from_secs(5),
-                },
-            )?);
+            let pool = Arc::new(
+                Pool::build(
+                    database.url(),
+                    PoolSettings {
+                        max_size: 2,
+                        application_name: "gobby-gdaemon-recorded-hook-test".into(),
+                        acquire_timeout: Duration::from_secs(5),
+                    },
+                )?
+                // Startup-mark writes hold the write fence, as on the serve pool.
+                .with_fence(WriteFence::new(REPLAY_DEPLOYMENT, 1)),
+            );
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO deployment_runtime
+                        (deployment_token, fencing_epoch, grant_signing_secret)
+                     VALUES ($1, 1, 'synthetic')",
+                    &[&REPLAY_DEPLOYMENT],
+                )
+                .await?;
             seed(&pool, row).await?;
             let fixture = Arc::new(ReplayPorts::default());
             let driver = NativeRuleDriver::new(
@@ -1130,7 +1149,7 @@ fn dormant_dispatch_captures_native_first_turn_discovery() -> Result<()> {
                     composition,
                     &mut manager,
                     &mut foreign,
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + REPLAY_DEADLINE,
                     Some("recorded-claude-first-turn-foreign"),
                 )
                 .await,
@@ -1145,7 +1164,7 @@ fn dormant_dispatch_captures_native_first_turn_discovery() -> Result<()> {
                 composition,
                 &mut manager,
                 &mut local,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + REPLAY_DEADLINE,
                 Some("recorded-claude-first-turn-local"),
             )
             .await?;
@@ -1722,7 +1741,7 @@ fn dormant_grok_post_compact_queues_native_rule_context() -> Result<()> {
                 composition,
                 &mut manager,
                 &mut next,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + REPLAY_DEADLINE,
                 Some(envelope),
             )
             .await?;
@@ -1856,7 +1875,7 @@ fn dormant_dispatch_replays_recorded_agy_with_native_lifecycle() -> Result<()> {
                 composition,
                 &mut manager,
                 &mut admitted,
-                Instant::now() + Duration::from_secs(5),
+                Instant::now() + REPLAY_DEADLINE,
                 Some("recorded-agy-post-invocation-local"),
             )
             .await?;
@@ -1906,7 +1925,7 @@ fn dormant_dispatch_replays_recorded_agy_with_native_lifecycle() -> Result<()> {
                     composition,
                     &mut manager,
                     &mut foreign,
-                    Instant::now() + Duration::from_secs(5),
+                    Instant::now() + REPLAY_DEADLINE,
                     Some("recorded-agy-post-invocation-foreign"),
                 )
                 .await,
@@ -2067,6 +2086,7 @@ impl DeferredMaterialization for GrokReplayActivation<'_> {
                     admission: &mut Release,
                     ownership: None,
                     session_queries: None,
+                    task_queries: None,
                 })
                 .await
                 .expect("evaluate the synthetic Grok SessionStart");
@@ -2097,7 +2117,7 @@ async fn dispatch_grok_startup_replay(
         admitted_project: Some(PROJECT),
     });
     let scope = EpochScope::Local;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + REPLAY_DEADLINE;
     composition
         .check_explicit_session_scope(event, scope, caller)
         .await?;

@@ -14,6 +14,16 @@ pub use gobby_core::periodic::{
     AttemptContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
 };
 
+/// Native steps that, once bound, carry their own error rule instead of the Python step's:
+/// `(group, step, skip_rest_on_error, error_scope)`. Keys use the same constants that
+/// [`super::natives::NATIVE_STEPS`] registers, so a rename fails to compile.
+pub(crate) const OWN_SCOPES: &[(&str, &str, bool, &str)] = &[(
+    super::agent_monitor::GROUP,
+    super::run_recovery::RUN_RECOVERY_STEP,
+    false,
+    super::run_recovery::RUN_RECOVERY_SCOPE,
+)];
+
 /// A group's cadence when the driver times it itself: a native-only group, or the fallback
 /// for an op group whose iteration ended with no Python result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +128,13 @@ impl GroupSpec {
         let mut before = std::mem::take(steps);
         let after = before.split_off(at + 1);
         before.pop();
-        let (skip_rest_on_error, error_scope) = super::steps::python_rule(&self.group, step);
+        let (skip_rest_on_error, error_scope) = OWN_SCOPES
+            .iter()
+            .find(|(group, name, _, _)| *group == self.group && *name == step)
+            .map_or_else(
+                || super::steps::python_rule(&self.group, step),
+                |&(_, _, skip, scope)| (skip, scope),
+            );
         let mut parts = Vec::with_capacity(3);
         if !before.is_empty() {
             parts.push(SegmentSpec::Python { steps: before });
@@ -490,8 +506,35 @@ impl Registry {
         self.bind_step(step, BoundStep::Worker(native))
     }
 
-    fn bind_step(&self, step: &str, native: BoundStep) -> Result<(), BindRefused> {
+    /// Binds `native` to `step` of `group`, the row its owner declares, and adds the row when
+    /// the table lacks that group. A refused binding adds no row.
+    pub(crate) fn bind_generation(
+        &self,
+        group: GroupSpec,
+        step: &str,
+        native: Arc<dyn NativeStep>,
+    ) -> Result<(), BindRefused> {
         let mut state = self.state();
+        if !state.started
+            && group.has_native(step)
+            && !state.natives.contains_key(step)
+            && !state.groups.iter().any(|row| row.group == group.group)
+        {
+            state.statuses.push(GroupStatus::new(&group));
+            state.groups.push(group);
+        }
+        Self::bind_in(&mut state, step, BoundStep::Shared(native))
+    }
+
+    fn bind_step(&self, step: &str, native: BoundStep) -> Result<(), BindRefused> {
+        Self::bind_in(&mut self.state(), step, native)
+    }
+
+    fn bind_in(
+        state: &mut RegistryState,
+        step: &str,
+        native: BoundStep,
+    ) -> Result<(), BindRefused> {
         if state.started {
             state.refused_bindings.push(step.to_owned());
             return Err(BindRefused::Started);

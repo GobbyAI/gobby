@@ -13,12 +13,13 @@ use gobby_sessions::transcripts::raw_read::TranscriptRoots;
 use gobby_workflows::condition::helpers::paths::PathHost;
 use gobby_workflows::engine::compiled::HubRuleSource;
 use gobby_workflows::engine::driver::{
-    DeliveryOwnership, DriverError, DriverInput, DriverOutcome, PassProject, RuleDriver,
-    StopAnalysisHost,
+    BlockingBudget, DeliveryOwnership, DriverError, DriverInput, DriverOutcome, PassProject,
+    RuleDriver, StopAnalysisHost,
 };
 use gobby_workflows::engine::native_driver::{
     DriverStore, HubDriverStore, NativeRuleDriver, OwnedHubDriverStore,
 };
+use gobby_workflows::engine::pass::PassDriver;
 use gobby_workflows::event::{HookDecision, HookEventType};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -26,6 +27,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::front_door::hook_execution::UnboundCheckoutBackend;
+use crate::front_door::hook_runtime::observer_host::archive_dir;
 use crate::hook_fact_reads::HookFactReads;
 
 pub(super) struct LendingDriver {
@@ -33,6 +35,7 @@ pub(super) struct LendingDriver {
     pub pool: Arc<Pool>,
     pub hub: Uuid,
     pub paths: Option<PathHost>,
+    /// The transcript archive while the published epoch configures none.
     pub archive_dir: PathBuf,
     pub user_home: PathBuf,
     pub config: watch::Receiver<ConfigEpoch>,
@@ -86,11 +89,12 @@ impl LendingDriver {
             .iter()
             .flat_map(|host| host.transcript_roots.iter().map(PathBuf::from))
             .collect();
+        let archive = archive_dir(&self.archive_dir, &self.config.borrow());
         reads.with_stop_evidence(
             settings,
             TranscriptRoots {
                 transcript_roots: &roots,
-                archive_dir: &self.archive_dir,
+                archive_dir: &archive,
             },
         )
     }
@@ -99,7 +103,15 @@ impl LendingDriver {
 impl RuleDriver for LendingDriver {
     fn evaluate<'a>(
         &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate_within(input, None)
+    }
+
+    fn evaluate_within<'a>(
+        &'a self,
         mut input: DriverInput<'a>,
+        budget: Option<&'a BlockingBudget>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
             let event_kind = input.event.event_type;
@@ -113,28 +125,21 @@ impl RuleDriver for LendingDriver {
                 event_kind,
                 HookEventType::BeforeTool
                     | HookEventType::AfterTool
+                    | HookEventType::AfterAgent
                     | HookEventType::Stop
                     | HookEventType::SessionEnd
             ) {
-                return match host_paths {
-                    Some(paths) => {
-                        self.driver
-                            .evaluate_with_path_host(input, paths, None)
-                            .await
-                    }
-                    None => self.driver.evaluate(input).await,
-                };
+                return self
+                    .driver
+                    .evaluate_delivery(input, host_paths, None, budget)
+                    .await;
             }
             let (Some(session), PassProject::Project(project)) = (input.session_id, input.project)
             else {
-                return match host_paths {
-                    Some(paths) => {
-                        self.driver
-                            .evaluate_with_path_host(input, paths, None)
-                            .await
-                    }
-                    None => self.driver.evaluate(input).await,
-                };
+                return self
+                    .driver
+                    .evaluate_delivery(input, host_paths, None, budget)
+                    .await;
             };
             let scope = ContextScope {
                 machine: match input.checkout_origin {
@@ -146,22 +151,32 @@ impl RuleDriver for LendingDriver {
                 source: input.event.source,
             };
             let Some(row) = self.session(scope, input.deadline).await else {
-                return match host_paths {
-                    Some(paths) => {
-                        self.driver
-                            .evaluate_with_path_host(input, paths, None)
-                            .await
-                    }
-                    None => self.driver.evaluate(input).await,
-                };
+                return self
+                    .driver
+                    .evaluate_delivery(input, host_paths, None, budget)
+                    .await;
             };
             let pending = match (event_kind, direct) {
                 (HookEventType::BeforeTool, false) => Some(input.event.data.clone()),
                 (HookEventType::AfterTool, false) => {
                     self.pending.complete(scope, &input.event.data);
+                    // The gateway already completed the step for this call: the provider's
+                    // own after-tool is its duplicate (result_handling.py's consume).
+                    if self
+                        .pending
+                        .consume_direct_completion(scope, &input.event.data)
+                    {
+                        input
+                            .event
+                            .metadata
+                            .insert("_mcp_proxy_duplicate_after_tool".to_owned(), json!(true));
+                    }
                     None
                 }
-                (HookEventType::SessionEnd, false) => {
+                (
+                    HookEventType::SessionEnd | HookEventType::AfterAgent | HookEventType::Stop,
+                    false,
+                ) => {
                     self.pending.clear(scope);
                     None
                 }
@@ -216,6 +231,10 @@ impl RuleDriver for LendingDriver {
                                      + Send
                              )
                 }),
+                task_queries: input.task_queries.as_deref_mut().map(|queries| {
+                    queries
+                        as &mut (dyn gobby_workflows::condition::rule_queries::TaskQueries + Send)
+                }),
                 ownership: if event_kind == HookEventType::BeforeTool {
                     input.ownership.take().or_else(|| {
                         checkout.as_ref().map(|path| DeliveryOwnership {
@@ -228,19 +247,10 @@ impl RuleDriver for LendingDriver {
                 },
                 ..input
             };
-            let outcome = match (host_paths, stop) {
-                (Some(paths), stop) => {
-                    self.driver
-                        .evaluate_with_path_host(evaluation, paths, stop)
-                        .await
-                }
-                (None, Some(stop)) => {
-                    self.driver
-                        .evaluate_with_stop_analysis(evaluation, stop)
-                        .await
-                }
-                (None, None) => self.driver.evaluate(evaluation).await,
-            }?;
+            let outcome = self
+                .driver
+                .evaluate_delivery(evaluation, host_paths, stop, budget)
+                .await?;
             if let Some(pending) = pending
                 && outcome.response.decision == HookDecision::Allow
                 && outcome.response.modified_input.is_none()
@@ -258,5 +268,9 @@ impl RuleDriver for LendingDriver {
 
     fn outcome_snapshot(&self) -> gobby_workflows::engine::driver::OutcomeSnapshot {
         self.driver.outcome_snapshot()
+    }
+
+    fn installed_pass(&self) -> Option<Arc<PassDriver>> {
+        self.driver.installed_pass()
     }
 }

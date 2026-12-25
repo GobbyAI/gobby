@@ -929,3 +929,12 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     - The 2026-12-04 decision on a browser tied to one project stands until Josh changes it.
     - #26362 inventories existing hardcoded cross-project access limits after the port so they
       can move into agent definitions and rules.
+
+## Native hooks during a committed worker stop
+
+On 2026-12-23 at 9:50 AM Central, Josh ruled, “No, we're removing python”. The Native hooks
+family evaluates worker-form live POST `/api/hooks/execute` throughout the stopping generation's
+Open interval, including Stop grace. From that generation's close until a replacement opens,
+every such request receives HTTP 503 with body
+`{"error":"Daemon is shutting down","code":"shutdown_in_progress"}`. Ordinary Native handling
+and credential checks resume when the replacement opens.

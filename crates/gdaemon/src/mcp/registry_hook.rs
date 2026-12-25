@@ -18,6 +18,7 @@ use gobby_workflows::condition::rule_queries::QueryFuture;
 use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 
+use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::front_door::sessions;
 #[cfg(unix)]
 use crate::lifecycle::worker_ops::WorkerOps;
@@ -70,9 +71,20 @@ impl ToolRegistrations for NativeToolsSlot {
                 tools
                     .registry()
                     .tool(server, tool)
-                    .is_some_and(|registration| registration.read_only())
+                    .is_some_and(|registration| {
+                        registration.read_only() && registration.nested_callable()
+                    })
             }))
         })
+    }
+}
+
+/// The rule pass reads both classes from the slot on each pass, because serve fills it after the
+/// pass is built. Before the fill and after serve drops the tools, no tool is an operator tool:
+/// a terminal-control tool then gets no exemption from a step's MCP list, which fails closed.
+impl RegisteredTools for NativeToolsSlot {
+    fn tool_classes(&self) -> ToolClassPolicy {
+        self.tool_class_policy()
     }
 }
 
@@ -144,20 +156,25 @@ fn production_families_with_broker(
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
     }
-    // One terminal owner serves the Sessions routes, through the extensions, and the tools.
+    // One terminal owner serves the Sessions routes through the extensions.
     #[cfg(unix)]
     {
         let owner = terminal_owner(deps, broker.as_ref());
-        let terminals = gobby_sessions::ports::SessionTerminalsPort(Arc::new(owner));
-        deps.services.insert(terminals.clone());
-        tools = tools.with_terminals(terminals);
+        deps.services
+            .insert(gobby_sessions::ports::SessionTerminalsPort(Arc::new(owner)));
     }
     families.push(Box::new(tools));
+    // Serve binds the terminal tools' transcripts once its family context exists.
     #[cfg(unix)]
-    families.push(crate::terminal_tools::family(
-        Arc::clone(&deps.pool),
-        deps.worker_ops.clone(),
-    ));
+    {
+        let transcripts = crate::terminal_tools::TerminalTranscripts::default();
+        deps.services.insert(transcripts.clone());
+        families.push(crate::terminal_tools::family(
+            Arc::clone(&deps.pool),
+            deps.worker_ops.clone(),
+            transcripts,
+        ));
+    }
     families.push(gobby_voice::vocabulary_tools(
         Arc::clone(&deps.pool),
         deps.services,
@@ -200,6 +217,13 @@ fn production_families_with_broker(
     if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
         families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));
     }
+    // Dormant: the front door's Memory family binds no records until its activation.
+    families.push(Box::new(
+        super::in_process::review_learning::ReviewLearningFamily::new(&gobby_memory::MEMORY),
+    ));
+    families.push(Box::new(super::in_process::memory::MemoryToolsFamily::new(
+        &gobby_memory::MEMORY,
+    )));
     families
 }
 
@@ -241,7 +265,6 @@ pub fn production_registry(deps: &mut ServeDeps<'_>) -> Result<ToolRegistry, Reg
     ToolRegistry::new(production_families(deps))
 }
 
-#[cfg(unix)]
 pub(crate) fn registry_with_broker(
     deps: &mut ServeDeps<'_>,
     broker: crate::websocket::broker::BroadcastBroker,

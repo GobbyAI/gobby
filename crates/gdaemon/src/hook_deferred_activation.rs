@@ -3,7 +3,7 @@
 //! a production composition until the joint switch.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
@@ -26,14 +26,15 @@ use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverInput, PassProject, RuleDriver, SessionBinding,
 };
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::front_door::hook_runtime::policy::RegisteredTools;
+
 pub mod agent_instructions;
 mod body;
-pub use body::HubMaterializedActivation;
+pub use body::{CallerTerminal, HubMaterializedActivation};
 pub use gobby_ingress::pipeline::ordering::STARTUP_STAGED_EFFECTS;
 
 /// The session variable that holds a help-deferred startup (session_materialize.py:19).
@@ -49,12 +50,14 @@ const CONTEXT_MODE: &str = "_session_start_context_mode";
 /// The session-start activation body of a materialized session
 /// (`activate_materialized_session`, event_handlers/_session_start/materialize.py:178).
 pub trait MaterializedActivation: Send + Sync {
-    /// Activate `session` for `event` and return the startup context it contributes.
+    /// Activate `session` for `event` and return the startup context it contributes, within
+    /// the delivery's `deadline`.
     fn activate<'a>(
         &'a self,
         event: &'a mut HookEvent,
         session: &'a SessionRow,
         transcript_path: Option<&'a str>,
+        deadline: Instant,
     ) -> BoxFut<'a, Result<Vec<ContextPart>, HandlerError>>;
 }
 
@@ -187,6 +190,7 @@ impl MaterializedActivation for UnboundStep {
         _event: &'a mut HookEvent,
         _session: &'a SessionRow,
         _transcript_path: Option<&'a str>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<Vec<ContextPart>, HandlerError>> {
         Box::pin(async { unbound("materialized session activation") })
     }
@@ -230,6 +234,8 @@ pub struct HubDeferredMaterialization {
     pub status: StatusSink,
     pub hub_machine: Uuid,
     pub rules: Arc<dyn RuleDriver>,
+    /// The gateway's registrations, which classify tools for the startup pass.
+    pub tools: Arc<dyn RegisteredTools>,
     pub webhooks: Arc<dyn Webhooks>,
     pub help: Arc<dyn HelpRouting + Send + Sync>,
     pub body: Arc<dyn MaterializedActivation>,
@@ -274,127 +280,14 @@ impl DeferredMaterialization for HubDeferredMaterialization {
         binding: Option<&'a SessionBinding>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
-        Box::pin(async move {
-            let Some(session) = self.bound_session(event).await? else {
-                return Ok(None);
-            };
-            if event.event_type == HookEventType::BeforeAgent && self.is_help(event) {
-                // Help produces, claims and acknowledges no startup; activation waits.
-                self.mark_deferred(session.id, true).await?;
-                return Ok(None);
-            }
-            let transcript_path = self.transcript.rederive(event, &session).await?;
-            let mut context = self
-                .body
-                .activate(event, &session, transcript_path.as_deref())
-                .await?;
-            let full_context = matches!(
-                event.metadata.remove(CONTEXT_MODE),
-                Some(Value::String(mode)) if mode == "full"
-            );
-            let mut start = synthetic_session_start(event, &session);
-
-            let origin = if session.machine_id == self.hub_machine {
-                EpochScope::Local
-            } else {
-                EpochScope::Remote(session.machine_id)
-            };
-            let tool_classes = ToolClassPolicy::default();
-            let pass = self
-                .rules
-                .evaluate(DriverInput {
-                    event: &mut start,
-                    supports_model_context: false,
-                    session_id: Some(session.id),
-                    // The delivery's own proof, never one rebuilt from the row read above.
-                    session_binding: binding.cloned(),
-                    project: PassProject::Project(session.project_id),
-                    checkout_origin: origin,
-                    tool_classes: &tool_classes,
-                    deadline,
-                    admission: &mut NoAdmission,
-                    ownership: None,
-                    session_queries: None,
-                })
-                .await
-                .map_err(|error| handler(format!("{error:?}")))?;
-            let mut staged = pass.staged_effects;
-            if matches!(
-                pass.response.decision,
-                HookDecision::Block | HookDecision::Deny
-            ) {
-                carry_startup_effects(event, &staged)?;
-                return Ok(Some(pass.response));
-            }
-            match self.webhooks.blocking(&start, deadline).await {
-                Ok(None) => {}
-                outcome => {
-                    carry_startup_effects(event, &staged)?;
-                    return outcome.map_err(|error| handler(error.to_string()));
-                }
-            }
-            context.extend(pass.response.context_contributors());
-
-            if let Err(error) = self.clear_queued_context(session.id).await {
-                tracing::debug!(%error, "Skipping queued Grok context clear");
-            }
-            let id = session.id.to_string();
-            let reference = McpSessionBrief::from_row(&session, TaskRefs::default()).session_ref;
-            let parent = session.parent_session_id.map(|parent| parent.to_string());
-            let machine = session.machine_id.to_string();
-            let project = session.project_id.to_string();
-            let mut startup = compose_session_response(SessionStartResponseInput {
-                session_id: Some(&id),
-                session_ref: Some(&reference),
-                external_id: &event.session_id,
-                parent_session_id: parent.as_deref(),
-                machine_id: &machine,
-                project_id: Some(&project),
-                task_id: event.task_id.as_deref(),
-                additional_context: &context,
-                is_pre_created: false,
-                terminal_context: terminal_context(event),
-            });
-            if event.event_type != HookEventType::BeforeAgent {
-                let instructions = match self
-                    .agent_instructions
-                    .inject(event, &session, &mut startup)
-                    .await
-                {
-                    Ok(()) => agent_instructions::take_staged_effects(&mut startup),
-                    Err(HandlerError::Handler { message }) => {
-                        tracing::warn!(error = %message, "Agent instructions refused during activation");
-                        Ok(None)
-                    }
-                    Err(error) => Err(error),
-                };
-                match instructions {
-                    Ok(Some(instructions)) => staged = staged.merge(&instructions),
-                    Ok(None) => {}
-                    Err(error) => {
-                        carry_startup_effects(event, &staged)?;
-                        return Err(error);
-                    }
-                }
-            }
-            carry_startup_effects(event, &staged)?;
-            if let Err(error) = self.webhooks.dispatch(&start, &startup).await {
-                tracing::warn!(%error, "Startup webhook dispatch failed");
-            }
-            event.metadata.insert(
-                "_startup_context".to_owned(),
-                json!(startup.context_contributors()),
-            );
-            event.metadata.insert(
-                "_startup_system_message".to_owned(),
-                json!(startup.system_message),
-            );
-            if full_context {
-                self.startup_claim.commit(&session, &event.metadata).await?;
-            }
-            self.mark_deferred(session.id, false).await?;
-            Ok(None)
-        })
+        Box::pin(self.activate_on(
+            &*self.rules,
+            &*self.webhooks,
+            None,
+            event,
+            binding,
+            deadline,
+        ))
     }
 
     fn report_activation_error(&self, error: &HandlerError) {
@@ -407,6 +300,226 @@ impl DeferredMaterialization for HubDeferredMaterialization {
 }
 
 impl HubDeferredMaterialization {
+    /// Run the deferred startup on `rules` and `webhooks`: the startup pass, its blocking
+    /// webhooks and its startup dispatch (session_materialize.py:132, :147). `started` receives
+    /// the session the startup pass runs for.
+    async fn activate_on(
+        &self,
+        rules: &dyn RuleDriver,
+        webhooks: &dyn Webhooks,
+        started: Option<&OnceLock<Uuid>>,
+        event: &mut HookEvent,
+        binding: Option<&SessionBinding>,
+        deadline: Instant,
+    ) -> Result<Option<HookResponse>, HandlerError> {
+        let Some(session) = self.bound_session(event).await? else {
+            return Ok(None);
+        };
+        if event.event_type == HookEventType::BeforeAgent && self.is_help(event) {
+            // Help produces, claims and acknowledges no startup; activation waits.
+            self.mark_deferred(session.id, true).await?;
+            return Ok(None);
+        }
+        let transcript_path = self.transcript.rederive(event, &session).await?;
+        let mut context = self
+            .body
+            .activate(event, &session, transcript_path.as_deref(), deadline)
+            .await?;
+        let full_context = matches!(
+            event.metadata.remove(CONTEXT_MODE),
+            Some(Value::String(mode)) if mode == "full"
+        );
+        let mut start = synthetic_session_start(event, &session);
+
+        let origin = if session.machine_id == self.hub_machine {
+            EpochScope::Local
+        } else {
+            EpochScope::Remote(session.machine_id)
+        };
+        let tool_classes = self.tools.tool_classes();
+        if let Some(started) = started {
+            let _ = started.set(session.id);
+        }
+        let pass = rules
+            .evaluate(DriverInput {
+                event: &mut start,
+                supports_model_context: false,
+                session_id: Some(session.id),
+                // The delivery's own proof, never one rebuilt from the row read above.
+                session_binding: binding.cloned(),
+                project: PassProject::Project(session.project_id),
+                checkout_origin: origin,
+                tool_classes: &tool_classes,
+                deadline,
+                admission: &mut NoAdmission,
+                ownership: None,
+                // The door's driver lends the hub's session and task reads to this pass.
+                session_queries: None,
+                task_queries: None,
+            })
+            .await
+            .map_err(|error| handler(format!("{error:?}")))?;
+        let mut staged = pass.staged_effects;
+        if matches!(
+            pass.response.decision,
+            HookDecision::Block | HookDecision::Deny
+        ) {
+            carry_startup_effects(event, &staged)?;
+            return Ok(Some(pass.response));
+        }
+        match webhooks.blocking(&start, deadline).await {
+            Ok(None) => {}
+            outcome => {
+                carry_startup_effects(event, &staged)?;
+                return outcome.map_err(|error| handler(error.to_string()));
+            }
+        }
+        context.extend(pass.response.context_contributors());
+
+        if let Err(error) = self.clear_queued_context(session.id).await {
+            tracing::debug!(%error, "Skipping queued Grok context clear");
+        }
+        let id = session.id.to_string();
+        let reference = McpSessionBrief::from_row(&session, TaskRefs::default()).session_ref;
+        let parent = session.parent_session_id.map(|parent| parent.to_string());
+        let machine = session.machine_id.to_string();
+        let project = session.project_id.to_string();
+        let mut startup = compose_session_response(SessionStartResponseInput {
+            session_id: Some(&id),
+            session_ref: Some(&reference),
+            external_id: &event.session_id,
+            parent_session_id: parent.as_deref(),
+            machine_id: &machine,
+            project_id: Some(&project),
+            task_id: event.task_id.as_deref(),
+            additional_context: &context,
+            is_pre_created: false,
+            terminal_context: terminal_context(event),
+        });
+        if event.event_type != HookEventType::BeforeAgent {
+            let instructions = match self
+                .agent_instructions
+                .inject(event, &session, &mut startup)
+                .await
+            {
+                Ok(()) => agent_instructions::take_staged_effects(&mut startup),
+                Err(HandlerError::Handler { message }) => {
+                    tracing::warn!(error = %message, "Agent instructions refused during activation");
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            };
+            match instructions {
+                Ok(Some(instructions)) => staged = staged.merge(&instructions),
+                Ok(None) => {}
+                Err(error) => {
+                    carry_startup_effects(event, &staged)?;
+                    return Err(error);
+                }
+            }
+        }
+        carry_startup_effects(event, &staged)?;
+        if let Err(error) = webhooks.dispatch(&start, &startup).await {
+            tracing::warn!(%error, "Startup webhook dispatch failed");
+        }
+        event.metadata.insert(
+            "_startup_context".to_owned(),
+            json!(startup.context_contributors()),
+        );
+        event.metadata.insert(
+            "_startup_system_message".to_owned(),
+            json!(startup.system_message),
+        );
+        if full_context {
+            self.startup_claim.commit(&session, &event.metadata).await?;
+        }
+        self.mark_deferred(session.id, false).await?;
+        Ok(None)
+    }
+}
+
+/// The hub deferral as one delivery runs it: its startup pass runs on the delivery's rule
+/// driver and its blocking webhooks on the delivery's webhooks, so both spend the delivery's
+/// one blocking budget (session_materialize.py:132, :147).
+pub struct DeliveryDeferral<'a> {
+    hub: &'a HubDeferredMaterialization,
+    rules: &'a dyn RuleDriver,
+    webhooks: &'a dyn Webhooks,
+    admission: &'a dyn StartupAdmission,
+    started: OnceLock<Uuid>,
+}
+
+/// Which sessions the door admits for one delivery. A deferred start runs only for one of them
+/// (stricter than session_materialize.py, which starts any materialized session).
+pub trait StartupAdmission: Send + Sync {
+    fn admits(&self, session: Uuid) -> BoxFut<'_, Result<bool, HandlerError>>;
+}
+
+impl DeliveryDeferral<'_> {
+    /// The session this delivery's startup pass ran for, once it has run.
+    pub fn started(&self) -> Option<Uuid> {
+        self.started.get().copied()
+    }
+}
+
+impl DeferredMaterialization for DeliveryDeferral<'_> {
+    fn has_deferred_help_activation<'a>(&'a self, event: &'a HookEvent) -> BoxFut<'a, bool> {
+        self.hub.has_deferred_help_activation(event)
+    }
+
+    fn activate<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        binding: Option<&'a SessionBinding>,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, HandlerError>> {
+        Box::pin(async move {
+            // A session the door refuses for this delivery starts nothing and writes nothing.
+            if let Some(session) = platform_session(event)
+                && !self.admission.admits(session).await?
+            {
+                return Ok(None);
+            }
+            self.hub
+                .activate_on(
+                    self.rules,
+                    self.webhooks,
+                    Some(&self.started),
+                    event,
+                    binding,
+                    deadline,
+                )
+                .await
+        })
+    }
+
+    fn report_activation_error(&self, error: &HandlerError) {
+        self.hub.report_activation_error(error);
+    }
+
+    fn report_flush_error(&self, error: &PendingContextError) {
+        self.hub.report_flush_error(error);
+    }
+}
+
+impl HubDeferredMaterialization {
+    /// This deferral for one delivery, over that delivery's rule driver, webhooks and admitted
+    /// sessions.
+    pub fn for_delivery<'a>(
+        &'a self,
+        rules: &'a dyn RuleDriver,
+        webhooks: &'a dyn Webhooks,
+        admission: &'a dyn StartupAdmission,
+    ) -> DeliveryDeferral<'a> {
+        DeliveryDeferral {
+            hub: self,
+            rules,
+            webhooks,
+            admission,
+            started: OnceLock::new(),
+        }
+    }
+
     /// The delivery's bound session row, reread before any activation write. It answers the
     /// row only when the row sits in the delivery's admitted project on the machine the
     /// binding admitted, and the delivering CLI session is the row's own (source and a

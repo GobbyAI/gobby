@@ -345,7 +345,11 @@ fn replay_case(corpus: &Path, case: &Case, served: Served) -> Result<Option<Valu
         let answers = scripted_effects(case, &seeded);
         let script = rig(answers);
         let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
-        let registry = ToolRegistry::new(vec![family(Arc::clone(&pool), ops)])?;
+        let registry = ToolRegistry::new(vec![family(
+            Arc::clone(&pool),
+            ops,
+            crate::terminal_tools::TerminalTranscripts::default(),
+        )])?;
         let policy = Arc::new(ReplayPolicy);
         let (server, tool) = (&case.invocation.server, &case.invocation.tool);
         let table = BackendTable::new(
@@ -380,6 +384,7 @@ fn replay_case(corpus: &Path, case: &Case, served: Served) -> Result<Option<Valu
                 intent: None,
                 timeout: None,
                 body: &body,
+                caller_server: call.server.clone(),
                 call,
             })
             .await;

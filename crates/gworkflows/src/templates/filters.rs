@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 pub use gobby_core::invisible_unicode::InvisibleCounts;
 use gobby_core::invisible_unicode::strip_invisible_unicode;
@@ -22,6 +23,49 @@ pub(super) fn register_jinja_filters(env: &mut Environment<'static>) {
     env.add_filter("filesizeformat", minijinja_contrib::filters::filesizeformat);
     env.add_filter("random", minijinja_contrib::filters::random);
     env.add_filter("striptags", minijinja_contrib::filters::striptags);
+    env.add_filter(
+        "batch",
+        |state: &State, value: Value, args: Rest<Value>, kwargs: Kwargs| {
+            let (count, fill_with) = counted("batch", "linecount", &args, &kwargs)?;
+            minijinja::filters::batch(state, value, count, fill_with)
+        },
+    );
+    env.add_filter(
+        "slice",
+        |state: &State, value: Value, args: Rest<Value>, kwargs: Kwargs| {
+            let (count, fill_with) = counted("slice", "slices", &args, &kwargs)?;
+            minijinja::filters::slice(state, value, count, fill_with)
+        },
+    );
+}
+
+/// The count and `fill_with` of Jinja2 `do_batch` or `do_slice`, which Python takes by
+/// position or keyword; minijinja's filters take them by position only.
+fn counted(
+    filter: &str,
+    count: &str,
+    args: &[Value],
+    kwargs: &Kwargs,
+) -> Result<(usize, Option<Value>), Error> {
+    let mut bound = bind(filter, &[count, "fill_with"], 1, args, kwargs)?;
+    let fill_with = bound.pop().flatten();
+    let count = bound
+        .pop()
+        .flatten()
+        .map_or(Ok(0), |count| int_arg(filter, &count))?;
+    let count = usize::try_from(count)
+        .map_err(|_| invalid(format!("{filter}() needs a non-negative count")))?;
+    Ok((count, fill_with))
+}
+
+/// Pay the render's fuel for `bytes` of work or allocation before doing it, at minijinja's own
+/// rate of one fuel per 64 bytes (`UNITS_PER_FUEL` and `BYTE_COST`, minijinja 3.1.0
+/// `vm/fuel.rs:36-42`). A render with no fuel, as every runtime render is, pays nothing
+/// (`State::consume_fuel`, `vm/state.rs:473-482`), so only the bounded validation render is
+/// limited.
+pub(super) fn charge(state: &State, bytes: usize) -> Result<(), Error> {
+    let fuel = u64::try_from(bytes.div_ceil(64)).unwrap_or(u64::MAX);
+    state.consume_fuel(fuel.max(1))
 }
 
 fn int_arg(filter: &str, value: &Value) -> Result<i64, Error> {
@@ -96,36 +140,75 @@ fn truncate(value: Value, args: Rest<Value>, kwargs: Kwargs) -> Result<Value, Er
 
 /// Jinja2 `do_tojson`: `json.dumps(value, sort_keys=True, indent=indent)` passed
 /// through `htmlsafe_json_dumps`, which escapes `<`, `>`, `&` and `'`.
-fn tojson(value: Value, args: Rest<Value>, kwargs: Kwargs) -> Result<Value, Error> {
+///
+/// Every allocation is paid for before it is made ([`charge`]): the conversion per item, the
+/// serialized text at its upper bound ([`json_bound`]), and the escaped text at its exact length.
+fn tojson(state: &State, value: Value, args: Rest<Value>, kwargs: Kwargs) -> Result<Value, Error> {
     let bound = bind("tojson", &["indent"], 0, &args, &kwargs)?;
-    let json = python_json(&value)?;
-    let text = match bound[0].as_ref().filter(|indent| !indent.is_none()) {
-        None => json_text(&json, None),
-        Some(indent) => {
-            let unit = match indent.as_str() {
-                Some(unit) => unit.to_owned(),
-                None => {
-                    // Python raises MemoryError for an indent it cannot allocate; refuse
-                    // one past this bound rather than abort the process.
-                    const MAX_INDENT: usize = 1 << 20;
-                    let width = usize::try_from(int_arg("tojson", indent)?).unwrap_or(0);
-                    if width > MAX_INDENT {
-                        return Err(invalid(format!(
-                            "tojson() indent {width} exceeds {MAX_INDENT}"
-                        )));
-                    }
-                    " ".repeat(width)
+    let json = python_json(state, &value)?;
+    let unit = match bound[0].as_ref().filter(|indent| !indent.is_none()) {
+        None => None,
+        Some(indent) => Some(match indent.as_str() {
+            Some(unit) => unit.to_owned(),
+            None => {
+                // Python raises MemoryError for an indent it cannot allocate; refuse
+                // one past this bound rather than abort the process.
+                const MAX_INDENT: usize = 1 << 20;
+                let width = usize::try_from(int_arg("tojson", indent)?).unwrap_or(0);
+                if width > MAX_INDENT {
+                    return Err(invalid(format!(
+                        "tojson() indent {width} exceeds {MAX_INDENT}"
+                    )));
                 }
-            };
-            json_text(&json, Some(&unit))
-        }
+                charge(state, width)?;
+                " ".repeat(width)
+            }
+        }),
     };
-    Ok(Value::from_safe_string(
-        text.replace('<', "\\u003c")
-            .replace('>', "\\u003e")
-            .replace('&', "\\u0026")
-            .replace('\'', "\\u0027"),
-    ))
+    charge(state, json_bound(&json, unit.as_deref(), 0))?;
+    let text = json_text(&json, unit.as_deref());
+    let escaped = text.len() + 5 * text.matches(['<', '>', '&', '\'']).count();
+    charge(state, escaped)?;
+    let mut output = String::with_capacity(escaped);
+    for character in text.chars() {
+        match character {
+            '<' => output.push_str("\\u003c"),
+            '>' => output.push_str("\\u003e"),
+            '&' => output.push_str("\\u0026"),
+            '\'' => output.push_str("\\u0027"),
+            other => output.push(other),
+        }
+    }
+    Ok(Value::from_safe_string(output))
+}
+
+/// An upper bound on the bytes [`json_text`] writes for `value` at `level`, counting the
+/// indentation it builds as well as what it pushes. An ASCII-escaped string is at most six
+/// bytes per input byte (`\u00XX` for a control byte) plus its quotes, and a float's `repr`
+/// fits in 32 bytes.
+fn json_bound(value: &gobby_core::json::Json, unit: Option<&str>, level: usize) -> usize {
+    use gobby_core::json::Json as J;
+    let text = |text: &str| text.len().saturating_mul(6).saturating_add(2);
+    let indent = |depth: usize| unit.map_or(0, |unit| unit.len().saturating_mul(depth));
+    let items: Vec<(Option<&str>, &J)> = match value {
+        J::Null | J::Bool(_) => return 5,
+        J::Int(digits) => return digits.len(),
+        J::Float(_) => return 32,
+        J::Str(string) => return text(string),
+        J::Array(items) => items.iter().map(|item| (None, item)).collect(),
+        J::Object(entries) => entries
+            .iter()
+            .map(|(key, item)| (Some(key.as_str()), item))
+            .collect(),
+    };
+    let close = indent(level).saturating_mul(2).saturating_add(4);
+    items.into_iter().fold(close, |total, (key, item)| {
+        total
+            .saturating_add(4)
+            .saturating_add(indent(level + 1).saturating_mul(2))
+            .saturating_add(key.map_or(0, |key| text(key).saturating_add(2)))
+            .saturating_add(json_bound(item, unit, level + 1))
+    })
 }
 
 // Keys arrive sorted from `python_json`, so the style keeps their order.
@@ -185,8 +268,11 @@ fn json_text(value: &gobby_core::json::Json, unit: Option<&str>) -> String {
 }
 
 /// The value as Python's `json` module encodes it, with object keys sorted as
-/// `sort_keys=True` sorts the original keys.
-fn python_json(value: &Value) -> Result<gobby_core::json::Json, Error> {
+/// `sort_keys=True` sorts the original keys. Each item, key and string is paid for
+/// ([`charge`]) before it is copied, at minijinja's 32 units an item slot (`SLOT_COST`,
+/// `value/ops.rs:911`).
+fn python_json(state: &State, value: &Value) -> Result<gobby_core::json::Json, Error> {
+    const SLOT: usize = 32;
     use gobby_core::json::Json as J;
     use minijinja::value::ValueKind;
     let unserializable = || {
@@ -200,15 +286,25 @@ fn python_json(value: &Value) -> Result<gobby_core::json::Json, Error> {
         ValueKind::Bool => J::Bool(value.is_true()),
         ValueKind::Number if value.is_integer() => J::Int(value.to_string()),
         ValueKind::Number => J::Float(f64::try_from(value.clone())?),
-        ValueKind::String => J::Str(value.as_str().unwrap_or_default().to_owned()),
+        ValueKind::String => {
+            let text = value.as_str().unwrap_or_default();
+            charge(state, text.len())?;
+            J::Str(text.to_owned())
+        }
         ValueKind::Seq => J::Array(
             value
                 .try_iter()?
-                .map(|item| python_json(&item))
+                .map(|item| {
+                    charge(state, SLOT)?;
+                    python_json(state, &item)
+                })
                 .collect::<Result<_, _>>()?,
         ),
         ValueKind::Map => {
-            let mut keys: Vec<Value> = value.try_iter()?.collect();
+            let mut keys: Vec<Value> = value
+                .try_iter()?
+                .map(|key| charge(state, 2 * SLOT).map(|()| key))
+                .collect::<Result<_, _>>()?;
             let strings = keys.iter().all(|key| key.kind() == ValueKind::String);
             let numbers = keys
                 .iter()
@@ -218,11 +314,19 @@ fn python_json(value: &Value) -> Result<gobby_core::json::Json, Error> {
                     "'<' not supported between instances of mixed key types",
                 ));
             }
+            // A comparison sort makes about n log2 n comparisons, each minijinja's
+            // `COMPARE_COST` of 64 units (`vm/fuel.rs:48`).
+            let rounds = (usize::BITS - keys.len().leading_zeros()) as usize;
+            charge(state, keys.len().saturating_mul(rounds).saturating_mul(64))?;
             keys.sort();
             let mut entries = Vec::with_capacity(keys.len());
             for key in keys {
                 let name = match key.kind() {
-                    ValueKind::String => key.as_str().unwrap_or_default().to_owned(),
+                    ValueKind::String => {
+                        let text = key.as_str().unwrap_or_default();
+                        charge(state, text.len())?;
+                        text.to_owned()
+                    }
                     ValueKind::Bool => if key.is_true() { "true" } else { "false" }.to_owned(),
                     ValueKind::None => "null".to_owned(),
                     ValueKind::Number if key.is_integer() => key.to_string(),
@@ -237,7 +341,7 @@ fn python_json(value: &Value) -> Result<gobby_core::json::Json, Error> {
                         )));
                     }
                 };
-                entries.push((name, python_json(&value.get_item(&key)?)?));
+                entries.push((name, python_json(state, &value.get_item(&key)?)?));
             }
             J::Object(entries)
         }
@@ -306,14 +410,56 @@ fn string_arg(filter: &str, value: Option<Value>) -> Result<String, Error> {
     }
 }
 
-fn compile(pattern: &str) -> Result<patterns::CompiledPattern, Error> {
-    patterns::compile(pattern).map_err(|error| invalid(error.to_string()))
+/// How a regex filter gets its compiled pattern and pays for a search: the runtime renders
+/// compile each call and pay as the matcher works; the bounded validation render
+/// (`super::bounded`) compiles within a size limit, caches, and pays for both up front.
+pub(super) trait PatternSource {
+    fn compile(
+        &self,
+        state: &State,
+        pattern: &str,
+    ) -> Result<Arc<patterns::CompiledPattern>, Error>;
+    /// Paid before a search of `subject` bytes runs.
+    fn before_search(&self, state: &State, subject: usize) -> Result<(), Error>;
+}
+
+struct Unbounded;
+
+impl PatternSource for Unbounded {
+    fn compile(&self, _: &State, pattern: &str) -> Result<Arc<patterns::CompiledPattern>, Error> {
+        patterns::compile(pattern)
+            .map(Arc::new)
+            .map_err(|error| invalid(error.to_string()))
+    }
+
+    fn before_search(&self, _: &State, _: usize) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+fn regex_search(
+    state: &State,
+    value: Value,
+    args: Rest<Value>,
+    kwargs: Kwargs,
+) -> Result<Value, Error> {
+    regex_search_with(&Unbounded, state, value, args, kwargs)
+}
+
+fn regex_replace(
+    state: &State,
+    value: Value,
+    args: Rest<Value>,
+    kwargs: Kwargs,
+) -> Result<Value, Error> {
+    regex_replace_with(&Unbounded, state, value, args, kwargs)
 }
 
 /// `re.search(pattern, str(value))`, returning `group` (default 1), group 0 when
 /// that group does not exist, None for a group that did not participate, and an
 /// empty string when nothing matches.
-fn regex_search(
+pub(super) fn regex_search_with(
+    patterns: &impl PatternSource,
     state: &State,
     value: Value,
     args: Rest<Value>,
@@ -322,9 +468,11 @@ fn regex_search(
     let mut bound = bind("regex_search", &["pattern", "group"], 1, &args, &kwargs)?;
     strict_subject(state, &value)?;
     let pattern = string_arg("regex_search", bound[0].take())?;
-    let compiled = compile(&pattern)?;
+    let compiled = patterns.compile(state, &pattern)?;
     let subject = py_str(&value);
-    let Some(found) = engine::first(&compiled, &subject)? else {
+    charge(state, subject.len())?;
+    patterns.before_search(state, subject.len())?;
+    let Some(found) = engine::first(&compiled, &subject, |bytes| charge(state, bytes))? else {
         return Ok(Value::from(""));
     };
     // `match.group` takes an int (bool included) or a name; any other value raises
@@ -349,7 +497,8 @@ fn regex_search(
 }
 
 /// `re.sub(pattern, replacement, str(value))` with Python's replacement syntax.
-fn regex_replace(
+pub(super) fn regex_replace_with(
+    patterns: &impl PatternSource,
     state: &State,
     value: Value,
     args: Rest<Value>,
@@ -365,7 +514,7 @@ fn regex_replace(
     strict_subject(state, &value)?;
     let pattern = string_arg("regex_replace", bound[0].take())?;
     let replacement = string_arg("regex_replace", bound[1].take())?;
-    let compiled = compile(&pattern)?;
+    let compiled = patterns.compile(state, &pattern)?;
     let template = parse_replacement(&replacement, |name| engine::group_index(&compiled, name))?;
     let groups = engine::group_count(&compiled);
     if let Some(index) = template.iter().find_map(|piece| match piece {
@@ -375,24 +524,32 @@ fn regex_replace(
         return Err(invalid(format!("invalid group reference {index}")));
     }
     let subject = py_str(&value);
+    charge(state, subject.len())?;
+    patterns.before_search(state, subject.len())?;
     let mut output = String::with_capacity(subject.len());
+    // Every appended piece is paid for before it is copied.
+    let push = |output: &mut String, text: &str| -> Result<(), Error> {
+        charge(state, text.len())?;
+        output.push_str(text);
+        Ok(())
+    };
     let mut last = 0;
-    for found in engine::all(&compiled, &subject)? {
+    for found in engine::all(&compiled, &subject, |bytes| charge(state, bytes))? {
         let whole = found[0].clone().unwrap_or(last..last);
-        output.push_str(&subject[last..whole.start]);
+        push(&mut output, &subject[last..whole.start])?;
         for piece in &template {
             match piece {
-                Piece::Text(text) => output.push_str(text),
+                Piece::Text(text) => push(&mut output, text)?,
                 Piece::Group(index) => {
                     if let Some(Some(span)) = found.get(*index) {
-                        output.push_str(&subject[span.clone()]);
+                        push(&mut output, &subject[span.clone()])?;
                     }
                 }
             }
         }
         last = whole.end;
     }
-    output.push_str(&subject[last..]);
+    push(&mut output, &subject[last..])?;
     Ok(Value::from(output))
 }
 
@@ -669,85 +826,7 @@ fn delimit_untrusted_content(value: &Value) -> String {
     format!("<untrusted_content>\n{escaped}\n</untrusted_content>")
 }
 
-// Capture reads through RULE-N2's shared matcher. Each match is the list of group
-// spans, group 0 first; a group that did not participate is None.
-mod engine {
-    use super::{Error, Range, invalid, patterns};
-
-    type Groups = Vec<Option<Range<usize>>>;
-
-    fn runtime(error: patterns::PatternRuntimeError) -> Error {
-        invalid(error.to_string()).with_source(error)
-    }
-
-    #[test]
-    fn capture_runtime_error_retains_typed_source() {
-        let failure = patterns::PatternRuntimeError::Other;
-        let error = runtime(failure);
-        assert_eq!(
-            std::error::Error::source(&error)
-                .and_then(|source| source.downcast_ref::<patterns::PatternRuntimeError>()),
-            Some(&failure),
-        );
-    }
-
-    pub(super) fn first(
-        pattern: &patterns::CompiledPattern,
-        subject: &str,
-    ) -> Result<Option<Groups>, Error> {
-        captures_at(pattern, subject, 0)
-    }
-
-    fn captures_at(
-        pattern: &patterns::CompiledPattern,
-        subject: &str,
-        start: usize,
-    ) -> Result<Option<Groups>, Error> {
-        let found = pattern.captures_at(subject, start).map_err(runtime)?;
-        Ok(found.map(|captures| {
-            (0..=pattern.group_count())
-                .map(|index| captures.span(index))
-                .collect()
-        }))
-    }
-
-    // After an empty match the scan moves one character on. Python re.sub also
-    // tries a consuming match at the same offset, so '|a' on 'a' gives '-a-'
-    // here and '---' in Python (coordinator ruling 64616a35, RULE-N2 evidence
-    // row captures-zero-width-empty-alternative).
-    pub(super) fn all(
-        pattern: &patterns::CompiledPattern,
-        subject: &str,
-    ) -> Result<Vec<Groups>, Error> {
-        let mut found = Vec::new();
-        let mut start = 0;
-        while start <= subject.len() {
-            let Some(groups) = captures_at(pattern, subject, start)? else {
-                break;
-            };
-            let whole = groups[0].clone().unwrap_or(start..start);
-            start = if whole.is_empty() {
-                whole.end
-                    + subject[whole.end..]
-                        .chars()
-                        .next()
-                        .map_or(1, char::len_utf8)
-            } else {
-                whole.end
-            };
-            found.push(groups);
-        }
-        Ok(found)
-    }
-
-    pub(super) fn group_count(pattern: &patterns::CompiledPattern) -> usize {
-        pattern.group_count()
-    }
-
-    pub(super) fn group_index(pattern: &patterns::CompiledPattern, name: &str) -> Option<usize> {
-        pattern.group_index(name)
-    }
-}
+mod engine;
 
 #[cfg(test)]
 mod tests {

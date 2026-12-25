@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::{
-    FullDaemon, SeedContext, checkout_python, test_hub_url_or_skip,
+    FullDaemon, SeedContext, checkout_python, pid_alive, test_hub_url_or_skip,
 };
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
@@ -34,12 +34,27 @@ const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const BOOTSTRAP: &str = "tests/e2e/recovery_park_bootstrap.py";
 const SEED_SCRIPT: &str = "tests/e2e/recovery_seed.py";
+/// `gobby` with the restart preflight's Docker health check answered healthy: the isolated hub
+/// has no managed services, and GOBBY_TEST_PROTECT refuses a real Docker call.
+const ISOLATED_CLI: &str = "\
+import sys
+from unittest.mock import patch
+
+from gobby.cli import cli
+
+with patch('gobby.cli.service_preflight.managed_services_refusal', return_value=None):
+    cli(sys.argv[1:], prog_name='gobby')
+";
 /// The files the park bootstrap and the seed write in the daemon's home.
 const BOOTED: &str = "recovery-booted";
 const BOOTS: &str = "recovery-boots.jsonl";
 const PARK: &str = "recovery-park.json";
 const PARKED: &str = "recovery-parked";
 const RELEASE: &str = "recovery-release";
+const REPLACEMENT_ARM: &str = "recovery-arm-replacement";
+const REPLACEMENT_PARKED: &str = "recovery-replacement-parked";
+const REPLACEMENT_RELEASE: &str = "recovery-release-replacement";
+const REQUESTS: &str = "recovery-requests.jsonl";
 const DRAIN_LOG: &str = "recovery-drain.jsonl";
 const FRAMES: &str = "recovery-frames.jsonl";
 const HOOKS: &str = "recovery-hooks.jsonl";
@@ -219,6 +234,13 @@ impl Drop for NativeBin {
 /// Seeds `case`, then starts the daemon with the park bootstrap. The start returns when
 /// the first worker booted, which is before its handshake.
 fn start(case: &Value) -> Result<Drain, String> {
+    start_seeded(case, |_, _| Ok(()))
+}
+
+fn start_seeded(
+    case: &Value,
+    seed: impl FnOnce(&SeedContext<'_>, &Value) -> Result<(), String> + 'static,
+) -> Result<Drain, String> {
     let seeded = Arc::new(Mutex::new(Seeded::default()));
     let slot = Arc::clone(&seeded);
     let written = case.clone();
@@ -234,6 +256,7 @@ fn start(case: &Value) -> Result<Drain, String> {
             std::fs::write(context.home.join(CASE_FILE), written.to_string())
                 .map_err(|error| format!("write the case: {error}"))?;
             let output = run_seed("seed", context.database_url, context.home)?;
+            seed(context, &output)?;
             let mut seeded = slot.lock().map_err(|_| "the seed slot is poisoned")?;
             seeded.database_url = context.database_url.to_owned();
             seeded.session_ids = output["session_ids"].clone();
@@ -424,6 +447,60 @@ impl Drain {
         self.health()?["gdaemon"]["admission"]["generation"].as_u64()
     }
 
+    fn arm_replacement(&self) -> Result<(u32, u64), String> {
+        let worker = self
+            .daemon
+            .current_worker_pid()
+            .ok_or("missing first worker")?;
+        let generation = self.generation().ok_or("missing first generation")?;
+        if self.admission().as_deref() != Some("open") {
+            return Err("replacement park requires the first generation to be Open".to_owned());
+        }
+        std::fs::write(self.home.join(REPLACEMENT_ARM), "")
+            .map_err(|error| format!("arm the replacement start_op park: {error}"))?;
+        Ok((worker, generation))
+    }
+
+    fn wait_replacement(&self, retired: u32, generation: u64) -> Result<u32, String> {
+        if !wait_until(Duration::from_secs(120), || {
+            self.home.join(REPLACEMENT_PARKED).exists()
+        }) {
+            return Err("the replacement start_op did not park within 120 seconds".to_owned());
+        }
+        let replacement = self.daemon.current_worker_pid();
+        let state = self.admission();
+        let replacement_generation = self.generation();
+        match (replacement, replacement_generation) {
+            (Some(pid), Some(next))
+                if pid != retired
+                    && !pid_alive(retired)
+                    && next > generation
+                    && state.as_deref() == Some("pending") =>
+            {
+                Ok(pid)
+            }
+            _ => Err(format!(
+                "replacement start_op must hold a new Pending generation after worker exit: \
+                 old pid={retired}, old generation={generation}, new pid={replacement:?}, \
+                 new generation={replacement_generation:?}, state={state:?}"
+            )),
+        }
+    }
+
+    fn release_replacement(&self) -> Result<(), String> {
+        std::fs::write(self.home.join(REPLACEMENT_RELEASE), "")
+            .map_err(|error| format!("release the replacement start_op park: {error}"))
+    }
+
+    fn worker_posts(&self, worker: u32, path: &str) -> usize {
+        json_lines(&self.home, REQUESTS)
+            .into_iter()
+            .filter(|row| {
+                row["pid"] == json!(worker) && row["method"] == "POST" && row["path"] == path
+            })
+            .count()
+    }
+
     /// The boot, drain and frame records, for a failure message.
     fn notes(&self) -> String {
         format!(
@@ -453,7 +530,7 @@ impl Drain {
 fn gobby_cli(home: &Path, bin_dir: &Path, args: &[&str]) -> Result<Output, String> {
     let repo = Path::new(REPO_ROOT);
     Command::new(checkout_python(repo))
-        .args(["-m", "gobby.cli"])
+        .args(["-c", ISOLATED_CLI])
         .args(args)
         .current_dir(repo)
         .env_clear()

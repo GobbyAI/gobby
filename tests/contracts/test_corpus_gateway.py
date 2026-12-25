@@ -63,8 +63,6 @@ LOST_PAIRS = {
     "after_pass": "An after pass that raises, through a live request",
 }
 # The pilot's own Python code, which must not hold the CLI-internal group literal.
-PILOT_CODE = ("pilot_*.py", "recorder_v3*.py", "test_pilot_*.py", "test_corpus_*.py")
-RUST_REPLAY = pilot_family.REPO_ROOT / "crates" / "gdaemon" / "tests" / "http_replay"
 
 
 def _cases() -> list[dict[str, Any]]:
@@ -437,21 +435,18 @@ def test_gateway_cases_pass_send_policy() -> None:
     assert not refused, f"gateway cases the send policy refuses: {refused}"
 
 
-def test_group_literal_only_in_manifest() -> None:
+def test_only_the_schema_gate_declares_the_cli_internal_condition() -> None:
     entry = pilot_family.startup(FAMILY)
-    grouped = [
-        str(rule["definition"]["group"])
+    gate = _gateway_rule(entry, "synthetic-gw-schema-gate")
+    assert gate is not None and "group" not in gate
+    assert gate["when"].startswith("event.metadata.get('_cli_internal_request') is not True and ")
+    guarded = {
+        rule["name"]
         for rule in pilot_family.definitions(entry, "rules")
-        if isinstance(rule.get("definition"), Mapping) and rule["definition"].get("group")
-    ]
-    assert len(grouped) == 1, f"{len(grouped)} gateway rules carry the CLI-internal group"
-    literal = grouped[0]
-    files = [p for p in pilot_family.family_files(_cases(), (FAMILY,)) if p.name != "manifest.json"]
-    files.extend(p for pattern in PILOT_CODE for p in pilot_family.CONTRACTS_DIR.glob(pattern))
-    files.extend((pilot_family.CONTRACTS_DIR / FAMILY).rglob("*.py"))
-    files.extend(RUST_REPLAY.rglob("*.rs"))
-    holding = sorted({p.name for p in files if literal in p.read_text(errors="replace")})
-    assert not holding, f"files other than the manifest that hold the group literal: {holding}"
+        if isinstance(rule.get("definition"), Mapping)
+        and "_cli_internal_request" in rule["definition"].get("when", "")
+    }
+    assert guarded == {"synthetic-gw-schema-gate"}
 
 
 def test_gateway_cases_pinned() -> None:

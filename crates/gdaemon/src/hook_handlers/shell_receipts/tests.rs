@@ -368,8 +368,21 @@ async fn registered_receipts_persist_and_overlap_only_on_the_bound_machine() -> 
         .register(root, "caller", &before, binding, 650.0)
         .await?;
     let caller_vars = variables(&pool, OWNER).await?;
+    // Each registration carries its own token: the one a settlement reads back. The rest of the
+    // receipt is exact.
+    let admitted = Store::current_registration(&caller.read().await?, "caller")
+        .ok_or_else(|| anyhow::anyhow!("a settlement reads no registration token"))?;
+    anyhow::ensure!(
+        Uuid::parse_str(&admitted).is_ok(),
+        "the registration token is no UUID: {admitted}"
+    );
+    let mut receipt = caller_vars["worktree_shell_calls"]["caller"].clone();
+    let registration = receipt
+        .as_object_mut()
+        .and_then(|receipt| receipt.remove("registration"));
+    assert_eq!(registration, Some(json!(admitted)));
     assert_eq!(
-        caller_vars["worktree_shell_calls"]["caller"],
+        receipt,
         json!({"root": root, "started_at": 650.0, "attributable": true, "overlapped": true,
             "dirty": {"a.txt": "digest"}, "task_started_at": 30.0}),
         "the admitted worktree receipt must exist and hold the recorded overlap"
@@ -596,6 +609,71 @@ async fn checkout_removed_after_admission_cannot_receive_a_receipt() -> anyhow::
 
     caller.defer("prior", None, None).await?;
     assert_eq!(variables(&pool, OWNER).await?, initial);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_active_clone_of_this_project_and_machine_receives_a_receipt() -> anyhow::Result<()>
+{
+    let (_database, pool) = ledger_fixture().await?;
+    let other_project = Uuid::from_u128(402);
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'shell-other')",
+            &[&other_project],
+        )
+        .await?;
+    for (root, machine, project, status) in [
+        ("/fixture/active", MACHINE, PROJECT, "active"),
+        ("/fixture/syncing", MACHINE, PROJECT, "syncing"),
+        ("/fixture/project", MACHINE, other_project, "active"),
+        ("/fixture/machine", REMOTE, PROJECT, "active"),
+    ] {
+        client
+            .execute(
+                "INSERT INTO clones (id, project_id, machine_id, clone_path, status)
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[&Uuid::new_v4(), &project, &machine, &root, &status],
+            )
+            .await?;
+    }
+    drop(client);
+    let caller = Store {
+        pool: &pool,
+        session: OWNER,
+        scope: HookMutationScope {
+            machine_id: MACHINE,
+            project_id: PROJECT,
+        },
+    };
+    let binding = Binding {
+        started_at: 60.0,
+        attributable: true,
+    };
+    let mut registered = Vec::new();
+    for root in [
+        "/fixture/active",
+        "/fixture/syncing",
+        "/fixture/project",
+        "/fixture/machine",
+    ] {
+        if caller.registered(root).await? {
+            registered.push(root);
+        }
+        // The write checks the registration again, so it decides on its own.
+        caller
+            .register(root, root, &Digests::new(), binding, 61.0)
+            .await?;
+    }
+    assert_eq!(registered, ["/fixture/active"]);
+    let stored = variables(&pool, OWNER).await?;
+    let receipts: Vec<_> = stored["worktree_shell_calls"]
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("no receipt was stored"))?
+        .keys()
+        .collect();
+    assert_eq!(receipts, ["/fixture/active"]);
     Ok(())
 }
 

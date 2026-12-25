@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::family::SESSIONS;
 use crate::model::SessionRow;
 use crate::refs::python_uuid;
 use crate::transcript_restore::{RestoreError, RestoreOutcome, StdPublishOps, Target};
@@ -31,7 +32,7 @@ use crate::transcripts::raw_read::{
     ConfinedPrimary, TranscriptFile, TranscriptReference, TranscriptReferenceError,
     TranscriptRoots, archive_file_name, archive_lines, open_regular_io, regular_file_metadata,
 };
-use crate::transcripts::reader::{TranscriptCounts, cli_format, live_counts};
+use crate::transcripts::reader::{TranscriptCounts, cli_format, index_activity, live_counts};
 use crate::transcripts::render::RenderedMessage;
 use crate::transcripts::source::resolve_effective_source;
 use crate::transcripts::window::{WindowOrder, WindowRequest, render_indexed_window};
@@ -46,6 +47,42 @@ pub(crate) const MISSING_TRANSCRIPT_PATH: &str = "missing_transcript";
 const SOURCE_SAMPLE_LINES: usize = 64;
 /// Python's `find_transcript_on_disk` default window.
 const RECOVERY_MAX_AGE_DAYS: u32 = 90;
+
+/// The transcripts this hub may open: the folders each source keeps them in, for rows of the
+/// machine `hub`.
+#[derive(Clone, Debug)]
+pub struct HubTranscripts {
+    pub hub: Uuid,
+    pub folders: TranscriptFolders,
+}
+
+/// Reads the hub's transcripts as configured now.
+pub type HubTranscriptsSource = Arc<dyn Fn() -> Option<HubTranscripts> + Send + Sync>;
+
+impl HubTranscripts {
+    /// The bound Sessions family's, `None` until the daemon inserts its transcript host.
+    pub fn bound() -> Option<Self> {
+        let services = SESSIONS.services()?;
+        services
+            .transcripts()?
+            .hub_transcripts(Some(&services.config_epoch()))
+    }
+
+    /// Opens `path`, a transcript of `source` stored by a row of `machine`. Another machine's
+    /// row is refused before any file call; otherwise the path must open inside that source's
+    /// own folder.
+    pub fn open(
+        &self,
+        machine: Uuid,
+        source: &str,
+        path: &Path,
+    ) -> Result<fs::File, TranscriptReferenceError> {
+        if machine != self.hub {
+            return Err(TranscriptReferenceError::ForeignMachine);
+        }
+        self.folders.open(source, path)
+    }
+}
 
 /// The one transcript service the HTTP routes and the MCP tools share: the serve pool, the
 /// daemon home, whose `machine_id` file is the verified local identity, the user's home,
@@ -83,7 +120,7 @@ impl TranscriptHost {
         &self.permits
     }
 
-    pub(crate) fn archive_root(&self, config: Option<&ConfigEpoch>) -> PathBuf {
+    pub fn archive_root(&self, config: Option<&ConfigEpoch>) -> PathBuf {
         archive_root(&self.home, config)
     }
 
@@ -91,6 +128,22 @@ impl TranscriptHost {
         self.user_home
             .as_deref()
             .map(|home| TranscriptFolders::new(home, config))
+    }
+
+    /// This hub's machine and folders, `None` without a verified identity or a user home.
+    pub fn hub_transcripts(&self, config: Option<&ConfigEpoch>) -> Option<HubTranscripts> {
+        Some(HubTranscripts {
+            hub: self.machine()?,
+            folders: self.folders(config)?,
+        })
+    }
+
+    /// The verified local machine; a missing, unreadable or nil identity is none.
+    pub(crate) fn machine(&self) -> Option<Uuid> {
+        read_machine_id_from_home(&self.home)
+            .ok()
+            .and_then(|machine| python_uuid(machine.trim()))
+            .filter(|machine| !machine.is_nil())
     }
 
     /// The folders a live transcript may be read from.
@@ -113,11 +166,8 @@ impl TranscriptHost {
         row: SessionRow,
         config: Option<&ConfigEpoch>,
     ) -> Result<Owned, NotOwned> {
-        let local = read_machine_id_from_home(&self.home)
-            .ok()
-            .and_then(|machine| python_uuid(machine.trim()));
-        match local {
-            Some(machine) if !machine.is_nil() && machine == row.machine_id => Ok(Owned {
+        match self.machine() {
+            Some(machine) if machine == row.machine_id => Ok(Owned {
                 archive_root: archive_root(&self.home, config),
                 folders: self.folders(config),
                 row,
@@ -188,7 +238,18 @@ impl Owned {
         destination: PathBuf,
     ) -> Result<RestoreOutcome, RestoreError> {
         let roots = self.roots();
-        self.restore(host, destination, Some(roots)).await
+        self.restore(host, destination, Some(roots), true).await
+    }
+
+    /// As [`Self::restore_recorded`], for an archive a batch listed: the archive root is never
+    /// created, so a root removed after the listing stays removed and its archive is missing.
+    pub(crate) async fn restore_listed(
+        self,
+        host: &TranscriptHost,
+        destination: PathBuf,
+    ) -> Result<RestoreOutcome, RestoreError> {
+        let roots = self.roots();
+        self.restore(host, destination, Some(roots), false).await
     }
 
     /// Restore the archive to `destination`, a path an operator chose.
@@ -197,7 +258,7 @@ impl Owned {
         host: &TranscriptHost,
         destination: PathBuf,
     ) -> Result<RestoreOutcome, RestoreError> {
-        self.restore(host, destination, None).await
+        self.restore(host, destination, None, true).await
     }
 
     /// The destination is refused before anything is created.
@@ -206,11 +267,14 @@ impl Owned {
         host: &TranscriptHost,
         destination: PathBuf,
         roots: Option<Vec<PathBuf>>,
+        create_root: bool,
     ) -> Result<RestoreOutcome, RestoreError> {
         let archive = self.archive_file();
         host.blocking(move || {
             let target = Target::locate(&destination, roots.as_deref())?;
-            self.create_root().map_err(RestoreError::Io)?;
+            if create_root {
+                self.create_root().map_err(RestoreError::Io)?;
+            }
             let archive = archive.ok_or(RestoreError::ArchiveMissing)?;
             target.restore(&archive, &StdPublishOps)
         })
@@ -221,7 +285,12 @@ impl Owned {
 
 /// The configured archive directory, or `<home>/session_transcripts` when it is unset.
 pub(crate) fn archive_root(home: &Path, config: Option<&ConfigEpoch>) -> PathBuf {
-    configured_folder(config, ARCHIVE_DIR_KEY).unwrap_or_else(|| home.join("session_transcripts"))
+    configured_archive_dir(config).unwrap_or_else(|| home.join("session_transcripts"))
+}
+
+/// The archive directory `config` sets, if it sets one.
+pub fn configured_archive_dir(config: Option<&ConfigEpoch>) -> Option<PathBuf> {
+    configured_folder(config, ARCHIVE_DIR_KEY)
 }
 
 /// The folder the setting `key` names. A null or empty value names none.
@@ -404,6 +473,62 @@ pub enum TranscriptReaderError {
     ForeignMachine,
     #[error("session not found")]
     SessionNotFound,
+}
+
+/// Python's `get_activity_counts`: the session's tool calls, then its turns, from the live
+/// transcript, else the archive. `None` when there is no session or no transcript to count.
+pub async fn activity_counts(
+    host: &TranscriptHost,
+    config: Option<&ConfigEpoch>,
+    session_id: Uuid,
+) -> Result<Option<[i64; 2]>, TranscriptReaderError> {
+    let Some(row) = literal_row(host.pool(), session_id)
+        .await
+        .map_err(|_| TranscriptReaderError::Unavailable)?
+    else {
+        return Ok(None);
+    };
+    let owned = host
+        .owned(row, config)
+        .map_err(|NotOwned| TranscriptReaderError::ForeignMachine)?;
+    host.blocking(move || count_activity(&owned))
+        .await
+        .and_then(|counts| counts)
+        .map_err(|_| TranscriptReaderError::Unavailable)
+}
+
+fn count_activity(owned: &Owned) -> io::Result<Option<[i64; 2]>> {
+    let count = |file: TranscriptFile<'_>| -> io::Result<Option<[i64; 2]>> {
+        let format = cli_format(&effective_source(file, &owned.row.source)?);
+        let session = owned.row.id.to_string();
+        let index = build_index_with_clock(file, format, &session, chrono::Utc::now)?;
+        let counts = index_activity(&index);
+        Ok(Some(
+            [counts.tool_call_count, counts.turn_count]
+                .map(|count| i64::try_from(count).unwrap_or(i64::MAX)),
+        ))
+    };
+    if let Some(live) = live_transcript(owned) {
+        return count(live.file());
+    }
+    let archive = owned
+        .archive_file()
+        .filter(|path| regular_file_metadata(path).is_some());
+    let Some(archive) = archive else {
+        return Ok(None);
+    };
+    match count(TranscriptFile::from(archive.as_path())) {
+        // Python reads an archive it cannot decompress as no transcript.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(None)
+        }
+        counts => counts,
+    }
 }
 
 /// Python's `get_rendered_messages`: a head window of at most 200 rendered groups from the

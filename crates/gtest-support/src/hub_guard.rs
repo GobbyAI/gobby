@@ -16,15 +16,17 @@ use serde_json::{Map, Value};
 use tokio_postgres::Config;
 use tokio_postgres::config::Host;
 
-/// The six isolated test hubs' ports. Only the test-hub mode checks them.
-pub const TEST_HUB_PORTS: [u16; 6] = [60892, 60893, 60894, 60895, 60896, 60897];
+/// The nine isolated test hubs' ports. Only the test-hub mode checks them.
+pub const TEST_HUB_PORTS: [u16; 9] = [
+    60892, 60893, 60894, 60895, 60896, 60897, 60898, 60899, 60900,
+];
 pub const TEST_HUB_USER: &str = "gobby_test";
 pub const TEST_HUB_DBNAME: &str = "gobby_test";
 /// Copy of `gobby.cli.hub_backup.rehearsal._SHARED_PORTS`; a test compares it with the vector file.
 pub const SHARED_PORTS: &[u16] = &[
     5432, 6333, 6334, 6379, 16379, 60887, 60888, 60889, 60890, 60891, 60892, 60893, 60894, 60895,
-    60896, 60897, 60987, 60988, 60990, 60991, 60992, 60993, 60994, 60995, 60996, 60997, 60998,
-    60999,
+    60896, 60897, 60898, 60899, 60900, 60987, 60988, 60990, 60991, 60992, 60993, 60994, 60995,
+    60996, 60997, 60998, 60999,
 ];
 pub const HARNESS_DATABASE_PREFIX: &str = "gobby_harness_";
 pub const FIXTURE_DATABASE_PREFIX: &str = "gobby_test_";
@@ -402,7 +404,7 @@ fn check_test_hub_identity(config: &Config, dbname: &str) -> Result<(), HubGuard
     {
         return Err(refuse(
             "R3",
-            "DATABASE_URL must use a port from 60892 to 60897",
+            "DATABASE_URL must use a port from 60892 to 60900",
         ));
     }
     if config.get_user() != Some(TEST_HUB_USER) {

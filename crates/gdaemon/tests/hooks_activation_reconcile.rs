@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
 use gobby_agents::activation::ActivationError;
@@ -20,6 +20,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::hook_runtime::policy::SessionActivation;
 use gobby_daemon::hook_activation_reconcile::{
     ActivationReconcile, AgentRunLookup, AgentRunRecovery, DefaultAgentActivation, LookupFailure,
@@ -49,6 +50,8 @@ const ABSENT: &str = "00000000-0000-4000-8000-00000000a3ff";
 const RUN: &str = "00000000-0000-4000-8000-00000000a401";
 
 const APPLICATION: &str = "gobby-gdaemon-activation-reconcile-test";
+/// The deployment whose write fence arms the fixture pool: the reconcile writes are fenced.
+const DEPLOYMENT: &str = "activation-reconcile-deployment";
 
 const MARKER_COMPLETED: &str = "_session_activation_completed";
 const MARKER_VERSION: &str = "_session_activation_contract_version";
@@ -72,6 +75,11 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
+/// A reconcile deadline no fixture here reaches: these rows drive the body, not its budget.
+fn ample() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
 /// An isolated run database with the machines, the project and the synthetic rules. Fields
 /// drop in order, so the pool closes before the run database is torn down.
 struct Hub {
@@ -85,14 +93,17 @@ fn hub() -> Result<Option<Hub>> {
         return Ok(None);
     };
     let mut client = connect_readwrite_without_grant(run.url())?;
-    let pool = Arc::new(Pool::build(
-        run.url(),
-        PoolSettings {
-            max_size: 2,
-            application_name: APPLICATION.into(),
-            acquire_timeout: Duration::from_secs(5),
-        },
-    )?);
+    let pool = Arc::new(
+        Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: APPLICATION.into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?
+        .with_fence(WriteFence::new(DEPLOYMENT, 1)),
+    );
     let rules: i64 = client
         .query_one("SELECT count(*) FROM rule_definitions", &[])?
         .get(0);
@@ -110,7 +121,9 @@ fn hub() -> Result<Option<Hub>> {
              ('{HUB}', 'synthetic-hub', '{USER}'), \
              ('{NODE}', 'synthetic-node', '{USER}'), \
              ('{FOREIGN}', 'synthetic-foreign', '{USER}'); \
-         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'activation-reconcile-synthetic');"
+         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'activation-reconcile-synthetic'); \
+         INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) \
+             VALUES ('{DEPLOYMENT}', 1, 'synthetic');"
     ))?;
     for (name, tags, enabled, body) in [
         (
@@ -376,6 +389,7 @@ impl SessionActivation for Recorder {
         _session_id: Uuid,
         _project: Option<Uuid>,
         _hook_scope: Option<EpochScope>,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<(), DriverError>> {
         Box::pin(async move {
             self.record("first".into());
@@ -429,6 +443,7 @@ impl DefaultAgentActivation for Recorder {
     fn activate(
         &self,
         start: VerifiedSessionStart,
+        _deadline: tokio::time::Instant,
     ) -> BoxFut<'_, Result<SessionStartActivation, ActivationError>> {
         Box::pin(async move {
             let during = self.during_activation.get(&start.session_id).copied();
@@ -487,6 +502,7 @@ fn body_in(
             uuid(session),
             Some(uuid(project)),
             scope,
+            ample(),
         ))
         .map_err(|error| anyhow!("the reconcile body failed: {error:?}"))
 }
@@ -1072,12 +1088,14 @@ fn a_hook_without_machine_scope_or_project_is_refused_before_any_seam_or_write()
         uuid(SESSION),
         Some(uuid(PROJECT)),
         None,
+        ample(),
     ));
     let projectless = runtime().block_on(reconcile.reconcile_body(
         &start,
         uuid(SESSION),
         None,
         Some(EpochScope::Local),
+        ample(),
     ));
 
     assert_eq!(unscoped, Ok(refusal(ReconcileReason::ScopeUnavailable)));
@@ -1302,6 +1320,7 @@ fn the_composite_runs_the_transcript_activation_first_then_the_body_even_after_i
         uuid(SESSION),
         Some(uuid(PROJECT)),
         Some(EpochScope::Local),
+        ample(),
     ));
 
     assert_eq!(answer, Err(DriverError::SeamUnavailable));
@@ -1340,6 +1359,7 @@ fn the_final_write_waits_for_the_session_step_lock() -> Result<()> {
             uuid(SESSION),
             Some(uuid(PROJECT)),
             Some(EpochScope::Local),
+            ample(),
         ));
         let held = pending.as_mut();
         let waited = hub

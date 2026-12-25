@@ -5,29 +5,50 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use gobby_agents::{
-    host::AttentionHost,
-    messaging::wake::{LiveWake, LiveWakeDispatcher, WebChatWake},
+    messaging::mailbox::provider_resume::ProviderErrorResume,
     turn::{
         QueuedPromptObservation, TurnEvidence,
         end_turn::end_turn,
         provider_failure::{self, ProviderFailure},
     },
 };
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{
+    comms_mirror_read::{CommsMirrorRead, Unbound},
+    postgres_pool::Pool,
+    route_family::BoxFut,
+    voice::{AttachedVoice, VoiceError},
+};
 use gobby_ingress::handlers::responses::apply_debug_echo;
 use gobby_sessions::{hook_rows::HookMutationScope, mutate::StatusSink, processor::Processor};
 use gobby_workflows::event::{
     HookEvent, HookEventType, HookResponse, TurnDisposition, WaitResolution,
 };
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::provider_recovery::{
-    RecoveryJobs, WakeBinding, still_admitted, wake_after_binding_check,
-};
+use super::provider_recovery::{RecoveryJobs, WakeBinding, recovery_admitted, still_admitted};
 use crate::hook_handlers::stop::{
-    EndTurn, FailureState, FailureTransition, MirrorTargets, RecoveryAttempt, StopPorts,
-    WakeOutcome, resume_provider_failure,
+    EndTurn, FailureState, FailureTransition, RecoveryAttempt, StopPorts, WakeOutcome,
+    resume_provider_failure,
 };
+use crate::hook_mirror_targets::resolve_mirror_targets;
+
+struct NoAttachedVoice;
+
+impl AttachedVoice for NoAttachedVoice {
+    fn is_voice_mode(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    fn feed_attached_session<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _message: &'a Map<String, Value>,
+        _complete: bool,
+    ) -> BoxFut<'a, Result<(), VoiceError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 pub trait StopTerminal: Send + Sync {
     fn queued_prompt<'a>(
@@ -52,14 +73,17 @@ pub trait StopTerminal: Send + Sync {
     fn hold_composer<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
 }
 
+/// Queues an admitted provider-error resume for its own seat, then wakes the seat.
+pub trait ProviderResumeWake: Send + Sync {
+    fn resume<'a>(&'a self, resume: ProviderErrorResume<'a>) -> BoxFut<'a, WakeOutcome>;
+}
+
 pub struct StopRuntime {
     pub pool: Arc<Pool>,
     pub status: StatusSink,
     pub processor: Arc<Processor>,
     pub terminal: Arc<dyn StopTerminal>,
-    pub wake_dispatcher: Arc<LiveWakeDispatcher>,
-    pub attention: Arc<dyn AttentionHost>,
-    pub web_chat: Arc<dyn WebChatWake>,
+    pub resume_wake: Arc<dyn ProviderResumeWake>,
 }
 
 #[derive(Clone)]
@@ -75,7 +99,7 @@ pub struct NativeStop {
     pub runtime: Arc<StopRuntime>,
     pub binding: Option<StopBinding>,
     pub jobs: Weak<RecoveryJobs>,
-    pub mirror_targets: MirrorTargets,
+    pub comms_mirror_read: Option<Arc<dyn CommsMirrorRead>>,
     pub suppress_status: bool,
     pub debug_echo: bool,
     pub now: DateTime<Utc>,
@@ -108,14 +132,6 @@ impl StopPorts for NativeStop {
         self.suppress_status
     }
 
-    fn mirror_targets(&self, session: Uuid) -> MirrorTargets {
-        if self.admitted_session() == Some(session) {
-            self.mirror_targets
-        } else {
-            MirrorTargets::default()
-        }
-    }
-
     fn apply_stop_debug_echo(&self, response: &mut HookResponse) {
         apply_debug_echo(HookEventType::Stop, self.debug_echo, response);
     }
@@ -139,6 +155,15 @@ impl StopPorts for NativeStop {
                 let Some(binding) = ports.binding(session) else {
                     return;
                 };
+                if !matches!(still_admitted(&ports.runtime.pool, binding).await, Ok(true)) {
+                    return;
+                }
+                let comms = ports.comms_mirror_read.as_deref().unwrap_or(&Unbound);
+                let targets = resolve_mirror_targets(comms, &NoAttachedVoice, binding.session).await;
+                if !(targets.telegram || targets.voice) {
+                    return;
+                }
+                // The listener read can yield while the captured session binding changes.
                 if !matches!(still_admitted(&ports.runtime.pool, binding).await, Ok(true)) {
                     return;
                 }
@@ -345,29 +370,24 @@ impl StopPorts for NativeStop {
     fn wake_provider_recovery<'a>(
         &'a self,
         attempt: RecoveryAttempt,
-        _error_type: &'a str,
+        error_type: &'a str,
         prompt: &'a str,
     ) -> BoxFut<'a, anyhow::Result<WakeOutcome>> {
         Box::pin(async move {
             let Some(binding) = self.binding(attempt.session) else {
                 return Ok(WakeOutcome::ScopeChanged);
             };
-            let wake = wake_after_binding_check(
-                &self.runtime.pool,
-                binding,
-                self.runtime.wake_dispatcher.as_ref(),
-                self.runtime.attention.as_ref(),
-                self.runtime.web_chat.as_ref(),
+            if !recovery_admitted(&self.runtime.pool, binding, attempt).await? {
+                return Ok(WakeOutcome::ScopeChanged);
+            }
+            let resume = ProviderErrorResume {
+                session_id: attempt.session,
+                generation: attempt.generation,
+                attempts: attempt.attempts,
+                error_type,
                 prompt,
-                attempt,
-            )
-            .await?;
-            Ok(match wake {
-                None => WakeOutcome::ScopeChanged,
-                Some(LiveWake::Delivered(_)) => WakeOutcome::Delivered,
-                Some(LiveWake::Deferred(_, "session_active")) => WakeOutcome::SessionActive,
-                Some(_) => WakeOutcome::Failed,
-            })
+            };
+            Ok(self.runtime.resume_wake.resume(resume).await)
         })
     }
 

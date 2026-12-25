@@ -2,12 +2,10 @@
 //! caller's deadline, with session variables loaded and merged through a store.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use gobby_core::git_child::GitExit;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -16,28 +14,28 @@ use uuid::Uuid;
 use super::PassError;
 use super::compiled::{CompiledRuleSource, CompiledRules, rule_functions};
 use super::driver::{
-    AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, PassProject,
-    RuleDriver, SessionBinding, StopAnalysisHost,
+    AdmissionRelease, BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot,
+    PassProject, RuleDriver, SessionBinding, StopAnalysisHost,
 };
 use super::eval_context::{ProjectRecord, ReleaseBounds, RuleConfig};
+use super::external_commands::RunCommandScope;
 use super::lifecycle::tool_identity;
 use super::mcp_injection_cache::InlineMcp;
 pub use super::pass::PassMode;
 use super::pass::{
-    BlockGate, CheckoutHelpers, GATE_HEADER, HelperContext, HelperHost, LoopScope, Outcome,
-    PassDriver, PassInput, PassObservations, PassOutcome,
+    BlockGate, CheckoutHelpers, GATE_HEADER, LoopScope, Outcome, PassDriver, PassInput,
+    PassObservations, PassOutcome,
 };
 use super::receipt_effects::StepTransitionNotice;
 use super::tool_class::ToolClassPolicy;
 use super::{CleanLedgerRelease, FactReads};
+use crate::condition::HelperError;
+use crate::condition::helpers::paths::PathHost;
 use crate::condition::helpers::sessions::HelperQueries;
-use crate::condition::helpers::{call_argument_helper, has_argument_helper, paths::PathHost};
-use crate::condition::rule_queries::AgentDefinitions;
-use crate::condition::{Args, HelperError, HelperFuture};
+use crate::condition::rule_queries::{AgentDefinitions, TaskQueries};
 use crate::definitions::RuleTriggerEvent;
 use crate::event::{HookDecision, HookEvent, HookEventType, SessionSource};
 use crate::matching::selectors::Selection;
-use crate::normalize::normalize_tool_fields;
 use crate::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
 };
@@ -45,20 +43,26 @@ use crate::templates::Templates;
 
 mod base_merge;
 mod base_merge_authority;
+mod command_scope;
 mod evaluation;
 mod hub_store;
 mod ownership;
 mod path_host;
+mod prepared_event;
 mod project;
 mod project_path;
 mod release_bounds;
 mod root_cache;
+mod rule_helpers;
 mod stop;
 
 pub use hub_store::{HubDriverStore, OwnedHubDriverStore};
+use prepared_event::{checkout_git, checkout_output, checkout_revision, prepare_event};
+pub use rule_helpers::{InlineMcpDelivery, RuleHelpers};
 
-/// The event metadata key rule conditions read the session id from.
-const PLATFORM_SESSION_ID: &str = "_platform_session_id";
+/// The private event metadata key a successful pass leaves the project path it resolved under,
+/// for the hook door's queued rule calls, which read and remove it.
+pub const RESOLVED_PROJECT_PATH: &str = "_resolved_project_path";
 
 /// What a lifecycle sees of one admitted event.
 pub struct LifecycleContext<'a> {
@@ -350,14 +354,17 @@ pub struct CheckoutRoots {
 
 type OpenNodeCheckout = Box<dyn Fn() -> Box<dyn NodeCheckoutBackend + Send> + Send + Sync>;
 type ReadRuleConfig = Box<dyn Fn() -> RuleConfig + Send + Sync>;
+type OpenInlineMcp = Box<dyn Fn(InlineMcpDelivery) -> Option<Box<dyn InlineMcp>> + Send + Sync>;
 
 pub struct NativeRuleDriver<S, T> {
-    pass: PassDriver,
+    pass: Arc<PassDriver>,
     source: S,
     store: T,
     definitions: DefinitionReads,
     lifecycle: Arc<dyn DriverLifecycle>,
     open_node_checkout: Option<OpenNodeCheckout>,
+    open_inline_mcp: Option<OpenInlineMcp>,
+    command_host: Option<command_scope::CommandHost>,
     rule_config: ReadRuleConfig,
     roots: Mutex<root_cache::RootCache>,
     sessions: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
@@ -372,20 +379,27 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         lifecycle: Arc<dyn DriverLifecycle>,
     ) -> Self {
         Self {
-            pass: PassDriver::new(CompiledRules::new(
+            pass: Arc::new(PassDriver::new(CompiledRules::new(
                 Arc::new(rule_functions),
                 Arc::new(Templates::new()),
-            )),
+            ))),
             source,
             store,
             definitions,
             lifecycle,
             open_node_checkout: None,
+            open_inline_mcp: None,
+            command_host: None,
             rule_config: Box::new(RuleConfig::default),
             roots: Mutex::default(),
             sessions: Mutex::default(),
             counts: Mutex::default(),
         }
+    }
+
+    /// The driver's own pass, for a caller that evaluates the installed rules outside an event.
+    pub fn pass(&self) -> Arc<PassDriver> {
+        Arc::clone(&self.pass)
     }
 
     /// Bind the factory for one remote delivery's node checkout reads.
@@ -419,6 +433,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         input: DriverInput<'_>,
         stop_analysis: Option<StopAnalysisHost<'_>>,
         path_host: Option<&PathHost>,
+        budget: Option<&BlockingBudget>,
     ) -> Result<DriverOutcome, DriverError> {
         let DriverInput {
             event,
@@ -432,17 +447,27 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             admission,
             ownership,
             session_queries,
+            task_queries,
         } = input;
         // Dropped with this future: on completion, error, the caller's deadline or cancel.
         let _release = Release(admission);
-        let event: &HookEvent = event;
+        // Only this pass publishes the resolved path: one already in the event is dropped
+        // before any rule, receipt or log sees it.
+        let live = event;
+        live.metadata.remove(RESOLVED_PROJECT_PATH);
+        let event: &HookEvent = live;
         let started = Instant::now();
         // Same-session FIFO: tokio's mutex queues waiters in order; the guard drops on cancel.
         let slot = session_id.map(|id| self.slot(id));
+        let waiting = Instant::now();
         let _held = match &slot {
             Some(slot) => Some(slot.lock().await),
             None => None,
         };
+        if let Some(budget) = budget {
+            // hooks.py:306-313: the wait for the session's turn spends none of the budget.
+            budget.extend(waiting.elapsed());
+        }
         // hooks.py:385-412: a timeout re-raises on every event; otherwise stop refuses, and any
         // other event continues on empty variables with no merge (:838).
         let (snapshot, loaded) = match session_id {
@@ -470,6 +495,9 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let can_rewrite_input = event.source == SessionSource::Claude;
         let is_spawned_agent = python_truthy(snapshot.get("is_spawned_agent"));
         let config = (self.rule_config)();
+        if let Some(budget) = budget {
+            budget.reserve(config.blocking_call_reserve);
+        }
         let local_checkout = LocalCheckout::default();
         let mut node_checkout = DeliveryNode(match checkout_origin {
             EpochScope::Local => None,
@@ -490,15 +518,32 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             &local_checkout,
             &mut node_checkout,
         );
-        let resolved_path =
-            project_path::resolve(&self.store, &mut checkout, checkout_origin, project, root)
-                .await?;
+        let resolved_path = project_path::resolve(
+            &self.store,
+            &mut checkout,
+            checkout_origin,
+            project,
+            root,
+            event.cwd.as_deref(),
+        )
+        .await?;
+        let inline_path = resolved_path.helper.clone();
+        let published = resolved_path.helper.clone();
+        let project_path = resolved_path.helper.clone();
+        let commands = self.command_host.as_ref().and_then(|host| {
+            Some(host.scope(
+                event,
+                session_id,
+                budget?.instant(deadline),
+                resolved_path.command_checkout?,
+            ))
+        });
         let prepared = prepare_event(
             &mut checkout,
             event,
             session_id,
             can_rewrite_input,
-            resolved_path,
+            resolved_path.helper,
         )?;
         let admitted_checkout = ownership.as_ref().map(|given| given.project_path.clone());
         let paths = path_host.map(|host| path_host::DeliveryPaths::new(host, admitted_checkout));
@@ -549,6 +594,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let mut runner = Runner {
             driver: self,
             hook_type: event.event_type.as_str(),
+            session_source: event.source.as_str(),
             metadata: &prepared.metadata,
             classes: tool_classes,
             project,
@@ -568,8 +614,26 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             path_host: paths,
             session_queries: session_queries
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
+            task_queries: task_queries.map(|queries| queries as &mut (dyn TaskQueries + Send)),
+            project_path,
             release_bounds: config.release_bounds,
             variables_loaded: loaded,
+            inline_mcp: self.open_inline_mcp.as_ref().and_then(|open| {
+                open(InlineMcpDelivery {
+                    session_id,
+                    binding: session_binding.clone(),
+                    project,
+                    checkout_origin,
+                    deadline: budget.map_or(deadline, |budget| budget.instant(deadline)),
+                    prompt: event
+                        .data
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    project_path: inline_path,
+                })
+            }),
+            commands,
         };
         let mut outcome = self.lifecycle.run(context, &mut runner).await?;
         let wire = event.event_type.as_str();
@@ -650,6 +714,10 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             Outcome::Block => entry.block += 1,
         }
         drop(counts);
+        if let Some(path) = published {
+            live.metadata
+                .insert(RESOLVED_PROJECT_PATH.to_owned(), Value::String(path));
+        }
         Ok(outcome)
     }
 }
@@ -668,11 +736,23 @@ impl<S: CompiledRuleSource, T: DriverStore> RuleDriver for NativeRuleDriver<S, T
         &'a self,
         input: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
-        self.evaluate_with_optional_stop_analysis(input, None)
+        self.evaluate_within(input, None)
+    }
+
+    fn evaluate_within<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+        budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.evaluate_delivery(input, None, None, budget)
     }
 
     fn outcome_snapshot(&self) -> OutcomeSnapshot {
         lock(&self.counts).clone()
+    }
+
+    fn installed_pass(&self) -> Option<Arc<PassDriver>> {
+        Some(self.pass())
     }
 }
 
@@ -680,6 +760,8 @@ struct Runner<'d, S, T> {
     driver: &'d NativeRuleDriver<S, T>,
     /// The hook's own event type, which every rule of the pass reads (evaluation.py:580).
     hook_type: &'static str,
+    /// The admitting adapter's session source (`HookEvent.source`), read as `source`.
+    session_source: &'static str,
     metadata: &'d Map<String, Value>,
     classes: &'d ToolClassPolicy,
     project: PassProject,
@@ -702,13 +784,24 @@ struct Runner<'d, S, T> {
     path_host: Option<path_host::DeliveryPaths>,
     /// The delivery's session reads, when its caller supplied them.
     session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
+    /// The delivery's task reads, when its caller supplied them.
+    task_queries: Option<&'d mut (dyn TaskQueries + Send)>,
+    /// The checkout path this driver resolved, which every pass reads as `project_path`.
+    project_path: Option<String>,
     /// The configured release bounds, cut to the deadline before each owner's release.
     release_bounds: ReleaseBounds,
     /// The session's variables loaded; a degraded load reconciles nothing (hooks.py:721).
     variables_loaded: bool,
+    /// The delivery's own port, which its passes and its late delivery share.
+    inline_mcp: Option<Box<dyn InlineMcp>>,
+    commands: Option<RunCommandScope>,
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
+    fn inline_mcp(&self) -> Option<&dyn InlineMcp> {
+        self.inline_mcp.as_deref()
+    }
+
     fn stop_analysis_host(&self) -> Option<StopAnalysisHost<'_>> {
         self.stop_analysis
     }
@@ -815,81 +908,6 @@ impl<S: CompiledRuleSource, T: DriverStore> PassRunner for Runner<'_, S, T> {
     }
 }
 
-/// The copy of the event that observers, enforcement and the pass read (workflows/hooks.py:316-325,
-/// core.py:259-278). The verified session id replaces any id that came with the event, and a
-/// resolved project path replaces the metadata's (hook_project_path.py:62-63).
-fn prepare_event(
-    checkout: &mut CheckoutReads<'_, DeliveryNode>,
-    event: &HookEvent,
-    session_id: Option<Uuid>,
-    can_rewrite_input: bool,
-    project_path: Option<String>,
-) -> Result<HookEvent, DriverError> {
-    let mut prepared = event.clone();
-    if let Some(path) = project_path {
-        prepared
-            .metadata
-            .insert("project_path".into(), Value::String(path));
-    }
-    prepared
-        .data
-        .entry("cwd")
-        .or_insert_with(|| event.cwd.clone().map_or(Value::Null, Value::String));
-    if let Some(Value::String(path)) = prepared.metadata.get("project_path")
-        && !path.is_empty()
-    {
-        prepared
-            .data
-            .entry("project_path")
-            .or_insert_with(|| Value::String(path.clone()));
-    }
-    normalize_tool_fields(checkout, &mut prepared.data, can_rewrite_input)
-        .map_err(|_| DriverError::InputUnavailable)?;
-    match session_id {
-        Some(id) => prepared
-            .metadata
-            .insert(PLATFORM_SESSION_ID.into(), Value::String(id.to_string())),
-        None => prepared.metadata.remove(PLATFORM_SESSION_ID),
-    };
-    Ok(prepared)
-}
-
-fn checkout_revision(
-    checkout: &mut CheckoutReads<'_, DeliveryNode>,
-    cwd: &Path,
-    revision: &str,
-    deadline: Instant,
-) -> Option<String> {
-    let output = checkout_git(
-        checkout,
-        cwd,
-        ["rev-parse", "--verify", "-q", revision],
-        deadline,
-    )?;
-    let oid = std::str::from_utf8(&output).ok()?.trim();
-    (matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| oid.to_owned())
-}
-
-fn checkout_git<const N: usize>(
-    checkout: &mut CheckoutReads<'_, DeliveryNode>,
-    cwd: &Path,
-    args: [&str; N],
-    deadline: Instant,
-) -> Option<Vec<u8>> {
-    let timeout = deadline
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_secs(5));
-    if timeout.as_millis() == 0 {
-        return None;
-    }
-    let output = checkout
-        .run_git(cwd, &args.map(OsString::from), None, timeout)
-        .ok()?
-        .ok()?;
-    (output.status == GitExit::Code(0)).then_some(output.stdout)
-}
-
 fn block_audit_rows<'a>(gates: &'a [BlockGate], reason: Option<&'a str>) -> Vec<BlockAuditRow<'a>> {
     let mut rows: Vec<_> = gates
         .iter()
@@ -926,47 +944,6 @@ impl NodeCheckoutBackend for DeliveryNode {
             .as_mut()
             .ok_or(NodeReadError::TransportClosed)?
             .read(machine_id, request)
-    }
-}
-
-/// The production helper host for the rule pass and the step check: it admits the shared
-/// argument-only helpers, so a handler's `when` sees the rule pass's helper set
-/// (templating.py:292-301). An unbound name fails with `HelperError`.
-#[derive(Debug, Default)]
-pub struct RuleHelpers;
-
-impl RuleHelpers {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl HelperHost for RuleHelpers {
-    fn task_id<'a>(
-        &'a self,
-        _reference: &'a str,
-    ) -> crate::condition::rule_queries::QueryFuture<'a, Option<String>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// `datetime.now(UTC)`, read on each call (`time_windows.py:95`).
-    fn rule_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HelperError> {
-        Ok(chrono::Utc::now())
-    }
-
-    fn has_function(&self, name: &str) -> bool {
-        has_argument_helper(name)
-    }
-
-    fn call<'a>(
-        &'a self,
-        _context: HelperContext<'a>,
-        name: &'a str,
-        args: Args,
-    ) -> HelperFuture<'a> {
-        Box::pin(
-            async move { call_argument_helper(name, &args).unwrap_or(Err(HelperError::Exception)) },
-        )
     }
 }
 

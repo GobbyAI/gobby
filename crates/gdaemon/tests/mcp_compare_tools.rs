@@ -39,6 +39,7 @@ use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PostDispatch};
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::preflight::{Served, WorkerHandle};
+use gobby_daemon::mcp::resolve::AliasTable;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::serve_proxy;
@@ -58,12 +59,16 @@ use crate::mcp_rest_cancel::Park;
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 const SERVER: &str = "fixture-compare";
+/// An alias of [`SERVER`].
+const ALIAS: &str = "fixture-compare-alias";
 const KEY: &str = "fixture-compare-key";
 const READ: &str = "read_sample";
 const WRITE: &str = "write_sample";
 const DEFAULT: &str = "default_sample";
 /// A registered read-only tool with no table entry, so it is Proxy.
 const PROXIED: &str = "proxied_sample";
+/// A read-only tool that declares an effect. Its handler records `effect`, not `native`.
+const EFFECT: &str = "effect_sample";
 /// A read-only tool whose answer is the principal it runs under.
 const PRINCIPAL: &str = "principal_sample";
 
@@ -90,10 +95,10 @@ struct Input {
 /// Each native leg's caller, and whether it was handed a dispatch carrier.
 type Callers = Arc<Mutex<Vec<(Option<ToolCaller>, bool)>>>;
 
-/// The fixture tools, with [`PRINCIPAL`] among them when the flag is set.
+/// The fixture tools, with `extra` ([`PRINCIPAL`] or [`EFFECT`]) among them when it is set.
 struct Family {
     trace: Arc<Trace>,
-    principal_tool: bool,
+    extra: Option<&'static str>,
     callers: Callers,
 }
 
@@ -132,7 +137,8 @@ impl ToolFamily for Family {
                 move |context: ToolContext, input: Input| {
                     let trace = Arc::clone(&trace);
                     async move {
-                        trace.push("native", json!({"session": context.session_id, "project": context.project_id, "sample": input.sample}));
+                        let event = if name == EFFECT { "effect" } else { "native" };
+                        trace.push(event, json!({"session": context.session_id, "project": context.project_id, "sample": input.sample}));
                         if trace.1 {
                             std::future::pending::<()>().await;
                         }
@@ -151,7 +157,10 @@ impl ToolFamily for Family {
                 tool(PROXIED).read_only(true),
             ]
             .into_iter()
-            .chain(self.principal_tool.then(|| self.principal()))
+            .chain(self.extra.map(|name| match name {
+                PRINCIPAL => self.principal(),
+                _ => tool(name).read_only(true).nested_callable(false),
+            }))
             .collect(),
         )
     }
@@ -315,7 +324,7 @@ impl LeaseStore for LeaseTrace {
 
 /// Makes the compare log of `home` a FIFO and opens its read end, so a record's arrival is
 /// an event and a full pipe holds the next write.
-fn piped_log(home: &Path) -> AsyncFd<File> {
+pub(crate) fn piped_log(home: &Path) -> AsyncFd<File> {
     let path = log_path(home);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let name = CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -407,24 +416,24 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        Self::built(false, false, None).await
+        Self::built(false, None, None).await
     }
 
     async fn with_hanging_native(hangs: bool) -> Self {
-        Self::built(hangs, false, None).await
+        Self::built(hangs, None, None).await
     }
 
-    /// The fixture with [`PRINCIPAL`] registered and compared too.
-    async fn with_principal_tool() -> Self {
-        Self::built(false, true, None).await
+    /// The fixture with [`PRINCIPAL`] or [`EFFECT`] registered and compared too.
+    async fn with_tool(name: &'static str) -> Self {
+        Self::built(false, Some(name), None).await
     }
 
-    async fn built(hangs: bool, principal: bool, tool_result: Option<Value>) -> Self {
+    async fn built(hangs: bool, extra: Option<&'static str>, tool_result: Option<Value>) -> Self {
         let trace = Arc::new(Trace(Mutex::default(), hangs, tokio::sync::Notify::new()));
         let callers = Arc::new(Mutex::new(Vec::new()));
         let registry = ToolRegistry::new(vec![Box::new(Family {
             trace: Arc::clone(&trace),
-            principal_tool: principal,
+            extra,
             callers: Arc::clone(&callers),
         })])
         .unwrap();
@@ -465,11 +474,17 @@ impl Fixture {
                 post(|| async { json_response(200, &listed()) }),
             )
             .route(
-                "/api/mcp/fixture-compare/tools",
-                get(move || async move {
-                    let (status, answer) = server_list.lock().unwrap().clone();
-                    json_response(status, &answer)
-                }),
+                // Python resolves an alias, so the alias lists its target.
+                "/api/mcp/{server}/tools",
+                get(
+                    move |axum::extract::Path(server): axum::extract::Path<String>| async move {
+                        if server != SERVER && server != ALIAS {
+                            return json_response(200, &json!({}));
+                        }
+                        let (status, answer) = server_list.lock().unwrap().clone();
+                        json_response(status, &answer)
+                    },
+                ),
             )
             .route(
                 "/api/mcp/tools",
@@ -525,14 +540,13 @@ impl Fixture {
         let credentials = credential_home();
         let log_reader = piped_log(home.path());
         let log = Arc::new(CompareLog::open(home.path()).unwrap());
-        let compared = [READ, WRITE, DEFAULT]
-            .into_iter()
-            .chain(principal.then_some(PRINCIPAL));
+        let compared = [READ, WRITE, DEFAULT].into_iter().chain(extra);
         let table = BackendTable::new(
             compared.map(|tool| (ToolKey::new(SERVER, tool), Backend::Compare)),
             None,
         )
-        .unwrap();
+        .unwrap()
+        .with_aliases(AliasTable::new([(ALIAS.into(), SERVER.into())]).unwrap());
         // API-key resolution only checks the verified request. It never checks out this pool.
         // As the serve pool, a REST call's reads of it fall back to their defaults.
         let url = gobby_test_support::hub_guard::database_url_for_tests().unwrap();
@@ -601,7 +615,9 @@ impl Fixture {
 
     async fn mcp(&self, method: &str, mut arguments: Value) -> Value {
         arguments["session_id"] = json!(CALLER_REF);
-        arguments["server_name"] = json!(SERVER);
+        if arguments.get("server_name").is_none() {
+            arguments["server_name"] = json!(SERVER);
+        }
         let response = send(
             &self.door,
             &Probe::post(&json!({
@@ -615,7 +631,9 @@ impl Fixture {
             .body
             .lines()
             .find_map(|line| line.strip_prefix("data: "))
-            .unwrap();
+            .expect(
+                "the gateway answers with an event; the stand-in Python a call proxies to has none",
+            );
         serde_json::from_str::<Value>(event).unwrap()["result"].clone()
     }
 
@@ -825,7 +843,7 @@ async fn compare_mcp_shapes_the_legacy_tool_result_after_completion() {
         "isError": false,
         "resultType": "complete",
     });
-    let fixture = Fixture::built(false, false, Some(tool_result.clone())).await;
+    let fixture = Fixture::built(false, None, Some(tool_result.clone())).await;
     let answer = fixture
         .mcp(
             "call_tool",
@@ -886,6 +904,31 @@ async fn writes_and_unmarked_tools_run_python_once() {
         );
     }
     assert!(fixture.records().is_empty());
+}
+
+/// A shadow run would repeat a declared effect Python already had, so only the ordinary read
+/// runs natively. That read is called second: its record means an earlier shadow has started.
+#[tokio::test]
+async fn a_read_only_tool_that_declares_an_effect_is_never_shadow_run() {
+    let fixture = Fixture::with_tool(EFFECT).await;
+    for tool in [EFFECT, READ] {
+        let answer = fixture
+            .mcp(
+                "call_tool",
+                json!({"tool_name": tool, "arguments": {"sample": "original"}}),
+            )
+            .await;
+        assert!(answer.to_string().contains("python answer"), "{answer}");
+    }
+    fixture.wait_for_record().await;
+
+    let events = fixture.trace.take();
+    let runs = |event| events.iter().filter(|(name, _)| *name == event).count();
+    assert_eq!(
+        [runs("endpoint"), runs("effect"), runs("native")],
+        [2, 0, 1],
+        "Python runs both calls, and only the ordinary read runs natively: {events:?}"
+    );
 }
 
 #[tokio::test]
@@ -965,6 +1008,29 @@ async fn schema_and_list_serve_python_and_compare_by_tool_name() {
             .count(),
         1
     );
+}
+
+/// A list naming an alias compares as the same list naming its target.
+#[tokio::test]
+async fn an_aliased_list_compares_as_its_target() {
+    let mut compared = Vec::new();
+    for server in [SERVER, ALIAS] {
+        let fixture = Fixture::new().await;
+        let list = fixture
+            .mcp("list_tools", json!({"server_name": server}))
+            .await;
+        assert_eq!(list["structuredContent"], listed(), "{server}");
+        let mut rows: Vec<_> = fixture
+            .wait_for_records(3)
+            .await
+            .into_iter()
+            .map(|row| (row.ledger_key, row.outcome, row.detail))
+            .collect();
+        rows.sort_by_key(|row| format!("{row:?}"));
+        compared.push(rows);
+    }
+    assert_eq!(compared[0].len(), 3);
+    assert_eq!(compared[1], compared[0]);
 }
 
 #[tokio::test]
@@ -1066,6 +1132,7 @@ async fn rest_read(hangs: bool) -> Outcome {
             tool: READ.into(),
             arguments: arguments.as_object().unwrap().clone(),
         },
+        caller_server: SERVER.into(),
     };
     // The route passes false for an unmarked API-key request.
     let context = fixture
@@ -1423,7 +1490,7 @@ async fn an_unmarked_rest_read_takes_the_caller_context_and_no_policy() {
 /// Python's answer; an agent bearer's leg has no principal.
 #[tokio::test]
 async fn the_compare_shadow_carries_the_callers_principal() {
-    let fixture = Fixture::with_principal_tool().await;
+    let fixture = Fixture::with_tool(PRINCIPAL).await;
     let body =
         json!({"server_name": SERVER, "tool_name": PRINCIPAL, "arguments": {"sample": "original"}});
     let (status, answer) = fixture

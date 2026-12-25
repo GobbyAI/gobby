@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.193"
+version = "0.4.202"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -123,11 +123,18 @@ assert_cmd = "2"
 tokio = { version = "1", features = ["test-util"] }
 # Ed25519 for the replay's send-time signed header vectors; already locked through rustls.
 ring = "0.17"
+gobby-ingress = { path = "../gingress", features = ["test-support"] }
 gobby-test-support = { path = "../gtest-support" }
 gobby-workflows = { path = "../gworkflows", features = ["test-support"] }
+# Test support only: the bounded-scope park gate the claim-fence tests use.
+gobby-core = { path = "../gcore", features = ["bounded-scope-park"] }
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
+
+[[test]]
+name = "transcript_check"
+path = "tests/transcript_check/main.rs"
 
 # Native platform integrations keep their unsafe boundaries local.
 [lints]

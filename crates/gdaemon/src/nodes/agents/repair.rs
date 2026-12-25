@@ -1,16 +1,25 @@
 //! Repairs a prepared or reused workspace so its provider can run in it.
 
+#[cfg(unix)]
 mod claude_config;
+#[cfg(unix)]
 mod hygiene;
+#[cfg(unix)]
 mod seed;
 
+#[cfg(unix)]
 pub(super) use claude_config::{
     update as update_claude_config, update_text as update_provider_config,
 };
 
+#[cfg(unix)]
 use super::workspace::git_output;
+#[cfg(unix)]
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value, json};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::{Map, json};
+#[cfg(unix)]
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
@@ -23,6 +32,7 @@ use std::{
 
 /// Node-local inputs that repair reads from the environment in production.
 /// Tests inject them so nothing touches the real home or the real `uv`.
+#[cfg(unix)]
 pub struct RepairEnv<'a> {
     /// Gobby home (`~/.gobby`); `ghook` and `gmcp` resolve under `bin/`.
     pub home: &'a Path,
@@ -57,6 +67,7 @@ const HOOK_PLACEHOLDER: &str = "__GOBBY_HOOK_COMMAND__";
 /// Runs the five repair steps for `provider` in `path`, copying hooks from
 /// `source_root`. Steps the Python oracle warns on only warn here. Malformed
 /// project metadata or MCP config fails the call, as it aborts spawn there.
+#[cfg(unix)]
 pub async fn repair(
     source_root: &Path,
     path: &Path,
@@ -77,6 +88,7 @@ pub async fn repair(
     Ok(())
 }
 
+#[cfg(unix)]
 fn warn_on_error(what: &str, result: Result<()>) {
     if let Err(error) = result {
         tracing::warn!(
@@ -87,6 +99,7 @@ fn warn_on_error(what: &str, result: Result<()>) {
 }
 
 /// Copies the claude or codex hook directory unless git tracks it in the workspace.
+#[cfg(unix)]
 async fn copy_provider_hooks(source_root: &Path, path: &Path, provider: &str) -> Result<()> {
     let dir = match provider {
         "claude" => ".claude",
@@ -116,6 +129,7 @@ async fn copy_provider_hooks(source_root: &Path, path: &Path, provider: &str) ->
     Ok(())
 }
 
+#[cfg(unix)]
 fn copy_tree(
     source: &Path,
     target: &Path,
@@ -138,6 +152,7 @@ fn copy_tree(
 
 /// Writes `.gobby/project.json` when missing and the isolation marker that pins
 /// the parent checkout. The marker's base is the workspace's selected HEAD.
+#[cfg(unix)]
 async fn project_marker(source_root: &Path, path: &Path) -> Result<()> {
     let source_project = source_root.join(".gobby/project.json");
     if !source_project.exists() {
@@ -189,6 +204,7 @@ async fn project_marker(source_root: &Path, path: &Path) -> Result<()> {
     write_atomic(&marker_path, &pretty(&Value::Object(marker))?)
 }
 
+#[cfg(unix)]
 fn read_marker(path: &Path) -> Option<Map<String, Value>> {
     let bytes = fs::read(path).ok()?;
     match serde_json::from_slice(&bytes).ok()? {
@@ -199,6 +215,7 @@ fn read_marker(path: &Path) -> Option<Map<String, Value>> {
 
 /// Points the workspace's `gobby` MCP entry at the managed `gmcp`, and for claude
 /// registers that entry under the workspace's project in `~/.claude.json`.
+#[cfg(unix)]
 async fn mcp_config(path: &Path, provider: &str, env: &RepairEnv<'_>) -> Result<()> {
     let entry = json!({"command": env.home.join("bin/gmcp").display().to_string(), "args": []});
     let mcp_path = path.join(".mcp.json");
@@ -254,6 +271,7 @@ async fn mcp_config(path: &Path, provider: &str, env: &RepairEnv<'_>) -> Result<
 }
 
 /// Writes the droid hooks: the user's file with Gobby's groups replaced or appended.
+#[cfg(unix)]
 fn write_droid_hooks(home: &Path, path: &Path) -> Result<()> {
     let hooks_path = path.join(".factory/hooks/hooks.json");
     let existing = load_json_object(&hooks_path)?;
@@ -268,6 +286,7 @@ fn write_droid_hooks(home: &Path, path: &Path) -> Result<()> {
     write_atomic(&hooks_path, &pretty(&Value::Object(merged))?)
 }
 
+#[cfg(unix)]
 fn rewrite_template(template: &mut Value, prefix: &str) {
     let Some(hooks) = template.get_mut("hooks").and_then(Value::as_object_mut) else {
         return;
@@ -312,6 +331,7 @@ fn rewrite_command(command: &str, prefix: &str, placeholder: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn merge_droid_hooks(
     mut existing: Map<String, Value>,
     template: &Value,
@@ -400,6 +420,7 @@ pub(crate) fn shell_quote(value: &str) -> String {
 }
 
 /// Reads a JSON object, treating a missing file as an empty object.
+#[cfg(unix)]
 fn load_json_object(path: &Path) -> Result<Map<String, Value>> {
     if !path.exists() {
         return Ok(Map::new());
@@ -414,6 +435,7 @@ fn load_json_object(path: &Path) -> Result<Map<String, Value>> {
     }
 }
 
+#[cfg(unix)]
 fn pretty(value: &Value) -> Result<Vec<u8>> {
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
@@ -421,6 +443,7 @@ fn pretty(value: &Value) -> Result<Vec<u8>> {
 }
 
 /// Replaces `path` through a sibling temporary file, so readers never see a partial write.
+#[cfg(unix)]
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -436,11 +459,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Attempts at a free temp name before giving up. Names carry a process-wide
 /// counter, so a clash only comes from a file someone else planted.
+#[cfg(unix)]
 const TEMP_ATTEMPTS: u32 = 64;
 
 /// Writes `bytes` to a new sibling of `path` created exclusively with `mode`, and
 /// returns its path. The caller renames it into place. `create_new` never follows
 /// a planted symlink, and the mode is applied at creation, not after.
+#[cfg(unix)]
 fn write_temp(path: &Path, bytes: &[u8], mode: u32) -> Result<PathBuf> {
     static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
     let name = path

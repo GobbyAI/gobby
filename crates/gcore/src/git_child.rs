@@ -31,7 +31,10 @@ pub enum GitChildError {
 
 /// Run `git -C root` with the caller's literal arguments and optional input bytes.
 ///
-/// Git environment selectors are removed. Nonzero exit codes are completed results.
+/// Git environment selectors are removed. Nonzero exit codes are completed results. The file
+/// monitor and signature display are off, and Git takes only the locks a write needs. The owner's
+/// hooks still run, so a caller that compares working files outside [`crate::git_checkout`] sets
+/// `core.hooksPath` itself.
 pub fn run_git(
     root: &Path,
     args: &[OsString],
@@ -39,6 +42,20 @@ pub fn run_git(
     timeout: Duration,
 ) -> Result<GitOutput, GitChildError> {
     run_git_with_overlay(root, args, stdin, timeout, ProviderEnvironment::new())
+}
+
+/// [`run_git`] for a read of the objects already here: a missing one fails the command, and Git
+/// does not fetch it.
+pub fn run_git_without_fetching(
+    root: &Path,
+    args: &[OsString],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOutput, GitChildError> {
+    let overlay = [(OsString::from("GIT_NO_LAZY_FETCH"), OsString::from("1"))]
+        .into_iter()
+        .collect();
+    run_git_with_overlay(root, args, stdin, timeout, overlay)
 }
 
 /// Run Git with a child-local C locale for callers parsing human-readable output.
@@ -53,13 +70,43 @@ pub fn run_git_in_c_locale(
     run_git_with_overlay(root, args, None, timeout, overlay)
 }
 
+/// Run Git that may reach a remote, allowing only the listed transports.
+///
+/// `GIT_ALLOW_PROTOCOL` is set on the child itself, after the inherited Git variables are
+/// removed, so it overrides any `protocol.*.allow` the repository configures.
+pub fn run_git_with_protocols(
+    root: &Path,
+    args: &[OsString],
+    timeout: Duration,
+    protocols: &str,
+) -> Result<GitOutput, GitChildError> {
+    let overlay = [(
+        OsString::from("GIT_ALLOW_PROTOCOL"),
+        OsString::from(protocols),
+    )]
+    .into_iter()
+    .collect();
+    run_git_with_overlay(root, args, None, timeout, overlay)
+}
+
 fn run_git_with_overlay(
     root: &Path,
     args: &[OsString],
     stdin: Option<&[u8]>,
     timeout: Duration,
-    overlay: ProviderEnvironment,
+    mut overlay: ProviderEnvironment,
 ) -> Result<GitOutput, GitChildError> {
+    overlay.extend(
+        [
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+            ("GIT_CONFIG_VALUE_0", "false"),
+            ("GIT_CONFIG_KEY_1", "log.showSignature"),
+            ("GIT_CONFIG_VALUE_1", "false"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+    );
     let cwd = std::env::current_dir().map_err(|_| GitChildError::SpawnFailed)?;
     let environment = std::env::vars_os()
         .filter(|(name, _)| !is_git_variable(name, cfg!(windows)))

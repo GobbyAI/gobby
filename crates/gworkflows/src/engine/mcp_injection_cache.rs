@@ -1,8 +1,8 @@
 //! Declaration of the host port for inline `mcp_call` effects (effects.py:141-240) and the
 //! host-owned injection cache with its late queue (mcp_injections.py). The host owns eligibility,
 //! dispatch and its deadlines, the cache, the late queue and result formatting. Only the context
-//! keying shared by the inline and late paths lives here; nothing constructs a port in production
-//! yet.
+//! keying shared by the inline and late paths lives here; the daemon binds the port to its rule
+//! pass.
 
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value as Json};
@@ -12,6 +12,7 @@ use crate::definitions::Delivery;
 use crate::event::ContextPart;
 
 use super::lifecycle::truthy;
+use super::receipt_effects::StagedEffects;
 
 /// One `mcp_call` the pass offers the host to run inline.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,24 +58,36 @@ pub trait InlineMcp: Send + Sync {
 
     fn dispatch<'a>(&'a self, call: &'a InlineMcpCall) -> BoxFut<'a, InlineMcpOutcome>;
 
-    /// The context a result injects, or `None` (mcp_injections.py:446-489).
-    fn format(&self, server: &str, tool: &str, result: &Json) -> Option<String>;
+    /// The context a result injects, or `None` (mcp_injections.py:446-489). It reads what the
+    /// session was already shown. The error is the text a `block_on_failure` gate reports and
+    /// never quotes the result.
+    fn format<'a>(
+        &'a self,
+        server: &'a str,
+        tool: &'a str,
+        result: &'a Json,
+    ) -> BoxFut<'a, Result<Option<String>, String>>;
 
     /// Removes and returns the unexpired late results queued for this session. The lifecycle asks
     /// only on a hook it finally allows and that carries model context, never in a pass.
     fn take_late(&self) -> BoxFut<'_, Vec<LateMcpResult>>;
+
+    /// Removes and returns what the formatted results staged for the delivery's receipt.
+    fn take_staged(&self) -> StagedEffects {
+        StagedEffects::default()
+    }
 }
 
 /// The context part a result injects: none for a falsy result (mcp_injections.py:401-402) or
 /// when the host formats nothing.
-pub(super) fn injected(
+pub(super) async fn injected(
     port: &dyn InlineMcp,
     call: &InlineMcpCall,
     result: &Json,
-) -> Option<ContextPart> {
+) -> Result<Option<ContextPart>, String> {
     if !truthy(Some(result)) {
-        return None;
+        return Ok(None);
     }
-    let text = port.format(&call.server, &call.tool, result)?;
-    Some((format!("mcp:{}/{}", call.server, call.tool), text))
+    let text = port.format(&call.server, &call.tool, result).await?;
+    Ok(text.map(|text| (format!("mcp:{}/{}", call.server, call.tool), text)))
 }

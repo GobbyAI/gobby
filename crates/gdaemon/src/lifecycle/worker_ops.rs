@@ -6,7 +6,8 @@
 //! dispatched after a stop began writes a frame. A call already dispatched when the stop begins
 //! is the stop's in-flight call; the stop drains it. A call's own deadline never cancels a write
 //! in progress: a call that began and missed its deadline asks the supervisor to replace the
-//! worker. The exchange alone bounds unadmitted calls, read-only calls and notice wakes.
+//! worker. The exchange alone bounds unadmitted calls, read-only calls, notice wakes and
+//! composer ops.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -57,6 +58,28 @@ pub(crate) enum NoticeWakeOp {
     Poll,
 }
 
+/// The ops [`WorkerOpClient::invoke_composer`] may send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComposerOp {
+    RecordSubmit,
+    RecordQueuedSubmit,
+    OpenWait,
+    CloseWait,
+    Block,
+}
+
+impl ComposerOp {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::RecordSubmit => "composer.record_submit",
+            Self::RecordQueuedSubmit => "composer.record_queued_submit",
+            Self::OpenWait => "composer.open_wait",
+            Self::CloseWait => "composer.close_wait",
+            Self::Block => "composer.block",
+        }
+    }
+}
+
 /// A typed client for one exchange generation.
 pub struct WorkerOpClient<C = WorkerLink> {
     client: ExchangeClient<C>,
@@ -98,6 +121,11 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         self.generation
     }
 
+    /// The frame now on this generation's link, if any.
+    pub(crate) fn frame_in_flight(&self) -> Option<u64> {
+        self.client.frame_in_flight()
+    }
+
     /// This generation's stop flag.
     pub fn stop_flag(&self) -> &StopFlag {
         &self.stop
@@ -129,6 +157,21 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             NoticeWakeOp::Poll => "poll_live_wakes",
         };
         self.call(op, params, deadline, Admission::NoticeWake).await
+    }
+
+    /// Invokes a composer op, answering by `deadline`. A call whose frame was written and that
+    /// misses `deadline` answers [`OpError::Deadline`] and retires nothing: the late op still
+    /// reaches the ledger. The exchange holds the frame to
+    /// [`UNADMITTED_BOUND`](super::worker_exchange::UNADMITTED_BOUND) and retires the generation
+    /// if it is still unanswered then.
+    pub(crate) async fn invoke_composer(
+        &self,
+        op: ComposerOp,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        self.call(op.name(), params, deadline, Admission::Composer)
+            .await
     }
 
     /// Invokes `op` for a caller whose credential is not yet proven, answering by `deadline`.
@@ -191,7 +234,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                     perform_recovery_invoke(channel, session, &sent_op, params).await
                 })
             });
-            if admission == Admission::Unadmitted {
+            if matches!(admission, Admission::Unadmitted | Admission::Composer) {
                 Request::Unadmitted(Unadmitted(sequence))
             } else {
                 Request::Lend(sequence)
@@ -234,11 +277,12 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
     }
 }
 
-/// Whether a call's caller holds a proven credential.
+/// Whether a call's caller holds a proven credential. A notice wake's and a composer op's do.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admission {
     Admitted,
     NoticeWake,
+    Composer,
     Unadmitted,
     ReadOnly,
 }
@@ -265,9 +309,9 @@ impl Dispatch {
     }
 }
 
-/// A lent sequence sent for a caller whose credential is not yet proven. Only
-/// [`WorkerOpClient::invoke_unadmitted`] builds one, so only it reaches the exchange's
-/// unadmitted bound.
+/// A lent sequence held to the exchange's unadmitted bound. Only
+/// [`WorkerOpClient::invoke_unadmitted`], whose caller's credential is not yet proven, and
+/// [`WorkerOpClient::invoke_composer`], whose caller is admitted, build one.
 pub struct Unadmitted<C>(Lend<C>);
 
 impl<C> Unadmitted<C> {

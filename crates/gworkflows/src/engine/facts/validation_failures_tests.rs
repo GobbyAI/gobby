@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::Mutex;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -104,10 +103,7 @@ async fn uncovered_validation_matches_python() {
             steps,
             answer,
         } = serde_json::from_str(line).expect("valid validation-failure row");
-        let reads = FakeReads {
-            name: &name,
-            steps: Mutex::new(steps),
-        };
+        let reads = FakeReads::scripted(&name, steps);
         let runs: Vec<_> = input.runs.into_iter().map(ValidationRun::from).collect();
         let scope = ValidationFailureInput {
             session_id: &input.session_id,

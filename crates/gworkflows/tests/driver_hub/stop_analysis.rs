@@ -107,7 +107,8 @@ async fn stop_analysis_host_leaves_other_events_and_unbound_sessions_unchanged()
         stop_response(HookEventType::Stop, None, CLEAN_MESSAGE)
             .await
             .decision,
-        HookDecision::Block,
+        HookDecision::Allow,
+        "a turn end with no session reads the found-work defaults (hooks.py:747-752)",
     );
 }
 

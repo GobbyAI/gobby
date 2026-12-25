@@ -4,11 +4,16 @@ mod support;
 mod http_delete;
 #[path = "write_relations/http_lifecycle.rs"]
 mod http_lifecycle;
+#[path = "write_relations/http_recordings.rs"]
+mod http_recordings;
 #[path = "write_relations/http_update.rs"]
 mod http_update;
 #[path = "write_relations/http_validation.rs"]
 mod http_validation;
+#[path = "support/recorded_delta.rs"]
+mod recorded_delta;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +38,7 @@ use gobby_tasks::write::annotations::{
     IsolationFamily, append_description_section, clear_isolation_pair, replace_declared_files,
     set_artifacts_atomic,
 };
+use gobby_test_support::hub_guard::database_url_for_tests;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
 use tower_service::Service;
@@ -150,6 +156,16 @@ async fn bound_router(
     publisher: Arc<RecordingPublisher>,
     evaluator: Option<Arc<dyn ClosureEvaluator>>,
 ) -> Result<Router> {
+    homed_router(pool, publisher, evaluator, PathBuf::new()).await
+}
+
+/// [`bound_router`] with the daemon's home directory, for a route that reads the machine id.
+async fn homed_router(
+    pool: Pool,
+    publisher: Arc<RecordingPublisher>,
+    evaluator: Option<Arc<dyn ClosureEvaluator>>,
+    home: PathBuf,
+) -> Result<Router> {
     let mut extensions = Extensions::new();
     if let Some(evaluator) = evaluator {
         extensions.insert(ClosureEvaluatorPort(evaluator));
@@ -162,7 +178,7 @@ async fn bound_router(
         budget: None,
         serve_pool: Some(Arc::new(pool)),
         config,
-        home: Default::default(),
+        home,
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,
@@ -241,6 +257,7 @@ fn python_http_response(case: &Value, actual: (StatusCode, Value)) -> Result<()>
 /// and a UUID must name a task of that project. Adding answers 400, removing 404.
 #[test]
 fn dependency_routes_resolve_blockers_in_the_tasks_project() -> Result<()> {
+    database_url_for_tests()?;
     with_relations(async |_client, pool, url| {
         let mut router = family_router(
             pool,
@@ -308,6 +325,13 @@ fn dependency_routes_resolve_blockers_in_the_tasks_project() -> Result<()> {
                 StatusCode::OK,
                 json!({"removed": true, "task_id": ROOT, "depends_on": BLOCKER}),
             ),
+        );
+        ensure!(
+            edge["created_at"]
+                .as_str()
+                .is_some_and(|time| time.ends_with("+00:00")),
+            "HTTP created_at is not Python's UTC +00:00: {}",
+            edge["created_at"]
         );
         Ok(())
     })

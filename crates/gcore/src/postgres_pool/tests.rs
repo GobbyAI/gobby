@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::Context;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{Notify, oneshot};
@@ -187,6 +187,40 @@ async fn dedicated_session_runs_as_runtime_role() -> anyhow::Result<()> {
     );
     assert!(dedicated.try_session_lock(&key).await?);
     assert!(dedicated.session_unlock(&key).await?);
+    Ok(())
+}
+
+/// A refused try lends its connection on, and a taken lock keeps its own.
+#[tokio::test]
+async fn a_refused_lock_try_returns_its_connection() -> anyhow::Result<()> {
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let pool = Pool::build(
+        &database_url,
+        settings(&unique_application_name(), 2, Duration::from_secs(5)),
+    )?;
+    let key = format!("locked-session-{}", uuid::Uuid::new_v4());
+    let holder = pool
+        .try_locked_dedicated_session(&key)
+        .await?
+        .context("a free lock")?;
+    let mut pids = HashSet::new();
+    for _ in 0..3 {
+        assert!(pool.try_locked_dedicated_session(&key).await?.is_none());
+        assert_eq!((pool.status().size, pool.status().available), (2, 1));
+        let (pid, ..) = session(&*pool.get().await?).await?;
+        pids.insert(pid);
+    }
+    assert_eq!(pids.len(), 1, "the refused connection is lent again");
+
+    assert!(holder.session_unlock(&key).await?);
+    let next = pool
+        .try_locked_dedicated_session(&key)
+        .await?
+        .context("a released lock")?;
+    assert!(!holder.try_session_lock(&key).await?);
+    assert!(next.session_unlock(&key).await?);
     Ok(())
 }
 
@@ -569,6 +603,8 @@ async fn stalled_hooks_are_bounded_and_release_capacity() -> anyhow::Result<()> 
     let name = unique_application_name();
     let acquire_timeout = Duration::from_secs(1);
     let pool = Pool::build(&database_url, settings(&name, 2, acquire_timeout))?;
+    // The checkout bound, not the reset bound, must end the stalled recycle below.
+    pool.set_recycle_timeout(Duration::from_secs(30));
     let _held = pool.get().await?;
     assert_eq!(pool.inner.status().size, 1);
 
@@ -1257,5 +1293,334 @@ async fn from_row_maps_rows() -> anyhow::Result<()> {
         matches!(mismatched, Err(TransactionError::Row(_))),
         "a column of the wrong type is a row error"
     );
+    Ok(())
+}
+
+/// A session-level advisory lock held on a direct connection. Dropping it aborts the
+/// connection's driver, which closes the session and releases the lock on every exit path.
+struct HeldLock {
+    client: tokio_postgres::Client,
+    driver: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+/// Hold a fresh advisory key on a direct login-role connection, which can also see the pool's
+/// lock waits in `pg_stat_activity` (the pool's runtime role cannot).
+async fn hold_fresh_lock(database_url: &str) -> anyhow::Result<(HeldLock, i64)> {
+    let (client, connection) = tokio_postgres::connect(database_url, NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let held = HeldLock { client, driver };
+    let key = uuid::Uuid::new_v4().as_u64_pair().0 as i64;
+    held.client
+        .execute("SELECT pg_advisory_lock($1)", &[&key])
+        .await?;
+    Ok((held, key))
+}
+
+const BLOCK_ON_KEY: &str = "SELECT pg_advisory_xact_lock($1)";
+const REUSE_BOUND: Duration = Duration::from_secs(2);
+
+/// Start `form` on a two-slot pool, let it block on a held lock, cancel it there, and prove
+/// the pool then hands out two live connections, neither of them the cancelled backend.
+async fn dropped_unsettled_discards<F, Fut>(form: &str, start: F) -> anyhow::Result<()>
+where
+    F: FnOnce(Arc<Pool>, i64, Arc<AtomicI32>) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let name = unique_application_name();
+    let pool = Arc::new(Pool::build(
+        &database_url,
+        settings(&name, 2, Duration::from_secs(5)),
+    )?);
+    let (held, key) = hold_fresh_lock(&database_url).await?;
+    let pid = Arc::new(AtomicI32::new(0));
+    let task = tokio::spawn(start(pool.clone(), key, pid.clone()));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let blocked = loop {
+        let candidate = pid.load(Ordering::SeqCst);
+        if candidate != 0
+            && held
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE pid = $1 AND wait_event_type = 'Lock')",
+                    &[&candidate],
+                )
+                .await?
+                .try_get::<_, bool>(0)?
+        {
+            break candidate;
+        }
+        anyhow::ensure!(
+            !task.is_finished(),
+            "{form}: the form settled before it reached its lock wait"
+        );
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "{form}: the blocked statement never reached its lock wait"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    task.abort();
+    let joined = task.await;
+    anyhow::ensure!(
+        joined
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "{form}: the task was not cancelled"
+    );
+
+    // Both slots at once: the busy backend, if it went back, is one of them.
+    let (first, second) = tokio::time::timeout(REUSE_BOUND, async {
+        tokio::try_join!(pool.get(), pool.get())
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "{form}: two checkouts did not finish within 2 s; \
+             dropped unsettled pid {blocked} went back to the pool busy"
+        )
+    })??;
+    for client in [&first, &second] {
+        let row = tokio::time::timeout(
+            REUSE_BOUND,
+            client.query_one("SELECT pg_backend_pid()", &[]),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{form}: a dropped unsettled transaction returned busy pid {blocked} to the pool"
+            )
+        })??;
+        let reused: i32 = row.try_get(0)?;
+        anyhow::ensure!(
+            reused != blocked,
+            "{form}: the blocked backend pid {blocked} was handed out again"
+        );
+    }
+    drop((first, second));
+    drop(held);
+    Ok(())
+}
+
+#[tokio::test]
+async fn transaction_until_dropped_unsettled_discards_its_connection() -> anyhow::Result<()> {
+    dropped_unsettled_discards("transaction_until", |pool, key, pid| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        pool.transaction_until(deadline, None, async |transaction| {
+            pid.store(backend_pid(transaction).await?, Ordering::SeqCst);
+            transaction.query_one(BLOCK_ON_KEY, &[&key]).await?;
+            anyhow::Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dropped_unsettled_transaction_discards_its_connection() -> anyhow::Result<()> {
+    dropped_unsettled_discards("transaction", |pool, key, pid| async move {
+        pool.transaction(None, async |transaction| {
+            pid.store(backend_pid(transaction).await?, Ordering::SeqCst);
+            transaction.query_one(BLOCK_ON_KEY, &[&key]).await?;
+            anyhow::Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dropped_unsettled_transaction_with_local_discards_its_connection() -> anyhow::Result<()> {
+    dropped_unsettled_discards("transaction_with_local", |pool, key, pid| async move {
+        pool.transaction_with_local(
+            Some("SET LOCAL lock_timeout = 0"),
+            None,
+            async |transaction| {
+                pid.store(backend_pid(transaction).await?, Ordering::SeqCst);
+                transaction.query_one(BLOCK_ON_KEY, &[&key]).await?;
+                anyhow::Ok(())
+            },
+        )
+        .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dropped_unsettled_transaction_with_savepoints_discards_its_connection()
+-> anyhow::Result<()> {
+    dropped_unsettled_discards("transaction_with_savepoints", |pool, key, pid| async move {
+        pool.transaction_with_savepoints(None, async |transaction| {
+            pid.store(backend_pid(transaction).await?, Ordering::SeqCst);
+            transaction.query_one(BLOCK_ON_KEY, &[&key]).await?;
+            anyhow::Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dropped_unsettled_read_snapshot_discards_its_connection() -> anyhow::Result<()> {
+    dropped_unsettled_discards("read_snapshot", |pool, key, pid| async move {
+        pool.read_snapshot(async |transaction| {
+            pid.store(backend_pid(transaction).await?, Ordering::SeqCst);
+            transaction.query_one(BLOCK_ON_KEY, &[&key]).await?;
+            anyhow::Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dropped_unsettled_raw_statement_discards_its_connection() -> anyhow::Result<()> {
+    dropped_unsettled_discards("raw statement", |pool, key, pid| async move {
+        let client = pool.get().await?;
+        let (backend, ..) = session(&client).await?;
+        pid.store(backend, Ordering::SeqCst);
+        client.query_one(BLOCK_ON_KEY, &[&key]).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dropped_unsettled_raw_client_transaction_discards_its_connection() -> anyhow::Result<()> {
+    dropped_unsettled_discards("raw client transaction", |pool, key, pid| async move {
+        let mut client = pool.get().await?;
+        let (backend, ..) = session(&client).await?;
+        pid.store(backend, Ordering::SeqCst);
+        let transaction = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        transaction.query_one(BLOCK_ON_KEY, &[&key]).await?;
+        transaction.commit().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// The control for the raw rows: a raw checkout whose statement settled goes back and is reused.
+#[tokio::test]
+async fn settled_raw_statement_reuses_its_connection() -> anyhow::Result<()> {
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let name = unique_application_name();
+    // Pool::build refuses one slot, so the other slot stays held for the whole row.
+    let pool = Pool::build(&database_url, settings(&name, 2, Duration::from_secs(5)))?;
+    let _held = pool.get().await?;
+
+    let borrower = pool.get().await?;
+    let (settled, ..) = session(&borrower).await?;
+    borrower.query_one("SELECT 1", &[]).await?;
+    drop(borrower);
+
+    let reused = tokio::time::timeout(REUSE_BOUND, pool.get())
+        .await
+        .map_err(|_| anyhow::anyhow!("settled raw checkout was not handed out within 2 s"))??;
+    let (pid, ..) = session(&reused).await?;
+    anyhow::ensure!(
+        pid == settled,
+        "settled raw checkout was discarded instead of reused: pid {settled} became {pid}"
+    );
+    Ok(())
+}
+
+/// A configured reset bound, below the registry default, is the one a busy connection's
+/// recycle waits out before the pool discards it and opens a fresh one.
+#[tokio::test]
+async fn configured_recycle_timeout_bounds_the_checkout() -> anyhow::Result<()> {
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let configured = Duration::from_millis(300);
+    let ceiling = Duration::from_millis(900);
+    assert!(ceiling < default_recycle_timeout());
+    let name = unique_application_name();
+    let pool = Arc::new(Pool::build(
+        &database_url,
+        settings(&name, 2, Duration::from_secs(5)),
+    )?);
+    pool.set_recycle_timeout(configured);
+    // One slot stays held, so the next checkout can only recycle the busy connection.
+    let _held_slot = pool.get().await?;
+    let (held, key) = hold_fresh_lock(&database_url).await?;
+    let pid = Arc::new(AtomicI32::new(0));
+    let task = tokio::spawn({
+        let (pool, pid) = (pool.clone(), pid.clone());
+        async move {
+            let client = pool.get().await?;
+            let (backend, ..) = session(&client).await?;
+            pid.store(backend, Ordering::SeqCst);
+            client.query_one(BLOCK_ON_KEY, &[&key]).await?;
+            anyhow::Ok(())
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let blocked = loop {
+        let candidate = pid.load(Ordering::SeqCst);
+        if candidate != 0
+            && held
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE pid = $1 AND wait_event_type = 'Lock')",
+                    &[&candidate],
+                )
+                .await?
+                .try_get::<_, bool>(0)?
+        {
+            break candidate;
+        }
+        anyhow::ensure!(
+            !task.is_finished(),
+            "the statement settled before its lock wait"
+        );
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the blocked statement never reached its lock wait"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    task.abort();
+    anyhow::ensure!(
+        task.await
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "the task was not cancelled"
+    );
+
+    let started = Instant::now();
+    let replacement = pool.get().await?;
+    let waited = started.elapsed();
+    anyhow::ensure!(
+        waited < ceiling,
+        "the checkout took {waited:?}; the configured {configured:?} reset bound did not apply"
+    );
+    let (fresh, ..) = session(&replacement).await?;
+    anyhow::ensure!(
+        fresh != blocked,
+        "the blocked backend pid {blocked} was handed out again"
+    );
+    drop(held);
     Ok(())
 }

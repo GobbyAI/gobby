@@ -168,6 +168,9 @@ pub struct DriverHandle {
     /// Clones of the lease's senders, so `drain_by` fences the lease synchronously.
     mode: watch::Sender<Mode>,
     native_stop: watch::Sender<bool>,
+    /// The lease's outgoing native groups whose join has not ended.
+    #[cfg(test)]
+    unsettled: watch::Receiver<BTreeSet<usize>>,
 }
 
 impl DriverHandle {
@@ -176,19 +179,35 @@ impl DriverHandle {
         let (commands, receiver) = mpsc::unbounded_channel();
         let mode = watch::channel(Mode::Run).0;
         let native_stop = watch::channel(false).0;
+        let unsettled = watch::channel(BTreeSet::new()).0;
+        #[cfg(test)]
+        let observed = unsettled.subscribe();
         let task = tokio::spawn(command_loop(
             registry,
             deps,
             receiver,
             mode.clone(),
             native_stop.clone(),
+            unsettled,
         ));
         Self {
             commands,
             task,
             mode,
             native_stop,
+            #[cfg(test)]
+            unsettled: observed,
         }
+    }
+
+    /// Waits until no outgoing native's join is pending.
+    #[cfg(test)]
+    pub(crate) async fn settled(&self) {
+        let mut unsettled = self.unsettled.clone();
+        unsettled
+            .wait_for(BTreeSet::is_empty)
+            .await
+            .expect("the lease's command loop is still running");
     }
 
     /// Spawns `attachment`'s admission task.
@@ -196,6 +215,7 @@ impl DriverHandle {
         let _ = self.commands.send(Command::Attach(attachment, None));
     }
 
+    #[cfg(unix)]
     pub(crate) fn attach_after_open(
         &self,
         attachment: Attachment,
@@ -349,6 +369,7 @@ async fn command_loop(
     mut commands: mpsc::UnboundedReceiver<Command>,
     mode: watch::Sender<Mode>,
     native_stop: watch::Sender<bool>,
+    unsettled: watch::Sender<BTreeSet<usize>>,
 ) {
     let (admitted, mut admissions) = mpsc::unbounded_channel();
     let mut lease = Lease {
@@ -362,7 +383,7 @@ async fn command_loop(
         current: None,
         admitted,
         retiring: JoinSet::new(),
-        unsettled: watch::channel(BTreeSet::new()).0,
+        unsettled,
         settle_by: Instant::now(),
     };
     lease.start_natives(&BTreeSet::new());

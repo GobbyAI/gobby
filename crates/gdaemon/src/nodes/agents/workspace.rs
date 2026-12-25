@@ -1,10 +1,10 @@
 //! Workspace lifecycle for node-run agents: plan, prepare, remove, retry removals.
 
+use super::{NodeAgents, removal_lock::RemovalLock, state::WorkspaceRecord};
+#[cfg(unix)]
 use super::{
-    NodeAgents,
-    removal_lock::RemovalLock,
     repair::{self, RepairEnv},
-    state::{RunPhase, WorkspaceRecord},
+    state::RunPhase,
 };
 use crate::node_commands::{SpawnMode, SpawnWorkspace, WorkspaceMode};
 use anyhow::{Context, Result, ensure};
@@ -62,6 +62,7 @@ pub fn plan_workspace(
 /// workspace (unless reused) and repairs it. `cancel` is checked after the
 /// commit and again between create and repair. A cancel leaves the `preparing`
 /// record in place so cleanup stays durable.
+#[cfg(unix)]
 pub async fn prepare(
     agents: &NodeAgents,
     run_id: &str,
@@ -90,6 +91,7 @@ pub async fn prepare(
 }
 
 /// Records in the run's state that its create made the tree, so a removal may retire it.
+#[cfg(unix)]
 async fn mark_created(agents: &NodeAgents, run_id: &str) -> Result<()> {
     let mut state = agents.state.lock().await;
     let run = state
@@ -105,6 +107,7 @@ async fn mark_created(agents: &NodeAgents, run_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn checkpoint(cancel: &(dyn Fn() -> bool + Sync), step: &str) -> Result<()> {
     ensure!(!cancel(), "preparation cancelled {step}");
     Ok(())
@@ -208,6 +211,7 @@ fn existing_record(
     })
 }
 
+#[cfg(unix)]
 async fn create(record: &WorkspaceRecord) -> Result<()> {
     let base = record
         .base_branch

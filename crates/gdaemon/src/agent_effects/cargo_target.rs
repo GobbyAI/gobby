@@ -1,20 +1,22 @@
 //! Checkout Cargo cache removal policy.
 
+#[cfg(unix)]
 use crate::nodes::agents::sandbox::{checkout_component, safe_component};
 use gobby_core::{
     agent_build::{AGENT_BUILD_ROOT_KEY, validate_build_root},
     postgres_pool::Pool,
 };
+#[cfg(unix)]
 use rustix::{
     fd::OwnedFd,
     fs::{AtFlags, Dir, Mode, OFlags, fchmod, fstat, open, openat, unlinkat},
     io::{Errno, Result},
 };
-use std::{
-    ffi::OsStr,
-    path::{Component, Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::{ffi::OsStr, path::Component};
 
+#[cfg(unix)]
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -45,7 +47,8 @@ pub(crate) fn build_root(home: &Path, pool: &Pool) -> anyhow::Result<PathBuf> {
     Ok(configured.unwrap_or_else(|| home.join("cache")))
 }
 
-pub(super) fn cleanup_checkout_cargo_target_dir(
+#[cfg(unix)]
+pub(crate) fn cleanup_checkout_cargo_target_dir(
     build_root: &Path,
     checkout: &Path,
     project_id: &str,
@@ -68,6 +71,16 @@ pub(super) fn cleanup_checkout_cargo_target_dir(
     )
 }
 
+#[cfg(windows)]
+pub(crate) fn cleanup_checkout_cargo_target_dir(
+    _build_root: &Path,
+    _checkout: &Path,
+    _project_id: &str,
+) -> Option<String> {
+    Some("Cargo target cleanup requires a supported directory ownership proof".to_owned())
+}
+
+#[cfg(unix)]
 fn target_removal_refusal(
     build_root: &Path,
     cache_root: &Path,
@@ -102,6 +115,7 @@ fn target_removal_refusal(
     None
 }
 
+#[cfg(unix)]
 fn join_cleanup_errors(errors: impl IntoIterator<Item = String>) -> Option<String> {
     let mut unique = Vec::new();
     for error in errors {
@@ -112,6 +126,7 @@ fn join_cleanup_errors(errors: impl IntoIterator<Item = String>) -> Option<Strin
     (!unique.is_empty()).then(|| unique.join("; "))
 }
 
+#[cfg(unix)]
 fn remove_target_dir(build_root: &Path, cache_root: &Path, target: &Path) -> Option<String> {
     if let Some(refusal) = target_removal_refusal(build_root, cache_root, target, Path::is_symlink)
     {
@@ -123,6 +138,7 @@ fn remove_target_dir(build_root: &Path, cache_root: &Path, target: &Path) -> Opt
     }
 }
 
+#[cfg(unix)]
 fn remove_target(build_root: &Path, cache_root: &Path, target: &Path) -> Result<()> {
     let relative = cache_root
         .strip_prefix(build_root)
@@ -147,6 +163,7 @@ fn remove_target(build_root: &Path, cache_root: &Path, target: &Path) -> Result<
 
 // The target must be an ordinary directory. Child entries can be files or links;
 // clear_entry unlinks them without following links and recurses via descriptors.
+#[cfg(unix)]
 fn remove_directory(parent: &OwnedFd, name: &OsStr) -> Result<()> {
     let directory = openat(parent, name, DIRECTORY, Mode::empty())?;
     for entry in Dir::read_from(&directory)? {
@@ -159,6 +176,7 @@ fn remove_directory(parent: &OwnedFd, name: &OsStr) -> Result<()> {
     unlinkat(parent, name, AtFlags::REMOVEDIR)
 }
 
+#[cfg(unix)]
 fn make_directories_writable(directory: &OwnedFd) -> Result<()> {
     let mode = Mode::from_raw_mode(fstat(directory)?.st_mode);
     if !mode.contains(Mode::WUSR) {
@@ -179,6 +197,6 @@ fn make_directories_writable(directory: &OwnedFd) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "cargo_target/tests.rs"]
 mod tests;

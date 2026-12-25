@@ -1,4 +1,5 @@
-use std::sync::Mutex;
+use std::io;
+use std::sync::{Arc, Mutex};
 
 use gobby_workflows::event::{HookDecision, HookEventType};
 use serde_json::json;
@@ -383,24 +384,29 @@ async fn gobby_tool_output_is_not_scanned() {
 
 #[tokio::test]
 async fn guarded_step_failures_continue_the_body() {
-    for step in ["track", "handoff", "file_mutation", "finish_git"] {
+    for step in [
+        "track",
+        "handoff",
+        "shell_writes",
+        "file_mutation",
+        "adopt",
+        "finish_git",
+    ] {
         let ports = Recorder::shell().failing(step);
         let response = after_tool(&mut bash_event(), &ports).await;
 
         assert_plain_allow(response);
-        assert_eq!(ports.calls(), BASH_ORDER, "{step}");
+        let mut expected = BASH_ORDER.to_vec();
+        if step == "shell_writes" {
+            expected.retain(|call| *call != "adopt Some(\"fixture-tree\")");
+        }
+        assert_eq!(ports.calls(), expected, "{step}");
     }
 }
 
 #[tokio::test]
 async fn unguarded_step_failures_end_the_body() {
-    for (step, last) in [
-        ("normalize", 4),
-        ("job_tree", 5),
-        ("shell_writes", 6),
-        ("adopt", 8),
-        ("bindings", 10),
-    ] {
+    for (step, last) in [("normalize", 4), ("job_tree", 5), ("bindings", 10)] {
         let ports = Recorder::shell().failing(step);
         let response = after_tool(&mut bash_event(), &ports).await;
 
@@ -412,6 +418,52 @@ async fn unguarded_step_failures_end_the_body() {
             "{step}",
         );
         assert_eq!(ports.calls(), BASH_ORDER[..=last], "{step}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogOutput(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("log").write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn shell_write_failures_log_one_fixed_line_without_the_error() {
+    for (step, text) in [
+        ("shell_writes", "Failed to attribute worktree shell writes"),
+        ("adopt", "Failed to adopt shell writes to claimed tasks"),
+    ] {
+        let output = LogOutput::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer({
+                let output = output.clone();
+                move || output.clone()
+            })
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let ports = Recorder::shell().failing(step);
+        let response = after_tool(&mut bash_event(), &ports).await;
+        drop(guard);
+
+        assert_plain_allow(response);
+        let logged = String::from_utf8(output.0.lock().expect("log").clone()).expect("utf-8 log");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 1, "{step}: {logged}");
+        assert!(lines[0].contains(text), "{step}: {logged}");
+        assert!(lines[0].contains(SESSION), "{step}: {logged}");
+        assert!(
+            !logged.contains(&format!("{step} failed")),
+            "{step}: {logged}"
+        );
     }
 }
 

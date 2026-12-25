@@ -124,7 +124,7 @@ pub(super) fn account_reply(
 // Leave time for HTTP framing and delivery inside the ordinary wrapper's 30 seconds.
 const REPLY_BUDGET: Duration = Duration::from_secs(28);
 const PREPARE_REPLY_RESERVE: Duration = Duration::from_secs(3);
-const SLOW: Duration = Duration::from_secs(5);
+pub(super) const SLOW: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Phases {
@@ -179,6 +179,9 @@ pub(super) struct RequestBudget {
     deadline: Option<Instant>,
     requested_names: (String, String),
     phases: Mutex<Phases>,
+    pub(super) failure_attempt: std::sync::OnceLock<
+        std::sync::Arc<crate::front_door::hook_runtime::pre_dispatch_failure::FailureAttempt>,
+    >,
 }
 
 impl fmt::Debug for RequestBudget {
@@ -212,6 +215,7 @@ impl RequestBudget {
             deadline: ordinary.then_some(start + REPLY_BUDGET),
             requested_names: (log_name(server).to_owned(), log_name(tool).to_owned()),
             phases: Mutex::new(Phases::default()),
+            failure_attempt: std::sync::OnceLock::new(),
         })
     }
 
@@ -294,6 +298,10 @@ impl RequestBudget {
         server: &str,
         tool: &str,
     ) -> Response<Body> {
+        if let Some(attempt) = self.failure_attempt.get() {
+            attempt
+                .offer(crate::front_door::hook_runtime::pre_dispatch_failure::FailureKind::Elapsed);
+        }
         let reply = match self.expired() {
             Deadline::Known(reply) => {
                 let success = reply.get("success") == Some(&Value::Bool(true));
@@ -400,4 +408,31 @@ impl Write for ReplySize {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn assert_known_cutoff_wire(
+    attempt: std::sync::Arc<crate::front_door::hook_runtime::pre_dispatch_failure::FailureAttempt>,
+    failure: &Value,
+) -> anyhow::Result<()> {
+    let budget = RequestBudget::new(
+        &Uuid::new_v4().to_string(),
+        Instant::now() - REPLY_BUDGET,
+        true,
+        "fixture-tool",
+        "service",
+    )
+    .expect("valid versioned request");
+    budget
+        .failure_attempt
+        .set(attempt)
+        .expect("only one admitted attempt");
+    budget.publish_reply(failure, false);
+    let response = budget.reply_at_deadline(&Registry::new(), None, "fixture-tool", "service");
+    let expected = tag_reply(&rest_shapes::shape(failure.clone(), false));
+    anyhow::ensure!(response.status() == expected.status());
+    let actual = axum::body::to_bytes(response.into_body(), 4096).await?;
+    let expected = axum::body::to_bytes(expected.into_body(), 4096).await?;
+    anyhow::ensure!(actual == expected);
+    Ok(())
 }

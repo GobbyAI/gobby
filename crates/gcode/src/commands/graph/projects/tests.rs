@@ -91,6 +91,36 @@ mod falkor_store {
             "every code-index namespace once, sorted; other labels and project-less nodes are not \
              listed"
         );
+        assert_eq!(
+            read_existing_graph_project_ids(&mut live.0)?,
+            listed,
+            "the daemon's own listing reads the same namespaces"
+        );
+        Ok(())
+    }
+
+    /// An absent graph has no namespaces, and listing it does not create it.
+    #[test]
+    fn listing_an_absent_graph_does_not_create_it() -> anyhow::Result<()> {
+        let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
+            return Ok(());
+        };
+        let config = gobby_core::config::FalkorConfig {
+            host: store.host,
+            port: store.port,
+            password: Some(store.password),
+        };
+        let graph_name = gobby_test_support::falkor_store::unique_graph_name("gcode_projects");
+        let mut client = GraphClient::from_config(&config, &graph_name)?;
+
+        let listed = read_existing_graph_project_ids(&mut client)?;
+
+        let created = client.graph_exists()?;
+        if created {
+            client.delete_graph()?;
+        }
+        assert!(listed.is_empty(), "{listed:?}");
+        assert!(!created, "the listing must not create the graph");
         Ok(())
     }
 }

@@ -774,12 +774,15 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// (`src/gobby/servers/_app_ui.py:274-285,313-316`). Every other registered route a
 /// confined caller reaches is one Python does not serve it. Python's webhook list is global,
 /// and its GET serves a confined caller too (`src/gobby/servers/routes/mcp/webhooks.py:31`).
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 36] = [
+/// Its template list is served under the caller's selectors
+/// (`src/gobby/servers/routes/mcp/endpoints/templates.py:20`).
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 38] = [
     ("auth", "GET", "/api/auth/status"),
     ("auth", "POST", "/api/auth/logout"),
     ("health", "GET", "/api/health"),
     ("mcp_gateway", "GET", "/api/mcp/tools"),
     ("mcp_gateway", "GET", "/api/mcp/{}/tools"),
+    ("mcp_gateway", "GET", "/api/mcp/templates"),
     ("obs", "GET", "/api/admin/config"),
     ("obs", "GET", "/api/admin/stats"),
     ("obs", "GET", "/api/admin/tokens/timeseries"),
@@ -802,6 +805,9 @@ const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 36] = [
     ("projects", "GET", "/api/files/git-diff"),
     ("rules", "GET", "/api/rules"),
     ("rules", "GET", "/api/variables"),
+    // Python's skill list serves a confined caller (`src/gobby/servers/browser_sessions.py:81-87`,
+    // `src/gobby/servers/routes/skills.py:247-268`).
+    ("skills", "GET", "/api/skills"),
     ("source_control", "GET", "/api/source-control/status"),
     ("source_control", "GET", "/api/source-control/branches"),
     ("source_control", "GET", "/api/source-control/branches/"),

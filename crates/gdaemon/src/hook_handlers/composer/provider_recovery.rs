@@ -1,27 +1,16 @@
 use std::{
     future::Future,
-    sync::{Mutex, OnceLock},
-    time::Duration,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Utc};
-use gobby_agents::{
-    attention::AttentionState,
-    host::{
-        AttentionHost, NodeComposer, ResponseTargetError, ResponseTerminal, WakeEffect, WakeState,
-        WakeTerminal,
-    },
-    messaging::wake::{LiveWake, LiveWakeDispatcher, WakeRequest, WebChatWake},
-    turn::provider_failure::current_provider_failure,
-};
-use gobby_core::{
-    admission::Caller, domain_error::DomainError, postgres_pool::Pool, route_family::BoxFut,
-};
+use gobby_agents::turn::provider_failure::current_provider_failure;
+use gobby_core::postgres_pool::Pool;
 use gobby_sessions::hook_rows::HookMutationScope;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::hook_handlers::stop::RecoveryAttempt;
+use crate::hook_handlers::{shell_receipts::check_settlement_cutoff, stop::RecoveryAttempt};
 
 #[derive(Clone, Copy)]
 pub struct WakeBinding<'a> {
@@ -31,142 +20,81 @@ pub struct WakeBinding<'a> {
     pub external_id: &'a str,
 }
 
-pub async fn wake_after_binding_check(
+/// Whether `binding` is still admitted and `attempt` still names its current terminal provider
+/// failure. A resume is queued only after this passes.
+pub(super) async fn recovery_admitted(
     pool: &Pool,
     binding: WakeBinding<'_>,
-    dispatcher: &LiveWakeDispatcher,
-    host: &dyn AttentionHost,
-    web_chat: &dyn WebChatWake,
-    prompt: &str,
     attempt: RecoveryAttempt,
-) -> anyhow::Result<Option<LiveWake>> {
-    let host = RecoveryWakeHost {
-        inner: host,
+) -> anyhow::Result<bool> {
+    if attempt.session != binding.session || !still_admitted(pool, binding).await? {
+        return Ok(false);
+    }
+    let failure = current_provider_failure(
         pool,
-        binding,
-        attempt,
-        admitted: OnceLock::new(),
-    };
-    let request = WakeRequest {
-        session: binding.session,
-        prompt,
-        require_unread: false,
-        bypass_debounce: true,
-    };
-    let wake = dispatcher.dispatch(&host, web_chat, request).await?;
-    Ok((host.admitted.get() == Some(&true)).then_some(wake))
-}
-
-struct RecoveryWakeHost<'a> {
-    inner: &'a dyn AttentionHost,
-    pool: &'a Pool,
-    binding: WakeBinding<'a>,
-    attempt: RecoveryAttempt,
-    admitted: OnceLock<bool>,
-}
-
-impl RecoveryWakeHost<'_> {
-    async fn admits(&self, session: Uuid) -> anyhow::Result<bool> {
-        let binding = self.binding;
-        if self.attempt.session != session
-            || binding.session != session
-            || !still_admitted(self.pool, binding).await?
-        {
-            return Ok(false);
-        }
-        let failure = current_provider_failure(
-            self.pool,
-            session,
-            binding.scope,
-            binding.source,
-            binding.external_id,
-        )
-        .await?;
-        Ok(failure.is_some_and(|failure| {
-            failure.terminal
-                && failure.generation == self.attempt.generation
-                && failure.attempts == self.attempt.attempts
-        }))
-    }
-}
-
-impl AttentionHost for RecoveryWakeHost<'_> {
-    fn wake_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {
-        Box::pin(async move {
-            // The dispatcher makes this first read after acquiring its per-session lock.
-            // Subsequent terminal reads use the normal host revalidation.
-            if self.admitted.get().is_none() {
-                let admitted = self.admits(session).await.unwrap_or_else(|_| {
-                    tracing::warn!(session = %session, "provider recovery admission unavailable");
-                    false
-                });
-                let _ = self.admitted.set(admitted);
-            }
-            if self.admitted.get() == Some(&true) {
-                self.inner.wake_state(session).await
-            } else {
-                Ok(None)
-            }
-        })
-    }
-
-    fn response_terminal<'a>(
-        &'a self,
-        entry: &'a AttentionState,
-        caller: &'a Caller,
-    ) -> BoxFut<'a, Result<Box<dyn ResponseTerminal + 'a>, ResponseTargetError>> {
-        self.inner.response_terminal(entry, caller)
-    }
-
-    fn lock_terminal<'a>(
-        &'a self,
-        terminal_id: &'a str,
-    ) -> BoxFut<'a, Option<Box<dyn WakeTerminal + 'a>>> {
-        self.inner.lock_terminal(terminal_id)
-    }
-
-    fn node_composer<'a>(
-        &'a self,
-        terminal_id: &'a str,
-        machine_id: &'a str,
-    ) -> BoxFut<'a, NodeComposer> {
-        self.inner.node_composer(terminal_id, machine_id)
-    }
-
-    fn wake_sdk<'a>(&'a self, session: Uuid, prompt: &'a str) -> BoxFut<'a, WakeEffect> {
-        self.inner.wake_sdk(session, prompt)
-    }
-
-    fn record_wake(&self, session: Uuid, sent_at: DateTime<Utc>) -> BoxFut<'_, ()> {
-        self.inner.record_wake(session, sent_at)
-    }
+        binding.session,
+        binding.scope,
+        binding.source,
+        binding.external_id,
+    )
+    .await?;
+    Ok(failure.is_some_and(|failure| {
+        failure.terminal
+            && failure.generation == attempt.generation
+            && failure.attempts == attempt.attempts
+    }))
 }
 
 pub(super) async fn still_admitted(pool: &Pool, binding: WakeBinding<'_>) -> anyhow::Result<bool> {
-    let row = pool
-        .get()
-        .await?
-        .query_opt(
-            "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
-             AND source = $4 AND external_id = $5",
-            &[
-                &binding.session,
-                &binding.scope.machine_id,
-                &binding.scope.project_id,
-                &binding.source,
-                &binding.external_id,
-            ],
-        )
-        .await?;
+    still_admitted_until(pool, binding, None).await
+}
+
+pub(super) async fn still_admitted_until(
+    pool: &Pool,
+    binding: WakeBinding<'_>,
+    cutoff: Option<Instant>,
+) -> anyhow::Result<bool> {
+    let sql = "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
+             AND source = $4 AND external_id = $5";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 5] = [
+        &binding.session,
+        &binding.scope.machine_id,
+        &binding.scope.project_id,
+        &binding.source,
+        &binding.external_id,
+    ];
+    check_settlement_cutoff(cutoff)?;
+    let row = match cutoff {
+        Some(cutoff) => {
+            pool.transaction_until(cutoff.into(), None, async |txn| {
+                Ok::<_, anyhow::Error>(txn.query_opt(sql, &params).await?)
+            })
+            .await?
+        }
+        None => pool.get().await?.query_opt(sql, &params).await?,
+    };
     Ok(row.is_some())
 }
 
 /// Owns delayed recovery work and closes admission before cancelling it.
-pub struct RecoveryJobs(Mutex<Option<JoinSet<()>>>);
+pub struct RecoveryJobs {
+    jobs: Mutex<Option<JoinSet<()>>>,
+    #[cfg(test)]
+    scheduled: std::sync::atomic::AtomicUsize,
+}
 
 impl RecoveryJobs {
     pub fn new() -> Self {
-        Self(Mutex::new(Some(JoinSet::new())))
+        Self {
+            jobs: Mutex::new(Some(JoinSet::new())),
+            #[cfg(test)]
+            scheduled: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scheduled_jobs(&self) -> usize {
+        self.scheduled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn schedule(
@@ -175,7 +103,7 @@ impl RecoveryJobs {
         job: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
         let mut owner = self
-            .0
+            .jobs
             .lock()
             .map_err(|_| anyhow::anyhow!("provider recovery owner failed"))?;
         let tasks = owner
@@ -191,12 +119,30 @@ impl RecoveryJobs {
             tokio::time::sleep_until(deadline).await;
             job.await;
         });
+        #[cfg(test)]
+        self.scheduled
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn join_test_jobs(&self) -> anyhow::Result<()> {
+        let tasks = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("test job owner was poisoned"))?
+            .take();
+        if let Some(mut tasks) = tasks {
+            while let Some(result) = tasks.join_next().await {
+                result?;
+            }
+        }
         Ok(())
     }
 
     pub async fn shutdown(&self) {
         let tasks = self
-            .0
+            .jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();

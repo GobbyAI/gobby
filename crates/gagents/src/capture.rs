@@ -1,7 +1,9 @@
 //! Stores a run's terminal output, then stops the terminal, as `capture_then_kill_async` does
 //! in `src/gobby/agents/capture.py`.
 //!
-//! Dormant. No host binds [`RunTerminal`] yet.
+//! Dormant. No host binds [`RunTerminal`] yet. Nothing may call [`terminate_run`] until the
+//! caller hands each run it ended to the daemon's completion deliverer after commit, which
+//! also revokes the run's credentials, as Python's terminal transition does.
 //! The capture runs outside the write fence. An admitted stop runs inside it, holding the run
 //! row from its last check through the host stop; any other stop runs outside it.
 
@@ -270,9 +272,11 @@ pub(crate) async fn stop_recorded(
             Ok(Held::OtherAttempt) => return Err(StopFailure::OtherAttempt),
             Err(failure) => (failure_note(&failure.code), true),
         };
-        let present = is_present(terminal, bound).await?;
-        // A capture stored earlier outlives a later failure to read a terminal that is gone.
-        if !failed || present || state.capture_id.is_none() {
+        // The output of an attempt that was replaced meanwhile is not stored.
+        is_present(terminal, bound).await?;
+        // A capture stored earlier outlives a later failure to read the terminal. Python keeps
+        // it only once the terminal is gone (`src/gobby/agents/capture.py`).
+        if !failed || state.capture_id.is_none() {
             let capture = TerminalCapture {
                 text: &output.text,
                 truncated: output.truncated,
@@ -484,10 +488,24 @@ pub(crate) async fn end_admitted_run(
     composed: Option<&ComposedResult>,
     admitted: Option<&Admitted>,
 ) -> Result<(EndedRun, StoredEnding), StopFailure> {
+    end_bound_run(pool, sessions, request, stopped, composed, admitted, None).await
+}
+
+/// [`end_admitted_run`], which with `expected` also leaves the run as it is once its terminal
+/// row is gone or holds another attempt than the one admitted.
+pub(crate) async fn end_bound_run(
+    pool: &Pool,
+    sessions: StatusSink,
+    request: &RunTermination<'_>,
+    stopped: &StoppedTerminal,
+    composed: Option<&ComposedResult>,
+    admitted: Option<&Admitted>,
+    expected: Option<&TerminalIncarnation>,
+) -> Result<(EndedRun, StoredEnding), StopFailure> {
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
     let (status, ended_here, stored) = pool
         .fenced_transaction(None, async |tx| {
-            end_run(tx, sessions, request, &error, composed, admitted).await
+            end_run(tx, sessions, request, &error, composed, admitted, expected).await
         })
         .await
         .map_err(StopFailure::Ending)?
@@ -509,6 +527,7 @@ async fn end_run(
     error: &str,
     composed: Option<&ComposedResult>,
     admitted: Option<&Admitted>,
+    expected: Option<&TerminalIncarnation>,
 ) -> Result<Option<(RunStatus, bool, StoredEnding)>, RunReadError> {
     let intent = &request.intent;
     let Some(row) = tx
@@ -548,8 +567,17 @@ async fn end_run(
             return Ok(Some((status, false, stored)));
         }
     }
-    if let Some(terminal_id) = terminal_id {
-        get_for_update(tx, terminal_id).await?;
+    let locked = match terminal_id {
+        Some(terminal_id) => get_for_update(tx, terminal_id).await?,
+        None => None,
+    };
+    if let Some(expected) = expected
+        && locked.as_ref().is_none_or(|terminal| {
+            terminal.id != expected.terminal_id
+                || terminal.attempt_generation != expected.attempt_generation
+        })
+    {
+        return Ok(Some((status, false, stored)));
     }
     let cancelled = intent.action == TerminalAction::Cancel;
     let (status, error, terminal_reason) = match intent.action {

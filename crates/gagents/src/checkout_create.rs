@@ -35,16 +35,22 @@ use crate::checkout_gate::{Principal, admit, failure};
 use crate::checkout_tools::{NO_PROJECT, create_input_schema, project_root_at};
 use crate::effects::CreateEffects;
 
+pub use git::{Base, checkout_dir_name, select_base};
 pub(crate) use http::{HTTP_PATH, http};
 
 /// A create refusal: Python's `WorktreeCreationResult` failure fields.
-pub(crate) struct Failure {
+pub struct Failure {
     error: String,
     code: &'static str,
     existing: Option<(String, String)>,
 }
 
 impl Failure {
+    /// Python's `error` text.
+    pub fn error(&self) -> &str {
+        &self.error
+    }
+
     fn new(error: impl Into<String>, code: &'static str) -> Self {
         Self {
             error: error.into(),
@@ -290,7 +296,7 @@ async fn resolve(
 }
 
 /// This machine's checkout of `project`.
-async fn checkout_root(
+pub(crate) async fn checkout_root(
     pool: &Pool,
     local: Uuid,
     project: Uuid,

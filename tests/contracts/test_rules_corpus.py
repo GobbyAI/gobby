@@ -886,7 +886,7 @@ def test_variable_delta_records_a_boolean_replaced_by_a_number() -> None:
     )
 
 
-def test_cli_internal_request_skips_declared_group() -> None:
+def test_cli_internal_request_replays_the_declared_guard() -> None:
     cases = _load_committed_cases()
     _assert_enough(cases)
     _assert_scenarios_present(cases, CLI_INTERNAL_IDS)
@@ -894,11 +894,13 @@ def test_cli_internal_request_skips_declared_group() -> None:
         case = next(case for case in cases if scenario_id in case["scenario_ids"])
         assert case["event"]["type"] == event_type, case["id"]
         assert case["event"]["metadata"].get("_cli_internal_request") is True, case["id"]
-        skipped = set(case["expect"].get(SKIPPED_GROUPS_KEY, []))
-        declared = {rule["group"] for rule in case["rules"] if "group" in rule}
-        assert skipped and skipped <= declared, f"{case['id']} skips no group its rules declare"
-        assert any(rule.get("group") not in skipped for rule in case["rules"]), case["id"]
-        assert rules_corpus.replay_case(case) == case["expect"], case["id"]
+        replay = rules_corpus.replay_case(case)
+        assert replay == case["expect"], case["id"]
+        assert SKIPPED_GROUPS_KEY not in replay, case["id"]
+        guard = "event.metadata.get('_cli_internal_request') is not True"
+        controls = {rule["name"] for rule in case["rules"] if rule.get("when") != guard}
+        observed = {row["rule"] for row in replay["effect_log"] if row.get("effect") == "observe"}
+        assert len(controls) == 2 and observed == controls, case["id"]
 
 
 def test_exporter_records_through_recorder() -> None:

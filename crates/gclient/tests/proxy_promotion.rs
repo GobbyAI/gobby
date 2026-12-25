@@ -8,10 +8,13 @@
 
 use super::mock_daemon;
 
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use crossterm::event::{KeyCode, KeyModifiers};
 use gobby_client::app::run_live_loop;
 use gobby_client::daemon::LiveDaemon;
@@ -19,26 +22,38 @@ use gobby_client::frame_source::Transport;
 use gobby_client::teardown::TerminalGuard;
 use gobby_client::ui::Chrome;
 use gobby_client::{FrameDelivery, Workspace};
+#[cfg(unix)]
 use gobby_terminal::input::TerminalKey;
+#[cfg(unix)]
 use gobby_terminal::protocol::ClientMessage;
+#[cfg(unix)]
 use gobby_terminal::raw_input::RawInputEvent;
-use mock_daemon::{live_workspace_on_direct_host, DirectHost, MockDaemon};
+use mock_daemon::MockDaemon;
+#[cfg(unix)]
+use mock_daemon::{live_workspace_on_direct_host, DirectHost};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+#[cfg(unix)]
 use tracing::subscriber::DefaultGuard;
 
 const WAIT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const KEY_BOUND: Duration = Duration::from_millis(1500);
+#[cfg(unix)]
 const PROXY_NATIVE_INPUT: &str =
     "this terminal's input runs on its host stream; reattaching it, so the key was not sent";
+#[cfg(unix)]
 const INPUT_QUEUE_FULL: &str = "too much typed while the terminal reattached; the rest was dropped";
+#[cfg(unix)]
 const DIRECT_ATTACH_FAILED: &str = "direct attach failed; typed input was not sent";
 
+#[cfg(unix)]
 struct LogWriter(Arc<Mutex<Vec<u8>>>);
 
+#[cfg(unix)]
 impl io::Write for LogWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0
@@ -55,6 +70,7 @@ impl io::Write for LogWriter {
 
 /// Records this thread's log lines until the guard drops. The tests run on
 /// tokio's current-thread runtime, so the live loop's lines land here too.
+#[cfg(unix)]
 fn capture_logs() -> (DefaultGuard, Arc<Mutex<Vec<u8>>>) {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let writer = Arc::clone(&captured);
@@ -67,6 +83,7 @@ fn capture_logs() -> (DefaultGuard, Arc<Mutex<Vec<u8>>>) {
     (tracing::subscriber::set_default(subscriber), captured)
 }
 
+#[cfg(unix)]
 fn log_lines(captured: &Arc<Mutex<Vec<u8>>>, stage: &str) -> Vec<String> {
     let bytes = captured.lock().expect("captured logs").clone();
     String::from_utf8(bytes)
@@ -98,6 +115,7 @@ fn request_field(mock: &MockDaemon, kind: &str, field: &str) -> Vec<Option<Strin
         .collect()
 }
 
+#[cfg(unix)]
 async fn wait_for_websocket_requests(mock: &MockDaemon, kind: &str, expected: usize) {
     timeout(WAIT, async {
         while websocket_requests(mock, kind).len() < expected {
@@ -156,6 +174,7 @@ fn show_roster(workspace: &Workspace<LiveDaemon>, chrome: &mut Chrome) {
     }
 }
 
+#[cfg(unix)]
 async fn send_key(input: &mpsc::Sender<RawInputEvent>, code: KeyCode) {
     input
         .send(RawInputEvent::Key(TerminalKey::new(
@@ -166,10 +185,12 @@ async fn send_key(input: &mpsc::Sender<RawInputEvent>, code: KeyCode) {
         .expect("live loop input");
 }
 
+#[cfg(unix)]
 fn is_input(message: &ClientMessage, data: &[u8]) -> bool {
     matches!(message, ClientMessage::Input { data: typed } if typed == data)
 }
 
+#[cfg(unix)]
 async fn typed_on_host(host: &DirectHost, data: &[u8]) -> Vec<ClientMessage> {
     host.wait_for("the typed key on the host stream", |seen| {
         seen.iter().any(|message| is_input(message, data))
@@ -178,6 +199,7 @@ async fn typed_on_host(host: &DirectHost, data: &[u8]) -> Vec<ClientMessage> {
 }
 
 /// The attachment the host bound last before `data` was typed.
+#[cfg(unix)]
 fn bound_before_input(seen: &[ClientMessage], data: &[u8]) -> Option<String> {
     let typed = seen.iter().position(|message| is_input(message, data))?;
     seen[..typed]
@@ -193,6 +215,7 @@ fn bound_before_input(seen: &[ClientMessage], data: &[u8]) -> Option<String> {
 /// the host's direct locator when `with_locator`. Unlike
 /// `live_workspace_on_direct_host`, the first attach may land on either
 /// transport.
+#[cfg(unix)]
 async fn live_workspace(
     mock: &MockDaemon,
     host: &DirectHost,
@@ -200,17 +223,27 @@ async fn live_workspace(
     with_locator: bool,
     delivery: FrameDelivery,
 ) -> (Workspace<LiveDaemon>, tempfile::TempDir) {
+    mock.serve_direct_attach(host.attach_locator(terminal_id));
+    let locator = with_locator.then(|| host.roster_attach(terminal_id));
+    workspace_with_locator(mock, terminal_id, locator, delivery).await
+}
+
+async fn workspace_with_locator(
+    mock: &MockDaemon,
+    terminal_id: &str,
+    locator: Option<Value>,
+    delivery: FrameDelivery,
+) -> (Workspace<LiveDaemon>, tempfile::TempDir) {
     let home = tempfile::tempdir().expect("gobby home");
     std::fs::write(home.path().join("bootstrap.yaml"), "api_key: local-token\n")
         .expect("write bootstrap api key");
-    mock.serve_direct_attach(host.attach_locator(terminal_id));
     let mut row = json!({
         "terminal_id": terminal_id,
         "backend": "native",
         "state": "live",
     });
-    if with_locator {
-        row["attach"] = host.roster_attach(terminal_id);
+    if let Some(locator) = locator {
+        row["attach"] = locator;
     }
     for _ in 0..2 {
         mock.enqueue(
@@ -239,6 +272,7 @@ async fn live_workspace(
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_failed_initial_direct_attach_is_promoted_after_a_bounded_proxy_interval() {
     let (log_guard, logs) = capture_logs();
     let mock = MockDaemon::start("local-token").await;
@@ -346,6 +380,7 @@ async fn a_failed_initial_direct_attach_is_promoted_after_a_bounded_proxy_interv
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_recovered_proxy_pane_is_promoted_and_types_direct() {
     let (log_guard, logs) = capture_logs();
     let mock = MockDaemon::start("local-token").await;
@@ -438,9 +473,16 @@ async fn idle_proxy_pane(
     let mock = MockDaemon::start("local-token").await;
     mock.use_unique_attachment_ids();
     let terminal_id = "terminal-proxy-only";
-    let host = DirectHost::start("epoch-1").await;
+    let locator = with_locator.then(|| {
+        json!({
+            "backend": "native",
+            "frame_host_epoch": "epoch-1",
+            "host_socket": "/unused/frame.sock",
+            "host_terminal_id": terminal_id,
+        })
+    });
     let (mut workspace, _home) =
-        live_workspace(&mock, &host, terminal_id, with_locator, delivery).await;
+        workspace_with_locator(&mock, terminal_id, locator, delivery).await;
     let pane_id = workspace.pane_for_terminal(terminal_id).expect("pane");
 
     let mut terminal = Terminal::new(TestBackend::new(48, 12)).expect("test terminal");
@@ -470,7 +512,6 @@ async fn idle_proxy_pane(
     result.expect("proxy-only loop");
     let transport = workspace.pane(pane_id).transport();
     let kinds = request_field(&mock, "terminal_attach", "frame_delivery");
-    host.shutdown().await;
     mock.shutdown().await;
     (reattached, kinds, transport)
 }
@@ -491,6 +532,7 @@ async fn proxy_delivery_never_tries_a_direct_attach() {
     assert_eq!(transport, Some(Transport::Proxy));
 }
 
+#[cfg(unix)]
 fn alerts(chrome: &Chrome, title: &str) -> usize {
     chrome
         .alert_log
@@ -502,6 +544,7 @@ fn alerts(chrome: &Chrome, title: &str) -> usize {
 /// A key typed into a native pane on the proxy is held, not refused: the pane
 /// promotes at once, and the held key goes out on the host stream in time.
 #[tokio::test]
+#[cfg(unix)]
 async fn a_key_held_on_a_native_proxy_pane_reaches_the_host_once_promoted() {
     let mock = MockDaemon::start("local-token").await;
     mock.use_unique_attachment_ids();
@@ -563,6 +606,7 @@ async fn a_key_held_on_a_native_proxy_pane_reaches_the_host_once_promoted() {
 /// When the direct attach a held key waits on fails, the key is dropped with a
 /// visible toast, and the pane records the failure while it stays on the proxy.
 #[tokio::test]
+#[cfg(unix)]
 async fn a_key_held_for_a_failed_direct_attach_is_dropped_visibly() {
     let (log_guard, logs) = capture_logs();
     let mock = MockDaemon::start("local-token").await;
@@ -638,6 +682,7 @@ async fn a_key_held_for_a_failed_direct_attach_is_dropped_visibly() {
 /// A paste larger than the held-input bound is reported, not refused by pane
 /// kind, and nothing of it reaches the host.
 #[tokio::test]
+#[cfg(unix)]
 async fn a_paste_past_the_held_input_bound_is_reported() {
     let mock = MockDaemon::start("local-token").await;
     mock.use_unique_attachment_ids();

@@ -14,6 +14,8 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
 use crate::model::ChannelConfig;
+use crate::telegram_decisions::{EditError, StoredEdit};
+use crate::webhook_ingress::VerifiedTeamsDelivery;
 
 /// Why an adapter call did not complete. The text never carries a secret or message content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -29,6 +31,10 @@ pub enum AdapterError {
     /// (`src/gobby/communications/lifecycle.py:49-66`).
     #[error("platform unavailable: {0}")]
     Transient(String),
+    /// A verified push whose payload cannot be read (the `ValueError` of Python's
+    /// `parse_webhook`). The platform need not send it again.
+    #[error("malformed webhook payload")]
+    Malformed,
     /// The adapter does not offer this operation (Python's `NotImplementedError`).
     #[error("operation not supported by this adapter")]
     Unsupported,
@@ -46,8 +52,8 @@ pub trait SecretLookup: Send + Sync {
 /// How inbound traffic reached the daemon.
 #[derive(Debug, Clone, Copy)]
 pub enum InboundDelivery<'a> {
-    /// The platform pushed it: a signed webhook, a bridge or a gateway event. The adapter
-    /// verifies the signature with the channel's secret before reading the payload.
+    /// The platform pushed it: a signed webhook, a bridge or a gateway event. The channel's
+    /// ingress or the adapter verifies authenticity before the payload is parsed.
     Pushed {
         payload: &'a [u8],
         headers: &'a [(String, String)],
@@ -75,10 +81,20 @@ pub struct InboundAttachment {
 }
 
 /// What an outbound file is: its name and MIME type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutboundAttachment {
     pub filename: String,
     pub content_type: String,
+    pub platform_url: Option<String>,
+}
+
+impl std::fmt::Debug for OutboundAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundAttachment")
+            .field("filename", &self.filename)
+            .field("content_type", &self.content_type)
+            .finish()
+    }
 }
 
 /// A downloaded inbound file: the name and type it was stored under (Telegram can rename a
@@ -140,14 +156,32 @@ pub trait ChannelAdapter: Send + Sync {
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()>;
 
+    /// Opens a connection for the native daemon owner.
+    fn connect_native<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        secrets: &'a dyn SecretLookup,
+    ) -> AdapterCall<'a, ()> {
+        self.connect(channel, secrets)
+    }
+
     /// Closes the connection (Python's `shutdown`). Like `connect`, it must finish within a
     /// deadline of its own.
     fn disconnect(&self) -> AdapterCall<'_, ()>;
 
-    /// Reads inbound messages from a push or a poll. A push whose signature does not verify
-    /// is refused with [`AdapterError::Config`] and yields no message.
+    /// Reads inbound messages from a verified push or a poll. Ingress verifies the push before
+    /// delivering it, or the adapter verifies the push before reading its payload.
     fn inbound<'a>(&'a self, delivery: InboundDelivery<'a>)
     -> AdapterCall<'a, Vec<InboundMessage>>;
+
+    /// Reads a Teams Activity admitted by webhook ingress for its selected channel.
+    /// Existing decoders keep receiving the original bytes and headers as a push.
+    fn inbound_verified_teams<'a>(
+        &'a self,
+        delivery: VerifiedTeamsDelivery<'a>,
+    ) -> AdapterCall<'a, Vec<InboundMessage>> {
+        self.inbound(delivery.into_pushed())
+    }
 
     /// Confirms to the platform the polled messages the daemon stored, so it does not deliver
     /// them again (Python's `acknowledge_messages`).
@@ -156,13 +190,23 @@ pub trait ChannelAdapter: Send + Sync {
     /// Sends a message; the platform's message id when it returns one.
     fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>>;
 
-    /// Sends the stored file at `file`, described by `attachment`, with a message; the
-    /// platform's message id when it returns one.
+    /// Rewrites an existing stored message in place when the adapter supports it.
+    fn edit_stored<'a>(&'a self, _edit: StoredEdit<'a>) -> BoxFut<'a, Result<(), EditError>> {
+        Box::pin(async {
+            Err(EditError::NotApplied(
+                "stored message edits are unsupported".into(),
+            ))
+        })
+    }
+
+    /// Sends `bytes`, the admitted file described by `attachment`, with a message; the
+    /// platform's message id when it returns one. No path reaches the adapter, so nothing
+    /// reopens the source.
     fn send_attachment<'a>(
         &'a self,
         message: &'a OutboundMessage,
         attachment: &'a OutboundAttachment,
-        file: &'a Path,
+        bytes: &'a [u8],
     ) -> AdapterCall<'a, Option<String>>;
 
     /// Downloads an inbound message's file into `into` and says what it stored.

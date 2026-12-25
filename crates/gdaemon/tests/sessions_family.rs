@@ -1339,6 +1339,34 @@ fn agent_variable_routes_use_the_current_mutual_run_binding() -> anyhow::Result<
         Ok(())
     })
 }
+
+/// An agent-run session `SESSION` with an enabled step instance, and the definition `role`
+/// without capabilities.
+async fn seed_variable_caller(client: &tokio_postgres::Client, role: &str) -> anyhow::Result<()> {
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+             VALUES ('{SESSION}', 'variable-caller', '{MACHINE}', 'codex', '{PROJECT}', 1),
+                    ('{RUN}', 'variable-parent', '{MACHINE}', 'codex', '{PROJECT}', 2);
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     agent_name, provider, prompt, status)
+             VALUES ('{RUN}', '{MACHINE}', '{RUN}', '{SESSION}', '{role}', 'codex', 'fixture', 'running');
+             UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SESSION}';
+             INSERT INTO session_variables (session_id, variables) VALUES ('{SESSION}', '{{}}');
+             INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
+                                               variables, snapshot_json)
+             VALUES (gen_random_uuid(), '{SESSION}', '{role}', 'wait',
+                     '{{\"phase\":\"wait\"}}', '{{\"steps\":[{{\"name\":\"wait\"}}]}}');
+             INSERT INTO agent_definitions (id, project_id, name, definition_json)
+             VALUES (gen_random_uuid(), '{PROJECT}', '{role}',
+                     '{{\"name\":\"{role}\",\"prompts\":{{\"agent\":\"Fixture\"}},
+                        \"workflows\":{{\"rule_selectors\":{{\"include\":[]}}}},
+                        \"capabilities\":[]}}');"
+        ))
+        .await?;
+    Ok(())
+}
+
 #[test]
 fn variable_gate_refuses_each_python_branch() -> anyhow::Result<()> {
     const ROLE: &str = "fixture-variable-writer";
@@ -1351,25 +1379,7 @@ fn variable_gate_refuses_each_python_branch() -> anyhow::Result<()> {
                                    FROM agent_step_instances s)";
     with_sessions_hub(async |door, pool, agent, _| {
         let client = pool.get().await?;
-        client.batch_execute(&format!(
-            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
-             VALUES ('{SESSION}', 'variable-caller', '{MACHINE}', 'codex', '{PROJECT}', 1),
-                    ('{RUN}', 'variable-parent', '{MACHINE}', 'codex', '{PROJECT}', 2);
-             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
-                                     agent_name, provider, prompt, status)
-             VALUES ('{RUN}', '{MACHINE}', '{RUN}', '{SESSION}', '{ROLE}', 'codex', 'fixture', 'running');
-             UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SESSION}';
-             INSERT INTO session_variables (session_id, variables) VALUES ('{SESSION}', '{{}}');
-             INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
-                                               variables, snapshot_json)
-             VALUES (gen_random_uuid(), '{SESSION}', '{ROLE}', 'wait',
-                     '{{\"phase\":\"wait\"}}', '{{\"steps\":[{{\"name\":\"wait\"}}]}}');
-             INSERT INTO agent_definitions (id, project_id, name, definition_json)
-             VALUES (gen_random_uuid(), '{PROJECT}', '{ROLE}',
-                     '{{\"name\":\"{ROLE}\",\"prompts\":{{\"agent\":\"Fixture\"}},
-                        \"workflows\":{{\"rule_selectors\":{{\"include\":[]}}}},
-                        \"capabilities\":[]}}');"
-        )).await?;
+        seed_variable_caller(&client, ROLE).await?;
 
         let no_caller = recording("sessions_http_admission_post_sessions_variables_set_api_key");
         let no_grant = recording("callers_post_sessions_x_variables_set_agent_run_live");
@@ -4174,6 +4184,107 @@ fn mark_loop_complete_writes_the_recorded_stop_reason() -> anyhow::Result<()> {
             .await?
             .get(0);
         assert_eq!(variables, json!({"keep": true, "stop_reason": "completed"}));
+        Ok(())
+    })
+}
+
+/// The HTTP variable route refuses the prompt and found-work state at both scopes, for a caller
+/// that may write other variables. The row needs the test hub and fails without it.
+#[test]
+fn variable_route_refuses_turn_end_state() -> anyhow::Result<()> {
+    const ROLE: &str = "fixture-variable-writer";
+    const SNAPSHOT: &str = "SELECT (SELECT variables FROM session_variables),
+                                   (SELECT variables FROM agent_step_instances)";
+    gobby_test_support::hub_guard::database_url_for_tests()?;
+    with_sessions_hub(async |door, pool, agent, _| {
+        let client = pool.get().await?;
+        seed_variable_caller(&client, ROLE).await?;
+        client
+            .execute(
+                "UPDATE session_variables SET variables = $1",
+                &[&json!({"_agent_type": ROLE})],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE agent_definitions SET definition_json =
+                 jsonb_set(definition_json, '{capabilities}', $1)",
+                &[&json!(["write_session_variables"])],
+            )
+            .await?;
+        let write = async |name: &str, scope: &str| {
+            let request = json!({"request": {
+                "method": "POST",
+                "path": format!("/api/sessions/{SESSION}/variables/set"),
+                "headers": {
+                    "x-gobby-caller-project-id": PROJECT,
+                    "x-gobby-session-id": SESSION,
+                    "x-gobby-agent-run-id": RUN,
+                },
+                "body": {"name": name, "value": "next", "scope": scope},
+            }});
+            elected_request(door, &request, Some(("authorization", agent))).await
+        };
+        // The caller may write variables, so a refusal below comes from the name.
+        anyhow::ensure!(
+            write("synthetic_flag", "session").await
+                == (
+                    200,
+                    json!({"success": true, "value": "next", "scope": "session"})
+                )
+        );
+        let before = client.query_one(SNAPSHOT, &[]).await?;
+
+        let mut mismatches = Vec::new();
+        for name in [
+            "_current_user_prompt",
+            "_found_work_deferred_tasks",
+            "_found_work_gate_armed_at",
+        ] {
+            let expected = (
+                200,
+                json!({"success": false, "error": format!(
+                    "Rule enforced by Gobby: [native-variable-authority]\n\
+                     Native set_variable may not change the reserved variable '{name}'. \
+                     set_variable remains available for other permitted variables."
+                )}),
+            );
+            for scope in ["session", "step"] {
+                let result = write(name, scope).await;
+                if result != expected {
+                    mismatches.push(format!(
+                        "{name} at {scope}: observed {result:?}, expected {expected:?}"
+                    ));
+                }
+            }
+        }
+        let after = client.query_one(SNAPSHOT, &[]).await?;
+        for (column, layer) in [(0, "session"), (1, "step")] {
+            if before.get::<_, Value>(column) != after.get::<_, Value>(column) {
+                mismatches.push(format!("changed {layer} variables"));
+            }
+        }
+        anyhow::ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    })
+}
+
+/// `gobby sessions restore --all` (#26880): the batch route admits no agent bearer and no
+/// confined browser, so neither gets a restore list.
+#[test]
+fn restore_all_admits_no_agent_or_confined_browser() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, _pool, agent, confined| {
+        for (header, value) in [("authorization", agent), ("cookie", confined)] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/sessions/restore-transcripts")
+                .header("host", "localhost")
+                .header(header, value)
+                .body(Body::empty())?;
+            let (status, body) = answer(door, request).await;
+            assert_ne!(status, 200, "{header}: {body}");
+            assert!(!body.is_array(), "{header}: {body}");
+        }
         Ok(())
     })
 }

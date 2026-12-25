@@ -1,36 +1,57 @@
 //! Lifecycle boundaries use real Unix control sockets and an identity-checked process.
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use gobby_core::bootstrap::RouteBackend;
+#[cfg(unix)]
 use gobby_terminals::control::{ControlClient, PROTOCOL_VERSION};
+#[cfg(unix)]
 use gobby_terminals::family::{RouteLatch, SupervisorMode, TerminalFamily, WsRoutes};
+#[cfg(unix)]
 use gobby_terminals::frames::{
     ClientMessage, FrameError, RenderEncoding, ServerMessage, TerminalFrame, decode_frame,
     encode_frame,
 };
+#[cfg(unix)]
 use gobby_terminals::host::PostgresEpochAuthority;
 use gobby_terminals::host::READY_DEADLINE;
 use gobby_terminals::host::{
     EpochAuthority, EpochBinding, HostFailure, HostOptions, HostStatus, HostSupervisor,
 };
 use gobby_terminals::repository::{State, Terminal};
-use gobby_terminals::ws::{AttachFailure, EffectUnavailable, HostAttach, Locator};
-use serde_json::{Value, json};
+use gobby_terminals::ws::{AttachFailure, HostAttach};
+#[cfg(unix)]
+use gobby_terminals::ws::{EffectUnavailable, Locator};
+#[cfg(unix)]
+use gobby_test_support::signed_bash::{LaunchDir, launch_dir};
+#[cfg(unix)]
+use serde_json::Value;
+use serde_json::json;
+#[cfg(unix)]
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use tokio::sync::oneshot;
+#[cfg(unix)]
 use tokio::task::JoinHandle;
 
 use super::common::terminal;
 
+#[cfg(unix)]
 struct Rows(Vec<EpochBinding>);
 
+#[cfg(unix)]
 impl EpochAuthority for Rows {
     fn bindings<'a>(
         &'a self,
@@ -47,30 +68,22 @@ impl EpochAuthority for Rows {
     }
 }
 
+#[cfg(unix)]
 struct HostFixture {
-    dir: TempDir,
+    dir: LaunchDir,
     process: Child,
     connections: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
+#[cfg(unix)]
 impl HostFixture {
     async fn new(hello_error: Option<&str>, protocol: u32, bad_pid: bool) -> Self {
-        let dir = TempDir::new().unwrap();
+        let dir = launch_dir().unwrap();
         let binary = dir.path().join("gterm");
         // A shell builtin keeps the named host alive without multicall dispatch.
-        std::fs::copy("/bin/bash", &binary).unwrap();
-        #[cfg(target_os = "macos")]
-        assert!(
-            Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&binary)
-                .output()
-                .unwrap()
-                .status
-                .success(),
-            "identity fixture executable must be signed before launch"
-        );
+        gobby_test_support::signed_bash::link_signed_bash(&binary)
+            .expect("place identity fixture executable");
         let process = Command::new(&binary)
             .args(["-c", "read -r line"])
             .stdin(Stdio::piped())
@@ -183,6 +196,7 @@ impl HostFixture {
     }
 }
 
+#[cfg(unix)]
 impl Drop for HostFixture {
     fn drop(&mut self) {
         self.task.abort();
@@ -191,6 +205,7 @@ impl Drop for HostFixture {
     }
 }
 
+#[cfg(unix)]
 fn binding(machine: &str, epoch: &str) -> EpochBinding {
     EpochBinding {
         machine_id: machine.into(),
@@ -201,6 +216,7 @@ fn binding(machine: &str, epoch: &str) -> EpochBinding {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn same_epoch_adopts_singleflight() {
     let mut host = HostFixture::new(None, 1, false).await;
     let token = std::fs::read(host.dir.path().join("gterm-control.token")).unwrap();
@@ -235,6 +251,7 @@ async fn same_epoch_adopts_singleflight() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn reconciled_claim_inventory_authenticates_the_host_and_checks_the_database_lease()
 -> anyhow::Result<()> {
     let hub = crate::common::Hub::new().await?;
@@ -280,6 +297,7 @@ async fn reconciled_claim_inventory_authenticates_the_host_and_checks_the_databa
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn semantic_epoch_refusal_is_non_destructive() {
     let mut host = HostFixture::new(None, 1, false).await;
     let supervisor = HostSupervisor::new(
@@ -294,6 +312,7 @@ async fn semantic_epoch_refusal_is_non_destructive() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn route_mode_has_exactly_one_supervisor() {
     let mut host = HostFixture::new(None, 1, false).await;
     for route in [RouteBackend::Proxy, RouteBackend::Compare] {
@@ -316,6 +335,7 @@ async fn route_mode_has_exactly_one_supervisor() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn adoption_result_subtypes_are_exhaustive() {
     let cases = [
         (Some("invalid_token"), 1, false, HostFailure::TokenMismatch),
@@ -421,6 +441,7 @@ fn hosted(host_terminal_id: &str) -> Terminal {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn attach_locates_a_terminal_on_the_live_host() {
     let host = HostFixture::new(None, 1, false).await;
     let attach = HostAttach::new(host.options());
@@ -452,6 +473,7 @@ async fn attach_locates_a_terminal_on_the_live_host() {
 
 /// A relay retries only a host that accepts and stays silent.
 #[tokio::test]
+#[cfg(unix)]
 async fn attach_tells_a_silent_host_from_an_absent_one() {
     let absent = TempDir::new().unwrap();
     let options = HostOptions {
@@ -471,6 +493,7 @@ async fn attach_tells_a_silent_host_from_an_absent_one() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn attach_history_retries_a_busy_capture_and_is_empty_for_a_gone_terminal() {
     let host = HostFixture::new(None, 1, false).await;
     let attach = HostAttach::new(host.options());
@@ -486,6 +509,7 @@ async fn attach_history_retries_a_busy_capture_and_is_empty_for_a_gone_terminal(
     assert_eq!(attach.history(&stale, 500).await, Err(EffectUnavailable));
 }
 
+#[cfg(unix)]
 async fn read_client_message(stream: &mut UnixStream) -> ClientMessage {
     let mut frame = vec![0; 4];
     stream.read_exact(&mut frame).await.unwrap();
@@ -495,6 +519,7 @@ async fn read_client_message(stream: &mut UnixStream) -> ClientMessage {
     decode_frame(&frame).unwrap()
 }
 
+#[cfg(unix)]
 fn frame_attach_fixture() -> (TempDir, HostAttach, Locator) {
     let home = TempDir::new().unwrap();
     std::fs::write(
@@ -517,6 +542,7 @@ fn frame_attach_fixture() -> (TempDir, HostAttach, Locator) {
     (home, HostAttach::new(options), locator)
 }
 
+#[cfg(unix)]
 async fn welcome_frame_peer(stream: &mut UnixStream, epoch: &str) {
     let ClientMessage::Hello {
         encoding,
@@ -541,6 +567,7 @@ async fn welcome_frame_peer(stream: &mut UnixStream, epoch: &str) {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn attach_opens_an_authenticated_frame_stream() {
     assert_eq!(
         authenticated_frame_attach_request(Vec::new()).await,
@@ -553,6 +580,7 @@ async fn attach_opens_an_authenticated_frame_stream() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn attach_attributes_a_proxy_spectator_on_a_capable_host() {
     assert_eq!(
         authenticated_frame_attach_request(vec!["proxy_attachment_counts".into()]).await,
@@ -563,6 +591,7 @@ async fn attach_attributes_a_proxy_spectator_on_a_capable_host() {
     );
 }
 
+#[cfg(unix)]
 async fn authenticated_frame_attach_request(capabilities: Vec<String>) -> ClientMessage {
     let (_home, attach, mut locator) = frame_attach_fixture();
     locator.capabilities = capabilities;
@@ -622,6 +651,7 @@ async fn authenticated_frame_attach_request(capabilities: Vec<String>) -> Client
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn attach_returns_host_capacity_refusal_and_closes_the_stream() {
     let (_home, attach, locator) = frame_attach_fixture();
     let listener = UnixListener::bind(&locator.frame_socket).unwrap();
@@ -655,6 +685,7 @@ async fn attach_returns_host_capacity_refusal_and_closes_the_stream() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn explicit_drain_uses_existing_host_shutdown_wire() -> anyhow::Result<()> {
     let (client_stream, host_stream) = tokio::io::duplex(4096);
     let server = tokio::spawn(async move {
@@ -751,6 +782,7 @@ impl OwnedHubSchema {
         )
     }
 
+    #[cfg(unix)]
     async fn bind_foreign_epoch(&self) -> anyhow::Result<()> {
         let url = self.admin_url.clone();
         let schema = self.schema.clone();
@@ -827,6 +859,7 @@ async fn host_options_use_configured_attachment_limits() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn postgres_epoch_bindings_drive_adoption_and_refusal() -> anyhow::Result<()> {
     let fixture = OwnedHubSchema::new().await?;
     let authority = Arc::new(PostgresEpochAuthority::new(fixture.pool()?));
@@ -861,6 +894,7 @@ async fn postgres_epoch_bindings_drive_adoption_and_refusal() -> anyhow::Result<
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn shutdown_cancels_inflight_start_callers() {
     let mut host = HostFixture::new(Some("stall"), 1, false).await;
     let supervisor = Arc::new(HostSupervisor::new(host.options(), Arc::new(Rows(vec![]))));
@@ -889,6 +923,7 @@ async fn shutdown_cancels_inflight_start_callers() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn health_pidfile_io_keeps_post_adoption_type() {
     let mut host = HostFixture::new(None, 1, false).await;
     let mut options = host.options();
@@ -917,6 +952,7 @@ async fn health_pidfile_io_keeps_post_adoption_type() {
     assert!(host.alive(), "health identity loss must preserve the host");
 }
 #[tokio::test]
+#[cfg(unix)]
 async fn socket_path_preflight_checks_byte_limit_before_starting() {
     let limit = if cfg!(any(target_os = "linux", target_os = "android")) {
         107
@@ -966,4 +1002,92 @@ async fn socket_path_preflight_checks_byte_limit_before_starting() {
         "{message}"
     );
     assert!(message.contains("terminal_host.socket_dir"), "{message}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unsupported_host_refuses_before_epoch_authority() -> anyhow::Result<()> {
+    use gobby_terminals::host::EpochSnapshot;
+    use uuid::Uuid;
+
+    struct UnusedAuthority;
+
+    impl EpochAuthority for UnusedAuthority {
+        fn bindings<'a>(
+            &'a self,
+            _epoch: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<EpochBinding>, HostFailure>> + Send + 'a>>
+        {
+            panic!("unsupported host read epoch bindings");
+        }
+
+        fn observe_epoch<'a>(
+            &'a self,
+            _machine: Uuid,
+            _epoch: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), HostFailure>> + Send + 'a>> {
+            panic!("unsupported host observed an epoch");
+        }
+
+        fn observe_exit<'a>(
+            &'a self,
+            _machine: Uuid,
+            _epoch: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), HostFailure>> + Send + 'a>> {
+            panic!("unsupported host recorded an epoch exit");
+        }
+
+        fn epoch_snapshot(
+            &self,
+            _machine: Uuid,
+        ) -> Pin<Box<dyn Future<Output = Result<EpochSnapshot, HostFailure>> + Send + '_>> {
+            panic!("unsupported host read an epoch snapshot");
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let options = HostOptions {
+        socket_dir: temp.path().join("host"),
+        binary_path: temp.path().join("gterm.exe"),
+        machine_id: Uuid::new_v4().to_string(),
+        ..HostOptions::default()
+    };
+    let supervisor = HostSupervisor::new(options.clone(), Arc::new(UnusedAuthority));
+    let status = supervisor.subscribe();
+    let start_error = supervisor
+        .start()
+        .await
+        .expect_err("unsupported host start");
+    assert_eq!(start_error, HostFailure::UnsupportedPlatform);
+    assert_eq!(start_error.to_string(), "unsupported_platform");
+    let unavailable = HostStatus::Unavailable(HostFailure::UnsupportedPlatform);
+    assert_eq!(*status.borrow(), unavailable);
+    assert!(!supervisor.retry_armed());
+
+    let drain = HostSupervisor::new(options, Arc::new(UnusedAuthority));
+    let status = drain.subscribe();
+    assert_eq!(drain.drain().await, Err(HostFailure::UnsupportedPlatform));
+    assert_eq!(*status.borrow(), unavailable);
+    assert!(!drain.retry_armed());
+    assert!(!temp.path().join("host").try_exists()?);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unsupported_host_attach_has_no_locator() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let attach = HostAttach::new(HostOptions {
+        socket_dir: temp.path().join("host"),
+        ..HostOptions::default()
+    });
+    assert!(matches!(
+        attach.locate(&hosted("ht-1")).await,
+        Err(AttachFailure::HostUnavailable)
+    ));
+    assert!(matches!(
+        attach.locate(&terminal()).await,
+        Err(AttachFailure::HostUnavailable)
+    ));
+    Ok(())
 }

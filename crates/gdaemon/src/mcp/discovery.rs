@@ -31,6 +31,7 @@ use serde_json::{Map, Value, json};
 use super::call_tool::text_param;
 use super::dispatch::CallContext;
 use super::intercept::{Call, sse};
+use super::resolve;
 use super::routing::Dispatch;
 use super::session::{ProbeOutcome, correlated, in_session, success};
 use super::surface::BODY_CAP;
@@ -54,8 +55,11 @@ pub(super) async fn list_tools(
     id: &Value,
     parameters: &Map<String, Value>,
 ) -> Option<Response<Body>> {
+    // Python lists the alias's target and records the name the caller gave; the fetch
+    // carries the caller's arguments, since Python replaces the alias itself.
     let server = text_param(parameters, "server_name")??;
-    let native = native_tools(call, &server);
+    let target = resolve::resolve(call.tools.table(), &server).server;
+    let native = native_tools(call, &target);
     if native.is_empty() {
         return None;
     }
@@ -64,7 +68,7 @@ pub(super) async fn list_tools(
         return None;
     };
     let _request = call.table.request(call.session);
-    let (tools, alone) = overlay(&fetch(call, parameters).await?, &server, &native)?;
+    let (tools, alone) = overlay(&fetch(call, parameters).await?, &target, &native)?;
     if alone
         && let Some(leases) = call.tools.leases()
         && let Ok(_effect) = call.table.commit(&ticket)
@@ -88,10 +92,12 @@ pub(super) async fn get_tool_schema(
 ) -> Option<Response<Body>> {
     let server = text_param(parameters, "server_name")??;
     let tool = text_param(parameters, "tool_name")??;
-    let Dispatch::Native(_) = call.tools.table().dispatch(&server, &tool) else {
+    // Python looks the alias's target up and records the lease under the caller's name.
+    let target = resolve::routed(call.tools.table(), &server, &tool);
+    let Dispatch::Native(_) = call.tools.table().resolved_dispatch(&target, &tool) else {
         return None;
     };
-    let registered = call.tools.registry().tool(&server, &tool)?;
+    let registered = call.tools.registry().tool(&target, &tool)?;
     let leases = call.tools.leases()?;
     let context = caller(call, parameters).await?;
     let ProbeOutcome::Proceed(ticket) = call.table.probe(call.parts, call.session).await else {
@@ -178,7 +184,7 @@ async fn caller(call: &Call<'_>, parameters: &Map<String, Value>) -> Option<Call
 }
 
 /// A Native tool's entry in a list: its name and Python's brief of it.
-pub(super) fn entry(tool: &RegisteredTool) -> Value {
+pub(crate) fn entry(tool: &RegisteredTool) -> Value {
     json!({
         "name": tool.name(),
         "brief": brief(tool.description(), tool.brief(), tool.input_schema()),
@@ -186,7 +192,7 @@ pub(super) fn entry(tool: &RegisteredTool) -> Value {
 }
 
 /// A Native tool's schema as Python's internal registry gives it.
-pub(super) fn schema(tool: &RegisteredTool) -> Value {
+pub(crate) fn schema(tool: &RegisteredTool) -> Value {
     let mut described = json!({
         "name": tool.name(),
         "description": tool.description(),

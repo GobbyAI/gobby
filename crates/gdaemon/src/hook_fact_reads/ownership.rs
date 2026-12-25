@@ -1,19 +1,23 @@
 //! Read-only projections of the checkout ownership records written by Python.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-use gobby_core::session_variables::decode_default_value;
+use gobby_core::{postgres_pool, session_variables::decode_default_value};
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
+use gobby_sessions::{fingerprint, git_blob_sha1};
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::engine::{
     ClaimedTaskCarriers, FactReads, ForeignPathOwner, OwnershipReadError, PathOwners,
 };
-use gobby_workflows::seams::NodeCheckoutBackend;
+use gobby_workflows::seams::{CheckoutReads, NodeCheckoutBackend, PathKind};
 use serde_json::Value;
 use tokio_postgres::{IsolationLevel, Row, Transaction};
 use uuid::Uuid;
 
-use super::{HookFactReads, ownership_unavailable};
+use super::{HookFactReads, ownership_unavailable, resolve_ownership_path};
+
+const NODE_FINGERPRINT_READ_LIMIT: usize = 8 * 1024 * 1024;
 
 const OWNER_KEYS: [&str; 8] = [
     "session_dirty_files",
@@ -36,6 +40,42 @@ const LEDGERS: &str = "
     ) AS h(task, checkouts)
     WHERE jsonb_typeof(h.checkouts -> $1::text) = 'object'";
 
+/// The sessions on machine `$2` with a status in `$1`, except `$3`, and their variables
+/// named in `$4`.
+// The lateral fences detoast the variables once per session and extract each key once.
+// The aggregate keeps JSON null values and yields SQL NULL when all keys are absent.
+const LIVE_OWNERS: &str = "
+    WITH scoped_defaults AS (
+        SELECT project_id, jsonb_object_agg(name, default_value) AS variables
+        FROM session_variable_defaults
+        WHERE deleted_at IS NULL AND enabled AND name = ANY($4)
+        GROUP BY project_id
+    )
+    SELECT s.id, s.seq_num, s.project_id, p.name,
+           COALESCE(global_defaults.variables || project_defaults.variables,
+                    project_defaults.variables, global_defaults.variables) AS defaults,
+           (SELECT jsonb_object_agg(k.name, selected.value)
+            FROM unnest($4::text[]) AS k(name)
+            CROSS JOIN LATERAL (
+                SELECT stored.variables -> k.name AS value OFFSET 0
+            ) AS selected
+            WHERE selected.value IS NOT NULL) AS variables
+    FROM sessions AS s
+    LEFT JOIN projects AS p ON p.id = s.project_id
+    LEFT JOIN session_variables AS v ON v.session_id = s.id
+    LEFT JOIN scoped_defaults AS global_defaults ON global_defaults.project_id IS NULL
+    LEFT JOIN scoped_defaults AS project_defaults ON project_defaults.project_id = s.project_id
+    CROSS JOIN LATERAL (
+        SELECT v.variables #> '{}'::text[] AS variables OFFSET 0
+    ) AS stored
+    WHERE s.status = ANY($1) AND s.machine_id = $2
+      AND s.id IS DISTINCT FROM $3::uuid
+    ORDER BY s.seq_num";
+
+#[cfg(test)]
+#[path = "ownership_sql_tests.rs"]
+mod tests;
+
 impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
     pub(super) async fn read_live_path_owners(
         &self,
@@ -50,36 +90,47 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
         let excluded = exclude_session_id.parse::<Uuid>().ok();
         let (mut owners, ledgers) = tokio::time::timeout_at(self.deadline.into(), async {
             let mut client = self.pool.get().await.map_err(hub_unavailable)?;
-            let txn = client.build_transaction()
-                .isolation_level(IsolationLevel::RepeatableRead).read_only(true)
-                .start().await.map_err(hub_unavailable)?;
-            let rows = txn.query(
-                "SELECT s.id, s.seq_num, s.project_id, p.name,
-                        (SELECT jsonb_object_agg(d.name, d.default_value ORDER BY d.project_id IS NOT NULL)
-                         FROM session_variable_defaults AS d
-                         WHERE d.deleted_at IS NULL AND d.enabled
-                           AND (d.project_id IS NULL OR d.project_id = s.project_id)
-                           AND d.name = ANY($4)) AS defaults,
-                        (SELECT jsonb_object_agg(key, value)
-                         FROM jsonb_each(CASE WHEN jsonb_typeof(v.variables) = 'object'
-                              THEN v.variables ELSE '{}'::jsonb END)
-                         WHERE key = ANY($4)) AS variables
-                 FROM sessions AS s
-                 LEFT JOIN projects AS p ON p.id = s.project_id
-                 LEFT JOIN session_variables AS v ON v.session_id = s.id
-                 WHERE s.status = ANY($1) AND s.machine_id = $2
-                   AND s.id IS DISTINCT FROM $3::uuid
-                 ORDER BY s.seq_num",
-                &[&TERMINAL_OWNER_STATUSES.as_slice(), &machine, &excluded, &OWNER_KEYS.as_slice()],
-            ).await.map_err(hub_unavailable)?;
-            let mut owners = PathOwners::new();
-            for row in &rows {
-                add_live_owner(row, &root, paths, &mut owners).map_err(hub_unavailable)?;
-            }
+            let txn = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(hub_unavailable)?;
+            let read_live = || async {
+                let rows = txn
+                    .query(
+                        LIVE_OWNERS,
+                        &[
+                            &TERMINAL_OWNER_STATUSES.as_slice(),
+                            &machine,
+                            &excluded,
+                            &OWNER_KEYS.as_slice(),
+                        ],
+                    )
+                    .await?;
+                parse_live_owners(&rows)
+            };
+            // BeforeTool facts all exclude the admitted session. Their snapshot is
+            // shared across paths and roots, while each ledger read stays checkout-local.
+            let owners = if excluded == Some(self.session) {
+                let snapshot = self
+                    .live_owner_snapshot
+                    .get_or_init(read_live)
+                    .await
+                    .as_ref()
+                    .map_err(hub_unavailable)?;
+                live_owners(snapshot, &root, paths)
+            } else {
+                let snapshot = read_live().await.map_err(hub_unavailable)?;
+                live_owners(&snapshot, &root, paths)
+            };
             let ledgers = read_ledgers(&txn, &root, !owners.is_empty()).await?;
             txn.commit().await.map_err(hub_unavailable)?;
             Ok::<_, OwnershipReadError>((owners, ledgers))
-        }).await.map_err(hub_unavailable)??;
+        })
+        .await
+        .map_err(hub_unavailable)??;
         let held = owners.keys().cloned().collect();
         for (path, task) in self.ledger_owners(&root, &held, ledgers).await {
             if let Some(holders) = owners.get_mut(&path) {
@@ -157,37 +208,85 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             .filter(|path| paths.contains(*path))
             .cloned()
             .collect();
-        let fingerprints = self.file_fingerprints(root, &wanted).await;
-        let mut newest = BTreeMap::<String, (f64, &str)>::new();
-        for ledger in &ledgers {
-            for (path, recorded) in &ledger.hashes {
-                if let Some(Read::Available(current)) = fingerprints.get(path)
-                    && recorded == current
-                {
-                    let candidate = (
-                        ledger.times.get(path).copied().unwrap_or(0.0),
-                        ledger.task.as_str(),
-                    );
-                    if newest.get(path).is_none_or(|winner| candidate > *winner) {
-                        newest.insert(path.clone(), candidate);
-                    }
+        let current = self
+            .file_fingerprints(root, &wanted)
+            .await
+            .into_iter()
+            .filter_map(|(path, digest)| match digest {
+                Read::Available(digest) => Some((path, digest)),
+                _ => None,
+            })
+            .collect();
+        newest_owners(&ledgers, &current)
+    }
+}
+
+/// The task with the newest record of each path's current content.
+pub(crate) fn newest_owners(
+    ledgers: &[Ledger],
+    current: &BTreeMap<String, Option<String>>,
+) -> BTreeMap<String, String> {
+    let mut newest = BTreeMap::<String, (f64, &str)>::new();
+    for ledger in ledgers {
+        for (path, recorded) in &ledger.hashes {
+            if current.get(path) == Some(recorded) {
+                let candidate = (
+                    ledger.times.get(path).copied().unwrap_or(0.0),
+                    ledger.task.as_str(),
+                );
+                if newest.get(path).is_none_or(|winner| candidate > *winner) {
+                    newest.insert(path.clone(), candidate);
                 }
             }
         }
-        newest
-            .into_iter()
-            .map(|(path, (_, task))| (path, task.to_owned()))
-            .collect()
     }
+    newest
+        .into_iter()
+        .map(|(path, (_, task))| (path, task.to_owned()))
+        .collect()
+}
+
+/// The paths other live sessions on `machine` hold dirty under `root`, where they overlap
+/// `paths`. Each answer is the holder's own path.
+pub(crate) async fn live_held_paths(
+    txn: &postgres_pool::Transaction<'_>,
+    machine: Uuid,
+    excluded: Uuid,
+    root: &str,
+    paths: &BTreeSet<String>,
+) -> anyhow::Result<BTreeSet<String>> {
+    let rows = txn
+        .query(
+            LIVE_OWNERS,
+            &[
+                &TERMINAL_OWNER_STATUSES.as_slice(),
+                &machine,
+                &excluded,
+                &OWNER_KEYS.as_slice(),
+            ],
+        )
+        .await?;
+    Ok(live_owners(&parse_live_owners(&rows)?, root, Some(paths))
+        .into_keys()
+        .collect())
+}
+
+/// Every task's recorded contents under `root`, competing and historical ones included.
+pub(crate) async fn checkout_ledgers(
+    txn: &postgres_pool::Transaction<'_>,
+    root: &str,
+) -> anyhow::Result<Vec<Ledger>> {
+    Ok(parse_ledgers(&txn.query(LEDGERS, &[&root]).await?)?)
 }
 
 fn hub_unavailable(_: impl std::fmt::Display) -> OwnershipReadError {
     ownership_unavailable("checkout ownership hub read failed")
 }
 
-struct Ledger {
-    task: String,
-    hashes: BTreeMap<String, Option<String>>,
+/// The contents one task recorded in a checkout.
+pub(crate) struct Ledger {
+    pub(crate) task: String,
+    pub(crate) hashes: BTreeMap<String, Option<String>>,
     times: BTreeMap<String, f64>,
 }
 
@@ -200,10 +299,15 @@ async fn read_ledgers(
         return Ok(Vec::new());
     }
     // Historical and released claims still compete for the contents of a path.
-    txn.query(LEDGERS, &[&root])
+    let rows = txn
+        .query(LEDGERS, &[&root])
         .await
-        .map_err(hub_unavailable)?
-        .iter()
+        .map_err(hub_unavailable)?;
+    parse_ledgers(&rows).map_err(hub_unavailable)
+}
+
+fn parse_ledgers(rows: &[Row]) -> Result<Vec<Ledger>, tokio_postgres::Error> {
+    rows.iter()
         .map(|row| {
             let hashes: Value = row.try_get(1)?;
             let times: Option<Value> = row.try_get(2)?;
@@ -222,35 +326,20 @@ async fn read_ledgers(
                 times: times.as_ref().into_iter().flat_map(edit_times).collect(),
             })
         })
-        .collect::<Result<_, tokio_postgres::Error>>()
-        .map_err(hub_unavailable)
+        .collect()
 }
 
-fn add_live_owner(
-    row: &Row,
-    root: &str,
-    paths: Option<&BTreeSet<String>>,
-    owners: &mut PathOwners,
-) -> Result<(), tokio_postgres::Error> {
-    let defaults: Option<Value> = row.try_get("defaults")?;
-    let stored: Option<Value> = row.try_get("variables")?;
-    let mut variables: serde_json::Map<String, Value> = defaults
-        .iter()
-        .flat_map(entries)
-        .map(|(name, value)| (name.to_owned(), decode_default_value(value.clone())))
-        .collect();
-    if let Some(Value::Object(stored)) = stored {
-        variables.extend(stored);
-    }
-    let variables = Value::Object(variables);
-    let mut held = dirty_paths(&variables, root);
-    if let Some(paths) = paths {
-        held.retain(|path| paths.iter().any(|other| overlaps(path, other)));
-    }
-    if held.is_empty() {
-        return Ok(());
-    }
+pub(super) struct LiveOwner {
+    session_id: String,
+    session_ref: String,
+    variables: Value,
+}
 
+fn parse_live_owners(rows: &[Row]) -> Result<Vec<LiveOwner>, tokio_postgres::Error> {
+    rows.iter().map(parse_live_owner).collect()
+}
+
+fn parse_live_owner(row: &Row) -> Result<LiveOwner, tokio_postgres::Error> {
     let session_id = row.try_get::<_, Uuid>("id")?.to_string();
     let seq: Option<i32> = row.try_get("seq_num")?;
     let project: Option<String> = row.try_get("name")?;
@@ -264,6 +353,47 @@ fn add_live_owner(
         .unwrap_or_default();
     let session_ref = seq.map_or_else(|| session_id.clone(), |seq| format!("{project}#{seq}"));
 
+    let defaults: Option<Value> = row.try_get("defaults")?;
+    let stored: Option<Value> = row.try_get("variables")?;
+    let mut variables = match defaults {
+        Some(Value::Object(defaults)) => defaults
+            .into_iter()
+            .map(|(name, value)| (name, decode_default_value(value)))
+            .collect(),
+        _ => serde_json::Map::new(),
+    };
+    if let Some(Value::Object(stored)) = stored {
+        variables.extend(stored);
+    }
+    Ok(LiveOwner {
+        session_id,
+        session_ref,
+        variables: Value::Object(variables),
+    })
+}
+
+fn live_owners(snapshot: &[LiveOwner], root: &str, paths: Option<&BTreeSet<String>>) -> PathOwners {
+    let mut owners = PathOwners::new();
+    for owner in snapshot {
+        add_live_owner(owner, root, paths, &mut owners);
+    }
+    owners
+}
+
+fn add_live_owner(
+    owner: &LiveOwner,
+    root: &str,
+    paths: Option<&BTreeSet<String>>,
+    owners: &mut PathOwners,
+) {
+    let variables = &owner.variables;
+    let mut held = dirty_paths(variables, root);
+    if let Some(paths) = paths {
+        held.retain(|path| paths.iter().any(|other| overlaps(path, other)));
+    }
+    if held.is_empty() {
+        return;
+    }
     let claims = &variables["claimed_tasks"];
     let claim_epochs = claim_epochs(&variables["task_selection_history"]);
     let task_times = entries(&variables["task_edited_checkout_times"])
@@ -285,20 +415,19 @@ fn add_live_owner(
             .or_default()
             .push(ForeignPathOwner {
                 path,
-                session_ref: session_ref.clone(),
+                session_ref: owner.session_ref.clone(),
                 task_ref: task.map_or_else(String::new, |task| {
                     let value = &claims[task];
                     value
                         .as_str()
                         .map_or_else(|| value.to_string(), str::to_owned)
                 }),
-                owner_session_id: session_id.clone(),
+                owner_session_id: owner.session_id.clone(),
                 owner_task_id: task.map(str::to_owned),
                 ledger_task_id: None,
                 edited_at,
             });
     }
-    Ok(())
 }
 
 fn dirty_paths(variables: &Value, root: &str) -> BTreeSet<String> {
@@ -427,6 +556,140 @@ fn covers(parent: &str, child: &str) -> bool {
 
 fn overlaps(first: &str, second: &str) -> bool {
     covers(first, second) || covers(second, first)
+}
+
+#[cfg(unix)]
+pub(super) fn local_operation_identity(
+    git_dir: &Path,
+) -> Result<Option<String>, OwnershipReadError> {
+    use std::fs::OpenOptions;
+    use std::io::{ErrorKind, Read as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    for name in [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ] {
+        let path = git_dir.join(name);
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(ownership_unavailable(error.to_string())),
+        };
+        let (metadata, content) = if metadata.is_dir() {
+            (metadata, String::new())
+        } else {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+                .map_err(|error| ownership_unavailable(error.to_string()))?;
+            let metadata = file
+                .metadata()
+                .map_err(|error| ownership_unavailable(error.to_string()))?;
+            if !metadata.is_file() {
+                return Err(ownership_unavailable(
+                    "operation marker is not a regular file",
+                ));
+            }
+            let mut content = String::new();
+            file.read_to_string(&mut content)
+                .map_err(|error| ownership_unavailable(error.to_string()))?;
+            (metadata, content.replace("\r\n", "\n").replace('\r', "\n"))
+        };
+        let ctime_ns =
+            i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
+        let ctime_ns =
+            i64::try_from(ctime_ns).map_err(|error| ownership_unavailable(error.to_string()))?;
+        // The Python and native readers compare the stored identity string byte for byte.
+        let identity =
+            serde_json::to_value((path, metadata.dev(), metadata.ino(), ctime_ns, content))
+                .map_err(|error| ownership_unavailable(error.to_string()))?;
+        return gobby_core::json::dumps(
+            &gobby_core::json::Json::from(&identity),
+            gobby_core::json::PYTHON,
+        )
+        .map(Some)
+        .map_err(|_| ownership_unavailable("cannot encode Git operation identity"));
+    }
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+pub(super) fn local_operation_identity(_: &Path) -> Result<Option<String>, OwnershipReadError> {
+    Err(ownership_unavailable(
+        "operation metadata is unavailable on this platform",
+    ))
+}
+
+pub(super) fn local_fingerprints<B: NodeCheckoutBackend>(
+    checkout: &mut CheckoutReads<'_, B>,
+    root: &str,
+    paths: Vec<String>,
+) -> BTreeMap<String, Read<Option<String>>> {
+    let Ok(root) = resolve_ownership_path(checkout, root, None) else {
+        return BTreeMap::new();
+    };
+    if !matches!(checkout.checkout_root(&root), Ok(Some(checkout_root)) if checkout_root == root) {
+        return BTreeMap::new();
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            let operand = Path::new(&path);
+            // Resolve the parents for confinement but leave the leaf to fingerprint, which hashes
+            // a symlink's target bytes rather than opening the file it refers to.
+            let read = match (operand.parent().and_then(Path::to_str), operand.file_name()) {
+                (Some(""), Some(name)) => fingerprint(&root.join(name)).ok(),
+                (Some(parent), Some(name)) => resolve_ownership_path(checkout, parent, Some(&root))
+                    .ok()
+                    .filter(|parent| parent.starts_with(&root))
+                    .and_then(|parent| fingerprint(&parent.join(name)).ok()),
+                _ => None,
+            };
+            (path, read.map_or(Read::Unavailable, Read::Available))
+        })
+        .collect()
+}
+
+pub(super) fn node_fingerprints<B: NodeCheckoutBackend>(
+    checkout: &mut CheckoutReads<'_, B>,
+    project: Uuid,
+    root: &str,
+    paths: &[String],
+) -> BTreeMap<String, Read<Option<String>>> {
+    let Ok(facts) = checkout.path_facts(Some(root), paths, Some(NODE_FINGERPRINT_READ_LIMIT))
+    else {
+        return BTreeMap::new();
+    };
+    if facts.project_id.parse::<Uuid>() != Ok(project) {
+        return BTreeMap::new();
+    }
+    let root = Path::new(root);
+    facts
+        .files
+        .into_iter()
+        .map(|fact| {
+            // The node returns resolved file bytes. A changed path cannot prove what was stored
+            // in the checkout's original entry, which may be a symlink.
+            let read = if fact.truncated
+                || fact.checkout_root.as_deref().map(Path::new) != Some(root)
+                || Path::new(&fact.resolved) != root.join(&fact.path)
+            {
+                Read::Unavailable
+            } else {
+                match (fact.kind, fact.data) {
+                    (PathKind::Missing, None) => Read::Available(None),
+                    (PathKind::File, Some(data)) => Read::Available(Some(git_blob_sha1(&data))),
+                    _ => Read::Unavailable,
+                }
+            };
+            (fact.path, read)
+        })
+        .collect()
 }
 
 impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {

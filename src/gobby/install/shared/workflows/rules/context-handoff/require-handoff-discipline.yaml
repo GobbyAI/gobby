@@ -1,48 +1,7 @@
-version: "2.0.0"
+version: "3.0.0"
 tags: [context-handoff, skill-discovery, gobby, default]
 
 rules:
-  require-handoff-feedback-before-authoring:
-    description: "Require the current-epoch survey before handoff or agent exit"
-    event: before_tool
-    enabled: true
-    priority: 22
-    when: >
-      variables.get('_gobby_feedback_survey_active')
-      and not variables.get('_gobby_feedback_epoch_submitted')
-      and (
-        (event.data.get('mcp_server') == 'gobby-sessions'
-         and event.data.get('mcp_tool') == 'set_handoff')
-        or (event.data.get('mcp_server') == 'gobby-agents'
-            and event.data.get('mcp_tool') == 'end_agent_run')
-        or (
-          (event.data.get('mcp_tool') == 'get_tool_schema'
-           or event.data.get('tool_name') in ('get_tool_schema', 'mcp__gobby__get_tool_schema'))
-          and (
-            ((tool_input.get('server_name') or tool_input.get('server')) == 'gobby-sessions'
-             and (tool_input.get('tool_name') or tool_input.get('tool')) == 'set_handoff')
-            or ((tool_input.get('server_name') or tool_input.get('server')) == 'gobby-agents'
-                and (tool_input.get('tool_name') or tool_input.get('tool')) == 'end_agent_run')
-          )
-        )
-      )
-    effects:
-      - type: block
-        reason: |
-          Call gobby-sessions:feedback to submit the current-epoch survey first,
-          with at most 3 observations, or observations=[] when there is nothing to report.
-          Submission acknowledges feedback; it does not mark it human-reviewed.
-          Then load gobby:references/sessions/handoffs.md and keep the rendered handoff within 10,000
-          JSON-escaped characters, including headings; aim below 5,000 for ordinary handoffs.
-          Keep current continuation state and fresh epoch friction, including resolved friction.
-          Never copy earlier reflections; record only actual recurrence. Use readable sentences.
-          For necessary live detail after pruning, reference a permitted Markdown working-notes
-          file by project-relative path; never move cumulative history into it.
-          Interactive sessions call set_handoff last; spawned agents call end_agent_run last,
-          after feedback.
-          set_handoff always compacts in place and accepts no clear_session selector.
-          Do not repeat feedback already submitted this epoch.
-
   require-handoff-discipline-on-schema-discovery:
     description: "Load handoff authoring guidance when discovering set_handoff"
     event: before_tool
@@ -58,8 +17,8 @@ rules:
       - type: block
         reason: |
           {{ skill_fetch_directive("gobby:references/sessions/handoffs.md") }}
-          Submit required feedback first, then author within the 10,000 JSON-escaped
-          character limit shared by all rendered sections; aim below 5,000 for ordinary handoffs.
+          Author within the 10,000 JSON-escaped character limit shared by all
+          rendered sections; aim below 5,000 for ordinary handoffs.
           Keep current continuation state and fresh epoch friction, including resolved friction.
           Never copy earlier reflections; record only actual recurrence. Use readable sentences.
           For necessary live detail after pruning, reference a permitted Markdown working-notes

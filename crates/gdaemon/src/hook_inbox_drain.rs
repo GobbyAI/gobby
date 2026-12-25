@@ -8,8 +8,22 @@
 //! envelope. An envelope is admitted only when it names that machine exactly.
 //! Hook envelopes run through an injected [`ReplayDispatch`] and delivery receipts through
 //! the injected [`ReceiptAck`]; this module makes no HTTP call.
+//!
+//! A per-file error Python lets propagate, from the ledger or an inbox file step, ends the
+//! pass with an error that names only the file and the error's kind (record.md T-4). Other
+//! per-file errors warn and retain the file. Named difference: a hook file the drain cannot
+//! read is retained, where Python quarantines it; the drain moves a file only through an
+//! open handle.
 
+mod acks;
 mod barrier;
+pub(crate) mod periodic;
+mod registration;
+mod replay_binding;
+
+pub use acks::AckWait;
+pub(crate) use periodic::record_dispatch_settled;
+pub(crate) use replay_binding::replay_target;
 
 use crate::{
     hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome},
@@ -21,15 +35,12 @@ use gobby_core::{
     family::{FamilyContext, lifecycle::HookError},
     hook_ledger::{EpochScope, Ledger, envelope_timestamp_ms_from_inbox_path},
     machine::read_machine_id_from_home,
-    postgres_pool::{Pool, TransactionError},
+    postgres_pool::Pool,
     recovery_step::{DrainFields, NativeRecoveryStep, StepInput, StepOutput},
     route_family::BoxFut,
 };
-use gobby_ingress::replay_decision::{ReplayRequest, decide_replay};
-use gobby_sessions::{
-    hook_rows::{HookMutationScope, HookRows},
-    mutate::StatusSink,
-};
+use gobby_ingress::replay_decision::{ReplayRequest, decide_admitted_replay};
+use gobby_sessions::hook_rows::HookMutationScope;
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -38,7 +49,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -46,12 +57,55 @@ use uuid::Uuid;
 
 /// Python `drain_restart_hook_inbox(timeout_seconds=5.0)`: the startup barrier's budget.
 pub const BARRIER_BUDGET: Duration = Duration::from_secs(5);
+/// The barrier's absolute bound from its start, which no renewal passes. Python has none; a
+/// hard timeout only fences the residue, and the periodic pass reruns the barrier.
+pub const BARRIER_HARD_LIMIT: Duration = Duration::from_secs(60);
+/// Marks a per-file error that Python lets propagate, from the ledger or an inbox file
+/// step: it ends the pass, so the barrier fails (record.md T-4). Any other per-file error
+/// warns and retains the file. Read by downcast only.
+#[derive(Debug)]
+struct PassFault;
+
+impl std::fmt::Display for PassFault {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("pass-ending drain error")
+    }
+}
+
+trait Fatal<T> {
+    /// Marks this step's error as a [`PassFault`].
+    fn fatal(self) -> Result<T>;
+}
+
+impl<T, E: Into<anyhow::Error>> Fatal<T> for std::result::Result<T, E> {
+    fn fatal(self) -> Result<T> {
+        self.map_err(|error| error.into().context(PassFault))
+    }
+}
+
+/// What a log line or a degraded cause says of a per-file error: the file's name and the
+/// error's kind, never a path, file content or envelope field.
+fn fault_text(path: &Path, error: &anyhow::Error) -> String {
+    let name = path.file_name().map_or_else(
+        || "<unnamed>".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let kind = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+        .map_or_else(
+            || "non-io error".to_owned(),
+            |error| format!("{:?}", error.kind()),
+        );
+    format!("{name}: {kind}")
+}
+
 /// Python's barrier poll between passes.
 pub const BARRIER_POLL: Duration = Duration::from_millis(50);
 
 const SESSION_HEADER: &str = "X-Gobby-Session-Id";
 /// The provider's own session keys in a hook body, in Python `PROVIDER_SESSION_KEYS` order.
-const PROVIDER_SESSION_KEYS: [&str; 4] = [
+pub(crate) const PROVIDER_SESSION_KEYS: [&str; 4] = [
     "session_id",
     "sessionId",
     "conversationId",
@@ -116,7 +170,9 @@ impl ReplayBinding {
 /// Contract: the dispatcher holds every effect for a bound session to
 /// [`ReplayBinding::mutation_scope`] through the hook mutation fence, which locks the session
 /// row and compares its machine and project. A row that no longer matches answers
-/// [`DispatchOutcome::BindingChanged`] before any effect.
+/// [`DispatchOutcome::BindingChanged`] before any effect. [`DispatchOutcome::Settled`] means
+/// the dispatcher finalized the envelope's marker, so a pass that fails after it never
+/// dispatches the hook again.
 pub trait ReplayDispatch: Send + Sync {
     fn dispatch<'a>(
         &'a self,
@@ -144,8 +200,11 @@ struct Core {
     /// it until the pass ends.
     pass: Arc<tokio::sync::Mutex<()>>,
     passes: Mutex<barrier::Passes>,
+    periodic: Mutex<periodic::PeriodicState>,
     /// The budgets of the barriers now waiting, renewed by each hook a pass settles.
     budgets: Mutex<Vec<Arc<barrier::Budget>>>,
+    /// Set only when the recovery driver runs this step; `settle_acks` settles nothing before.
+    armed: AtomicBool,
 }
 
 /// The hub's machine for one pass: the home's `machine_id` text as written, and its UUID.
@@ -204,33 +263,78 @@ impl HubInboxDrain {
                 receipts,
                 pass: Arc::default(),
                 passes: Mutex::default(),
+                periodic: Mutex::default(),
                 budgets: Mutex::default(),
+                armed: AtomicBool::new(false),
             }),
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum DrainWindow<'a> {
+    Recovery(i64),
+    Periodic(&'a periodic::PeriodicAttempt),
+}
+
+impl DrainWindow<'_> {
+    fn keeps(self, path: &Path) -> bool {
+        match self {
+            Self::Recovery(horizon) => is_live(path, horizon),
+            Self::Periodic(attempt) => attempt.is_fresh(path),
+        }
+    }
+}
+
 impl Core {
+    fn check_periodic(&self, attempt: Option<&periodic::PeriodicAttempt>) -> Result<()> {
+        if let Some(attempt) = attempt {
+            if self.stopping() {
+                return Err(anyhow::anyhow!("the drain is stopping")).fatal();
+            }
+            attempt
+                .check_live(&self.pool)
+                .map_err(|error| anyhow::anyhow!("{error:?}"))
+                .fatal()?;
+        }
+        Ok(())
+    }
+
     /// One pass, run by the task that holds the pass lock. Each hook it settles or refuses
     /// for good adds to `own` and renews every waiting barrier's budget at that instant. A
     /// stopping drain starts no pass, and a pass stops before its next file.
-    async fn pass(&self, restart_horizon_ms: i64, own: &AtomicU64) -> Result<(), HookError> {
+    async fn pass(
+        self: &Arc<Self>,
+        window: DrainWindow<'_>,
+        own: &AtomicU64,
+    ) -> Result<(), HookError> {
+        hook_spool::require_drain_provider().map_err(ordinary)?;
         if self.stopping() {
             return Err(ordinary("the drain is stopping"));
         }
         // The hub is the home's machine, read before the pass touches the inbox.
         let hub = Hub::read(&self.gobby_home).await?;
-        let inbox = self.inbox.clone();
-        let lock = tokio::task::spawn_blocking(move || {
-            let lock = prepare_drain(&inbox)?;
-            if lock.is_some() {
-                restore_python_claims(&inbox)?;
+        let attempt = match window {
+            DrainWindow::Recovery(_) => None,
+            DrainWindow::Periodic(attempt) => {
+                attempt.preflight(&self.pool).await?;
+                Some(attempt)
             }
-            Ok::<_, io::Error>(lock)
+        };
+        let inbox = self.inbox.clone();
+        let check = attempt.cloned();
+        let core = Arc::clone(self);
+        let lock = tokio::task::spawn_blocking(move || {
+            core.check_periodic(check.as_ref()).map_err(ordinary)?;
+            let lock = prepare_drain(&inbox).map_err(ordinary)?;
+            if lock.is_some() {
+                core.check_periodic(check.as_ref()).map_err(ordinary)?;
+                restore_python_claims(&inbox).map_err(ordinary)?;
+            }
+            Ok::<_, HookError>(lock)
         })
         .await
-        .map_err(ordinary)?
-        .map_err(ordinary)?;
+        .map_err(ordinary)??;
         let Some(lock) = lock else {
             return Ok(());
         };
@@ -238,10 +342,17 @@ impl Core {
         let mut timed_out = HashSet::new();
         for path in self.listing().await? {
             if self.stopping() {
-                break;
+                return if attempt.is_some() {
+                    Err(ordinary("the drain is stopping"))
+                } else {
+                    Ok(())
+                };
+            }
+            if let Some(attempt) = attempt {
+                attempt.check_live(&self.pool)?;
             }
             match self
-                .drain_file(&hub, &path, restart_horizon_ms, &lock, &mut timed_out)
+                .drain_file(&hub, &path, window, &lock, &mut timed_out)
                 .await
             {
                 Ok(0) => (),
@@ -249,12 +360,24 @@ impl Core {
                     own.fetch_add(settled, Ordering::Relaxed);
                     self.settled(tokio::time::Instant::now());
                 }
+                Err(error) if error.downcast_ref::<PassFault>().is_some() => {
+                    let text = fault_text(&path, &error);
+                    tracing::warn!(target: "gobby.hooks", "hub hook drain pass failed at {text}");
+                    return Err(ordinary(format!("pass failed at {text}")));
+                }
                 Err(error) => tracing::warn!(
                     target: "gobby.hooks",
-                    "hub hook drain retaining {}: {error:#}",
-                    path.display()
+                    "hub hook drain retaining {}",
+                    fault_text(&path, &error)
                 ),
             }
+        }
+        if let Some(attempt) = attempt {
+            if self.stopping() {
+                return Err(ordinary("the drain is stopping"));
+            }
+            attempt.check_live(&self.pool)?;
+            periodic::record_completed_periodic_pass();
         }
         Ok(())
     }
@@ -318,12 +441,12 @@ impl Core {
     }
 
     /// One file; answers how many hooks it settled or refused for good. Any error retains
-    /// the file for the next pass.
+    /// the file for the next pass; a [`PassFault`] error also ends the current pass.
     async fn drain_file(
         &self,
         hub: &Hub,
         path: &Path,
-        horizon_ms: i64,
+        window: DrainWindow<'_>,
         lock: &Arc<FileLock>,
         timed_out: &mut HashSet<String>,
     ) -> Result<u64> {
@@ -331,6 +454,11 @@ impl Core {
         let (bytes, age, mut identity) =
             tokio::task::spawn_blocking(move || read_bytes(&owned)).await??;
         identity._drain_lock = Some(lock.clone());
+        let attempt = match window {
+            DrainWindow::Recovery(_) => None,
+            DrainWindow::Periodic(attempt) => Some(attempt),
+        };
+        self.check_periodic(attempt)?;
         let Ok(envelope) = serde_json::from_slice::<Value>(&bytes) else {
             quarantine(path, "invalid_json", &identity).await?;
             return Ok(0);
@@ -348,11 +476,18 @@ impl Core {
             generation,
         } = shape
         {
-            self.settle_receipt(hub, path, id, receipt_id, generation, &identity)
-                .await?;
+            self.settle_receipt_in_pass(
+                hub,
+                path,
+                id,
+                (receipt_id, generation),
+                &identity,
+                attempt,
+            )
+            .await?;
             return Ok(0);
         }
-        if is_live(path, horizon_ms) {
+        if window.keeps(path) {
             return Ok(0);
         }
         let map = envelope.as_object().context("envelope is an object")?;
@@ -360,43 +495,100 @@ impl Core {
         if session.is_some_and(|session| timed_out.contains(session)) {
             return Ok(0);
         }
-        let live = self.ledger.is_active(id, None).await?;
-        let processed = self.ledger.is_processed(id).await?;
-        let disposition = self.decide(hub, id, map, age, processed, live).await;
-        if disposition != "execute" {
-            return self.apply(id, path, disposition, &identity).await;
+        let live = self.ledger.is_active(id, None).await.fatal()?;
+        let processed = self.ledger.is_processed(id).await.fatal()?;
+        if self.ledger.is_refused(id).await.fatal()? {
+            // The live door refused this hook's claim as another CLI's. It never runs; its
+            // record is released only once the file has moved.
+            let expected = self.ledger.marker(id).await.fatal()?;
+            self.check_periodic(attempt)?;
+            if !quarantine(path, "session_claimant_mismatch", &identity).await? {
+                return Ok(0);
+            }
+            self.check_periodic(attempt)?;
+            self.ledger
+                .remove_spool_marker(id, expected, false, spool_gone(path))
+                .await
+                .fatal()?;
+            return Ok(1);
         }
-        if !hub.admits(text(
-            map.get("input_data")
-                .and_then(|data| data.get("machine_id")),
-        )) {
-            return Ok(quarantine(path, "hook_machine_mismatch", &identity)
-                .await?
-                .into());
-        }
-        let Some(binding) = self.binding_on_hub(hub, map).await else {
-            return Ok(0);
+        let binding = match self.binding_on_hub(hub, map).await {
+            Ok(binding) => binding,
+            Err(error) => {
+                tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
+                return Ok(0);
+            }
         };
-        self.ledger.clear_stale(id, None).await?;
-        match self.dispatch.dispatch(id, &envelope, binding).await {
-            DispatchOutcome::Settled => {
-                // The hook ran, so it counts whatever follows; a producer's replacement is
-                // kept by identity. A failed mark or unlink retains the file.
-                let settled = async {
-                    self.ledger
-                        .mark_processed(id, None, text(map.get("hook_type")))
-                        .await?;
-                    let disposition = self.decide(hub, id, map, age, true, false).await;
-                    self.apply(id, path, disposition, &identity).await
+        let outcome = match binding {
+            Ok(binding) => {
+                let request = ReplayRequest {
+                    envelope_id: id,
+                    envelope: map,
+                    age_seconds: age,
+                    processed,
+                    live,
                 };
-                if let Err(error) = settled.await {
-                    tracing::warn!(
-                        target: "gobby.hooks",
-                        "hub hook drain retaining settled {}: {error:#}",
-                        path.display()
-                    );
+                let disposition =
+                    decide_admitted_replay(&self.pool, hub.id, request, binding.mutation_scope())
+                        .await
+                        .disposition;
+                if disposition != "execute" {
+                    return self.apply(id, path, disposition, &identity, attempt).await;
                 }
-                Ok(1)
+                if hub.admits(text(
+                    map.get("input_data")
+                        .and_then(|data| data.get("machine_id")),
+                )) {
+                    self.check_periodic(attempt)?;
+                    self.ledger.clear_stale(id, None).await.fatal()?;
+                    self.check_periodic(attempt)?;
+                    self.dispatch.dispatch(id, &envelope, binding).await
+                } else {
+                    DispatchOutcome::MachineMismatch
+                }
+            }
+            Err(DispatchOutcome::AuthRejected | DispatchOutcome::MachineMismatch) if processed => {
+                return self.apply(id, path, "unlink", &identity, attempt).await;
+            }
+            Err(outcome) => outcome,
+        };
+        self.check_periodic(attempt)?;
+        match outcome {
+            DispatchOutcome::Settled => {
+                // The dispatcher finalized the hook's marker, so a later pass finds it
+                // processed. A producer's replacement is kept by identity. A failed mark or
+                // unlink keeps the file and ends the pass, as Python's raise does
+                // (`inbox.py:659`, `:673`).
+                self.ledger
+                    .mark_processed(id, None, text(map.get("hook_type")))
+                    .await
+                    .fatal()?;
+                let disposition = decide_admitted_replay(
+                    &self.pool,
+                    hub.id,
+                    ReplayRequest {
+                        envelope_id: id,
+                        envelope: map,
+                        age_seconds: age,
+                        processed: true,
+                        live: false,
+                    },
+                    binding.ok().and_then(|binding| binding.mutation_scope()),
+                )
+                .await
+                .disposition;
+                match self.apply(id, path, disposition, &identity, attempt).await {
+                    Err(error) if error.downcast_ref::<PassFault>().is_some() => Err(error),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "gobby.hooks",
+                            "hub hook drain retaining settled {}",
+                            fault_text(path, &error)
+                        );
+                        Ok(1)
+                    }
+                    Ok(_) => Ok(1),
+                }
             }
             DispatchOutcome::Duplicate
             | DispatchOutcome::Failed
@@ -410,13 +602,16 @@ impl Core {
             DispatchOutcome::AuthRejected => {
                 // Python order: quarantine, then release the processing claim by id once the
                 // file has moved; a file the dispatcher replaced keeps both.
-                let expected = self.ledger.marker(id).await?;
+                let expected = self.ledger.marker(id).await.fatal()?;
+                self.check_periodic(attempt)?;
                 if !quarantine(path, "replay_auth_rejected", &identity).await? {
                     return Ok(0);
                 }
+                self.check_periodic(attempt)?;
                 self.ledger
                     .remove_spool_marker(id, expected, true, || Ok(true))
-                    .await?;
+                    .await
+                    .fatal()?;
                 Ok(1)
             }
             DispatchOutcome::MachineMismatch => {
@@ -427,31 +622,6 @@ impl Core {
         }
     }
 
-    async fn decide(
-        &self,
-        hub: &Hub,
-        id: &str,
-        envelope: &Map<String, Value>,
-        age_seconds: f64,
-        processed: bool,
-        live: bool,
-    ) -> &'static str {
-        decide_replay(
-            &self.pool,
-            hub.id,
-            hub.id,
-            ReplayRequest {
-                envelope_id: id,
-                envelope,
-                age_seconds,
-                processed,
-                live,
-            },
-        )
-        .await
-        .disposition
-    }
-
     /// Applies a non-execute decision; answers whether it counts as replay progress.
     async fn apply(
         &self,
@@ -459,34 +629,30 @@ impl Core {
         path: &Path,
         disposition: &str,
         identity: &SpoolIdentity,
+        attempt: Option<&periodic::PeriodicAttempt>,
     ) -> Result<u64> {
+        self.check_periodic(attempt)?;
         match disposition {
             "unlink" => {
-                unlink(path, identity).await?;
+                unlink(path, identity).await.fatal()?;
                 Ok(0)
             }
             "requeued" => {
-                let expected = self.ledger.marker(id).await?;
-                if unlink(path, identity).await? {
-                    let path = path.to_owned();
+                let expected = self.ledger.marker(id).await.fatal()?;
+                self.check_periodic(attempt)?;
+                if unlink(path, identity).await.fatal()? {
+                    self.check_periodic(attempt)?;
                     self.ledger
-                        .remove_spool_marker(
-                            id,
-                            expected,
-                            false,
-                            move || match fs::symlink_metadata(&path) {
-                                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-                                Ok(_) => Ok(false),
-                                Err(error) => Err(error),
-                            },
-                        )
-                        .await?;
+                        .remove_spool_marker(id, expected, false, spool_gone(path))
+                        .await
+                        .fatal()?;
                 }
                 Ok(0)
             }
             "archived" => Ok(quarantine(path, "superseded_hook", identity).await?.into()),
             "below_floor" => {
                 self.release_claim(id, path, identity).await?;
+                self.check_periodic(attempt)?;
                 quarantine(path, "below_floor_response_capability", identity).await?;
                 Ok(1)
             }
@@ -495,93 +661,20 @@ impl Core {
     }
 
     async fn release_claim(&self, id: &str, path: &Path, identity: &SpoolIdentity) -> Result<()> {
-        let expected = self.ledger.marker(id).await?;
+        let expected = self.ledger.marker(id).await.fatal()?;
         let (path, identity) = (path.to_owned(), identity.clone());
         self.ledger
             .remove_spool_marker(id, expected, true, move || identity.matches(&path))
-            .await?;
+            .await
+            .fatal()?;
         Ok(())
     }
+}
 
-    /// The replay fence admits a session it finds on another machine, and one that leaves
-    /// the hub after its match. This recheck reads the fence's session by id alone under a
-    /// row lock and compares its machine here, so a session that moved is retained. The
-    /// lock ends with the read; the dispatcher's mutation fence holds every effect to the
-    /// binding answered here. `None` retains, a failed read included. A named session with
-    /// no row is authorized absence and replays unbound: its provider id never finds a
-    /// different row, which could bind another session.
-    async fn binding_on_hub(
-        &self,
-        hub: &Hub,
-        envelope: &Map<String, Value>,
-    ) -> Option<ReplayBinding> {
-        let unbound = ReplayBinding {
-            hub_machine: hub.id,
-            session: None,
-        };
-        let checked = async {
-            if let Some(session) =
-                named_session(envelope).and_then(|named| Uuid::try_parse(named).ok())
-            {
-                return Ok::<_, anyhow::Error>(match self.owner_of(session).await? {
-                    Some(owner) => Self::bind(hub, session, owner),
-                    None => Some(unbound),
-                });
-            }
-            let (Some(external_id), Some(source)) = (
-                provider_session_id(envelope.get("input_data")),
-                text(envelope.get("source")),
-            ) else {
-                return Ok(Some(unbound));
-            };
-            let status: StatusSink = Arc::new(|_| {});
-            let rows = HookRows::new(&self.pool, &status, None, hub.id);
-            let Some(session) = rows
-                .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE))
-                .await?
-            else {
-                return Ok(Some(unbound));
-            };
-            Ok(match self.owner_of(session.id).await? {
-                Some(owner) => Self::bind(hub, session.id, owner),
-                None => Some(unbound),
-            })
-        };
-        checked.await.unwrap_or_else(|error| {
-            tracing::warn!(target: "gobby.hooks", "cannot recheck hook session: {error:#}");
-            None
-        })
-    }
-
-    /// A binding for a session row on the hub; another machine's row has none.
-    fn bind(hub: &Hub, id: Uuid, (machine, project_id): (Uuid, Uuid)) -> Option<ReplayBinding> {
-        (machine == hub.id).then_some(ReplayBinding {
-            hub_machine: hub.id,
-            session: Some(CheckedSession { id, project_id }),
-        })
-    }
-
-    /// The session row's machine and project, read under a row lock.
-    async fn owner_of(&self, session: Uuid) -> Result<Option<(Uuid, Uuid)>> {
-        Ok(self
-            .pool
-            .transaction::<_, TransactionError, _>(None, async |tx| {
-                match tx
-                    .query_opt(
-                        "SELECT machine_id, project_id FROM sessions WHERE id = $1 FOR SHARE",
-                        &[&session],
-                    )
-                    .await?
-                {
-                    Some(row) => Ok(Some((row.try_get(0)?, row.try_get(1)?))),
-                    None => Ok(None),
-                }
-            })
-            .await?)
-    }
-
+impl Core {
     /// Ruling 682211bb. A receipt id that is not a UUID, or a generation past `i32`, is
-    /// not definitively settled: the file stays, with no acknowledgment.
+    /// not definitively settled: the file stays, with no acknowledgment. Answers whether the
+    /// receipt was consumed.
     async fn settle_receipt(
         &self,
         hub: &Hub,
@@ -590,38 +683,52 @@ impl Core {
         receipt_id: &str,
         generation: i64,
         identity: &SpoolIdentity,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        self.settle_receipt_in_pass(hub, path, id, (receipt_id, generation), identity, None)
+            .await
+    }
+
+    async fn settle_receipt_in_pass(
+        &self,
+        hub: &Hub,
+        path: &Path,
+        id: &str,
+        (receipt_id, generation): (&str, i64),
+        identity: &SpoolIdentity,
+        attempt: Option<&periodic::PeriodicAttempt>,
+    ) -> Result<bool> {
         let (Ok(receipt_id), Ok(generation)) =
             (Uuid::try_parse(receipt_id), i32::try_from(generation))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let (owned, claimed) = (path.to_owned(), identity.clone());
-        let Some(claim) =
-            tokio::task::spawn_blocking(move || DrainClaim::take(&owned, &claimed)).await??
+        let Some(claim) = tokio::task::spawn_blocking(move || DrainClaim::take(&owned, &claimed))
+            .await?
+            .fatal()?
         else {
-            return Ok(());
+            return Ok(false);
         };
-        let carriers = match self
-            .receipts
-            .acknowledge(hub.id, receipt_id, generation, id)
-            .await
-        {
-            ReceiptAckOutcome::Committed {
-                carrying_envelope_ids,
-            } => Some(carrying_envelope_ids),
-            ReceiptAckOutcome::Stale | ReceiptAckOutcome::Absent => {
-                tracing::info!(target: "gobby.hooks", "hub hook drain consumed stale receipt {id}");
-                Some(Vec::new())
-            }
-            ReceiptAckOutcome::Unknown | ReceiptAckOutcome::Refused | ReceiptAckOutcome::Failed => {
-                None
-            }
-        };
-        let marked = match carriers {
-            Some(carriers) => self.mark_acknowledged(&carriers, id).await.map(|()| true),
-            None => Ok(false),
-        };
+        let mut refused = false;
+        let marked = async {
+            self.check_periodic(attempt)?;
+            let carriers = match self.receipts.acknowledge(hub.id, receipt_id, generation, id).await {
+                ReceiptAckOutcome::Committed { carrying_envelope_ids } => carrying_envelope_ids,
+                ReceiptAckOutcome::Stale | ReceiptAckOutcome::Absent => {
+                    tracing::info!(target: "gobby.hooks", "hub hook drain consumed stale receipt {id}");
+                    Vec::new()
+                }
+                ReceiptAckOutcome::Refused => {
+                    refused = true;
+                    return Ok(false);
+                }
+                ReceiptAckOutcome::Unknown | ReceiptAckOutcome::Failed => return Ok(false),
+            };
+            self.check_periodic(attempt)?;
+            self.mark_acknowledged(&carriers, id).await.fatal()?;
+            self.check_periodic(attempt)?;
+            Ok(true)
+        }.await;
         let consume = matches!(marked, Ok(true));
         // The claim's file work stays off the async threads. Dropping it restores the
         // receipt in place.
@@ -633,8 +740,21 @@ impl Core {
             drop(claim);
             Ok::<_, anyhow::Error>(())
         })
-        .await??;
-        marked.map(|_| ())
+        .await?
+        .fatal()?;
+        if refused {
+            // Ruling 682211bb keeps a refused receipt unmarked. The refusal is final at this
+            // generation, so the file leaves the inbox rather than being retried every pass.
+            let quarantined = quarantine(path, "receipt_refused", identity).await?;
+            tracing::warn!(
+                target: "gobby.hooks",
+                event = "hook_receipt_refused",
+                envelope_id = id,
+                quarantined,
+                "hub hook drain refused receipt"
+            );
+        }
+        marked
     }
 
     async fn mark_acknowledged(&self, carriers: &[String], id: &str) -> Result<()> {
@@ -653,9 +773,17 @@ impl NativeRecoveryStep for HubInboxDrain {
         input: StepInput<'a>,
     ) -> BoxFut<'a, Result<StepOutput, HookError>> {
         Box::pin(async move {
-            self.barrier(input.restart_horizon_ms, BARRIER_BUDGET, BARRIER_POLL)
-                .await
-                .map(StepOutput::Drain)
+            // The driver runs this step only for the slot's owner, so this is the arm.
+            *barrier::locked(&self.core.periodic) = periodic::PeriodicState::default();
+            self.core.armed.store(true, Ordering::Release);
+            self.barrier(
+                input.restart_horizon_ms,
+                BARRIER_BUDGET,
+                BARRIER_HARD_LIMIT,
+                BARRIER_POLL,
+            )
+            .await
+            .map(StepOutput::Drain)
         })
     }
 }
@@ -734,7 +862,7 @@ fn session_key(envelope: &Map<String, Value>) -> Option<&str> {
     named_session(envelope).or_else(|| provider_session_id(envelope.get("input_data")))
 }
 
-fn provider_session_id(input_data: Option<&Value>) -> Option<&str> {
+pub(crate) fn provider_session_id(input_data: Option<&Value>) -> Option<&str> {
     let data = input_data?.as_object()?;
     PROVIDER_SESSION_KEYS
         .iter()
@@ -798,6 +926,16 @@ fn restore_python_claim(inbox: &Path, path: &Path) -> io::Result<bool> {
 
 /// No test races the hub drain's spool boundaries.
 fn boundary(_path: &Path, _boundary: &'static str) {}
+
+/// A marker guard that holds only once the spool file at `path` is gone.
+fn spool_gone(path: &Path) -> impl FnOnce() -> io::Result<bool> + Send + 'static {
+    let path = path.to_owned();
+    move || match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Ok(_) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 
 async fn unlink(path: &Path, identity: &SpoolIdentity) -> Result<bool> {
     hook_spool::unlink(path, identity, boundary).await

@@ -145,7 +145,8 @@ fn slugify(text: &str, max_length: usize, hashed: bool) -> String {
         .to_owned()
 }
 
-fn pattern_key(pattern_id: &str) -> String {
+/// Python's `pattern_key_for`.
+pub(super) fn pattern_key(pattern_id: &str) -> String {
     slugify(pattern_id, 64, pattern_id.chars().count() > 52)
 }
 

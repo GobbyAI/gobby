@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::workspace::workspace_contains;
+use super::workspace::{checked_workspaces_root, workspace_contains};
 use super::{Fault, FileIdentities, PathHost, variable};
 use crate::condition::HelperError;
 use crate::condition::helpers::assigned_task_worktree;
@@ -163,12 +163,14 @@ pub async fn agent_workspace_read_violation<B: NodeCheckoutBackend>(
     bound: &[Value; 4],
 ) -> Result<bool, HelperError> {
     let [event_data, tool_input, variables, caller] = bound;
-    let configured = host.workspaces_root.as_deref().ok_or(HelperError::Seam)?;
+    let Some(configured) = checked_workspaces_root(checkout, host, variables)? else {
+        return Ok(true);
+    };
     let Some(root) = checkout
-        .resolve_tool_path(&configured.to_string_lossy(), None)
+        .resolve_tool_path(&configured, None)
         .map_err(|error| HelperError::from(Fault::from(error)))?
     else {
-        return Ok(false);
+        return Ok(checkout.node_origin());
     };
     let root = parts_of(&root);
     let own = variable_folder(variables, WORKSPACE_DIR)?;

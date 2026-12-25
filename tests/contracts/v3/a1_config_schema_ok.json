@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:713cc51adee8cbdc5e8453d9c668be3711b7da43"
+    "head:d50e3111b4009669a508985a3ca120a74e727a8a"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -1933,7 +1933,37 @@
           "activation": "live",
           "machineExport": false,
           "default": 16777216,
-          "description": "Maximum complete rollout size for pending shell workdir evidence"
+          "description": "Retired from use by #27188; kept until the Python config model retires. Bounds nothing"
+        },
+        "codex_hook_observations.pending_record_retries": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 2,
+          "description": "Re-reads of a rollout whose pending shell record may still be mid-write"
+        },
+        "codex_hook_observations.pending_record_retry_interval_ms": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 200,
+          "description": "Milliseconds between pending shell record re-reads"
+        },
+        "codex_hook_observations.rollout_reader_max_entries": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 64,
+          "description": "Rollouts whose verified prefix stays cached for pending shell workdir proof"
         },
         "codex_hook_observations.tail_bytes": {
           "type": "integer",
@@ -1944,6 +1974,16 @@
           "machineExport": false,
           "default": 1048576,
           "description": "Maximum rollout tail size for completed commands and reasoning effort"
+        },
+        "communications.attachment_max_bytes": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 65536,
+          "description": "Largest content, in UTF-8 bytes, that POST /api/comms/attachment sends"
         },
         "communications.auto_create_sessions": {
           "type": "boolean",
@@ -2025,6 +2065,36 @@
           "activation": "live",
           "machineExport": false,
           "default": ""
+        },
+        "communications.webhook_max_body_bytes": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Largest webhook body, in bytes, that the native webhook route reads"
+        },
+        "communications.webhook_max_verifications": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16,
+          "description": "Webhook signature checks the native webhook route runs at once"
+        },
+        "communications.webhook_read_timeout_seconds": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 10,
+          "description": "Seconds a webhook body may take to reach the native webhook route"
         },
         "context_handoff.block_tokens": {
           "type": "integer",
@@ -2264,6 +2334,16 @@
           "machineExport": false,
           "default": "auto",
           "description": "Runtime PostgreSQL pool maximum, or 'auto' for capacity sizing."
+        },
+        "database_concurrency.pool_recycle_timeout_ms": {
+          "type": "integer",
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 1000,
+          "description": "Milliseconds a returned pool connection may spend resetting before discard."
         },
         "databases.falkordb.graph_min_score": {
           "type": "number",
@@ -3053,6 +3133,16 @@
           "description": "Per-provider additionalContext character limits keyed by session source (claude, grok, codex, droid, agy). Unset providers use additional_context_limit.",
           "pattern": "hooks.additional_context_limits.{provider}"
         },
+        "hooks.blocking_call_reserve": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 2.0,
+          "description": "Seconds the native hook door keeps free at the end of adapter_timeout, so a required rule call that runs out of time still blocks instead of timing the hook out. Python's own dispatcher does not read it. The default was chosen, not measured."
+        },
         "hooks.claude_saved_result_bytes": {
           "type": "integer",
           "namespace": "hooks",
@@ -3063,6 +3153,96 @@
           "default": 16777216,
           "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
         },
+        "hooks.grok_pending_message_selection": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16,
+          "description": "Maximum pending inter-session messages considered for one Native Grok briefing."
+        },
+        "hooks.inline_mcp_credential_ttl_seconds": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Lifetime in seconds of a per-call credential for inline MCP compatibility."
+        },
+        "hooks.inline_mcp_shared_timeout_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30.0,
+          "description": "Timeout in seconds for a shared inline MCP execution."
+        },
+        "hooks.inline_mcp_wait_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 10.0,
+          "description": "Maximum hook wait for an inline MCP call, capped by the effect's limit."
+        },
+        "hooks.pending_message_context_budget": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 6500,
+          "description": "Maximum characters of pending inter-session messages in a Native hook answer."
+        },
+        "hooks.pending_message_inline_limit": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 2000,
+          "description": "Maximum characters of a pending message body before a Native hook uses a reference."
+        },
+        "hooks.pre_dispatch_error_deadline_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 5000,
+          "description": "Milliseconds from acceptance to settlement of a failure record."
+        },
+        "hooks.pre_dispatch_error_queue_capacity": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 256,
+          "description": "Maximum pending Native pre-dispatch failure records."
+        },
+        "hooks.pre_dispatch_error_writers": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 4,
+          "description": "Concurrent writers for Native pre-dispatch failure records."
+        },
         "hooks.provider_timeout": {
           "type": "integer",
           "namespace": "hooks",
@@ -3072,6 +3252,16 @@
           "machineExport": false,
           "default": 120,
           "description": "Provider hook timeout in seconds emitted by supported installers."
+        },
+        "http_body_drain_timeout_ms": {
+          "type": "integer",
+          "namespace": "http_body_drain_timeout_ms",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 1000,
+          "description": "Milliseconds the front door waits to discard a request body its handler answered without reading, so the connection stays open for the next request. A body still arriving after this is dropped and its connection closed. Read at daemon start."
         },
         "import_mcp_server.candidates": {
           "type": [
@@ -4310,6 +4500,26 @@
           "machineExport": false,
           "default": true
         },
+        "runtime_grant_lifetime_seconds": {
+          "type": "integer",
+          "namespace": "runtime_grant_lifetime_seconds",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 3600,
+          "description": "Seconds a native runtime grant, and the database credential it carries, stays valid after issue. The native daemon uses the default for a missing value."
+        },
+        "runtime_handshake_timeout_seconds": {
+          "type": "number",
+          "namespace": "runtime_handshake_timeout_seconds",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 30.0,
+          "description": "Seconds a managed runtime waits for the daemon's runtime handshake. Runtimes use the default for a value that is not above 0 and at most 300."
+        },
         "search.embedding_weight": {
           "type": "number",
           "namespace": "search",
@@ -5092,6 +5302,16 @@
           "machineExport": false,
           "default": 5.0,
           "description": "Seconds between control ping health checks."
+        },
+        "terminal_host.launchd_job": {
+          "type": "boolean",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": false,
+          "description": "On macOS, start the gterm host as its own per-user launchd job."
         },
         "terminal_host.max_attachments_per_terminal": {
           "type": "integer",
