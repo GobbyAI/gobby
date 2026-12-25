@@ -102,6 +102,68 @@ impl NativeHost {
             result = transport.send(request) => result,
         }
     }
+
+    /// The installed Antigravity binary, when `argv` is one of its two read-only probes and
+    /// names that binary by its resolved path.
+    fn antigravity_probe(&self, program: &str, args: &[&str]) -> Option<PathBuf> {
+        if !matches!(
+            args,
+            ["--version"] | ["-p", "/usage", "--output-format", "json"]
+        ) {
+            return None;
+        }
+        let installed = self.which("agy")?.canonicalize().ok()?;
+        (installed.to_str() == Some(program)).then_some(installed)
+    }
+
+    /// Runs one admitted command with a cleared environment and bounded time and output.
+    async fn execute(
+        &self,
+        executable: PathBuf,
+        args: &[&str],
+        mut overlay: ProviderEnvironment,
+        leader_exit: LeaderExit,
+        timeout: Duration,
+    ) -> Result<CommandOutput, CommandError> {
+        if let Some(path) = &self.search_path {
+            overlay.insert("PATH".into(), path.clone());
+        }
+        let environment = ["HOME", "USER", "LOGNAME"]
+            .into_iter()
+            .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
+            .collect();
+        let spec = RunSpec {
+            child: ChildSpec::new(executable, Path::new("/")).args(args).env(
+                environment,
+                EnvPolicy::Clear {
+                    allow: &["HOME", "USER", "LOGNAME"],
+                    overlay,
+                },
+            ),
+            stdin: None,
+            stdout: Capture::Head(MAX_COMMAND_BYTES),
+            stderr: Capture::Head(MAX_COMMAND_BYTES),
+            leader_exit,
+        };
+        let deadline = Instant::now() + timeout.min(MAX_COMMAND_TIME);
+        let (code, capture) = match run(spec, deadline, CancelSignal::new()).await {
+            RunOutcome::Exited { code, capture, .. } => (Some(code), capture),
+            RunOutcome::Signaled { capture, .. } => (None, capture),
+            RunOutcome::TimedOut { .. } => return Err(CommandError::Timeout),
+            _ => return Err(command_refused()),
+        };
+        if capture.io.is_some()
+            || capture.stdout_total > MAX_COMMAND_BYTES as u64
+            || capture.stderr_total > MAX_COMMAND_BYTES as u64
+        {
+            return Err(CommandError::Other("AI command output unavailable".into()));
+        }
+        Ok(CommandOutput {
+            code,
+            stdout: String::from_utf8_lossy(&capture.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&capture.stderr).into_owned(),
+        })
+    }
 }
 
 impl AiHost for NativeHost {
@@ -151,6 +213,13 @@ impl AiHost for NativeHost {
             let [program, args @ ..] = argv.as_slice() else {
                 return Err(command_refused());
             };
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            if let Some(executable) = self.antigravity_probe(program, &args) {
+                let overlay = ProviderEnvironment::new();
+                return self
+                    .execute(executable, &args, overlay, LeaderExit::AwaitEof, timeout)
+                    .await;
+            }
             let mut active = self.config.clone();
             let config = active
                 .borrow_and_update()
@@ -169,7 +238,6 @@ impl AiHost for NativeHost {
             if !is_loopback(host) || !matches!(uri.scheme_str(), Some("http" | "https")) {
                 return Err(command_refused());
             }
-            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
             let active_model = strip_local_prefix(&binding.model);
             let leader_exit = match (program.as_str(), uri.port_u16(), args.as_slice()) {
                 // A successful start is allowed to leave the local server running.
@@ -189,9 +257,6 @@ impl AiHost for NativeHost {
             };
             let executable = self.which(program).ok_or(CommandError::NotFound)?;
             let mut overlay = ProviderEnvironment::new();
-            if let Some(path) = &self.search_path {
-                overlay.insert("PATH".into(), path.clone());
-            }
             if program == "ollama" {
                 let scheme = uri.scheme_str().ok_or_else(command_refused)?;
                 overlay.insert(
@@ -199,51 +264,14 @@ impl AiHost for NativeHost {
                     format!("{scheme}://{host}:11434").into(),
                 );
             }
-            let environment = ["HOME", "USER", "LOGNAME"]
-                .into_iter()
-                .filter_map(|name| std::env::var_os(name).map(|value| (name.into(), value)))
-                .collect();
-            let spec = RunSpec {
-                child: ChildSpec::new(executable, Path::new("/")).args(args).env(
-                    environment,
-                    EnvPolicy::Clear {
-                        allow: &["HOME", "USER", "LOGNAME"],
-                        overlay,
-                    },
-                ),
-                stdin: None,
-                stdout: Capture::Head(MAX_COMMAND_BYTES),
-                stderr: Capture::Head(MAX_COMMAND_BYTES),
-                leader_exit,
-            };
             if active.has_changed().unwrap_or(true) {
                 return Err(command_refused());
             }
-            let deadline = Instant::now() + timeout.min(MAX_COMMAND_TIME);
-            let outcome = tokio::select! {
+            tokio::select! {
                 biased;
-                _ = active.changed() => return Err(command_refused()),
-                result = run(spec, deadline, CancelSignal::new()) => result,
-            };
-            let (code, capture) = match outcome {
-                RunOutcome::Exited { code, capture, .. } => (Some(code), capture),
-                RunOutcome::Signaled { capture, .. } => (None, capture),
-                RunOutcome::TimedOut { .. } => return Err(CommandError::Timeout),
-                _ => return Err(command_refused()),
-            };
-            if capture.io.is_some()
-                || capture.stdout_total > MAX_COMMAND_BYTES as u64
-                || capture.stderr_total > MAX_COMMAND_BYTES as u64
-            {
-                return Err(CommandError::Other(
-                    "AI readiness command output unavailable".into(),
-                ));
+                _ = active.changed() => Err(command_refused()),
+                result = self.execute(executable, &args, overlay, leader_exit, timeout) => result,
             }
-            Ok(CommandOutput {
-                code,
-                stdout: String::from_utf8_lossy(&capture.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&capture.stderr).into_owned(),
-            })
         })
     }
 
@@ -363,7 +391,7 @@ fn model_operand(model: &str) -> bool {
 }
 
 fn command_refused() -> CommandError {
-    CommandError::Other("AI readiness command is unavailable".into())
+    CommandError::Other("AI command is unavailable".into())
 }
 
 fn refused() -> TransportError {
