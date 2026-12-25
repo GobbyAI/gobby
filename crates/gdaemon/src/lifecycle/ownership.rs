@@ -61,7 +61,10 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         cut: pending_interaction_cut,
     },
     OwnerRow {
-        keys: &[OwnerKey::Recovery(RecoverySlot::HookInboxDrain)],
+        keys: &[
+            OwnerKey::Recovery(RecoverySlot::HookInboxDrain),
+            OwnerKey::Recovery(RecoverySlot::HookBarrierClassification),
+        ],
         family: "hooks",
         cut: hook_inbox_cut,
     },
