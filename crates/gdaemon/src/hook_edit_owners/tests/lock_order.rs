@@ -7,6 +7,7 @@ use chrono::Utc;
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::advisory_lock_keys;
 use gobby_sessions::compact_continuation::{SameTerminal, take_marker};
+use tokio::sync::oneshot;
 use tokio_postgres::{Client, Transaction, error::SqlState};
 
 use super::*;
@@ -46,11 +47,17 @@ async fn blocking_waiter(observer: &Transaction<'_>, blocker: i32) -> Result<i32
     }
 }
 
-async fn marker_over_edit_peers(kind: HookEventType) -> Result<[Option<SqlState>; 2]> {
+async fn marker_over_edit_peers(
+    kind: HookEventType,
+    hook_first: bool,
+) -> Result<[Option<SqlState>; 2]> {
     let fixture = Fixture::new().await?;
     let context = json!({"parent_pid": TERMINAL_PID});
     let mut client = fixture.pool.get().await?;
-    for (id, external_id) in [(LOWER_EDIT_PEER, "low-edit-peer"), (MARKER_GATE, "marker-gate")] {
+    for (id, external_id) in [
+        (LOWER_EDIT_PEER, "low-edit-peer"),
+        (MARKER_GATE, "marker-gate"),
+    ] {
         client
             .execute(
                 "INSERT INTO sessions (id, external_id, machine_id, source, project_id,
@@ -89,8 +96,11 @@ async fn marker_over_edit_peers(kind: HookEventType) -> Result<[Option<SqlState>
     )
     .await?;
     let gate_pid: i32 = gate.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+    let (start_marker, marker_ready) = oneshot::channel();
+    let (start_hook, hook_ready) = oneshot::channel();
     let proof = SharedTerminal;
     let marker = async {
+        marker_ready.await?;
         take_marker(
             &fixture.pool,
             HookMutationScope {
@@ -107,21 +117,47 @@ async fn marker_over_edit_peers(kind: HookEventType) -> Result<[Option<SqlState>
         Ok(())
     };
     let hook = async {
-        // The marker holds the lower peer and waits for the middle row. The hook used to
-        // take its higher row before waiting for the lower peer, closing the cycle.
-        let marker_pid = blocking_waiter(&gate, gate_pid).await?;
-        let release = async {
-            let hook_pid = blocking_waiter(&gate, marker_pid).await?;
-            anyhow::ensure!(hook_pid != marker_pid && hook_pid != gate_pid);
-            Ok::<_, anyhow::Error>(gate.commit().await?)
-        };
-        let (hook, released) = tokio::join!(run_hook(&fixture, kind), release);
-        released?;
-        hook
+        hook_ready.await?;
+        run_hook(&fixture, kind).await
     };
-    let (hook, marker) = tokio::time::timeout(LIMIT, async { tokio::join!(hook, marker) })
-        .await
-        .context("edit hook and marker transaction did not finish")?;
+    let release = async {
+        let marker_pid = if hook_first {
+            // Park the hook before either path acquires session rows.
+            let mut variable_client = fixture.pool.get().await?;
+            let tx = Client::transaction(&mut variable_client).await?;
+            for key in advisory_lock_keys(&SessionVariableMutation {
+                session_id: SESSION,
+            }) {
+                tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+                    .await?;
+            }
+            let pid: i32 = tx.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+            start_hook.send(()).expect("hook still waiting to start");
+            blocking_waiter(&gate, pid).await?;
+            start_marker
+                .send(())
+                .expect("marker still waiting to start");
+            let marker_pid = blocking_waiter(&gate, gate_pid).await?;
+            tx.commit().await?;
+            marker_pid
+        } else {
+            start_marker
+                .send(())
+                .expect("marker still waiting to start");
+            let marker_pid = blocking_waiter(&gate, gate_pid).await?;
+            start_hook.send(()).expect("hook still waiting to start");
+            marker_pid
+        };
+        // The marker holds the lower peer while the hook attempts to lock it.
+        let hook_pid = blocking_waiter(&gate, marker_pid).await?;
+        anyhow::ensure!(hook_pid != marker_pid && hook_pid != gate_pid);
+        Ok::<_, anyhow::Error>(gate.commit().await?)
+    };
+    let (hook, marker, released) =
+        tokio::time::timeout(LIMIT, async { tokio::join!(hook, marker, release) })
+            .await
+            .context("edit hook and marker transaction did not finish")?;
+    released?;
     let refused = [refusal(hook)?, refusal(marker)?];
     if refused == [None, None] {
         assert_eq!(
@@ -135,9 +171,12 @@ async fn marker_over_edit_peers(kind: HookEventType) -> Result<[Option<SqlState>
 #[tokio::test]
 async fn reservation_and_compact_marker_use_one_session_row_order() -> Result<()> {
     assert_eq!(
-        marker_over_edit_peers(HookEventType::BeforeTool).await?,
-        [None, None],
-        "[reservation, compact marker SQLSTATE]"
+        [
+            marker_over_edit_peers(HookEventType::BeforeTool, false).await?,
+            marker_over_edit_peers(HookEventType::BeforeTool, true).await?,
+        ],
+        [[None, None]; 2],
+        "[reservation, compact marker SQLSTATE], marker first then hook first"
     );
     Ok(())
 }
@@ -145,9 +184,12 @@ async fn reservation_and_compact_marker_use_one_session_row_order() -> Result<()
 #[tokio::test]
 async fn release_and_compact_marker_use_one_session_row_order() -> Result<()> {
     assert_eq!(
-        marker_over_edit_peers(HookEventType::AfterTool).await?,
-        [None, None],
-        "[release, compact marker SQLSTATE]"
+        [
+            marker_over_edit_peers(HookEventType::AfterTool, false).await?,
+            marker_over_edit_peers(HookEventType::AfterTool, true).await?,
+        ],
+        [[None, None]; 2],
+        "[release, compact marker SQLSTATE], marker first then hook first"
     );
     Ok(())
 }
