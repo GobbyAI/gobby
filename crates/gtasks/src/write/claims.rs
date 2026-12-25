@@ -863,9 +863,11 @@ async fn link_in_scope(
     let reviewing = link.action == "reviewing";
     // Lock in UUID order so reciprocal cross-session requests use the same order.
     // Reviews take the exclusive lock up front, including when caller equals target.
-    // An unresolved target locks the caller alone.
+    // An unresolved target locks the caller alone. The lock admits foreign key checks, which
+    // take the same rows in any order (#27260).
     let lock_sessions = if reviewing {
-        "SELECT id FROM sessions WHERE project_id = $1 AND id IN ($2, $3) ORDER BY id FOR UPDATE"
+        "SELECT id FROM sessions WHERE project_id = $1 AND id IN ($2, $3) ORDER BY id
+         FOR NO KEY UPDATE"
     } else {
         "SELECT id FROM sessions WHERE project_id = $1 AND id IN ($2, $3) ORDER BY id FOR SHARE"
     };
