@@ -166,7 +166,8 @@ pub(super) fn parse(raw: &Map<String, Value>, context: &ParserContext, event: &m
         | "custom-title"
         | "atis-latch"
         | "cost-state"
-        | "api-request" => return,
+        | "api-request"
+        | "call-started" => return,
         _ => {
             let session = context
                 .session_id
