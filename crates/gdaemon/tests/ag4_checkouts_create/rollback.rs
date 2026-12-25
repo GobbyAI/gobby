@@ -80,6 +80,8 @@ async fn stale_lease_refuses_discard_of_replaced_row() -> Result<()> {
     let reply = fixture.create(&json!({"branch_name": "seat"})).await;
     assert_eq!(reply["result"]["success"], false);
     assert!(fixture.created_id().await?.is_some(), "{reply}");
+    assert!(fixture.default_path("seat").exists());
+    assert!(fixture.branch_tip("seat")?.is_some());
     Ok(())
 }
 
