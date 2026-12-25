@@ -785,9 +785,12 @@ fn an_end_after_a_restart_runs_whole() -> Result<()> {
 }
 
 /// r8: the shutdown flag ends the process with no committed stop. The held end is cut at the
-/// teardown's bound, commits nothing once released, and runs whole in the next lifetime.
+/// teardown's bound and commits nothing once released. The next lifetime's door runs the same
+/// delivery whole, once. This row calls that door itself: the inbox drain asks the replay fence
+/// first, and the fence archives an end whose session is already terminal, as it is here.
 #[test]
-fn an_end_cut_without_a_committed_stop_writes_nothing_more_and_replays_once() -> Result<()> {
+fn an_end_cut_without_a_committed_stop_writes_nothing_more_and_the_door_runs_it_once() -> Result<()>
+{
     let hub = managed_hub()?;
     let queued = Queued::new(&hub)?;
     let logs = Logs::default();

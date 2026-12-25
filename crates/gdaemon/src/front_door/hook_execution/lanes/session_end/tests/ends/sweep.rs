@@ -3,6 +3,7 @@
 //! decides and settles the fixture's run through `complete_dead_run`, with a delivery and a
 //! release owner that only record what reaches them.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -22,7 +23,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::front_door::hook_execution::lanes::{LaneHandles, LaneOverrides, complete_dead_run};
-use crate::front_door::hook_execution::{HookExecution, RulePass};
+use crate::front_door::hook_execution::{HookExecution, RulePass, receipt_store};
 use crate::front_door::hook_runtime::policy::UnboundActivation;
 use crate::hook_session_end::{RowEndedRun, SessionEndRelease, SessionEndReleases};
 
@@ -59,15 +60,19 @@ impl AdmissionRelease for NoAdmission {
     fn release(&mut self) {}
 }
 
-/// The door over `handles`, handing completions to `deliveries`, and the graceful end of the
-/// fixture's managed run. `processor` stands in for the lane's own, which has no worker here.
-pub(super) fn hook_delivery(
+/// The project folder the managed run's hooks name, once [`hook_door`] has made it.
+pub(super) fn project_dir(fixture: &Fixture) -> PathBuf {
+    fixture.homes.home.join("race-project")
+}
+
+/// The door over `handles` and the lanes' `overrides`, handing completions to `deliveries`.
+pub(super) fn hook_door(
     fixture: &Fixture,
     handles: LaneHandles,
-    processor: Option<Arc<Processor>>,
+    overrides: Option<Arc<dyn LaneOverrides>>,
     deliveries: &Arc<Deliveries>,
-) -> anyhow::Result<(HookExecution, AdmittedDelivery)> {
-    let project = fixture.homes.home.join("race-project");
+) -> anyhow::Result<HookExecution> {
+    let project = project_dir(fixture);
     std::fs::create_dir_all(project.join(".gobby"))?;
     std::fs::write(
         project.join(".gobby/project.json"),
@@ -82,12 +87,12 @@ pub(super) fn hook_delivery(
         activation: Arc::new(UnboundActivation),
     });
     extensions.insert::<Arc<dyn CompletionDelivery>>(deliveries.clone());
-    if let Some(processor) = processor {
-        let swap = Arc::new(ProcessorOverride(processor));
-        extensions.insert(Lanes::build(handles.clone(), Some(swap)));
+    extensions.insert(receipt_store(Arc::clone(&fixture.pool)));
+    if overrides.is_some() {
+        extensions.insert(Lanes::build(handles.clone(), overrides));
     }
     extensions.insert(handles);
-    let door = HookExecution::new(FamilyContext::new(ContextParts {
+    Ok(HookExecution::new(FamilyContext::new(ContextParts {
         publisher,
         backend: None,
         lease: None,
@@ -99,14 +104,26 @@ pub(super) fn hook_delivery(
         config_publisher,
         startup: None,
         extensions,
-    }));
+    })))
+}
+
+/// The door over `handles` and the graceful end of the fixture's managed run. `processor` stands
+/// in for the lane's own, which has no worker here.
+pub(super) fn hook_delivery(
+    fixture: &Fixture,
+    handles: LaneHandles,
+    processor: Option<Arc<Processor>>,
+    deliveries: &Arc<Deliveries>,
+) -> anyhow::Result<(HookExecution, AdmittedDelivery)> {
+    let overrides = processor.map(|own| Arc::new(ProcessorOverride(own)) as Arc<dyn LaneOverrides>);
+    let door = hook_door(fixture, handles, overrides, deliveries)?;
     let delivery = AdmittedDelivery {
         envelope: Envelope {
             hook_type: "session-end".into(),
             source: "claude".into(),
             input_data: json!({
                 "session_id": "end-lane-live",
-                "cwd": project,
+                "cwd": project_dir(fixture),
                 "machine_id": HUB,
                 "hook_event_name": "SessionEnd",
                 "reason": "exit",
@@ -186,7 +203,7 @@ impl Releases {
 }
 
 /// The fixture's run, started five minutes ago, with the activity that completes it.
-async fn seed_dead_run(fixture: &Fixture) -> anyhow::Result<()> {
+pub(super) async fn seed_dead_run(fixture: &Fixture) -> anyhow::Result<()> {
     fixture.seed_run().await?;
     // This hub owns the fixture's transcript only once its home names the hub's machine.
     std::fs::write(fixture.homes.home.join("machine_id"), HUB)?;

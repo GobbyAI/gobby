@@ -37,6 +37,7 @@ const EPIC: &str = "_agent_workspace_epic_dir";
 const LINK_WAIT: Duration = Duration::from_secs(10);
 
 mod completion;
+mod cut;
 mod decision;
 mod settle;
 mod sweep;
