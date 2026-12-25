@@ -490,4 +490,78 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn native_host_runs_only_the_exact_antigravity_probes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let owned = tempfile::tempdir().unwrap();
+        let root = owned.path().canonicalize().unwrap();
+        for directory in ["bin", "versions", "decoy"] {
+            std::fs::create_dir(root.join(directory)).unwrap();
+        }
+        let script = |path: &Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let installed = root.join("versions/agy-1");
+        script(
+            &installed,
+            "test -z \"${DATABASE_URL-}\"\nprintf '%s|' \"$PWD\" \"$@\"",
+        );
+        let link = root.join("bin/agy");
+        symlink(&installed, &link).unwrap();
+        let decoy = root.join("decoy/agy");
+        script(&decoy, "printf decoy");
+
+        // No AI configuration is active: the probes do not depend on an embedding endpoint.
+        let (_publisher, config) = watch::channel(None);
+        let mut host = NativeHost::new(config, Arc::new(DormantAiHost)).unwrap();
+        host.search_path = Some(root.join("bin").into_os_string());
+        let [agy, link, decoy] = [&installed, &link, &decoy].map(|path| path.to_str().unwrap());
+        let limit = Duration::from_secs(5);
+        for (args, stdout) in [
+            (&[agy, "--version"][..], "/|--version|"),
+            (
+                &[agy, "-p", "/usage", "--output-format", "json"][..],
+                "/|-p|/usage|--output-format|json|",
+            ),
+        ] {
+            assert_eq!(
+                host.run(args, limit).await,
+                Ok(CommandOutput {
+                    code: Some(0),
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                })
+            );
+        }
+
+        for args in [
+            &["agy", "--version"][..],
+            &["agy", "-p", "/usage", "--output-format", "json"][..],
+            &[link, "--version"][..],
+            &[decoy, "--version"][..],
+            &[agy][..],
+            &[agy, "--version", "--verbose"][..],
+            &[agy, "-p", "hello", "--output-format", "json"][..],
+            &[agy, "-p", "/usage"][..],
+            &[agy, "-p", "/usage", "--output-format", "json", "--yolo"][..],
+        ] {
+            assert_eq!(host.run(args, limit).await, Err(command_refused()));
+        }
+
+        script(&installed, "exec /bin/sleep 30");
+        assert_eq!(
+            host.run(&[agy, "--version"], Duration::from_millis(200))
+                .await,
+            Err(CommandError::Timeout)
+        );
+        script(&installed, "exec /usr/bin/head -c 70000 /dev/zero");
+        let flooded = host.run(&[agy, "--version"], limit).await;
+        assert!(
+            flooded.is_err_and(|error| error != command_refused()),
+            "an admitted probe's output past the cap is dropped"
+        );
+    }
 }
