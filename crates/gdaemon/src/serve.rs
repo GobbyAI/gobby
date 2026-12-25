@@ -326,8 +326,6 @@ fn door_state(
 
 #[cfg(any(unix, windows))]
 mod admin_ports;
-#[cfg(test)]
-
 #[cfg(any(unix, windows))]
 mod ai;
 mod doors;
@@ -344,6 +342,8 @@ mod native_templates;
 mod owned;
 #[cfg(any(unix, windows))]
 mod routed;
+#[cfg(test)]
+mod bm25_startup;
 #[cfg(any(unix, windows))]
 mod start;
 

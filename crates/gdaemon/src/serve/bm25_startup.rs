@@ -37,7 +37,9 @@ async fn failed_repair_publishes_unhealthy_verification() -> anyhow::Result<()> 
 
     let observation = repair.verification().expect("BM25 startup verification");
     assert_eq!(observation["healthy"], false);
-    let recorded_at = observation["verified_at"].as_str().expect("verification time");
+    let recorded_at = observation["verified_at"]
+        .as_str()
+        .expect("verification time");
     chrono::DateTime::parse_from_rfc3339(recorded_at)?;
     Ok(())
 }
