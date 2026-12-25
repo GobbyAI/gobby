@@ -571,9 +571,11 @@ async fn a_new_process_interrupts_the_run_the_old_one_left() {
         })
         .await
         .expect("admit a run in the first process");
-    let Admission::Admitted(live) = admitted else {
-        panic!("no run is active after the reconcile");
+    // The interrupted aggregate covers this request, so it resumes under its own id.
+    let Admission::Resumed(live) = admitted else {
+        panic!("the interrupted aggregate resumes after the reconcile");
     };
+    assert_eq!(live, RUNNING);
     assert_eq!(first.run(live).await.0, "running");
     drop(first);
 

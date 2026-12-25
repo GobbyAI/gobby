@@ -102,7 +102,17 @@ async fn dream_routes_use_the_dormant_memory_family() {
     let native = BTreeMap::from([("memory".to_string(), RouteBackend::Native)]);
     let unbound_table = RouteTable::new(&[&MEMORY], &native, &state);
     assert!(!default_table.native_path(&state, &Method::POST, "/memory/dream", false));
-    assert!(!unbound_table.native_path(&state, &Method::POST, "/memory/dream", false));
+    let trigger = || {
+        axum::http::Request::post("/memory/dream")
+            .body(Body::from("malformed request body"))
+            .expect("build unauthenticated trigger request")
+    };
+    let forwarded = unbound_table.dispatch(&state, trigger()).await;
+    assert_eq!(
+        forwarded.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an unbound trigger goes to Python, which is down here"
+    );
 
     let bound: &'static MemoryFamily = Box::leak(Box::new(MemoryFamily::record_fixture()));
     RouteFamily::<FrontDoorState>::start(bound, &FamilyContext::unconfigured())
@@ -111,7 +121,7 @@ async fn dream_routes_use_the_dormant_memory_family() {
     let pool = Pool::build(
         "postgresql://127.0.0.1:1/dream_route_fixture",
         PoolSettings {
-            max_size: 1,
+            max_size: 2,
             application_name: "gobby-gdaemon-memory-dream-route-test".into(),
             acquire_timeout: Duration::from_secs(1),
         },
@@ -121,9 +131,6 @@ async fn dream_routes_use_the_dormant_memory_family() {
     let native_table = RouteTable::new(&[bound], &native, &state);
     assert!(native_table.native_path(&state, &Method::POST, "/memory/dream", false));
     assert!(!native_table.native_path(&state, &Method::POST, "/memory/dreaming", false));
-    let request = axum::http::Request::post("/memory/dream")
-        .body(Body::from("malformed request body"))
-        .expect("build unauthenticated trigger request");
-    let response = native_table.dispatch(&state, request).await;
+    let response = native_table.dispatch(&state, trigger()).await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
