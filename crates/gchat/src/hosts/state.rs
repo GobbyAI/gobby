@@ -2,6 +2,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use super::ProviderHost;
+use crate::lifecycle::LifecycleError;
 use crate::turn_hooks::{ToolRefusal, TurnHooks};
 
 pub(super) struct Session {
@@ -77,6 +78,10 @@ pub struct Callbacks {
 }
 
 impl Callbacks {
+    pub async fn prompt_delivered(&self, _request_id: &str) -> Result<(), LifecycleError> {
+        Err(LifecycleError::Unavailable)
+    }
+
     pub fn hooks(&self, request_id: &str) -> Result<TurnHooks, ToolRefusal> {
         let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
         let active = session.active();

@@ -459,7 +459,8 @@ async fn concurrent_prepares_cannot_start_competing_providers_for_one_identity()
     assert!(!rig.fake.calls().iter().any(|call| call == "start codex"));
     rig.fake.hold_start.store(false, Ordering::SeqCst);
     rig.fake.resume_start.notify_one();
-    assert!(tokio::time::timeout(WAIT, starting).await.unwrap().is_ok());
+    let session = tokio::time::timeout(WAIT, starting).await.unwrap().unwrap();
+    assert_eq!(session.config.provider.as_deref(), Some("claude"));
     if !refused {
         assert!(
             tokio::time::timeout(WAIT, competing)
@@ -469,6 +470,15 @@ async fn concurrent_prepares_cannot_start_competing_providers_for_one_identity()
         );
     }
     assert!(!rig.fake.calls().iter().any(|call| call == "start codex"));
+    let bound = rig.hosts.session(&target()).unwrap();
+    assert!(Arc::ptr_eq(&bound.provider, &rig.hosts.providers["claude"]));
+    let calls = rig.fake.calls();
+    let starts: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("start "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(starts, ["start claude"]);
 }
 
 #[tokio::test]

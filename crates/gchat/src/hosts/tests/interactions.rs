@@ -411,7 +411,17 @@ async fn end_joins_approval_writes_or_fails_without_storing_effects() {
             rig.fake.hold_persist.store(true, Ordering::SeqCst);
             let approval = callbacks.approval(TURN, "a", "Write");
             let end = async {
-                wait_for_prompt(&rig).await.unwrap();
+                // Paused time cannot advance while this task keeps yielding.
+                for _ in 0..20 {
+                    if rig.pending().await.is_some() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    rig.pending().await.is_some(),
+                    "approval never became pending before end"
+                );
                 rig.frames();
                 let identity = target();
                 let mut answer =
@@ -581,6 +591,97 @@ fn plan_approved_is_reported_once_only_after_leaving_plan_mode() {
         plan.approve(mode);
         plan.set_mode(ChatMode::Plan);
         assert_eq!(plan.take_approved_mode(mode), None);
+    }
+}
+
+async fn request_revision(rig: &Rig, callbacks: &Callbacks, turn: &str, feedback: &str) {
+    let waiting = callbacks.plan(turn, "revision", plan());
+    let response = async {
+        wait_for_prompt(rig).await.unwrap();
+        let decision = ChatDecision::Plan {
+            tool_call_id: Some("revision"),
+            decision: PlanDecision::RequestChanges {
+                feedback: Some(feedback),
+            },
+        };
+        assert!(matches!(
+            rig.decide(&target(), decision).await,
+            DecisionOutcome::PlanResolved { .. }
+        ));
+    };
+    let (outcome, ()) = tokio::join!(waiting, response);
+    assert_eq!(
+        outcome.unwrap(),
+        PlanOutcome::Changes(Some(feedback.into()))
+    );
+}
+
+async fn finish_prompt(rig: &Rig, callbacks: &Callbacks, turn: &str) {
+    rig.fake.finish.notify_one();
+    tokio::time::timeout(WAIT, async {
+        while callbacks.hooks(turn).is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("provider finished the prompt");
+}
+
+async fn next_prompt(rig: &Rig, turn: &str) -> String {
+    rig.send("chat_message", turn).await;
+    tokio::time::timeout(WAIT, rig.fake.started.notified())
+        .await
+        .unwrap();
+    rig.fake.prompts.lock().unwrap().pop().unwrap()
+}
+
+#[tokio::test]
+async fn feedback_is_settled_only_for_the_delivered_prompt() {
+    for (replacement, send) in [
+        (Some("revision B"), "success"),
+        (Some("revision A"), "success"),
+        (None, "success"),
+        (None, "failed"),
+        (None, "cancelled"),
+    ] {
+        let rig = Rig::new();
+        rig.fake.plan_mode.store(true, Ordering::SeqCst);
+        let callbacks = rig.start().await;
+        assert!(
+            rig.fake
+                .prompts
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap()
+                .contains("<plan-mode")
+        );
+        request_revision(&rig, &callbacks, TURN, "revision A").await;
+        finish_prompt(&rig, &callbacks, TURN).await;
+
+        let sending = next_prompt(&rig, "sending").await;
+        assert_eq!(sending.matches("revision A").count(), 1);
+        if let Some(feedback) = replacement {
+            request_revision(&rig, &callbacks, "sending", feedback).await;
+        }
+        if send == "cancelled" {
+            rig.runtime.disconnect_turns(rig.connection.id).await;
+        } else {
+            rig.fake
+                .stream_failed
+                .store(send == "failed", Ordering::SeqCst);
+            finish_prompt(&rig, &callbacks, "sending").await;
+            rig.fake.stream_failed.store(false, Ordering::SeqCst);
+        }
+        let next = next_prompt(&rig, "next").await;
+        let owed = replacement.or_else(|| (send != "success").then_some("revision A"));
+        for text in ["revision A", "revision B"] {
+            assert_eq!(next.matches(text).count(), usize::from(owed == Some(text)));
+        }
+        finish_prompt(&rig, &callbacks, "next").await;
+        let after = next_prompt(&rig, "after").await;
+        assert!(!after.contains("USER FEEDBACK on previous plan:"));
+        finish_prompt(&rig, &callbacks, "after").await;
     }
 }
 
