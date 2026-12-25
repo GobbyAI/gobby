@@ -859,8 +859,8 @@ async fn scope_repair_refuses_a_foreign_capture_without_graph_writes() {
     let foreign = Pool::build(
         stage._database.url(),
         PoolSettings {
-            max_size: 1,
-            application_name: "gobby-memory-foreign-capture-test".into(),
+            max_size: 2,
+            application_name: "gobby-gdaemon-memory-foreign-capture-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },
     )
