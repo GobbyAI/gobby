@@ -594,7 +594,18 @@ fn with_receipts(pass: &Arc<Recorder>, receipts: &Arc<Receipts>) -> Parts {
 }
 
 fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution {
+    binding_with_summary_model(hub, parts, None)
+}
+
+fn binding_with_summary_model<D: RuleDriver + 'static>(
+    hub: &Hub,
+    parts: Parts<D>,
+    model: Option<gobby_sessions::ports::SummaryModelPort>,
+) -> HookExecution {
     let mut extensions = ContextExtensions::new();
+    if let Some(model) = model {
+        extensions.insert(model);
+    }
     let (config_publisher, config) = config_channel(parts.config);
     // Serve hands the door its lane handles only over the hub pool and the transcript host.
     let handles = (parts.pool && parts.transcripts)

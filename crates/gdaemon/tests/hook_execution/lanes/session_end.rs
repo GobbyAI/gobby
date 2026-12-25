@@ -1,15 +1,184 @@
 //! SessionEnd effects through the composed native door.
 
 use super::super::{
-    Delivery, EXTERNAL, HUB, Hub, PROJECT, Parts, Recorder, SESSION, allow, binding, run,
+    Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, Parts, Recorder, SESSION, allow, binding,
+    binding_with_summary_model, run,
 };
 use anyhow::{Result, anyhow};
-use gobby_core::hook_ledger::EpochScope;
+use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use serde_json::json;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, Lanes};
+use gobby_daemon::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
+use gobby_daemon::hook_handlers::composer::provider_recovery::WakeBinding;
+use gobby_daemon::hook_handlers::session_end::{SessionEndStep, SessionEndTerminal};
+use gobby_ingress::adapter_execution::AdapterExecution;
+use gobby_ingress::replay_decision::{ReplayRequest, decide_admitted_replay};
+use gobby_ingress::seams::HandlerError;
+use gobby_ingress::{Door, Replay, ReplayOutcome};
+use gobby_sessions::end_status::{EndDisposition, EndStatusOutcome, end_session_status_in};
+use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_sessions::ports::{
+    SummaryModel, SummaryModelFailure, SummaryModelPort, SummaryModelRequest,
+};
+use gobby_sessions::processor::Processor;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 const TERMINAL: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa30";
 const TASK: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa31";
+const SUCCESSOR: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa32";
+const RUN: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa33";
+const QUEUED_AT: &str = "2026-12-19T12:00:00Z";
+const ENVELOPE_ID: &str = "n-1766145600000-session-end-fixture";
+const PRIVATE_AUTOLINK_VALUE: &str = "private-auto-link-fixture-value";
+
+#[derive(Default)]
+struct FailedSummary(AtomicUsize);
+
+impl SummaryModel for FailedSummary {
+    fn generate(&self, _: SummaryModelRequest) -> BoxFut<'_, Result<String, SummaryModelFailure>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(SummaryModelFailure::Failed) })
+    }
+}
+
+fn summary_hub() -> Result<Hub> {
+    let mut hub = Hub::new(Some(HUB))?;
+    hub.transcripts = hub.transcripts.clone().with_user_home(hub.home.clone());
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let directory = hub.home.join(".claude/projects/end-fixture");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("{EXTERNAL}.jsonl"));
+    let user = json!({"type": "user", "uuid": "end-user", "timestamp": QUEUED_AT,
+        "message": {"role": "user", "content": "Summarize the test conversation."}});
+    let assistant = json!({"type": "assistant", "uuid": "end-assistant", "timestamp": "2026-12-19T12:00:01Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "The test conversation ended."}]}});
+    std::fs::write(&path, format!("{user}\n{assistant}\n"))?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "UPDATE sessions SET transcript_path = $2 WHERE id::text = $1",
+        &[
+            &SESSION,
+            &path
+                .to_str()
+                .ok_or_else(|| anyhow!("UTF-8 transcript path"))?,
+        ],
+    )?;
+    Ok(hub)
+}
+
+async fn expire_from_status_owner(hub: &Hub) -> Result<EndStatusOutcome> {
+    let scope = HookMutationScope {
+        machine_id: uuid::Uuid::parse_str(HUB)?,
+        project_id: uuid::Uuid::parse_str(PROJECT)?,
+    };
+    let session = uuid::Uuid::parse_str(SESSION)?;
+    hub.pool
+        .transaction(None, async |transaction| {
+            Ok(end_session_status_in(
+                transaction,
+                session,
+                scope,
+                EndDisposition::Ordinary,
+                Arc::new(|_| {}),
+            )
+            .await?)
+        })
+        .await
+}
+
+struct FailingAutoLink(Lanes);
+
+impl EndServices for FailingAutoLink {
+    fn apply<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+        step: SessionEndStep<'a>,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        if matches!(step, SessionEndStep::EnqueueAutoLink { .. }) {
+            return Box::pin(async {
+                Err(HandlerError::SeamUnavailable {
+                    message: PRIVATE_AUTOLINK_VALUE.into(),
+                })
+            });
+        }
+        self.0.end_services().apply(owner, step)
+    }
+
+    fn attested_turns<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+    ) -> BoxFut<'a, Result<u32, HandlerError>> {
+        self.0.end_services().attested_turns(owner)
+    }
+
+    fn workflow_cleanup_available(&self) -> Result<bool, HandlerError> {
+        self.0.end_services().workflow_cleanup_available()
+    }
+
+    fn live_terminal<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+    ) -> BoxFut<'a, Result<Option<SessionEndTerminal>, HandlerError>> {
+        self.0.end_services().live_terminal(owner)
+    }
+
+    fn admit_run<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+    ) -> BoxFut<'a, Result<Option<EndRun<'a>>, HandlerError>> {
+        self.0.end_services().admit_run(owner)
+    }
+
+    fn decision<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+        run_id: uuid::Uuid,
+        attested_turns: Option<u32>,
+    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+        self.0
+            .end_services()
+            .decision(owner, run_id, attested_turns)
+    }
+}
+
+struct EndServicesOverride(Arc<FailingAutoLink>);
+
+impl LaneOverrides for EndServicesOverride {
+    fn end_services(&self) -> Option<Arc<dyn EndServices + Send + Sync>> {
+        Some(self.0.clone())
+    }
+}
+
+struct RegisteredProcessor(Arc<Processor>);
+
+impl LaneOverrides for RegisteredProcessor {
+    fn processor(&self) -> Option<Arc<Processor>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+fn register_processor(hub: &Hub, session: uuid::Uuid) -> Result<Arc<RegisteredProcessor>> {
+    let handles = super::super::seam::handles(hub)?;
+    let lanes = Lanes::build(handles, None);
+    let processor = lanes
+        .processor()
+        .ok_or_else(|| anyhow!("missing processor"))?;
+    let directory = hub.home.join(".claude/projects/end-fixture");
+    std::fs::create_dir_all(&directory)?;
+    let transcript = directory.join(format!("{session}.jsonl"));
+    std::fs::write(&transcript, "")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime
+        .block_on(processor.register(session, &transcript, "claude"))
+        .map_err(|error| anyhow!("processor registration failed: {error:?}"))?;
+    assert!(processor.state(session).is_some());
+    Ok(Arc::new(RegisteredProcessor(Arc::clone(processor))))
+}
 
 fn end(hub: &Hub, reason: &str) -> Delivery {
     Delivery::claude(
@@ -26,14 +195,45 @@ fn end(hub: &Hub, reason: &str) -> Delivery {
     .header(SESSION)
 }
 
+fn queued_end(hub: &Hub) -> Value {
+    json!({
+        "schema_version": 1,
+        "source": "claude",
+        "hook_type": "SessionEnd",
+        "response_capability": "hook-response.v1",
+        "headers": {"X-Gobby-Session-Id": SESSION},
+        "enqueued_at": QUEUED_AT,
+        "input_data": {
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": "SessionEnd",
+            "reason": "exit",
+        },
+    })
+}
+
 #[test]
 fn native_session_end_graceful_operator_exit_releases_the_session() -> Result<()> {
-    for reason in ["exit", "logout", "prompt_input_exit"] {
-        let hub = Hub::new(Some(HUB))?;
-        hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
-        let mut db = connect_readwrite_without_grant(hub.database.url())?;
-        db.batch_execute(&format!(
-            "INSERT INTO terminals
+    assert_graceful_end("exit")
+}
+
+#[test]
+fn native_session_end_graceful_operator_logout_releases_the_session() -> Result<()> {
+    assert_graceful_end("logout")
+}
+
+#[test]
+fn native_session_end_graceful_operator_prompt_exit_releases_the_session() -> Result<()> {
+    assert_graceful_end("prompt_input_exit")
+}
+
+fn assert_graceful_end(reason: &str) -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    db.batch_execute(&format!(
+        "INSERT INTO terminals
                  (id, backend, ownership, state, spawn_key, machine_id, project_id, session_id,
                   locator, locator_key, host_epoch)
              VALUES ('{TERMINAL}', 'native', 'gobby', 'live', 'session-end-seat',
@@ -44,47 +244,51 @@ fn native_session_end_graceful_operator_exit_releases_the_session() -> Result<()
              INSERT INTO tasks (id, project_id, title, seq_num, labels, validation_criteria)
              VALUES ('{TASK}', '{PROJECT}', 'Synthetic planning', 7,
                      '[\"interactive:planning-in-progress:{SESSION}\",\"retained\"]', 'fixture');"
-        ))?;
+    ))?;
 
-        let pass = Recorder::new(allow);
-        let door = binding(&hub, Parts::with(&pass));
-        run(&door, &end(&hub, reason))?.map_err(|error| anyhow!("door refused: {error:?}"))?;
-        assert!(pass.seen().is_some(), "the {reason} end was admitted");
+    let pass = Recorder::new(allow);
+    let session = uuid::Uuid::parse_str(SESSION)?;
+    let registration = register_processor(&hub, session)?;
+    let mut parts = Parts::with(&pass);
+    parts.lanes = Some(registration.clone());
+    let door = binding(&hub, parts);
+    run(&door, &end(&hub, reason))?.map_err(|error| anyhow!("door refused: {error:?}"))?;
+    assert!(pass.seen().is_some(), "the {reason} end was admitted");
 
-        let status: String = db
-            .query_one(
-                &format!("SELECT status FROM sessions WHERE id = '{SESSION}'"),
-                &[],
-            )?
-            .get(0);
-        let pane = db.query_one(
-            &format!("SELECT state, session_id IS NULL FROM terminals WHERE id = '{TERMINAL}'"),
+    let status: String = db
+        .query_one(
+            &format!("SELECT status FROM sessions WHERE id = '{SESSION}'"),
             &[],
-        )?;
-        assert_eq!(
-            (
-                status.as_str(),
-                pane.get::<_, String>(0).as_str(),
-                pane.get::<_, bool>(1),
-            ),
-            ("expired", "live", true),
-            "an admitted {reason} ends the session and releases its still-running pane"
-        );
-        let steps: i64 = db
-            .query_one(
-                &format!("SELECT count(*) FROM agent_step_instances WHERE session_id = '{SESSION}'"),
-                &[],
-            )?
-            .get(0);
-        let labels: String = db
-            .query_one(
-                &format!("SELECT labels::text FROM tasks WHERE id = '{TASK}'"),
-                &[],
-            )?
-            .get(0);
-        assert_eq!(steps, 0);
-        assert_eq!(labels, "[\"retained\"]");
-    }
+        )?
+        .get(0);
+    let pane = db.query_one(
+        &format!("SELECT state, session_id IS NULL FROM terminals WHERE id = '{TERMINAL}'"),
+        &[],
+    )?;
+    assert_eq!(
+        (
+            status.as_str(),
+            pane.get::<_, String>(0).as_str(),
+            pane.get::<_, bool>(1),
+        ),
+        ("expired", "live", true),
+        "an admitted {reason} ends the session and releases its still-running pane"
+    );
+    let steps: i64 = db
+        .query_one(
+            &format!("SELECT count(*) FROM agent_step_instances WHERE session_id = '{SESSION}'"),
+            &[],
+        )?
+        .get(0);
+    let labels: String = db
+        .query_one(
+            &format!("SELECT labels::text FROM tasks WHERE id = '{TASK}'"),
+            &[],
+        )?
+        .get(0);
+    assert_eq!(steps, 0);
+    assert_eq!(labels, "[\"retained\"]");
+    assert!(registration.0.state(session).is_none());
     Ok(())
 }
 
@@ -105,4 +309,453 @@ fn native_session_end_compact_holds_the_predecessor() -> Result<()> {
         .get(0);
     assert_eq!(status, "awaiting_handoff");
     Ok(())
+}
+
+#[test]
+fn native_session_end_first_queued_delivery_expires_once() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    let pass = Recorder::new(allow);
+    let execution = Arc::new(binding(&hub, Parts::with(&pass)));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let envelope = queued_end(&hub);
+    let inbox = hub.home.join("hook-inbox");
+    std::fs::create_dir_all(&inbox)?;
+    let ledger = Ledger::new(inbox);
+    let door = Door::default();
+    let machine = uuid::Uuid::parse_str(HUB)?;
+    let session = uuid::Uuid::parse_str(SESSION)?;
+    let replay = || Replay {
+        ledger: &ledger,
+        envelope_id: ENVELOPE_ID,
+        envelope: &envelope,
+        hub: machine,
+        session: Some(session),
+        timeout: Duration::from_secs(5),
+    };
+    let mut snapshot = || -> Result<(String, String)> {
+        let row = db.query_one(
+            "SELECT status, updated_at::text FROM sessions WHERE id::text = $1",
+            &[&SESSION],
+        )?;
+        Ok((row.get(0), row.get(1)))
+    };
+    let result = runtime.block_on(door.replay(replay(), |delivery| {
+        Box::pin(async move { execution.replay(delivery).await })
+    }));
+    assert_eq!(result, ReplayOutcome::Settled);
+    let first = snapshot()?;
+    let repeated = runtime.block_on(door.replay(replay(), |_| {
+        panic!("the replay ledger dispatched an already-settled end")
+    }));
+    assert_eq!(repeated, ReplayOutcome::Settled);
+    assert_eq!(snapshot()?, first);
+    assert_eq!(first.0, "expired");
+    Ok(())
+}
+
+#[test]
+fn native_session_end_queued_before_a_new_turn_is_archived() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    let envelope = queued_end(&hub);
+    let machine = uuid::Uuid::parse_str(HUB)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let decide = || {
+        runtime.block_on(decide_admitted_replay(
+            &hub.pool,
+            machine,
+            ReplayRequest {
+                envelope_id: ENVELOPE_ID,
+                envelope: envelope.as_object().expect("queued envelope object"),
+                age_seconds: 1.0,
+                processed: false,
+                live: false,
+            },
+            None,
+        ))
+    };
+    assert_eq!(decide().disposition, "execute");
+    let lifecycle = json!({"turn_lifecycle": {
+        "generation": 2, "turn_state": "running", "provider_turn_key": null,
+        "started_at": "2026-12-19T12:00:01Z", "outstanding_wait_tokens": [], "open_tools": [],
+    }})
+    .to_string();
+    db.execute(
+        "INSERT INTO attention_states (entry_id, session_id, attention_id, payload, since)
+         VALUES ($1, $2, $1, $3::text::jsonb, now())",
+        &[&format!("session:{SESSION}"), &SESSION, &lifecycle],
+    )?;
+    assert_eq!(decide().disposition, "archived");
+    let row = db.query_one(
+        "SELECT status FROM sessions WHERE id::text = $1",
+        &[&SESSION],
+    )?;
+    assert_eq!(row.get::<_, String>(0), "active");
+    Ok(())
+}
+
+#[test]
+fn native_session_end_does_not_mutate_a_foreign_session() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, super::super::NODE, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    let mut snapshot = || -> Result<String> {
+        Ok(db
+            .query_one(
+                "SELECT to_jsonb(s)::text FROM sessions s WHERE id::text = $1",
+                &[&SESSION],
+            )?
+            .get(0))
+    };
+    let before = snapshot()?;
+    let pass = Recorder::new(allow);
+    let outcome = run(&binding(&hub, Parts::with(&pass)), &end(&hub, "exit"))?
+        .map_err(|error| anyhow!("foreign end was not acknowledged: {error:?}"))?;
+    assert_eq!(
+        outcome.response,
+        super::super::claude_render_for("session-end", Default::default())
+    );
+    assert_eq!(snapshot()?, before);
+    Ok(())
+}
+
+#[test]
+fn native_session_end_preserves_an_awaiting_handoff_predecessor() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    db.execute(
+        "UPDATE sessions SET status = 'awaiting_handoff' WHERE id::text = $1",
+        &[&SESSION],
+    )?;
+    let pass = Recorder::new(allow);
+    run(&binding(&hub, Parts::with(&pass)), &end(&hub, "exit"))?
+        .map_err(|error| anyhow!("predecessor end refused: {error:?}"))?;
+    let row = db.query_one(
+        "SELECT status FROM sessions WHERE id::text = $1",
+        &[&SESSION],
+    )?;
+    assert_eq!(row.get::<_, String>(0), "awaiting_handoff");
+    Ok(())
+}
+
+#[test]
+fn native_session_end_leaves_the_successors_terminal_and_run_alone() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(SUCCESSOR, "end-seat-successor", HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    db.batch_execute(&format!(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                                 prompt, status)
+         VALUES ('{RUN}', '{HUB}', '{SESSION}', '{SUCCESSOR}', 'claude', 'Synthetic run', 'running');
+         UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SUCCESSOR}';
+         INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                project_id, session_id, locator, locator_key, host_epoch)
+         VALUES ('{TERMINAL}', 'native', 'gobby', 'live', 'session-end-seat', '{HUB}',
+                 '{PROJECT}', '{SUCCESSOR}', '{{\"host_terminal_id\":\"end-seat\"}}',
+                 'end-seat', 'end-epoch');"
+    ))?;
+    let query = "SELECT to_jsonb(t)::text, to_jsonb(r)::text FROM terminals t, agent_runs r
+                 WHERE t.id::text = $1 AND r.id::text = $2";
+    let mut snapshot = || -> Result<(String, String)> {
+        let row = db.query_one(query, &[&TERMINAL, &RUN])?;
+        Ok((row.get(0), row.get(1)))
+    };
+    let before = snapshot()?;
+    let pass = Recorder::new(allow);
+    let successor = uuid::Uuid::parse_str(SUCCESSOR)?;
+    let registration = register_processor(&hub, successor)?;
+    let mut parts = Parts::with(&pass);
+    parts.lanes = Some(registration.clone());
+    run(&binding(&hub, parts), &end(&hub, "exit"))?
+        .map_err(|error| anyhow!("old end refused: {error:?}"))?;
+    assert!(pass.seen().is_some());
+    assert_eq!(snapshot()?, before);
+    assert!(registration.0.state(successor).is_some());
+    Ok(())
+}
+
+#[test]
+fn native_session_end_operator_clear_resets_owned_identity() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    db.batch_execute(&format!(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ('{SESSION}', '{{\"_agent_type\":\"end-fixture\",\"_agent_definition_keys\":[\"owned\"],
+                              \"owned\":1,\"retained\":2}}');
+         INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                project_id, session_id, locator, locator_key, host_epoch)
+         VALUES ('{TERMINAL}', 'native', 'gobby', 'live', 'session-end-seat',
+                 '{HUB}', '{PROJECT}', '{SESSION}', '{{\"host_terminal_id\":\"end-seat\"}}',
+                 'end-seat', 'end-epoch');"
+    ))?;
+    let pass = Recorder::new(allow);
+    let execution = binding(&hub, Parts::with(&pass));
+    run(&execution, &end(&hub, "clear"))?.map_err(|error| anyhow!("clear refused: {error:?}"))?;
+    let row = db.query_one(
+        "SELECT s.status, v.variables->>'_agent_type', v.variables ? 'owned',
+                v.variables->>'retained', t.state
+         FROM sessions s JOIN session_variables v ON v.session_id = s.id
+         JOIN terminals t ON t.id::text = $2 WHERE s.id::text = $1",
+        &[&SESSION, &TERMINAL],
+    )?;
+    assert_eq!(row.get::<_, String>(0), "expired");
+    assert_eq!(row.get::<_, String>(1), "default");
+    assert!(!row.get::<_, bool>(2));
+    assert_eq!(row.get::<_, String>(3), "2");
+    assert_eq!(row.get::<_, String>(4), "live");
+    Ok(())
+}
+
+#[test]
+fn native_session_end_spawned_clear_requests_cancellation() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    db.batch_execute(&format!(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                                 prompt, status)
+         VALUES ('{RUN}', '{HUB}', '{SUCCESSOR}', '{SESSION}', 'claude', 'Synthetic run', 'running');
+         UPDATE sessions SET agent_run_id = '{RUN}', status = 'awaiting_handoff' WHERE id = '{SESSION}';
+         INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                project_id, session_id, locator, locator_key, host_epoch)
+         VALUES ('{TERMINAL}', 'native', 'gobby', 'live', 'session-end-seat', '{HUB}',
+                 '{PROJECT}', '{SESSION}', '{{\"host_terminal_id\":\"end-seat\"}}',
+                 'end-seat', 'end-epoch');"
+    ))?;
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "SessionEnd",
+        "reason": "clear",
+        "terminal_context": {"gobby_agent_run_id": RUN},
+    });
+    let clear = Delivery::claude("session-end", EpochScope::Local, input)
+        .header(SESSION)
+        .agent_run();
+    let pass = Recorder::new(allow);
+    run(&binding(&hub, Parts::with(&pass)), &clear)?
+        .map_err(|error| anyhow!("spawned clear refused: {error:?}"))?;
+    assert!(pass.seen().is_some());
+    let row = db.query_one(
+        "SELECT s.status, t.state, t.session_id::text,
+                r.pending_terminal_action, r.pending_terminal_reason
+         FROM sessions s, terminals t, agent_runs r
+         WHERE s.id::text = $1 AND t.id::text = $2 AND r.id::text = $3",
+        &[&SESSION, &TERMINAL, &RUN],
+    )?;
+    assert_eq!(row.get::<_, Option<String>>(3).as_deref(), Some("cancel"));
+    assert_eq!(
+        row.get::<_, Option<String>>(4).as_deref(),
+        Some("user_cancelled")
+    );
+    assert_eq!(row.get::<_, String>(0), "expired");
+    assert_eq!(row.get::<_, String>(1), "live");
+    assert_eq!(row.get::<_, Option<String>>(2).as_deref(), Some(SESSION));
+    Ok(())
+}
+
+#[test]
+fn native_session_end_completes_and_releases_its_managed_run_once() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    db.batch_execute(&format!(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                                 prompt, status)
+         VALUES ('{RUN}', '{HUB}', '{SUCCESSOR}', '{SESSION}', 'claude', 'Synthetic run', 'running');
+         UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SESSION}';
+         INSERT INTO worktrees (id, project_id, machine_id, worktree_path, agent_session_id)
+         VALUES (gen_random_uuid(), '{PROJECT}', '{HUB}', 'fixture-worktree', '{SESSION}');
+         INSERT INTO tasks (id, project_id, title, seq_num)
+         VALUES ('{TASK}', '{PROJECT}', 'Synthetic leased task', 7);
+         INSERT INTO task_dispatch_mutex (task_id, lease_until, lease_holder, run_id, action_kind)
+         VALUES ('{TASK}', now() + interval '1 hour', 'fixture-holder', '{RUN}', 'spawn');"
+    ))?;
+    let delivery = || {
+        Delivery::claude(
+            "session-end",
+            EpochScope::Local,
+            json!({
+                "session_id": EXTERNAL,
+                "cwd": hub.project_dir,
+                "machine_id": HUB,
+                "hook_event_name": "SessionEnd",
+                "reason": "exit",
+                "terminal_context": {"gobby_agent_run_id": RUN},
+            }),
+        )
+        .header(SESSION)
+        .agent_run()
+    };
+    let pass = Recorder::new(allow);
+    let door = binding(&hub, Parts::with(&pass));
+    let first = delivery();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime
+        .block_on(door.execute(first.admitted()))
+        .map_err(|error| anyhow!("managed end refused: {error:?}"))?;
+    assert!(pass.seen().is_some());
+    let mut snapshot = || -> Result<(Option<String>, i64, i64)> {
+        let row = db.query_one(
+            "SELECT r.completed_at::text,
+                    (SELECT count(*) FROM worktrees WHERE agent_session_id::text = $2),
+                    (SELECT count(*) FROM task_dispatch_mutex WHERE run_id::text = $1)
+             FROM agent_runs r WHERE r.id::text = $1",
+            &[&RUN, &SESSION],
+        )?;
+        Ok((row.get(0), row.get(1), row.get(2)))
+    };
+    let completed = snapshot()?;
+    assert!(completed.0.is_some());
+    assert_eq!((completed.1, completed.2), (0, 0));
+    runtime
+        .block_on(door.execute(delivery().admitted()))
+        .map_err(|error| anyhow!("repeat managed end was not acknowledged: {error:?}"))?;
+    assert_eq!(snapshot()?, completed);
+    Ok(())
+}
+
+#[test]
+fn native_session_end_auto_link_failure_preserves_the_response() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let mut parts = Parts::with(&pass);
+    let lanes = Lanes::build(super::super::seam::handles(&hub)?, None);
+    parts.lanes = Some(Arc::new(EndServicesOverride(Arc::new(FailingAutoLink(
+        lanes,
+    )))));
+    let door = binding(&hub, parts);
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let outcome = tracing::subscriber::with_default(subscriber, || run(&door, &end(&hub, "exit")))?
+        .map_err(|error| anyhow!("end with failed auto-link refused: {error:?}"))?;
+    assert_eq!(
+        outcome.response,
+        super::super::claude_render_for("session-end", Default::default())
+    );
+    let lines = logs.lines();
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.contains(PRIVATE_AUTOLINK_VALUE))
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("enqueue auto-link"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn native_session_end_dispatches_one_summary_when_it_wins_expiry() -> Result<()> {
+    let hub = summary_hub()?;
+    let pass = Recorder::new(allow);
+    let model = Arc::new(FailedSummary::default());
+    let door = binding_with_summary_model(
+        &hub,
+        Parts::with(&pass),
+        Some(SummaryModelPort(model.clone())),
+    );
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+            let delivery = end(&hub, "exit");
+            let outcome = door
+                .execute(delivery.admitted())
+                .await
+                .map_err(|error| anyhow!("end with failed summary refused: {error:?}"))?;
+            assert_eq!(
+                outcome.response,
+                super::super::claude_render_for("session-end", Default::default())
+            );
+            let summary_warnings = || {
+                logs.lines()
+                    .iter()
+                    .filter(|line| line.contains("WARN") && line.contains("summary"))
+                    .count()
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while model.0.load(Ordering::SeqCst) == 0 || summary_warnings() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(|_| anyhow!("the winning end did not dispatch and report a failed summary"))?;
+            assert!(matches!(
+                expire_from_status_owner(&hub).await?,
+                EndStatusOutcome::AlreadyTerminal
+            ));
+            assert_eq!(model.0.load(Ordering::SeqCst), 1);
+            assert_eq!(summary_warnings(), 1);
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn native_session_end_dispatches_no_summary_after_expiry() -> Result<()> {
+    let hub = summary_hub()?;
+    let pass = Recorder::new(allow);
+    let model = Arc::new(FailedSummary::default());
+    let door = binding_with_summary_model(
+        &hub,
+        Parts::with(&pass),
+        Some(SummaryModelPort(model.clone())),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        assert!(matches!(
+            expire_from_status_owner(&hub).await?,
+            EndStatusOutcome::Applied(_)
+        ));
+        door.execute(end(&hub, "exit").admitted())
+            .await
+            .map_err(|error| anyhow!("late end refused: {error:?}"))?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), async {
+                while model.0.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_err(),
+            "an already-expired session dispatched another summary"
+        );
+        Ok(())
+    })
 }
