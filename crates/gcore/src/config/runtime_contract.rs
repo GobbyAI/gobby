@@ -1,8 +1,8 @@
 //! Generated runtime configuration contract consumed by Rust clients.
 //!
-//! The asset is generated from the Python registry and compiled in, so the
-//! typed specs below mirror `registry._schema_metadata` plus the private
-//! carrier fields (`daemonKey`, `identityField`, `removedKeys`) that never
+//! The asset is generated from `assets/config/runtime_config_registry.json`
+//! and compiled in. The typed specs mirror the contract projection, including
+//! the private fields (`daemonKey`, `identityField`, `removedKeys`) that never
 //! reach the public schema.
 
 use std::collections::BTreeMap;
