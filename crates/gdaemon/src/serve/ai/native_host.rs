@@ -215,7 +215,9 @@ impl AiHost for NativeHost {
             };
             let args = args.iter().map(String::as_str).collect::<Vec<_>>();
             if let Some(executable) = self.antigravity_probe(program, &args) {
-                let overlay = ProviderEnvironment::new();
+                // A daemon probe must not run Gobby's own hooks.
+                let mut overlay = ProviderEnvironment::new();
+                overlay.insert("GOBBY_HOOKS_DISABLED".into(), "1".into());
                 return self
                     .execute(executable, &args, overlay, LeaderExit::AwaitEof, timeout)
                     .await;
@@ -535,7 +537,7 @@ mod tests {
         let installed = root.join("versions/agy-1");
         script(
             &installed,
-            "test -z \"${DATABASE_URL-}\"\nprintf '%s|' \"$PWD\" \"$@\"",
+            "test -z \"${DATABASE_URL-}\"\nprintf '%s|' \"$PWD\" \"${GOBBY_HOOKS_DISABLED-}\" \"$@\"",
         );
         let link = root.join("bin/agy");
         symlink(&installed, &link).unwrap();
@@ -549,10 +551,10 @@ mod tests {
         let [agy, link, decoy] = [&installed, &link, &decoy].map(|path| path.to_str().unwrap());
         let limit = Duration::from_secs(5);
         for (args, stdout) in [
-            (&[agy, "--version"][..], "/|--version|"),
+            (&[agy, "--version"][..], "/|1|--version|"),
             (
                 &[agy, "-p", "/usage", "--output-format", "json"][..],
-                "/|-p|/usage|--output-format|json|",
+                "/|1|-p|/usage|--output-format|json|",
             ),
         ] {
             assert_eq!(

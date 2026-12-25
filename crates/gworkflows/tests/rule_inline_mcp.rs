@@ -7,6 +7,9 @@ pub mod driver_cases;
 pub mod lifecycle_fixtures;
 #[path = "support/lifecycle_rewrite.rs"]
 pub mod lifecycle_rewrite;
+#[path = "support/step_state_fixtures.rs"]
+pub mod step_state_fixtures;
+mod support;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1052,6 +1055,56 @@ mod driver_port {
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn a_rule_with_two_gates_writes_one_block_metric() {
+        use gobby_workflows::engine::native_driver::HubDriverStore;
+
+        let Some(db) = crate::support::migrated_database() else {
+            return;
+        };
+        crate::step_state_fixtures::seed_step_fixture(db.url(), SESSION);
+        let pool = crate::support::fixture_pool(db.url());
+        let port = Arc::new(ScriptedMcp {
+            outcomes: vec![("guard", InlineMcpOutcome::Succeeded(json!("fixture")))],
+            ..Default::default()
+        });
+        let effects = json!([
+            call("guard", json!({"block_on_success": true, "inject_result": true})),
+            {"type": "block", "reason": "Fixture deferred block"},
+        ]);
+        let lent = Arc::clone(&port);
+        let driver = driver_cases::subject_with_store(
+            vec![rule(1, "fixture-multi-gate", effects)],
+            Arc::new(Probe::default()),
+            Arc::new(subject(Seams::default())),
+            HubDriverStore::new(&pool),
+        )
+        .with_inline_mcp(move |_| Some(Box::new(SharedMcp(Arc::clone(&lent)))));
+        crate::support::fixture_runtime().block_on(async {
+            let outcome = deliver_through(&driver, PassProject::GlobalOnly, soon(), None).await;
+            assert_eq!(outcome.response.decision, HookDecision::Block);
+            assert_eq!(port.dispatched().len(), 1);
+            let client = pool.get().await.expect("fixture client");
+            let audit = client
+                .query_one(
+                    "SELECT count(*) FROM workflow_audit_log WHERE rule_id = 'fixture-multi-gate'",
+                    &[],
+                )
+                .await
+                .expect("read the two audited gates");
+            assert_eq!(audit.get::<_, i64>(0), 2);
+            let metric = client
+                .query_one(
+                    "SELECT count(*) FROM metrics_events WHERE event_type = 'rule_eval' \
+                     AND result = 'block' AND name = 'fixture-multi-gate'",
+                    &[],
+                )
+                .await
+                .expect("read the blocked rule metrics");
+            assert_eq!(metric.get::<_, i64>(0), 1, "one metric for both gates");
+        });
     }
 
     #[tokio::test]
