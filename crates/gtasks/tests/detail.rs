@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gobby_core::daemon_git::DaemonGit;
-use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_tasks::detail::{
     get_session_tasks, get_task, get_task_sessions, get_worked_on_task,
@@ -42,6 +42,8 @@ use support::{
 const MACHINE: &str = "30000000-0000-0000-0000-000000000001";
 const OTHER_MACHINE: &str = "30000000-0000-0000-0000-000000000002";
 const SESSION: &str = "40000000-0000-0000-0000-000000000001";
+const OTHER_MACHINE_SESSION: &str = "40000000-0000-0000-0000-000000000002";
+const UNSTORED_SESSION: &str = "40000000-0000-0000-0000-000000000003";
 
 #[test]
 fn durable_stop_wait_reads_only_objective_evidence_for_a_unique_project_task() -> Result<()> {
@@ -747,59 +749,136 @@ fn build_repo(home: &Path) -> (PathBuf, [String; 3]) {
     (repo, [first, second, third])
 }
 
+/// Links ROOT to one commit of a checkout on MACHINE, with one manual and one stale observed
+/// file, and binds `update_observed_files` as the daemon of MACHINE.
+async fn observed_files_registry(
+    client: &Client,
+    url: &str,
+    home: &Path,
+) -> Result<ToolRegistry> {
+    let (repo, [_, linked, _]) = build_repo(home);
+    let repo = repo.to_str().expect("UTF-8 fixture path");
+    seed_machines(client).await?;
+    client
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[&MACHINE, &PROJECT, &repo],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE tasks SET commits = $2::jsonb WHERE id = $1::text::uuid",
+            &[&ROOT, &json!([linked])],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
+             VALUES ($1::text::uuid, 'notes.txt', 'manual'),
+                    ($1::text::uuid, 'old.txt', 'observed')",
+            &[&ROOT],
+        )
+        .await?;
+    let pool = Arc::new(Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-observed-files-test".to_owned(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?);
+    let git = Arc::new(DaemonGit::with_environment(oracle_env(home)));
+    Ok(ToolRegistry::new(compose(
+        observed_files_candidate_fragments(pool, git, MACHINE.to_owned()),
+    ))?)
+}
+
+/// `session` as the gateway verifies it: the machine is the dispatching daemon's own.
+fn verified_session(session: &str) -> ToolContext {
+    ToolContext {
+        session_id: Some(session.to_owned()),
+        project_id: Some(PROJECT.to_owned()),
+        machine_id: Some(MACHINE.to_owned()),
+        caller: Some(ToolCaller::Session {
+            session_id: session.to_owned(),
+            user_id: None,
+            project_id: PROJECT.to_owned(),
+        }),
+        ..ToolContext::default()
+    }
+}
+
+/// ROOT's affected files with their sources, by path.
+async fn root_files(client: &Client) -> Result<Vec<(String, String)>> {
+    Ok(client
+        .query(
+            "SELECT file_path, annotation_source FROM task_affected_files
+             WHERE task_id = $1::text::uuid ORDER BY file_path",
+            &[&ROOT],
+        )
+        .await?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
+/// The daemon's own machine in the context proves nothing about the session: its stored row does.
+#[test]
+fn observed_files_mcp_refuses_a_session_that_is_not_stored_on_this_machine() -> Result<()> {
+    let scratch = Scratch::new();
+    with_database_url(async |client, url| {
+        let registry = observed_files_registry(&client, &url, &scratch.0).await?;
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                    seq_num, had_edits, message_count, turn_count, tool_call_count)
+                 VALUES ($1::text::uuid, 'detail-other-machine', $2::text::uuid, 'claude',
+                    $3::text::uuid, 'active', 2, FALSE, 0, 0, 0)",
+                &[&OTHER_MACHINE_SESSION, &OTHER_MACHINE, &PROJECT],
+            )
+            .await?;
+        let before = root_files(&client).await?;
+        for (session, refusal) in [
+            (
+                OTHER_MACHINE_SESSION,
+                format!(
+                    "session {OTHER_MACHINE_SESSION} belongs to machine {OTHER_MACHINE}, not current machine {MACHINE}"
+                ),
+            ),
+            (
+                UNSTORED_SESSION,
+                format!("session {UNSTORED_SESSION} has no machine_id for project checkout"),
+            ),
+        ] {
+            let answer = registry
+                .call(
+                    TASKS_SERVER,
+                    "update_observed_files",
+                    verified_session(session),
+                    json!({"task_id": ROOT}),
+                )
+                .await;
+            assert_eq!(
+                root_files(&client).await?,
+                before,
+                "session {session} wrote files"
+            );
+            let Err(ToolError::Failed { message, .. }) = answer else {
+                panic!("session {session} was not refused: {answer:?}");
+            };
+            assert_eq!(message, refusal);
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn observed_files_mcp_replaces_only_observed_paths_from_linked_commits() -> Result<()> {
     let scratch = Scratch::new();
-    let (repo, [_, linked, _]) = build_repo(&scratch.0);
-    let repo = repo.to_str().expect("UTF-8 fixture path");
     with_database_url(async |client, url| {
-        seed_machines(&client).await?;
-        client
-            .execute(
-                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
-                 VALUES ($1::text::uuid, $2::text::uuid, $3)",
-                &[&MACHINE, &PROJECT, &repo],
-            )
-            .await?;
-        client
-            .execute(
-                "UPDATE tasks SET commits = $2::jsonb WHERE id = $1::text::uuid",
-                &[&ROOT, &json!([linked])],
-            )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
-                 VALUES ($1::text::uuid, 'notes.txt', 'manual'),
-                        ($1::text::uuid, 'old.txt', 'observed')",
-                &[&ROOT],
-            )
-            .await?;
-        let pool = Arc::new(Pool::build(
-            &url,
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-observed-files-test".to_owned(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )?);
-        let git = Arc::new(DaemonGit::with_environment(oracle_env(&scratch.0)));
-        let registry = ToolRegistry::new(compose(observed_files_candidate_fragments(
-            pool,
-            git,
-            MACHINE.to_owned(),
-        )))?;
-        let context = ToolContext {
-            session_id: Some(SESSION.to_owned()),
-            project_id: Some(PROJECT.to_owned()),
-            machine_id: Some(MACHINE.to_owned()),
-            caller: Some(ToolCaller::Session {
-                session_id: SESSION.to_owned(),
-                user_id: None,
-                project_id: PROJECT.to_owned(),
-            }),
-            ..ToolContext::default()
-        };
+        let registry = observed_files_registry(&client, &url, &scratch.0).await?;
+        let context = verified_session(SESSION);
         let response = registry
             .call(
                 TASKS_SERVER,
@@ -818,18 +897,8 @@ fn observed_files_mcp_replaces_only_observed_paths_from_linked_commits() -> Resu
                 "files": ["dir/accent.txt", "notes.txt"]
             })
         );
-        let stored: Vec<(String, String)> = client
-            .query(
-                "SELECT file_path, annotation_source FROM task_affected_files
-                 WHERE task_id = $1::text::uuid ORDER BY file_path",
-                &[&ROOT],
-            )
-            .await?
-            .into_iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
         assert_eq!(
-            stored,
+            root_files(&client).await?,
             [
                 ("dir/accent.txt".to_owned(), "observed".to_owned()),
                 ("notes.txt".to_owned(), "manual".to_owned()),
