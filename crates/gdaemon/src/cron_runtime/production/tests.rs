@@ -50,7 +50,7 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
     crate::cron_runtime::test_support::seed_job(db, job, project, "shell-probe", false, Utc::now())
         .await?;
     let command = json!({"command": "/bin/sh", "args": ["-c",
-        "test -z \"${DATABASE_URL+x}${GOBBY_DAEMON_TOKEN+x}\" && cat probe"], "cwd": "/"});
+        "test -z \"${DATABASE_URL+x}${GOBBY_DAEMON_TOKEN+x}\" && cat probe"]});
     db.execute(
         "UPDATE cron_jobs SET action_config = $2 WHERE id = $1",
         &[&job, &command],
@@ -67,6 +67,13 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
     let publisher = Arc::new(RefusingPublisher::default());
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = Extensions::new();
+    let (started, mut handler_started) = watch::channel(false);
+    let mut handlers = NativeCronHandlers::default();
+    handlers.register("probe-stuck", move |_, _, _| {
+        started.send_replace(true);
+        std::future::pending()
+    })?;
+    extensions.insert(handlers);
     let activation = [ActivationEntry::<()> {
         family: &gobby_cron::family::CRON,
         backend: RouteBackend::Native,
@@ -76,6 +83,34 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         .get::<OutputFiles>()
         .context("private output root")?;
     let (authority, lease_watch) = watch::channel(LeaseState::Standby);
+    let unavailable = FamilyContext::new(ContextParts {
+        publisher: publisher.clone(),
+        backend: None,
+        lease: Some(lease_watch.clone()),
+        budget: None,
+        serve_pool: Some(pool.clone()),
+        config: config.clone(),
+        home: home.path().to_owned(),
+        degraded: DegradedServices::default(),
+        config_publisher: config_publisher.clone(),
+        startup: None,
+        extensions: Extensions::new(),
+    });
+    check_output_schema(&unavailable, &activation).await;
+    assert!(
+        unavailable
+            .degraded()
+            .contains("native_cron_missing_output_schema")
+    );
+    assert!(!scheduler_cut(&unavailable));
+    // Match the isolated output contract in gcron/tests/service_contract.rs.
+    db.batch_execute(
+        "ALTER TABLE cron_runs
+            ADD COLUMN IF NOT EXISTS output_bytes_seen BIGINT,
+            ADD COLUMN IF NOT EXISTS output_truncated BOOLEAN,
+            ADD COLUMN IF NOT EXISTS output_raw_ref TEXT",
+    )
+    .await?;
     let ctx = FamilyContext::new(ContextParts {
         publisher: publisher.clone(),
         backend: None,
@@ -91,10 +126,10 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
     });
     let binding = compose(
         &ctx,
-        pool,
-        files,
+        pool.clone(),
+        files.clone(),
         watch::channel(None).1,
-        vec!["probe-unavailable"],
+        vec!["probe-unavailable", "probe-stuck"],
         lease_watch,
     );
     let runtime = CronRuntime {
@@ -116,17 +151,28 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         anyhow::bail!("expected a shell claim");
     };
     let id: Uuid = claim.run.id.parse()?;
-    let event = timeout(Duration::from_secs(10), async {
+    let event = timeout(Duration::from_secs(20), async {
         loop {
             if let Some(event) = publisher.0.lock().unwrap().first().cloned() {
                 break event;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await?;
+    .await
+    .context("shell event missing")?;
     let run = Runs::get(db, project, id).await?.context("committed run")?;
     assert_eq!(run.status, RunStatus::Completed);
+    let receipt = db
+        .query_one(
+            "SELECT output_bytes_seen, output_truncated, output_raw_ref
+             FROM cron_runs WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+    assert_eq!(receipt.get::<_, i64>(0), 15);
+    assert!(!receipt.get::<_, bool>(1));
+    assert_eq!(receipt.get::<_, String>(2), format!("cron/{id}/output.raw"));
     assert_eq!(event["type"], "cron_event");
     assert_eq!(event["event"], "run_completed");
     assert_eq!(event["job_name"], "shell-probe");
@@ -138,6 +184,48 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         .join("output.raw");
     assert_eq!(std::fs::read_to_string(&output)?, "checkout-marker");
     assert_eq!(output.metadata()?.permissions().mode() & 0o077, 0);
+    let subdir = checkout.join("subdir");
+    std::fs::create_dir(&subdir)?;
+    std::fs::write(subdir.join("probe"), "explicit-marker")?;
+    let explicit = Uuid::new_v4();
+    crate::cron_runtime::test_support::seed_job(
+        db,
+        explicit,
+        project,
+        "explicit",
+        false,
+        Utc::now(),
+    )
+    .await?;
+    let command = json!({"command": "/bin/cat", "args": ["probe"], "cwd": subdir});
+    db.execute(
+        "UPDATE cron_jobs SET action_config = $2 WHERE id = $1",
+        &[&explicit, &command],
+    )
+    .await?;
+    db.execute(
+        "DELETE FROM project_checkouts WHERE machine_id = $1 AND project_id = $2",
+        &[&machine, &project],
+    )
+    .await?;
+    let ManualAdmission::Admitted(claim) = lease.manual(project, explicit).await? else {
+        anyhow::bail!("expected explicit cwd claim");
+    };
+    timeout(Duration::from_secs(10), async {
+        while publisher.0.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let explicit_run = Runs::get(db, project, claim.run.id.parse()?)
+        .await?
+        .context("explicit run")?;
+    assert_eq!(explicit_run.output.as_deref(), Some("explicit-marker"));
+    db.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+        &[&machine, &project, &checkout.to_str().context("checkout")?],
+    )
+    .await?;
     let missing = Uuid::new_v4();
     crate::cron_runtime::test_support::seed_job(db, missing, project, "missing", false, Utc::now())
         .await?;
@@ -151,11 +239,12 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
     };
     let missing_id: Uuid = claim.run.id.parse()?;
     timeout(Duration::from_secs(10), async {
-        while publisher.0.lock().unwrap().len() < 2 {
+        while publisher.0.lock().unwrap().len() < 3 {
             tokio::task::yield_now().await;
         }
     })
-    .await?;
+    .await
+    .context("missing handler failure event")?;
     let failed = Runs::get(db, project, missing_id)
         .await?
         .context("failed run")?;
@@ -179,11 +268,12 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
     };
     let timed_id: Uuid = claim.run.id.parse()?;
     timeout(Duration::from_secs(10), async {
-        while publisher.0.lock().unwrap().len() < 3 {
+        while publisher.0.lock().unwrap().len() < 4 {
             tokio::task::yield_now().await;
         }
     })
-    .await?;
+    .await
+    .context("timeout failure event")?;
     let failed = Runs::get(db, project, timed_id)
         .await?
         .context("timed out run")?;
@@ -220,11 +310,28 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
             tokio::task::yield_now().await;
         }
     })
-    .await?;
+    .await
+    .context("live shell marker")?;
     let child = std::fs::read_to_string(checkout.join("live-child"))?.parse::<u32>()?;
     let stale = Uuid::new_v4();
     crate::cron_runtime::test_support::seed_job(db, stale, project, "stale", false, Utc::now())
         .await?;
+    let stuck = Uuid::new_v4();
+    crate::cron_runtime::test_support::seed_job(db, stuck, project, "stuck", false, Utc::now())
+        .await?;
+    db.execute(
+        "UPDATE cron_jobs SET action_type = 'handler', action_config = $2 WHERE id = $1",
+        &[&stuck, &json!({"handler": "probe-stuck"})],
+    )
+    .await?;
+    let ManualAdmission::Admitted(_) = lease.manual(project, stuck).await? else {
+        anyhow::bail!("expected live handler claim");
+    };
+    timeout(
+        Duration::from_secs(5),
+        handler_started.wait_for(|started| *started),
+    )
+    .await??;
     authority.send_replace(LeaseState::Lost);
     assert_exited(pid).await?;
     assert_exited(child).await?;
@@ -262,8 +369,12 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         .await?
         .get(0);
     assert_eq!(count, 0);
-    lease.stop(Duration::from_secs(5)).await;
-    assert_eq!(publisher.0.lock().unwrap().len(), 3);
+    let deadline = crate::lifecycle::worker_exchange::LEASE_LOSS_BOUND + Duration::from_secs(2);
+    timeout(deadline, lease.stop(deadline)).await?;
+    let mut successor = lease.successor(Uuid::new_v4())?;
+    let mut connection = fixture.connect().await?;
+    successor.recover(&mut connection, Utc::now()).await?;
+    assert_eq!(publisher.0.lock().unwrap().len(), 4);
     Ok(())
 }
 
@@ -280,7 +391,8 @@ async fn assert_exited(pid: u32) -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     })
-    .await?
+    .await
+    .context("shell process exit")?
 }
 
 #[test]
@@ -304,5 +416,9 @@ fn settings_use_one_epoch_and_next_capture_sees_changes() -> Result<()> {
     assert_eq!(next.scheduler.max_concurrent_jobs, 2);
     assert_eq!(next.cleanup_after_days, 4);
     assert_eq!(next.scheduler.backoff_delays, [11, 22]);
+    values.insert("cron.check_interval_seconds".into(), json!(1));
+    assert_eq!(capture(&values)?.check_interval_seconds, 60);
+    values.insert("cron.running_timeout_seconds".into(), json!(59));
+    assert!(capture(&values).is_err());
     Ok(())
 }

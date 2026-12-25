@@ -2,7 +2,9 @@ mod actions;
 mod binding;
 mod production;
 pub use production::NativeCronHandlers;
-pub(crate) use production::{bind_production, install_output_files};
+pub(crate) use production::{
+    bind_production, check_output_schema, install_output_files, scheduler_cut,
+};
 
 #[cfg(test)]
 #[allow(dead_code)]

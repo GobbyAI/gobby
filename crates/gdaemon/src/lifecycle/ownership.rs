@@ -62,7 +62,7 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
             OwnerKey::PeriodicStep("run-history-cleanup"),
         ],
         family: "cron",
-        cut: |_| true,
+        cut: crate::cron_runtime::scheduler_cut,
     },
     OwnerRow {
         keys: &[

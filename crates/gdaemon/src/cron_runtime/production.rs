@@ -41,6 +41,8 @@ pub struct NativeCronHandlers {
 }
 
 impl NativeCronHandlers {
+    /// Handlers must own their work and be safe to drop after the lease drain
+    /// bound. They receive a stop signal on timeout or loss of authority.
     pub fn register<F>(
         &mut self,
         name: &'static str,
@@ -90,9 +92,13 @@ pub(super) async fn run_handler(
         () = tokio::time::sleep(budget) => "native cron handler timed out",
         outcome = &mut work => return outcome,
     };
-    // Keep the scheduler's predecessor fence until the handler has reaped its children.
     cancel.send_replace(true);
-    work.await;
+    if tokio::time::timeout(crate::lifecycle::worker_exchange::LEASE_LOSS_BOUND, work)
+        .await
+        .is_err()
+    {
+        tracing::warn!("native cron handler exceeded its cancellation bound");
+    }
     RunOutcome::Failed(reason.into())
 }
 
@@ -117,6 +123,41 @@ pub(crate) fn install_output_files<S: 'static>(
     }
 }
 
+const MISSING_OUTPUT_SCHEMA: &str = "native_cron_missing_output_schema";
+
+/// Run before ownership is resolved. A missing output contract must leave the
+/// existing scheduler in charge, including its recovery and cleanup steps.
+pub(crate) async fn check_output_schema<S: 'static>(
+    ctx: &FamilyContext,
+    activation: &[ActivationEntry<S>],
+) {
+    if !selected(activation) {
+        return;
+    }
+    let Some(pool) = ctx.serve_pool() else {
+        return;
+    };
+    let ready = async {
+        let db = pool.get().await?;
+        db.prepare(
+            "UPDATE cron_runs SET output_bytes_seen = $1, output_truncated = $2,
+             output_raw_ref = $3 WHERE false",
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if ready.is_err() {
+        ctx.degraded().mark("cron");
+        ctx.degraded().mark(MISSING_OUTPUT_SCHEMA);
+        tracing::warn!(target: "gobby.lifecycle", "native cron unavailable: output schema missing or inaccessible");
+    }
+}
+
+pub(crate) fn scheduler_cut(ctx: &FamilyContext) -> bool {
+    !ctx.degraded().contains(MISSING_OUTPUT_SCHEMA)
+}
+
 pub(crate) fn bind_production<S: 'static>(
     supervisor: BackendSupervisor,
     ctx: &FamilyContext,
@@ -124,7 +165,8 @@ pub(crate) fn bind_production<S: 'static>(
     machine: Option<&str>,
     authority: Option<watch::Receiver<LeaseState>>,
 ) -> BackendSupervisor {
-    if !selected(activation) || supervisor.runner_mode() != RunnerMode::Rust {
+    if !selected(activation) || !scheduler_cut(ctx) || supervisor.runner_mode() != RunnerMode::Rust
+    {
         return supervisor;
     }
     let Some(machine) = machine.and_then(|id| Uuid::parse_str(id).ok()) else {
@@ -214,7 +256,7 @@ fn capture(values: &serde_json::Map<String, Value>) -> Result<CronSettings> {
     let interval = number("cron.check_interval_seconds", 60)?;
     let concurrency = number("cron.max_concurrent_jobs", 5)?;
     ensure!(
-        timeout > 0 && grace >= 0 && interval > 0 && concurrency > 0,
+        timeout >= 60 && grace >= 0 && concurrency > 0,
         "invalid cron limits"
     );
     let defaults = SchedulerConfig::default();
@@ -236,7 +278,7 @@ fn capture(values: &serde_json::Map<String, Value>) -> Result<CronSettings> {
     Ok(CronSettings {
         scheduler,
         running_timeout: Duration::from_secs(u64::try_from(timeout)?),
-        check_interval_seconds: u64::try_from(interval)?,
+        check_interval_seconds: u64::try_from(interval.max(60))?,
         cleanup_after_days: number("cron.cleanup_after_days", 30)?,
     })
 }
@@ -254,26 +296,41 @@ async fn shell(
     );
     let machine = Uuid::parse_str(&claim.run.machine_id)?;
     let project = Uuid::parse_str(&claim.job.project_id)?;
+    let job = Uuid::parse_str(&claim.job.id)?;
+    let run = Uuid::parse_str(&claim.run.id)?;
+    let owner = claim
+        .run
+        .scheduler_owner
+        .as_deref()
+        .context("missing cron owner")?;
     let db = pool.get().await?;
     let row = db
         .query_opt(
-            "SELECT root_path FROM project_checkouts WHERE machine_id = $1 AND project_id = $2",
-            &[&machine, &project],
+            "SELECT c.root_path FROM cron_runs r
+             JOIN cron_jobs j ON j.id = r.cron_job_id
+             LEFT JOIN project_checkouts c ON c.machine_id = r.machine_id AND c.project_id = j.project_id
+             WHERE r.id = $1 AND r.machine_id = $2 AND j.project_id = $3 AND j.id = $4
+               AND r.scheduler_owner = $5 AND r.status IN ('pending', 'running')
+               AND j.action_type = 'shell'",
+            &[&run, &machine, &project, &job, &owner],
         )
         .await?
-        .context("cron project checkout unavailable")?;
-    let root: String = row.try_get(0)?;
+        .context("cron shell claim is no longer owned")?;
     drop(db);
-    ensure!(
-        Path::new(&root).is_absolute(),
-        "cron project checkout is not absolute"
-    );
     let mut config = claim.job.action_config;
-    config.insert("cwd".into(), Value::String(root));
+    if config.get("cwd").is_none_or(Value::is_null) {
+        let root = row
+            .try_get::<_, Option<String>>(0)?
+            .context("cron project checkout unavailable")?;
+        ensure!(
+            Path::new(&root).is_absolute(),
+            "cron project checkout is not absolute"
+        );
+        config.insert("cwd".into(), Value::String(root));
+    }
     if config.get("timeout_seconds").is_some_and(Value::is_null) {
         config.insert("timeout_seconds".into(), json!(running_timeout.as_secs()));
     }
-    let run = Uuid::parse_str(&claim.run.id)?;
     Ok(RunOutcome::Shell(
         run_shell(&Value::Object(config), files, run, stop).await?,
     ))

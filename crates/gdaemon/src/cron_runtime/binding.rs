@@ -355,12 +355,12 @@ impl CronLease {
                 tokio::pin!(work);
                 tokio::select! {
                     biased;
-                    _ = authority.wait_for(|state| *state != LeaseState::Active) => {
-                        lease.stop.request();
-                        work.await;
-                    }
-                    () = &mut work => {}
+                    _ = authority.wait_for(|state| *state != LeaseState::Active) => {}
+                    () = &mut work => return,
                 }
+                // Release the watch borrow before waiting for cooperative cleanup.
+                lease.stop.request();
+                work.await;
             } else {
                 work.await;
             }
@@ -529,6 +529,7 @@ impl CronLease {
                     .map_err(|error| anyhow::anyhow!("{error:?}"))?
                 {
                     let db = self.binding.pool.get().await?;
+                    self.require_authority()?;
                     Runs::fail_dispatched_pipeline(
                         &db,
                         project_id,

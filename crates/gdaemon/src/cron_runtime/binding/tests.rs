@@ -221,26 +221,22 @@ async fn registered_but_unowned_handler_reaches_only_python() -> Result<()> {
     };
     let call = request(&mut peer, "cron.agent_workspaces").await?;
     assert_eq!(call["body"]["params"]["claim"]["run_id"], claim.run.id);
+    reply(&mut peer, &call, Value::Null).await?;
+    let poll = request(&mut peer, "cron.action_poll").await?;
     reply(
         &mut peer,
-        &call,
+        &poll,
         json!({"status":"completed", "output":"worker-only"}),
     )
     .await?;
+    let release = request(&mut peer, "cron.action_release").await?;
+    reply(&mut peer, &release, Value::Null).await?;
     let id = claim.run.id.parse()?;
-    timeout(LEASE_LOSS_BOUND, async {
-        loop {
-            let run = Runs::get(db, project, id).await?.context("worker run")?;
-            if !matches!(run.status, RunStatus::Pending | RunStatus::Running) {
-                assert_eq!(run.status, RunStatus::Completed);
-                break Ok::<_, anyhow::Error>(());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await??;
+    let run = Runs::get(db, project, id).await?.context("worker run")?;
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.output.as_deref(), Some("worker-only"));
     lease.stop(LEASE_LOSS_BOUND).await;
-    driver.lease_lost().await;
+    driver.drain().await;
     Ok(())
 }
 
