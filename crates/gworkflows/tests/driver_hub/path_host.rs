@@ -324,7 +324,7 @@ async fn block_only_replay_reads_the_rewritten_input_through_the_lent_host() {
 }
 
 #[test]
-fn a_block_only_rewrite_recheck_does_not_count_as_a_full_rule_block() {
+fn a_block_only_rewrite_recheck_counts_as_lookahead() {
     let Some(db) = super::migrated_database() else {
         return;
     };
@@ -358,7 +358,12 @@ fn a_block_only_rewrite_recheck_does_not_count_as_a_full_rule_block() {
             .await
             .expect("complete the rewrite and recheck");
         assert!(blocked_by(&outcome, SCRATCH_REASON));
-        super::block_metrics::assert_metrics(&pool, Some(SESSION), &[]).await;
+        super::block_metrics::assert_metrics(
+            &pool,
+            Some(SESSION),
+            &[("fixture-scratch-gate", true)],
+        )
+        .await;
     });
 }
 

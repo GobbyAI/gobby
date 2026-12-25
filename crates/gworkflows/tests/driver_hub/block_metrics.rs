@@ -166,6 +166,77 @@ fn a_suppressed_stop_still_counts_both_blocking_rules() {
 }
 
 #[test]
+fn a_repeated_tool_call_counts_the_retry_limit_rule_as_lookahead() {
+    let Some(db) = migrated_database() else {
+        return;
+    };
+    let session = Uuid::from_u128(42);
+    seed_step_fixture(db.url(), session);
+    let pool = fixture_pool(db.url());
+    let driver = subject_with_store(
+        vec![
+            StoredRule {
+                definition: Some(json!({
+                    "event": "before_tool",
+                    "mandatory": true,
+                    "effects": [{"type": "block", "reason": "Fixture original block"}],
+                })),
+                ..block_rule(2, "fixture-original-block", 10)
+            },
+            StoredRule {
+                definition: Some(json!({
+                    "event": "before_tool",
+                    "mandatory": true,
+                    "retry_limit": true,
+                    "when": "block_state.get('consecutive_tool_blocks', 0) >= 1",
+                    "effects": [{"type": "block", "reason": "Fixture retry limit"}],
+                })),
+                ..block_rule(3, "fixture-retry-limit", 20)
+            },
+        ],
+        Arc::new(Probe::default()),
+        Arc::new(lifecycle_rewrite::subject(
+            lifecycle_rewrite::Seams::default(),
+        )),
+        HubDriverStore::new(&pool),
+    );
+    fixture_runtime().block_on(async {
+        let classes = ToolClassPolicy::default();
+        for rule_name in ["fixture-original-block", "fixture-retry-limit"] {
+            let mut hook = event(SessionSource::Claude);
+            hook.event_type = HookEventType::BeforeTool;
+            hook.data = json!({"tool_name": "Read", "tool_input": {"file_path": "/fixture/note"}})
+                .as_object()
+                .expect("fixture tool input")
+                .clone();
+            let mut admission = Admission::default();
+            let response = driver
+                .evaluate(input(&mut hook, Some(session), &classes, &mut admission))
+                .await
+                .expect("evaluate the fixture call")
+                .response;
+            assert_eq!(response.decision, HookDecision::Block);
+            assert!(
+                response
+                    .reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(rule_name)
+            );
+        }
+        assert_metrics(
+            &pool,
+            Some(session),
+            &[
+                ("fixture-original-block", false),
+                ("fixture-retry-limit", true),
+            ],
+        )
+        .await;
+    });
+}
+
+#[test]
 fn a_rejected_metric_insert_preserves_the_block_audit_and_decision() {
     let Some(db) = migrated_database() else {
         return;
