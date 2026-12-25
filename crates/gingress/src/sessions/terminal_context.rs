@@ -3,7 +3,7 @@
 use gobby_core::{
     hook_ledger::EpochScope,
     process_identity::{
-        ProcessInfo, is_codex_shared_host, stable_cli_pid_with,
+        ProcessInfo, is_single_session_cli, stable_cli_pid_with,
         table::{ProcessFacts, process_facts},
     },
 };
@@ -153,7 +153,7 @@ fn record_local_parent(
         argv: Some(facts.argv),
         parent: (facts.parent_pid != 0).then_some(facts.parent_pid),
     };
-    if is_codex_shared_host(&sender) {
+    if !is_single_session_cli(&sender) {
         clear_process_identity(context);
         return;
     }
