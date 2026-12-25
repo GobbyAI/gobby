@@ -5,6 +5,7 @@ use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, LeaseState, PublishRefused, config_channel,
 };
 use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::write_fence::WriteFence;
 use gobby_cron::admission::ManualAdmission;
 use gobby_cron::scheduler::Scheduler;
 use tokio::time::timeout;
@@ -51,14 +52,18 @@ async fn production_shell_preserves_cwd_and_publishes_only_committed_output() ->
         &[&job, &command],
     )
     .await?;
-    let pool = Arc::new(Pool::build(
-        fixture.url(),
-        PoolSettings {
-            max_size: 2,
-            application_name: "gobby-gdaemon-cron-probe".into(),
-            acquire_timeout: Duration::from_secs(5),
-        },
-    )?);
+    let fence = WriteFence::new("cron-job-fence", 1);
+    let pool = Arc::new(
+        Pool::build(
+            fixture.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-cron-probe".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?
+        .with_fence(fence.clone()),
+    );
     let publisher = Arc::new(RefusingPublisher::default());
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = Extensions::new();
@@ -91,6 +96,9 @@ async fn production_shell_preserves_cwd_and_publishes_only_committed_output() ->
         startup: None,
         extensions: Extensions::new(),
     });
+    // A partially migrated fixture must leave the worker scheduler in charge.
+    db.batch_execute("ALTER TABLE cron_runs DROP COLUMN output_raw_ref")
+        .await?;
     check_output_schema(&unavailable, &activation).await;
     assert!(
         unavailable
@@ -98,14 +106,8 @@ async fn production_shell_preserves_cwd_and_publishes_only_committed_output() ->
             .contains("native_cron_missing_output_schema")
     );
     assert!(!scheduler_cut(&unavailable));
-    // Match the isolated output contract in gcron/tests/service_contract.rs.
-    db.batch_execute(
-        "ALTER TABLE cron_runs
-            ADD COLUMN IF NOT EXISTS output_bytes_seen BIGINT,
-            ADD COLUMN IF NOT EXISTS output_truncated BOOLEAN,
-            ADD COLUMN IF NOT EXISTS output_raw_ref TEXT",
-    )
-    .await?;
+    db.batch_execute("ALTER TABLE cron_runs ADD COLUMN output_raw_ref TEXT")
+        .await?;
     let ctx = FamilyContext::new(ContextParts {
         publisher: publisher.clone(),
         backend: None,
@@ -130,7 +132,7 @@ async fn production_shell_preserves_cwd_and_publishes_only_committed_output() ->
     let runtime = CronRuntime {
         scheduler: Scheduler::new(machine, Uuid::new_v4()),
     };
-    let lease = CronLease::new(Arc::new(binding), runtime, false);
+    let lease = CronLease::new(Arc::new(binding), runtime, false, &fence)?;
     assert!(lease.recover().await.is_err());
     assert!(lease.manual(project, job).await.is_err());
     assert!(

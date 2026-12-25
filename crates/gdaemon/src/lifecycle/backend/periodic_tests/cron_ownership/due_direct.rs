@@ -199,11 +199,7 @@ async fn due_and_direct_case(hub: &Hub, native_handler: &'static str) -> Result<
     let jobs = Jobs::seed(&db, native_handler).await?;
     let direct_claims = seed_claims(&db, &jobs, machine, native_handler).await?;
     let before = jobs.snapshot(&db.client).await?;
-    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
-        db.url().parse()?,
-        tokio_postgres::NoTls,
-    ))
-    .build()?;
+    let pool = Arc::clone(&db.pool);
     let nightly = if native_handler == NIGHTLY_HANDLER {
         let pool = Pool::build(
             db.url(),
@@ -349,11 +345,7 @@ async fn due_and_direct_case(hub: &Hub, native_handler: &'static str) -> Result<
             backend: RouteBackend::Native,
         },
     ];
-    let mut lease = hub.lease()?;
-    ensure!(
-        lease.try_acquire().await?,
-        "acquire the isolated supervisor lease"
-    );
+    let lease = super::acquire_cron_lease(&db).await?;
     let mut supervisor = BackendSupervisor::with_runner(
         Some(Arc::new(NamedLock::new(lease))),
         claim(home),

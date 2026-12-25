@@ -11,7 +11,7 @@ use gobby_agents::runs::RunReadError;
 use gobby_agents::spawn_occupancy::{SpawnClaim, SpawnOccupancy, SpawnResource};
 use gobby_agents::unhealthy::{DeadTerminal, SweepPass, UnhealthyPorts};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_terminals::{SpawnOwners, Uncertain};
@@ -51,7 +51,7 @@ impl UnhealthyPorts for UnusedPorts {
     }
 }
 
-fn sweep_host() -> SweepHost {
+pub(crate) fn sweep_host() -> SweepHost {
     SweepHost {
         ports: Arc::new(UnusedPorts),
         sessions: Arc::new(|_| {}),
@@ -350,6 +350,37 @@ async fn runs_whose_check_failed_leave_the_step_ok_and_the_reconcile_still_runs(
         (outcome.ok, outcome.error, outcome.count),
         (true, None, Some(0))
     );
+}
+
+/// A pass whose own write was refused for a lost lease must not go on to the worker op, which
+/// ends runs of its own (#27285).
+#[tokio::test(start_paused = true)]
+async fn a_pass_refused_for_a_lost_lease_fails_and_calls_no_op() {
+    let worker = rig([Answer::Reply(json!({"available": true, "cleaned": 1}))]);
+    let pool = SweepLease::new(Inputs::ALL)
+        .family
+        .serve_pool()
+        .expect("the serve pool");
+    pool.revoke_fence();
+    let capture = pool.capture_fence();
+    let pass = async {
+        pool.transaction(None, async |_| Ok::<_, TransactionError>(()))
+            .await
+            .expect_err("a revoked pool refuses the write");
+        Ok(SweepPass {
+            failed: vec![(RUN, "stop")],
+            ..SweepPass::default()
+        })
+    };
+
+    let outcome = capture
+        .scope(monitor_pass(pass, Some(&attached(&worker))))
+        .await;
+
+    assert_eq!(worker.worker.frames(), Vec::new(), "no op is called");
+    assert_eq!((outcome.ok, outcome.count), (false, None));
+    let error = outcome.error.expect("the lost lease is reported");
+    assert!(error.contains("stale deployment authority"), "{error}");
 }
 
 const TERMINAL: Uuid = Uuid::from_u128(0x5139_00a1);

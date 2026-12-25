@@ -7,9 +7,11 @@ use axum::{
 };
 use gobby_core::{
     admission::{Admission as HttpAdmission, AgentClaims, Caller, Confinement, Refusal},
+    family::FamilyContext,
     mcp::{ToolCaller, ToolContext, ToolError},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
+    route_family::RouteFamily,
     schema::{SchemaRunner, schema_identity},
 };
 use gobby_memory::{
@@ -66,6 +68,15 @@ fn mcp_context(project: Option<Uuid>) -> ToolContext {
     }
 }
 
+/// A family that has started, so its dream tools are open once a service is bound.
+async fn started_family() -> MemoryFamily {
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &FamilyContext::unconfigured())
+        .await
+        .expect("start the memory family");
+    family
+}
+
 #[tokio::test]
 async fn mcp_dream_trigger_uses_bound_project() {
     let (_db, service) = setup().await;
@@ -79,7 +90,7 @@ async fn mcp_dream_trigger_uses_bound_project() {
     let Admission::Admitted(run_id) = admission else {
         panic!("fresh database must admit the fixture run");
     };
-    let family = MemoryFamily::record_fixture();
+    let family = started_family().await;
     assert!(family.bind_dream_http(service));
     let context = mcp_context(Some(PROJECT));
     let body = family
@@ -108,7 +119,7 @@ async fn mcp_dream_trigger_uses_bound_project() {
 #[tokio::test]
 async fn mcp_dream_trigger_without_project_starts_an_aggregate() {
     let (_db, service) = setup().await;
-    let family = MemoryFamily::record_fixture();
+    let family = started_family().await;
     assert!(family.bind_dream_http(Arc::clone(&service)));
     let body = family
         .dispatch_dream_tool("memory_dream", &mcp_context(None), json!({"dry_run": true}))
@@ -134,7 +145,7 @@ async fn mcp_dream_trigger_without_project_starts_an_aggregate() {
 #[tokio::test]
 async fn mcp_dream_status_matches_python() {
     let (_db, service) = setup().await;
-    let family = MemoryFamily::record_fixture();
+    let family = started_family().await;
     assert!(family.bind_dream_http(service));
     let context = mcp_context(Some(PROJECT));
     let body = family
@@ -163,7 +174,7 @@ async fn mcp_dream_status_matches_python() {
 #[tokio::test]
 async fn mcp_dream_decisions_match_python() {
     let (_db, service) = setup().await;
-    let family = MemoryFamily::record_fixture();
+    let family = started_family().await;
     assert!(family.bind_dream_http(service));
     let context = mcp_context(Some(PROJECT));
     let page = family
@@ -201,7 +212,7 @@ async fn mcp_dream_decisions_match_python() {
 #[tokio::test]
 async fn mcp_dream_revert_matches_python() {
     let (_db, service) = setup().await;
-    let family = MemoryFamily::record_fixture();
+    let family = started_family().await;
     assert!(family.bind_dream_http(service));
     let context = mcp_context(Some(PROJECT));
     let body = family
@@ -425,7 +436,7 @@ async fn unsupported_dream_prompt_status_is_waived() {
     assert_eq!(body["run"]["status"], "failed");
     assert_eq!(body["run"]["error"], "invalid dream prompt: memory/dream");
 
-    let family = MemoryFamily::record_fixture();
+    let family = started_family().await;
     assert!(family.bind_dream_http(service));
     let body = family
         .dispatch_dream_tool(

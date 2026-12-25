@@ -11,6 +11,7 @@ use axum::routing::{any, get};
 use chrono::Utc;
 use gobby_core::admission::{self, Admission, Caller, Refusal};
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class, http};
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -18,7 +19,7 @@ use uuid::Uuid;
 use crate::family::CronFamily;
 use crate::http_output;
 use crate::jobs::{JobPatch, Jobs};
-use crate::model::{ActionType, RunStatus};
+use crate::model::{ActionType, CronJob, RunStatus};
 use crate::runs::Runs;
 use crate::scheduler::RECONCILIATION_PENDING;
 
@@ -257,12 +258,34 @@ async fn dispatch(
         ));
     }
     let pool = family.pool().ok_or_else(http::python::hub_unavailable)?;
+    let work = dispatch_with_pool(family, pool, route, scope, parts, body);
+    if route.is_write() {
+        let capture = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
+        capture.scope(work).await
+    } else {
+        work.await
+    }
+}
+
+async fn dispatch_with_pool(
+    family: &CronFamily,
+    pool: &Pool,
+    route: Route<'_>,
+    scope: Option<Uuid>,
+    parts: &Parts,
+    body: Body,
+) -> Reply<Response<Body>> {
     let fields = match route {
-        Route::Create => body_object(body).await?,
+        Route::Create => {
+            let fields = body_object(body).await?;
+            return create(pool, scope, &fields, parts)
+                .await
+                .map(|payload| json_response(Status::OK, payload));
+        }
         Route::Patch(_) => patch_fields(body_object(body).await?)?,
         _ => Default::default(),
     };
-    let mut db = pool
+    let db = pool
         .get()
         .await
         .map_err(|_| http::python::hub_unavailable())?;
@@ -271,7 +294,7 @@ async fn dispatch(
     });
     let payload = match route {
         Route::ListJobs => list_jobs(&db, scope, &query).await?,
-        Route::Create => create(&mut db, scope, &fields, parts).await?,
+        Route::Create => unreachable!("create dispatched before the read checkout"),
         Route::GetJob(selector) => {
             let job = lookup_job(&db, scope, selector).await?;
             job_reply(&db, job).await?
@@ -283,14 +306,16 @@ async fn dispatch(
                 .filter(|(_, value)| value.is_null())
                 .map(|(field, _)| field.clone())
                 .collect();
-            let job = Jobs::patch(&mut db, project, id, JobPatch(fields), Utc::now())
+            drop(db);
+            let job = Jobs::patch(pool, project, id, JobPatch(fields), Utc::now())
                 .await
                 .map_err(|error| mutation_error(&error, selector, &nulls))?;
-            job_reply(&db, job).await?
+            written_job_reply(pool, job).await?
         }
         Route::Delete(selector) => {
             let (id, project) = job_key(&db, scope, selector).await?;
-            if !Jobs::delete(&mut db, project, id, family.files())
+            drop(db);
+            if !Jobs::delete(pool, project, id, family.files())
                 .await
                 .map_err(|error| mutation_error(&error, selector, &[]))?
             {
@@ -300,10 +325,11 @@ async fn dispatch(
         }
         Route::Toggle(selector) => {
             let (id, project) = job_key(&db, scope, selector).await?;
-            let job = Jobs::toggle(&mut db, project, id, Utc::now())
+            drop(db);
+            let job = Jobs::toggle(pool, project, id, Utc::now())
                 .await
                 .map_err(|error| mutation_error(&error, selector, &[]))?;
-            job_reply(&db, job).await?
+            written_job_reply(pool, job).await?
         }
         Route::Run(selector) => {
             let (id, project) = job_key(&db, scope, selector).await?;
@@ -356,6 +382,14 @@ async fn dispatch(
         }
     };
     Ok(json_response(Status::OK, payload))
+}
+
+async fn written_job_reply(pool: &Pool, job: CronJob) -> Reply {
+    let db = pool
+        .get()
+        .await
+        .map_err(|_| http::python::hub_unavailable())?;
+    job_reply(&db, job).await
 }
 
 async fn job_key(db: &Client, scope: Option<Uuid>, selector: &str) -> Reply<(Uuid, Uuid)> {
@@ -440,11 +474,21 @@ fn detail(status: Status, message: impl Into<String>) -> Rejection {
 }
 
 fn domain(error: DomainError) -> Rejection {
-    if error.class() == Class::Internal {
+    if crate::write::is_stale(&error) {
+        scheduler_unavailable(&error)
+    } else if error.class() == Class::Internal {
         detail(Status::INTERNAL_SERVER_ERROR, "Internal server error")
     } else {
         http::parts(&error)
     }
+}
+
+fn scheduler_unavailable(error: &DomainError) -> Rejection {
+    coded(
+        Status::SERVICE_UNAVAILABLE,
+        crate::write::SCHEDULER_UNAVAILABLE,
+        error.message(),
+    )
 }
 
 pub(crate) fn json_response(status: Status, value: Value) -> Response<Body> {

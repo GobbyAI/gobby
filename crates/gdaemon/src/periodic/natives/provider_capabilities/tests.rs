@@ -171,7 +171,7 @@ impl Lease {
     }
 }
 
-fn migrated_database() -> Result<RunDatabase> {
+pub(in super::super) fn migrated_database() -> Result<RunDatabase> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();

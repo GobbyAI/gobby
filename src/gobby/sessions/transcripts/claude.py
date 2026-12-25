@@ -521,7 +521,7 @@ class ClaudeTranscriptParser(BaseTranscriptParser):
             pass
 
         else:
-            self.error_log.log_unknown_block(index, self.session_id, msg_type, data)
+            self.error_log.log_unknown_block(index, self.session_id, data.get("type"), data)
             results.append(
                 _make_unmodeled_record(
                     index=index, msg_type=msg_type, data=data, timestamp=timestamp
@@ -663,7 +663,7 @@ class ClaudeTranscriptParser(BaseTranscriptParser):
             return None  # known session-metadata envelope record — not rendered
 
         else:
-            self.error_log.log_unknown_block(index, self.session_id, msg_type, data)
+            self.error_log.log_unknown_block(index, self.session_id, data.get("type"), data)
             return _make_unmodeled_record(
                 index=index, msg_type=msg_type, data=data, timestamp=timestamp
             )

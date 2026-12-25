@@ -408,6 +408,39 @@ async fn accepted_socket_identity_gates_ownership_before_any_write() {
     );
 }
 
+/// A `codex` whose arguments read empty or not at all may be a shared host, so it proves no
+/// seat. The same parent with readable arguments still does.
+#[test]
+fn a_codex_without_readable_arguments_proves_no_seat() {
+    let claimant = |argv: Option<&[&str]>| {
+        let mut table = Scripted::default()
+            .owners(&[Some(&[4242]), Some(&[4242])])
+            .start(4242, &[Some(1_000)])
+            .start(4000, &[Some(900)])
+            .process(4242, Some(4000), "hook-client", &["hook-client"])
+            .process(4000, Some(1), "codex", argv.unwrap_or_default());
+        if argv.is_none() {
+            table.infos.get_mut(&4000).expect("the parent").argv = None;
+        }
+        let peer = resolve(&table, tuple()).expect("the socket owner stands");
+        peer.claimant().cloned()
+    };
+    assert_eq!(
+        claimant(Some(&["codex", "resume"])),
+        Some(PeerClaimant::Cli {
+            parent_pid: 4000,
+            cli_pid: 4000,
+            start: ProcessStart::from_unix_micros(900),
+        }),
+        "a session's own CLI"
+    );
+    assert_eq!(
+        [claimant(Some(&[])), claimant(None)],
+        [None, None],
+        "empty, then unreadable arguments"
+    );
+}
+
 /// The test process owns both ends of a real loopback connection, so the client end's
 /// owner is this process, started when the OS says it started. Its own test, so the live
 /// PID and start proof reds and greens independently of the scripted cases.

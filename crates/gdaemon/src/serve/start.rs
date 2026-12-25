@@ -485,6 +485,12 @@ where
             );
             crate::cron_runtime::install_output_files(&mut extensions, home, &activation);
         }
+        super::code_index_edit::install_for_native(
+            &mut extensions,
+            bootstrap.mode,
+            families,
+            &bootstrap.front_door.routes,
+        );
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {

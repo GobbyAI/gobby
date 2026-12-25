@@ -49,19 +49,40 @@ pub enum SessionEndStep<'a> {
     /// Stops transcript processing for the session, also after an earlier step's error.
     UnregisterProcessor,
     ReleasePlanningLocks,
-    WriteStatus(SessionEndStatus),
     ReleaseTerminal {
         terminal_id: Uuid,
     },
     MarkTerminalExited {
         terminal_id: Uuid,
     },
+    /// Only the end that expired the session dispatches its one summary, after the processor's
+    /// last flush. A detached replay generates it before it answers, so it comes last.
+    DispatchSummary,
+}
+
+/// What the scoped status write found under the session's row lock. It decides the later effects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionEndWrite {
+    /// This end moved the status; `expired` when it ended the session.
+    Applied {
+        expired: bool,
+    },
+    Unchanged,
+    AwaitingHandoff,
+    AlreadyTerminal,
+    NotFoundInScope,
 }
 
 pub trait SessionEndPorts: Sync {
     /// The authenticated binding is supplied by ingress, without a payload lookup.
     fn binding(&self) -> Option<&SessionEndBinding>;
     fn apply<'a>(&'a self, step: SessionEndStep<'a>) -> BoxFut<'a, Result<(), HandlerError>>;
+    /// `spawned_clear` ends a session that awaits its successor; any other end keeps it.
+    fn write_status(
+        &self,
+        status: SessionEndStatus,
+        spawned_clear: bool,
+    ) -> BoxFut<'_, Result<SessionEndWrite, HandlerError>>;
     fn attested_turns(&self) -> BoxFut<'_, Result<u32, HandlerError>>;
     fn workflow_cleanup_available(&self) -> Result<bool, HandlerError>;
     fn live_terminal(&self) -> BoxFut<'_, Result<Option<SessionEndTerminal>, HandlerError>>;
@@ -92,7 +113,7 @@ pub async fn session_end(
     let reconcile_terminal = terminal_outcome && !spawned_clear;
     let session_id = binding.session_id;
 
-    let settled: Result<(), HandlerError> = async {
+    let settled: Result<Option<SessionEndWrite>, HandlerError> = async {
         ports.apply(MarkRecentlyHandled).await?;
         if reason == SessionEndReason::Clear {
             let step = if spawned_clear {
@@ -114,14 +135,26 @@ pub async fn session_end(
             )
             .await;
         }
-        let cwd = event.data.get("cwd").and_then(Value::as_str);
-        apply_best_effort(
-            ports,
-            session_id,
-            "enqueue auto-link",
-            EnqueueAutoLink { cwd },
-        )
-        .await;
+        // The run's completion expires the session itself, so the write comes first and names
+        // the one end that links and summarizes.
+        let written = ports.write_status(status, spawned_clear).await.ok();
+        match written {
+            Some(SessionEndWrite::NotFoundInScope) => return Ok(written),
+            Some(SessionEndWrite::AlreadyTerminal) => {}
+            None => {
+                tracing::warn!(%session_id, operation = "write session status", "SessionEnd effect failed");
+            }
+            Some(_) => {
+                let cwd = event.data.get("cwd").and_then(Value::as_str);
+                apply_best_effort(
+                    ports,
+                    session_id,
+                    "enqueue auto-link",
+                    EnqueueAutoLink { cwd },
+                )
+                .await;
+            }
+        }
 
         if reconcile_terminal {
             if binding.has_admitted_run {
@@ -158,7 +191,7 @@ pub async fn session_end(
             )
             .await;
         }
-        Ok(())
+        Ok(written)
     }
     .await;
     apply_best_effort(
@@ -168,7 +201,10 @@ pub async fn session_end(
         UnregisterProcessor,
     )
     .await;
-    settled?;
+    let written = settled?;
+    if written == Some(SessionEndWrite::NotFoundInScope) {
+        return Ok(allow);
+    }
     apply_best_effort(
         ports,
         session_id,
@@ -177,18 +213,6 @@ pub async fn session_end(
     )
     .await;
 
-    let preserve_predecessor = previous_status == Some("awaiting_handoff")
-        && reason != SessionEndReason::Compact
-        && !spawned_clear;
-    if !preserve_predecessor {
-        apply_best_effort(
-            ports,
-            session_id,
-            "write session status",
-            WriteStatus(status),
-        )
-        .await;
-    }
     if reconcile_terminal {
         match ports.live_terminal().await {
             Ok(Some(terminal)) => {
@@ -203,6 +227,9 @@ pub async fn session_end(
             Ok(None) => {}
             Err(_) => tracing::warn!(%session_id, "SessionEnd could not read the live terminal"),
         }
+    }
+    if written == Some(SessionEndWrite::Applied { expired: true }) {
+        apply_best_effort(ports, session_id, "dispatch summary", DispatchSummary).await;
     }
     Ok(allow)
 }

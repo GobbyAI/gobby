@@ -15,6 +15,7 @@ use std::convert::Infallible;
 use std::fs;
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_tasks::mcp::create_candidate_fragment;
 use serde_json::Map;
@@ -575,6 +576,193 @@ fn create_task_refuses_in_pythons_order_and_writes_nothing() -> Result<()> {
             assert_answer(&answer, &expected, name);
             assert_eq!(rows(&client).await?, before, "{name}");
         }
+        Ok(())
+    })
+}
+
+/// A task under [`OPEN_TASK`], with the higher id.
+const CHILD_TASK: &str = "d9200000-0000-4000-8000-000000000024";
+
+async fn seed_child(client: &Client) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, seq_num, path_cache, parent_task_id)
+             VALUES ($1::text::uuid, $2::text::uuid, 'create fixture', 4, '1.4',
+                     $3::text::uuid)",
+            &[&CHILD_TASK, &PROJECT, &OPEN_TASK],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Each case holds the first lock of another writer until the create waits for it. That writer
+/// takes `next` afterwards, so a create that already held `next` would deadlock with it.
+#[test]
+fn create_task_waits_for_a_lock_before_it_holds_that_writers_next_one() -> Result<()> {
+    with_database_url(async |url, mut client| {
+        seed(&client).await?;
+        seed_child(&client).await?;
+        let registry = claiming_registry(&url, Some(Activity::new(&url, true)?))?;
+        let advisory = |key: String| {
+            format!("SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext('{key}'))) AS held")
+        };
+        let task = |id: &str| format!("SELECT 1 FROM tasks WHERE id = '{id}' FOR UPDATE");
+        let session =
+            format!("SELECT 1 FROM sessions WHERE id = '{CALLER}' FOR UPDATE SKIP LOCKED");
+        let variables = format!("session_variable:{CALLER}");
+        let variables_free =
+            format!("SELECT 1 WHERE pg_try_advisory_xact_lock(hashtext('{variables}'))");
+        let live = json!(["live-session"]);
+        let mut held = Vec::new();
+        for (name, first, next, extra) in [
+            (
+                "another create of this session",
+                advisory(format!("task_seq:{PROJECT}")),
+                &session,
+                json!({"labels": live}),
+            ),
+            (
+                "another create with dependencies",
+                advisory("task_dependency_mutation".to_owned()),
+                &session,
+                json!({"labels": live, "depends_on": [OPEN_TASK]}),
+            ),
+            (
+                "a status change, with the label",
+                advisory(variables.clone()),
+                &session,
+                json!({"labels": live, "claim": true}),
+            ),
+            (
+                "a status change, without the label",
+                advisory(variables),
+                &session,
+                json!({"claim": true}),
+            ),
+            (
+                "a settlement of the claim on the parent",
+                task(OPEN_TASK),
+                &variables_free,
+                json!({"parent_task_id": OPEN_TASK, "claim": true}),
+            ),
+            (
+                "a settlement of the claim on a blocked task",
+                task(OPEN_TASK),
+                &variables_free,
+                json!({"blocks": [OPEN_TASK], "claim": true}),
+            ),
+            (
+                "a reopen of the parent's child",
+                task(CHILD_TASK),
+                &format!("{} SKIP LOCKED", task(OPEN_TASK)),
+                json!({"parent_task_id": OPEN_TASK, "blocks": [CHILD_TASK]}),
+            ),
+        ] {
+            let mut arguments = json!({"title": name, "category": "manual"});
+            for (name, value) in extra.as_object().expect("extra arguments") {
+                arguments[name] = value.clone();
+            }
+            let gate = client.transaction().await?;
+            gate.query_one(&first, &[]).await?;
+            let probe = async {
+                let waited = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let waiting: bool = gate
+                            .query_one(
+                                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                                    AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                                &[],
+                            )
+                            .await?
+                            .get(0);
+                        if waiting {
+                            return Ok::<_, tokio_postgres::Error>(());
+                        }
+                        // test-quality: allow SLEEP_IN_TEST -- bounded poll for the create to wait on the held lock
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                // `next` answers no row when the waiting create already holds it.
+                let free = gate.query_opt(next, &[]).await;
+                gate.rollback().await?;
+                waited.with_context(|| format!("the create never waited for {name}"))??;
+                Ok::<_, anyhow::Error>(free?.is_some())
+            };
+            let (free, answer) =
+                tokio::join!(probe, create(&registry, as_session(CALLER), arguments));
+            let free = free?;
+            assert_eq!(answer["success"], true, "{name}: {answer}");
+            assert_eq!(answer.get("dependency_errors"), None, "{name}");
+            if !free {
+                held.push(name);
+            }
+        }
+        assert!(held.is_empty(), "the create could deadlock with {held:?}");
+        Ok(())
+    })
+}
+
+/// A labelled create reads the caller's session row, and a claiming one then writes it.
+#[test]
+fn a_plain_and_a_claiming_create_of_one_session_both_finish() -> Result<()> {
+    with_database_url(async |url, mut client| {
+        seed(&client).await?;
+        let registry = claiming_registry(&url, Some(Activity::new(&url, true)?))?;
+        let gate = client.transaction().await?;
+        gate.query_one(
+            "SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext($1))) AS held",
+            &[&format!("task_seq:{PROJECT}")],
+        )
+        .await?;
+        let waiting = async |creates: i64| -> Result<()> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let waiting: i64 = gate
+                        .query_one(
+                            "SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted
+                             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                            &[],
+                        )
+                        .await?
+                        .get(0);
+                    if waiting == creates {
+                        return Ok::<_, tokio_postgres::Error>(());
+                    }
+                    // test-quality: allow SLEEP_IN_TEST -- bounded poll for the creates to wait on the held lock
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("{creates} creates must wait"))??;
+            Ok(())
+        };
+        let claiming = create(
+            &registry,
+            as_session(CALLER),
+            json!({"title": "Claiming", "category": "manual", "claim": true}),
+        );
+        let plain = async {
+            // The claiming create is first in the queue for the held lock.
+            waiting(1).await?;
+            let plain = create(
+                &registry,
+                as_session(CALLER),
+                json!({"title": "Plain", "category": "manual", "labels": ["live-session"]}),
+            );
+            let release = async {
+                waiting(2).await?;
+                gate.batch_execute("COMMIT").await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (plain, released) = tokio::join!(plain, release);
+            released?;
+            Ok::<_, anyhow::Error>(plain)
+        };
+        let (claiming, plain) = tokio::join!(claiming, plain);
+        assert_eq!(claiming["success"], true, "claiming: {claiming}");
+        let plain = plain?;
+        assert_eq!(plain["success"], true, "plain: {plain}");
         Ok(())
     })
 }

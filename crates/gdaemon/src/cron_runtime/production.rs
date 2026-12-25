@@ -21,7 +21,6 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::binding::CronPool;
 use super::{CronBinding, CronSettings};
 use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -212,8 +211,8 @@ fn compose(
     let publisher = ctx.publisher();
     let event_pool = Arc::clone(&pool);
     let workspace = native_names.contains(&"agent.workspaces");
-    let binding = CronBinding::from_pool(
-        CronPool::Serve(pool),
+    let binding = CronBinding::new(
+        pool,
         move || capture(&config.config_epoch().active_values),
         move |claim, _, stop| {
             let pool = Arc::clone(&shell_pool);

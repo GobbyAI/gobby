@@ -1,16 +1,20 @@
 mod support;
 
 use std::sync::Mutex;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::SessionVariableMutation;
+use gobby_sessions::handoff_dispatch::{DeliveryClaim, settle_confirmed_compact};
 use gobby_sessions::handoff_read::{CompactFailureAttention, HandoffRead, get_handoff};
 use gobby_sessions::transcript_service::HubTranscripts;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use support::{MACHINE, PROJECT, SESSION, with_session};
@@ -26,6 +30,7 @@ const GATE: &str = "context_compact_handoff_result";
 const CONTINUE: &str = "handoff_compact_continue_pending";
 const PENDING: &str = "set_handoff_pending";
 const FAILED: &str = "failed_handoff_attempt";
+const TURN_END: &str = "_handoff_turn_end_pending";
 
 fn authored_at() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 0)
@@ -162,6 +167,93 @@ fn open_found_work_in_a_handoff_stores_the_arm_time() -> Result<()> {
             .as_str()
             .context("the stored arm time")?;
         DateTime::parse_from_rfc3339(armed)?;
+        Ok(())
+    })
+}
+
+/// Ledger writers take the session's variable lock and then its row, so a settlement that held
+/// the row while it waited for the variable lock would deadlock with one.
+#[test]
+fn settling_a_grok_compact_never_holds_the_row_a_variable_writer_waits_for() -> Result<()> {
+    with_session("active", async |pool| {
+        let started = "2026-09-01T12:00:00+00:00";
+        pool.get()
+            .await?
+            .execute("UPDATE sessions SET source = 'grok'", &[])
+            .await?;
+        record(&pool, SESSION).await?;
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO session_handoff_deliveries
+                     (handoff_id, attempt_id, boundary_kind, continuation_session_id)
+                 VALUES ($1, $2, 'compact', $3)",
+                &[&HANDOFF, &ATTEMPT, &SESSION],
+            )
+            .await?;
+        seed(
+            &pool,
+            json!({
+                PENDING: {"attempt_id": ATTEMPT, "handoff_record_id": HANDOFF, "clear_session": false,
+                    "dispatch_owner": CHILD, "dispatch_started_at": started},
+                TURN_END: true,
+                "grok_pending_briefing": [{"id": "queued", "text": "synthetic context"}],
+            }),
+        )
+        .await?;
+        let claim = DeliveryClaim {
+            session_id: SESSION,
+            handoff_id: HANDOFF,
+            attempt_id: ATTEMPT.to_owned(),
+            dispatch_owner: CHILD,
+            dispatch_started_at: started.parse()?,
+            reclaimed_dispatch_started_at: None,
+        };
+
+        let (locked, ready) = oneshot::channel();
+        let key = SessionVariableMutation {
+            session_id: SESSION,
+        };
+        let writer = pool.transaction(Some(&key), async |tx| -> Result<()> {
+            let _ = locked.send(());
+            for _ in 0..1000 {
+                let settlement_waits: bool = tx
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                             WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if settlement_waits {
+                    tx.execute(
+                        "SELECT 1 FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
+                        &[&SESSION],
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            bail!("the settlement never waited for the variable lock")
+        });
+        let settle = async {
+            ready.await?;
+            settle_confirmed_compact(&pool, &claim).await?;
+            anyhow::Ok(())
+        };
+        let (wrote, settled) = tokio::join!(writer, settle);
+        wrote.context("the variable writer")?;
+        settled.context("the settlement")?;
+
+        let variables: Value = pool
+            .get()
+            .await?
+            .query_one("SELECT variables FROM session_variables", &[])
+            .await?
+            .get(0);
+        assert_eq!(variables.get(TURN_END), None);
+        assert_eq!(variables["grok_pending_briefing"], json!([]));
         Ok(())
     })
 }

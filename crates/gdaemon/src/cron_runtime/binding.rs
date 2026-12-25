@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use deadpool_postgres::Pool;
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
 use gobby_core::family::LeaseState;
-use gobby_core::postgres_pool::Pool as ServePool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::write_fence::WriteFence;
 use gobby_cron::admission::ManualAdmission;
 use gobby_cron::executor::{ActionResult, action_timeout};
 use gobby_cron::model::{ActionType, CronJob, RunStatus};
@@ -33,6 +33,8 @@ use super::production::NativeCronHandlers;
 use super::{CLEANUP_GROUP, CronRuntime, TICK_GROUP};
 
 #[cfg(all(test, unix))]
+mod fence_tests;
+#[cfg(all(test, unix))]
 mod tests;
 
 pub struct CronSettings {
@@ -47,23 +49,9 @@ type Work = Pin<Box<dyn Future<Output = Option<RunOutcome>> + Send>>;
 type Event = Pin<Box<dyn Future<Output = ()> + Send>>;
 type Dispatch = dyn Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>) -> Work + Send + Sync;
 
-pub(super) enum CronPool {
-    Direct(Pool),
-    Serve(Arc<ServePool>),
-}
-
-impl CronPool {
-    async fn get(&self) -> Result<deadpool_postgres::Client> {
-        match self {
-            Self::Direct(pool) => Ok(pool.get().await?),
-            Self::Serve(pool) => Ok(pool.get().await?),
-        }
-    }
-}
-
 /// Services supplied when the native cron family is activated on a hub.
 pub struct CronBinding {
-    pool: CronPool,
+    pool: Arc<Pool>,
     handlers: Option<Arc<NativeCronHandlers>>,
     native_names: Vec<&'static str>,
     authority: Option<watch::Receiver<LeaseState>>,
@@ -77,23 +65,7 @@ pub struct CronBinding {
 
 impl CronBinding {
     pub fn new<W, E>(
-        pool: Pool,
-        capture: impl Fn() -> Result<CronSettings> + Send + Sync + 'static,
-        dispatch: impl Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>) -> W
-        + Send
-        + Sync
-        + 'static,
-        emit: impl Fn(Uuid) -> E + Send + Sync + 'static,
-    ) -> Self
-    where
-        W: Future<Output = Option<RunOutcome>> + Send + 'static,
-        E: Future<Output = ()> + Send + 'static,
-    {
-        Self::from_pool(CronPool::Direct(pool), capture, dispatch, emit)
-    }
-
-    pub(super) fn from_pool<W, E>(
-        pool: CronPool,
+        pool: Arc<Pool>,
         capture: impl Fn() -> Result<CronSettings> + Send + Sync + 'static,
         dispatch: impl Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>) -> W
         + Send
@@ -161,6 +133,7 @@ impl CronBinding {
 
 pub(crate) struct CronLease {
     binding: Arc<CronBinding>,
+    authority: FenceCapture,
     runtime: Mutex<CronRuntime>,
     stop: StopSignal,
     worker_proof: Option<SyncMutex<Option<ExchangeClient>>>,
@@ -171,17 +144,23 @@ impl CronLease {
         binding: Arc<CronBinding>,
         mut runtime: CronRuntime,
         require_worker_proof: bool,
-    ) -> Arc<Self> {
+        fence: &WriteFence,
+    ) -> Result<Arc<Self>> {
+        let authority = binding
+            .pool
+            .capture_fence_for(fence)
+            .context("native cron requires a matching armed hub lease")?;
         if let Some(files) = &binding.output_files {
             runtime.scheduler.set_output_files(files.clone());
         }
         let stop = runtime.scheduler.stop_signal();
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             binding,
+            authority,
             runtime: Mutex::new(runtime),
             stop,
             worker_proof: require_worker_proof.then(|| SyncMutex::new(None)),
-        })
+        }))
     }
 
     #[cfg(unix)]
@@ -253,15 +232,13 @@ impl CronLease {
     }
 
     pub(crate) async fn recover(&self) -> Result<RecoveryReport> {
-        let mut db = self
-            .binding
-            .pool
-            .get()
-            .await
-            .context("acquire cron recovery connection")?;
         let mut runtime = self.runtime.lock().await;
         self.require_authority()?;
-        Ok(runtime.recover(&mut db, Utc::now()).await?)
+        Ok(self
+            .authority
+            .clone()
+            .scope(runtime.recover(&self.binding.pool, Utc::now()))
+            .await?)
     }
 
     pub(crate) async fn protected_runs(&self) -> Result<Vec<ProtectedRun>, DomainError> {
@@ -297,16 +274,10 @@ impl CronLease {
     }
 
     pub(super) async fn tick(self: &Arc<Self>, settings: Arc<CronSettings>) -> Result<()> {
-        let mut db = self
-            .binding
-            .pool
-            .get()
-            .await
-            .context("acquire cron tick connection")?;
         let mut runtime = self.runtime.lock().await;
         self.require_worker_proof()?;
         let claimed = runtime
-            .tick(&mut db, &settings.scheduler, Utc::now())
+            .tick(&self.binding.pool, &settings.scheduler, Utc::now())
             .await?;
         for claim in claimed {
             self.track(&mut runtime, claim, Arc::clone(&settings))?;
@@ -325,13 +296,16 @@ impl CronLease {
                 "Cron scheduler configuration is unavailable",
             )
         })?);
-        let mut db = self.binding.pool.get().await.map_err(|_| {
-            DomainError::new(Class::Unavailable, "Cron scheduler storage is unavailable")
-        })?;
         let mut runtime = self.runtime.lock().await;
         self.require_worker_proof()?;
         let admission = runtime
-            .manual(&mut db, project, job, &settings.scheduler, Utc::now())
+            .manual(
+                &self.binding.pool,
+                project,
+                job,
+                &settings.scheduler,
+                Utc::now(),
+            )
             .await?;
         if let ManualAdmission::Admitted(claim) = &admission
             && !self.track(&mut runtime, (**claim).clone(), settings)?
@@ -426,20 +400,13 @@ impl CronLease {
     }
 
     pub(super) async fn complete(&self, run_id: Uuid, outcome: RunOutcome) -> Result<bool> {
-        let mut db = self
-            .binding
-            .pool
-            .get()
-            .await
-            .context("acquire cron completion connection")?;
         let mut runtime = self.runtime.lock().await;
         self.require_authority()?;
         let committed = runtime
             .scheduler
-            .finish(&mut db, run_id, outcome, Utc::now())
+            .finish(&self.binding.pool, run_id, outcome, Utc::now())
             .await?;
         drop(runtime);
-        drop(db);
         if committed {
             (self.binding.emit)(run_id).await;
         }
@@ -528,10 +495,9 @@ impl CronLease {
                     .await
                     .map_err(|error| anyhow::anyhow!("{error:?}"))?
                 {
-                    let db = self.binding.pool.get().await?;
                     self.require_authority()?;
                     Runs::fail_dispatched_pipeline(
-                        &db,
+                        &self.binding.pool,
                         project_id,
                         run_id,
                         &claim.run,
@@ -605,18 +571,12 @@ impl CronLease {
     }
 
     async fn cleanup(&self, settings: &CronSettings) -> Result<()> {
-        let mut db = self
-            .binding
-            .pool
-            .get()
-            .await
-            .context("acquire cron history connection")?;
         let mut runtime = self.runtime.lock().await;
         self.require_worker_proof()?;
         runtime
             .scheduler
             .cleanup(
-                &mut db,
+                &self.binding.pool,
                 &settings.scheduler,
                 settings.cleanup_after_days,
                 Utc::now(),

@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::lifecycle::{
     LifecycleDecision, LifecycleEvent, LifecyclePass, LifecyclePort, LifecycleSession,
 };
-use crate::ws_config::LiveConfig;
+use crate::ws_config::{ChatMode, LiveConfig};
 use crate::ws_heartbeat::ChatRuntime;
 use crate::ws_turn::TurnIdentity;
 
@@ -20,9 +20,14 @@ use crate::ws_turn::TurnIdentity;
 /// hook never waits longer than the CLI's. ghook's longer permission-request bound covers an
 /// answer hold, and a lifecycle evaluation holds for no answer. Python sets none
 /// (_lifecycle.py:119-494; python-differences row 141).
-const LIFECYCLE_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const LIFECYCLE_DEADLINE: Duration = Duration::from_secs(30);
 /// The block reason when a blocking BeforeAgent gives none (Python acp_session.py:115).
 const BLOCKED_PROMPT: &str = "Prompt blocked by workflow";
+
+/// The provider a live conversation runs; Claude when none is set.
+pub(crate) fn live_provider(config: &LiveConfig) -> &str {
+    config.provider.as_deref().unwrap_or("claude")
+}
 
 /// The runtime's lifecycle port bound to one live session.
 pub(crate) struct LifecycleCall {
@@ -38,14 +43,24 @@ impl LifecycleCall {
         target: &TurnIdentity,
         config: &LiveConfig,
     ) -> Option<Self> {
+        Self::for_mode(port?, target, live_provider(config), Some(config.mode))
+    }
+
+    /// The call for `target` in `mode`; `None` when the session id is not a UUID.
+    pub(crate) fn for_mode(
+        port: &Arc<dyn LifecyclePort>,
+        target: &TurnIdentity,
+        provider: &str,
+        mode: Option<ChatMode>,
+    ) -> Option<Self> {
         Some(Self {
-            port: Arc::clone(port?),
+            port: Arc::clone(port),
             session: LifecycleSession {
                 session_id: Uuid::parse_str(&target.session_id).ok()?,
                 project_id: Uuid::parse_str(&target.project_id).ok(),
                 project_path: None,
-                provider: config.provider.clone().unwrap_or_else(|| "claude".into()),
-                chat_mode: Some(config.mode.as_str().into()),
+                provider: provider.to_owned(),
+                chat_mode: mode.map(|mode| mode.as_str().into()),
             },
         })
     }

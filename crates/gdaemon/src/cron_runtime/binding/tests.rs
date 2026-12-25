@@ -28,11 +28,14 @@ use super::{CronBinding, CronLease, CronRuntime, CronSettings};
 
 #[test]
 fn workspace_backup_dispatch_requires_native_system_binding() -> Result<()> {
-    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
-        tokio_postgres::Config::new(),
-        tokio_postgres::NoTls,
-    ))
-    .build()?;
+    let pool = Arc::new(gobby_core::postgres_pool::Pool::build(
+        "host=localhost dbname=fixture",
+        gobby_core::postgres_pool::PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-cron-inert-fixture".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?);
     let binding = CronBinding::new(
         pool,
         || Err(anyhow::anyhow!("test does not capture runtime settings")),
@@ -87,11 +90,7 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
           WHERE id = $1",
         &[&job],
     ).await?;
-    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
-        fixture.url().parse()?,
-        tokio_postgres::NoTls,
-    ))
-    .build()?;
+    let pool = Arc::clone(&fixture.pool);
     let (seen, mut dispatches) = mpsc::unbounded_channel();
     let binding = CronBinding::new(
         pool,
@@ -117,7 +116,12 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
     let runtime = CronRuntime {
         scheduler: Scheduler::new(machine, owner),
     };
-    let lease = CronLease::new(Arc::new(binding), runtime, false);
+    let lease = CronLease::new(
+        Arc::new(binding),
+        runtime,
+        false,
+        &super::WriteFence::new("cron-job-fence", 1),
+    )?;
     assert!(lease.protected_runs().await.is_err());
     let error = lease
         .manual(project, job)
@@ -301,7 +305,7 @@ async fn unrecognized_handlers_cannot_reach_either_executor() -> Result<()> {
     Ok(())
 }
 
-async fn machine(fixture: &cron_fixture::TestDb) -> Result<Uuid> {
+pub(super) async fn machine(fixture: &cron_fixture::TestDb) -> Result<Uuid> {
     let db = &fixture.client;
     let machine = Uuid::new_v4();
     let user = Uuid::new_v4();
@@ -349,32 +353,28 @@ async fn handler_lease(
     worker: watch::Receiver<Option<ExchangeClient>>,
     handlers: Option<Arc<crate::cron_runtime::NativeCronHandlers>>,
 ) -> Result<(Arc<CronLease>, Arc<CronSettings>)> {
-    let binding = worker_binding(fixture, worker)?.with_native_handlers(Vec::new(), handlers);
+    let binding = worker_binding(fixture, worker).with_native_handlers(Vec::new(), handlers);
     recovered_lease(machine, binding).await
 }
 
 fn worker_binding(
     fixture: &cron_fixture::TestDb,
     worker: watch::Receiver<Option<ExchangeClient>>,
-) -> Result<CronBinding> {
-    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
-        fixture.url().parse()?,
-        tokio_postgres::NoTls,
-    ))
-    .build()?;
+) -> CronBinding {
+    let pool = Arc::clone(&fixture.pool);
     let settings = || CronSettings {
         scheduler: SchedulerConfig::default(),
         running_timeout: Duration::from_secs(1_440),
         check_interval_seconds: 1,
         cleanup_after_days: 7,
     };
-    Ok(CronBinding::new(
+    CronBinding::new(
         pool,
         move || Ok(settings()),
         |_, _, _| async { panic!("action bypassed the domain worker") },
         |_| async {},
     )
-    .with_domain_worker(worker))
+    .with_domain_worker(worker)
 }
 
 async fn recovered_lease(
@@ -385,7 +385,12 @@ async fn recovered_lease(
     let runtime = CronRuntime {
         scheduler: Scheduler::new(machine, Uuid::new_v4()),
     };
-    let lease = CronLease::new(Arc::new(binding), runtime, false);
+    let lease = CronLease::new(
+        Arc::new(binding),
+        runtime,
+        false,
+        &super::WriteFence::new("cron-job-fence", 1),
+    )?;
     lease.recover().await?;
     Ok((lease, settings))
 }
@@ -540,7 +545,7 @@ async fn pipeline_timeout_case(lose_lease: bool) -> Result<()> {
     let (driver, exchange, mut peer) = worker_link(1, retire)?;
     let (_publish, worker) = watch::channel(Some(exchange));
     let (authority, state) = watch::channel(LeaseState::Active);
-    let binding = worker_binding(&fixture, worker)?.with_authority(state);
+    let binding = worker_binding(&fixture, worker).with_authority(state);
     let (lease, settings) = recovered_lease(machine, binding).await?;
     lease.tick(settings).await?;
 

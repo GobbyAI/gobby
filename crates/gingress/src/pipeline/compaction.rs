@@ -101,16 +101,25 @@ fn main_claude(event: &HookEvent) -> bool {
 
 pub(super) fn claude_subagent(event: &HookEvent) -> bool {
     event.source == SessionSource::Claude
-        && (event.data.get("agent_id").is_some_and(json_truthy)
-            || event
-                .data
-                .get("transcript_path")
-                .and_then(Value::as_str)
-                .is_some_and(|path| {
-                    std::path::Path::new(path)
-                        .components()
-                        .any(|part| part.as_os_str() == "subagents")
-                }))
+        && names_subagent(
+            event.data.get("agent_id"),
+            event.data.get("transcript_path"),
+        )
+}
+
+/// Whether the hook body `input` of the CLI `source` comes from a Claude subagent.
+pub fn subagent_hook(source: &str, input: &Value) -> bool {
+    source == SessionSource::Claude.as_str()
+        && names_subagent(input.get("agent_id"), input.get("transcript_path"))
+}
+
+fn names_subagent(agent: Option<&Value>, transcript: Option<&Value>) -> bool {
+    agent.is_some_and(json_truthy)
+        || transcript.and_then(Value::as_str).is_some_and(|path| {
+            std::path::Path::new(path)
+                .components()
+                .any(|part| part.as_os_str() == "subagents")
+        })
 }
 
 fn has_transcript(event: &HookEvent) -> bool {
@@ -125,6 +134,33 @@ impl CompactionOwnership {
     /// The sessions' states, for bookkeeping only: no scan runs under this lock.
     fn sessions(&self) -> MutexGuard<'_, HashMap<CompactionKey, SessionState>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hands the state of the local conversation `from` to `to`, where its session went on in a
+    /// compact. A boundary already in the new transcript belongs to that compact, so without a
+    /// state the new conversation starts with no boundary seen, and that one still counts.
+    pub(super) fn carry(&self, from: &str, to: &str, project: Uuid, received_at: OffsetDateTime) {
+        let mut sessions = self.sessions();
+        for project in [None, Some(project)] {
+            let key = |session: &str| CompactionKey {
+                remote_machine: None,
+                project,
+                session: session.to_owned(),
+            };
+            let mut state = sessions.remove(&key(from)).unwrap_or_else(|| SessionState {
+                baseline_at: Some(received_at),
+                ..Default::default()
+            });
+            // No row has the old conversation now, so a held hook names the new one.
+            let post = state.post.as_mut().map(|(event, _)| event);
+            for event in [state.pre.as_mut(), state.start.as_mut(), post]
+                .into_iter()
+                .flatten()
+            {
+                event.session_id = to.to_owned();
+            }
+            sessions.entry(key(to)).or_insert(state);
+        }
     }
 
     pub fn route<'a>(

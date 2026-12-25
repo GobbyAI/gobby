@@ -3,7 +3,7 @@
 //! The order itself lives in `order`, with the barrier's two slots and the cron slot below it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use gobby_core::bootstrap::RunMode;
@@ -61,8 +61,8 @@ pub struct RecoveryDriver {
     completed_entries: Mutex<HashSet<usize>>,
     /// The resolved horizon of the spawn now running.
     current_horizon: AtomicI64,
-    /// The lease lifetimes released in this process.
-    lifetimes_released: AtomicU64,
+    /// A released lifetime ends the initial start horizon, even before the first spawn.
+    lifetime_released: AtomicBool,
     /// The runs a slot's step held instead of settling, by slot, with the spawn that held them.
     held: Mutex<(u64, BTreeMap<RecoverySlot, Vec<String>>)>,
     pub(crate) monitor_readiness: crate::periodic::readiness::MonitorReadiness,
@@ -156,7 +156,7 @@ impl RecoveryDriver {
             once_done: Mutex::new(HashSet::new()),
             completed_entries: Mutex::new(HashSet::new()),
             current_horizon: AtomicI64::new(start_horizon_ms),
-            lifetimes_released: AtomicU64::new(0),
+            lifetime_released: AtomicBool::new(false),
             held: Mutex::new((0, BTreeMap::new())),
             monitor_readiness: Default::default(),
         }
@@ -280,7 +280,7 @@ impl RecoveryDriver {
     pub fn begin_round(&self, row: &dyn RecoveryRow) -> Round {
         row.pending();
         let spawned = self.spawned.load(Ordering::SeqCst);
-        let released = self.lifetimes_released.load(Ordering::SeqCst);
+        let released = self.lifetime_released.load(Ordering::SeqCst);
         let round = Round {
             n: spawned + 1,
             kind: if spawned == 0 {
@@ -288,7 +288,7 @@ impl RecoveryDriver {
             } else {
                 SpawnKind::Respawn
             },
-            horizon: if spawned == 0 && released == 0 {
+            horizon: if spawned == 0 && !released {
                 HorizonRule::Bind(self.start_horizon_ms)
             } else {
                 HorizonRule::PhaseEnd
@@ -377,16 +377,31 @@ impl RecoveryDriver {
             exit,
             Ok(SupervisorExit::Standby | SupervisorExit::LeaseLost)
         ) {
-            self.once_done
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            self.completed_entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            self.lifetimes_released.fetch_add(1, Ordering::SeqCst);
+            self.forget_lifetime();
         }
+    }
+
+    fn forget_lifetime(&self) {
+        self.once_done
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.completed_entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.lifetime_released.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn install_epoch_retirement(
+        self: &Arc<Self>,
+        lease: &mut crate::lease::ActiveDaemonLease,
+    ) {
+        let driver = Arc::clone(self);
+        lease.on_fresh_epoch(move || {
+            driver.progress.begin_attempt(0);
+            driver.forget_lifetime();
+        });
     }
 
     /// Whether the once-per-process step in `slot` already succeeded in this lease lifetime.
