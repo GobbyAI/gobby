@@ -152,11 +152,24 @@ async fn a_menu_refusal_leaves_a_row_and_never_fails_the_batch_by_itself() -> Re
         );
 
         let continues = matches!(case, "sent" | "not sent");
+        // A failed message does not stop the later ones; the batch answers the error at its end.
         let handled = rig.message(&channel, &text.to_string()).await?.is_some();
-        if (delivered.is_ok(), handled) != (continues, continues) {
+        if delivered.is_ok() != continues || !handled {
             wrong.push(format!(
                 "{case}: batch {delivered:?}, later message stored {handled}"
             ));
+        }
+        if !continues {
+            // The press itself failed, and not the drain after the batch.
+            let callback = press["callback_query"]["id"].as_str().context("press id")?;
+            let press_id = format!("\"callback:{callback}\"");
+            let failures: Vec<_> = traces
+                .lines()
+                .filter(|line| line.contains("communications inbound storage failed"))
+                .collect();
+            if !matches!(failures.as_slice(), [line] if line.contains(&press_id)) {
+                wrong.push(format!("{case}: failure lines {failures:?}"));
+            }
         }
         if rig.config(&channel).await? != stored {
             wrong.push(format!("{case}: the press was not refused"));

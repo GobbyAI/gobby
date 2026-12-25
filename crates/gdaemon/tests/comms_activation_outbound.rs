@@ -434,7 +434,7 @@ async fn a_result_without_a_pending_row_is_logged_and_changes_nothing() -> Resul
 /// Row 10.
 #[tokio::test]
 async fn a_refused_rate_limit_wait_leaves_a_failed_row() -> Result<()> {
-    let rig = Rig::open(Duration::ZERO).await?;
+    let rig = Rig::open(Duration::from_millis(1)).await?;
     let mut wrong = Vec::new();
     for (kind, name) in [(Kind::Text, "a8-wait-text"), (Kind::File, "a8-wait-file")] {
         let channel = rig.channel(name, "slack", json!({})).await?;
@@ -615,11 +615,12 @@ async fn a_channel_replaced_during_the_wait_gets_no_call() -> Result<()> {
     Ok(())
 }
 
-/// Row 25. The limiter never waits here, so the sends that pass count the burst. At one token
-/// a minute none comes back during the test. The rate values are a `gobby-comms` row.
+/// Row 25. No wait here fits the limiter's longest one, so the sends that pass count the burst.
+/// At one token a minute none comes back during the test. The rate values are a `gobby-comms`
+/// row.
 #[tokio::test]
 async fn the_limiter_uses_the_channel_then_the_configuration() -> Result<()> {
-    let rig = Rig::open(Duration::ZERO).await?;
+    let rig = Rig::open(Duration::from_millis(1)).await?;
     let mut wrong = Vec::new();
     for (name, burst, config, want) in [
         ("own", 3, json!({"rate_limit_per_minute": 1, "burst": 2}), 2),
