@@ -9,7 +9,7 @@ use serde_json::Map;
 
 use super::*;
 use crate::front_door::hook_execution::lanes::replay_observation::{
-    BroadcastProbe, fault_hits, tool_starts,
+    BroadcastProbe, fault_hits, tool_progress,
 };
 
 pub(super) fn node_checkout(row: &Value) -> Result<Option<(Uuid, &str)>> {
@@ -458,7 +458,12 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
 
     let machine = node_checkout(row)?.map_or(hub, |(machine, _)| machine);
     let before = session_evidence(&pool, machine).await?;
-    let probe = if row["id"] == "failing-session-manager" {
+    let progress = match row["id"].as_str() {
+        Some("failing-session-manager") => Some(("tool_started", "tool start")),
+        Some("failing-agent-run-manager") => Some(("tool_call", "tool call")),
+        _ => None,
+    };
+    let probe = if let Some((kind, label)) = progress {
         let external = row["payload"]["session_id"]
             .as_str()
             .context("external session")?;
@@ -475,12 +480,13 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
             .await?
             .try_get(0)?;
         ensure!(
-            tool_starts(&pool, session, tool).await? == 0,
-            "setup already recorded a tool start"
+            tool_progress(&pool, session, tool, kind).await? == 0,
+            "setup already recorded a {label}"
         );
-        Some(BroadcastProbe::ToolStart {
+        Some(BroadcastProbe::ToolProgress {
             session,
             tool: tool.to_owned(),
+            kind,
         })
     } else if fault == Fault::SessionTasks {
         ensure!(before.is_empty(), "setup materialized the prompt session");
@@ -506,18 +512,18 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
         let count = observation
             .try_recv()
             .context("missing pre-broadcast capture")??;
-        if fault == Fault::SessionTasks {
+        if let Some((_, label)) = progress {
+            ensure!(
+                count == 1,
+                "expected one committed {label} before broadcast, got {count}"
+            );
+            format!(" | committed {label} before broadcast")
+        } else {
             ensure!(
                 count == fault_hits(&pool).await?,
                 "session task read after broadcast"
             );
             format!(" | session task read failures before broadcast: {count}")
-        } else {
-            ensure!(
-                count == 1,
-                "expected one committed tool start before broadcast, got {count}"
-            );
-            " | committed tool start before broadcast".to_owned()
         }
     } else {
         String::new()

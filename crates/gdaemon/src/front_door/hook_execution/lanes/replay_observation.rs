@@ -10,7 +10,11 @@ use super::{
 };
 
 pub(crate) enum BroadcastProbe {
-    ToolStart { session: Uuid, tool: String },
+    ToolProgress {
+        session: Uuid,
+        tool: String,
+        kind: &'static str,
+    },
     FaultHits,
 }
 
@@ -20,14 +24,19 @@ struct PendingProbe {
     result: oneshot::Sender<anyhow::Result<i64>>,
 }
 
-pub(crate) async fn tool_starts(pool: &Pool, session: Uuid, tool: &str) -> anyhow::Result<i64> {
+pub(crate) async fn tool_progress(
+    pool: &Pool,
+    session: Uuid,
+    tool: &str,
+    kind: &str,
+) -> anyhow::Result<i64> {
     let row = pool
         .get()
         .await?
         .query_one(
             "SELECT count(*) FROM loop_progress
-             WHERE session_id = $1 AND progress_type = 'tool_started' AND tool_name = $2",
-            &[&session, &tool],
+             WHERE session_id = $1 AND progress_type = $2 AND tool_name = $3",
+            &[&session, &kind, &tool],
         )
         .await?;
     Ok(row.try_get(0)?)
@@ -121,9 +130,11 @@ impl HookBroadcast for RecordingBroadcast {
                 .take();
             if let Some(pending) = probe {
                 let count = match pending.probe {
-                    BroadcastProbe::ToolStart { session, tool } => {
-                        tool_starts(&pending.pool, session, &tool).await
-                    }
+                    BroadcastProbe::ToolProgress {
+                        session,
+                        tool,
+                        kind,
+                    } => tool_progress(&pending.pool, session, &tool, kind).await,
                     BroadcastProbe::FaultHits => fault_hits(&pending.pool).await,
                 };
                 let _ = pending.result.send(count);
