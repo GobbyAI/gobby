@@ -353,8 +353,7 @@ async fn production_shell_preserves_cwd_and_publishes_only_committed_output() ->
     let deadline = crate::lifecycle::worker_exchange::LEASE_LOSS_BOUND + Duration::from_secs(2);
     timeout(deadline, lease.stop(deadline)).await?;
     let mut successor = lease.successor(Uuid::new_v4())?;
-    let mut connection = fixture.connect().await?;
-    successor.recover(&mut connection, Utc::now()).await?;
+    successor.recover(&pool, Utc::now()).await?;
     assert_eq!(publisher.events.lock().unwrap().len(), 4);
     Ok(())
 }
