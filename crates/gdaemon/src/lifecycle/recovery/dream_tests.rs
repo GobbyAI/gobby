@@ -345,7 +345,10 @@ async fn alter(db: &RunDatabase, sql: &'static str) {
     .expect("join the table change");
 }
 
-async fn check_lease_exit(exit: SupervisorExit, state: LeaseState) {
+async fn admissions_after_lease_exit(
+    exit: SupervisorExit,
+    state: LeaseState,
+) -> (bool, bool, bool) {
     let db = database().await;
     let mut process = Process::prepare(&db).await;
     let lifetime = process.acquire(None).await;
@@ -389,17 +392,25 @@ async fn check_lease_exit(exit: SupervisorExit, state: LeaseState) {
         "rebound before the new spawn"
     );
     process.spawn().await;
-    assert_eq!(process.admissions().await, open, "fresh repair");
+    process.admissions().await
 }
 
 #[tokio::test]
 async fn lease_loss_closes_memory_until_the_next_repair() {
-    check_lease_exit(SupervisorExit::LeaseLost, LeaseState::Lost).await;
+    assert_eq!(
+        admissions_after_lease_exit(SupervisorExit::LeaseLost, LeaseState::Lost).await,
+        (true, true, true),
+        "fresh repair"
+    );
 }
 
 #[tokio::test]
 async fn standby_closes_memory_until_the_next_repair() {
-    check_lease_exit(SupervisorExit::Standby, LeaseState::Standby).await;
+    assert_eq!(
+        admissions_after_lease_exit(SupervisorExit::Standby, LeaseState::Standby).await,
+        (true, true, true),
+        "fresh repair"
+    );
 }
 
 #[tokio::test]
