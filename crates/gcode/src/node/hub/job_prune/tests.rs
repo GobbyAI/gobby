@@ -103,12 +103,15 @@ fn seed_project(conn: &mut Client, root: &Path) -> String {
             .expect("initialize fixture checkout")
             .success()
     );
-    let project: String = conn.query_one(
-        "INSERT INTO projects (id, name)
+    let project: String = conn
+        .query_one(
+            "INSERT INTO projects (id, name)
          VALUES (gen_random_uuid(), 'prune core fixture ' || gen_random_uuid()::text)
          RETURNING id::text",
-        &[],
-    ).expect("registry project").get(0);
+            &[],
+        )
+        .expect("registry project")
+        .get(0);
     std::fs::create_dir(root.join(".gobby")).expect("metadata directory");
     std::fs::write(
         root.join(".gobby/project.json"),
@@ -386,6 +389,114 @@ fn scheduled_prune_preserves_selectors_and_cleanup_ledger_on_stale_lease() {
 }
 
 #[test]
+fn scheduled_graph_reset_checks_the_lease_inside_the_write() {
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    let other = tempfile::tempdir().expect("second fixture checkout");
+    seed_prunable_versions(&mut conn, root.path(), other.path());
+    seed_lease(&mut conn);
+    let machine = db::id_param(MACHINE).expect("hub machine");
+    let project = snapshot_projects(&mut conn, machine)
+        .expect("indexed projects")
+        .remove(0);
+    let ctx = hub().context(run.url(), &project);
+    conn.execute(
+        "WITH synced AS (
+             UPDATE code_indexed_files SET graph_synced = true WHERE project_id = $1
+             RETURNING project_id, file_path, content_hash
+         )
+         INSERT INTO code_indexed_file_states (machine_id, project_id, file_path, content_hash)
+         SELECT $2, project_id, file_path, content_hash FROM synced",
+        &[&project.id, &machine],
+    )
+    .expect("seed current synced graph");
+    let fence = WriteFence::new(DEPLOYMENT, 2);
+    let mut stop = || false;
+    let mut guard = PruneGuard::Scheduled {
+        fence: &fence,
+        should_stop: &mut stop,
+    };
+    guard
+        .before_remote(&mut conn)
+        .expect("active before graph operation");
+    conn.execute(
+        "UPDATE deployment_runtime SET fencing_epoch = 3 WHERE deployment_token = $1",
+        &[&DEPLOYMENT],
+    )
+    .expect("rotate lease before graph reset");
+    let result = crate::commands::graph::reset_scheduled_graph_index(&ctx, &mut conn, &mut guard);
+    assert!(matches!(
+        result
+            .expect_err("stale graph reset")
+            .downcast_ref::<sync::GuardedError>(),
+        Some(sync::GuardedError::Stale(_))
+    ));
+    let synced: bool = conn
+        .query_one(
+            "SELECT graph_synced FROM code_indexed_files WHERE project_id = $1",
+            &[&project.id],
+        )
+        .expect("graph sync state")
+        .get(0);
+    assert!(synced);
+    let current = WriteFence::new(DEPLOYMENT, 3);
+    let mut guard = PruneGuard::Scheduled {
+        fence: &current,
+        should_stop: &mut stop,
+    };
+    assert_eq!(
+        crate::commands::graph::reset_scheduled_graph_index(&ctx, &mut conn, &mut guard)
+            .expect("current graph reset"),
+        1
+    );
+}
+
+#[test]
+fn scheduled_prune_stops_between_cleanup_ledger_and_dirty_retry() {
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    let project = seed_checkout(&mut conn, root.path());
+    seed_lease(&mut conn);
+    conn.execute(
+        "UPDATE code_indexed_project_states SET root_path = $1 WHERE project_id = $2::text::uuid",
+        &[
+            &root.path().join("missing").to_str().expect("missing path"),
+            &project,
+        ],
+    )
+    .expect("missing registered root");
+    let mut stopped = false;
+    let result = prune_scheduled(
+        run.url(),
+        &hub(),
+        2,
+        &WriteFence::new(DEPLOYMENT, 2),
+        || {
+            stopped = conn
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM code_index_projection_cleanup_pending)",
+                    &[],
+                )
+                .expect("cleanup ledger")
+                .get(0);
+            stopped
+        },
+    )
+    .expect("stop at retry boundary");
+    assert!(stopped && result.is_none());
+    let retry: bool = conn
+        .query_one(
+            "SELECT EXISTS (SELECT FROM code_index_prune_dirty_projects)",
+            &[],
+        )
+        .expect("dirty retry state")
+        .get(0);
+    assert!(!retry);
+}
+
+#[test]
 fn scheduled_prune_checks_authority_before_clearing_dirty_state() {
     let run = run_database();
     let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
@@ -395,7 +506,11 @@ fn scheduled_prune_checks_authority_before_clearing_dirty_state() {
     conn.execute(
         "INSERT INTO code_index_prune_dirty_projects (machine_id, project_id, root_path, reason)
          VALUES ($1::text::uuid, $2::text::uuid, $3, 'operator_prune_failed')",
-        &[&MACHINE, &project, &root.path().to_str().expect("fixture path")],
+        &[
+            &MACHINE,
+            &project,
+            &root.path().to_str().expect("fixture path"),
+        ],
     )
     .expect("seed dirty row");
     let result = prune_scheduled(
