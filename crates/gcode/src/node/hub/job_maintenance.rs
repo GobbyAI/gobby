@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use gobby_core::config::{FalkorConfig, QdrantConfig};
 use gobby_core::degradation::ServiceState;
-use postgres::Client;
+use postgres::{Client, GenericClient};
 
 use crate::config::{Context, ProjectIndexScope};
 use crate::db;
@@ -56,7 +56,18 @@ pub fn reconcile_stale_selector(
     clear: impl FnOnce() -> Result<(), String>,
 ) -> anyhow::Result<ReconcileOutcome> {
     let (exists, _deleted) = registry_state(conn, project_id)?;
-    if exists && let Err(error) = clear() {
+    let error = exists.then(clear).and_then(Result::err);
+    finish_reconcile(conn, machine_id, project_id, reason, error)
+}
+
+pub fn finish_reconcile(
+    conn: &mut impl GenericClient,
+    machine_id: &str,
+    project_id: &str,
+    reason: &str,
+    error: Option<String>,
+) -> anyhow::Result<ReconcileOutcome> {
+    if let Some(error) = error {
         log::warn!(
             "Failed to clear projections for stale code-index project {project_id} ({reason}): \
              {error}"
@@ -124,7 +135,10 @@ const ORPHAN_PREDICATE: &str = "NOT EXISTS (
 /// `purge_index_project` (projects.py:205-260): delete the project row, its content by
 /// cascade, and its overlay pins and pin gaps on every machine, in one transaction and only
 /// while the project is still an orphan. `None` when it came back alive: nothing is deleted.
-pub fn purge_orphan(conn: &mut Client, project_id: &str) -> anyhow::Result<Option<PurgeCounts>> {
+pub fn purge_orphan(
+    conn: &mut impl GenericClient,
+    project_id: &str,
+) -> anyhow::Result<Option<PurgeCounts>> {
     let project = db::id_param(project_id)?;
     let mut tx = conn.transaction()?;
     let mut count = |table: &str| -> anyhow::Result<i64> {
@@ -185,7 +199,7 @@ pub fn graph_listing_targets(
 /// row, and return the ids adopted. A non-canonical spelling is skipped. A registry holding
 /// only the seeded system projects adopts nothing. Never writes a selector or registry row.
 pub fn adopt_unknown_graph_projects(
-    conn: &mut Client,
+    conn: &mut impl GenericClient,
     project_ids: &[String],
 ) -> anyhow::Result<Vec<String>> {
     let mut candidates: Vec<uuid::Uuid> = Vec::new();
@@ -231,10 +245,15 @@ pub fn adopt_unknown_graph_projects(
 /// `VectorCommand::Clear`).
 pub fn clear_projections(ctx: &Context) -> anyhow::Result<()> {
     with_exclusive_project_lock(ctx, || {
+        ctx.admit_index_effect()?;
         crate::commands::graph::clear_project_graph(ctx)?;
+        ctx.admit_index_effect()?;
         let store = crate::vector::code_symbols::store_from_context(ctx)?;
         let mut conn = db::connect_readwrite(&ctx.database_url)?;
-        db::reset_vectors_sync_for_project(&mut conn, &ctx.project_id)?;
+        ctx.write_index(&mut conn, |tx| {
+            db::reset_vectors_sync_for_project(tx, &ctx.project_id)
+        })?;
+        ctx.admit_index_effect()?;
         store.clear_project_vectors()?;
         Ok(())
     })
@@ -292,6 +311,17 @@ pub fn clear_project_projections(
     project_id: &str,
 ) -> anyhow::Result<()> {
     clear_projections(&targets.context(database_url, project_id))
+}
+
+pub fn clear_project_projections_fenced(
+    database_url: &str,
+    targets: &ProjectionTargets,
+    project_id: &str,
+    lease: &db::IndexLease,
+) -> anyhow::Result<()> {
+    let mut context = targets.context(database_url, project_id);
+    context.index_lease = Some(lease.clone());
+    clear_projections(&context)
 }
 
 /// Every project namespace in `falkor`'s code-index graph, sorted: the daemon's own listing

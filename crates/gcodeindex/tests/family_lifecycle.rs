@@ -60,10 +60,24 @@ fn built(
     family: &FamilyContext,
     build: fn(&NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>>,
 ) -> Arc<dyn NativeStep> {
+    let token = gobby_core::grant::deployment_token(fixture.home(true));
+    let fence = gobby_core::write_fence::WriteFence::new(&token, 1);
+    connect_readwrite_without_grant(fixture.database().url())
+        .expect("fixture database")
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 1, 'fixture-secret') ON CONFLICT (deployment_token) DO NOTHING",
+            &[&token],
+        )
+        .expect("seed lease");
+    family
+        .serve_pool()
+        .expect("fixture pool")
+        .rebind_fence(fence.clone());
     build(&NativeContext {
         database_url: fixture.database().url(),
         home: fixture.home(true),
-        fence: None,
+        fence: Some(&fence),
         family: Some(family),
         native_families: None,
         clock: None,

@@ -140,6 +140,7 @@ impl Checkout {
             &mut self.conn,
             &self.path,
             IndexTarget {
+                lease: None,
                 project_id: &self.project_id,
                 root_path: self.root.path(),
                 mode: api::IndexWriteMode::Primary,

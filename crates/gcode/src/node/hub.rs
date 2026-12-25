@@ -31,6 +31,7 @@ pub mod graph_views;
 pub(crate) mod job_labels;
 pub use job_labels::{LabelReport, label_project};
 pub mod job_maintenance;
+pub use crate::db::IndexLease;
 pub mod job_prune;
 pub mod job_reconcile;
 pub mod job_summaries;
