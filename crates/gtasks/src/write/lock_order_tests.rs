@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
+use gobby_core::postgres_pool::{LockTarget, Pool, PoolSettings, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableMutation, advisory_lock_keys};
 use gobby_core::write_fence::WriteFence;
@@ -19,7 +19,7 @@ use crate::commits::test_support::{
     BLOCKED, BLOCKED_CHILD, BLOCKER, CHILD, PROJECT, ROOT, with_database_url,
 };
 use crate::write::WriteError;
-use crate::write::claims::{Claim, ClaimMode, ClaimPath, claim_task};
+use crate::write::claims::{AgentTaskClaimMutation, Claim, ClaimMode, ClaimPath, claim_task};
 use crate::write::create::{Extras, NewTask, TaskSeqAllocation, checked, create_in, lock_existing};
 use crate::write::dependencies::TaskDependencyMutation;
 use crate::write::update::{TaskPatch, UpdateCheck, update_checked};
@@ -256,16 +256,52 @@ async fn race_with_create<T>(
     Ok((created, mutated?))
 }
 
-fn close_races_ancestor_claim(pause_on: usize) -> Result<()> {
+fn close_races_ancestor_claim(pause_on: usize, claim_first: bool) -> Result<()> {
     with_lock_fixture(async |mut client, pool| {
         let evaluator = GatedEvaluator::new(pause_on);
         let request = close_child_as_holder();
-        let claim = claim_as_holder(ROOT);
+        let claim = Claim {
+            path: ClaimPath::Agent,
+            ..claim_as_holder(ROOT)
+        };
         let gate = client.transaction().await?;
         let gate_pid = gate_holder_variables(&gate).await?;
+        let start_close = Notify::new();
+        let start_key = if claim_first {
+            let key = AgentTaskClaimMutation(HOLDER)
+                .keys()
+                .into_iter()
+                .next()
+                .context("agent claim is missing its first lock key")?;
+            // Hold the claim before it takes the ancestor row. A session-level lock
+            // lets this fixture release the admission key while keeping the variable gate.
+            gate.execute("SELECT pg_advisory_lock(hashtext($1))", &[&key])
+                .await?;
+            Some(key)
+        } else {
+            None
+        };
+        let close = async {
+            if claim_first {
+                start_close.notified().await;
+            }
+            close_task(&pool, &request, &evaluator).await
+        };
         let claim_then_resume = async {
-            evaluator.paused.notified().await;
+            if !claim_first {
+                evaluator.paused.notified().await;
+            }
             let release = async {
+                if let Some(key) = start_key {
+                    waiter(&gate, gate_pid).await?;
+                    start_close.notify_one();
+                    evaluator.paused.notified().await;
+                    let unlocked: bool = gate
+                        .query_one("SELECT pg_advisory_unlock(hashtext($1))", &[&key])
+                        .await?
+                        .get(0);
+                    anyhow::ensure!(unlocked);
+                }
                 // At this point the claim holds the ancestor task row. Resume the
                 // close and prove that replay is blocked on that same backend.
                 let claim_pid = waiter(&gate, gate_pid).await?;
@@ -279,11 +315,10 @@ fn close_races_ancestor_claim(pause_on: usize) -> Result<()> {
             released?;
             Ok::<_, anyhow::Error>(claim)
         };
-        let (close, claim) = tokio::time::timeout(LIMIT, async {
-            tokio::join!(close_task(&pool, &request, &evaluator), claim_then_resume)
-        })
-        .await
-        .context("close and ancestor claim did not finish")?;
+        let (close, claim) =
+            tokio::time::timeout(LIMIT, async { tokio::join!(close, claim_then_resume) })
+                .await
+                .context("close and ancestor claim did not finish")?;
         let states = [close_state(close)?, write_state(claim?)?];
         assert_eq!(states, [None, None], "[close, claim] SQLSTATE");
         let leaf = client
@@ -310,12 +345,22 @@ fn close_races_ancestor_claim(pause_on: usize) -> Result<()> {
 
 #[test]
 fn prospective_close_and_ancestor_claim_use_one_task_row_order() -> Result<()> {
-    close_races_ancestor_claim(1)
+    close_races_ancestor_claim(1, false)
+}
+
+#[test]
+fn ancestor_claim_can_start_before_prospective_close() -> Result<()> {
+    close_races_ancestor_claim(1, true)
 }
 
 #[test]
 fn final_close_and_ancestor_claim_use_one_task_row_order() -> Result<()> {
-    close_races_ancestor_claim(2)
+    close_races_ancestor_claim(2, false)
+}
+
+#[test]
+fn ancestor_claim_can_start_before_final_close() -> Result<()> {
+    close_races_ancestor_claim(2, true)
 }
 
 #[test]

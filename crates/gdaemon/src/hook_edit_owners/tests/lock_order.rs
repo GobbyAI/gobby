@@ -7,6 +7,7 @@ use chrono::Utc;
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::advisory_lock_keys;
 use gobby_sessions::compact_continuation::{SameTerminal, take_marker};
+use gobby_sessions::hook_rows::HookMutationScope;
 use tokio::sync::oneshot;
 use tokio_postgres::{Client, Transaction, error::SqlState};
 
@@ -175,7 +176,7 @@ async fn reservation_and_compact_marker_use_one_session_row_order() -> Result<()
             marker_over_edit_peers(HookEventType::BeforeTool, false).await?,
             marker_over_edit_peers(HookEventType::BeforeTool, true).await?,
         ],
-        [[None, None]; 2],
+        [[None, None], [None, None]],
         "[reservation, compact marker SQLSTATE], marker first then hook first"
     );
     Ok(())
@@ -188,7 +189,7 @@ async fn release_and_compact_marker_use_one_session_row_order() -> Result<()> {
             marker_over_edit_peers(HookEventType::AfterTool, false).await?,
             marker_over_edit_peers(HookEventType::AfterTool, true).await?,
         ],
-        [[None, None]; 2],
+        [[None, None], [None, None]],
         "[release, compact marker SQLSTATE], marker first then hook first"
     );
     Ok(())
