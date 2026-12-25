@@ -619,6 +619,30 @@ fn a_clear_never_takes_a_tui_a_second_row_may_hold() -> Result<()> {
     Ok(())
 }
 
+/// The gap of #27262 (PASS at RED, where nothing records a seat;
+/// `each_clear_in_one_tui_records_that_tui` is the control). An ended row that holds the TUI's
+/// pid and a birth that is no number may record this TUI, so the clear proves no seat. The start
+/// is still admitted, so no failed cast refused it.
+#[test]
+fn a_clear_never_takes_a_tui_whose_other_row_has_an_unreadable_birth() -> Result<()> {
+    let hub = start_hub()?;
+    ensure_capability_signing_key(&hub.home)?;
+    let codex = CodexDir::in_project(&hub)?;
+    let (host, tui) = (codex.host()?, codex.tui(&FIRST)?);
+    let seat = json!({"parent_pid": tui.cli.pid, "parent_create_time": tui.cli.birth});
+    seed_thread(&hub, &FIRST, host.cli, &tui, &seat)?;
+    let unreadable = json!({"parent_pid": tui.cli.pid, "parent_create_time": "not a number"});
+    seed_thread(&hub, &SECOND, host.cli, &tui, &unreadable)?;
+    set_status(&hub, &SECOND, "expired")?;
+    let before = (stored(&hub, &FIRST)?, stored(&hub, &SECOND)?);
+
+    let recorded = clear(&hub, host.cli)?;
+
+    assert_eq!(recorded.get("parent_pid"), None);
+    assert_eq!((stored(&hub, &FIRST)?, stored(&hub, &SECOND)?), before);
+    Ok(())
+}
+
 /// M2b of #27262 (PASS at RED, guard). A prompt whose thread is named by a TUI other than the
 /// live one its row records moves nothing: the stored seat and both panes stay as they are.
 #[test]

@@ -32,6 +32,9 @@ const MAX_HEADER_BYTES: usize = 1 << 20;
 pub enum ClearSeatWitness {
     Caller(Seat),
     Launch(Seat),
+    /// A TUI on a shared host. The process tree does not name it, so every other row that
+    /// records it must be history.
+    SharedHost(Seat),
 }
 
 pub struct ClearSeatRequest<'a> {
@@ -72,6 +75,17 @@ pub trait ClearSeatReads: Sync {
         thread_id: &'a str,
         seat: Seat,
     ) -> BoxFut<'a, Result<Option<PersistedClearSeat>, DispatchError>>;
+
+    /// The predecessor of a clear on a shared host: `None` as well when any other row that
+    /// may record this seat could still hold it.
+    fn sole_predecessor<'a>(
+        &'a self,
+        _machine_id: Uuid,
+        _thread_id: &'a str,
+        _seat: Seat,
+    ) -> BoxFut<'a, Result<Option<PersistedClearSeat>, DispatchError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 pub async fn resolve_clear_seat(
@@ -89,11 +103,12 @@ pub async fn resolve_clear_seat(
     {
         return Err(DispatchError::CallerScopeRefused);
     }
-    let (Some(ClearSeatWitness::Caller(witness) | ClearSeatWitness::Launch(witness)), Some(path)) =
-        (request.witness, request.rollout_path)
-    else {
+    let (Some(kind), Some(path)) = (request.witness, request.rollout_path) else {
         return Ok(ClearSeatOutcome::Pending);
     };
+    let (ClearSeatWitness::Caller(witness)
+    | ClearSeatWitness::Launch(witness)
+    | ClearSeatWitness::SharedHost(witness)) = kind;
     if witness.pid == 0 || !witness.create_time.is_finite() || request.thread_id.is_empty() {
         return Ok(ClearSeatOutcome::Pending);
     }
@@ -137,10 +152,15 @@ pub async fn resolve_clear_seat(
     if seat != Some(witness) {
         return Ok(ClearSeatOutcome::Pending);
     }
-    let Some(predecessor) = reads
-        .predecessor(hub_machine, request.thread_id, witness)
-        .await?
-    else {
+    let predecessor = match kind {
+        ClearSeatWitness::SharedHost(_) => {
+            reads.sole_predecessor(hub_machine, request.thread_id, witness)
+        }
+        ClearSeatWitness::Caller(_) | ClearSeatWitness::Launch(_) => {
+            reads.predecessor(hub_machine, request.thread_id, witness)
+        }
+    };
+    let Some(predecessor) = predecessor.await? else {
         return Ok(ClearSeatOutcome::Pending);
     };
     if predecessor.machine_id != hub_machine
@@ -258,6 +278,71 @@ impl ClearSeatReads for HubClearSeat<'_> {
                 }));
             }
             Ok(None)
+        })
+    }
+
+    fn sole_predecessor<'a>(
+        &'a self,
+        machine_id: Uuid,
+        thread_id: &'a str,
+        seat: Seat,
+    ) -> BoxFut<'a, Result<Option<PersistedClearSeat>, DispatchError>> {
+        Box::pin(async move {
+            if self.hub_machine.is_nil() || machine_id != self.hub_machine {
+                return Err(DispatchError::CallerScopeRefused);
+            }
+            let pid = seat.pid.to_string();
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)?;
+            // One snapshot and no limit, so no row that refuses the seat goes unseen.
+            let rows = client
+                .query(
+                    "SELECT id, terminal_context->>'parent_create_time' AS birth,
+                            COALESCE(session_type = 'terminal' AND parent_session_id IS NULL
+                              AND external_id IS NOT NULL
+                              AND status IN ('active', 'paused', 'waiting', 'idle',
+                                             'awaiting_handoff', 'expired'), false) AS eligible,
+                            COALESCE(status IN ('expired', 'deleted', 'closed', 'completed',
+                                                'cancelled'), false) AS history
+                     FROM sessions
+                     WHERE machine_id = $1 AND source = 'codex'
+                       AND external_id IS DISTINCT FROM $2
+                       AND terminal_context->>'parent_pid' = $3
+                     ORDER BY last_activity DESC, id DESC",
+                    &[&machine_id, &thread_id, &pid],
+                )
+                .await
+                .map_err(|_| DispatchError::SeamUnavailable)?;
+            let mut predecessor = None;
+            for row in rows {
+                let read = |_| DispatchError::SeamUnavailable;
+                let birth: Option<&str> = row.try_get("birth").map_err(read)?;
+                let Some(create_time) = birth
+                    .and_then(|value| value.trim().parse::<f64>().ok())
+                    .filter(|recorded| recorded.is_finite())
+                else {
+                    return Ok(None);
+                };
+                if !create_time_matches(seat.create_time, create_time) {
+                    continue;
+                }
+                if predecessor.is_none() && row.try_get("eligible").map_err(read)? {
+                    predecessor = Some(PersistedClearSeat {
+                        id: row.try_get("id").map_err(read)?,
+                        machine_id,
+                        seat: Seat {
+                            pid: seat.pid,
+                            create_time,
+                        },
+                    });
+                } else if !row.try_get::<_, bool>("history").map_err(read)? {
+                    return Ok(None);
+                }
+            }
+            Ok(predecessor)
         })
     }
 }

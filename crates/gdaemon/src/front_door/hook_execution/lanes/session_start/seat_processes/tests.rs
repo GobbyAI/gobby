@@ -253,6 +253,73 @@ fn a_thread_reader_never_guesses_the_user_of_a_process() {
     }
 }
 
+/// A process that exits during the read is no second TUI, so it must not refuse a good seat.
+#[test]
+fn a_thread_reader_drops_an_unreadable_process_that_has_exited() {
+    for (readable, uid) in [(false, Some(OWN_UID)), (true, None)] {
+        let ended = Entry {
+            readable,
+            uid,
+            alive: false,
+            ..entry(CODEX, 902.0, SHELL)
+        };
+        assert_eq!(
+            reported(&table([(OTHER, ended)])),
+            Some(vec![seat()]),
+            "facts readable: {readable}, uid {uid:?}"
+        );
+    }
+}
+
+/// With no known parent a process may be a TUI or a helper, so it is reported as unread.
+#[test]
+fn a_thread_reader_never_guesses_a_parent() {
+    let reused = (SHELL + 1, entry("zsh", 950.0, INIT));
+    let orphan = entry(CODEX, 902.0, SHELL + 1);
+    assert_eq!(
+        reported(&table([reused, (OTHER, orphan)])),
+        Some(vec![seat(), (OTHER, None, Some(true))])
+    );
+    let unread = entry(CODEX, 902.0, SHELL + 1);
+    assert_eq!(
+        reported(&table([(OTHER, unread)])),
+        Some(vec![seat(), (OTHER, None, Some(true))])
+    );
+}
+
+#[test]
+fn a_thread_reader_refuses_a_table_whose_pid_was_reused() {
+    let reused = Entry {
+        reused: true,
+        ..entry(CODEX, 902.0, SHELL)
+    };
+    assert_eq!(reported(&table([(OTHER, reused)])), None);
+}
+
+/// G1 of #27262. Both sides are the real uid: this test's own process, given a Codex birth, reads
+/// as the daemon's own user.
+#[test]
+fn the_real_uid_reader_knows_its_own_process() {
+    let own = std::process::id();
+    let table = table([(own, entry(CODEX, 902.0, SHELL))]);
+    let found = thread_processes(
+        vec![own],
+        |pid| birth(&table, pid),
+        |pid| facts(&table, pid),
+        |pid| alive(&table, pid),
+        |pid| directory(&table, pid),
+        |pid| SystemTable.real_uid(pid),
+        SystemTable.own_uid(),
+    );
+    let users = found.map(|found| {
+        found
+            .iter()
+            .map(|process| (process.seat.pid, process.own_user))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(users, Some(vec![(own, Some(true))]));
+}
+
 #[test]
 fn a_thread_reader_reports_the_shared_host() {
     let host = Entry {

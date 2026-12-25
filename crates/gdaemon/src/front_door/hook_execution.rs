@@ -207,6 +207,7 @@ impl HookExecution {
         };
         // Python lets a replayed hook's rules call (recorded difference).
         let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
+        let mut seat = None;
         let Attribution {
             session: platform_session_id,
             proven: proven_session_id,
@@ -216,7 +217,8 @@ impl HookExecution {
                 proven: false,
             }
         } else {
-            *proven = claim(&pool, &rows, &caller, &mut envelope).await?;
+            let lane = self.door().map(|door| door.lanes.session_start());
+            (*proven, seat) = claim(&pool, &rows, lane, &caller, &mut envelope).await?;
             attributed_session(
                 &pool,
                 &rows,
@@ -325,7 +327,7 @@ impl HookExecution {
             codex,
             hub,
             row: codex_row,
-            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref()),
+            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat),
             telemetry: Telemetry::global(),
         });
         let empty = AdapterOutcome {

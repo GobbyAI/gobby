@@ -11,7 +11,7 @@ use gobby_workflows::event::{HookEvent, SessionSource};
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
 
-use super::lookup::BoundSession;
+use super::{cli_claim::create_time_matches, lookup::BoundSession};
 
 #[cfg(test)]
 mod tests;
@@ -34,6 +34,16 @@ const PROCESS_IDENTITY_KEYS: &[&str] = &[
 ];
 
 pub(super) async fn enrich_admitted_context(event: &mut HookEvent, scope: EpochScope) {
+    enrich_seated_context(event, scope, None).await;
+}
+
+/// [`enrich_admitted_context`], keeping a proven seat only while its process has the proven
+/// birth.
+pub(super) async fn enrich_seated_context(
+    event: &mut HookEvent,
+    scope: EpochScope,
+    proven_birth: Option<f64>,
+) {
     let context = event
         .data
         .get("terminal_context")
@@ -54,7 +64,8 @@ pub(super) async fn enrich_admitted_context(event: &mut HookEvent, scope: EpochS
         enriched = runtime
             .spawn_blocking(move || {
                 let cwd = cwd.as_deref();
-                enrich_owned_terminal_context(context, cwd, Some(scope), None, process_facts)
+                let scope = Some(scope);
+                enrich_owned_terminal_context(context, cwd, scope, proven_birth, process_facts)
             })
             .await
             .ok()
@@ -85,12 +96,12 @@ fn enrich_terminal_context(
     enrich_owned_terminal_context(context.cloned(), cwd, scope, None, inspect)
 }
 
-/// `_proven_birth` is the birth of the seat the daemon proved for `parent_pid`, if it proved one.
+/// `proven_birth` is the birth of the seat the daemon proved for `parent_pid`, if it proved one.
 fn enrich_owned_terminal_context(
     context: Option<Map<String, Value>>,
     cwd: Option<&str>,
     scope: Option<EpochScope>,
-    _proven_birth: Option<f64>,
+    proven_birth: Option<f64>,
     mut inspect: impl FnMut(u32) -> Option<ProcessFacts>,
 ) -> Option<Map<String, Value>> {
     let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty());
@@ -110,19 +121,29 @@ fn enrich_owned_terminal_context(
     enriched.remove("parent_create_time");
     enriched.remove("parent_name");
     if !matches!(scope, Some(EpochScope::Remote(_))) {
-        record_local_parent(&mut enriched, &mut inspect);
+        record_local_parent(&mut enriched, proven_birth, &mut inspect);
     }
     Some(enriched)
 }
 
 fn record_local_parent(
     context: &mut Map<String, Value>,
+    proven_birth: Option<f64>,
     inspect: &mut impl FnMut(u32) -> Option<ProcessFacts>,
 ) {
     let Some(pid) = context.get("parent_pid").and_then(positive_pid) else {
         return;
     };
-    let Some(facts) = inspect(pid) else {
+    let facts = inspect(pid);
+    if let Some(proven) = proven_birth
+        && !facts
+            .as_ref()
+            .is_some_and(|facts| create_time_matches(facts.birth.created_at, proven))
+    {
+        clear_process_identity(context);
+        return;
+    }
+    let Some(facts) = facts else {
         context.remove("parent_pid");
         return;
     };
@@ -167,7 +188,8 @@ fn record_local_parent(
     );
 }
 
-fn clear_process_identity(context: &mut Map<String, Value>) {
+/// Removes every fact that names the process or pane a hook came from.
+pub fn clear_process_identity(context: &mut Map<String, Value>) {
     for key in PROCESS_IDENTITY_KEYS {
         context.remove(*key);
     }
