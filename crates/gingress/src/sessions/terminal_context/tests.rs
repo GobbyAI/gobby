@@ -205,3 +205,38 @@ fn a_codex_shared_host_parent_clears_the_whole_process_identity() {
     );
     assert_eq!(reads, vec![51]);
 }
+
+/// A `codex` whose arguments read empty may be a shared host, so its identity goes too. With
+/// readable arguments it stays the session's own CLI.
+#[test]
+fn a_codex_parent_without_arguments_clears_the_whole_process_identity() {
+    let recorded = |argv: &[&str]| {
+        let context: Map<String, Value> = PROCESS_IDENTITY_KEYS
+            .iter()
+            .map(|key| ((*key).to_owned(), json!(51)))
+            .chain([("terminal_label".to_owned(), json!("kept"))])
+            .collect();
+        enrich_terminal_context(Some(&context), None, Some(EpochScope::Local), |_| {
+            Some(ProcessFacts {
+                birth: ProcessBirthIdentity {
+                    name: "codex".into(),
+                    created_at: 42.5,
+                },
+                argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+                ..fixture_facts()
+            })
+        })
+        .expect("a terminal context")
+    };
+    let own = recorded(&["codex", "resume"]);
+    assert_eq!(
+        [&own["parent_pid"], &own["parent_name"]],
+        [&json!(51), &json!("codex")],
+        "a session's own CLI"
+    );
+    assert_eq!(
+        Value::Object(recorded(&[])),
+        json!({"terminal_label": "kept"}),
+        "empty arguments"
+    );
+}
