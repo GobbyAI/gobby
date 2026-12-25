@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use gobby_agents::messaging::admission::{MessagingService, SendMessage, Target};
-use gobby_agents::messaging::mailbox::Mailbox;
+use gobby_agents::messaging::mailbox::{Mailbox, NoticeWakeProgress, WakeOutcome};
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::mcp::{LauncherScope, ToolCaller};
 use gobby_core::postgres_pool::Pool;
@@ -133,17 +134,47 @@ impl MailboxNotices {
             metadata: None,
             project_id: None,
         };
+        let mut progress = NoticeWakeProgress::default();
         let send = async {
             match back_fence {
                 Some((generation_started_at, stop)) => {
                     self.messaging
-                        .send_daemon_back(request, generation_started_at, HOLD, &|| stop.is_set())
+                        .send_daemon_back(
+                            request,
+                            generation_started_at,
+                            HOLD,
+                            &|| stop.is_set(),
+                            &mut progress,
+                        )
                         .await
                 }
-                None => self.messaging.send(request).await,
+                None => {
+                    self.messaging
+                        .send_daemon_notice(request, &mut progress)
+                        .await
+                }
             }
         };
-        match timeout_at(deadline, send).await {
+        let result = timeout_at(deadline, send).await;
+        let (wakes, unresolved) = match &result {
+            Ok(Ok(result)) => (result.wakes.as_slice(), "unknown"),
+            Ok(Err(_)) => (&[][..], "failed"),
+            Err(_) => (&[][..], "deadline"),
+        };
+        let wakes: HashMap<_, _> = wakes.iter().map(|wake| (wake.message_id, wake)).collect();
+        for recipient in progress.recipients() {
+            let reason = if recipient.mailbox_consumed {
+                "mailbox_consumed"
+            } else {
+                wakes
+                    .get(&recipient.message_id)
+                    .filter(|wake| wake.session_id == recipient.session_id)
+                    .map_or(unresolved, |wake| notice_wake_reason(wake))
+            };
+            tracing::info!(target: "gobby.lifecycle", ?notice, session_id = %recipient.session_id,
+                message_id = %recipient.message_id, reason, "Daemon notice wake outcome");
+        }
+        match result {
             Ok(Ok(result)) if result.error.is_none() => {}
             Ok(Ok(result)) => {
                 tracing::warn!(target: "gobby.lifecycle", ?notice, error_code = ?result.error_code, "Daemon notice refused");
@@ -155,6 +186,26 @@ impl MailboxNotices {
                 tracing::warn!(target: "gobby.lifecycle", ?notice, "Daemon notice reached its deadline");
             }
         }
+    }
+}
+
+fn notice_wake_reason(wake: &WakeOutcome) -> &str {
+    if wake.delivered {
+        return "delivered";
+    }
+    let code = wake.details["error_code"].as_str();
+    match code {
+        Some("wake_dispatch_failed" | "wake_dispatch_unavailable" | "wake_dispatch_capacity") => {
+            "failed"
+        }
+        Some("wake_completion_unknown" | "wake_completion_pending") => "unknown",
+        _ => wake.details["decline_reason"].as_str().unwrap_or_else(|| {
+            if wake.details["error_message"].is_string() {
+                "failed"
+            } else {
+                code.unwrap_or("unknown")
+            }
+        }),
     }
 }
 

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::future::pending;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
@@ -41,6 +42,7 @@ const DEADLINE: Duration = Duration::from_secs(4);
 
 struct Dispatcher {
     stall: bool,
+    fail: AtomicBool,
     batches: Mutex<Vec<Vec<Uuid>>>,
     answers: Mutex<Vec<WakeOutcome>>,
 }
@@ -55,6 +57,11 @@ impl WakeDispatcher for Dispatcher {
                 .lock()
                 .unwrap()
                 .push(messages.iter().map(|message| message.to_session).collect());
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(DomainError::internal(std::io::Error::other(
+                    "fixture worker job failed",
+                )));
+            }
             let mut outcomes = Vec::new();
             for message in messages.iter().filter(|message| message.to_session != SLOW) {
                 let delivered = message.to_session != DECLINED;
@@ -125,6 +132,7 @@ impl Rig {
         seed_recipients(&pool).await?;
         let dispatcher = Arc::new(Dispatcher {
             stall,
+            fail: AtomicBool::new(false),
             batches: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
         });
@@ -354,6 +362,41 @@ async fn daemon_hold_logs_one_outcome_per_accepted_recipient() -> Result<()> {
 #[tokio::test]
 async fn notice_batch_completed_logs_delivered_and_declined() -> Result<()> {
     assert_logged_outcomes(Notice::Back, false).await
+}
+
+#[tokio::test]
+async fn notice_batch_dispatch_error_logs_one_failure_per_owed_recipient() -> Result<()> {
+    let Some(rig) = Rig::open(false).await? else {
+        return Ok(());
+    };
+    rig.dispatcher.fail.store(true, Ordering::Relaxed);
+    let events = Events::default();
+    rig.send(Notice::Back, Utc::now(), &StopFlag::new())
+        .with_subscriber(tracing_subscriber::registry().with(events.clone()))
+        .await;
+
+    let rows = rig.rows().await?;
+    assert_eq!(rows.keys().copied().collect::<Vec<_>>(), ACCEPTED);
+    assert_eq!(rig.dispatcher.batches.lock().unwrap().len(), 1);
+    let records = events.0.lock().unwrap();
+    let outcomes: Vec<_> = records
+        .iter()
+        .filter(|Fields(fields)| fields.contains_key("message_id"))
+        .collect();
+    assert_eq!(outcomes.len(), rows.len(), "records seen: {records:?}");
+    for (session_id, (message_id, _)) in rows {
+        let message_id = message_id.to_string();
+        let matching: Vec<_> = outcomes
+            .iter()
+            .filter(|Fields(fields)| fields["message_id"] == message_id)
+            .collect();
+        assert_eq!(matching.len(), 1, "{message_id}: {records:?}");
+        let Fields(fields) = matching[0];
+        assert_eq!(fields["notice"], "Back");
+        assert_eq!(fields["session_id"], session_id.to_string());
+        assert_eq!(fields["reason"], "failed");
+    }
+    Ok(())
 }
 
 #[tokio::test]
