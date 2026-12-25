@@ -13,10 +13,12 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg_pool import PoolClosed
 
 from gobby.config.postgres_pool import DEFAULT_POSTGRES_POOL_CONFIG
 from gobby.projects.write_fence import ProjectWriteFence, ProjectWriteRejected
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.hub.write_fence import StaleDeploymentAuthority, WriteFence
 from tests.fixtures.build_timeout import outside_test_timeout
 from tests.fixtures.gdaemon_binary import CARGO_BUILD_TIMEOUT_SECONDS
 from tests.fixtures.postgres import isolated_test_database
@@ -31,10 +33,12 @@ def fence_database(postgres_database_url: str) -> Iterator[tuple[PostgresHubData
     project_id = str(uuid4())
     with isolated_test_database(postgres_database_url) as url:
         with psycopg.connect(url, autocommit=True) as connection:
-            connection.execute("CREATE TABLE projects (id uuid PRIMARY KEY, deleted_at timestamptz)")
+            connection.execute(
+                "CREATE TABLE projects (id uuid PRIMARY KEY, deleted_at timestamptz)"
+            )
             connection.execute("GRANT SELECT ON projects TO gobby_daemon_runtime")
             connection.execute("INSERT INTO projects (id) VALUES (%s)", (project_id,))
-        database = PostgresHubDatabase(url)
+        database = PostgresHubDatabase(url, runtime_role="gobby_daemon_runtime")
         database.open()
         try:
             yield database, url, project_id
@@ -149,3 +153,156 @@ async def test_small_pool_progress_is_bounded(
     assert (row, available) == ({"ready": 1}, 1), (
         "nested writers must hold exactly one slot and leave one ordinary query slot available"
     )
+
+
+async def test_cancelled_purge_releases_global_gate_while_project_writer_is_live(
+    fence_database: tuple[PostgresHubDatabase, str, str],
+) -> None:
+    database, url, project_id = fence_database
+    fence = ProjectWriteFence(lambda _: SimpleNamespace(deleted_at=None), database=database)
+    project_key = f"gobby:project-write-fence:v1:project:{project_id}"
+    global_key = "gobby:project-write-fence:v1:global"
+    async with await psycopg.AsyncConnection.connect(url, autocommit=True) as holder:
+        await holder.execute(
+            "SELECT pg_advisory_lock_shared(hashtextextended(%s, 0))", (project_key,)
+        )
+
+        async def purge() -> None:
+            # Keep the statement deadline beyond the cancellation recovery probe.
+            async with fence.exclusive(project_id, timeout=PROBE_TIMEOUT * 2):
+                pytest.fail("purge entered while the other project writer was active")
+
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(purge())
+            async with asyncio.timeout(PROBE_TIMEOUT):
+                while True:
+                    cursor = await holder.execute(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                        "WHERE locktype = 'advisory' AND NOT granted "
+                        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))"
+                    )
+                    if await cursor.fetchone() == (True,):
+                        break
+            cursor = await holder.execute(
+                "SELECT pg_try_advisory_lock_shared(hashtextextended(%s, 0))", (global_key,)
+            )
+            assert await cursor.fetchone() == (False,), "purge must take the global gate first"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=PROBE_TIMEOUT)
+
+        async with asyncio.timeout(PROBE_TIMEOUT):
+            while True:
+                cursor = await holder.execute(
+                    "SELECT pg_try_advisory_lock_shared(hashtextextended(%s, 0))", (global_key,)
+                )
+                if await cursor.fetchone() == (True,):
+                    break
+        await holder.execute(
+            "SELECT pg_advisory_unlock_shared(hashtextextended(%s, 0))", (global_key,)
+        )
+        async with fence.global_writer():
+            assert await asyncio.to_thread(database.fetchone, "SELECT 1 AS ready") == {"ready": 1}
+
+
+async def _wait_for_fence_queue(database: PostgresHubDatabase) -> None:
+    async with asyncio.timeout(PROBE_TIMEOUT):
+        while not database._fence_waiters:
+            await asyncio.sleep(0)
+
+
+async def test_resize_keeps_an_ordinary_slot_while_fence_admissions_queue(
+    fence_database: tuple[PostgresHubDatabase, str, str],
+) -> None:
+    database, _, project_id = fence_database
+    fence = ProjectWriteFence(lambda _: SimpleNamespace(deleted_at=None), database=database)
+
+    async def admit_writer() -> None:
+        async with fence.writer(project_id):
+            assert await asyncio.to_thread(database.fetchone, "SELECT 1 AS ready") == {"ready": 1}
+
+    async with asyncio.timeout(PROBE_TIMEOUT), asyncio.TaskGroup() as tasks:
+        async with fence.writer(project_id):
+            queued = tasks.create_task(admit_writer())
+            await _wait_for_fence_queue(database)
+            resize = tasks.create_task(asyncio.to_thread(database.resize_pool, 3))
+            while not database._fence_resizes:
+                await asyncio.sleep(0)
+            assert await asyncio.to_thread(database.fetchone, "SELECT 1 AS ready") == {"ready": 1}
+            assert not queued.done()
+            assert not resize.done()
+        await resize
+        await queued
+    assert database.pool_stats()["pool_max"] == 3
+    async with fence.exclusive(project_id, timeout=PROBE_TIMEOUT):
+        assert await asyncio.to_thread(database.fetchone, "SELECT 1 AS ready") == {"ready": 1}
+
+
+async def test_close_wakes_queued_writer_and_discards_the_held_session(
+    fence_database: tuple[PostgresHubDatabase, str, str],
+) -> None:
+    database, url, project_id = fence_database
+    fence = ProjectWriteFence(lambda _: SimpleNamespace(deleted_at=None), database=database)
+
+    async def admit_writer() -> None:
+        with pytest.raises(PoolClosed):
+            async with fence.writer(project_id):
+                pytest.fail("a queued writer was admitted after pool close")
+
+    async with asyncio.timeout(PROBE_TIMEOUT), asyncio.TaskGroup() as tasks:
+        async with fence.writer(project_id):
+            queued = tasks.create_task(admit_writer())
+            await _wait_for_fence_queue(database)
+            await asyncio.to_thread(database.close)
+            await queued
+    replacement = PostgresHubDatabase(url, runtime_role="gobby_daemon_runtime")
+    try:
+        next_fence = ProjectWriteFence(lambda _: None, database=replacement)
+        async with next_fence.exclusive(project_id, timeout=PROBE_TIMEOUT):
+            assert await asyncio.to_thread(replacement.fetchone, "SELECT 1 AS ready") == {
+                "ready": 1
+            }
+    finally:
+        await asyncio.to_thread(replacement.close)
+
+
+async def test_predecessor_cannot_reenter_a_held_writer_lease(
+    fence_database: tuple[PostgresHubDatabase, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database, url, project_id = fence_database
+    token = uuid4().hex
+    async with await psycopg.AsyncConnection.connect(url, autocommit=True) as control:
+        await control.execute(
+            "CREATE TABLE deployment_runtime (deployment_token text PRIMARY KEY, fencing_epoch bigint)"
+        )
+        await control.execute("GRANT SELECT ON deployment_runtime TO gobby_daemon_runtime")
+        await control.execute("INSERT INTO deployment_runtime VALUES (%s, 1)", (token,))
+        monkeypatch.setattr(database, "_write_fence", WriteFence(epoch=1, deployment_token=token))
+        fence = ProjectWriteFence(lambda _: None, database=database)
+        replacement = PostgresHubDatabase(url, runtime_role="gobby_daemon_runtime")
+        monkeypatch.setattr(
+            replacement, "_write_fence", WriteFence(epoch=2, deployment_token=token)
+        )
+        try:
+            async with fence.writer(project_id):
+                await control.execute(
+                    "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = %s",
+                    (token,),
+                )
+                with pytest.raises(StaleDeploymentAuthority):
+                    async with fence.writer(project_id):
+                        pytest.fail("the predecessor reentered a held writer lease")
+                assert await asyncio.to_thread(replacement.fetchone, "SELECT 1 AS ready") == {
+                    "ready": 1
+                }
+            with pytest.raises(StaleDeploymentAuthority):
+                async with fence.exclusive(project_id, timeout=PROBE_TIMEOUT):
+                    pytest.fail("the predecessor acquired a fresh exclusive writer lease")
+            next_fence = ProjectWriteFence(lambda _: None, database=replacement)
+            async with next_fence.exclusive(project_id, timeout=PROBE_TIMEOUT):
+                assert await asyncio.to_thread(replacement.fetchone, "SELECT 1 AS ready") == {
+                    "ready": 1
+                }
+        finally:
+            await asyncio.to_thread(replacement.close)
