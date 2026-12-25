@@ -1011,6 +1011,72 @@ async fn proxy_hook_door_builds_no_drain() {
     door.shutdown(AUDIT_DRAIN_BOUND).await;
 }
 
+/// The hook lanes and the attention routes read and write one store, and the routes answer
+/// through the wake host.
+#[tokio::test]
+async fn the_hook_door_shares_its_attention_store_with_the_routes() -> Result<()> {
+    use crate::front_door::hook_execution::lanes::fixture_handles;
+    use crate::lifecycle::worker_handshake::RunnerMode;
+    use crate::serve::admin_ports::tests::built;
+
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("machine_id"),
+        Uuid::from_u128(1).to_string(),
+    )?;
+    let pool = test_inputs(home.path()).pool;
+    let publisher = FamilyContext::unconfigured().publisher();
+    let parts = |extensions| {
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        ContextParts {
+            publisher: Arc::clone(&publisher),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(Arc::clone(&pool)),
+            config,
+            home: home.path().to_owned(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        }
+    };
+    let lanes = fixture_handles(Arc::clone(&pool), Arc::clone(&publisher));
+    let mut published = Extensions::default();
+    published.insert_shared(lanes.worker_ops);
+    published.insert_shared(lanes.activity);
+    published.insert_shared(lanes.transcripts);
+    published.insert_shared(lanes.tools);
+    published.insert_shared(lanes.status);
+    published.insert(lanes.broker);
+    published.insert(built(RunnerMode::Rust, home.path()).context("the admin ports")?);
+    published.insert(RwLock::new(None::<Arc<Route>>));
+    let ctx = FamilyContext::new(parts(published));
+    let mut served = parts(Extensions::default());
+    install(&ctx, &mut served).await;
+
+    let lanes = served
+        .extensions
+        .get::<LaneHandles>()
+        .context("the hook lanes are bound")?;
+    let store = served
+        .extensions
+        .get::<AttentionStore>()
+        .context("the attention routes have a store")?;
+    assert!(Arc::ptr_eq(&lanes.attention, &store));
+    let wake = served
+        .extensions
+        .get::<NativeAttentionHost>()
+        .context("the wake host is bound")?;
+    let host = served
+        .extensions
+        .get::<gobby_agents::host::SharedAttentionHost>()
+        .context("the attention routes have a host")?;
+    assert!(std::ptr::addr_eq(Arc::as_ptr(&host.0), Arc::as_ptr(&wake)));
+    Ok(())
+}
+
 /// A stopped runtime drops the spawned shutdown unrun, with the door still inside it. Without
 /// the guard each drop would spawn the next until the stack ran out.
 #[test]
