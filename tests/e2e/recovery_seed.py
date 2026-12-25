@@ -429,6 +429,8 @@ def _run_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
         metadata = row["resume_metadata_json"] or {}
         if isinstance(metadata, str):
             metadata = json.loads(metadata)
+        # A fixture may leave an array here, which holds no fence.
+        fenced = isinstance(metadata, dict) and metadata.get("reconciliation_pending") is True
         rows.append(
             {
                 "label": run["label"],
@@ -438,7 +440,7 @@ def _run_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
                 "error": row["error"],
                 "pending_terminal_action": row["pending_terminal_action"],
                 "has_terminal": row["terminal_id"] is not None,
-                "reconciliation_pending": metadata.get("reconciliation_pending") is True,
+                "reconciliation_pending": fenced,
             }
         )
     return rows
