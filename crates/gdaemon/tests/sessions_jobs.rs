@@ -646,6 +646,36 @@ async fn a_session_no_longer_due_after_the_selection_is_left_alone() {
 }
 
 #[tokio::test]
+async fn stale_sessions_that_share_a_running_process_all_expire() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("machine_id"), MACHINE.to_string()).unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+    let pid = std::process::id();
+    let started = process_birth_identity(pid)
+        .expect("this process's birth")
+        .created_at;
+    for name in ["one", "two", "three"] {
+        let row = json!({"name": name, "status": "paused", "message_count": 1,
+                         "last_activity_minutes_ago": 3000});
+        let running = json!({"parent_pid": pid, "parent_create_time": started});
+        seed_session(&client, &row, Some(running)).await;
+    }
+
+    let outcome = run(&pick(&steps, ExpiryStep::StaleSessions)).await;
+
+    // Expiring the others must not make the last one look like the process's only session.
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_eq!((expired(&client).await, sent.lock().unwrap().len()), (3, 3));
+}
+
+#[tokio::test]
 async fn one_session_that_cannot_expire_does_not_hold_back_the_others() {
     let Some(database) = fixture_database::ready_database() else {
         return;

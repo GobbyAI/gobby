@@ -582,10 +582,20 @@ async fn a_parent_no_longer_finished_after_the_read_is_left_alone() -> Result<()
                AND s.external_id = 'cron-' || r.cron_job_id || '-' || r.id || '-parent'"
         )
     };
+    const LIVE_PIPELINE: &str = "has a live pipeline";
     let mut wrong = Vec::new();
     for (name, change, kept) in [
         ("runs again", on_run("status = 'running'"), "active"),
         ("has a live child", on_run("agent_run_id = a.id"), "active"),
+        (
+            LIVE_PIPELINE,
+            "UPDATE pipeline_executions p SET status = 'running'
+             FROM cron_runs r JOIN sessions s
+                 ON s.external_id = 'cron-' || r.cron_job_id || '-' || r.id || '-parent'
+             WHERE p.id = r.pipeline_execution_id AND s.status = 'active'"
+                .to_owned(),
+            "active",
+        ),
         (
             "holds a spawn identity",
             on_run("status = 'failed', error = 'cron_spawn_identity_held:synthetic'"),
@@ -600,7 +610,7 @@ async fn a_parent_no_longer_finished_after_the_read_is_left_alone() -> Result<()
     ] {
         db.batch_execute(
             "DROP TRIGGER IF EXISTS on_close ON sessions;
-             DELETE FROM cron_runs; DELETE FROM agent_runs;
+             DELETE FROM cron_runs; DELETE FROM agent_runs; DELETE FROM pipeline_executions;
              DELETE FROM sessions WHERE source = 'cron'",
         )
         .await?;
@@ -614,6 +624,20 @@ async fn a_parent_no_longer_finished_after_the_read_is_left_alone() -> Result<()
                 &[&Uuid::new_v4(), &local, &session],
             )
             .await?;
+            if name == LIVE_PIPELINE {
+                let execution = Uuid::new_v4();
+                db.execute(
+                    "INSERT INTO pipeline_executions (id, project_id, pipeline_name, status)
+                     VALUES ($1, $2, 'synthetic-flow', 'completed')",
+                    &[&execution, &fixture.project],
+                )
+                .await?;
+                db.execute(
+                    "UPDATE cron_runs SET pipeline_execution_id = $2 WHERE id = $1",
+                    &[&run, &execution],
+                )
+                .await?;
+            }
         }
         db.batch_execute(&format!(
             "UPDATE cron_runs SET status = 'completed';
@@ -644,6 +668,70 @@ async fn a_parent_no_longer_finished_after_the_read_is_left_alone() -> Result<()
         wrong.is_empty(),
         "closed though no longer finished: {wrong:#?}"
     );
+    scheduler.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_parent_is_closed_after_the_stop_signal() -> Result<()> {
+    let Some(fixture) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let [local, _] = machines(&fixture.client).await?;
+    let owner = Uuid::new_v4();
+    let now = fixed_now();
+    let mut db = fixture.connect().await?;
+    let mut scheduler = Scheduler::new(local, owner);
+    scheduler.reconcile(&mut db, now).await?;
+    for name in ["one", "two", "three"] {
+        let job = job(&fixture, name).await?;
+        let run = active(&db, job, local, owner).await?;
+        parent(&fixture, job, run, local, name).await?;
+    }
+    db.batch_execute(
+        "UPDATE cron_runs SET status = 'completed';
+         UPDATE cron_jobs SET enabled = FALSE, next_run_at = NULL",
+    )
+    .await?;
+
+    // Every parent is held, so the tick is closing its first one when the stop arrives.
+    let rival = fixture.connect().await?;
+    rival
+        .batch_execute("BEGIN; SELECT 1 FROM sessions FOR UPDATE")
+        .await?;
+    let stop = scheduler.stop_signal();
+    let config = SchedulerConfig::default();
+    let stopped = async {
+        for _ in 0..2000 {
+            let held: bool = fixture
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock')",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if held {
+                stop.request();
+                rival.batch_execute("ROLLBACK").await?;
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        anyhow::bail!("the tick never waited for a parent")
+    };
+    let (tick, stopped) = tokio::join!(scheduler.tick(&mut db, &config, now), stopped);
+    stopped?;
+    tick?;
+    let closed: i64 = db
+        .query_one(
+            "SELECT count(*) FROM sessions WHERE source = 'cron' AND status = 'deleted'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(closed, 1, "only the parent it was closing");
     scheduler.stop().await;
     Ok(())
 }
