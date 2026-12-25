@@ -24,7 +24,7 @@ from gobby.storage.agents import LocalAgentRunManager
 
 pytestmark = pytest.mark.unit
 
-#: ``grok --single`` and ``droid exec`` exit when the turn yields.
+#: ``agy --print``, ``grok --single`` and ``droid exec`` exit when the turn yields.
 HEADLESS_PROVIDERS = ("agy", "grok", "droid")
 #: These keep reading their terminal across a yielded turn, so a wake reaches them.
 TERMINAL_PROVIDERS = ("claude", "codex")

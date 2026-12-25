@@ -1364,21 +1364,22 @@ async def test_resume_vllm_endpoint_reports_unresolved_secret(
 
 @pytest.mark.parametrize(
     ("execution_mode", "cli_mode", "prompt_flag"),
-    [("interactive", "terminal", "--prompt-interactive"), ("one_shot", "agent", "--print")],
+    [
+        ("interactive", "terminal", "--prompt-interactive"),
+        ("one_shot", "agent", "--print"),
+        (None, "agent", "--print"),
+    ],
 )
 @pytest.mark.asyncio
 async def test_agy_resume_uses_conversation_and_preserves_terminal_lifetime(
-    monkeypatch: pytest.MonkeyPatch, execution_mode: str, cli_mode: str, prompt_flag: str
+    monkeypatch: pytest.MonkeyPatch, execution_mode: str | None, cli_mode: str, prompt_flag: str
 ) -> None:
     from gobby.agents.provider_capabilities import agent_run_is_headless
 
     metadata = _resume_metadata()
-    metadata.update(
-        provider="agy",
-        auto_approve=True,
-        execution_mode=execution_mode,
-        provider_cli_mode=cli_mode,
-    )
+    metadata.update(provider="agy", auto_approve=True)
+    if execution_mode is not None:
+        metadata.update(execution_mode=execution_mode, provider_cli_mode=cli_mode)
     runner = _runner()
     spawner = MagicMock()
     spawner.spawn.return_value = _spawn_result()
@@ -1421,7 +1422,7 @@ async def test_agy_resume_uses_conversation_and_preserves_terminal_lifetime(
     assert successor["provider_cli_mode"] == cli_mode
     assert agent_run_is_headless(
         SimpleNamespace(provider="agy", resume_metadata_json=successor)
-    ) == (execution_mode == "one_shot")
+    ) == (execution_mode != "interactive")
     assert result.error != "resume_unsupported_provider:agy"
 
 

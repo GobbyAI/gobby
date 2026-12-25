@@ -39,11 +39,16 @@ from tests.fixtures.workspace_seat import WorkspaceSeat
 
 @pytest.mark.parametrize(
     ("execution_mode", "prompt_flag"),
-    [("interactive", "--prompt-interactive"), ("one_shot", "--print"), ("unknown", "--print")],
+    [
+        ("interactive", "--prompt-interactive"),
+        ("one_shot", "--print"),
+        ("unknown", "--print"),
+        (None, "--print"),
+    ],
 )
 @pytest.mark.asyncio
 async def test_agy_spawn_uses_requested_terminal_lifetime(
-    monkeypatch: pytest.MonkeyPatch, execution_mode: str, prompt_flag: str
+    monkeypatch: pytest.MonkeyPatch, execution_mode: str | None, prompt_flag: str
 ) -> None:
     from gobby.agents.provider_capabilities import agent_run_is_headless
 
@@ -55,7 +60,7 @@ async def test_agy_spawn_uses_requested_terminal_lifetime(
         model="gemini-2.5-flash",
         effective_reasoning_effort="high",
         session_manager=MagicMock(),
-        resume_metadata_json={"execution_mode": execution_mode},
+        resume_metadata_json={"execution_mode": execution_mode} if execution_mode else {},
     )
     monkeypatch.setattr(
         "gobby.agents.spawn_executor_providers._prepare_managed_code_index",
