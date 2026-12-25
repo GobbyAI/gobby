@@ -76,10 +76,14 @@ pub fn contract(registry: &Registry) -> String {
                 "machineExport",
                 "namespace",
                 "secrecy",
-                "type",
                 "visibility",
             ],
         );
+        // Python projects the candidate-list type alias as a string union.
+        let contract_type = entry
+            .get("contractType")
+            .unwrap_or_else(|| entry.at("type"));
+        row.push(("type".into(), contract_type.clone()));
         row.push((
             (if pattern { "pattern" } else { "key" }).into(),
             entry.at("key").clone(),

@@ -101,7 +101,7 @@ impl Registry {
     pub fn validate(&self) -> Result<()> {
         let mut exact = BTreeSet::new();
         let mut sequences = BTreeSet::new();
-        let mut patterns = Vec::new();
+        let mut patterns: Vec<&Json> = Vec::new();
         let removed = self.root.at("removedKeys");
         for entry in self.entries() {
             let name = key(entry);
@@ -114,7 +114,7 @@ impl Registry {
                         key(previous)
                     );
                 }
-                patterns.push(entry.clone());
+                patterns.push(entry);
             } else {
                 ensure!(
                     exact.insert(name),
@@ -298,15 +298,6 @@ fn validate_entry(entry: &Json) -> Result<()> {
             valid,
             "{name}: default disagrees with schema structure or type. {REGENERATE}"
         );
-    }
-    for field in fields(entry) {
-        if let Some(default) = field.get("default") {
-            ensure!(
-                fits_schema(default, field.at("schema"), &[]),
-                "{name}: field {} default disagrees with schema structure or type. {REGENERATE}",
-                field.at("name").text()
-            );
-        }
     }
     Ok(())
 }

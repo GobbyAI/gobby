@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -13,7 +14,13 @@ use source::{JsonExt, REGENERATE, Registry, key};
 
 fn check_artifact(path: &Path, generated: &str) -> Result<()> {
     if std::env::var("UPDATE_GCORE_CONFIG_REGISTRY").as_deref() == Ok("1") {
-        return fs::write(path, generated).with_context(|| format!("write {}", path.display()));
+        let directory = path.parent().context("artifact directory")?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        temporary.write_all(generated.as_bytes())?;
+        temporary
+            .persist(path)
+            .with_context(|| format!("write {}", path.display()))?;
+        return Ok(());
     }
     let current =
         fs::read(path).with_context(|| format!("read {}. {REGENERATE}", path.display()))?;
