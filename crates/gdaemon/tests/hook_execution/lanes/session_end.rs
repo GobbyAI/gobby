@@ -427,6 +427,110 @@ fn native_session_end_does_not_mutate_a_foreign_session() -> Result<()> {
 }
 
 #[test]
+fn native_session_end_from_hub_preserves_node_session_effects() -> Result<()> {
+    assert_foreign_end_preserves_effects(EpochScope::Local, HUB, super::super::NODE, true)
+}
+
+#[test]
+fn native_session_end_from_node_preserves_hub_session_effects() -> Result<()> {
+    assert_foreign_end_preserves_effects(super::super::node()?, super::super::NODE, HUB, true)
+}
+
+#[test]
+fn native_session_end_from_node_preserves_hub_session_by_external_id() -> Result<()> {
+    assert_foreign_end_preserves_effects(super::super::node()?, super::super::NODE, HUB, false)
+}
+
+fn assert_foreign_end_preserves_effects(
+    scope: EpochScope,
+    origin: &str,
+    owner: &str,
+    with_header: bool,
+) -> Result<()> {
+    let hub = summary_hub()?;
+    hub.session(
+        SUCCESSOR,
+        "foreign-end-run-parent",
+        owner,
+        "claude",
+        PROJECT,
+    )?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    db.batch_execute(&format!(
+        "UPDATE sessions SET machine_id = '{owner}' WHERE id = '{SESSION}';
+         INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                                 prompt, status)
+         VALUES ('{RUN}', '{owner}', '{SUCCESSOR}', '{SESSION}', 'claude', 'Synthetic run', 'running');
+         UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SESSION}';
+         INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                project_id, session_id, locator, locator_key, host_epoch)
+         VALUES ('{TERMINAL}', 'native', 'gobby', 'live', 'session-end-seat', '{owner}',
+                 '{PROJECT}', '{SESSION}', '{{\"host_terminal_id\":\"end-seat\"}}',
+                 'end-seat', 'end-epoch');
+         INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json)
+         VALUES (gen_random_uuid(), '{SESSION}', 'end-fixture', '{{}}');
+         INSERT INTO tasks (id, project_id, title, seq_num, labels, validation_criteria)
+         VALUES ('{TASK}', '{PROJECT}', 'Synthetic planning', 7,
+                 '[\"interactive:planning-in-progress:{SESSION}\",\"retained\"]', 'fixture');"
+    ))?;
+    let mut snapshot = || -> Result<Vec<String>> {
+        let row = db.query_one(
+            "SELECT to_jsonb(s)::text, to_jsonb(t)::text, to_jsonb(r)::text,
+                    to_jsonb(i)::text, a.labels::text
+             FROM sessions s, terminals t, agent_runs r, agent_step_instances i, tasks a
+             WHERE s.id::text = $1 AND t.id::text = $2 AND r.id::text = $3
+               AND i.session_id = s.id AND a.id::text = $4",
+            &[&SESSION, &TERMINAL, &RUN, &TASK],
+        )?;
+        Ok((0..5).map(|index| row.get(index)).collect())
+    };
+    let before = snapshot()?;
+    let pass = Recorder::new(allow);
+    let model = Arc::new(FailedSummary::default());
+    let door = binding_with_summary_model(
+        &hub,
+        Parts::with(&pass),
+        Some(SummaryModelPort(model.clone())),
+    );
+    let delivery = Delivery::claude(
+        "session-end",
+        scope,
+        json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": origin,
+            "hook_event_name": "SessionEnd",
+            "reason": "exit",
+        }),
+    );
+    let delivery = if with_header {
+        delivery.header(SESSION)
+    } else {
+        delivery
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let outcome = runtime.block_on(door.execute(delivery.admitted()));
+    match (scope, with_header) {
+        (EpochScope::Local, _) => assert_eq!(
+            outcome
+                .map_err(|error| anyhow!("foreign end was not acknowledged: {error:?}"))?
+                .response,
+            super::super::claude_render_for("session-end", Default::default())
+        ),
+        (EpochScope::Remote(_), true) => {
+            assert_eq!(outcome.err(), super::super::unverified::<()>().err());
+        }
+        (EpochScope::Remote(_), false) => {}
+    }
+    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+    assert_eq!(snapshot()?, before);
+    assert_eq!(model.0.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
 fn native_session_end_preserves_an_awaiting_handoff_predecessor() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
@@ -480,6 +584,40 @@ fn native_session_end_leaves_the_successors_terminal_and_run_alone() -> Result<(
     assert!(pass.seen().is_some());
     assert_eq!(snapshot()?, before);
     assert!(registration.0.state(successor).is_some());
+    Ok(())
+}
+
+#[test]
+fn native_session_end_leaves_the_successors_session_alone() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(SUCCESSOR, "end-seat-successor", HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    db.batch_execute(&format!(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                                 prompt, status)
+         VALUES ('{RUN}', '{HUB}', '{SESSION}', '{SUCCESSOR}', 'claude', 'Synthetic run', 'running');
+         UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SUCCESSOR}';
+         INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                project_id, session_id, locator, locator_key, host_epoch)
+         VALUES ('{TERMINAL}', 'native', 'gobby', 'live', 'session-end-seat', '{HUB}',
+                 '{PROJECT}', '{SUCCESSOR}', '{{\"host_terminal_id\":\"end-seat\"}}',
+                 'end-seat', 'end-epoch');"
+    ))?;
+    let mut snapshot = || -> Result<String> {
+        Ok(db
+            .query_one(
+                "SELECT to_jsonb(s)::text FROM sessions s WHERE id::text = $1",
+                &[&SUCCESSOR],
+            )?
+            .get(0))
+    };
+    let before = snapshot()?;
+    let pass = Recorder::new(allow);
+    run(&binding(&hub, Parts::with(&pass)), &end(&hub, "exit"))?
+        .map_err(|error| anyhow!("old end refused: {error:?}"))?;
+    assert!(pass.seen().is_some());
+    assert_eq!(snapshot()?, before);
     Ok(())
 }
 
