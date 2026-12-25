@@ -1,5 +1,39 @@
 use super::*;
 
+/// R7 of plan 27203 (PASS at RED, guard). A Codex seat Gobby launches, fresh or resumed, runs its
+/// own app-server, so its hooks never come from a shared host. #27206 changes this on purpose.
+#[test]
+fn a_codex_seat_never_joins_a_shared_host() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/node_launch/corpus.json"
+    ))?;
+    let cases = corpus["cases"].as_array().context("the launch corpus")?;
+    let sandbox = SandboxLaunch {
+        node: "/fixture/node".into(),
+        runner: "/fixture/runner".into(),
+        settings: "/fixture/settings".into(),
+        policy_hash: String::new(),
+        violations: "/fixture/violations".into(),
+        provider_executable: "/fixture/codex".into(),
+        provider_args: vec![],
+        env: BTreeMap::new(),
+        read_paths: vec![],
+        write_paths: vec![],
+        deny_paths: vec![],
+    };
+    for (name, resumed) in [("codex-fresh", false), ("codex-resume", true)] {
+        let case = cases.iter().find(|case| case["name"] == name);
+        let payload = &case.context("a Codex launch case")?["inputs"]["payload"];
+        let payload: SpawnPayload = serde_json::from_value(payload.clone())?;
+        let (cwd, home) = (Path::new("/fixture/seat"), Path::new("/fixture/home"));
+        let argv = codex_argv(&payload, cwd, home, &sandbox, &BTreeMap::new());
+        assert_eq!(argv[1] == "resume", resumed, "{name}");
+        let flags = argv.iter().filter(|flag| *flag == "--no-daemon").count();
+        assert_eq!(flags, 1, "{name}");
+    }
+    Ok(())
+}
+
 #[test]
 fn quoted_escapes_non_ascii_and_del_like_json_dumps() {
     // json.dumps("é/\x7f"). Code point 92 is the backslash that begins each escape.

@@ -3,24 +3,163 @@
 //! decides and settles the fixture's run through `complete_dead_run`, with a delivery and a
 //! release owner that only record what reaches them.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
 use gobby_agents::runs::RunStatus;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_agents::termination::{EndedRunOutcome, RunAttempt};
+use gobby_core::family::{ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::adapter_execution::{AdapterExecution, AdmittedDelivery};
+use gobby_ingress::envelope::Envelope;
+use gobby_workflows::engine::driver::{
+    AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
+};
+use gobby_workflows::engine::pass::Outcome;
 use uuid::Uuid;
 
 use super::*;
-use crate::front_door::hook_execution::lanes::complete_dead_run;
+use crate::front_door::hook_execution::lanes::{LaneHandles, LaneOverrides, complete_dead_run};
+use crate::front_door::hook_execution::{HookExecution, RulePass, receipt_store};
+use crate::front_door::hook_runtime::policy::UnboundActivation;
 use crate::hook_session_end::{RowEndedRun, SessionEndRelease, SessionEndReleases};
 
 /// A run of the fixture's machine that the moved session is bound to instead.
 const ANOTHER_RUN: &str = "5e5d0000-0000-4000-8000-0000000000a9";
 
+struct AllowEnd;
+
+impl RuleDriver for AllowEnd {
+    fn evaluate<'a>(
+        &'a self,
+        _: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async {
+            Ok(DriverOutcome {
+                response: Default::default(),
+                eager_changes: Default::default(),
+                staged_effects: Default::default(),
+                outcome: Outcome::ZeroMatch,
+                audit_records: Vec::new(),
+                observed_claim_task_id: None,
+            })
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        OutcomeSnapshot::new()
+    }
+}
+
+struct NoAdmission;
+
+impl AdmissionRelease for NoAdmission {
+    fn release(&mut self) {}
+}
+
+/// The project folder the managed run's hooks name, once [`hook_door`] has made it.
+pub(super) fn project_dir(fixture: &Fixture) -> PathBuf {
+    fixture.homes.home.join("race-project")
+}
+
+/// The door over `handles` and the lanes' `overrides`, handing completions to `deliveries`.
+pub(super) fn hook_door(
+    fixture: &Fixture,
+    handles: LaneHandles,
+    overrides: Option<Arc<dyn LaneOverrides>>,
+    deliveries: &Arc<Deliveries>,
+) -> anyhow::Result<HookExecution> {
+    let project = project_dir(fixture);
+    std::fs::create_dir_all(project.join(".gobby"))?;
+    std::fs::write(
+        project.join(".gobby/project.json"),
+        json!({"id": PROJECT}).to_string(),
+    )?;
+    let (config_publisher, config) = config_channel(handles.config.borrow().clone());
+    let publisher = Arc::clone(&handles.publisher);
+    let mut extensions = Extensions::new();
+    extensions.insert(RulePass {
+        driver: Arc::new(AllowEnd),
+        tools: handles.tools.clone(),
+        activation: Arc::new(UnboundActivation),
+    });
+    extensions.insert::<Arc<dyn CompletionDelivery>>(deliveries.clone());
+    extensions.insert(receipt_store(Arc::clone(&fixture.pool)));
+    if overrides.is_some() {
+        extensions.insert(Lanes::build(handles.clone(), overrides));
+    }
+    extensions.insert(handles);
+    Ok(HookExecution::new(FamilyContext::new(ContextParts {
+        publisher,
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&fixture.pool)),
+        config,
+        home: fixture.homes.home.clone(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    })))
+}
+
+/// The door over `handles` and the graceful end of the fixture's managed run. `processor` stands
+/// in for the lane's own, which has no worker here.
+pub(super) fn hook_delivery(
+    fixture: &Fixture,
+    handles: LaneHandles,
+    processor: Option<Arc<Processor>>,
+    deliveries: &Arc<Deliveries>,
+) -> anyhow::Result<(HookExecution, AdmittedDelivery)> {
+    let overrides = processor.map(|own| Arc::new(ProcessorOverride(own)) as Arc<dyn LaneOverrides>);
+    let door = hook_door(fixture, handles, overrides, deliveries)?;
+    let delivery = AdmittedDelivery {
+        envelope: Envelope {
+            hook_type: "session-end".into(),
+            source: "claude".into(),
+            input_data: json!({
+                "session_id": "end-lane-live",
+                "cwd": project_dir(fixture),
+                "machine_id": HUB,
+                "hook_event_name": "SessionEnd",
+                "reason": "exit",
+                "terminal_context": {"gobby_agent_run_id": RUN},
+            }),
+            critical: false,
+            enqueued_at: None,
+            response_capability: json!(1),
+        },
+        admitted_header: None,
+        live_decision_id: None,
+        platform_session_id: Some(SESSION.into()),
+        verified_agent: None,
+        key_machine: None,
+        agent_run: true,
+        replayed: false,
+        interaction_authority: None,
+        peer: None,
+        scope: EpochScope::Local,
+        hub: Some(uuid(HUB)),
+        deadline: std::time::Instant::now() + Duration::from_secs(15),
+        admission: Box::new(NoAdmission),
+    };
+    Ok((door, delivery))
+}
+
+struct ProcessorOverride(Arc<Processor>);
+
+impl LaneOverrides for ProcessorOverride {
+    fn processor(&self) -> Option<Arc<Processor>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
 #[derive(Default)]
-struct Deliveries(Mutex<Vec<CompletionHandoff>>);
+pub(super) struct Deliveries(Mutex<Vec<CompletionHandoff>>);
 
 impl CompletionDelivery for Deliveries {
     fn deliver_completion(
@@ -34,7 +173,7 @@ impl CompletionDelivery for Deliveries {
 
 impl Deliveries {
     /// The run of each hand-off, in order.
-    fn runs(&self) -> Vec<Uuid> {
+    pub(super) fn runs(&self) -> Vec<Uuid> {
         self.0
             .lock()
             .expect("deliveries")
@@ -64,7 +203,7 @@ impl Releases {
 }
 
 /// The fixture's run, started five minutes ago, with the activity that completes it.
-async fn seed_dead_run(fixture: &Fixture) -> anyhow::Result<()> {
+pub(super) async fn seed_dead_run(fixture: &Fixture) -> anyhow::Result<()> {
     fixture.seed_run().await?;
     // This hub owns the fixture's transcript only once its home names the hub's machine.
     std::fs::write(fixture.homes.home.join("machine_id"), HUB)?;
@@ -165,6 +304,54 @@ fn a_dead_run_completes_while_the_door_admits_none() -> anyhow::Result<()> {
                 SessionEndRelease::Sandbox { run_id },
             ]
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn native_session_end_racing_the_run_sweep_settles_once() -> anyhow::Result<()> {
+    run(async |fixture| {
+        seed_dead_run(&fixture).await?;
+        fixture
+            .sql(&format!(
+                "UPDATE agent_runs SET provider = 'claude' WHERE id = '{RUN}'"
+            ))
+            .await?;
+        let ended = Arc::new(Deliveries::default());
+        let handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
+        let (door, delivery) = hook_delivery(&fixture, handles, None, &ended)?;
+        let attempt = read_run(&fixture).await?;
+        let (deliveries, releases) = (Deliveries::default(), Releases::default());
+        let (hook, sweep) = tokio::join!(
+            door.execute(delivery),
+            complete(&fixture, attempt, &deliveries, &releases),
+        );
+        hook.map_err(|error| anyhow::anyhow!("racing end refused: {error:?}"))?;
+        match sweep? {
+            EndedRunOutcome::Terminated { .. } => {
+                assert_eq!(deliveries.runs(), [uuid(RUN)]);
+                assert_eq!(releases.seen().len(), 6);
+            }
+            EndedRunOutcome::AlreadyTerminal { .. } => {
+                assert!(deliveries.runs().is_empty());
+                assert!(releases.seen().is_empty());
+            }
+            other => anyhow::bail!("racing sweep did not settle or observe the run: {other:?}"),
+        }
+        assert_eq!(
+            ended.runs(),
+            [uuid(RUN)],
+            "an admitted end hands its run off once, whoever settled it"
+        );
+        let settled = run_row(&fixture).await?;
+        assert!(settled["completed_at"].is_string());
+        let previously_delivered = deliveries.runs();
+        let previously_released = releases.seen();
+        let again = complete(&fixture, read_run(&fixture).await?, &deliveries, &releases).await?;
+        assert!(matches!(again, EndedRunOutcome::AlreadyTerminal { .. }));
+        assert_eq!(run_row(&fixture).await?, settled);
+        assert_eq!(deliveries.runs(), previously_delivered);
+        assert_eq!(releases.seen(), previously_released);
         Ok(())
     })
 }
