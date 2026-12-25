@@ -803,3 +803,45 @@ mod chat_attachment_cleanup_tests {
         assert_eq!(overlays, [(true, true)]);
     }
 }
+
+#[cfg(test)]
+mod capability_refresh_tests {
+    use super::registered;
+    use crate::periodic::registry::SegmentSpec;
+    use crate::periodic::steps::groups;
+    use std::time::Duration;
+
+    #[test]
+    fn capability_refresh_takes_the_existing_worker_slot_at_the_ai_cut() {
+        const STEP: &str = "provider-capability-refresh";
+        let worker_groups = groups();
+        let worker = worker_groups
+            .iter()
+            .find(|group| group.group == STEP)
+            .expect("worker schedules capability refresh before the AI cut");
+        assert_eq!(worker.cadence.first_run, Duration::ZERO);
+        assert!(worker.hub_only);
+        assert_eq!(
+            worker.segments,
+            [SegmentSpec::Python {
+                steps: vec![STEP.to_owned()],
+            }]
+        );
+
+        let overlay: Vec<_> = registered().filter(|entry| entry.step == STEP).collect();
+        let [native] = overlay.as_slice() else {
+            panic!(
+                "expected one native capability refresh owner, got {}",
+                overlay.len()
+            );
+        };
+        assert_eq!(native.group, worker.group);
+        assert!(
+            native.spec.is_none(),
+            "the overlay must reuse the worker cadence"
+        );
+        assert!(native.hub_only);
+        assert_eq!(native.family, Some("ai"));
+        assert_eq!(native.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE1-CUT"));
+    }
+}
