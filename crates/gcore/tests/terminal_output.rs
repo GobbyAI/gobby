@@ -138,6 +138,15 @@ fn synthetic_google_token(body: &str) -> String {
     ["ya", "29", ".", body].concat()
 }
 
+/// Compares without printing the redactor's output, so a failure puts no token in the log.
+#[track_caller]
+fn assert_redacts(text: &str, expected: &str) {
+    assert!(
+        redact_terminal_output(text) == expected,
+        "output differs from: {expected}"
+    );
+}
+
 /// A bare Google OAuth access token carries no key name, so its own form must be enough.
 /// Python leaves it as it is.
 #[test]
@@ -152,7 +161,7 @@ fn terminal_redaction_scrubs_bare_google_oauth_tokens() {
             (format!("got '{token}'"), "got 'ya29.<redacted>'"),
             (token.clone(), "ya29.<redacted>"),
         ] {
-            assert_eq!(redact_terminal_output(&text), expected);
+            assert_redacts(&text, expected);
         }
     }
 }
@@ -166,7 +175,7 @@ fn terminal_redaction_scrubs_bare_jwts() {
         (format!("(\"{token}\")"), "(\"eyJ<redacted>\")"),
         (token.clone(), "eyJ<redacted>"),
     ] {
-        assert_eq!(redact_terminal_output(&text), expected);
+        assert_redacts(&text, expected);
     }
 }
 
@@ -176,10 +185,7 @@ fn terminal_redaction_scrubs_bare_jwts() {
 fn terminal_redaction_scrubs_a_jwt_that_holds_another_key_form() {
     let payload = ["SYNTHETICs", "k-", "ABCDEFGHIJKLMNOPQRSTUV"].concat();
     let token = synthetic_jwt(&payload);
-    assert_eq!(
-        redact_terminal_output(&format!("id {token} rejected")),
-        "id eyJ<redacted> rejected"
-    );
+    assert_redacts(&format!("id {token} rejected"), "id eyJ<redacted> rejected");
 }
 
 /// Under a secret-bearing key the whole value is still replaced, as for any other token.
@@ -189,13 +195,13 @@ fn terminal_redaction_keeps_whole_value_redaction_for_keyed_tokens() {
         synthetic_jwt("SYNTHETIC_-PAYLOAD00"),
         synthetic_google_token("a0SYNTHETIC_-TOKEN00"),
     ] {
-        assert_eq!(
-            redact_terminal_output(&format!(r#"{{"access_token":"{token}"}} next"#)),
-            r#"{"access_token":<redacted>} next"#
+        assert_redacts(
+            &format!(r#"{{"access_token":"{token}"}} next"#),
+            r#"{"access_token":<redacted>} next"#,
         );
-        assert_eq!(
-            redact_terminal_output(&format!("id_token={token} next")),
-            "id_token=<redacted> next"
+        assert_redacts(
+            &format!("id_token={token} next"),
+            "id_token=<redacted> next",
         );
     }
 }
