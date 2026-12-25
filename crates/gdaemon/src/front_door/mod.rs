@@ -5,6 +5,8 @@ pub mod admission;
 pub mod auth;
 pub mod browser_testing;
 pub mod challenge;
+#[cfg(unix)]
+mod checkout_reads;
 pub mod claims;
 pub mod compare;
 pub mod cors;
@@ -301,6 +303,23 @@ impl FrontDoor {
                         Ok(request) => request,
                         Err(response) => return *response,
                     };
+                }
+                // This startup flag records that the Projects family was selected Native.
+                #[cfg(unix)]
+                if node.serves_attachments
+                    && request.method() == axum::http::Method::GET
+                    && !ws::is_upgrade(request.headers())
+                    && let Some(operation) = gobby_projects::node_admission::checkout_read(path)
+                {
+                    if !decoded.round_trips() {
+                        return request_path::refused();
+                    }
+                    return checkout_reads::serve(
+                        node.clone(),
+                        operation,
+                        request_path::for_native(request),
+                    )
+                    .await;
                 }
                 return if ws::is_upgrade(request.headers()) {
                     node.relay.splice(request, *ws_listener).await

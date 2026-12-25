@@ -408,15 +408,17 @@ async fn authenticated_pass_through_hook_registers_checkout() -> Result<()> {
 
 #[tokio::test]
 async fn registered_node_checkout_serves_tree_text_and_image() -> Result<()> {
-    check_registered_node_checkout(false).await
+    assert_eq!(check_registered_node_checkout(false).await?, 3);
+    Ok(())
 }
 
 #[tokio::test]
 async fn restarted_node_checkout_serves_tree_text_and_image() -> Result<()> {
-    check_registered_node_checkout(true).await
+    assert_eq!(check_registered_node_checkout(true).await?, 3);
+    Ok(())
 }
 
-async fn check_registered_node_checkout(restart: bool) -> Result<()> {
+async fn check_registered_node_checkout(restart: bool) -> Result<usize> {
     let hub = FakeHub::start().await?;
     let machine = uuid::Uuid::new_v4();
     let node = NodeHome::with_projects(&hub, machine)?;
@@ -517,20 +519,17 @@ async fn check_registered_node_checkout(restart: bool) -> Result<()> {
         "expected 200: {wrong_statuses:?}"
     );
     let requests = hub.requests();
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request.path == admission)
-            .count(),
-        3
-    );
+    let admissions = requests
+        .iter()
+        .filter(|request| request.path == admission)
+        .count();
     assert!(
         requests
             .iter()
             .all(|request| !request.path.starts_with("/api/files/"))
     );
     hub.shutdown().await;
-    Ok(())
+    Ok(admissions)
 }
 
 #[tokio::test]
@@ -541,6 +540,11 @@ async fn node_checkout_reads_require_the_admitted_local_binding() -> Result<()> 
     let tree = tempfile::tempdir()?;
     let root = project_root(&tree.path().join("checkout"), PROJECT)?;
     let unregistered = project_root(&tree.path().join("unregistered"), OUTER_PROJECT)?;
+    let oversized = project_root(&tree.path().join("oversized-marker"), PROJECT)?;
+    let marker = oversized.join(".gobby/project.json");
+    let mut marker_bytes = fs::read(&marker)?;
+    marker_bytes.resize(1024 * 1024 + 1, b' ');
+    fs::write(marker, marker_bytes)?;
     let child = root.join("child-without-marker");
     fs::create_dir(&child)?;
     for directory in [&root, &unregistered, &child] {
@@ -624,6 +628,13 @@ async fn node_checkout_reads_require_the_admitted_local_binding() -> Result<()> 
             StatusCode::CONFLICT,
         ),
         (
+            "oversized checkout marker",
+            PROJECT,
+            admitted(PROJECT, machine, Some(&oversized)),
+            false,
+            StatusCode::CONFLICT,
+        ),
+        (
             "malformed checkout binding",
             PROJECT,
             malformed,
@@ -674,7 +685,7 @@ async fn node_checkout_reads_require_the_admitted_local_binding() -> Result<()> 
         "unexpected statuses: {wrong_statuses:?}"
     );
     let requests = hub.requests();
-    assert_eq!(requests.iter().filter(|r| r.path == admission).count(), 24);
+    assert_eq!(requests.iter().filter(|r| r.path == admission).count(), 27);
     assert!(requests.iter().all(|r| !r.path.starts_with("/api/files/")));
     hub.shutdown().await;
     Ok(())
