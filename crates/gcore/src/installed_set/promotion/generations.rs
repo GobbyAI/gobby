@@ -35,8 +35,15 @@ pub struct RetainedGeneration {
 /// The retained generations, oldest first, read with the store's link-skipping,
 /// no-follow scan. A store that does not exist has none.
 pub fn list_generations(bin_dir: &Path) -> io::Result<Vec<RetainedGeneration>> {
-    let _ = bin_dir;
-    Err(io::Error::other("listing generations is not implemented"))
+    Ok(store::list_generations(&bin_dir.join(store::STORE))?
+        .into_iter()
+        .map(|generation| RetainedGeneration {
+            id: generation.id,
+            seq: generation.seq,
+            created_at: generation.created_at,
+            members: generation.members,
+        })
+        .collect())
 }
 
 #[cfg(test)]

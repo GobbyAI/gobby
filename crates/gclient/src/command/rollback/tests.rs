@@ -525,6 +525,41 @@ fn pin_relative_until_counts_from_now_to_the_microsecond() {
 }
 
 #[test]
+fn pin_relative_until_accepts_unicode_decimal_digits() {
+    let bin = bin();
+    let id = publish(bin.path(), &[("gdaemon", b"build-one", Some("1.0.0"))]);
+
+    let result = rollback(bin.path(), &["pin", "1", "--until", "+٣０m"]);
+
+    let until = "2026-11-17T12:30:00.123456+00:00";
+    assert_eq!(
+        result,
+        printed(&format!("Pinned generation {id} until {until}.\n"))
+    );
+    assert_eq!(state(bin.path())["pins"][&id]["until"], until);
+}
+
+#[test]
+fn until_refuses_utc_dates_outside_pythons_datetime_range() {
+    let bin = bin();
+    publish(bin.path(), &[("gdaemon", b"build-one", Some("1.0.0"))]);
+    let original = state(bin.path());
+
+    for until in [
+        "+100000000h",
+        "9999-12-31T23:59:59-01:00",
+        "0001-01-01T00:00:00+01:00",
+    ] {
+        assert_eq!(
+            rollback(bin.path(), &["pin", "1", "--until", until]),
+            failed(1, "Error: date value out of range\n"),
+            "{until}"
+        );
+    }
+    assert_eq!(state(bin.path()), original);
+}
+
+#[test]
 fn until_reads_the_iso_forms_python_accepts() {
     let cases = [
         ("2099-06-15T12:00:00Z", FUTURE_TEXT),
