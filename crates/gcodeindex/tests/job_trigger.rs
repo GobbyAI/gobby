@@ -17,6 +17,7 @@ use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, c
 use gobby_core::periodic::{NativeContext, NativeOutcome, NativeStep, NativeStop};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -137,6 +138,24 @@ impl Hub {
 
     /// The registered step over `trigger`, built from a lease on this hub at `home`.
     fn step(&self, home: &Path, trigger: &Arc<EditTrigger>) -> Arc<dyn NativeStep> {
+        self.fenced_step(home, trigger).0
+    }
+
+    fn fenced_step(
+        &self,
+        home: &Path,
+        trigger: &Arc<EditTrigger>,
+    ) -> (Arc<dyn NativeStep>, Arc<Pool>) {
+        let token = gobby_core::grant::deployment_token(home);
+        let fence = WriteFence::new(&token, 1);
+        connect_readwrite_without_grant(self.run.url())
+            .expect("fixture database")
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'fixture-secret')",
+                &[&token],
+            )
+            .expect("seed lease");
         std::fs::write(home.join("machine_id"), MACHINE).expect("machine id");
         let mut extensions = Extensions::new();
         extensions.insert_shared(Arc::clone(trigger));
@@ -149,13 +168,15 @@ impl Hub {
                 acquire_timeout: Duration::from_secs(5),
             },
         )
-        .expect("fixture pool");
+        .expect("fixture pool")
+        .with_fence(fence.clone());
+        let pool = Arc::new(pool);
         let family = FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
             backend: None,
             lease: None,
             budget: None,
-            serve_pool: Some(Arc::new(pool)),
+            serve_pool: Some(Arc::clone(&pool)),
             config,
             home: home.to_path_buf(),
             degraded: Default::default(),
@@ -163,15 +184,16 @@ impl Hub {
             startup: None,
             extensions,
         });
-        trigger_step(&NativeContext {
+        let step = trigger_step(&NativeContext {
             database_url: self.run.url(),
             home,
-            fence: None,
+            fence: Some(&fence),
             family: Some(&family),
             native_families: None,
             clock: None,
         })
-        .expect("a lease with the shared trigger builds the step")
+        .expect("a lease with the shared trigger builds the step");
+        (step, pool)
     }
 }
 
@@ -321,6 +343,104 @@ fn edits_notified_during_a_queued_whole_tree_run_are_indexed_after_it() {
                 "no edit is lost"
             );
             assert!(take_pending(&trigger).is_empty(), "nothing is left pending");
+        },
+    );
+}
+
+#[test]
+fn losing_the_lease_at_a_file_lock_prevents_the_edit_write() {
+    with_gobby_home(
+        "losing_the_lease_at_a_file_lock_prevents_the_edit_write",
+        |home| {
+            for revoked in [false, true] {
+                let hub = Hub::new();
+                hub.publish(home, &json!({}));
+                let file = Path::new("src/edited.rs");
+                write(&hub.root, "src/edited.rs", "pub fn edited() {}\n");
+                let trigger = Arc::new(EditTrigger::new());
+                let (step, pool) = hub.fenced_step(home, &trigger);
+                let token = gobby_core::grant::deployment_token(home);
+                let mut conn =
+                    connect_readwrite_without_grant(hub.run.url()).expect("fixture database");
+                // Hold the same file key as the indexer, on a different connection.
+                let key: i64 = conn
+                .query_one(
+                    "SELECT ('x' || left(encode(sha256(convert_to($1, 'UTF8')), 'hex'), 16))::bit(64)::bigint",
+                    &[&format!("gcode:index-file:{PROJECT}:src/edited.rs")],
+                )
+                .expect("derive the file key")
+                .get(0);
+                conn.query_one("SELECT pg_advisory_lock($1)", &[&key])
+                    .expect("hold the file");
+                trigger.notify_file_changed(&hub.root, file);
+                let rt = runtime();
+                let (_stopper, stop) = tokio::sync::watch::channel(false);
+                let mut run = step.run(NativeStop(stop));
+                let mut returned = false;
+                let until = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if !returned {
+                        returned = rt.block_on(async {
+                            tokio::select! {
+                                _ = &mut run => true,
+                                () = tokio::time::sleep(Duration::from_millis(5)) => false,
+                            }
+                        });
+                    }
+                    let waiting: bool = conn
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
+                         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                         AND mode = 'ShareLock' AND granted AND pid <> pg_backend_pid())",
+                        &[],
+                    )
+                    .expect("check the worker's shared project lock")
+                    .get(0);
+                    if waiting {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < until,
+                        "worker never acquired the project lock"
+                    );
+                }
+                let mut lease = conn.transaction().expect("successor transaction");
+                let available: bool = lease
+                    .query_one(
+                        "SELECT pg_try_advisory_xact_lock($1)",
+                        &[&WriteFence::new(&token, 1).key()],
+                    )
+                    .expect("check successor access")
+                    .get(0);
+                assert!(
+                    available,
+                    "the worker held the lease fence while waiting for a file"
+                );
+                if revoked {
+                    pool.revoke_fence();
+                } else {
+                    lease
+                        .execute("UPDATE deployment_runtime SET fencing_epoch = 2", &[])
+                        .expect("rotate the lease");
+                }
+                lease.commit().expect("finish the transition");
+                conn.query_one("SELECT pg_advisory_unlock($1)", &[&key])
+                    .expect("release the file");
+                if !returned {
+                    rt.block_on(run);
+                }
+                trigger.notify_file_changed(&hub.root, file);
+                let until = Instant::now() + Duration::from_secs(10);
+                while take_pending(&trigger).is_empty() {
+                    assert!(Instant::now() < until, "the old batch never finished");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(
+                    hub.selected().is_empty(),
+                    "stale edit committed, revoked={revoked}"
+                );
+                assert!(!returned, "the edit step returned with an active batch");
+            }
         },
     );
 }

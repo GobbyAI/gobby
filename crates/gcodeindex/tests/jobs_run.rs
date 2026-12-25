@@ -237,6 +237,45 @@ fn run_blocking_returns_at_the_deadline_and_holds_the_slot_until_the_work_ends()
 }
 
 #[test]
+fn driver_stop_waits_for_the_worker_to_finish_cleanup() {
+    let slot = JobSlot::default();
+    let (stopper, stop) = quiet_stop();
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::channel();
+    runtime().block_on(async {
+        let run = run_blocking(&SPEC, &slot, LONG, stop, move |_| {
+            started.send(()).expect("driver is listening");
+            released
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| JobError::Failed(error.to_string()))
+        });
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("worker returned before stop: {result:?}"),
+            ready = running => ready.expect("worker started"),
+        }
+        stopper.send(true).expect("request stop");
+        // Poll the stopped step once while the worker is still blocked. The ready
+        // branch lets the test release it without a scheduling delay or a sleep.
+        let returned_early = tokio::select! {
+            biased;
+            _ = &mut run => true,
+            () = std::future::ready(()) => false,
+        };
+        release.send(()).expect("release worker");
+        assert!(
+            !returned_early,
+            "driver returned while the worker was still running"
+        );
+        assert_eq!(run.await, JobOutcome::Stopped);
+        assert!(
+            !slot.is_busy(),
+            "worker released its slot before the step returned"
+        );
+    });
+}
+
+#[test]
 fn run_blocking_stops_when_the_driver_stops() {
     let slot = JobSlot::default();
     let (stopper, stop) = quiet_stop();
