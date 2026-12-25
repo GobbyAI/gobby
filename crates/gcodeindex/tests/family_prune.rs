@@ -10,16 +10,22 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, StatusCode, header};
-use gobby_core::family::{Extensions, FamilyContext};
+use gobby_codeindex::jobs::prune::prune_step;
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, Extensions, FamilyContext, LeaseState, config_channel,
+};
+use gobby_core::periodic::{NativeContext, NativeStep, NativeStop};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
+use gobby_core::write_fence::WriteFence;
 use gobby_runtime::active_credentials::ActiveCredentials;
 use gobby_runtime::secrets::SecretStore;
 use serde_json::{Value, json};
 use support::{
     FOREIGN_PROJECT, Fixture, HUB, PROJECT, admitted_get, answer_request, family, runtime,
 };
+use tokio::sync::watch;
 
 const PATH: &str = "/api/code-index/prune";
 const OUTCOME: &str = include_str!("../../../tests/contracts/v3/code_index_prune_ok.json");
@@ -184,6 +190,185 @@ fn qdrant_key_observer() -> (String, mpsc::Receiver<Option<String>>) {
         let _ = sender.send(key);
     });
     (url, observed)
+}
+
+struct ScheduledFixture {
+    fixture: Fixture,
+    family: FamilyContext,
+    fence: WriteFence,
+    lease: watch::Sender<LeaseState>,
+    stop: watch::Sender<bool>,
+}
+
+impl ScheduledFixture {
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        active_checkout(&fixture);
+        publish_prune_config(&fixture, "code_index.content_retention_days", json!(2));
+        let home = fixture.home(true);
+        let token = gobby_core::grant::deployment_token(home);
+        let fence = WriteFence::new(&token, 2);
+        let mut client =
+            connect_readwrite_without_grant(fixture.database().url()).expect("fixture database");
+        client.execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 2, 'fixture-secret')",
+            &[&token],
+        ).expect("fixture lease");
+        client.execute(
+            "INSERT INTO code_indexed_files
+             (id, project_id, file_path, language, content_hash, graph_synced, vectors_synced, indexed_at, last_referenced_at)
+             SELECT gen_random_uuid(), $1::text::uuid, name, 'python', name, false, false, now() - age, now() - age
+             FROM (VALUES ('old', interval '3 days'), ('retained', interval '36 hours')) AS versions(name, age)",
+            &[&PROJECT],
+        ).expect("seed versions on both sides of the retention window");
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let (lease, receiver) = watch::channel(LeaseState::Active);
+        let pool = Pool::build(
+            fixture.database().url(),
+            gobby_core::postgres_pool::PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-code-index-prune-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("fixture pool")
+        .with_fence(fence.clone());
+        let family = FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: Some(receiver),
+            budget: None,
+            serve_pool: Some(Arc::new(pool)),
+            config,
+            home: home.to_path_buf(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions: Extensions::new(),
+        });
+        Self {
+            fixture,
+            family,
+            fence,
+            lease,
+            stop: watch::channel(false).0,
+        }
+    }
+
+    fn step(&self) -> Arc<dyn NativeStep> {
+        let native = ["code_index", "cron"].into_iter().collect();
+        prune_step(&NativeContext {
+            database_url: self.fixture.database().url(),
+            home: self.fixture.home(true),
+            fence: Some(&self.fence),
+            family: Some(&self.family),
+            native_families: Some(&native),
+            clock: None,
+        })
+        .expect("construct unmounted prune step")
+    }
+
+    fn stop(&self) -> NativeStop {
+        NativeStop(self.stop.subscribe())
+    }
+}
+
+#[test]
+fn native_prune_uses_published_retention_and_refuses_a_revoked_binding() {
+    let scheduled = ScheduledFixture::new();
+    let step = scheduled.step();
+    let runtime = runtime();
+    publish_prune_config(&scheduled.fixture, "code_index.enabled", json!(false));
+    let disabled = runtime.block_on(step.run(scheduled.stop()));
+    assert!(disabled.ok && disabled.count.is_none());
+    assert_eq!(
+        content_hashes(&scheduled.fixture, PROJECT),
+        ["old", "retained"]
+    );
+    publish_prune_config(&scheduled.fixture, "code_index.enabled", json!(true));
+    let active = runtime.block_on(step.run(scheduled.stop()));
+    assert!(active.ok, "{active:?}");
+    assert_eq!(active.count, Some(1));
+    assert_eq!(active.next_delay, None);
+    assert_eq!(content_hashes(&scheduled.fixture, PROJECT), ["retained"]);
+    scheduled
+        .family
+        .serve_pool()
+        .expect("fixture pool")
+        .revoke_fence();
+    assert!(!runtime.block_on(step.run(scheduled.stop())).ok);
+}
+
+#[test]
+fn native_prune_refuses_a_stopped_or_lost_lease_before_work() {
+    let scheduled = ScheduledFixture::new();
+    let step = scheduled.step();
+    let runtime = runtime();
+    scheduled.stop.send_replace(true);
+    assert!(!runtime.block_on(step.run(scheduled.stop())).ok);
+    scheduled.stop.send_replace(false);
+    scheduled.lease.send_replace(LeaseState::Lost);
+    assert!(!runtime.block_on(step.run(scheduled.stop())).ok);
+    assert_eq!(
+        content_hashes(&scheduled.fixture, PROJECT),
+        ["old", "retained"]
+    );
+}
+
+#[test]
+fn native_prune_has_one_flight_and_shares_the_operator_lock() {
+    let scheduled = ScheduledFixture::new();
+    let step = scheduled.step();
+    let mut client = connect_readwrite_without_grant(scheduled.fixture.database().url())
+        .expect("fixture database");
+    let mut lock = client.transaction().expect("lock transaction");
+    lock.query_one(
+        "SELECT pg_advisory_xact_lock(
+           ('x' || substr(encode(sha256(convert_to('gcode:index:' || $1, 'UTF8')), 'hex'), 1, 16))::bit(64)::bigint
+         )",
+        &[&PROJECT],
+    ).expect("hold project lock");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| runtime().block_on(step.run(scheduled.stop())));
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            assert!(
+                !first.is_finished(),
+                "first step ended before the held lock"
+            );
+            lock.batch_execute("SELECT pg_stat_clear_snapshot()")
+                .expect("refresh lock activity");
+            let attempted: bool = lock
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity
+                  WHERE datname = current_database() AND pid <> pg_backend_pid()
+                    AND query LIKE 'SELECT pg_try_advisory_lock(%')",
+                    &[],
+                )
+                .expect("observe forced project lock")
+                .get(0);
+            if attempted {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "native prune did not reach the lock"
+            );
+            std::thread::yield_now();
+        }
+        runtime().block_on(async {
+            let second = tokio::time::timeout(Duration::from_secs(1), step.run(scheduled.stop()))
+                .await
+                .expect("overlap skips immediately");
+            assert!(second.ok && second.count.is_none());
+            let other = scheduled.step().run(scheduled.stop()).await;
+            assert!(other.ok && other.count.is_none());
+        });
+        lock.rollback().expect("release project lock");
+        assert_eq!(first.join().expect("first scheduled pass").count, Some(1));
+    });
+    assert_eq!(content_hashes(&scheduled.fixture, PROJECT), ["retained"]);
 }
 
 #[test]
