@@ -243,7 +243,8 @@ pub(super) fn installed_members<'a>(
         .collect()
 }
 
-pub(super) fn installed_digest(bin_dir: &Path, name: &str) -> io::Result<Option<String>> {
+/// The SHA-256 of the installed binary `name` under `bin_dir`, or `None` when it is not installed.
+pub fn installed_digest(bin_dir: &Path, name: &str) -> io::Result<Option<String>> {
     let path = bin_dir.join(native_bin_name(name));
     path.is_file()
         .then(|| release::file_digest(&path))
@@ -279,7 +280,8 @@ fn member_files(bin_dir: &Path, name: &str) -> Vec<String> {
 pub(super) struct Generation {
     pub(super) id: String,
     pub(super) seq: u64,
-    members: Map<String, Value>,
+    pub(super) created_at: Value,
+    pub(super) members: Map<String, Value>,
 }
 
 impl Generation {
@@ -309,15 +311,20 @@ pub(super) fn list_generations(store: &Path) -> io::Result<Vec<Generation>> {
         if !metadata.is_dir() || is_link(&metadata) {
             continue;
         }
-        if let Some((seq, members)) = read_manifest(&entry.path().join(MANIFEST)) {
-            generations.push(Generation { id, seq, members });
+        if let Some((seq, created_at, members)) = read_manifest(&entry.path().join(MANIFEST)) {
+            generations.push(Generation {
+                id,
+                seq,
+                created_at,
+                members,
+            });
         }
     }
     generations.sort_by_key(|generation| generation.seq);
     Ok(generations)
 }
 
-fn read_manifest(path: &Path) -> Option<(u64, Map<String, Value>)> {
+fn read_manifest(path: &Path) -> Option<(u64, Value, Map<String, Value>)> {
     let mut options = OpenOptions::new();
     no_follow(options.read(true));
     let file = options.open(path).ok()?;
@@ -333,7 +340,8 @@ fn read_manifest(path: &Path) -> Option<(u64, Map<String, Value>)> {
     let Value::Object(members) = manifest.remove("members")? else {
         return None;
     };
-    Some((seq, members))
+    let created_at = manifest.remove("created_at").unwrap_or(Value::Null);
+    Some((seq, created_at, members))
 }
 
 pub(super) fn next_sequence(
@@ -428,7 +436,12 @@ fn capture(
     sync_directory(staging.path())?;
     fs::rename(staging.path(), destination)?;
     sync_directory(store)?;
-    Ok(Generation { id, seq, members })
+    Ok(Generation {
+        id,
+        seq,
+        created_at: Value::String(timestamp(now)),
+        members,
+    })
 }
 
 fn capture_member(

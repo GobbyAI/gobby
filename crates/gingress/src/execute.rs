@@ -226,6 +226,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             Some(slot) => Some(slot),
             None => {
                 pending.release().await;
+                tracing::warn!(target: LOG, stage = "session_admission", "retrying hook after adapter timeout");
                 return answer::retry("adapter_timeout");
             }
         },
@@ -269,7 +270,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             tracing::warn!(target: LOG, "retrying hook after its authority ended");
             return answer::retry(AUTHORITY_ENDED);
         }
-        tracing::warn!(target: LOG, "retrying hook after adapter timeout");
+        tracing::warn!(target: LOG, stage = "worker_deadline", "retrying hook after adapter timeout");
         return answer::retry("adapter_timeout");
     };
     settle(result, pending, &source, critical, live.is_some()).await
@@ -474,8 +475,8 @@ async fn settle(
             pending.release().await;
             answer::backpressure("daemon_not_ready")
         }
-        Err(AdapterExecutionError::EvaluationTimedOut { message }) => {
-            tracing::warn!(target: LOG, "retrying hook after rule evaluation timeout: {message}");
+        Err(AdapterExecutionError::EvaluationTimedOut { .. }) => {
+            tracing::warn!(target: LOG, stage = "rule_deadline", "retrying hook after rule evaluation timeout");
             pending.release().await;
             answer::retry("adapter_timeout")
         }
