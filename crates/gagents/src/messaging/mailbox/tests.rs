@@ -1119,7 +1119,9 @@ async fn daemon_back_yields_to_hold_parked_after_its_foreign_keys() -> Result<()
     let mailbox = Mailbox::new(pool.clone(), wake.clone());
     let observer = &fixture.client;
     let blocked = |count| async move {
+        let mut polls = tokio::time::interval(Duration::from_millis(10));
         loop {
+            polls.tick().await;
             let waiting: i64 = observer
                 .query_one(
                     "SELECT count(*) FROM pg_stat_activity
@@ -1131,7 +1133,6 @@ async fn daemon_back_yields_to_hold_parked_after_its_foreign_keys() -> Result<()
             if waiting >= count {
                 return anyhow::Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
     let send_hold = async {
