@@ -28,6 +28,7 @@ use gobby_core::{
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_memory::dream::{
     DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig, DreamServiceError,
@@ -48,6 +49,8 @@ const BUDGET: Duration = Duration::from_secs(80);
 
 /// The two memories share no words, so only their vectors can relate them.
 const FIXTURE: &str = r#"
+INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) VALUES
+  ('dream-runs-fixture', 1, 'fixture');
 INSERT INTO projects (id, name) VALUES
   ('5d0c1f0a-7a51-4a3e-9d10-000000000001', 'dream runs');
 INSERT INTO memories (id, project_id, content, created_at, updated_at, tags) VALUES
@@ -78,11 +81,36 @@ impl FramePublisher for NoPublisher {
     }
 }
 
+/// The two ways a daemon loses its write authority.
+#[derive(Clone, Copy, Debug)]
+enum LeaseLoss {
+    Superseded,
+    Revoked,
+}
+
+impl LeaseLoss {
+    async fn strike(self, pool: &Pool, url: String) {
+        match self {
+            Self::Revoked => pool.revoke_fence(),
+            Self::Superseded => tokio::task::spawn_blocking(move || {
+                connect_readwrite_without_grant(&url)
+                    .expect("open private database")
+                    .batch_execute("UPDATE deployment_runtime SET fencing_epoch = 2")
+                    .expect("supersede the lease");
+            })
+            .await
+            .expect("join lease change"),
+        }
+    }
+}
+
 /// Proposes `action` for the older memory and keeps the newer one.
 #[derive(Clone)]
 struct Planner {
     action: &'static str,
     prompts: Arc<Mutex<Vec<Value>>>,
+    /// Takes the lease away while the planner is answering.
+    loss: Arc<Mutex<Option<(LeaseLoss, Arc<Pool>, String)>>>,
 }
 
 impl DreamPlanner for Planner {
@@ -93,6 +121,10 @@ impl DreamPlanner for Planner {
             .lock()
             .expect("lock planner prompts")
             .extend(candidates.iter().cloned());
+        let loss = self.loss.lock().expect("lock lease loss").take();
+        if let Some((loss, pool, url)) = loss {
+            loss.strike(&pool, url).await;
+        }
         Ok(json!({
             "summary": "fixture narrative",
             "actions": candidates.iter().map(|candidate| json!({
@@ -133,7 +165,7 @@ struct Fixture {
     settings: Value,
     _lease: watch::Sender<LeaseState>,
     server: JoinHandle<()>,
-    _db: RunDatabase,
+    db: RunDatabase,
 }
 
 impl Drop for Fixture {
@@ -284,7 +316,8 @@ impl Fixture {
                     acquire_timeout: Duration::from_secs(5),
                 },
             )
-            .expect("build private pool"),
+            .expect("build private pool")
+            .with_fence(WriteFence::new("dream-runs-fixture", 1)),
         );
         let requests = Arc::new(Requests::default());
         let (base, server) = vector_server(Arc::clone(&pool), Arc::clone(&requests)).await;
@@ -338,6 +371,7 @@ impl Fixture {
         let planner = Planner {
             action,
             prompts: Arc::default(),
+            loss: Arc::default(),
         };
         let service = MemoryDreamService::new(
             Arc::clone(&pool),
@@ -354,7 +388,7 @@ impl Fixture {
             settings,
             _lease: lease,
             server,
-            _db: db,
+            db,
         };
         fixture.serve(binding).await;
         fixture
@@ -553,6 +587,48 @@ async fn a_failed_reconcile_keeps_the_committed_revert() {
     assert_eq!(result["reconcile_error"], "Memory reconciliation failed");
     let status = fixture.service.status(run.id).await.expect("read the run");
     assert_eq!(status.expect("stored run").status, "reverted");
+}
+
+#[tokio::test]
+async fn a_bound_run_without_a_vector_store_fails_before_planning() {
+    let fixture = Fixture::new("review", json!({"databases.qdrant.url": null})).await;
+    let run = fixture.service.run(&project(false)).await.expect("run");
+    assert_eq!(run.status, "failed");
+    assert_eq!(run.error.as_deref(), Some("dream evidence lookup failed"));
+    assert!(fixture.related().is_empty(), "the planner was not asked");
+    assert!(!fixture.older_is_hidden().await);
+}
+
+#[tokio::test]
+async fn a_run_that_loses_its_lease_changes_nothing_and_does_not_reconcile() {
+    for loss in [LeaseLoss::Superseded, LeaseLoss::Revoked] {
+        let fixture = Fixture::new("review", json!({})).await;
+        let strike = (loss, Arc::clone(&fixture.pool), fixture.db.url().to_owned());
+        *fixture.planner.loss.lock().expect("lock lease loss") = Some(strike);
+        let run = fixture.service.run(&project(false)).await;
+        assert!(run.is_err(), "{loss:?}: {run:?}");
+        assert_eq!(fixture.related().len(), 1, "{loss:?}: the planner answered");
+        assert!(!fixture.older_is_hidden().await, "{loss:?}");
+        assert!(fixture.requests.reconciles().is_empty(), "{loss:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_revert_after_its_lease_is_lost_changes_nothing_and_does_not_reconcile() {
+    for loss in [LeaseLoss::Superseded, LeaseLoss::Revoked] {
+        let settings = json!({"memory.dream.reconcile_after_apply": false});
+        let fixture = Fixture::new("review", settings).await;
+        let run = fixture.service.run(&project(false)).await.expect("run");
+        assert!(fixture.older_is_hidden().await);
+        loss.strike(&fixture.pool, fixture.db.url().to_owned())
+            .await;
+        let reverted = fixture.service.revert(run.id).await;
+        assert!(reverted.is_err(), "{loss:?}: {reverted:?}");
+        assert!(fixture.older_is_hidden().await, "{loss:?}");
+        assert!(fixture.requests.reconciles().is_empty(), "{loss:?}");
+        let stored = fixture.service.status(run.id).await.expect("read the run");
+        assert_eq!(stored.expect("stored run").status, "completed", "{loss:?}");
+    }
 }
 
 #[tokio::test]
