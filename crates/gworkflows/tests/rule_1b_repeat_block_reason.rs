@@ -175,7 +175,16 @@ async fn recorded_engine_cases_collapse_a_repeated_block_reason() {
         );
         for (pass, (spec, expect)) in events.zip(recorded).enumerate() {
             passes += 1;
-            let got = observed(&driver, session, spec).await;
+            // Replay the synthetic compact case at the native turn boundary. The
+            // legacy recording models those final events as AfterAgent.
+            let got =
+                if id == "synthetic-hardcoded-compact-turn-auto" && spec["type"] == "after_agent" {
+                    let mut native_spec = spec.clone();
+                    native_spec["type"] = Value::String("stop".to_owned());
+                    observed(&driver, session, &native_spec).await
+                } else {
+                    observed(&driver, session, spec).await
+                };
             compare(
                 &mut mismatches,
                 format!("{id} pass {pass}"),

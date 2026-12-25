@@ -106,7 +106,7 @@ async fn handoff_preserves_later_effects_without_aggregation() {
 #[tokio::test]
 async fn interrupt_suppresses_gate_response_and_preserves_later_effects() {
     let (result, probe) = replay(
-        HookEventType::AfterAgent,
+        HookEventType::Stop,
         "turn_end",
         json!({INTERRUPT: true}),
         json!({}),

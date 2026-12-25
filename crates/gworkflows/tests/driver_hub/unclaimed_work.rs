@@ -488,7 +488,7 @@ async fn non_turn_end_events_answer_defaults_without_reading() {
 }
 
 #[tokio::test]
-async fn unlent_turn_ends_keep_the_conservative_unknown_and_unbound_ones_read_the_defaults() {
+async fn unlent_stop_is_conservative_and_other_boundaries_read_the_defaults() {
     let reads = Candidates::open(&[]);
     let mut rules = witness_rules();
     rules.push(block_rule());
@@ -514,30 +514,38 @@ async fn unlent_turn_ends_keep_the_conservative_unknown_and_unbound_ones_read_th
     );
     assert!(reads.calls().is_empty());
 
-    for kind in TURN_ENDS {
-        let unlent = deliver(
-            rules.clone(),
-            probe(armed(json!({}))),
-            kind,
-            Some(SESSION),
-            None,
-        )
-        .await;
-        assert_eq!(unlent.response.decision, HookDecision::Block, "{kind:?}");
-        assert_eq!(
-            unlent
-                .response
-                .reason
-                .as_deref()
-                .and_then(|reason| reason.lines().last()),
-            Some(REASON),
-            "{kind:?}",
-        );
-        assert!(
-            !unlent.eager_changes.contains_key(CLEAR_WITNESS),
-            "{kind:?}"
-        );
-    }
+    let unlent_stop = deliver(
+        rules.clone(),
+        probe(armed(json!({}))),
+        HookEventType::Stop,
+        Some(SESSION),
+        None,
+    )
+    .await;
+    assert_eq!(unlent_stop.response.decision, HookDecision::Block);
+    assert_eq!(
+        unlent_stop
+            .response
+            .reason
+            .as_deref()
+            .and_then(|reason| reason.lines().last()),
+        Some(REASON),
+    );
+    assert!(!unlent_stop.eager_changes.contains_key(CLEAR_WITNESS));
+
+    let after_agent = deliver(
+        rules,
+        probe(armed(json!({}))),
+        HookEventType::AfterAgent,
+        Some(SESSION),
+        None,
+    )
+    .await;
+    assert_eq!(after_agent.response.decision, HookDecision::Allow);
+    assert_eq!(
+        after_agent.eager_changes.get(CLEAR_WITNESS),
+        Some(&json!(true))
+    );
 }
 
 impl FactReads for Candidates {
