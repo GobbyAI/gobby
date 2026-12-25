@@ -10,9 +10,14 @@ use anyhow::anyhow;
 use chrono::DateTime;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::HookExecution;
 use gobby_daemon::front_door::hook_execution::lanes::{
-    CompactionDelivery, CompactionPart, WorkerHandoff,
+    CompactionDelivery, CompactionPart, TurnComposer, WebhookPorts, WorkerHandoff,
+};
+use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
+use gobby_daemon::front_door::hook_runtime::policy::{
+    PolicySeams, UnboundActivation, UnboundPendingContexts, UnboundRunTermination, rule_pass,
 };
 use gobby_daemon::hook_handlers::compaction::{
     CompactionAttention, CompactionEffect, CompactionPorts, CompactionSummaries, CompactionTarget,
@@ -21,13 +26,21 @@ use gobby_ingress::pipeline::compaction::{CompactionReader, UnboundCompactionRea
 use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::lookup::BoundSession;
 use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_workflows::condition::{Args, HelperError, HelperFuture};
+use gobby_workflows::engine::driver::{
+    BlockingBudget, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
+};
+use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
+use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost, PassDriver};
 use gobby_workflows::event::HookEvent;
+use serde_json::Map;
 
+use super::super::tool::{Blocking, webhook_block};
 use super::compaction_ports::{Calls, Doubles};
 use super::*;
 use crate::hook_execution::{
-    Built, Delivery, EXTERNAL, Logs, NODE, PROJECT, Parts, Recorder, Reply, SESSION, allow,
-    binding, codex_port, deny, hub_tool_call, run as run_door, session_text,
+    Built, Delivery, EXTERNAL, Logs, NODE, NODE_PROJECT, PROJECT, Parts, Recorder, Reply, SESSION,
+    allow, binding, codex_port, deny, hub_tool_call, run as run_door, session_text,
 };
 
 /// Each CLI that sends a PreCompact, its hook name, and the trigger its own manual compact
@@ -93,11 +106,21 @@ impl Door {
 
     /// Delivers one hook from the hub and requires the door to answer it.
     fn deliver(&self, source: &'static str, hook: &'static str, input: Value) -> Result<()> {
+        self.answer(source, hook, input).map(drop)
+    }
+
+    /// [`Self::deliver`], with the CLI's response.
+    fn answer(
+        &self,
+        source: &'static str,
+        hook: &'static str,
+        input: Value,
+    ) -> Result<Map<String, Value>> {
         let delivery = Delivery::claude(hook, EpochScope::Local, input)
             .source(source)
             .header(SESSION);
         run_door(&self.door, &delivery)?
-            .map(drop)
+            .map(|outcome| outcome.response)
             .map_err(|error| anyhow!("{source} {hook} refused: {error:?}"))
     }
 
@@ -179,16 +202,23 @@ fn reported() -> Usage {
 /// `interrupted` seat. `awaiting_handoff` is the one protected status it may type into
 /// (continuation_retry.py:96), so each manual compact must reach it. RED: every seat stays
 /// `interrupted`, with no submit and no watch.
+///
+/// `user` and `compact` name a manual compact too. Droid's adapter sets its trigger itself.
 #[test]
 fn a_manual_compact_moves_an_interrupted_seat_to_awaiting_handoff() -> Result<()> {
     let mut seats = Vec::new();
     let mut expected = Vec::new();
-    for (source, hook, trigger) in PRE {
+    let others = PRE
+        .into_iter()
+        .filter(|(source, ..)| *source != "droid")
+        .flat_map(|(source, hook, _)| [(source, hook, "user"), (source, hook, "compact")]);
+    for (source, hook, trigger) in PRE.into_iter().chain(others) {
         let door = Door::new(source)?;
         door.compact(source, hook, trigger)?;
-        seats.push((source, door.seat()?));
+        seats.push((source, trigger, door.seat()?));
         let watches = usize::from(source == "codex");
-        expected.push((source, ("awaiting_handoff".to_owned(), 1, watches)));
+        let seat = ("awaiting_handoff".to_owned(), 1, watches);
+        expected.push((source, trigger, seat));
     }
     assert_eq!(seats, expected);
     Ok(())
@@ -235,6 +265,148 @@ fn a_post_compact_clears_the_usage_and_reports_one_boundary() -> Result<()> {
         POST.map(|(source, _)| (source, cleared(), 1, true))
             .to_vec()
     );
+    Ok(())
+}
+
+/// The production rule pass, over the hub's installed rules.
+struct Installed(Arc<dyn RuleDriver>);
+
+impl RuleDriver for Installed {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.0.evaluate(input)
+    }
+
+    fn evaluate_within<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+        budget: Option<&'a BlockingBudget>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        self.0.evaluate_within(input, budget)
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        self.0.outcome_snapshot()
+    }
+
+    fn installed_pass(&self) -> Option<Arc<PassDriver>> {
+        self.0.installed_pass()
+    }
+}
+
+/// The rule under test defers no proxy hook and calls no helper.
+struct Unused;
+
+impl ProxyHooks for Unused {
+    fn run<'a>(
+        &'a self,
+        _: &'a [DeferredProxyHook],
+        _: &'a Map<String, Value>,
+        _: ProxyContext<'a>,
+    ) -> BoxFut<'a, Result<ProxyResult, DriverError>> {
+        Box::pin(async { Ok(ProxyResult::Unchanged) })
+    }
+}
+
+impl HelperHost for Unused {
+    fn has_function(&self, _: &str) -> bool {
+        false
+    }
+
+    fn rule_now(&self) -> Result<DateTime<Utc>, HelperError> {
+        Ok(Utc::now())
+    }
+
+    fn call<'a>(&'a self, _: HelperContext<'a>, _: &'a str, _: Args) -> HelperFuture<'a> {
+        Box::pin(async { Err(HelperError::Seam) })
+    }
+}
+
+/// A seat over the block limit is refused its tool calls by the pressure its last tool call
+/// observed. Once the PostCompact has cleared the figure, the next observed call shows none and
+/// the same call passes. The production rule pass runs one synthetic rule over that pressure.
+/// RED: the call after the compact is refused like the one before it.
+#[test]
+fn the_next_observed_tool_call_after_a_post_compact_shows_no_pressure_and_no_block() -> Result<()> {
+    const BAND: &str = "context_compact_mid_turn_pressure_band";
+    const MESSAGE: &str = "context_compact_block_message";
+    const REFUSAL: &str = "synthetic pressure refusal";
+    let base = Door::new("codex")?;
+    let hub = base.hub;
+    let rule = json!({
+        "event": "before_tool",
+        "when": format!("variables.get('{BAND}') == 'block'"),
+        "effects": [{"type": "block", "reason": REFUSAL}],
+    });
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags)
+         VALUES (gen_random_uuid(), 'synthetic-pressure-block', 10, $1::text::jsonb, true,
+                 '[\"default\"]'::jsonb)",
+        &[&rule.to_string()],
+    )?;
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            hub_paths: None,
+            proxies: Arc::new(Unused),
+            observer_host: ObserverHost {
+                user_home: hub.home.clone(),
+                archive_dir: hub.home.join("synthetic-archive"),
+                transcript_permits: Arc::clone(hub.transcripts.permits()),
+                config: config_channel(ConfigEpoch::unpublished()).1,
+                native_failures: Default::default(),
+            },
+            registrations: Arc::new(NativeToolsSlot::default()),
+            helpers: Arc::new(Unused),
+            runs: Arc::new(UnboundRunTermination::default()),
+            pending_tool_contexts: Arc::new(UnboundPendingContexts),
+            activation: Arc::new(UnboundActivation),
+            inline_tools: NativeToolsSlot::default(),
+        },
+    );
+    let built: Built = Arc::default();
+    let parts = Parts {
+        codex: Some(codex_port(&built)),
+        lanes: Some(Arc::new(Doubles(Arc::clone(&base.calls)))),
+        ..Parts::with(&Arc::new(Installed(passes.hook.driver)))
+    };
+    let seat = Door {
+        door: binding(&hub, parts),
+        hub,
+        calls: base.calls,
+    };
+    let refused = |id: &str| -> Result<bool> {
+        let mut call = hub_tool_call(&seat.hub.project_dir);
+        call["tool_use_id"] = json!(id);
+        let answer = seat.answer("codex", "PreToolUse", call)?;
+        Ok(json!(answer).to_string().contains(REFUSAL))
+    };
+    let observed = |id: &str| -> Result<(Value, bool)> {
+        let mut call = hub_tool_call(&seat.hub.project_dir);
+        call["hook_event_name"] = json!("PostToolUse");
+        call["tool_use_id"] = json!(id);
+        call["tool_response"] = json!("synthetic output");
+        seat.deliver("codex", "PostToolUse", call)?;
+        let variables = seat.variables()?;
+        let figure = variables[MESSAGE]
+            .as_str()
+            .is_some_and(|text| !text.is_empty());
+        Ok((variables[BAND].clone(), figure))
+    };
+
+    assert_eq!(observed("synthetic-1")?, (json!("block"), true));
+    assert!(
+        refused("synthetic-2")?,
+        "control: the seat is over its limit"
+    );
+
+    seat.compact("codex", "PostCompact", "manual")?;
+    assert_eq!(seat.usage()?, cleared());
+    assert_eq!(observed("synthetic-3")?, (json!("none"), false));
+    assert!(!refused("synthetic-4")?, "the figure went with its context");
     Ok(())
 }
 
@@ -313,6 +485,115 @@ fn a_denied_compact_writes_nothing() -> Result<()> {
         door.compact(source, hook, trigger)?;
         assert_eq!(door.seat()?, ("interrupted".to_owned(), 0, 0), "{source}");
     }
+    Ok(())
+}
+
+/// The cross-lane doubles with a blocking webhook that denies the hook.
+struct WebhookDenies(Arc<Calls>);
+
+impl LaneOverrides for WebhookDenies {
+    fn turns(&self) -> Option<Arc<dyn TurnComposer>> {
+        Doubles(Arc::clone(&self.0)).turns()
+    }
+
+    fn worker_handoff(&self) -> Option<Arc<dyn WorkerHandoff>> {
+        Doubles(Arc::clone(&self.0)).worker_handoff()
+    }
+
+    fn webhooks(&self) -> Option<WebhookPorts> {
+        Blocking(webhook_block).webhooks()
+    }
+}
+
+/// Control, passes on RED: a blocking webhook stops the handler as a rule does.
+#[test]
+fn a_webhook_blocked_compact_writes_nothing() -> Result<()> {
+    for (source, hook, trigger) in PRE {
+        let door = Door::adjusted(source, allow, |parts, _, calls| {
+            parts.lanes = Some(Arc::new(WebhookDenies(Arc::clone(calls))));
+        })?;
+        door.compact(source, hook, trigger)?;
+        assert_eq!(door.seat()?, ("interrupted".to_owned(), 0, 0), "{source}");
+    }
+    Ok(())
+}
+
+/// Every session row with its variables, in id order.
+fn all_rows(hub: &Hub) -> Result<Vec<(String, Option<String>)>> {
+    Ok(connect_readwrite_without_grant(hub.database.url())?
+        .query(
+            "SELECT row_to_json(s)::text, v.variables::text FROM sessions s
+               LEFT JOIN session_variables v ON v.session_id = s.id ORDER BY s.id",
+            &[],
+        )?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
+/// A compact that binds no session writes nothing. The door registers a row for most unknown
+/// sessions; an ACP child without its parent stays unbound. The second door counts what reaches
+/// the lane: both hooks do, with no session. RED: neither reaches it.
+#[test]
+fn an_unbound_compact_changes_no_row() -> Result<()> {
+    let counting = Counting::default();
+    let counted = Door::adjusted("codex", allow, |parts, _, _| {
+        parts.lanes = Some(Arc::new(counting.clone()));
+    })?;
+    for door in [Door::new("codex")?, counted] {
+        let before = all_rows(&door.hub)?;
+        assert_eq!(before.len(), 1);
+        for hook in ["PreCompact", "PostCompact"] {
+            let mut input = compact_input(&door.hub, hook, "manual");
+            input["session_id"] = json!("external-unknown");
+            input["terminal_context"] = json!({"gobby_acp_child": "1"});
+            let delivery = Delivery::claude(hook, EpochScope::Local, input).source("codex");
+            run_door(&door.door, &delivery)?
+                .map_err(|error| anyhow!("{hook} refused: {error:?}"))?;
+            assert_eq!(all_rows(&door.hub)?, before, "{hook}");
+            assert_eq!(
+                (door.seat()?, door.boundaries()),
+                (("interrupted".to_owned(), 0, 0), 0),
+                "{hook}"
+            );
+        }
+    }
+    assert_eq!(counting.0.unbound.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+/// Two projects hold a session with one external id. A compact that names this project, with no
+/// session in its header, changes this project's row and leaves the other as it was. RED: this
+/// project's row stays `interrupted` too.
+#[test]
+fn a_compact_changes_no_row_of_another_project() -> Result<()> {
+    const OTHER: &str = "44444444-2222-4333-8444-555555555555";
+    let door = Door::new("codex")?;
+    door.hub
+        .session(OTHER, EXTERNAL, HUB, "codex", NODE_PROJECT)?;
+    door.hub
+        .variables(OTHER, &json!({"handoff_source": "synthetic"}))?;
+    connect_readwrite_without_grant(door.hub.database.url())?.execute(
+        "UPDATE sessions SET status = 'interrupted', context_used_tokens = $2,
+                context_usage_confidence = 'reported' WHERE id = $1::text::uuid",
+        &[&OTHER, &USED],
+    )?;
+    let other = |hub: &Hub| -> Result<Option<(String, Option<String>)>> {
+        Ok(all_rows(hub)?
+            .into_iter()
+            .find(|(row, _)| row.contains(OTHER)))
+    };
+    let before = other(&door.hub)?;
+    assert!(before.is_some());
+    for hook in ["PreCompact", "PostCompact"] {
+        let mut input = compact_input(&door.hub, hook, "manual");
+        input["project_id"] = json!(PROJECT);
+        let delivery = Delivery::claude(hook, EpochScope::Local, input).source("codex");
+        run_door(&door.door, &delivery)?.map_err(|error| anyhow!("{hook} refused: {error:?}"))?;
+        assert_eq!(other(&door.hub)?, before, "{hook}");
+    }
+    assert_eq!(door.seat()?, ("awaiting_handoff".to_owned(), 1, 1));
+    assert_eq!((door.usage()?, door.boundaries()), (cleared(), 1));
     Ok(())
 }
 
@@ -473,6 +754,7 @@ struct Asked {
     attention: AtomicUsize,
     summaries: AtomicUsize,
     foreign: AtomicBool,
+    unbound: AtomicUsize,
 }
 
 /// A compaction lane whose attention owner counts and whose summary owner counts and fails.
@@ -493,6 +775,9 @@ impl CompactionPart for Counting {
         shutting_down: bool,
         now: DateTime<Utc>,
     ) -> Box<dyn CompactionDelivery + 'a> {
+        self.0
+            .unbound
+            .fetch_add(usize::from(bound.is_none()), Ordering::Relaxed);
         Box::new(CountingDelivery {
             asked: &self.0,
             bound,
