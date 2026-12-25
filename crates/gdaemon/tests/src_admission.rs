@@ -616,6 +616,72 @@ fn resolving_family(pool: Arc<Pool>) -> &'static dyn RouteFamily<FrontDoorState>
     )))
 }
 
+#[test]
+fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Result<()> {
+    with_checkout_database(|pool| async move {
+        let repo = tempfile::tempdir()?;
+        let git = |args: &[&str]| -> Result<Vec<u8>> {
+            let output = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()?;
+            anyhow::ensure!(output.status.success(), "fixture git failed: {args:?}");
+            Ok(output.stdout)
+        };
+        git(&["init", "-b", "main"])?;
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ])?;
+        git(&["branch", "topic/fixture"])?;
+        let before = git(&["status", "--porcelain=v2", "--branch"])?;
+        seed_project(&pool, PROJECT, "src-case", false).await?;
+        seed_checkout(&pool, LOCAL_MACHINE, PROJECT).await?;
+        let root = repo.path().to_string_lossy();
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE project_checkouts SET root_path = $1 WHERE project_id = $2::text::uuid",
+                &[&root.as_ref(), &PROJECT],
+            )
+            .await?;
+        let (addr, mut rx) = stub_backend().await?;
+        let door = native_door(resolving_family(pool), unconfigured_state(addr)?);
+        for path in GET_ROUTES {
+            let request =
+                Request::get(format!("{path}?project_id={PROJECT}")).body(Body::empty())?;
+            let response = door.handle(request, PEER, false).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert!(rx.try_recv().is_err(), "{path} reached the worker");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+            match path {
+                STATUS | BRANCHES => assert_eq!(body["current_branch"], "main"),
+                COMMITS => assert_eq!(body["commits"].as_array().map(Vec::len), Some(1)),
+                DIFF => assert!(body.is_object()),
+                _ => unreachable!(),
+            }
+        }
+        let request = Request::post(format!("{CHECKOUT}?project_id={PROJECT}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"branch_name":"topic/fixture"}"#))?;
+        let response = door.handle(request, PEER, false).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            rx.try_recv().is_err(),
+            "checkout must not fall through to a worker"
+        );
+        assert_eq!(git(&["status", "--porcelain=v2", "--branch"])?, before);
+        Ok(())
+    })
+}
+
 /// Run `body` against a migrated run database's pool, then drop the database. The runtime is
 /// built here so the database is dropped outside it, even when `body` panics. Skipped when
 /// DATABASE_URL names no test hub.
