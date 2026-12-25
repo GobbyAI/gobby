@@ -159,6 +159,12 @@ impl AiFamily {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Give up the route claim and the owner's rows, before that owner retires.
+    fn unclaim(&self) {
+        self.native.store(false, Ordering::Release);
+        self.rows.follow(None);
+    }
+
     /// Whether the family is actually stopped: the held slot has no owner and no
     /// retirement, and generation is unclaimed.
     fn stopped(&self, health: &Health) -> bool {
@@ -256,7 +262,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AiFamily {
                 // The routes stay unclaimed while the previous owner retires, so
                 // an activation dropped there leaves no claim, and its retirement stays in
                 // the slot.
-                self.native.store(false, Ordering::Release);
+                self.unclaim();
             }
             retire(&mut health).await;
             let transitions = self.transitions();
@@ -264,7 +270,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AiFamily {
                 return outcome;
             }
             if activation.mode() == FamilyMode::Native {
-                *health = Health::Running(ComposedHealth::start(Arc::clone(&self.state)));
+                let composed = ComposedHealth::start(Arc::clone(&self.state));
+                self.rows.follow(Some(composed.rows()));
+                *health = Health::Running(composed);
                 self.native.store(true, Ordering::Release);
             }
             drop(transitions);
@@ -277,7 +285,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AiFamily {
             // Every deactivation joins the owner under the transition lock before it returns.
             self.begin_transition(true);
             let mut health = self.health.lock().await;
-            self.native.store(false, Ordering::Release);
+            self.unclaim();
             retire(&mut health).await;
             Ok(())
         })

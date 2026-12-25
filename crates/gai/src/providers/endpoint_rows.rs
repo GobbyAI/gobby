@@ -12,6 +12,11 @@ use super::endpoint_health::HealthRow;
 pub struct EndpointRows(Arc<Mutex<Option<watch::Receiver<Vec<HealthRow>>>>>);
 
 impl EndpointRows {
+    /// Serve `owner`'s rows from now on, or none.
+    pub(crate) fn follow(&self, owner: Option<watch::Receiver<Vec<HealthRow>>>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = owner;
+    }
+
     /// The current owner's rows in configuration order, or none while no owner runs.
     pub fn snapshot(&self) -> Vec<HealthRow> {
         self.0
