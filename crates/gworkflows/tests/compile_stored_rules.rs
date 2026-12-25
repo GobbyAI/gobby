@@ -142,6 +142,74 @@ fn reports_each_enabled_row_and_returns_one_for_refusals() {
     }
 }
 
+/// A closure event has its own helper list, as rule validation and the close path use it.
+#[test]
+fn compiles_each_row_with_the_helpers_of_its_event() {
+    let db = migrated_database().expect("census fixtures require the isolated test hub");
+    let mut client = connect_readwrite_without_grant(db.url()).expect("connect to fixture");
+    let rows = [
+        (
+            1,
+            "task_close",
+            "latest_attestation('validation') is None",
+            None,
+        ),
+        (
+            2,
+            "task_close",
+            "is_operator_tool('fixture')",
+            Some("condition"),
+        ),
+        (3, "before_tool", "is_operator_tool('fixture')", None),
+        (
+            4,
+            "before_tool",
+            "latest_attestation('validation') is None",
+            Some("condition"),
+        ),
+    ];
+    for (id, event, when, _) in rows {
+        let definition =
+            json!({"event": event, "when": when, "effects": [{"type": "block", "reason": "no"}]});
+        client
+            .execute(
+                "INSERT INTO rule_definitions (id, name, definition_json, enabled)
+                 VALUES ($1, $2, $3::text::jsonb, true)",
+                &[
+                    &Uuid::from_u128(id),
+                    &format!("row-{id}"),
+                    &definition.to_string(),
+                ],
+            )
+            .expect("seed a stored rule");
+    }
+    drop(client);
+
+    let (mut output, mut errors) = (Vec::new(), Vec::new());
+    let exit = census::run(Some(db.url()), &mut output, &mut errors);
+    assert!(errors.is_empty());
+    let output = String::from_utf8(output).expect("UTF-8 census output");
+    let mut lines: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON object per output line"))
+        .collect();
+    let summary = lines.pop();
+    let found: Vec<_> = lines
+        .iter()
+        .map(|row| json!([row["name"], row["event"], row["refusal_class"]]))
+        .collect();
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|(id, event, _, refusal)| json!([format!("row-{id}"), event, refusal]))
+        .collect();
+    assert_eq!(found, expected);
+    assert_eq!(
+        summary,
+        Some(json!({"total": 4, "compiled": 2, "refused": 2}))
+    );
+    assert_eq!(exit, ExitCode::from(1));
+}
+
 #[test]
 fn distinguishes_empty_hub_from_unreachable_hub() {
     let db = migrated_database().expect("census fixtures require the isolated test hub");
