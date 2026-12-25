@@ -3,7 +3,12 @@
 //! deletes nothing more and reports the loss; the next run under a restored lease works.
 
 use super::*;
+use crate::lifecycle::worker_channel::{attach, read_frame};
+use crate::lifecycle::worker_exchange::{ExchangeDriver, StopFlag};
+use crate::lifecycle::worker_handshake::MAX_DOMAIN_OP_REQUEST_BYTES;
+use crate::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
 use crate::periodic::registry::AttemptContext;
+use crate::periodic::unhealthy_agents::RECONCILE_OP;
 use crate::periodic::unhealthy_agents::tests::sweep_host;
 use anyhow::{Context, Result, ensure};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
@@ -15,7 +20,9 @@ use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use postgres::fallible_iterator::FallibleIterator as _;
+use std::convert::Infallible;
 use std::time::SystemTime;
+use tokio::io::AsyncWriteExt as _;
 
 const TOKEN: &str = "run-lease-fixture";
 const MACHINE: &str = "27285000-0000-4000-8000-000000000002";
@@ -25,6 +32,8 @@ const LOST: &str = "lost lease";
 const COMMS: &str = "comms-messages";
 const COMMS_FILES: &str = "comms-message-attachment-files";
 const DEFINITIONS: &str = "soft-deleted-definition-purge";
+const UNHEALTHY: &str = "unhealthy-agents";
+const IN_DOUBT_OP: &str = "terminal_spawns_in_doubt";
 
 /// Each step under test, the rows seeded for it, and the count of those it has yet to handle.
 /// Comms is last because its files are counted beside every step.
@@ -133,6 +142,8 @@ struct Fixture<'a> {
     pool: Arc<Pool>,
     storage: PathBuf,
     stop: watch::Sender<bool>,
+    /// The serving worker's client. There is none until a test sends one.
+    worker: watch::Sender<Option<WorkerOpClient>>,
 }
 
 impl Fixture<'_> {
@@ -242,12 +253,14 @@ fn with_bound_steps(test: impl FnOnce(&mut Fixture<'_>) -> Result<()>) -> Result
         .collect();
     let families: BTreeSet<_> = entries.iter().filter_map(|entry| entry.family).collect();
     let fence = WriteFence::new(TOKEN, 1);
+    let (worker, current_worker) = watch::channel(None);
     let (registry, pool) = runtime.block_on(async {
         let pool =
             Arc::new(crate::native_pools::build_serve(database.url())?.with_fence(fence.clone()));
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let mut extensions = Extensions::new();
         extensions.insert(sweep_host());
+        extensions.insert(WorkerOps::new(current_worker));
         let family = FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
             backend: None,
@@ -275,6 +288,7 @@ fn with_bound_steps(test: impl FnOnce(&mut Fixture<'_>) -> Result<()>) -> Result
     })?;
     let (stop, _) = watch::channel(false);
     test(&mut Fixture {
+        worker,
         admin: &mut admin,
         runtime: &runtime,
         registry,
@@ -318,6 +332,98 @@ fn lose_then_restore(
     Ok((observed, expected))
 }
 
+/// One unhealthy-agents pass that writes nothing: the worker ops it called and what it left.
+#[derive(Debug, PartialEq)]
+struct WorkerPass {
+    ops: Vec<String>,
+    count: Option<u64>,
+    run_unchanged: bool,
+    observed: Observed,
+}
+
+/// Answers every worker op of a pass and records its name. With `revoke`, the pool is revoked
+/// before the first answer.
+async fn answer_ops(
+    peer: &mut tokio::net::UnixStream,
+    ops: &mut Vec<String>,
+    revoke: Option<&Pool>,
+) -> Result<Infallible> {
+    loop {
+        let frame = read_frame(peer, MAX_DOMAIN_OP_REQUEST_BYTES)
+            .await
+            .map_err(|_| anyhow::anyhow!("read a worker request"))?;
+        let request: Value = serde_json::from_slice(&frame)?;
+        let op = request["body"]["op"].as_str().context("a named op")?;
+        ops.push(op.to_owned());
+        if let Some(pool) = revoke {
+            pool.revoke_fence();
+        }
+        let result = match op {
+            IN_DOUBT_OP => json!([]),
+            RECONCILE_OP => json!({"available": true, "cleaned": 1}),
+            other => anyhow::bail!("unexpected worker op {other}"),
+        };
+        let reply = serde_json::to_vec(&json!({
+            "protocol_version": WORKER_PROTOCOL_VERSION,
+            "generation": request["generation"],
+            "operation_id": request["operation_id"],
+            "result": result,
+        }))?;
+        peer.write_u32(u32::try_from(reply.len())?).await?;
+        peer.write_all(&reply).await?;
+    }
+}
+
+/// Runs unhealthy agents once over a real worker link. The running run has a terminal, so the
+/// pass asks the worker about it, and recovery owns the run, so the pass leaves it alone.
+fn pass_without_writes(lose: bool) -> Result<WorkerPass> {
+    const RUN: &str = "SELECT to_jsonb(agent_runs)::text FROM agent_runs";
+    let mut seen = None;
+    with_bound_steps(|fixture| {
+        fixture.admin.batch_execute(
+            "INSERT INTO terminals
+               (id, backend, ownership, state, spawn_key, machine_id, project_id) VALUES
+               ('27285000-0000-4000-8000-000000000008', 'native', 'gobby', 'pending', 'run-lease',
+                '27285000-0000-4000-8000-000000000002', '27285000-0000-4000-8000-000000000003');
+             UPDATE agent_runs SET terminal_id = '27285000-0000-4000-8000-000000000008',
+               resume_metadata_json = '{\"reconciliation_pending\": true}';",
+        )?;
+        let before: String = fixture.admin.query_one(RUN, &[])?.get(0);
+        let run = fixture.begin(UNHEALTHY)?;
+        let mut ops = Vec::new();
+        let outcome = fixture.runtime.block_on(async {
+            let mut spawn = attach(WorkerSession::new(1).expect("a nonzero generation"))?;
+            let peer = std::os::unix::net::UnixStream::from(spawn.child_fds.remove(0));
+            peer.set_nonblocking(true)?;
+            let mut peer = tokio::net::UnixStream::from_std(peer)?;
+            let (retire, _retires) = tokio::sync::mpsc::unbounded_channel();
+            let (driver, exchange) = ExchangeDriver::spawn(
+                spawn.attachment.link,
+                spawn.attachment.session,
+                retire.clone(),
+            );
+            let client =
+                WorkerOpClient::new(exchange, driver.generation(), StopFlag::new(), retire);
+            fixture.worker.send_replace(Some(client));
+            let revoke = lose.then_some(fixture.pool.as_ref());
+            tokio::select! {
+                outcome = run => Ok(outcome),
+                answers = answer_ops(&mut peer, &mut ops, revoke) => match answers? {},
+            }
+        });
+        let outcome: NativeOutcome = outcome.map_err(|error: anyhow::Error| error)?;
+        let after: String = fixture.admin.query_one(RUN, &[])?.get(0);
+        seen = Some(WorkerPass {
+            ops,
+            count: outcome.count,
+            run_unchanged: before == after,
+            observed: fixture.observe(UNHEALTHY, outcome)?,
+        });
+        Ok(())
+    })?;
+    seen.context("the pass ran")
+}
+
 /// The pool is revoked before the hub's epoch moves, so only the check at run can refuse.
 #[test]
 fn a_revoked_pool_stops_every_step_until_it_is_rebound() -> Result<()> {
@@ -343,6 +449,56 @@ fn a_raised_epoch_stops_every_step_until_it_is_restored() -> Result<()> {
         |fixture| fixture.set_epoch(1),
     )?;
     assert_eq!(observed, expected, "without the lease, then with it back");
+    Ok(())
+}
+
+/// The pool is armed for the next lease, so a check that it is armed at all passes. Steps built
+/// under the old lease must still refuse.
+#[test]
+fn a_step_of_an_old_lease_does_nothing_under_the_next_one() -> Result<()> {
+    let (observed, expected) = lose_then_restore(
+        |fixture| {
+            fixture.set_epoch(2)?;
+            fixture.pool.rebind_fence(WriteFence::new(TOKEN, 2));
+            Ok(())
+        },
+        |fixture| {
+            fixture.set_epoch(1)?;
+            fixture.pool.rebind_fence(WriteFence::new(TOKEN, 1));
+            Ok(())
+        },
+    )?;
+    assert_eq!(observed, expected, "under the next lease, then its own");
+    Ok(())
+}
+
+/// Nothing is refused in this pass, because it writes nothing. Only a check of the lease itself
+/// can keep the worker op from being called.
+#[test]
+fn a_lease_lost_in_a_pass_without_writes_stops_the_worker_op() -> Result<()> {
+    let lost = pass_without_writes(true)?;
+    let control = pass_without_writes(false)?;
+
+    let expected = |ops: &[&str], count, ok, error: Option<&str>| WorkerPass {
+        ops: ops.iter().map(|op| (*op).to_owned()).collect(),
+        count,
+        run_unchanged: true,
+        observed: Observed {
+            step: UNHEALTHY,
+            rows: 1,
+            files: 1,
+            ok,
+            error: error.map(str::to_owned),
+        },
+    };
+    assert_eq!(
+        [lost, control],
+        [
+            expected(&[IN_DOUBT_OP], None, false, Some(LOST)),
+            expected(&[IN_DOUBT_OP, RECONCILE_OP], Some(1), true, None),
+        ],
+        "the lease lost during the pass, then kept"
+    );
     Ok(())
 }
 
