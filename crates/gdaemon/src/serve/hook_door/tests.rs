@@ -103,6 +103,56 @@ async fn native_hook_door_registers_its_shared_recovery_drain() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn native_hook_door_uses_the_configured_live_ack_wait_budget() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let inbox = home.path().join("hooks/inbox");
+    fs::create_dir_all(&inbox)?;
+    let mut inputs = test_inputs(home.path());
+    fs::write(home.path().join("machine_id"), inputs.hub.to_string())?;
+    let mut epoch = ConfigEpoch::unpublished();
+    Arc::make_mut(&mut epoch.active_values).insert(
+        "hooks.hook_inbox_barrier_budget_seconds".into(),
+        json!(0.05),
+    );
+    let (_publisher, config) = config_channel(epoch);
+    inputs.observer.config = config;
+    let (served, _, lane, _) = inbox_registration_fixture(inputs, RouteBackend::Native).await;
+    let drain = lane.context("the hook lane must receive the shared native drain")?;
+    let ctx = FamilyContext::unconfigured();
+    drain
+        .run(
+            &ctx,
+            StepInput {
+                spawn: SpawnKind::FirstStart,
+                restart_horizon_ms: 0,
+                drain: None,
+                outcome: None,
+                barrier: None,
+                barrier_complete: None,
+            },
+        )
+        .await?;
+
+    let lock =
+        crate::hook_spool::prepare_drain(&inbox)?.context("acquire the fixture drain lock")?;
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        drain.settle_acks(crate::hook_inbox_drain::AckWait::Live),
+    )
+    .await;
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    drop(lock);
+    shutdown(Some(served)).await;
+    assert_eq!(
+        result.context("the configured 50ms budget expires before the 2s guard")??,
+        0
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn proxy_hook_door_leaves_recovery_inbox_unregistered() -> Result<()> {
     let home = tempfile::tempdir()?;
