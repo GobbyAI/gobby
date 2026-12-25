@@ -179,6 +179,36 @@ fn terminal_redaction_scrubs_bare_jwts() {
     }
 }
 
+/// Redacts a bare synthetic token whose parts after the header are `rest`. It must go whole.
+#[track_caller]
+fn assert_token_goes_whole(rest: &[&str]) {
+    let header = ["ey", "J", "SYNTHETICHEADER00000"].concat();
+    let token = format!("{header}.{}", rest.join("."));
+    assert_redacts(&format!("id {token} rejected"), "id eyJ<redacted> rejected");
+}
+
+/// An encrypted token with a direct key has an empty second part.
+#[test]
+fn terminal_redaction_scrubs_an_encrypted_token_with_an_empty_key_part() {
+    assert_token_goes_whole(&["", "SYNTHETICIV", "SYNTHETIC_-TEXT", "SYNTHETICTAG"]);
+}
+
+#[test]
+fn terminal_redaction_scrubs_all_five_parts_of_an_encrypted_token() {
+    assert_token_goes_whole(&[
+        "SYNTHETICKEY",
+        "SYNTHETICIV",
+        "SYNTHETIC_-TEXT",
+        "SYNTHETICTAG",
+    ]);
+}
+
+/// An unsigned JWT ends in a dot.
+#[test]
+fn terminal_redaction_scrubs_a_jwt_with_an_empty_signature() {
+    assert_token_goes_whole(&["SYNTHETIC_-PAYLOAD00", ""]);
+}
+
 /// A part of a JWT can look like another key form. Replacing that piece first would break the
 /// token up and leave the rest of it readable.
 #[test]
