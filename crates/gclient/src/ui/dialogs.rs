@@ -207,7 +207,9 @@ pub enum Dialog {
         entry_id: String,
         prompt: String,
         options: Vec<String>,
-        selected: usize,
+        /// The option Enter answers with. None until the user picks one, when
+        /// this prompt replaced one that was open.
+        selected: Option<usize>,
         text: String,
     },
 }
@@ -610,7 +612,7 @@ pub fn render_respond(
     chrome: &Chrome,
     prompt: &str,
     options: &[String],
-    selected: usize,
+    selected: Option<usize>,
     text: &str,
 ) -> Vec<Rect> {
     let p = &chrome.palette;
@@ -641,7 +643,7 @@ pub fn render_respond(
         .zip(modal_choice_rows(rows[3], options.len(), 1))
         .enumerate()
     {
-        let is_selected = idx == selected;
+        let is_selected = Some(idx) == selected;
         let marker = if is_selected { " ▸ " } else { "   " };
         let style = if is_selected {
             Style::default()

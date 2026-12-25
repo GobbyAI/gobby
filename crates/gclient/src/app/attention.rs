@@ -105,19 +105,20 @@ fn present_attention(
         chrome.notify(toast);
         return;
     };
-    present_prompt(chrome, pending_attention, prompt);
+    present_prompt(chrome, pending_attention, prompt, Some(0));
 }
 
 fn present_prompt(
     chrome: &mut Chrome,
     pending_attention: &mut Option<PendingAttention>,
     prompt: Prompt,
+    selected: Option<usize>,
 ) {
     chrome.dialog = Some(Dialog::Respond {
         entry_id: prompt.pending.entry_id.clone(),
         prompt: prompt.prompt,
         options: prompt.options,
-        selected: 0,
+        selected,
         text: String::new(),
     });
     chrome.mode = Mode::Respond;
@@ -211,14 +212,15 @@ fn adjust_selection(chrome: &mut Chrome, delta: isize) {
     else {
         return;
     };
-    if options.is_empty() {
+    let Some(last) = options.len().checked_sub(1) else {
         return;
-    }
-    if delta < 0 {
-        *selected = selected.saturating_sub(1);
-    } else {
-        *selected = (*selected + 1).min(options.len() - 1);
-    }
+    };
+    *selected = Some(match *selected {
+        Some(index) if delta < 0 => index.saturating_sub(1),
+        Some(index) => (index + 1).min(last),
+        None if delta < 0 => last,
+        None => 0,
+    });
 }
 
 /// Take the pending prompt before the answer is sent, so it is answered once
@@ -232,7 +234,8 @@ fn submit_response(
     let Some(Dialog::Respond { selected, text, .. }) = &chrome.dialog else {
         return None;
     };
-    let answer = if let Some(option) = pending.option_values.get(*selected) {
+    let option = selected.and_then(|index| pending.option_values.get(index));
+    let answer = if let Some(option) = option {
         Answer::option(&pending.fingerprint, *option)
     } else if !text.is_empty() {
         Answer::text(&pending.fingerprint, text)
@@ -305,7 +308,9 @@ pub(super) fn apply_response(
                 chrome.dialog = None;
                 chrome.mode = Mode::Terminal;
                 if let Some(prompt) = current {
-                    present_prompt(chrome, &mut workspace.pending_attention, prompt);
+                    // Nobody has read this prompt yet, so a second Enter meant
+                    // for the old one must not answer it.
+                    present_prompt(chrome, &mut workspace.pending_attention, prompt, None);
                 }
             } else if dialog_open {
                 workspace.pending_attention = Some(pending);

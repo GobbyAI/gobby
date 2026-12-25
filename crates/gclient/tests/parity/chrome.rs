@@ -590,7 +590,7 @@ parity_tests! {
                 entry_id: "keybinding-v2".into(),
                 prompt: "Keybinding syntax changed".into(),
                 options: Vec::new(),
-                selected: 0,
+                selected: Some(0),
                 text: String::new(),
             });
             // upstream's config-diagnostic bar is gone (D3); the warning is a
