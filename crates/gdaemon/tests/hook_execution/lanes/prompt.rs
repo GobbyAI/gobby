@@ -390,6 +390,7 @@ fn help_decision(hub: &Hub, session_id: Option<Uuid>) -> Result<(HookDecision, b
             admission: &mut admission,
             ownership: None,
             session_queries: None,
+            task_queries: None,
         }))
         .map_err(|error| anyhow::anyhow!("the driver failed: {error:?}"))?;
     Ok((outcome.response.decision, inner.seen().is_some()))

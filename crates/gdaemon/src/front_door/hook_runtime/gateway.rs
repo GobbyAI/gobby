@@ -18,6 +18,7 @@ use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_tasks::git::{registered_overlay, require_root};
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
+use gobby_workflows::condition::rule_queries::TaskQueries;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver,
 };
@@ -31,7 +32,7 @@ use super::helper_queries::HookRuleHelperQueries;
 use super::policy::{PendingToolContexts, RegisteredTools, SessionActivation, reconcile_ahead};
 use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
-use crate::hook_rule_queries::HookRuleSessionQueries;
+use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
 use crate::mcp::authority::AuthorizedScope;
 use crate::mcp::dispatch::{
     CallContext, CanonicalCall, DirectCompletionTarget, InstalledScope, PolicyError, PolicyOutcome,
@@ -247,6 +248,8 @@ impl GatewayPolicy {
                 hook_definition_reads(Arc::clone(&self.pool))(),
             )
         });
+        let mut tasks =
+            project.map(|id| HookRuleTaskQueries::new(&self.pool, ProjectScope::Confined(id)));
         if let (Some(attempt), Some(fence), Some(row)) = (
             ctx.failure_attempt.get(),
             failure_fence,
@@ -287,6 +290,9 @@ impl GatewayPolicy {
                 session_queries: helpers
                     .as_mut()
                     .map(|helpers| helpers as &mut (dyn HelperQueries + Send)),
+                task_queries: tasks
+                    .as_mut()
+                    .map(|tasks| tasks as &mut (dyn TaskQueries + Send)),
             })
             .await;
         let response = match evaluated {

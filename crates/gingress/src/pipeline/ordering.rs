@@ -899,6 +899,7 @@ async fn evaluate_rules(
             admission,
             ownership: None,
             session_queries: None,
+            task_queries: None,
         })
         .await;
     let outcome = match result {
