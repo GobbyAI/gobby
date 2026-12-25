@@ -28,6 +28,10 @@ use crate::hook_handlers::session_end::{SessionEndStep, SessionEndTerminal};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
+#[cfg(test)]
+#[path = "tests/step_lock_order.rs"]
+mod step_lock_order;
+
 const EPIC_DIR: &str = "_agent_workspace_epic_dir";
 
 pub(super) struct LaneEnd {

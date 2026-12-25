@@ -16,6 +16,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::processor::Processor;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
@@ -263,6 +264,37 @@ fn run(test: impl AsyncFnOnce(Homes, Arc<Pool>) -> anyhow::Result<()>) -> anyhow
         .block_on(async {
             let pool = pool(&database)?;
             test(homes, pool).await
+        })
+}
+
+pub(super) fn with_step_lock_lanes(
+    test: impl AsyncFnOnce(
+        Arc<Pool>,
+        super::services::LaneEnd,
+        Uuid,
+        HookMutationScope,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let homes = homes()?;
+    let db = database(&homes.transcript)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Arc::new(Pool::build(
+                db.url(),
+                PoolSettings {
+                    max_size: 3,
+                    application_name: "gobby-gdaemon-end-locks".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            let lane = super::services::LaneEnd::new(&handles(Arc::clone(&pool), &homes));
+            let scope = HookMutationScope {
+                machine_id: uuid(HUB),
+                project_id: uuid(PROJECT),
+            };
+            test(pool, lane, uuid(SESSION), scope).await
         })
 }
 
