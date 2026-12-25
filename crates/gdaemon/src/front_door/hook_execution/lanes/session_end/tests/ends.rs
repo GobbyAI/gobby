@@ -699,6 +699,57 @@ fn session_end_outside_the_project_links_nothing_and_still_ends() -> anyhow::Res
     })
 }
 
+/// An in-process restart re-arms the pool under the next lease. A link task from before it keeps
+/// the fence its end came in under, so only a link queued under the new lease is stored.
+#[test]
+fn a_link_task_from_before_a_restart_stores_nothing_under_the_next_lease() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let root = fixture.homes.user_home.join("checkout");
+        tagged_repo(&root)?;
+        register_checkout(&fixture, &root).await?;
+        fixture.seed_task(json!([])).await?;
+        let link = async || {
+            let owner = WakeBinding {
+                session: uuid(SESSION),
+                scope: scope(),
+                source: "claude",
+                external_id: "end-lane-live",
+            };
+            let cwd = root.to_str().context("a UTF-8 checkout path")?;
+            fixture
+                .lanes
+                .end_services()
+                .apply(owner, SessionEndStep::EnqueueAutoLink { cwd: Some(cwd) })
+                .await
+                .map_err(|error| anyhow::anyhow!("the link was refused: {error:?}"))
+        };
+        let before = fixture.pool.capture_fence();
+        fixture
+            .sql("UPDATE deployment_runtime SET fencing_epoch = 2")
+            .await?;
+        fixture.pool.rebind_fence(WriteFence::new(FENCE, 2));
+        before.clone().scope(link()).await?;
+        tokio::time::timeout(LINK_WAIT, async {
+            while !before.refused() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("the old link task never reached its first write")?;
+        assert_eq!(fixture.commits().await?, json!([]), "the old lease's link");
+        link().await.context("control")?;
+        tokio::time::timeout(LINK_WAIT, async {
+            while fixture.commits().await? == json!([]) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("the control's commit was never linked")??;
+        Ok(())
+    })
+}
+
 /// Git runs on this machine's checkouts only, so a session stored and admitted on another
 /// machine queues no link. Python's worker links whatever session ends on its daemon.
 #[test]

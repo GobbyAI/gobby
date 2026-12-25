@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
 use gobby_core::family::lifecycle::{Activation, HookError, StopFailure, StopMode};
-use gobby_core::family::{ConfigEpoch, Extensions};
+use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::postgres_pool::{PoolSettings, TransactionError};
 use gobby_core::route_family::RouteFamily;
 use gobby_daemon::family_start::{ConfigEpochSource, PrepareInputs, prepare};
@@ -20,8 +20,9 @@ use gobby_daemon::front_door::routes::terminal_route_latch;
 use gobby_daemon::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
 use gobby_daemon::lifecycle::backend::{BackendConfig, BackendSupervisor};
 use gobby_daemon::lifecycle::pid_file::{Role, claim_pid_file};
-use gobby_daemon::lifecycle::stop::budget::TEARDOWN_END;
-use gobby_daemon::lifecycle::stop::control::{StopControl, StopIntent, StopRequest};
+use gobby_daemon::lifecycle::shutdown_intent::MarkerIntent;
+use gobby_daemon::lifecycle::stop::budget::{TEARDOWN, TEARDOWN_END};
+use gobby_daemon::lifecycle::stop::control::{MarkerSpec, StopControl, StopIntent, StopRequest};
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::state::RuntimeState;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
@@ -62,7 +63,10 @@ async fn settled(pool: &Pool) -> Result<Settled> {
 /// planning label.
 fn managed_hub() -> Result<Hub> {
     // Each lifetime's own lease arms this pool's fence.
-    let hub = summarized(Hub::new(Some(HUB))?)?;
+    managed(summarized(Hub::new(Some(HUB))?)?)
+}
+
+fn managed(hub: Hub) -> Result<Hub> {
     hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
     connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
         "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
@@ -257,16 +261,59 @@ impl ConfigEpochSource for NoStoredEpoch {
     }
 }
 
-/// One daemon lifetime over the hub's pool: the runtime owner with its lease and no worker, and
-/// the hook door sharing its stop control.
+/// The managed end as ghook queued it, with the ledger and door that replay it.
+struct Queued {
+    ledger: Ledger,
+    ingress: Door,
+    envelope: Value,
+    machine: uuid::Uuid,
+    session: uuid::Uuid,
+}
+
+impl Queued {
+    fn new(hub: &Hub) -> Result<Arc<Self>> {
+        let mut envelope = queued_end(hub);
+        envelope["input_data"]["terminal_context"] = json!({"gobby_agent_run_id": RUN});
+        let inbox = hub.home.join("hook-inbox");
+        std::fs::create_dir_all(&inbox)?;
+        Ok(Arc::new(Self {
+            ledger: Ledger::new(inbox),
+            ingress: Door::default(),
+            envelope,
+            machine: uuid::Uuid::parse_str(HUB)?,
+            session: uuid::Uuid::parse_str(SESSION)?,
+        }))
+    }
+
+    async fn replay(&self, execution: Arc<HookExecution>) -> ReplayOutcome {
+        let replay = Replay {
+            ledger: &self.ledger,
+            envelope_id: ENVELOPE_ID,
+            envelope: &self.envelope,
+            hub: self.machine,
+            session: Some(self.session),
+            timeout: Duration::from_secs(5),
+        };
+        self.ingress
+            .replay(replay, |delivery| {
+                Box::pin(async move { execution.replay(delivery).await })
+            })
+            .await
+    }
+}
+
+/// One daemon lifetime over the hub's pool: the runtime owner with its lease, and the hook door
+/// sharing its stop control.
 struct Daemon {
     door: Arc<HookExecution>,
+    pass: Arc<Recorder>,
     end: Arc<HeldEnd>,
     summaries: Arc<FailedSummary>,
     service: &'static Service,
     control: StopControl,
+    worker: watch::Receiver<BackendStatus>,
     owner: tokio::task::JoinHandle<Result<()>>,
-    _stop: watch::Sender<bool>,
+    shutdown: watch::Sender<bool>,
     _home: tempfile::TempDir,
 }
 
@@ -277,7 +324,18 @@ impl Drop for Daemon {
 }
 
 impl Daemon {
+    /// A lifetime with no worker.
     async fn start(hub: &Hub, end: Arc<HeldEnd>, pauses: bool) -> Result<Self> {
+        Self::start_over(hub, end, pauses, None).await
+    }
+
+    /// A lifetime whose worker, when it has one, runs `worker`, a JSON argv.
+    async fn start_over(
+        hub: &Hub,
+        end: Arc<HeldEnd>,
+        pauses: bool,
+        worker: Option<&str>,
+    ) -> Result<Self> {
         let home = tempfile::tempdir()?;
         let lease_pool = Arc::new(Pool::build(
             hub.database.url(),
@@ -297,16 +355,19 @@ impl Daemon {
         let lease = Arc::new(NamedLock::new(lease));
         let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
             .context("test PID claim")?;
-        let config = BackendConfig::from_command_json(home.path(), None)?;
+        let config = BackendConfig::from_command_json(home.path(), worker)?;
         let write_token = config.write_token.clone();
-        let supervisor = BackendSupervisor::with_runner(
+        let mut supervisor = BackendSupervisor::with_runner(
             Some(Arc::clone(&lease)),
             claim,
             config,
             RunnerMode::Rust,
-        )
-        .without_child();
+        );
+        if worker.is_none() {
+            supervisor = supervisor.without_child();
+        }
         let control = supervisor.stop_control();
+        let worker = supervisor.subscribe();
         let state = RuntimeState {
             mode: RunMode::Hub,
             lease: Some(lease),
@@ -386,20 +447,39 @@ impl Daemon {
         let door = Arc::new(binding_with_summary_model(hub, parts, Some(model)));
         Ok(Self {
             door,
+            pass,
             end,
             summaries,
             service,
             control,
+            worker,
             owner,
-            _stop: stop,
+            shutdown: stop,
             _home: home,
         })
+    }
+
+    /// The pid of a running worker other than `last`.
+    async fn worker_after(&mut self, last: Option<u32>) -> Result<u32> {
+        let spawned = self.worker.wait_for(
+            |status| matches!(status, BackendStatus::Starting { pid } if Some(*pid) != last),
+        );
+        match *timeout(PROMPT, spawned).await.context("no new worker")?? {
+            BackendStatus::Starting { pid } => Ok(pid),
+            _ => Err(anyhow!("the worker is not running")),
+        }
     }
 
     /// Delivers the managed end and returns once it is held after its status write.
     async fn hold_an_end(&self, hub: &Hub) -> Result<tokio::task::JoinHandle<bool>> {
         let (door, delivery) = (Arc::clone(&self.door), managed_end(hub).admitted());
         let ending = tokio::spawn(async move { door.execute(delivery).await.is_ok() });
+        self.held(hub).await?;
+        Ok(ending)
+    }
+
+    /// Returns once an end is held after its status write.
+    async fn held(&self, hub: &Hub) -> Result<()> {
         timeout(PROMPT, self.end.reached.notified())
             .await
             .context("the end never reached its run's completion")?;
@@ -409,18 +489,38 @@ impl Daemon {
             ("expired", false),
             "the end is held between its status write and its run"
         );
-        Ok(ending)
+        Ok(())
     }
 
     /// Commits a process-ending stop begun at `t0`.
     fn stop(&self, t0: Instant) -> Result<()> {
-        let reservation = (self.control.begin(t0)).map_err(|error| anyhow!("begin: {error:?}"))?;
-        let handed = reservation.hand_off(StopRequest {
+        let request = StopRequest {
             intent: StopIntent::Stop,
             drain_terminals: false,
             source: "http_shutdown",
             marker: None,
-        });
+        };
+        self.commit(t0, request)
+    }
+
+    /// Commits the restart that replaces the worker and keeps this process.
+    fn restart(&self) -> Result<()> {
+        let request = StopRequest {
+            intent: StopIntent::Restart,
+            drain_terminals: false,
+            source: "http_restart",
+            marker: Some(MarkerSpec {
+                source: "http_restart",
+                intent: MarkerIntent::Restart,
+                details: serde_json::Map::new(),
+            }),
+        };
+        self.commit(Instant::now(), request)
+    }
+
+    fn commit(&self, t0: Instant, request: StopRequest) -> Result<()> {
+        let reservation = (self.control.begin(t0)).map_err(|error| anyhow!("begin: {error:?}"))?;
+        let handed = reservation.hand_off(request);
         ensure!(handed.is_ok(), "the running supervisor receives the stop");
         Ok(())
     }
@@ -486,29 +586,8 @@ fn a_stop_waits_for_a_held_end_before_it_revokes_the_fence() -> Result<()> {
 #[test]
 fn an_end_after_the_close_writes_nothing_and_replays_whole_in_the_next_lifetime() -> Result<()> {
     let hub = managed_hub()?;
-    let mut envelope = queued_end(&hub);
-    envelope["input_data"]["terminal_context"] = json!({"gobby_agent_run_id": RUN});
-    let inbox = hub.home.join("hook-inbox");
-    std::fs::create_dir_all(&inbox)?;
-    let ledger = Ledger::new(inbox);
-    let ingress = Door::default();
-    let (machine, session) = (uuid::Uuid::parse_str(HUB)?, uuid::Uuid::parse_str(SESSION)?);
+    let queued = Queued::new(&hub)?;
     runtime()?.block_on(async {
-        let replay = async |execution: Arc<HookExecution>| {
-            let replay = Replay {
-                ledger: &ledger,
-                envelope_id: ENVELOPE_ID,
-                envelope: &envelope,
-                hub: machine,
-                session: Some(session),
-                timeout: Duration::from_secs(5),
-            };
-            ingress
-                .replay(replay, |delivery| {
-                    Box::pin(async move { execution.replay(delivery).await })
-                })
-                .await
-        };
         let before = rows(&hub.pool).await?;
         // The service's stop is held, so the fence stays open and only the close can refuse.
         let mut daemon = Daemon::start(&hub, HeldEnd::new(&hub, false, false)?, true).await?;
@@ -525,11 +604,13 @@ fn an_end_after_the_close_writes_nothing_and_replays_whole_in_the_next_lifetime(
             ),
             "a late end gets the retry answer"
         );
+        assert_eq!(daemon.pass.seen(), None, "a late end runs no rule");
         assert_eq!(
-            replay(Arc::clone(&daemon.door)).await,
+            queued.replay(Arc::clone(&daemon.door)).await,
             ReplayOutcome::Failed,
             "a late replay stays queued"
         );
+        assert_eq!(daemon.pass.seen(), None, "a late replay runs no rule");
         assert!(fence_open(&hub.pool).await?);
         assert_eq!(*daemon.end.steps.lock().unwrap(), Vec::<String>::new());
         assert_eq!(rows(&hub.pool).await?, before);
@@ -539,7 +620,14 @@ fn an_end_after_the_close_writes_nothing_and_replays_whole_in_the_next_lifetime(
         daemon.ended(PROMPT).await?;
 
         let next = Daemon::start(&hub, HeldEnd::new(&hub, false, false)?, false).await?;
-        assert_eq!(replay(Arc::clone(&next.door)).await, ReplayOutcome::Settled);
+        assert_eq!(
+            queued.replay(Arc::clone(&next.door)).await,
+            ReplayOutcome::Settled
+        );
+        assert!(
+            next.pass.seen().is_some(),
+            "the next lifetime runs its rules"
+        );
         assert_eq!(settled(&hub.pool).await?, whole());
         assert_eq!(next.service.deliveries.0.lock().unwrap().len(), 1);
         Ok(())
@@ -611,5 +699,155 @@ fn a_panicking_end_releases_the_stop() -> Result<()> {
 #[test]
 fn a_cancelled_end_releases_the_stop() -> Result<()> {
     assert!(stops_once_the_end_leaves(false)?, "the services stopped");
+    Ok(())
+}
+
+/// Row e: a restart that keeps the process admits the end sent while it runs, or after it when
+/// not `held`, and does not wait for it. Returns what the end left and its hand-offs.
+fn ends_around_a_restart(held: bool) -> Result<(Settled, usize)> {
+    let hub = managed_hub()?;
+    runtime()?.block_on(async {
+        let end = HeldEnd::new(&hub, held, false)?;
+        let worker = Some(r#"["/bin/sleep","60"]"#);
+        let mut daemon = Daemon::start_over(&hub, end, false, worker).await?;
+        let first = daemon.worker_after(None).await?;
+        daemon.restart()?;
+        if held {
+            let ending = daemon.hold_an_end(&hub).await?;
+            daemon.worker_after(Some(first)).await?;
+            ensure!(!ending.is_finished(), "the restart ended before the end");
+            daemon.end.resume.notify_one();
+            ensure!(timeout(PROMPT, ending).await??, "the held end is answered");
+        } else {
+            daemon.worker_after(Some(first)).await?;
+            let after = daemon.door.execute(managed_end(&hub).admitted()).await;
+            ensure!(after.is_ok(), "the end after the restart is answered");
+        }
+        ensure!(daemon.at_stop().is_none(), "the services kept running");
+        ensure!(fence_open(&hub.pool).await?, "the lease was kept");
+        let left = settled(&hub.pool).await?;
+        let delivered = daemon.service.deliveries.0.lock().unwrap().len();
+        daemon.stop(Instant::now())?;
+        daemon.ended(PROMPT).await?;
+        Ok((left, delivered))
+    })
+}
+
+#[test]
+fn a_restart_does_not_wait_for_the_end_it_admits() -> Result<()> {
+    assert_eq!(ends_around_a_restart(true)?, (whole(), 1));
+    Ok(())
+}
+
+#[test]
+fn an_end_after_a_restart_runs_whole() -> Result<()> {
+    assert_eq!(ends_around_a_restart(false)?, (whole(), 1));
+    Ok(())
+}
+
+/// r8: the shutdown flag ends the process with no committed stop. The held end is cut at the
+/// teardown's bound, commits nothing once released, and runs whole in the next lifetime.
+#[test]
+fn an_end_cut_without_a_committed_stop_writes_nothing_more_and_replays_once() -> Result<()> {
+    let hub = managed_hub()?;
+    let queued = Queued::new(&hub)?;
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    runtime()?.block_on(async {
+        let mut daemon = Daemon::start(&hub, HeldEnd::new(&hub, true, false)?, false).await?;
+        let (replayed, door) = (Arc::clone(&queued), Arc::clone(&daemon.door));
+        let ending = tokio::spawn(async move { replayed.replay(door).await });
+        daemon.held(&hub).await?;
+        let held = rows(&hub.pool).await?;
+
+        let ending_at = Instant::now();
+        daemon.shutdown.send_replace(true);
+        daemon.assert_waits().await;
+        daemon.ended(PROMPT).await?;
+        let took = ending_at.elapsed();
+        assert!(took < TEARDOWN, "the process took {took:?} to end");
+        assert!(daemon.at_stop().is_some(), "the services still stopped");
+        let warned = (logs.lines().into_iter())
+            .filter(|line| {
+                line.contains("session ends outlasted the stop") && line.contains("held=1")
+            })
+            .count();
+        assert_eq!(warned, 1, "one count is logged when the bound runs out");
+
+        daemon.end.resume.notify_one();
+        assert_eq!(
+            timeout(PROMPT, ending).await??,
+            ReplayOutcome::Failed,
+            "a cut end stays queued"
+        );
+        assert_eq!(rows(&hub.pool).await?, held, "a cut end commits nothing");
+        assert_eq!(daemon.summaries.0.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.service.deliveries.0.lock().unwrap().len(), 0);
+
+        let next = Daemon::start(&hub, HeldEnd::new(&hub, false, false)?, false).await?;
+        for replay in ["first", "second"] {
+            assert_eq!(
+                queued.replay(Arc::clone(&next.door)).await,
+                ReplayOutcome::Settled,
+                "the {replay} replay"
+            );
+            assert_eq!(settled(&hub.pool).await?, whole());
+            assert_eq!(next.service.deliveries.0.lock().unwrap().len(), 1);
+        }
+        Ok(())
+    })
+}
+
+/// An end admitted under a lease that is gone, on a pool that was armed for it. Returns whether
+/// the end wrote or handed off anything. The same end then runs whole under a live lease.
+fn an_end_without_its_lease_writes(superseded: bool) -> Result<bool> {
+    let hub = managed(summary_hub()?)?;
+    let deliveries = Arc::new(Deliveries::default());
+    let summaries = Arc::new(FailedSummary::default());
+    let mut parts = Parts::with(&Recorder::new(allow));
+    parts.completion = Some(deliveries.clone());
+    let model = SummaryModelPort(summaries.clone());
+    let door = binding_with_summary_model(&hub, parts, Some(model));
+    runtime()?.block_on(async {
+        let before = rows(&hub.pool).await?;
+        let admitted = hub.pool.capture_fence();
+        let next = WriteFence::new(DEPLOYMENT, 2);
+        if superseded {
+            let raise = "UPDATE deployment_runtime SET fencing_epoch = 2";
+            hub.pool.get().await?.batch_execute(raise).await?;
+            // The pool already holds the next lease; the end keeps the one it came in under.
+            hub.pool.rebind_fence(next);
+            let _ = (admitted.scope(door.execute(managed_end(&hub).admitted()))).await;
+        } else {
+            hub.pool.revoke_fence();
+            let _ = door.execute(managed_end(&hub).admitted()).await;
+            hub.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+        }
+        let wrote = rows(&hub.pool).await? != before
+            || summaries.0.load(Ordering::SeqCst) != 0
+            || !deliveries.0.lock().unwrap().is_empty();
+
+        let control = door.execute(managed_end(&hub).admitted()).await;
+        ensure!(control.is_ok(), "the control end is answered");
+        ensure!(settled(&hub.pool).await? == whole(), "the control end runs");
+        Ok(wrote)
+    })
+}
+
+#[test]
+fn an_end_under_a_superseded_lease_writes_nothing() -> Result<()> {
+    assert!(!an_end_without_its_lease_writes(true)?);
+    Ok(())
+}
+
+#[test]
+fn an_end_under_a_revoked_lease_writes_nothing() -> Result<()> {
+    assert!(!an_end_without_its_lease_writes(false)?);
     Ok(())
 }
