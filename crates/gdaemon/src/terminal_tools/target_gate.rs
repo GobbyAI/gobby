@@ -18,6 +18,8 @@ pub(crate) struct NativeTargetGate {
     pool: Arc<Pool>,
     routes: TerminalRouteSlot,
     ledger: Arc<Mutex<ComposerLedger>>,
+    #[cfg(test)]
+    pub(crate) writer_waiting: tokio::sync::Notify,
 }
 
 impl NativeTargetGate {
@@ -26,7 +28,13 @@ impl NativeTargetGate {
         routes: TerminalRouteSlot,
         ledger: Arc<Mutex<ComposerLedger>>,
     ) -> Arc<Self> {
-        Arc::new(Self { pool, routes, ledger })
+        Arc::new(Self {
+            pool,
+            routes,
+            ledger,
+            #[cfg(test)]
+            writer_waiting: tokio::sync::Notify::new(),
+        })
     }
 
     pub(crate) fn release_port(self: &Arc<Self>) -> ComposerReleasePort {
@@ -70,7 +78,19 @@ impl ComposerRelease for NativeTargetGate {
                 })?;
             let session = Uuid::parse_str(session_id).map_err(|_| unavailable())?;
             let route = self.route().ok_or_else(unavailable)?;
-            let _hold = route.coordinator().lock_verified_submit(bound.id).await;
+            let lock = route.coordinator().lock_verified_submit(bound.id);
+            #[cfg(test)]
+            let lock = {
+                let mut lock = Box::pin(lock);
+                std::future::poll_fn(move |cx| {
+                    let result = std::future::Future::poll(lock.as_mut(), cx);
+                    if result.is_pending() {
+                        self.writer_waiting.notify_one();
+                    }
+                    result
+                })
+            };
+            let _hold = lock.await;
             let mut ledger = self.ledger.lock().await;
             let released = self.pool.transaction(None, async |tx| {
                 // Keep replacement of this pane from racing the ledger update.

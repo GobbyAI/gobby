@@ -234,6 +234,7 @@ mod native_release {
     const OTHER_PANE: &str = "26000000-0000-4000-8000-000000000098";
 
     struct NativeFixture {
+        gate: Arc<NativeTargetGate>,
         registry: ToolRegistry,
         ledger: Arc<AsyncMutex<ComposerLedger>>,
         pool: Arc<Pool>,
@@ -279,6 +280,7 @@ mod native_release {
                 .with_composer_release(gate.release_port());
             let registry = ToolRegistry::new(vec![Box::new(sessions)])?;
             Ok(Self {
+                gate,
                 registry,
                 ledger,
                 pool,
@@ -321,10 +323,11 @@ mod native_release {
         async fn refused(&self, case: &str, caller: ToolContext) -> Result<()> {
             let before = self.snapshot().await?;
             let response = self.release(caller, TARGET).await?;
-            assert_eq!(response["success"], false, "{case} admitted release");
-            assert!(
-                self.snapshot().await? == before,
-                "{case} changed the ledger"
+            let unchanged = self.snapshot().await? == before;
+            anyhow::ensure!(
+                response["success"] == false && unchanged,
+                "{case} success={} unchanged={unchanged}",
+                response["success"]
             );
             Ok(())
         }
@@ -386,6 +389,7 @@ mod native_release {
             project_mismatch.project_id = Some(OTHER_PROJECT.into());
             let mut unbound = fixture.caller.clone();
             unbound.session_id = None;
+            let mut failures = Vec::new();
             for (case, caller) in [
                 ("API key", api),
                 ("browser", browser),
@@ -395,14 +399,19 @@ mod native_release {
                 ("mismatched dispatch project", project_mismatch),
                 ("unbound dispatch", unbound),
             ] {
-                fixture.refused(case, caller).await?;
+                let row = NativeFixture::new(Arc::clone(&fixture.pool), fixture.caller.clone())?;
+                if let Err(error) = row.refused(case, caller).await {
+                    failures.push(error.to_string());
+                }
             }
+            anyhow::ensure!(failures.is_empty(), "{}", failures.join(", "));
             Ok(())
         })
     }
 
     #[test]
     fn native_release_refuses_stale_and_foreign_rows() -> Result<()> {
+        let mut failures = Vec::new();
         for (case, sql) in [
             (
                 "stale caller",
@@ -437,12 +446,16 @@ mod native_release {
                 ),
             ),
         ] {
-            with_bound_terminal(|pool, caller| async move {
+            let result = with_bound_terminal(|pool, caller| async move {
                 let fixture = NativeFixture::new(pool, caller)?;
                 fixture.change(&sql).await?;
                 fixture.refused(case, fixture.caller.clone()).await
-            })?;
+            });
+            if let Err(error) = result {
+                failures.push(error.to_string());
+            }
         }
+        anyhow::ensure!(failures.is_empty(), "{}", failures.join(", "));
         Ok(())
     }
 
@@ -460,7 +473,8 @@ mod native_release {
             tokio::pin!(call);
             tokio::select! {
                 _ = &mut call => anyhow::bail!("release bypassed the writer lock"),
-                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                () = fixture.gate.writer_waiting.notified() => {}
+                () = tokio::time::sleep(Duration::from_secs(2)) => anyhow::bail!("writer lock was never pending"),
             }
             fixture
                 .change(&format!(
