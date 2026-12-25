@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod stop_join;
+
 const TERMINAL: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa30";
 const TASK: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa31";
 const SUCCESSOR: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa32";

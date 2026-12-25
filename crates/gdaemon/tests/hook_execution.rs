@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use gobby_agents::attention::AttentionStore;
+use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_core::admission::{AgentClaims, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
@@ -565,6 +566,19 @@ struct Parts<D = Recorder> {
     stop: Option<StopControl>,
     /// The attention store the lanes write; `None` keeps one that publishes nowhere.
     attention: Option<Arc<AttentionStore>>,
+    /// The completion hand-off serve always installs; `None` accepts every one.
+    completion: Option<Arc<dyn CompletionDelivery>>,
+}
+
+struct AcceptedCompletions;
+
+impl CompletionDelivery for AcceptedCompletions {
+    fn deliver_completion(
+        &self,
+        _: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl<D> Parts<D> {
@@ -590,6 +604,7 @@ impl<D> Parts<D> {
             workspaces: None,
             stop: None,
             attention: None,
+            completion: None,
         }
     }
 }
@@ -611,6 +626,11 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
     model: Option<gobby_sessions::ports::SummaryModelPort>,
 ) -> HookExecution {
     let mut extensions = ContextExtensions::new();
+    extensions.insert::<Arc<dyn CompletionDelivery>>(
+        parts
+            .completion
+            .unwrap_or_else(|| Arc::new(AcceptedCompletions)),
+    );
     if let Some(model) = model {
         extensions.insert(model);
     }
@@ -4790,6 +4810,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         workspaces: None,
         stop: None,
         attention: None,
+        completion: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",
