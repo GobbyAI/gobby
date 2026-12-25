@@ -323,7 +323,7 @@ impl Drop for SecondaryStores {
     fn drop(&mut self) {
         self.server.abort();
         if self.graph.delete_graph().is_err() {
-            eprintln!("could not delete isolated dream retention graph");
+            tracing::warn!("Could not delete isolated dream retention graph");
         }
     }
 }
