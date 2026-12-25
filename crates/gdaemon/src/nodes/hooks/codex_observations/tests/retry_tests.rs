@@ -121,10 +121,12 @@ fn an_exhausted_budget_stays_unproven_after_waiting_it_out() -> std::io::Result<
     let started = Instant::now();
     let observed = rollout.observe(limits(2, 50), "printf never");
     let waited = started.elapsed();
-    assert_ne!(
+    assert_eq!(
         observed,
-        rollout.proven(),
-        "a partial record is never trusted"
+        Some(PendingShell::Refused {
+            reason: "incomplete provider record at line 0".into()
+        }),
+        "a partial record is never trusted, and the last answer names it"
     );
     assert!(
         waited >= Duration::from_millis(100),
@@ -138,29 +140,21 @@ fn an_exhausted_budget_stays_unproven_after_waiting_it_out() -> std::io::Result<
 }
 
 #[test]
-fn an_over_cap_rollout_refuses_without_retrying() -> std::io::Result<()> {
+fn an_unmatched_command_is_named_after_the_budget() -> std::io::Result<()> {
     let rollout = Rollout::new("")?;
-    let complete = format!(
-        "{}\n",
-        pending_call("pending-1", "printf large", &rollout.workdir)
-    );
-    std::fs::write(&rollout.path, &complete)?;
-    let limits = CodexObservationLimits::from_values(&Map::from_iter([
-        (RETRIES.to_owned(), json!(5)),
-        (INTERVAL.to_owned(), json!(1000)),
-        (
-            "codex_hook_observations.pending_bytes".to_owned(),
-            json!(16),
-        ),
-    ]));
+    let other = pending_call("other-1", "printf other", &rollout.workdir);
+    std::fs::write(&rollout.path, format!("{other}\n"))?;
     let started = Instant::now();
-    let observed = rollout.observe(limits, "printf large");
-    let waited = started.elapsed();
-    assert_eq!(observed, None, "an over-cap rollout proves nothing");
+    let observed = rollout.observe(limits(2, 50), "printf never");
+    assert_eq!(
+        observed,
+        Some(PendingShell::Refused {
+            reason: "0 pending calls match the command".into()
+        })
+    );
     assert!(
-        waited < Duration::from_millis(1000),
-        "a refusal a re-read cannot change answers at once, not after the 5 s budget; \
-         waited {waited:?}"
+        started.elapsed() >= Duration::from_millis(100),
+        "no matching pending call is retryable"
     );
     Ok(())
 }
@@ -174,9 +168,12 @@ fn an_ambiguous_match_refuses_without_retrying() -> std::io::Result<()> {
     let started = Instant::now();
     let observed = rollout.observe(limits(5, 200), "printf twice");
     let waited = started.elapsed();
-    assert!(
-        matches!(observed, Some(PendingShell::Refused { .. })),
-        "two matching pending calls refuse: {observed:?}"
+    assert_eq!(
+        observed,
+        Some(PendingShell::Refused {
+            reason: "2 pending calls match the command".into()
+        }),
+        "two matching pending calls refuse"
     );
     assert!(
         waited < Duration::from_millis(200),
