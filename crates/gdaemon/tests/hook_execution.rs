@@ -2517,9 +2517,9 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
         "continue": true,
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "additionalContext": "Gobby hook error (non-fatal): cannot carry context without a \
-                                  readable queue: response.context (page 1/2), response.context \
-                                  (page 2/2). Tool execution will proceed normally.",
+            "additionalContext": "Gobby hook error (non-fatal): additionalContext queue unavailable; \
+                                  parts not carried labels=['response.context (page 1/2)', \
+                                  'response.context (page 2/2)']. Tool execution will proceed normally.",
         },
     });
 
@@ -3915,14 +3915,14 @@ mod agy {
         json!({"injectSteps": [{"ephemeralMessage": DENY_REASON}]})
     }
 
-    /// The failure of an answer whose `contributors` contexts need two pages in all.
-    fn uncarried(contributors: &str) -> Answer {
+    /// The failure of an answer whose context needs two pages.
+    fn uncarried() -> Answer {
         Err(AdapterExecutionError::Failed {
-            message: format!("cannot carry context without a readable queue: {contributors}"),
+            message: "additionalContext queue unavailable; parts not carried \
+                      labels=['response.context (page 1/2)', 'response.context (page 2/2)']"
+                .to_owned(),
         })
     }
-
-    const TWO_PAGES: &str = "response.context (page 1/2), response.context (page 2/2)";
 
     fn turn_context() -> Result<DriverOutcome, DriverError> {
         carrying(allow(), "Turn context.".to_owned())
@@ -4224,18 +4224,8 @@ mod agy {
                 denied,
                 Ok((receipted(forced()), false)),
             ),
-            (
-                "allowed turn end",
-                "PostInvocation",
-                allowed,
-                uncarried(TWO_PAGES),
-            ),
-            (
-                "denied turn start",
-                "PreInvocation",
-                denied,
-                uncarried(TWO_PAGES),
-            ),
+            ("allowed turn end", "PostInvocation", allowed, uncarried()),
+            ("denied turn start", "PreInvocation", denied, uncarried()),
         ] {
             let receipts = Receipts::new(|| counted(1));
             let delivery = agy(&hub, hook_type, json!({"executionNum": 7}));
