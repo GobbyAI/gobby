@@ -508,6 +508,16 @@ pub fn close_candidate_fragments(
     pool: Arc<Pool>,
     services: CloseCandidateServices,
 ) -> Vec<Fragment> {
+    close_candidate_fragments_with_probe(pool, services, None)
+}
+
+/// Bind a local checkout probe for the opt-in attestation rule. This keeps the
+/// ordinary close candidate usable without authorizing a checkout-less transfer.
+pub fn close_candidate_fragments_with_probe(
+    pool: Arc<Pool>,
+    services: CloseCandidateServices,
+    probe: Option<Arc<dyn CheckoutProbe>>,
+) -> Vec<Fragment> {
     let services = Arc::new(services);
     vec![
         Fragment {
@@ -522,6 +532,7 @@ pub fn close_candidate_fragments(
             family: Box::new(closure::Attestations {
                 pool,
                 policy: Arc::clone(&services.admission),
+                checkout: probe.map(|probe| (services.machine, probe)),
             }),
         },
     ]
