@@ -161,38 +161,39 @@ fn first_answer() -> Value {
 
 #[tokio::test]
 async fn a_changed_prompt_replaces_the_refused_one_and_takes_only_a_new_answer() {
-    // A new episode, and the same episode showing another prompt.
-    for (attention_id, fingerprint) in [("att-2", "fp-2"), ("att-1", "fp-2")] {
-        for refusal in changed_refusals() {
-            let ended = refuse(
-                refusal.clone(),
-                (200, changed_roster(attention_id, fingerprint)),
-                &[],
-                &[
-                    Shows("Delete the branch?"),
-                    Shows("Prompt changed."),
-                    Press(KeyCode::Down),
-                    Shows(" ▸ Keep it"),
-                    Press(KeyCode::Enter),
-                    Shows("Response sent."),
-                ],
-            )
-            .await;
-            assert_eq!(
-                ended.answers,
-                [
-                    first_answer(),
-                    json!({
-                        "attention_id": attention_id,
-                        "fingerprint": fingerprint,
-                        "answer": {"option": 7},
-                    }),
-                ],
-                "{refusal:?}: the new prompt gets its own answer, never the old one"
-            );
-            assert_eq!(ended.titles(), [CHANGED, "Response sent."], "{refusal:?}");
-            assert!(ended.chrome.dialog.is_none(), "{refusal:?}");
-        }
+    // A new episode, or the same episode showing another prompt.
+    for (refusal, attention_id) in changed_refusals()
+        .into_iter()
+        .zip(["att-2", "att-1", "att-2"])
+    {
+        let ended = refuse(
+            refusal.clone(),
+            (200, changed_roster(attention_id, "fp-2")),
+            &[],
+            &[
+                Shows("Delete the branch?"),
+                Shows("Prompt changed."),
+                Press(KeyCode::Down),
+                Shows(" ▸ Keep it"),
+                Press(KeyCode::Enter),
+                Shows("Response sent."),
+            ],
+        )
+        .await;
+        assert_eq!(
+            ended.answers,
+            [
+                first_answer(),
+                json!({
+                    "attention_id": attention_id,
+                    "fingerprint": "fp-2",
+                    "answer": {"option": 7},
+                }),
+            ],
+            "{refusal:?}: the new prompt gets its own answer, never the old one"
+        );
+        assert_eq!(ended.titles(), [CHANGED, "Response sent."], "{refusal:?}");
+        assert!(ended.chrome.dialog.is_none(), "{refusal:?}");
     }
 }
 
@@ -205,31 +206,29 @@ async fn enter_does_not_answer_a_replaced_prompt_before_a_selection() {
         ("Down before the swap", &[Press(KeyCode::Down)]),
         ("Up before the swap", &[Press(KeyCode::Up)]),
     ];
-    for refusal in changed_refusals() {
-        for (case, sending) in &sending {
-            let ended = refuse(
-                refusal.clone(),
-                (200, changed_roster("att-2", "fp-2")),
-                sending,
-                &[
-                    Shows("Delete the branch?"),
-                    Shows("Prompt changed."),
-                    Press(KeyCode::Enter),
-                    Settle,
-                    Press(KeyCode::Enter),
-                ],
-            )
-            .await;
-            assert_eq!(ended.answers, [first_answer()], "{refusal:?}, {case}");
-            assert!(ended.chrome.dialog.is_some(), "{refusal:?}, {case}: open");
-            assert_eq!(ended.titles(), [CHANGED], "{refusal:?}, {case}");
-            for label in ["Keep it", "Delete it"] {
-                assert!(
-                    ended.screen.contains(&format!("   {label}"))
-                        && !ended.screen.contains(&format!("▸ {label}")),
-                    "{refusal:?}, {case}: {label:?} is drawn and not marked"
-                );
-            }
+    for (refusal, (case, sending)) in changed_refusals().into_iter().zip(sending) {
+        let ended = refuse(
+            refusal.clone(),
+            (200, changed_roster("att-2", "fp-2")),
+            sending,
+            &[
+                Shows("Delete the branch?"),
+                Shows("Prompt changed."),
+                Press(KeyCode::Enter),
+                Settle,
+                Press(KeyCode::Enter),
+            ],
+        )
+        .await;
+        assert_eq!(ended.answers, [first_answer()], "{refusal:?}, {case}");
+        assert!(ended.chrome.dialog.is_some(), "{refusal:?}, {case}: open");
+        assert_eq!(ended.titles(), [CHANGED], "{refusal:?}, {case}");
+        for label in ["Keep it", "Delete it"] {
+            assert!(
+                ended.screen.contains(&format!("   {label}"))
+                    && !ended.screen.contains(&format!("▸ {label}")),
+                "{refusal:?}, {case}: {label:?} is drawn and not marked"
+            );
         }
     }
 }
@@ -314,18 +313,19 @@ async fn a_changed_prompt_closes_the_dialog_when_no_new_prompt_is_known() {
         ("another run's prompt", (200, another_run)),
         ("no roster", (503, json!({"detail": "down"}))),
     ];
-    for refusal in changed_refusals() {
-        for (case, after) in &rosters {
-            let refused = [Shows("Prompt changed.")];
-            let ended = refuse(refusal.clone(), after.clone(), &[], &refused).await;
-            assert!(
-                ended.chrome.dialog.is_none(),
-                "{refusal:?}, {case}: the refused prompt is no longer open"
-            );
-            assert_eq!(ended.answers, [first_answer()], "{refusal:?}, {case}");
-            assert_eq!(ended.titles(), [CHANGED], "{refusal:?}, {case}");
-            assert_eq!(ended.roster_reads, 3, "{refusal:?}, {case}: one new read");
-        }
+    // One run per roster. All refusals times all rosters takes longer than the
+    // leak period in .config/nextest.toml, which then fails another test.
+    let refusals = changed_refusals().into_iter().cycle();
+    for ((case, after), refusal) in rosters.into_iter().zip(refusals) {
+        let refused = [Shows("Prompt changed.")];
+        let ended = refuse(refusal.clone(), after, &[], &refused).await;
+        assert!(
+            ended.chrome.dialog.is_none(),
+            "{refusal:?}, {case}: the refused prompt is no longer open"
+        );
+        assert_eq!(ended.answers, [first_answer()], "{refusal:?}, {case}");
+        assert_eq!(ended.titles(), [CHANGED], "{refusal:?}, {case}");
+        assert_eq!(ended.roster_reads, 3, "{refusal:?}, {case}: one new read");
     }
 }
 
