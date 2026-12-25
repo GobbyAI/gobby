@@ -27,14 +27,17 @@ use gobby_ingress::sessions::credential_settlement::{
 use gobby_ingress::sessions::shared_host_claim::{
     SharedHostDecision, SharedHostInput, SharedHostPorts, WorkerHost, decide_shared_host,
 };
+use gobby_ingress::sessions::terminal_context::clear_process_identity;
 use gobby_sessions::hook_rows::HookRows;
 use gobby_workflows::event::SessionSource;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::lanes::{ClearRollout, StartLane, ThreadHook};
 use super::unavailable;
 use crate::codex_thread_credential::SessionCredentialStore;
 use crate::codex_thread_hosts::{ThreadHost, ThreadHosts};
+use crate::codex_thread_seat::{SeatHook, ThreadSeat};
 use crate::hook_cli_claim_store::HookCliClaimStore;
 use crate::hook_inbox_drain::{PROVIDER_SESSION_KEYS, provider_session_id};
 use crate::hook_process_liveness::SystemLiveness;
@@ -180,13 +183,15 @@ struct WorkerHook<'a> {
 }
 
 /// Decides a shared worker's hook for its thread (session_claimant.py:411-516). The host is the
-/// verified peer's parent, never anything the body names, and the body's owner becomes that
-/// worker. Only a start that registered the thread settles.
+/// verified peer's parent, never anything the body names. The body's owner becomes the thread's
+/// proven TUI, or that worker without one. Only a start that registered the thread settles.
 async fn claim_for_worker(
     pool: &Pool,
+    rows: &HookRows<'_>,
+    lane: Option<&StartLane>,
     hook: WorkerHook<'_>,
     input: &mut Value,
-) -> Result<Option<ProvenClaim>, AdapterExecutionError> {
+) -> Result<(Option<ProvenClaim>, Option<ThreadSeat>), AdapterExecutionError> {
     let (Some(PeerClaimant::SharedHost { parent_pid, start }), Some(source)) =
         (hook.peer.claimant(), SessionSource::from_wire(&hook.source))
     else {
@@ -215,33 +220,85 @@ async fn claim_for_worker(
     )
     .await
     .map_err(|_| unavailable("the session claim could not be read"))?;
-    let registered = match decision {
+    let (host, registered) = match decision {
         SharedHostDecision::Refused(refusal) => return Err(forbidden(refusal)),
-        SharedHostDecision::Host(host) => {
-            stamp_owner(input, host.pid);
-            return Ok(None);
-        }
-        SharedHostDecision::Registered(host) => host,
+        SharedHostDecision::Host(host) => (host, false),
+        SharedHostDecision::Registered(host) => (host, true),
     };
-    stamp_owner(input, registered.pid);
-    Ok(Some(ProvenClaim {
+    let decided = worker_seat(lane, rows, &hook, host.pid, input).await;
+    let seat = decided.and_then(ThreadSeat::proven);
+    if seat.is_some()
+        && let Some(context) = input
+            .get_mut("terminal_context")
+            .and_then(Value::as_object_mut)
+    {
+        // The body's process and pane are the host's, never the seat's.
+        clear_process_identity(context);
+    }
+    stamp_owner(input, seat.map_or(host.pid, |seat| seat.pid));
+    let proven = registered.then(|| ProvenClaim {
         machine: hook.machine.to_owned(),
         source: hook.source,
         hook_type: hook.hook_type,
         external_id: hook.external_id,
         owner: Owner::Worker(hook.peer.clone()),
         revived: false,
-    }))
+    });
+    Ok((proven, decided))
+}
+
+/// Which TUI a Codex worker's thread belongs to, or `None` for a hook that asks for none. The
+/// body says which hook this is and narrows a clear's search; it never names a process.
+async fn worker_seat(
+    lane: Option<&StartLane>,
+    rows: &HookRows<'_>,
+    hook: &WorkerHook<'_>,
+    host_pid: u32,
+    input: &Value,
+) -> Option<ThreadSeat> {
+    if hook.source != SessionSource::Codex.as_str()
+        || is_session_end_hook(&hook.source, &hook.hook_type)
+    {
+        return None;
+    }
+    let text = |key: &str| input.get(key).and_then(Value::as_str);
+    let kind = if is_session_start_hook(&hook.source, &hook.hook_type) {
+        if text("source") == Some("clear") {
+            SeatHook::Clear
+        } else {
+            SeatHook::Start
+        }
+    } else if hook.hook_type == "UserPromptSubmit" {
+        SeatHook::Prompt
+    } else {
+        SeatHook::Other
+    };
+    let clear = match (text("transcript_path"), text("cwd")) {
+        (Some(path), Some(cwd)) if kind == SeatHook::Clear => Some(ClearRollout {
+            path: Path::new(path),
+            cwd: Path::new(cwd),
+        }),
+        _ => None,
+    };
+    let hook = ThreadHook {
+        thread_id: &hook.external_id,
+        kind,
+        host_pid,
+        clear,
+    };
+    Some(lane?.thread_seat(rows, hook).await)
 }
 
 /// Decides the claim of one delivery and puts the proven owner, or none, into its body. A
-/// refusal is a 403 with the claim's code alone.
+/// refusal is a 403 with the claim's code alone. The seat is what was decided for a thread on a
+/// shared Codex host.
 pub(super) async fn claim(
     pool: &Pool,
     rows: &HookRows<'_>,
+    lane: Option<&StartLane>,
     caller: &HookCaller<'_>,
     envelope: &mut Envelope,
-) -> Result<Option<ProvenClaim>, AdapterExecutionError> {
+) -> Result<(Option<ProvenClaim>, Option<ThreadSeat>), AdapterExecutionError> {
     // A node's process ids mean nothing on the hub.
     if caller.scope != EpochScope::Local
         && let Some(context) = envelope
@@ -271,7 +328,7 @@ pub(super) async fn claim(
             external_id,
             peer,
         };
-        return claim_for_worker(pool, hook, &mut envelope.input_data).await;
+        return claim_for_worker(pool, rows, lane, hook, &mut envelope.input_data).await;
     }
     let start = is_session_start_hook(&source, &hook_type);
     let store = HookCliClaimStore::new(pool);
@@ -302,10 +359,10 @@ pub(super) async fn claim(
     let owner = match decision {
         Some(ClaimDecision::Proven(owner)) => owner,
         Some(ClaimDecision::Refused(refusal)) => return Err(forbidden(refusal)),
-        Some(ClaimDecision::Unproven) | None => return Ok(None),
+        Some(ClaimDecision::Unproven) | None => return Ok((None, None)),
     };
     let (Some(machine), Some(external_id)) = (caller.key_machine, external_id) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     if start && source == SessionSource::Codex.as_str() {
         // session_claimant.py:331-343: hold the thread before its handler runs, so a worker
@@ -322,14 +379,15 @@ pub(super) async fn claim(
         held.await
             .map_err(|_| unavailable("the session claim could not be held"))?;
     }
-    Ok(Some(ProvenClaim {
+    let proven = ProvenClaim {
         machine: machine.to_owned(),
         source,
         hook_type,
         external_id,
         owner: Owner::Cli(owner),
         revived: revival.revived.into_inner(),
-    }))
+    };
+    Ok((Some(proven), None))
 }
 
 /// Whether a hook that ended with `response` settles its claim. A live decision without a

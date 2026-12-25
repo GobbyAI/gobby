@@ -7,8 +7,9 @@
 //! staged effects handed back once. It never prepares a delivery receipt; the lifecycle port
 //! settles those effects itself.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::{
@@ -116,6 +117,7 @@ impl HookExecution {
         // reads the cell.
         let delivery = AdmittedHookDelivery::in_process();
         let skipped_begin = OnceLock::new();
+        let completion = self.context.extension::<Arc<dyn CompletionDelivery>>();
         let dispatched = door
             .lanes
             .dispatch(
@@ -133,6 +135,7 @@ impl HookExecution {
                     matches_no_row: false,
                     scope,
                     deadline,
+                    completion: completion.as_deref().map(AsRef::as_ref),
                 },
                 &mut event,
                 &mut *admission,

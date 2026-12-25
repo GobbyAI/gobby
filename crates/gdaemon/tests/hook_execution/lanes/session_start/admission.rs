@@ -69,7 +69,7 @@ const RUN: &str = "26898000-0000-4000-8000-0000000000a1";
 
 /// A hub whose serve pool holds the write fence, as production's does. Its home is canonical,
 /// because a rollout is never read through a symlink.
-fn start_hub() -> Result<Hub> {
+pub(crate) fn start_hub() -> Result<Hub> {
     let mut hub = Hub::new(Some(HUB))?;
     hub.pool = Arc::new(own_pool(&hub)?.with_fence(WriteFence::new(DEPLOYMENT, 1)));
     hub.home = hub.home.canonicalize()?;
@@ -112,7 +112,7 @@ fn session(hub: &Hub, id: &str) -> Result<Value> {
 }
 
 /// The session stored for the thread `external`.
-fn thread(hub: &Hub, external: &str) -> Result<Option<Value>> {
+pub(crate) fn thread(hub: &Hub, external: &str) -> Result<Option<Value>> {
     row(hub, "sessions", "external_id", external)
 }
 

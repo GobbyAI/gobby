@@ -15,11 +15,12 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::lifecycle::LifecycleEvent;
+use crate::lifecycle::{LifecycleDecision, LifecycleEvent};
 use crate::speech::ChatSpeech;
+use crate::turn_hooks::{ContextQueue, TurnHooks, TurnPolicy, response_context};
 use crate::ws_config::{ConfigTarget, LiveConfig, PendingChatConfig};
-use crate::ws_heartbeat::{ChatBinding, ChatRuntime, LiveConversation, caller_permits};
-use crate::ws_lifecycle::{LifecycleCall, blocked_reason};
+use crate::ws_heartbeat::{ChatBinding, ChatRuntime, ChatState, LiveConversation, caller_permits};
+use crate::ws_lifecycle::{LifecycleCall, blocked_reason, live_provider};
 
 pub(crate) const fn turn_claim(message_type: &'static str) -> WsClaim {
     WsClaim {
@@ -45,6 +46,8 @@ pub struct TurnRequest {
     pub content_blocks: Vec<Value>,
     pub pending: Option<PendingChatConfig>,
     pub live_config: Option<LiveConfig>,
+    /// Hook context the host sends with the prompt. The stored user message does not hold it.
+    pub injected_context: Option<String>,
 }
 
 pub struct TurnSession {
@@ -106,16 +109,28 @@ pub trait TurnHost: Send + Sync {
     fn live_model(&self, _target: &TurnIdentity) -> Option<String> {
         None
     }
+
+    /// The target's tool policy now. The gate asks for every call, because an approval can add
+    /// a rule during a turn.
+    fn tool_policy(&self, _target: &TurnIdentity) -> TurnPolicy {
+        TurnPolicy::default()
+    }
 }
 
 pub struct TurnOutput<'a> {
     sender: &'a dyn WsSender,
     request: &'a TurnRequest,
     session: &'a TurnSession,
+    hooks: &'a TurnHooks,
     text: String,
 }
 
 impl TurnOutput<'_> {
+    /// The turn's hooks, which a client callback can own.
+    pub fn hooks(&self) -> TurnHooks {
+        self.hooks.clone()
+    }
+
     pub async fn chunk(&mut self, chunk: TurnChunk) -> Result<(), WsHandlerError> {
         self.text.push_str(&chunk.content);
         let mut frame = self.stream_frame(false, &chunk.content);
@@ -283,6 +298,7 @@ impl ChatRuntime {
             content_blocks: blocks.cloned().unwrap_or_default(),
             pending: self.pending_configuration(&id),
             live_config: self.live_configuration(&id),
+            injected_context: None,
         };
         self.start_authorized_turn(connection, host, id, request)
             .await
@@ -350,6 +366,14 @@ impl ChatRuntime {
             lifecycle.evaluate(LifecycleEvent::SessionStart, data).await;
         }
         let mut state = self.state();
+        let hooks = TurnHooks::new(
+            self.shared_state(),
+            Arc::clone(host),
+            self.lifecycle.clone(),
+            request.target.clone(),
+            live_provider(&session.config).to_owned(),
+            context_queue(&mut state, &request.target),
+        );
         state.conversations.insert(
             id.clone(),
             (
@@ -386,6 +410,7 @@ impl ChatRuntime {
                 sender.as_ref(),
                 speech,
                 lifecycle,
+                hooks,
                 request,
                 session,
             ));
@@ -644,14 +669,41 @@ fn permits(connection: &WsConnection, frame: &Value, id: &str, target: &TurnIden
         )
 }
 
+/// The queue of tool context owed to `target`'s next prompt. A conversation that was cleared,
+/// deleted, reset or switched has no live entry, so it starts with a new queue, and context the
+/// old one still drops reaches nobody.
+fn context_queue(state: &mut ChatState, target: &TurnIdentity) -> ContextQueue {
+    let conversations = &state.conversations;
+    state.tool_contexts.retain(|id, (owner, _)| {
+        conversations.get(id).is_some_and(|(live, _)| {
+            live.project_id == owner.project_id && live.session_id == owner.session_id
+        })
+    });
+    let id = &target.conversation_id;
+    if let Some((_, queue)) = state
+        .tool_contexts
+        .get(id)
+        .filter(|(owner, _)| owner == target)
+    {
+        return Arc::clone(queue);
+    }
+    let queue = ContextQueue::default();
+    state
+        .tool_contexts
+        .insert(id.clone(), (target.clone(), Arc::clone(&queue)));
+    queue
+}
+
 async fn run_turn(
     host: &dyn TurnHost,
     sender: &dyn WsSender,
     speech: Option<&dyn ChatSpeech>,
     lifecycle: Option<LifecycleCall>,
-    request: TurnRequest,
+    hooks: TurnHooks,
+    mut request: TurnRequest,
     session: TurnSession,
 ) -> Result<(), WsHandlerError> {
+    let _stop = hooks.stop_on_drop();
     let id = &request.target.conversation_id;
     send(
         sender,
@@ -671,25 +723,32 @@ async fn run_turn(
     }
     send(sender, info).await?;
     // BeforeAgent runs before the prompt is sent; a block ends the turn unstreamed. The
-    // delivery it reserves stays owed: acknowledging it waits on CHAT-2's prompt-delivered
-    // contract (G-b), so it is dropped with the turn.
+    // delivery it reserves stays owed until the host reports the prompt delivered.
     let mut reserved = None;
+    let mut agent_context = None;
     if let Some(lifecycle) = &lifecycle {
         let data = json!({"prompt": request.content, "source": lifecycle.source()});
         if let Some(pass) = lifecycle.evaluate(LifecycleEvent::BeforeAgent, data).await {
             if let Some(reason) = blocked_reason(&pass.decision) {
                 return error(sender, &request.request_id, &reason).await;
             }
+            if let LifecycleDecision::Response(response) = &pass.decision {
+                agent_context = response_context(response);
+            }
             reserved = pass.prompt_delivery;
         }
     }
+    request.injected_context = hooks.carry(agent_context, reserved).await;
     let mut output = TurnOutput {
         sender,
         request: &request,
         session: &session,
+        hooks: &hooks,
         text: String::new(),
     };
-    let result = match host.stream(&request, &mut output).await {
+    let streamed = host.stream(&request, &mut output).await;
+    hooks.stop();
+    match streamed {
         Ok(completion) => {
             if let Some(speech) = speech
                 && !output.text.trim().is_empty()
@@ -712,9 +771,7 @@ async fn run_turn(
             done
         }
         Err(message) => error(sender, &request.request_id, &message).await,
-    };
-    drop(reserved);
-    result
+    }
 }
 
 pub(crate) async fn error(

@@ -61,6 +61,12 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: crate::periodic::natives::dream_retention::FAMILY,
         cut: crate::periodic::natives::dream_retention::owner_cut_active,
     },
+    // The dream-run reconcile (#26007). Dormant: CP-WAVE3-CUT activates it.
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile)],
+        family: "memory",
+        cut: dream_reconcile_cut,
+    },
     // The web-chat start (#27031). Dormant: CP-WAVE3-CUT activates it, after #26936(b) registers
     // the native step; an active cut without that registration fails the slot (D-27031-2).
     OwnerRow {
@@ -91,7 +97,18 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "hooks",
         cut: hook_inbox_cut,
     },
+    // The Native AI family's activation runs its own endpoint health owner.
+    OwnerRow {
+        keys: &[OwnerKey::Start(StartEntry::GenerationEndpointHealth)],
+        family: "ai",
+        cut: |_| true,
+    },
 ];
+
+/// CP-WAVE3-CUT has not flipped at this head.
+fn dream_reconcile_cut(_ctx: &FamilyContext) -> bool {
+    false
+}
 
 /// CP-WAVE3-CUT has not flipped at this head.
 fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {

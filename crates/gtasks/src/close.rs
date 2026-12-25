@@ -20,6 +20,7 @@ mod definition;
 pub mod envelope;
 mod envelope_git;
 mod inflight;
+mod landing;
 pub(crate) mod plain;
 pub(crate) mod repair;
 mod rules;
@@ -36,6 +37,7 @@ use crate::closure::{ClosureDecision, ClosureEvaluationError, ClosureEvaluator, 
 use crate::policy::ProtectionRefusal;
 
 pub(crate) use definition::task_scope_refusal;
+pub(crate) use landing::{Admission, admit, version_transform};
 
 /// Python's `validate_task_close_reason` limit, in characters.
 const MAX_REASON_CHARS: usize = 120;
@@ -281,6 +283,7 @@ async fn commit_close_on(
                 check_protections: terms.check_protections,
                 evidence: terms.evidence,
                 fence: false,
+                landing: false,
             };
             let prepared = capture::capture(tx, &capture).await?;
             let parent = parent_of(tx, &request.task_id).await?;
@@ -399,6 +402,7 @@ impl Level {
             check_protections: self.check_protections,
             evidence: self.evidence.as_ref(),
             fence: false,
+            landing: false,
         }
     }
 }
@@ -543,6 +547,7 @@ async fn prospective(
                 check_protections: false,
                 evidence: None,
                 fence: false,
+                landing: false,
             };
             let prepared = match capture::capture(tx, &capture).await {
                 Ok(prepared) => prepared,
@@ -589,7 +594,11 @@ pub(crate) fn validate_reason(reason: &str) -> Result<(), CloseRefusal> {
 /// echo the captured definition, which may hold a credential, so it is dropped here: the
 /// diagnostic records only the task, the intent and whether the owner failed or timed out.
 /// The owner behind the boundary keeps its own diagnostics.
-fn unevaluated(task_id: &str, intent: &str, error: &ClosureEvaluationError) -> CloseRefusal {
+pub(crate) fn unevaluated(
+    task_id: &str,
+    intent: &str,
+    error: &ClosureEvaluationError,
+) -> CloseRefusal {
     let outcome = match error {
         ClosureEvaluationError::Failed(_) => "failed",
         ClosureEvaluationError::TimedOut => "timed_out",

@@ -19,10 +19,12 @@ use super::{Pool, PoolError};
 use crate::write_fence::{self, StaleAuthority, WriteFence};
 
 mod bounded_scope;
+mod open;
 #[cfg(feature = "bounded-scope-park")]
 pub mod park;
 
 pub use bounded_scope::{Armed, BoundedError, BoundedScope, Origin, Refusal, Stage};
+use open::{Terms, run_callbacks};
 
 /// A synchronous after-commit callback. One that needs database work signals
 /// an async task (a channel send or `Notify`) instead of blocking a worker.
@@ -765,19 +767,8 @@ impl Pool {
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        let finalization_deadline = finalization.as_ref().and(deadline);
         // Bound before the checkout wait: work admitted under one binding keeps it.
-        let fence = match self.binding() {
-            Binding::Dormant if fence_required => {
-                return Err(TransactionError::Unfenced.into());
-            }
-            Binding::Dormant => None,
-            Binding::Armed(fence) => Some(fence),
-            Binding::Revoked => {
-                self.note_refused();
-                return Err(TransactionError::from(StaleAuthority::revoked()).into());
-            }
-        };
+        let fence = self.bound_fence(fence_required)?;
         // The checkout drops at the end of this block, after everything that
         // borrows it, so the callbacks run with the connection back in the pool.
         let (value, callbacks) = {
@@ -799,141 +790,19 @@ impl Pool {
             let object = checkout
                 .object
                 .insert(checked_out.map_err(TransactionError::from)?);
-            // The fence's epoch read is fresh only under READ COMMITTED, so a guarded
-            // transaction opens in it whatever the connection defaults to.
-            let mut opening = object.build_transaction();
-            if fence.is_some() || finalization_deadline.is_some() {
-                opening = opening.isolation_level(IsolationLevel::ReadCommitted);
-            }
-            // BEGIN holds nothing, so ending it on the client at the deadline races no server
-            // bound; the armed checkout closes the connection.
-            let begun = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, opening.start())
-                    .await
-                    .map_err(|_| TransactionError::DeadlinePassed)?,
-                None => opening.start().await,
+            let terms = Terms {
+                local,
+                deadline,
+                finalization,
+                fence,
+                lock,
             };
-            let mut transaction = Transaction {
-                inner: begun.map_err(TransactionError::from)?,
-                failed: AtomicBool::default(),
-                locks: Mutex::default(),
-                callbacks: Mutex::default(),
-                statement_deadline: finalization_deadline,
-            };
-            let work = async {
-                if let Some(local) = local {
-                    transaction.batch(local).await?;
-                }
-                // A deadline is charged after the checkout and BEGIN, at each lock wait; a
-                // spent one sends nothing more, and the rollback below ends the transaction.
-                if let Some(fence) = &fence {
-                    let checked = transaction.run_prelude(fence, deadline).await;
-                    if matches!(checked, Err(TransactionError::Stale(_))) {
-                        self.note_refused();
-                    }
-                    checked?;
-                }
-                if let Some(target) = lock {
-                    transaction.acquire_lock_inner(target, deadline).await?;
-                }
-                match IN_TRANSACTION_CALLBACK.scope((), f(&mut transaction)).await {
-                    Ok(_) if transaction.failed.load(Ordering::Relaxed) => {
-                        Err(TransactionError::Aborted.into())
-                    }
-                    outcome => outcome,
-                }
-            };
-            let outcome = match finalization_deadline {
-                Some(cutoff) => tokio::time::timeout_at(cutoff, work)
-                    .await
-                    .unwrap_or_else(|_| Err(TransactionError::DeadlinePassed.into())),
-                None => work.await,
-            };
-            let Transaction {
-                inner,
-                callbacks,
-                statement_deadline,
-                ..
-            } = transaction;
-            let mut pending = Some(inner);
-            let committed = match outcome {
-                Ok(ready) => {
-                    value = Some(ready);
-                    match finalization_deadline {
-                        Some(cutoff) => {
-                            let commit = async {
-                                if Instant::now() >= cutoff {
-                                    return Err(TransactionError::DeadlinePassed);
-                                }
-                                let result =
-                                    pending.take().expect("first COMMIT poll").commit().await;
-                                if Instant::now() >= cutoff {
-                                    return Err(TransactionError::IndeterminateCommitTimeout);
-                                }
-                                Ok(result)
-                            };
-                            tokio::select! {
-                                biased;
-                                () = tokio::time::sleep_until(cutoff) => Err(if pending.is_some() {
-                                    TransactionError::DeadlinePassed
-                                } else {
-                                    TransactionError::IndeterminateCommitTimeout
-                                }),
-                                result = commit => result,
-                            }
-                            .map_err(E::from)
-                        }
-                        None if statement_deadline
-                            .is_some_and(|cutoff| Instant::now() >= cutoff) =>
-                        {
-                            Err(TransactionError::DeadlinePassed.into())
-                        }
-                        None => Ok(pending.take().expect("COMMIT transaction").commit().await),
-                    }
-                }
-                Err(error) => Err(error),
-            };
-            let committed = match (committed, pending) {
-                (Ok(committed), None) => committed,
-                (Err(error), Some(inner)) => {
-                    #[cfg(test)]
-                    self.pause_at_rollback_gate().await;
-                    let rollback = match finalization.as_ref().map(|policy| policy.cleanup) {
-                        Some(cleanup) => tokio::time::timeout(cleanup, inner.rollback())
-                            .await
-                            .is_ok_and(|result| result.is_ok()),
-                        None => inner.rollback().await.is_ok(),
-                    };
-                    if rollback {
-                        checkout.armed = false;
-                    } else if let Some(policy) = finalization {
-                        return Err((policy.rollback_unconfirmed)(error));
-                    }
-                    return Err(error);
-                }
-                (Err(error), None) => return Err(error),
-                (Ok(_), Some(_)) => unreachable!("COMMIT requires the pending transaction"),
-            };
-            if let Err(error) = committed {
-                let severity = error
-                    .as_db_error()
-                    .and_then(DbError::parsed_severity)
-                    .map(|severity| severity.to_string());
-                if is_definite_commit_rejection(error.code(), severity.as_deref()) {
-                    checkout.armed = false;
-                    return Err(TransactionError::Server(error).into());
-                }
-                return Err(TransactionError::IndeterminateCommit(error).into());
-            }
-            checkout.armed = false;
+            // Boxed: nested inline, it takes deep callers past rustc's type depth limit.
+            let callbacks =
+                Box::pin(self.run_open(object, &mut checkout.armed, &mut value, terms, f)).await?;
             (value.expect("committed callback result"), callbacks)
         };
-        let callbacks = callbacks
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        for callback in callbacks {
-            let _ = callback();
-        }
+        run_callbacks(callbacks);
         Ok(value)
     }
 

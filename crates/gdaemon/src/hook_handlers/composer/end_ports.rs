@@ -12,13 +12,19 @@ use gobby_ingress::{
     handlers::session_end::SessionEndStatus, seams::HandlerError,
     sessions::managed::AdmittedSessionEndRun,
 };
-use gobby_sessions::{end_status::EndDisposition, mutate::StatusSink, processor::Processor};
+use gobby_sessions::{
+    end_status::{EndDisposition, EndStatusOutcome},
+    mutate::StatusSink,
+    processor::Processor,
+};
 use uuid::Uuid;
 
 use super::provider_recovery::{WakeBinding, still_admitted};
 use crate::{
     hook_handlers::{
-        session_end::{SessionEndBinding, SessionEndPorts, SessionEndStep, SessionEndTerminal},
+        session_end::{
+            SessionEndBinding, SessionEndPorts, SessionEndStep, SessionEndTerminal, SessionEndWrite,
+        },
         shell_receipts::{ShellReceiptOwner, ShellWriteLedger},
     },
     hook_session_end::{
@@ -186,29 +192,51 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
                     .await
                     .map_err(|_| unavailable())?;
                 }
-                SessionEndStep::WriteStatus(status) => {
-                    let disposition = match status {
-                        SessionEndStatus::AwaitingHandoff => EndDisposition::Compact,
-                        SessionEndStatus::Idle
-                        | SessionEndStatus::Paused
-                        | SessionEndStatus::Interrupted => EndDisposition::Idle,
-                        SessionEndStatus::Expired
-                            if binding.spawned
-                                && binding.previous_status.as_deref()
-                                    == Some("awaiting_handoff") =>
-                        {
-                            EndDisposition::SpawnedClear
-                        }
-                        SessionEndStatus::Expired => EndDisposition::Ordinary,
-                    };
-                    OwnerScopedSessionEndStatus::new(self.pool, self.status.clone())
-                        .write(scope, session_id, disposition)
-                        .await
-                        .map_err(|_| unavailable())?;
-                }
                 _ => self.services.apply(owner, step).await?,
             }
             Ok(())
+        })
+    }
+
+    fn write_status(
+        &self,
+        status: SessionEndStatus,
+        spawned_clear: bool,
+    ) -> BoxFut<'_, Result<SessionEndWrite, HandlerError>> {
+        Box::pin(async move {
+            let Some((owner, binding)) = self.admitted().await? else {
+                return Ok(SessionEndWrite::NotFoundInScope);
+            };
+            let scope = SessionEndScope {
+                machine_id: owner.scope.machine_id,
+                project_id: owner.scope.project_id,
+            };
+            let disposition = match status {
+                SessionEndStatus::AwaitingHandoff => EndDisposition::Compact,
+                SessionEndStatus::Idle
+                | SessionEndStatus::Paused
+                | SessionEndStatus::Interrupted => EndDisposition::Idle,
+                SessionEndStatus::Expired
+                    if spawned_clear
+                        && binding.previous_status.as_deref() == Some("awaiting_handoff") =>
+                {
+                    EndDisposition::SpawnedClear
+                }
+                SessionEndStatus::Expired => EndDisposition::Ordinary,
+            };
+            let written = OwnerScopedSessionEndStatus::new(self.pool, self.status.clone())
+                .write(scope, owner.session, disposition)
+                .await
+                .map_err(|_| unavailable())?;
+            Ok(match written {
+                EndStatusOutcome::Applied(row) => SessionEndWrite::Applied {
+                    expired: row.status.as_deref() == Some("expired"),
+                },
+                EndStatusOutcome::Unchanged(_) => SessionEndWrite::Unchanged,
+                EndStatusOutcome::AwaitingHandoff => SessionEndWrite::AwaitingHandoff,
+                EndStatusOutcome::AlreadyTerminal => SessionEndWrite::AlreadyTerminal,
+                EndStatusOutcome::NotFoundInScope => SessionEndWrite::NotFoundInScope,
+            })
         })
     }
 

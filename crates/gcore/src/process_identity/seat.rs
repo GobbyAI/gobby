@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use super::{CODEX, ProcessInfo, is_codex_shared_host};
+use super::{ProcessInfo, is_single_session_cli};
 
 /// Whether `sender` is the process recorded as `seat`, or one of its descendants.
 ///
@@ -63,9 +63,7 @@ pub fn process_descends_from_with(
         if start(pid) != Some(started) {
             return false;
         }
-        let unprovable_codex =
-            process.name == CODEX && process.argv.as_ref().is_none_or(Vec::is_empty);
-        if is_codex_shared_host(&process) || unprovable_codex {
+        if !is_single_session_cli(&process) {
             return false;
         }
         if pid == seat {

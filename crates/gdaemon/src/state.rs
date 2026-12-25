@@ -387,6 +387,10 @@ impl RuntimeState {
                     Err(_) | Ok(SupervisorExit::Stopped | SupervisorExit::StopTerminals)
                 );
             let native_ws = native_ws.as_ref().filter(|_| ending);
+            // The ends still need the services and the fence.
+            if ending {
+                supervisor.stop_control().settle_ends().await;
+            }
             let started = services.is_some();
             let stopped =
                 crate::state_services::end_services(services, &supervisor, drain, native_ws).await;

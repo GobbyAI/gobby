@@ -81,6 +81,29 @@ fn hook_progress_skips_missing_tracker_and_continues_after_write_failures() -> R
 }
 
 #[test]
+fn shell_progress_keeps_comment_words_like_python() {
+    let kinds = [
+        ("echo x # git commit", "done"),
+        ("make check # pytest", "1 passed"),
+        ("git commit -m 'unclosed", "done"),
+        ("git commit -m 'fix #1'", "done"),
+    ]
+    .map(|(command, result)| {
+        let arguments = json!({ "command": command });
+        classify_tool_call("Bash", &arguments, &json!(result), Utc::now()).kind
+    });
+    assert_eq!(
+        kinds,
+        [
+            ProgressKind::CommitCreated,
+            ProgressKind::TestPassed,
+            ProgressKind::CommitCreated,
+            ProgressKind::CommitCreated,
+        ]
+    );
+}
+
+#[test]
 fn loop_progress_classifies_and_cleans_like_python() -> Result<()> {
     with_session("active", async |pool| {
         let now = DateTime::parse_from_rfc3339("2026-02-01T00:00:00+00:00")?.with_timezone(&Utc);
