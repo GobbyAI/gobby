@@ -351,6 +351,58 @@ async fn configured_json_generation_obeys_total_deadline() {
     assert_eq!(host.requests.lock().expect("requests").len(), 1);
 }
 
+fn needs_actions(object: &Map<String, Value>) -> Result<(), String> {
+    if object.contains_key("actions") {
+        Ok(())
+    } else {
+        Err("'actions' is a required property".into())
+    }
+}
+
+#[tokio::test]
+async fn checked_json_falls_back_after_a_refused_object() {
+    let (service, host) = fixture_with_replies(vec![
+        Reply::Content(r#"{"summary":"no actions"}"#),
+        Reply::Content(r#"{"actions":[]}"#),
+    ]);
+    let result = service
+        .generate_json_checked(fallback_request(), needs_actions)
+        .await
+        .expect("a candidate answers");
+    assert_eq!(result.get("actions"), Some(&json!([])));
+    assert_eq!(host.requests.lock().expect("requests").len(), 2);
+}
+
+#[tokio::test]
+async fn checked_json_fails_when_every_object_is_refused() {
+    let (service, host) = fixture_with_replies(vec![Reply::Content("{}"), Reply::Content("{}")]);
+    let error = service
+        .generate_json_checked(fallback_request(), needs_actions)
+        .await
+        .expect_err("no candidate passes the check");
+    let GenerationError::Failed(message) = error else {
+        panic!("a refused object is a failure, got {error:?}");
+    };
+    assert!(
+        message.contains(
+            "JSON generation output failed schema validation: 'actions' is a required property"
+        ),
+        "{message}"
+    );
+    assert_eq!(host.requests.lock().expect("requests").len(), 2);
+}
+
+#[tokio::test]
+async fn checked_json_accepts_the_first_passing_object() {
+    let (service, host) = fixture_with_replies(vec![Reply::Content(r#"{"actions":[]}"#)]);
+    let result = service
+        .generate_json_checked(fallback_request(), needs_actions)
+        .await
+        .expect("the first candidate passes the check");
+    assert_eq!(result.get("actions"), Some(&json!([])));
+    assert_eq!(host.requests.lock().expect("requests").len(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn json_outcome_preserves_the_total_deadline_error() {
     let (service, host) = fixture(Reply::Pending);

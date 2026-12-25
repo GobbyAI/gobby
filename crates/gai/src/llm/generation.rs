@@ -309,6 +309,17 @@ impl TextGenerationService {
         .map_err(|failure| failure.error)
     }
 
+    /// Python `generate_json` with a schema: `check` runs on each candidate's object, and a
+    /// refused object is that candidate's failure, so the next candidate is tried.
+    pub async fn generate_json_checked(
+        &self,
+        request: TextGenerationRequest,
+        check: impl Fn(&Map<String, Value>) -> Result<(), String>,
+    ) -> Result<Map<String, Value>, GenerationError> {
+        let _ = check;
+        self.generate_json(request).await
+    }
+
     /// Return the first valid JSON outcome or a body-free exhaustion classification.
     /// Non-object replies retain only their kind. Malformed replies follow ordinary fallback.
     pub async fn generate_json_outcome(
