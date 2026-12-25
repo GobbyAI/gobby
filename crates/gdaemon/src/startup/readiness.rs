@@ -426,18 +426,27 @@ impl fmt::Debug for ProbeError {
 
 /// The fixed text for a probe or read error's class, never its Display chain.
 pub fn postgres_error_class(error: &ProbeError) -> String {
-    let class = match error {
-        ProbeError::Database(source) => match source.code() {
-            Some(code) => return format!("SQLSTATE {}", code.code()),
-            None if source.is_closed() => "connection closed",
-            None => "database error",
-        },
-        ProbeError::Pool(PoolError::Unavailable { .. }) => "pool unavailable",
-        ProbeError::Pool(PoolError::RuntimeRoleUnavailable { .. }) => "runtime role unavailable",
-        ProbeError::Pool(PoolError::AcquireTimeout) => "pool timeout",
-        ProbeError::Pool(_) => "pool error",
-    };
-    class.to_owned()
+    match error {
+        ProbeError::Database(error) => database_error_class(error),
+        ProbeError::Pool(error) => pool_error_class(error).to_owned(),
+    }
+}
+
+pub(crate) fn database_error_class(error: &deadpool_postgres::tokio_postgres::Error) -> String {
+    match error.code() {
+        Some(code) => format!("SQLSTATE {}", code.code()),
+        None if error.is_closed() => "connection closed".into(),
+        None => "database error".into(),
+    }
+}
+
+pub(crate) fn pool_error_class(error: &PoolError) -> &'static str {
+    match error {
+        PoolError::Unavailable { .. } => "pool unavailable",
+        PoolError::RuntimeRoleUnavailable { .. } => "runtime role unavailable",
+        PoolError::AcquireTimeout => "pool timeout",
+        _ => "pool error",
+    }
 }
 
 /// One attempt's probes.
