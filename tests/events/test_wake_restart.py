@@ -1,0 +1,458 @@
+"""A cut-off notice leaves durable wake latches across a worker restart."""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from gobby.agents.idle_detector import ComposerRead
+from gobby.events.live_wake import TerminalActivity
+from gobby.events.wake import WakeDispatcher
+from gobby.events.wake_batch import notice_dispatch
+from gobby.events.wake_recovery import WakeReplayCoordinator
+from gobby.runner_init import orchestration
+from gobby.sessions.mailbox import MailboxSendResult, MailboxService
+from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.inter_session_messages import InterSessionMessageManager
+from gobby.storage.sessions import SessionManager
+from gobby.storage.terminal_locators import native_locator_key
+from gobby.storage.terminals import TerminalManager
+from gobby.terminals.composer_ledger import (
+    ComposerLedger,
+    bind_composer_ledger,
+    release_composer,
+)
+from gobby.terminals.composer_lock import bind_composer_coordinator
+from gobby.terminals.host_client import HostClient, decode_control_line, encode_control_line
+from gobby.terminals.leases import TerminalLeaseRegistry
+from gobby.terminals.native_runtime import NativeTerminalRuntime
+from gobby.terminals.write_coordinator import WriteCoordinator
+from tests.terminals.fakes import runtime_registry
+
+pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+
+
+class Peer:
+    """A synthetic control socket. Retain only operation kinds and counts."""
+
+    def __init__(self, pause: str | None = None, *, disconnect: bool = False) -> None:
+        self.pause = pause
+        self.disconnect = disconnect
+        self.received = asyncio.Event()
+        self.release = asyncio.Event()
+        self.operations: list[str] = []
+
+    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while line := await reader.readline():
+            request = decode_control_line(line)
+            targets = request.get("targets", [request])
+            kinds = [op["kind"] for target in targets for op in target.get("operations", [target])]
+            self.operations.extend(kinds)
+            if self.disconnect:
+                writer.close()
+                return
+            phase = "single" if request["method"] == "write" else kinds[0]
+            if phase == self.pause:
+                self.received.set()
+                await self.release.wait()
+            reply: dict[str, Any] = {"id": request["id"], "ok": True, "written": True}
+            if request["method"] == "write_batch":
+                reply["results"] = [
+                    {
+                        "recipient_id": target["recipient_id"],
+                        "host_terminal_id": target["host_terminal_id"],
+                        "ok": True,
+                        "written": True,
+                    }
+                    for target in targets
+                ]
+            writer.write(encode_control_line(reply))
+            await writer.drain()
+
+    @asynccontextmanager
+    async def connect(self) -> AsyncIterator[HostClient]:
+        left, right = socket.socketpair()
+        reader, writer = await asyncio.open_connection(sock=left)
+        remote_reader, remote_writer = await asyncio.open_connection(sock=right)
+        server = asyncio.create_task(self.serve(remote_reader, remote_writer))
+        client = HostClient(reader, writer)
+        client.host_epoch = "epoch"
+        try:
+            yield client
+        finally:
+            server.cancel()
+            await asyncio.gather(server, return_exceptions=True)
+            remote_writer.close()
+            await remote_writer.wait_closed()
+            await client.close()
+
+
+class Restart:
+    def __init__(self, db: HubDatabase, sessions: SessionManager, project: str) -> None:
+        self.db = db
+        self.sessions = sessions
+        self.project = project
+        self.messages = InterSessionMessageManager(db)
+        self.sender = self.register("sender")
+        self.seats: dict[str, str] = {}
+        terminals = TerminalManager(db)
+        for name in ("first", "second"):
+            seat = self.register(name)
+            terminal = str(uuid4())
+            terminals.create_pending(
+                terminal, project, "native", "gobby", terminal, session_id=seat
+            )
+            terminals.promote_to_live(
+                terminal,
+                locator={"host_terminal_id": name},
+                locator_key=native_locator_key("epoch", name),
+                host_epoch="epoch",
+            )
+            sessions.update(seat, status="paused", terminal_context={"gobby_terminal_id": terminal})
+            self.seats[seat] = terminal
+
+    def register(self, name: str) -> str:
+        return self.sessions.register(
+            external_id=name, source="codex", project_id=self.project, machine_id=None
+        ).id
+
+    async def probe(self, session: object, terminal: object | None) -> TerminalActivity:
+        return TerminalActivity(ComposerRead("empty", ""))
+
+    def start(
+        self,
+        client: HostClient,
+        patch: pytest.MonkeyPatch,
+        ledger: ComposerLedger | None = None,
+    ) -> None:
+        self.terminals = TerminalManager(self.db)
+        runtime = NativeTerminalRuntime(client, composer_ledger=ledger)
+        self.coordinator = WriteCoordinator(
+            self.terminals,
+            runtime_registry(runtime),
+            lease_registry=TerminalLeaseRegistry(daemon_epoch=str(uuid4())),
+            composer_ledger=ledger,
+        )
+        patch.setattr(
+            orchestration, "wake_write_services", lambda: (self.terminals, self.coordinator)
+        )
+        bind_composer_coordinator(self.coordinator)
+        self.dispatcher = WakeDispatcher(
+            session_manager=self.sessions,
+            ism_manager=self.messages,
+            terminal_sender=orchestration._send_terminal_session_wake,
+            terminal_manager=self.terminals,
+            native_batch_sender=orchestration._send_native_wake_batch,
+            activity_probe=self.probe,
+        )
+        self.mailbox = MailboxService(
+            db=self.db,
+            message_manager=self.messages,
+            session_manager=self.sessions,
+            wake_dispatcher=self.dispatcher,
+        )
+
+    def latched(self) -> set[str]:
+        result = set()
+        for seat, terminal in self.seats.items():
+            row = self.terminals.get(terminal)
+            assert row is not None
+            if f"wake:{terminal}" in row.unresolved_writes:
+                result.add(seat)
+        return result
+
+    def notice(self, content: str) -> MailboxSendResult:
+        return self.mailbox.persist(
+            from_session_id=self.sender, target="project", content=content, wake=True
+        )
+
+    async def dispatch(self, notice: MailboxSendResult) -> list[dict[str, Any]]:
+        with notice_dispatch():
+            return await self.mailbox.dispatch_wakes(notice)
+
+    async def direct(self, seat: str, *, wake: bool) -> MailboxSendResult:
+        return await self.mailbox.send(
+            from_session_id=self.sender,
+            target="session",
+            target_id=seat,
+            content="direct" if wake else "queued",
+            wake=wake,
+        )
+
+    async def replay(self) -> None:
+        recovery = WakeReplayCoordinator(
+            message_manager=self.messages,
+            session_manager=self.sessions,
+            dispatcher=self.dispatcher,
+            run_db=asyncio.to_thread,
+        )
+        recovery.bind_owner_loop(asyncio.get_running_loop())
+        try:
+            await recovery.open()
+        finally:
+            await recovery.close()
+
+    def assert_unlocked(self) -> None:
+        for seat, terminal in self.seats.items():
+            lock = self.dispatcher._live_wake_locks.get(seat)
+            assert lock is None or not lock.locked()
+            assert not self.coordinator.logical_action_lock(terminal).locked()
+            assert not self.coordinator.lock_held(terminal)
+
+
+@pytest.fixture
+def restart(
+    temp_db: HubDatabase,
+    session_manager: SessionManager,
+    sample_project: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Restart]:
+    async def foreground(*args: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        "gobby.mcp_proxy.tools.sessions._terminal_send_keys_gate.wake_target_refusal", foreground
+    )
+    try:
+        yield Restart(temp_db, session_manager, sample_project["id"])
+    finally:
+        bind_composer_coordinator(None)
+        bind_composer_ledger(None)
+
+
+async def cut_off_hold(restart: Restart, monkeypatch: pytest.MonkeyPatch) -> None:
+    peer = Peer("text")
+    async with peer.connect() as client:
+        restart.start(client, monkeypatch)
+        hold = restart.notice("hold")
+        assert set(hold.wake_session_ids) == set(restart.seats)
+        task = asyncio.create_task(restart.dispatch(hold))
+        try:
+            await asyncio.wait_for(peer.received.wait(), 5)
+            assert restart.latched() == set(restart.seats)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert peer.operations == ["text", "text"]
+        restart.assert_unlocked()
+
+
+async def test_restart_after_cut_off_hold_with_responsive_peer(
+    restart: Restart, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await cut_off_hold(restart, monkeypatch)
+    peer = Peer()
+    async with peer.connect() as client:
+        restart.start(client, monkeypatch)
+        assert restart.latched() == set(restart.seats)
+        back = restart.notice("back")
+        async with asyncio.timeout(8):
+            await asyncio.gather(restart.replay(), restart.dispatch(back))
+        assert peer.operations.count("key") == len(restart.seats)
+        assert restart.latched() == set()
+        restart.assert_unlocked()
+        for seat in restart.seats:
+            messages = restart.messages.get_undelivered_messages(seat)
+            assert sorted(message.content for message in messages) == ["back", "hold"]
+
+
+def suspended_calls() -> list[str]:
+    """Expose only function names, never frame locals or wire payloads."""
+    calls = []
+    for task in asyncio.all_tasks():
+        coroutine: Any = task.get_coro()
+        chain = []
+        while coroutine is not None:
+            code = getattr(coroutine, "cr_code", None)
+            if code is not None:
+                chain.append(code.co_name)
+            coroutine = getattr(coroutine, "cr_await", None)
+        if "_roundtrip" in chain or "dispatch_live_wake" in chain or "dispatch_live_wakes" in chain:
+            calls.append(" / ".join(chain))
+    return sorted(calls)
+
+
+@pytest.mark.parametrize("phase", ["text", "key", "single"])
+async def test_restart_bounds_unanswered_host_write(
+    restart: Restart, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    await cut_off_hold(restart, monkeypatch)
+    peer = Peer(phase)
+    async with peer.connect() as client:
+        restart.start(client, monkeypatch)
+        back = restart.notice("back")
+        seat = next(iter(restart.seats))
+        first = restart.replay() if phase == "single" else restart.dispatch(back)
+        initial = asyncio.create_task(first)
+        tasks: list[asyncio.Task[Any]] = [initial]
+        try:
+            await asyncio.wait_for(peer.received.wait(), 5)
+            if phase == "single":
+                tasks.append(asyncio.create_task(restart.dispatch(back)))
+            else:
+                tasks.append(asyncio.create_task(restart.replay()))
+            direct = asyncio.create_task(restart.direct(seat, wake=True))
+            tasks.append(direct)
+            queued = await asyncio.wait_for(restart.direct(seat, wake=False), 3)
+            assert queued.success and not queued.wake_results
+            _, pending = await asyncio.wait(tasks, timeout=8)
+            messages = restart.messages.get_undelivered_messages(seat)
+            assert sorted(message.content for message in messages) == [
+                "back",
+                "direct",
+                "hold",
+                "queued",
+            ]
+            assert len({message.id for message in messages}) == len(messages)
+            assert not pending, (
+                f"phase={phase} unfinished={len(pending)} pending_replies={len(client._pending)} "
+                f"operation_lock={client._operation_lock.locked()} latches={len(restart.latched())} "
+                f"operations={peer.operations} calls={suspended_calls()}"
+            )
+            results = await asyncio.gather(*tasks)
+            assert client.closed and not client._pending
+            assert not client._operation_lock.locked()
+            assert (
+                peer.operations
+                == {
+                    "text": ["text", "text"],
+                    "key": ["text", "text", "key", "key"],
+                    "single": ["paste"],
+                }[phase]
+            )
+            assert direct.result().success
+            assert any(
+                outcome.get("indeterminate") or outcome.get("error_code")
+                for result in results
+                if isinstance(result, list)
+                for outcome in result
+            )
+            assert restart.latched()
+            restart.assert_unlocked()
+        finally:
+            peer.release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_lost_text_ack_withholds_the_next_wake_even_on_a_fresh_connection(
+    restart: Restart, monkeypatch: pytest.MonkeyPatch, batch: bool
+) -> None:
+    ledger = ComposerLedger()
+    for terminal in restart.seats.values():
+        ledger.record_spawn(terminal, "epoch")
+
+    async def probe(session: object, terminal: Any) -> TerminalActivity:
+        return TerminalActivity(ledger.read_for_delivery(terminal.id))
+
+    monkeypatch.setattr(restart, "probe", probe)
+    seat = next(iter(restart.seats))
+    lost = Peer(disconnect=True)
+    async with lost.connect() as client:
+        restart.start(client, monkeypatch, ledger)
+        outcomes = (
+            await restart.dispatch(restart.notice("hold"))
+            if batch
+            else (await restart.direct(seat, wake=True)).wake_results
+        )
+        assert lost.operations == (["text", "text"] if batch else ["paste"])
+        assert all(outcome.get("indeterminate") for outcome in outcomes)
+        assert restart.latched() == (set(restart.seats) if batch else {seat})
+        restart.assert_unlocked()
+
+    bind_composer_ledger(ledger)
+    fresh = Peer()
+    async with fresh.connect() as client:
+        restart.start(client, monkeypatch, ledger)
+        result = await restart.direct(seat, wake=True)
+        assert result.success
+        [outcome] = result.wake_results
+        assert outcome["delivered"] is False
+        assert fresh.operations == []
+        assert seat in restart.latched()
+        assert ledger.read_for_delivery(restart.seats[seat]).reason == "gap"
+        restart.assert_unlocked()
+        assert (
+            release_composer(restart.terminals, seat, caller_session_id=restart.sender)
+            == restart.seats[seat]
+        )
+        assert seat in restart.latched()
+        assert (await restart.dispatcher.dispatch_live_wake(seat))["delivered"] is True
+        assert fresh.operations == ["paste", "key"]
+        assert seat not in restart.latched()
+        restart.assert_unlocked()
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_refused_before_dispatch_does_not_mark_a_composer_gap(
+    restart: Restart, monkeypatch: pytest.MonkeyPatch, batch: bool
+) -> None:
+    ledger = ComposerLedger()
+    for terminal in restart.seats.values():
+        ledger.record_spawn(terminal, "epoch")
+    peer = Peer()
+    async with peer.connect() as client:
+        restart.start(client, monkeypatch, ledger)
+        seat = next(iter(restart.seats))
+        monkeypatch.setattr(client, "write_ack_timeout_seconds", 0.1, raising=False)
+        async with client._operation_lock:
+            async with asyncio.timeout(2):
+                outcomes = (
+                    await restart.dispatch(restart.notice("hold"))
+                    if batch
+                    else (await restart.direct(seat, wake=True)).wake_results
+                )
+        assert outcomes and all(outcome.get("error_code") for outcome in outcomes)
+        assert not peer.operations
+        assert not client.closed
+        assert not restart.latched()
+        for terminal in restart.seats.values():
+            assert ledger.read_for_delivery(terminal).reason != "gap"
+        restart.assert_unlocked()
+
+
+async def test_cancelled_text_fences_a_concurrent_wake_before_lock_release(
+    restart: Restart, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seat = next(iter(restart.seats))
+    terminal = restart.seats[seat]
+    ledger = ComposerLedger()
+    ledger.record_spawn(terminal, "epoch")
+
+    async def probe(session: object, target: Any) -> TerminalActivity:
+        return TerminalActivity(ledger.read_for_delivery(target.id))
+
+    monkeypatch.setattr(restart, "probe", probe)
+    peer = Peer("single")
+    async with peer.connect() as client:
+        restart.start(client, monkeypatch, ledger)
+        first = asyncio.create_task(restart.direct(seat, wake=True))
+        second: asyncio.Task[MailboxSendResult] | None = None
+        try:
+            await asyncio.wait_for(peer.received.wait(), 5)
+            second = asyncio.create_task(restart.direct(seat, wake=True))
+            await asyncio.sleep(0)
+            assert not second.done()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            result = await asyncio.wait_for(second, 3)
+            assert result.success
+            assert not any(outcome["delivered"] for outcome in result.wake_results)
+            assert peer.operations == ["paste"]
+            assert restart.latched() == {seat}
+            assert ledger.read_for_delivery(terminal).reason == "gap"
+            restart.assert_unlocked()
+        finally:
+            peer.release.set()
+            await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
