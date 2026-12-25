@@ -797,9 +797,9 @@ impl Pool {
                 fence,
                 lock,
             };
-            let callbacks = self
-                .run_open(object, &mut checkout.armed, &mut value, terms, f)
-                .await?;
+            // Boxed: nested inline, it takes deep callers past rustc's type depth limit.
+            let callbacks =
+                Box::pin(self.run_open(object, &mut checkout.armed, &mut value, terms, f)).await?;
             (value.expect("committed callback result"), callbacks)
         };
         run_callbacks(callbacks);
