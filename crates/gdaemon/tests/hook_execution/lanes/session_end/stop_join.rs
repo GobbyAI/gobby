@@ -61,7 +61,8 @@ async fn settled(pool: &Pool) -> Result<Settled> {
 /// A managed seat with a running run, its worktree, dispatch lease, live terminal, step row and
 /// planning label.
 fn managed_hub() -> Result<Hub> {
-    let hub = summary_hub()?;
+    // Each lifetime's own lease arms this pool's fence.
+    let hub = summarized(Hub::new(Some(HUB))?)?;
     hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
     connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
         "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,

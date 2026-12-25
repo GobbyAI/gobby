@@ -7,8 +7,9 @@ use super::super::{
 use anyhow::{Result, anyhow};
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, Lanes};
 use gobby_daemon::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
 use gobby_daemon::hook_handlers::composer::provider_recovery::WakeBinding;
@@ -30,6 +31,7 @@ use std::time::Duration;
 
 mod stop_join;
 
+const DEPLOYMENT: &str = "64a6bd10-7110-4c21-942f-0619bfeaaaf1";
 const TERMINAL: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa30";
 const TASK: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa31";
 const SUCCESSOR: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa32";
@@ -48,8 +50,29 @@ impl SummaryModel for FailedSummary {
     }
 }
 
-fn summary_hub() -> Result<Hub> {
+/// A hub whose serve pool holds the write fence, as production's does.
+fn fenced_hub() -> Result<Hub> {
     let mut hub = Hub::new(Some(HUB))?;
+    let settings = PoolSettings {
+        max_size: 4,
+        application_name: "gobby-gdaemon-session-end-test".to_owned(),
+        acquire_timeout: Duration::from_secs(5),
+    };
+    let pool = Pool::build(hub.database.url(), settings)?;
+    hub.pool = Arc::new(pool.with_fence(WriteFence::new(DEPLOYMENT, 1)));
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ('{DEPLOYMENT}', 1, 'synthetic')"
+    ))?;
+    Ok(hub)
+}
+
+fn summary_hub() -> Result<Hub> {
+    summarized(fenced_hub()?)
+}
+
+/// `hub` with the ended session and a transcript to summarize.
+fn summarized(mut hub: Hub) -> Result<Hub> {
     hub.transcripts = hub.transcripts.clone().with_user_home(hub.home.clone());
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let directory = hub.home.join(".claude/projects/end-fixture");
@@ -318,7 +341,7 @@ fn native_session_end_graceful_operator_prompt_exit_releases_the_session() -> Re
 }
 
 fn assert_graceful_end(reason: &str) -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
     db.batch_execute(&format!(
@@ -383,7 +406,7 @@ fn assert_graceful_end(reason: &str) -> Result<()> {
 
 #[test]
 fn native_session_end_compact_holds_the_predecessor() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let pass = Recorder::new(allow);
     let door = binding(&hub, Parts::with(&pass));
@@ -402,7 +425,7 @@ fn native_session_end_compact_holds_the_predecessor() -> Result<()> {
 
 #[test]
 fn native_session_end_first_queued_delivery_expires_once() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
     let pass = Recorder::new(allow);
@@ -448,7 +471,7 @@ fn native_session_end_first_queued_delivery_expires_once() -> Result<()> {
 
 #[test]
 fn native_session_end_queued_before_a_new_turn_is_archived() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
     let envelope = queued_end(&hub);
@@ -492,7 +515,7 @@ fn native_session_end_queued_before_a_new_turn_is_archived() -> Result<()> {
 
 #[test]
 fn native_session_end_does_not_mutate_a_foreign_session() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, super::super::NODE, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
     let mut snapshot = || -> Result<String> {
@@ -620,7 +643,7 @@ fn assert_foreign_end_preserves_effects(
 
 #[test]
 fn native_session_end_preserves_an_awaiting_handoff_predecessor() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
     db.execute(
@@ -640,7 +663,7 @@ fn native_session_end_preserves_an_awaiting_handoff_predecessor() -> Result<()> 
 
 #[test]
 fn native_session_end_leaves_the_successors_terminal_and_run_alone() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     hub.session(SUCCESSOR, "end-seat-successor", HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
@@ -677,7 +700,7 @@ fn native_session_end_leaves_the_successors_terminal_and_run_alone() -> Result<(
 
 #[test]
 fn native_session_end_leaves_the_successors_session_alone() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     hub.session(SUCCESSOR, "end-seat-successor", HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
@@ -711,7 +734,7 @@ fn native_session_end_leaves_the_successors_session_alone() -> Result<()> {
 
 #[test]
 fn native_session_end_operator_clear_resets_owned_identity() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
     db.batch_execute(&format!(
@@ -728,7 +751,7 @@ fn native_session_end_operator_clear_resets_owned_identity() -> Result<()> {
     let execution = binding(&hub, Parts::with(&pass));
     run(&execution, &end(&hub, "clear"))?.map_err(|error| anyhow!("clear refused: {error:?}"))?;
     let row = db.query_one(
-        "SELECT s.status, v.variables->>'_agent_type', v.variables ? 'owned',
+        "SELECT s.status, v.variables->>'_agent_type', v.variables->'owned' = 'null'::jsonb,
                 v.variables->>'retained', t.state
          FROM sessions s JOIN session_variables v ON v.session_id = s.id
          JOIN terminals t ON t.id::text = $2 WHERE s.id::text = $1",
@@ -736,7 +759,8 @@ fn native_session_end_operator_clear_resets_owned_identity() -> Result<()> {
     )?;
     assert_eq!(row.get::<_, String>(0), "expired");
     assert_eq!(row.get::<_, String>(1), "default");
-    assert!(!row.get::<_, bool>(2));
+    // A removed key reads as SQL NULL, which is not a stored null.
+    assert_eq!(row.get::<_, Option<bool>>(2), Some(true));
     assert_eq!(row.get::<_, String>(3), "2");
     assert_eq!(row.get::<_, String>(4), "live");
     Ok(())
@@ -744,7 +768,7 @@ fn native_session_end_operator_clear_resets_owned_identity() -> Result<()> {
 
 #[test]
 fn native_session_end_spawned_clear_requests_cancellation() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
@@ -794,7 +818,7 @@ fn native_session_end_spawned_clear_requests_cancellation() -> Result<()> {
 
 #[test]
 fn native_session_end_completes_and_releases_its_managed_run_once() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
@@ -859,7 +883,7 @@ fn native_session_end_completes_and_releases_its_managed_run_once() -> Result<()
 /// The liveness expiry can end the row first and leave the run open.
 #[test]
 fn native_session_end_completes_the_run_of_an_already_expired_session() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
@@ -969,7 +993,7 @@ fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Re
 
 #[test]
 fn native_session_end_auto_link_failure_preserves_the_response() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+    let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let pass = Recorder::new(allow);
     let mut parts = Parts::with(&pass);
