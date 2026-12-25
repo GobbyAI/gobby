@@ -314,6 +314,8 @@ pub(crate) fn report_terminal_host_failure(ctx: &FamilyContext, error: &str) -> 
 
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
+    mod exit_budget;
+
     use super::*;
     use gobby_core::bootstrap::RouteBackend;
     use gobby_terminals::host::{EpochAuthority, EpochBinding, HostFailure, HostOptions};
