@@ -11,6 +11,7 @@ use gobby_ai::host::{
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::redaction::TRUNCATION_MARKER;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 
@@ -179,6 +180,24 @@ impl Fixture {
         let host = Arc::<AgyHost>::clone(host);
         usage_route_body(state_with_store(json!({}), host, Some(store)), path).await
     }
+
+    /// One refresh that ends in `result` answers the persisted reading and `reason`.
+    async fn assert_failed_refresh(&self, result: RunResult, reason: &str) {
+        let host = AgyHost::new(self.executable.clone(), "1.1.19\n", result);
+        let (mut expected, actual) = masked(
+            include_str!(
+                "../../../tests/contracts/v3/catalog_ai_providers_usage_transient_failure.json"
+            ),
+            self.usage(&host, AGY_USAGE).await,
+        );
+        expected["reason"] = json!(reason);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [host.version_call(), host.usage_call()],
+            "{reason}"
+        );
+    }
 }
 
 /// The recorded response body, and the actual one with the contract's masks applied.
@@ -342,26 +361,56 @@ async fn production_usage_keeps_the_agy_row_when_a_refresh_fails() {
         ),
     ];
     for (result, reason) in failures {
-        let host = AgyHost::new(fixture.executable.clone(), "1.1.19\n", result);
-        let (mut expected, actual) = masked(
-            include_str!(
-                "../../../tests/contracts/v3/catalog_ai_providers_usage_transient_failure.json"
-            ),
-            fixture.usage(&host, AGY_USAGE).await,
-        );
-        expected["reason"] = json!(reason);
-        assert_eq!(actual, expected);
-        assert_eq!(
-            *host.calls.lock().unwrap(),
-            [host.version_call(), host.usage_call()],
-            "{reason}"
-        );
+        fixture.assert_failed_refresh(result, reason).await;
     }
     assert_eq!(
         fixture.row("agy").await,
         seeded,
         "a failed refresh writes nothing"
     );
+}
+
+/// The command runs with the user's stored login, so its text is scrubbed and cut before it
+/// reaches the response. Python returns it raw.
+#[tokio::test]
+async fn production_usage_redacts_and_bounds_a_failure_reason() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.seed(STALE_SEED).await;
+    let secret = format!("sk-{}", "synthetic".repeat(4));
+    let leaked = format!("login failed for {secret}");
+    let scrubbed = "login failed for sk-<redacted>";
+    let cut = |kept: String| format!("{kept}{TRUNCATION_MARKER}");
+    let kept = 512 - TRUNCATION_MARKER.chars().count();
+    let long_group = envelope(json!([{"name": "g".repeat(600), "buckets": []}])).to_string();
+    let secret_group = envelope(json!([{"name": secret, "buckets": []}])).to_string();
+    let failures = [
+        (exited(1, "", &leaked), scrubbed.to_owned()),
+        (exited(1, &leaked, ""), scrubbed.to_owned()),
+        (
+            Err(CommandError::Other(leaked.clone())),
+            scrubbed.to_owned(),
+        ),
+        (exited(1, "", &"e".repeat(512)), "e".repeat(512)),
+        (exited(1, "", &"e".repeat(64 * 1024)), cut("e".repeat(kept))),
+        // The secret crosses the cut, so scrubbing has to run first.
+        (
+            exited(1, "", &format!("{} {secret}", "e".repeat(kept - 8))),
+            format!("{} sk-<redacted>", "e".repeat(kept - 8)),
+        ),
+        (
+            exited(0, &long_group, ""),
+            cut(format!("usage group '{}", "g".repeat(kept - 13))),
+        ),
+        (
+            exited(0, &secret_group, ""),
+            "usage group 'sk-<redacted>' buckets must be a non-empty list".into(),
+        ),
+    ];
+    for (result, reason) in failures {
+        fixture.assert_failed_refresh(result, &reason).await;
+    }
 }
 
 #[tokio::test]
