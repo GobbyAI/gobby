@@ -38,47 +38,80 @@ impl Drop for StopServer {
 
 #[tokio::test]
 async fn native_memory_reconcile_replaces_its_python_segment_on_a_hub() -> anyhow::Result<()> {
-    assert_background_owner("memory-reconcile", "memory-reconcile")
+    assert!(
+        has_background_owner("memory-reconcile", "memory-reconcile")?,
+        "missing native owner for memory-reconcile"
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn native_graph_queue_replaces_its_python_segment_on_a_hub() -> anyhow::Result<()> {
-    assert_background_owner("session-kg", "graph-queue")
+    assert!(
+        has_background_owner("session-kg", "graph-queue")?,
+        "missing native owner for graph-queue"
+    );
+    Ok(())
 }
 
-fn assert_background_owner(group: &str, step: &str) -> anyhow::Result<()> {
+#[test]
+fn memory_reconcile_worker_row_keeps_its_startup_offset_and_daily_period() {
+    let row = row(crate::periodic::steps::groups(), "memory-reconcile");
+    assert_eq!(row.cadence.first_run, Duration::from_secs(221));
+    assert_eq!(row.cadence.next, Duration::from_secs(24 * 60 * 60));
+    assert_eq!(
+        row.segments,
+        [SegmentSpec::Python {
+            steps: vec!["memory-reconcile".to_owned()]
+        }]
+    );
+}
+
+#[test]
+fn graph_queue_worker_row_keeps_core_services_and_its_existing_period() {
+    let row = row(crate::periodic::steps::groups(), "session-kg");
+    assert_eq!(row.slots, [RecoverySlot::CoreServices]);
+    assert_eq!(row.cadence.first_run, Duration::ZERO);
+    assert_eq!(row.cadence.next, Duration::from_secs(30 * 60));
+    assert_eq!(
+        row.segments,
+        [SegmentSpec::Python {
+            steps: vec!["graph-queue".to_owned()]
+        }]
+    );
+}
+
+fn row(rows: Vec<GroupSpec>, group: &str) -> GroupSpec {
+    rows.into_iter()
+        .find(|row| row.group == group)
+        .expect("background group row")
+}
+
+fn has_background_owner(group: &str, step: &str) -> anyhow::Result<bool> {
     const LAZY_URL: &str = "postgresql://127.0.0.1:1/memory_background_fixture";
     let home = tempfile::tempdir()?;
     let fence = WriteFence::new(TOKEN, 1);
     let pool = crate::native_pools::build_serve(LAZY_URL)?.with_fence(fence.clone());
     let family = construct::family(home.path(), false, Some(Arc::new(pool)));
-    for (native_memory, hub) in [(false, true), (true, false), (true, true)] {
+    for (native_memory, hub) in [(false, true), (true, false)] {
         let registry = registry(&family, LAZY_URL, &fence, native_memory, hub);
-        let rows = registry.groups();
-        let row = rows.iter().find(|row| row.group == group).unwrap();
-        if native_memory && hub {
-            assert!(
-                registry.native(step).is_some(),
-                "missing native owner for {step}"
-            );
-            assert!(matches!(
-                row.segments.as_slice(),
-                [SegmentSpec::Native { step: name, skip_rest_on_error: false, .. }] if name == step
-            ));
-        } else {
-            assert!(
-                registry.native(step).is_none(),
-                "unexpected native owner for {step}"
-            );
-            assert_eq!(
-                row.segments,
-                [SegmentSpec::Python {
-                    steps: vec![step.to_owned()]
-                }]
-            );
-        }
+        assert!(
+            registry.native(step).is_none(),
+            "unexpected native owner for {step}"
+        );
+        assert_eq!(
+            row(registry.groups(), group).segments,
+            [SegmentSpec::Python {
+                steps: vec![step.to_owned()]
+            }]
+        );
     }
-    Ok(())
+    let registry = registry(&family, LAZY_URL, &fence, true, true);
+    Ok(registry.native(step).is_some()
+        && matches!(
+            row(registry.groups(), group).segments.as_slice(),
+            [SegmentSpec::Native { step: name, skip_rest_on_error: false, .. }] if name == step
+        ))
 }
 
 fn registry(

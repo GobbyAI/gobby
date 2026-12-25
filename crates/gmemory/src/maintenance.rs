@@ -460,10 +460,13 @@ pub(crate) fn dream_vectors(
     Ok(captured.map(|vectors| vectors.into_dream(timeout)))
 }
 
-#[doc(hidden)]
 pub struct GraphQueue(Arc<Maintenance>);
 
 impl GraphQueue {
+    pub fn from_context(context: &FamilyContext) -> Option<Self> {
+        Maintenance::new(context).map(Self)
+    }
+
     pub(crate) async fn reconcile_applied(context: &FamilyContext) -> Result<Value> {
         match Maintenance::new(context) {
             Some(maintenance) => maintenance.reconcile(false).await,

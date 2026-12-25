@@ -3,6 +3,7 @@
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
+mod memory_background;
 mod model_metadata;
 mod provider_capabilities;
 mod skills_retention;
@@ -526,6 +527,22 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         dream_retention::prune,
     )
     .cohort(dream_retention::COHORT)
+    .cut(dream_retention::CUT, dream_retention::cut_active),
+    NativeEntry::existing(
+        memory_background::RECONCILE,
+        memory_background::RECONCILE,
+        Some(dream_retention::FAMILY),
+        true,
+        memory_background::reconcile,
+    )
+    .cut(dream_retention::CUT, dream_retention::cut_active),
+    NativeEntry::existing(
+        "session-kg",
+        memory_background::GRAPH_QUEUE,
+        Some(dream_retention::FAMILY),
+        true,
+        memory_background::graph_queue,
+    )
     .cut(dream_retention::CUT, dream_retention::cut_active),
     NativeEntry::existing(
         "session-expire",
