@@ -88,6 +88,17 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
     },
     OwnerRow {
         keys: &[
+            OwnerKey::Start(StartEntry::CodeIndexBm25),
+            OwnerKey::Start(StartEntry::CodeIndexTasks),
+        ],
+        family: gobby_codeindex::jobs::native::FAMILY,
+        cut: |ctx| {
+            ctx.extension::<crate::serve::bm25_startup::StartupRepair>()
+                .is_some()
+        },
+    },
+    OwnerRow {
+        keys: &[
             OwnerKey::Recovery(RecoverySlot::HookInboxDrain),
             OwnerKey::Recovery(RecoverySlot::HookBarrierClassification),
         ],

@@ -230,8 +230,33 @@ pub fn connect_readwrite_without_grant_reporting_tls_fallback(
     database_url: &str,
     on_tls_fallback: impl FnOnce(TlsFallback) + Send + 'static,
 ) -> anyhow::Result<Client> {
+    connect_with_name(database_url, None, on_tls_fallback)
+}
+
+/// Open a dedicated connection under the admitted hub deployment's application name.
+/// The startup gate recognizes this name from the beginning of the connection.
+pub fn connect_readwrite_for_hub(
+    database_url: &str,
+    fence: &crate::write_fence::WriteFence,
+    purpose: &str,
+) -> anyhow::Result<Client> {
+    let application = format!(
+        "{}{purpose}",
+        crate::deployment::hub_application_prefix(fence.token())
+    );
+    connect_with_name(database_url, Some(&application), |_| {})
+}
+
+fn connect_with_name(
+    database_url: &str,
+    application: Option<&str>,
+    on_tls_fallback: impl FnOnce(TlsFallback) + Send + 'static,
+) -> anyhow::Result<Client> {
     let requested_ssl_mode = requested_ssl_mode(database_url);
-    let config = connection_config(database_url)?;
+    let mut config = connection_config(database_url)?;
+    if let Some(application) = application {
+        config.application_name(application);
+    }
     let mode = requested_ssl_mode.unwrap_or_else(|| requested_ssl_mode_from_config(&config));
     connect_bounded(config, mode, on_tls_fallback)
 }
