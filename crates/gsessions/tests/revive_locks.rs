@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::session_variables::SessionVariableMutation;
 use gobby_sessions::end_status::{EndDisposition, end_session_status_in};
@@ -17,6 +18,7 @@ use gobby_sessions::hook_rows::{
     HookMutationScope, HookRegistration, HookRows, HookSessionPatch, RegistrationParent,
 };
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::register::{Registration, register_session_in};
 use serde_json::{Value, json};
 use support::{MACHINE, PROJECT, SESSION, with_session};
 use tokio::sync::oneshot;
@@ -256,11 +258,55 @@ fn a_registration_whose_session_is_deleted_while_it_waits() -> Result<()> {
 }
 
 #[test]
-fn a_registration_whose_session_moves_while_it_waits() -> Result<()> {
+fn a_registration_whose_moving_session_is_renamed_while_it_waits() -> Result<()> {
     behind_a_variable_writer(
         "completed",
         async |tx| {
-            let elsewhere = Uuid::new_v4();
+            let renamed = tx
+                .execute(
+                    "UPDATE sessions SET external_id = 'synthetic-renamed' WHERE id = $1",
+                    &[&SESSION],
+                )
+                .await?;
+            ensure!(renamed == 1, "renamed {renamed} rows");
+            Ok(())
+        },
+        async |pool, rows| {
+            let target = Uuid::new_v4();
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO projects (id, name) VALUES ($1, 'synthetic-target')",
+                    &[&target],
+                )
+                .await?;
+            let id = registered(rows, Some(target)).await?;
+            ensure!(place(pool).await? == (PROJECT, "completed".to_owned()));
+            ensure!(id.is_some_and(|id| id != SESSION), "registered {id:?}");
+            Ok(())
+        },
+    )
+}
+
+/// The project and the status of the fixture's session.
+async fn place(pool: &Pool) -> Result<(Uuid, String)> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT project_id, status FROM sessions WHERE id = $1",
+            &[&SESSION],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1)))
+}
+
+#[test]
+fn a_registration_transaction_whose_session_moves_while_it_waits() -> Result<()> {
+    let elsewhere = Uuid::new_v4();
+    behind_a_variable_writer(
+        "completed",
+        async |tx| {
             tx.execute(
                 "INSERT INTO projects (id, name) VALUES ($1, 'synthetic-elsewhere')",
                 &[&elsewhere],
@@ -275,15 +321,42 @@ fn a_registration_whose_session_moves_while_it_waits() -> Result<()> {
             ensure!(moved == 1, "moved {moved} rows");
             Ok(())
         },
-        async |pool, rows| {
-            register(rows, Some(PROJECT)).await?;
-            let project: Uuid = pool
+        async |pool, _| {
+            let registration = Registration {
+                external_id: "fixture-session",
+                source: "codex",
+                machine_id: MACHINE,
+                project_id: PROJECT,
+                transcript_path: None,
+                git_branch: None,
+                parent_session_id: None,
+                agent_run_id: None,
+                agent_depth: 0,
+                sandbox_enabled: None,
+                sandbox_policy_hash: None,
+            };
+            let attempt = async || {
+                pool.transaction(None, async |tx| -> Result<_> {
+                    Ok(register_session_in(tx, &registration).await?.id)
+                })
+                .await
+            };
+            let refused = attempt().await.err().context("the first registration")?;
+            let refused: DomainError = refused.downcast()?;
+            ensure!(refused.class() == DomainErrorClass::Internal, "{refused}");
+            ensure!(place(pool).await? == (elsewhere, "completed".to_owned()));
+            let holders: i64 = pool
                 .get()
                 .await?
-                .query_one("SELECT project_id FROM sessions WHERE id = $1", &[&SESSION])
+                .query_one(
+                    "SELECT count(*) FROM sessions WHERE external_id = 'fixture-session'",
+                    &[],
+                )
                 .await?
                 .get(0);
-            ensure!(project == PROJECT, "the session is in {project}");
+            ensure!(holders == 1, "{holders} sessions hold the identity");
+            ensure!(attempt().await? == SESSION);
+            ensure!(place(pool).await? == (PROJECT, "active".to_owned()));
             Ok(())
         },
     )
