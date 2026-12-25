@@ -11,6 +11,8 @@ const OWNER: &str = "27277000-0000-4000-8000-0000000000b2";
 const RUN: &str = "27277000-0000-4000-8000-0000000000a1";
 /// The run's stored session, whose conversation is still its own id.
 const OWN: &str = "27277000-0000-4000-8000-000000000001";
+/// A launch id of no stored session.
+const UNKNOWN: &str = "27277000-0000-4000-8000-0000000000ff";
 /// The conversation the run's CLI chose.
 const CONVERSATION: &str = "conversation-new";
 const HORIZON: i64 = 1_800_000_000_000;
@@ -56,7 +58,7 @@ const HOOKS: [(&str, &[(&str, &str)]); 4] = [
 #[test]
 fn a_replayed_first_hook_of_a_run_changes_no_conversation() -> Result<()> {
     each_hook(|named| {
-        let after = replayed(named, OWN, true)?;
+        let after = replayed(named, OWN, Some(OWN))?;
         Ok(after.sessions == [(OWN.to_owned(), OWN.to_owned())])
     })
 }
@@ -66,7 +68,7 @@ fn a_replayed_first_hook_of_a_run_changes_no_conversation() -> Result<()> {
 #[test]
 fn a_replayed_hook_of_a_run_uses_the_row_of_its_conversation() -> Result<()> {
     each_hook(|named| {
-        let after = replayed(named, CONVERSATION, true)?;
+        let after = replayed(named, CONVERSATION, Some(OWN))?;
         Ok(after.ran == (named.2 != "PreToolUse")
             && after.sessions == [(OWN.to_owned(), CONVERSATION.to_owned())])
     })
@@ -77,7 +79,17 @@ fn a_replayed_hook_of_a_run_uses_the_row_of_its_conversation() -> Result<()> {
 #[test]
 fn a_replayed_first_hook_that_names_only_its_run_creates_no_row() -> Result<()> {
     each_hook(|named| {
-        let after = replayed(named, OWN, false)?;
+        let after = replayed(named, OWN, None)?;
+        Ok(after.sessions == [(OWN.to_owned(), OWN.to_owned())])
+    })
+}
+
+/// The same with a launch id that no stored session has. RED for PreCompact: the replay creates a
+/// row.
+#[test]
+fn a_replayed_first_hook_that_names_an_unknown_session_creates_no_row() -> Result<()> {
+    each_hook(|named| {
+        let after = replayed(named, OWN, Some(UNKNOWN))?;
         Ok(after.sessions == [(OWN.to_owned(), OWN.to_owned())])
     })
 }
@@ -86,7 +98,7 @@ fn a_replayed_first_hook_that_names_only_its_run_creates_no_row() -> Result<()> 
 /// child go on, and is archived once either has ended. It changes no session.
 #[test]
 fn a_replay_held_to_a_run_is_archived_once_the_run_or_its_child_ends() -> Result<()> {
-    let kept = replayed(("codex", "PreCompact", "PreCompact"), OWN, false)?;
+    let kept = replayed(("codex", "PreCompact", "PreCompact"), OWN, None)?;
     assert!(kept.queued, "the run goes on");
     let ends = [
         format!("UPDATE agent_runs SET status = 'success' WHERE id = '{RUN}'"),
@@ -94,7 +106,7 @@ fn a_replay_held_to_a_run_is_archived_once_the_run_or_its_child_ends() -> Result
     ];
     for end in &ends {
         each_hook(|named| {
-            let after = replayed_after(named, OWN, false, end)?;
+            let after = replayed_after(named, OWN, None, end)?;
             Ok(!after.queued && !after.ran && after.sessions == [(OWN.to_owned(), OWN.to_owned())])
         })?;
     }
@@ -127,7 +139,7 @@ struct After {
 
 /// Queues the hook `named` of [`CONVERSATION`] and runs the recovery drain, with `stored` as the
 /// conversation of the run's row.
-fn replayed(named: (&str, &str, &str), stored: &str, launch_id: bool) -> Result<After> {
+fn replayed(named: (&str, &str, &str), stored: &str, launch_id: Option<&str>) -> Result<After> {
     replayed_after(named, stored, launch_id, "")
 }
 
@@ -135,7 +147,7 @@ fn replayed(named: (&str, &str, &str), stored: &str, launch_id: bool) -> Result<
 fn replayed_after(
     named: (&str, &str, &str),
     stored: &str,
-    launch_id: bool,
+    launch_id: Option<&str>,
     change: &str,
 ) -> Result<After> {
     const ENVELOPE: &str = "n-1799999999999-run-first-hook";
@@ -211,7 +223,7 @@ fn envelope(
     checkout: &Path,
     (cli, hook, event): (&str, &str, &str),
     conversation: &str,
-    launch_id: bool,
+    launch_id: Option<&str>,
 ) -> Value {
     let mut input = json!({
         "session_id": conversation,
@@ -234,9 +246,9 @@ fn envelope(
         "X-Gobby-Session-Id": conversation,
         "X-Gobby-Agent-Run-Id": RUN,
     });
-    if launch_id {
-        headers["X-Gobby-Session-Id"] = json!(OWN);
-        input["terminal_context"]["gobby_session_id"] = json!(OWN);
+    if let Some(launch_id) = launch_id {
+        headers["X-Gobby-Session-Id"] = json!(launch_id);
+        input["terminal_context"]["gobby_session_id"] = json!(launch_id);
     }
     json!({
         "schema_version": 1,

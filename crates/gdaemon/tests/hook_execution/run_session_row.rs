@@ -4,15 +4,22 @@
 //! in the row the daemon stored for the run. Only a run with no recorded child creates one.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, anyhow};
 use chrono::Utc;
 use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_ingress::adapter_execution::{AdapterExecution as _, AdapterExecutionError};
+use gobby_workflows::engine::driver::{
+    DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
+};
+use gobby_workflows::event::HookEventType;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::lanes::session_start::admission::{Cli, Seat, cleared_thread};
 use super::{
@@ -780,6 +787,79 @@ fn a_moved_claude_compact_start_is_replayed_once() -> Result<()> {
         assert_eq!(through(&door, &next)?, Ok(()));
         assert!(marked(&hub)?, "it is not replayed again, before: {before}");
         assert_eq!(stored(&hub, NEW)?, 1);
+    }
+    Ok(())
+}
+
+/// The hooks the rules saw, each with its session.
+#[derive(Default)]
+struct Passes(Mutex<Vec<(HookEventType, Option<Uuid>)>>);
+
+impl RuleDriver for Passes {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        if let Ok(mut passes) = self.0.lock() {
+            passes.push((input.event.event_type, input.session_id));
+        }
+        Box::pin(async { allow() })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        OutcomeSnapshot::new()
+    }
+}
+
+/// Claude's automatic PreCompact is held under the old conversation when the compact start moves
+/// the run's row. It is replayed once on that row, and the old conversation gets no row again.
+#[test]
+fn a_held_claude_precompact_is_replayed_on_the_moved_row() -> Result<()> {
+    let cli = Cli::own()?;
+    let own_id = Uuid::parse_str(OWN)?;
+    for header in [true, false] {
+        let mut hub = hub("claude")?;
+        hub.home = hub.home.canonicalize()?;
+        seat(&hub, cli, "awaiting_handoff")?;
+        let transcript = new_transcript(&hub)?;
+        let passes = Arc::new(Passes::default());
+        let door = binding(&hub, Parts::with(&passes));
+        let sent = |mut delivery: Delivery| -> Result<()> {
+            if !header {
+                delivery.header = None;
+            }
+            assert_eq!(through(&door, &delivery)?, Ok(()), "header: {header}");
+            Ok(())
+        };
+        let compact = named("claude", "PreCompact")?;
+        let mut input = hook(&hub, compact, OWN_CONVERSATION);
+        input["trigger"] = json!("auto");
+        sent(from_process(compact, input, cli))?;
+        let mut start = start(&hub, "claude", cli, "compact", NEW)?;
+        start.input["transcript_path"] = json!(transcript);
+        sent(start)?;
+        std::fs::write(&transcript, format!("{{}}\n{}", boundary("b1")))?;
+        let tool = named("claude", "PreToolUse")?;
+        for _ in 0..2 {
+            let mut next = from_process(tool, hook(&hub, tool, NEW), cli);
+            next.input["transcript_path"] = json!(transcript);
+            sent(next)?;
+        }
+        let replayed: Vec<_> = passes
+            .0
+            .lock()
+            .map_err(|_| anyhow!("the passes are poisoned"))?
+            .iter()
+            .filter(|(event, _)| *event == HookEventType::PreCompact)
+            .map(|(_, session)| *session)
+            .collect();
+        assert_eq!(replayed, [Some(own_id)], "header: {header}");
+        assert_eq!(stored(&hub, OWN_CONVERSATION)?, 0, "header: {header}");
+        assert_eq!(
+            own(&hub)?,
+            (NEW.to_owned(), "active".to_owned()),
+            "header: {header}"
+        );
     }
     Ok(())
 }
