@@ -258,34 +258,55 @@ impl<S: Subscriber> Layer<S> for Events {
     }
 }
 
-async fn assert_logged_outcomes(notice: Notice) -> Result<()> {
-    let Some(rig) = Rig::open(true).await? else {
+async fn assert_logged_outcomes(notice: Notice, stall: bool) -> Result<()> {
+    let Some(rig) = Rig::open(stall).await? else {
         return Ok(());
     };
+    if !stall {
+        rig.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET status = 'closed' WHERE id = $1",
+                &[&SLOW],
+            )
+            .await?;
+    }
     rig.model_row_consumed_before_wake_query().await?;
     let events = Events::default();
     rig.send(notice, Utc::now(), &StopFlag::new())
         .with_subscriber(tracing_subscriber::registry().with(events.clone()))
         .await;
 
+    let unanswered = &["deadline", "unknown"][..];
+    let expected: &[(Uuid, &[&str])] = if stall {
+        &[
+            (DELIVERED, unanswered),
+            (DECLINED, unanswered),
+            (SLOW, unanswered),
+            (CONSUMED, &["mailbox_consumed"]),
+        ]
+    } else {
+        &[
+            (DELIVERED, &["delivered"]),
+            (DECLINED, &[DECLINE_REASON]),
+            (CONSUMED, &["mailbox_consumed"]),
+        ]
+    };
     let rows = rig.rows().await?;
-    assert_eq!(rows.keys().copied().collect::<Vec<_>>(), ACCEPTED);
+    let accepted: Vec<_> = expected.iter().map(|&(session, _)| session).collect();
+    assert_eq!(rows.keys().copied().collect::<Vec<_>>(), accepted);
     assert!(rows[&CONSUMED].1, "fixture row must already be consumed");
     let mut batches = rig.dispatcher.batches.lock().unwrap().clone();
     for batch in &mut batches {
         batch.sort_unstable();
     }
-    assert_eq!(batches, [vec![DELIVERED, DECLINED, SLOW]]);
+    let owed: Vec<_> = accepted.into_iter().filter(|&id| id != CONSUMED).collect();
+    assert_eq!(batches, [owed]);
     let answers = rig.dispatcher.answers.lock().unwrap();
     assert!(answers.iter().any(|answer| answer.delivered));
     assert!(answers.iter().any(|answer| !answer.delivered));
 
-    let expected = [
-        (DELIVERED, &["delivered"][..]),
-        (DECLINED, &[DECLINE_REASON][..]),
-        (SLOW, &["deadline", "unknown"][..]),
-        (CONSUMED, &["mailbox_consumed"][..]),
-    ];
     let kind = format!("{notice:?}");
     let records = events.0.lock().unwrap();
     let outcomes: Vec<_> = records
@@ -301,11 +322,11 @@ async fn assert_logged_outcomes(notice: Notice) -> Result<()> {
         .collect();
     assert_eq!(
         outcomes.len(),
-        ACCEPTED.len(),
+        expected.len(),
         "{notice:?} needs one outcome per accepted recipient; expected {expected:?} for rows \
          {rows:?}; records seen: {records:?}"
     );
-    for (session, reasons) in expected {
+    for &(session, reasons) in expected {
         let session_id = session.to_string();
         let message_id = rows[&session].0.to_string();
         let matching: Vec<_> = outcomes
@@ -322,12 +343,17 @@ async fn assert_logged_outcomes(notice: Notice) -> Result<()> {
 
 #[tokio::test]
 async fn daemon_back_logs_one_outcome_per_accepted_recipient() -> Result<()> {
-    assert_logged_outcomes(Notice::Back).await
+    assert_logged_outcomes(Notice::Back, true).await
 }
 
 #[tokio::test]
 async fn daemon_hold_logs_one_outcome_per_accepted_recipient() -> Result<()> {
-    assert_logged_outcomes(Notice::Hold).await
+    assert_logged_outcomes(Notice::Hold, true).await
+}
+
+#[tokio::test]
+async fn notice_batch_completed_logs_delivered_and_declined() -> Result<()> {
+    assert_logged_outcomes(Notice::Back, false).await
 }
 
 #[tokio::test]
