@@ -306,3 +306,69 @@ async def test_predecessor_cannot_reenter_a_held_writer_lease(
                 }
         finally:
             await asyncio.to_thread(replacement.close)
+
+
+async def _wait_for_advisory_wait(
+    observer: psycopg.AsyncConnection[tuple[object, ...]], pid: int | None = None
+) -> None:
+    async with asyncio.timeout(PROBE_TIMEOUT):
+        while True:
+            cursor = await observer.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                "WHERE locktype = 'advisory' AND NOT granted "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                "AND (%s::int IS NULL OR pid = %s))",
+                (pid, pid),
+            )
+            if await cursor.fetchone() == (True,):
+                return
+
+
+async def test_rotation_can_pass_a_purge_waiting_for_an_armed_writer(
+    fence_database: tuple[PostgresHubDatabase, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database, url, project_id = fence_database
+    await asyncio.to_thread(database.resize_pool, 3)
+    epoch = WriteFence(epoch=1, deployment_token=uuid4().hex)
+    monkeypatch.setattr(database, "_write_fence", epoch)
+    fence = ProjectWriteFence(lambda _: None, database=database)
+
+    async with (
+        await psycopg.AsyncConnection.connect(url, autocommit=True) as observer,
+        await psycopg.AsyncConnection.connect(url, autocommit=True) as rotation_connection,
+    ):
+        await observer.execute(
+            "CREATE TABLE deployment_runtime (deployment_token text PRIMARY KEY, fencing_epoch bigint)"
+        )
+        await observer.execute("GRANT SELECT ON deployment_runtime TO gobby_daemon_runtime")
+        await observer.execute(
+            "INSERT INTO deployment_runtime VALUES (%s, 1)", (epoch.deployment_token,)
+        )
+        await observer.execute("SELECT pg_advisory_lock_shared(%s)", (epoch.key,))
+
+        async def purge() -> None:
+            with pytest.raises(StaleDeploymentAuthority):
+                async with fence.exclusive(project_id, timeout=PROBE_TIMEOUT * 4):
+                    pytest.fail("the predecessor purge acquired publication authority")
+
+        async def rotate() -> None:
+            async with rotation_connection.transaction():
+                await rotation_connection.execute("SELECT pg_advisory_xact_lock(%s)", (epoch.key,))
+                await rotation_connection.execute(
+                    "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = %s",
+                    (epoch.deployment_token,),
+                )
+
+        async with asyncio.TaskGroup() as tasks:
+            async with fence.writer(project_id):
+                tasks.create_task(purge())
+                await _wait_for_advisory_wait(observer)
+                rotation = tasks.create_task(rotate())
+                await _wait_for_advisory_wait(observer, rotation_connection.info.backend_pid)
+                await observer.execute("SELECT pg_advisory_unlock_shared(%s)", (epoch.key,))
+                done, _ = await asyncio.wait({rotation}, timeout=PROBE_TIMEOUT)
+                assert rotation in done, "purge blocked deployment rotation while draining a writer"
+                await rotation
+                with pytest.raises(StaleDeploymentAuthority):
+                    await asyncio.to_thread(database.fetchone, "SELECT 1 AS ready")
