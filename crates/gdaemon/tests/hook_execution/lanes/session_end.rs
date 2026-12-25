@@ -325,22 +325,43 @@ fn queued_end(hub: &Hub) -> Value {
     })
 }
 
+/// Waits until the work an end left behind has ended: the runtime then holds only the tasks of
+/// `pool`'s idle connections.
+async fn detached_work_ends(pool: &Pool) -> Result<()> {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = pool.status();
+            if status.available == status.size && metrics.num_alive_tasks() <= status.size {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("work the end left behind never ended"))
+}
+
 #[test]
 fn native_session_end_graceful_operator_exit_releases_the_session() -> Result<()> {
-    assert_graceful_end("exit")
+    assert_eq!(graceful_end_status("exit")?, "expired");
+    Ok(())
 }
 
 #[test]
 fn native_session_end_graceful_operator_logout_releases_the_session() -> Result<()> {
-    assert_graceful_end("logout")
+    assert_eq!(graceful_end_status("logout")?, "expired");
+    Ok(())
 }
 
 #[test]
 fn native_session_end_graceful_operator_prompt_exit_releases_the_session() -> Result<()> {
-    assert_graceful_end("prompt_input_exit")
+    assert_eq!(graceful_end_status("prompt_input_exit")?, "expired");
+    Ok(())
 }
 
-fn assert_graceful_end(reason: &str) -> Result<()> {
+/// Checks every effect of a graceful end and returns the status it stored.
+fn graceful_end_status(reason: &str) -> Result<String> {
     let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let mut db = connect_readwrite_without_grant(hub.database.url())?;
@@ -401,7 +422,7 @@ fn assert_graceful_end(reason: &str) -> Result<()> {
     assert_eq!(steps, 0);
     assert_eq!(labels, "[\"retained\"]");
     assert!(registration.0.state(session).is_none());
-    Ok(())
+    Ok(status)
 }
 
 #[test]
@@ -540,25 +561,33 @@ fn native_session_end_does_not_mutate_a_foreign_session() -> Result<()> {
 
 #[test]
 fn native_session_end_from_hub_preserves_node_session_effects() -> Result<()> {
-    assert_foreign_end_preserves_effects(EpochScope::Local, HUB, super::super::NODE, true)
+    let (before, after) = foreign_end(EpochScope::Local, HUB, super::super::NODE, true)?;
+    assert_eq!(after, before);
+    Ok(())
 }
 
 #[test]
 fn native_session_end_from_node_preserves_hub_session_effects() -> Result<()> {
-    assert_foreign_end_preserves_effects(super::super::node()?, super::super::NODE, HUB, true)
+    let (before, after) = foreign_end(super::super::node()?, super::super::NODE, HUB, true)?;
+    assert_eq!(after, before);
+    Ok(())
 }
 
 #[test]
 fn native_session_end_from_node_preserves_hub_session_by_external_id() -> Result<()> {
-    assert_foreign_end_preserves_effects(super::super::node()?, super::super::NODE, HUB, false)
+    let (before, after) = foreign_end(super::super::node()?, super::super::NODE, HUB, false)?;
+    assert_eq!(after, before);
+    Ok(())
 }
 
-fn assert_foreign_end_preserves_effects(
+/// Ends `owner`'s session from `origin`, checks the answer and that no summary ran, and
+/// returns every row an end writes, as stored before and after it.
+fn foreign_end(
     scope: EpochScope,
     origin: &str,
     owner: &str,
     with_header: bool,
-) -> Result<()> {
+) -> Result<(Vec<String>, Vec<String>)> {
     let hub = summary_hub()?;
     hub.session(
         SUCCESSOR,
@@ -635,10 +664,9 @@ fn assert_foreign_end_preserves_effects(
             assert_eq!(outcome.err(), super::super::unverified::<()>().err());
         }
     }
-    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
-    assert_eq!(snapshot()?, before);
+    runtime.block_on(detached_work_ends(&hub.pool))?;
     assert_eq!(model.0.load(Ordering::SeqCst), 0);
-    Ok(())
+    Ok((before, snapshot()?))
 }
 
 #[test]
@@ -978,7 +1006,7 @@ fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Re
     runtime
         .block_on(door.execute(managed_end(&hub).admitted()))
         .map_err(|error| anyhow!("moved end was not acknowledged: {error:?}"))?;
-    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+    runtime.block_on(detached_work_ends(&hub.pool))?;
     let (project, after) = snapshot()?;
     assert_eq!(
         project,
@@ -1068,13 +1096,12 @@ fn native_session_end_dispatches_one_summary_when_it_wins_expiry() -> Result<()>
                     .filter(|line| line.contains("WARN") && line.contains("summary"))
                     .count()
             };
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while model.0.load(Ordering::SeqCst) == 0 || summary_warnings() == 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .map_err(|_| anyhow!("the winning end did not dispatch and report a failed summary"))?;
+            detached_work_ends(&hub.pool).await?;
+            assert_eq!(
+                (model.0.load(Ordering::SeqCst), summary_warnings()),
+                (1, 1),
+                "the winning end dispatches and reports one failed summary"
+            );
             assert!(matches!(
                 expire_from_status_owner(&hub).await?,
                 EndStatusOutcome::AlreadyTerminal
@@ -1107,14 +1134,10 @@ fn native_session_end_dispatches_no_summary_after_expiry() -> Result<()> {
         door.execute(end(&hub, "exit").admitted())
             .await
             .map_err(|error| anyhow!("late end refused: {error:?}"))?;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), async {
-                while model.0.load(Ordering::SeqCst) == 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .is_err(),
+        detached_work_ends(&hub.pool).await?;
+        assert_eq!(
+            model.0.load(Ordering::SeqCst),
+            0,
             "an already-expired session dispatched another summary"
         );
         Ok(())

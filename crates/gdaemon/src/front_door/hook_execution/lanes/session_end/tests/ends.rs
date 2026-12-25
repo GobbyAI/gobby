@@ -282,6 +282,22 @@ impl Fixture {
         assert_eq!(response.decision, HookDecision::Allow);
         Ok(())
     }
+
+    /// How many hold the pool. A link task owns a clone of it until its last write is done.
+    fn pool_holders(&self) -> usize {
+        Arc::strong_count(&self.pool)
+    }
+
+    /// Waits until every link task started since `holders` was read has ended.
+    async fn links_end(&self, holders: usize) -> anyhow::Result<()> {
+        tokio::time::timeout(LINK_WAIT, async {
+            while self.pool_holders() > holders {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("a link task never ended")
+    }
 }
 
 fn scope() -> HookMutationScope {
@@ -585,6 +601,7 @@ fn session_end_links_the_commits_made_since_it_started() -> anyhow::Result<()> {
         tagged_repo(&root)?;
         register_checkout(&fixture, &root).await?;
         fixture.seed_task(json!([])).await?;
+        let holders = fixture.pool_holders();
         fixture
             .end(Ended {
                 cwd: Some(&root),
@@ -592,17 +609,8 @@ fn session_end_links_the_commits_made_since_it_started() -> anyhow::Result<()> {
             })
             .await?;
         // The link may run after the answer, as Python's worker does.
-        let linked = tokio::time::timeout(LINK_WAIT, async {
-            loop {
-                let commits = fixture.commits().await?;
-                if commits != json!([]) {
-                    return anyhow::Ok(commits);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .context("the tagged commit was never linked")??;
+        fixture.links_end(holders).await?;
+        let linked = fixture.commits().await?;
         assert_eq!(linked.as_array().map(Vec::len), Some(1));
         Ok(())
     })
@@ -652,22 +660,15 @@ fn session_end_links_no_commit_older_than_the_session() -> anyhow::Result<()> {
         anyhow::ensure!(before != during, "the fixture needs two commits");
         register_checkout(&fixture, &root).await?;
         fixture.seed_task(json!([])).await?;
+        let holders = fixture.pool_holders();
         fixture
             .end(Ended {
                 cwd: Some(&root),
                 ..Ended::new("exit")
             })
             .await?;
-        tokio::time::timeout(LINK_WAIT, async {
-            while fixture.commits().await? == json!([]) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await
-        .context("the session's own commit was never linked")??;
-        // Each commit is its own write, so give an older one time to follow.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Each commit is its own write, so an older one could follow until the task ends.
+        fixture.links_end(holders).await?;
         let linked = fixture.commits().await?;
         let linked = linked.as_array().context("the linked commits")?;
         assert_eq!(linked.len(), 1, "{linked:?}");
@@ -686,6 +687,7 @@ fn session_end_outside_the_project_links_nothing_and_still_ends() -> anyhow::Res
         let outside = fixture.homes.user_home.join("outside");
         tagged_repo(&outside)?;
         fixture.seed_task(json!([])).await?;
+        let holders = fixture.pool_holders();
         fixture
             .end(Ended {
                 cwd: Some(&outside),
@@ -693,7 +695,7 @@ fn session_end_outside_the_project_links_nothing_and_still_ends() -> anyhow::Res
             })
             .await?;
         assert_eq!(fixture.status().await?, "expired");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        fixture.links_end(holders).await?;
         assert_eq!(fixture.commits().await?, json!([]));
         Ok(())
     })
@@ -728,24 +730,17 @@ fn a_link_task_from_before_a_restart_stores_nothing_under_the_next_lease() -> an
             .sql("UPDATE deployment_runtime SET fencing_epoch = 2")
             .await?;
         fixture.pool.rebind_fence(WriteFence::new(FENCE, 2));
+        let holders = fixture.pool_holders();
         before.clone().scope(link()).await?;
-        tokio::time::timeout(LINK_WAIT, async {
-            while !before.refused() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .context("the old link task never reached its first write")?;
+        fixture.links_end(holders).await?;
+        assert!(
+            before.refused(),
+            "the old link task never reached its first write"
+        );
         assert_eq!(fixture.commits().await?, json!([]), "the old lease's link");
         link().await.context("control")?;
-        tokio::time::timeout(LINK_WAIT, async {
-            while fixture.commits().await? == json!([]) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await
-        .context("the control's commit was never linked")??;
+        fixture.links_end(holders).await?;
+        assert_ne!(fixture.commits().await?, json!([]), "the control's link");
         Ok(())
     })
 }
@@ -784,8 +779,9 @@ fn a_session_on_another_machine_queues_no_commit_link() -> anyhow::Result<()> {
                  UPDATE sessions SET machine_id = '{ELSEWHERE}' WHERE id = '{SESSION}'"
             ))
             .await?;
+        let holders = fixture.pool_holders();
         link(ELSEWHERE).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        fixture.links_end(holders).await?;
         assert_eq!(fixture.commits().await?, json!([]), "another machine");
         fixture
             .sql(&format!(
@@ -793,14 +789,8 @@ fn a_session_on_another_machine_queues_no_commit_link() -> anyhow::Result<()> {
             ))
             .await?;
         link(HUB).await.context("control")?;
-        tokio::time::timeout(LINK_WAIT, async {
-            while fixture.commits().await? == json!([]) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await
-        .context("the control's commit was never linked")??;
+        fixture.links_end(holders).await?;
+        assert_ne!(fixture.commits().await?, json!([]), "the control's link");
         Ok(())
     })
 }
