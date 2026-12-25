@@ -437,7 +437,7 @@ async fn callbacks_and_debug_text_cannot_expose_tool_or_plan_payloads() {
         input: json!({"file_path":"/private/fixture","content":SECRET}),
         tool_use_id: Some("a".into()),
     };
-    let outcome = interactions::PlanOutcome::Changes(Some(SECRET.into()));
+    let outcome = crate::hosts::interactions::PlanOutcome::Changes(Some(SECRET.into()));
     let text = format!("{hooks:?} {input:?} {outcome:?}");
     assert!(!text.contains(SECRET));
     assert!(!text.contains("/private/fixture"));
