@@ -397,14 +397,13 @@ async fn attach(
 async fn dormant_and_proxy_select_the_python_processor() -> Result<()> {
     for (backend, requested) in [(RouteBackend::Native, false), (RouteBackend::Proxy, true)] {
         let mut fixture = Fixture::new(backend).await?;
-        install_processor(&mut fixture.served, &mut fixture.parts, backend, requested)
-            .await
-            .expect("worker ownership");
+        let native = processor_requested(&fixture.parts, backend, requested);
+        publish_door(fixture.served, &mut fixture.parts, native).await;
         let ctx = FamilyContext::new(fixture.parts);
         let supervisor = supervisor(fixture.home.path(), &ctx, backend, false)?;
         attach(&supervisor, 1, false, false).await?;
         assert!(!fixture.processor.is_running());
-        shutdown(Some(fixture.served)).await;
+        shutdown(bind(&ctx)).await;
     }
     Ok(())
 }
@@ -426,14 +425,13 @@ async fn disabled_tracking_never_starts_a_pump() -> Result<()> {
             })
         })
         .await?;
-    install_processor(&mut fixture.served, &mut fixture.parts, backend, true)
-        .await
-        .expect("disabled tracking");
+    let native = processor_requested(&fixture.parts, backend, true);
+    publish_door(fixture.served, &mut fixture.parts, native).await;
     let ctx = FamilyContext::new(fixture.parts);
     let supervisor = supervisor(fixture.home.path(), &ctx, backend, true)?;
     attach(&supervisor, 1, false, true).await?;
     assert!(!fixture.processor.is_running());
-    shutdown(Some(fixture.served)).await;
+    shutdown(bind(&ctx)).await;
     Ok(())
 }
 
@@ -444,9 +442,8 @@ async fn native_processor_owns_cold_start_and_worker_respawn() -> Result<()> {
         let mut fixture = Fixture::new(backend).await?;
         fixture.register().await?;
         fixture.host.release.notify_one();
-        install_processor(&mut fixture.served, &mut fixture.parts, backend, true)
-            .await
-            .expect("native processor startup");
+        let native = processor_requested(&fixture.parts, backend, true);
+        publish_door(fixture.served, &mut fixture.parts, native).await;
         let ctx = FamilyContext::new(fixture.parts);
         let supervisor = supervisor(fixture.home.path(), &ctx, backend, recovery)?;
         attach(&supervisor, 1, true, recovery).await?;
@@ -460,7 +457,7 @@ async fn native_processor_owns_cold_start_and_worker_respawn() -> Result<()> {
         attach(&supervisor, 2, true, recovery).await?;
         assert!(fixture.processor.is_running());
         assert_eq!(fixture.processor.state(SESSION), Some(registered));
-        shutdown(Some(fixture.served)).await;
+        shutdown(bind(&ctx)).await;
         assert_eq!(fixture.host.completed.load(Ordering::SeqCst), 1);
         assert!(!fixture.processor.is_running());
     }
@@ -521,7 +518,7 @@ async fn processor_joins_before_serve_pool_release() -> Result<()> {
     let mut missing = Fixture::new(backend).await?;
     missing.parts.serve_pool = None;
     assert!(
-        install_processor(&mut missing.served, &mut missing.parts, backend, true)
+        install_processor(&mut missing.served, &mut missing.parts)
             .await
             .is_err(),
         "a missing pool must refuse startup"
@@ -532,7 +529,7 @@ async fn processor_joins_before_serve_pool_release() -> Result<()> {
     let mut unarmed = Fixture::new(backend).await?;
     unarmed.parts.serve_pool.as_ref().unwrap().revoke_fence();
     assert!(
-        install_processor(&mut unarmed.served, &mut unarmed.parts, backend, true)
+        install_processor(&mut unarmed.served, &mut unarmed.parts)
             .await
             .is_err(),
         "a revoked fence must refuse startup"
@@ -543,7 +540,7 @@ async fn processor_joins_before_serve_pool_release() -> Result<()> {
     let mut incomplete = Fixture::new(backend).await?;
     incomplete.parts.extensions = Extensions::default();
     assert!(
-        install_processor(&mut incomplete.served, &mut incomplete.parts, backend, true)
+        install_processor(&mut incomplete.served, &mut incomplete.parts)
             .await
             .is_err(),
         "missing processor ports must refuse startup"
@@ -553,7 +550,7 @@ async fn processor_joins_before_serve_pool_release() -> Result<()> {
 
     let mut fixture = Fixture::new(backend).await?;
     fixture.register().await?;
-    publish_door(fixture.served, &mut fixture.parts, backend, true).await;
+    publish_door(fixture.served, &mut fixture.parts, true).await;
     let ctx = FamilyContext::new(fixture.parts);
     let served = bind(&ctx).context("published processor door")?;
     assert!(bind(&ctx).is_none(), "only one handoff per generation");

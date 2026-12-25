@@ -89,13 +89,28 @@ struct HookDoorHandoff(Mutex<Option<ServedDoor>>);
 
 /// Composes the hook door into `parts`, read through `ctx`, the context built from them.
 /// Without the hub pool, a UUID machine id, the user's home, the transcript host or the native
-/// tools slot nothing is inserted, and the door answers unbound.
+/// tools slot the door stays unbound. A requested processor also refuses worker startup.
 pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
     install_with_processor(ctx, parts, NATIVE_PROCESSOR_CUT).await;
 }
 
 async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, requested: bool) {
+    let backend = if parts
+        .extensions
+        .get::<gateway_slot::GatewaySlot>()
+        .is_some()
+    {
+        RouteBackend::Native
+    } else {
+        RouteBackend::Proxy
+    };
+    let native = processor_requested(parts, backend, requested);
     let Some(inputs) = inputs(ctx, parts) else {
+        if native {
+            parts.extensions.insert(ProcessorOwner::Unavailable(
+                "native processor requires complete hook door inputs",
+            ));
+        }
         return;
     };
     let handles = lane_handles(ctx, parts, &inputs);
@@ -111,15 +126,6 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
             status_sink(ctx),
         )
     });
-    let backend = if parts
-        .extensions
-        .get::<gateway_slot::GatewaySlot>()
-        .is_some()
-    {
-        RouteBackend::Native
-    } else {
-        RouteBackend::Proxy
-    };
     let door = hook_extensions_with_backend(inputs, &mut parts.extensions, backend).await;
     parts.extensions.insert_shared(wake_host);
     if let Some(feed) = composer_feed {
@@ -142,16 +148,11 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
     if let Some(door) = &served.door {
         lifecycle_feeds(ctx, parts, door);
     }
-    publish_door(served, parts, backend, requested).await;
+    publish_door(served, parts, native).await;
 }
 
-async fn publish_door(
-    mut served: ServedDoor,
-    parts: &mut ContextParts,
-    backend: RouteBackend,
-    requested: bool,
-) {
-    if let Err(reason) = install_processor(&mut served, parts, backend, requested).await {
+async fn publish_door(mut served: ServedDoor, parts: &mut ContextParts, native: bool) {
+    if native && let Err(reason) = install_processor(&mut served, parts).await {
         parts.extensions.insert(ProcessorOwner::Unavailable(reason));
         shutdown(Some(served)).await;
         return;
@@ -434,26 +435,23 @@ mod tests;
 #[cfg(all(test, unix))]
 mod processor_tests;
 
+fn processor_requested(parts: &ContextParts, backend: RouteBackend, requested: bool) -> bool {
+    requested
+        && backend == RouteBackend::Native
+        && parts
+            .config
+            .borrow()
+            .active_values
+            .get("message_tracking.enabled")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+}
+
 /// Start the generation's shared processor before publishing its worker cut.
 async fn install_processor(
     served: &mut ServedDoor,
     parts: &mut ContextParts,
-    backend: RouteBackend,
-    requested: bool,
 ) -> Result<(), &'static str> {
-    if !requested || backend != RouteBackend::Native {
-        return Ok(());
-    }
-    if parts
-        .config
-        .borrow()
-        .active_values
-        .get("message_tracking.enabled")
-        .and_then(serde_json::Value::as_bool)
-        == Some(false)
-    {
-        return Ok(());
-    }
     let pool = parts
         .serve_pool
         .as_ref()
