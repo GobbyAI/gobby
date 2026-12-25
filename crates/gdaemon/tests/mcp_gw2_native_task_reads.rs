@@ -16,6 +16,8 @@ const FOREIGN: &str = "7e000000-0000-4000-8000-000000000c06";
 const MISSING: &str = "7e000000-0000-4000-8000-000000000cff";
 const ATTESTATION: &str = "7e000000-0000-4000-8000-000000000ca1";
 const AUTHOR: &str = "7e000000-0000-4000-8000-000000000ca2";
+/// A project of 101 tasks, one more than a compact page may hold.
+const BULK_PROJECT: &str = "7e000000-0000-4000-8000-000000000cb0";
 /// Stands for the calling session, whose id differs between the two daemons.
 const CALLER: &str = "<caller>";
 
@@ -26,7 +28,8 @@ fn harness(native: bool) -> GatewayHarness {
     GatewayHarness::start_with_native_tools(
         HarnessOptions {
             configure: Some(Box::new(|context| {
-                seed_project(context, OTHER_PROJECT, "fixture-other")
+                seed_project(context, OTHER_PROJECT, "fixture-other")?;
+                seed_project(context, BULK_PROJECT, "fixture-bulk")
             })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
             native_mount: native,
@@ -78,6 +81,17 @@ fn seed(harness: &GatewayHarness, owner: &str) {
         ],
     );
     harness.execute(
+        "INSERT INTO tasks (id, project_id, title, priority, task_type, review_status, category,
+                            review_fail_count, seq_num, path_cache, labels, is_escalated,
+                            created_at, updated_at)
+         SELECT ('7e000000-0000-4000-8000-000000000' || lpad(n::text, 3, '0'))::uuid,
+                $1::text::uuid, 'b', 2, 'bug', 'pending', 'code', 0, n, n::text, '[]',
+                false, at, at
+         FROM generate_series(1, 101) AS n,
+              LATERAL (SELECT '2026-02-01T00:00:00Z'::timestamptz + n * interval '1 minute' AS at)",
+        &[&BULK_PROJECT],
+    );
+    harness.execute(
         "INSERT INTO task_dependencies (task_id, depends_on, dep_type, created_at)
          VALUES ($1::text::uuid, $2::text::uuid, 'blocks', '2026-01-03T00:00:00Z')",
         &[&BLOCKED, &BLOCKER],
@@ -96,6 +110,16 @@ fn seed(harness: &GatewayHarness, owner: &str) {
                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         &[&ATTESTATION, &BLOCKED, &AUTHOR, &attestation],
     );
+}
+
+/// One ref more than a call may name.
+fn too_many_refs() -> Value {
+    json!({"refs": vec!["#1"; 101]})
+}
+
+/// One task more than a compact page may hold, asked of the project that has them.
+fn past_the_compact_limit() -> Value {
+    json!({"project": BULK_PROJECT, "view": "compact", "limit": 101})
 }
 
 /// The arguments of each compared call.
@@ -168,6 +192,8 @@ fn cases() -> Vec<(&'static str, Value)> {
             json!({"refs": ["#3", "#999", BLOCKER, FOREIGN, "#3"]}),
             json!({"refs": ["#3", "#999", BLOCKER], "view": "compact", "limit": 2}),
             json!({"refs": []}),
+            too_many_refs(),
+            past_the_compact_limit(),
         ]
         .map(|arguments| (LIST_TASKS, arguments)),
     );
@@ -268,6 +294,27 @@ fn both_native_task_reads_answer_every_synthetic_case_as_python_does() {
             "{asked}: {text}"
         );
     }
+
+    let answered = |arguments: Value| -> Value {
+        let asked = format!("{LIST_TASKS} {arguments}");
+        let (_, _, text) = native
+            .iter()
+            .find(|(case, _, _)| *case == asked)
+            .expect("a compared case");
+        serde_json::from_str(text).expect("an answer is JSON")
+    };
+    let refused = answered(too_many_refs()).to_string();
+    assert!(
+        refused.contains("Resolve at most 100 refs per call"),
+        "{refused}"
+    );
+    // Even the shortest rows fill the page's byte budget first, so no page can reach the limit
+    // of 100 tasks: this case compares where the budget cuts.
+    let page = &answered(past_the_compact_limit())["result"];
+    assert_eq!(
+        (&page["count"], &page["next_offset"], &page["total"]),
+        (&json!(38), &json!(38), &json!(101)),
+    );
 
     // A rule that names each tool blocks it before its handler runs.
     const RULE: &str = "fixture-refuse-task-reads";
