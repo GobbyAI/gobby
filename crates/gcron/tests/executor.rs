@@ -114,6 +114,20 @@ mod unix {
 
     #[tokio::test]
     async fn shell_does_not_inherit_daemon_credentials() -> Result<()> {
+        if std::env::var_os("CRON_ISOLATION_PROBE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "unix::shell_does_not_inherit_daemon_credentials"])
+                .env("CRON_ISOLATION_PROBE", "1")
+                .env("DATABASE_URL", "synthetic")
+                .env("GOBBY_API_KEY", "synthetic")
+                .env("GOBBY_DAEMON_TOKEN", "synthetic")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        assert_eq!(std::env::var("DATABASE_URL")?, "synthetic");
+        assert_eq!(std::env::var("GOBBY_API_KEY")?, "synthetic");
+        assert_eq!(std::env::var("GOBBY_DAEMON_TOKEN")?, "synthetic");
         let (_root, files) = output_root()?;
         let (_stop, go) = watch::channel(false);
         let config = json!({"command": "/bin/sh", "args": ["-c",

@@ -193,6 +193,58 @@ async fn stopped_owner_refuses_due_and_manual_after_takeover() -> Result<()> {
 }
 
 #[tokio::test]
+async fn registered_but_unowned_handler_reaches_only_python() -> Result<()> {
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated hub required")?;
+    let machine = machine(&fixture).await?;
+    let job = Uuid::new_v4();
+    let project = fixture.project;
+    let db = &fixture.client;
+    cron_fixture::seed_job(db, job, project, "worker-only", false, Utc::now()).await?;
+    db.execute(
+        "UPDATE cron_jobs SET action_type = 'handler', action_config = $2, is_system = true
+         WHERE id = $1",
+        &[&job, &json!({"handler": "agent.workspaces"})],
+    )
+    .await?;
+    let (retire, _retiring) = mpsc::unbounded_channel();
+    let (driver, exchange, mut peer) = worker_link(1, retire)?;
+    let (_publish, worker) = watch::channel(Some(exchange));
+    let mut handlers = crate::cron_runtime::NativeCronHandlers::default();
+    handlers.register("agent.workspaces", |_, _, _| async {
+        panic!("unowned handler ran natively")
+    })?;
+    let (lease, _) = handler_lease(&fixture, machine, worker, Some(Arc::new(handlers))).await?;
+    let ManualAdmission::Admitted(claim) = lease.manual(project, job).await? else {
+        anyhow::bail!("expected worker claim");
+    };
+    let call = request(&mut peer, "cron.agent_workspaces").await?;
+    assert_eq!(call["body"]["params"]["claim"]["run_id"], claim.run.id);
+    reply(
+        &mut peer,
+        &call,
+        json!({"status":"completed", "output":"worker-only"}),
+    )
+    .await?;
+    let id = claim.run.id.parse()?;
+    timeout(LEASE_LOSS_BOUND, async {
+        loop {
+            let run = Runs::get(db, project, id).await?.context("worker run")?;
+            if !matches!(run.status, RunStatus::Pending | RunStatus::Running) {
+                assert_eq!(run.status, RunStatus::Completed);
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    lease.stop(LEASE_LOSS_BOUND).await;
+    driver.lease_lost().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unrecognized_handlers_cannot_reach_either_executor() -> Result<()> {
     let fixture = cron_fixture::TestDb::open()
         .await?
@@ -229,7 +281,7 @@ async fn unrecognized_handlers_cannot_reach_either_executor() -> Result<()> {
                 let run = Runs::get(&fixture.client, fixture.project, id)
                     .await?
                     .context("run")?;
-                if run.status != RunStatus::Running {
+                if !matches!(run.status, RunStatus::Pending | RunStatus::Running) {
                     return Ok::<_, anyhow::Error>(run);
                 }
                 tokio::task::yield_now().await;
@@ -237,11 +289,12 @@ async fn unrecognized_handlers_cannot_reach_either_executor() -> Result<()> {
         })
         .await??;
         assert_eq!(run.status, RunStatus::Failed);
-        assert!(
-            run.error
-                .as_deref()
-                .is_some_and(|error| error.contains("handler"))
-        );
+        let expected = if handler.is_empty() {
+            "handler action requires 'handler' in action_config"
+        } else {
+            "No handler registered: 'unknown-probe'"
+        };
+        assert_eq!(run.error.as_deref(), Some(expected));
     }
     assert!(
         matches!(peer.try_read(&mut [0; 1]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
@@ -290,6 +343,15 @@ async fn native_lease(
     machine: Uuid,
     worker: watch::Receiver<Option<ExchangeClient>>,
 ) -> Result<(Arc<CronLease>, Arc<CronSettings>)> {
+    handler_lease(fixture, machine, worker, None).await
+}
+
+async fn handler_lease(
+    fixture: &cron_fixture::TestDb,
+    machine: Uuid,
+    worker: watch::Receiver<Option<ExchangeClient>>,
+    handlers: Option<Arc<crate::cron_runtime::NativeCronHandlers>>,
+) -> Result<(Arc<CronLease>, Arc<CronSettings>)> {
     let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
         fixture.url().parse()?,
         tokio_postgres::NoTls,
@@ -307,7 +369,8 @@ async fn native_lease(
         |_, _, _| async { panic!("action bypassed the domain worker") },
         |_| async {},
     )
-    .with_domain_worker(worker);
+    .with_domain_worker(worker)
+    .with_native_handlers(Vec::new(), handlers);
     let runtime = CronRuntime {
         scheduler: Scheduler::new(machine, Uuid::new_v4()),
     };
