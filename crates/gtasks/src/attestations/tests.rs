@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, SecondsFormat, Utc};
+use gobby_core::session_variables::{SessionVariableMutation, merge_variables_in};
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 use tokio_postgres::Client;
@@ -558,6 +559,97 @@ fn competing_claim_handoffs_commit_only_the_winners_evidence() -> Result<()> {
             crate::detail::attestations(&client, ROOT).await?,
             [winner["record"].clone()]
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn claim_handoff_and_session_variable_mutation_make_progress_together() -> Result<()> {
+    with_authors(async |client, pool| {
+        let policy = stage_fixture(&client).await?;
+        let task: Uuid = ROOT.parse()?;
+        let recipient: Uuid = OTHER_SESSION.parse()?;
+        let machine = MACHINE.parse()?;
+        let evidence = submission(json!({"checked": true}), Some("contested-stage"))?;
+        let (send_locked, locked) = oneshot::channel();
+
+        let mutation = committed(&pool, async move |tx| {
+            tx.acquire_lock(&SessionVariableMutation {
+                session_id: recipient,
+            })
+            .await?;
+            send_locked
+                .send(())
+                .map_err(|()| anyhow!("handoff left before mutation took the advisory lock"))?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let row = tx
+                        .query_one(
+                            "SELECT EXISTS (SELECT FROM pg_locks
+                         WHERE locktype = 'advisory' AND NOT granted
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            &[],
+                        )
+                        .await?;
+                    if row.try_get::<_, bool>(0)? {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await
+            .context("handoff must wait on the variable mutation's advisory lock")??;
+
+            let row = tx
+                .query_one(
+                    "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1",
+                    &[&task],
+                )
+                .await?;
+            assert_eq!(row.try_get::<_, String>(0)?, AUTHOR_SESSION);
+            assert!(attestation_history(tx, ROOT).await?.is_empty());
+
+            tx.execute("SET LOCAL lock_timeout = '500ms'", &[]).await?;
+            let updates = Map::from_iter([("fixture_marker".to_owned(), json!("updated"))]);
+            merge_variables_in(tx, recipient, &updates)
+                .await
+                .context("ordinary variable mutation must proceed while the handoff waits")?;
+            Ok(())
+        });
+        let handoff = async {
+            locked
+                .await
+                .context("the variable mutation's advisory lock")?;
+            super::record_attestation_with_probe(
+                &pool,
+                &policy,
+                AUTHOR_SESSION,
+                ROOT,
+                evidence,
+                Some((machine, &CleanCheckout)),
+            )
+            .await
+            .map_err(|error| anyhow!("{error:?}"))
+        };
+        let (mutated, handed) = tokio::join!(mutation, handoff);
+        mutated?;
+        let handed = handed?;
+        assert_eq!(handed["created"], true);
+        assert_eq!(
+            crate::detail::attestations(&client, ROOT).await?,
+            [handed["record"].clone()]
+        );
+        let row = client
+            .query_one(
+                "SELECT claimed_by_session_id, variables ->> 'fixture_marker',
+                    (SELECT count(*) FROM task_lifecycle_events
+                     WHERE task_id = $1 AND to_state = 'claim:handed_off')
+             FROM tasks JOIN session_variables ON session_id = claimed_by_session_id WHERE id = $1",
+                &[&task],
+            )
+            .await?;
+        assert_eq!(row.try_get::<_, Uuid>(0)?, recipient);
+        assert_eq!(row.try_get::<_, String>(1)?, "updated");
+        assert_eq!(row.try_get::<_, i64>(2)?, 1);
         Ok(())
     })
 }
