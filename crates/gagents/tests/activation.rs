@@ -53,7 +53,10 @@ use db::{
 use definition_binding::{BindingCall, FixtureDefinitionWorkspaceBinding};
 
 /// The runtime's records of who edited what. No definition may write or withdraw them.
-const EDIT_LEDGERS: [&str; 9] = [
+const EDIT_LEDGERS: [&str; 12] = [
+    "session_dirty_file_checkouts",
+    "session_dirty_files",
+    "session_unclaimed_edits",
     "task_edited_file_checkouts",
     "task_edited_checkout_hashes",
     "task_edited_checkout_times",
