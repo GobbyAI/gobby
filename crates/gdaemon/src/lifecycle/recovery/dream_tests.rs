@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::Request;
@@ -85,11 +86,6 @@ impl DreamPlanner for Planner {
     }
 }
 
-// Tests-first seam. The lease does not call this callback on the RED baseline.
-impl ActiveDaemonLease {
-    pub(crate) fn on_fresh_epoch(&mut self, _retire: impl Fn() + Send + Sync + 'static) {}
-}
-
 fn lease(db: &RunDatabase) -> ActiveDaemonLease {
     let pool = Pool::build(
         db.url(),
@@ -117,6 +113,7 @@ struct Process {
     pool: Arc<Pool>,
     row: StartupProgress,
     lease: ActiveDaemonLease,
+    retirements: Arc<AtomicUsize>,
     context: FamilyContext,
 }
 
@@ -189,13 +186,16 @@ impl Process {
             RunMode::Standalone,
             0,
         ));
-        let recovery = Arc::clone(&driver);
+        lease.require_retirement();
+        driver.install_epoch_retirement(&mut lease);
+        let retirements = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&retirements);
         let before_publication = lease.subscribe();
         let serve_pool = Arc::clone(&pool);
-        lease.on_fresh_epoch(move || {
+        lease.observe_retirement(move || {
             assert_ne!(*before_publication.borrow(), LeaseState::Active);
             assert!(!serve_pool.capture_fence().is_armed_for(&serve_pool));
-            recovery.after_lifetime(&Ok(SupervisorExit::LeaseLost), &StartupProgress::new());
+            calls.fetch_add(1, Ordering::SeqCst);
         });
         Self {
             driver,
@@ -204,6 +204,7 @@ impl Process {
             pool,
             row: StartupProgress::new(),
             lease,
+            retirements,
             context,
         }
     }
@@ -416,6 +417,7 @@ async fn terminal_restart_keeps_memory_open_under_the_same_lease() {
     process.pool.revoke_fence();
     let _next = process.acquire(Some(lifetime)).await;
     assert_eq!(process.lease.fence().expect("retained fence").epoch, epoch);
+    assert_eq!(process.retirements.load(Ordering::SeqCst), 0);
     process.rebind();
     assert_eq!(process.admissions().await, (true, true, true));
 }
@@ -437,6 +439,7 @@ async fn terminal_restart_with_a_lost_lease_closes_memory_before_the_new_spawn()
     process.lease.loss().publish();
     let _next = process.acquire(Some(lifetime)).await;
     assert!(process.lease.fence().expect("fresh fence").epoch > epoch);
+    assert_eq!(process.retirements.load(Ordering::SeqCst), 1);
     assert_eq!(
         process.admissions().await,
         (false, false, false),
@@ -505,10 +508,33 @@ async fn a_failed_first_acquisition_keeps_the_start_horizon() {
     );
     contender.release().await.expect("release the lease");
     let _first = process.acquire(None).await;
+    assert_eq!(process.retirements.load(Ordering::SeqCst), 0);
     assert!(matches!(
         process.driver.begin_round(&process.row).horizon,
         HorizonRule::Bind(0)
     ));
+}
+
+#[tokio::test]
+async fn a_missing_required_retirement_refuses_the_next_epoch() {
+    let db = database().await;
+    let mut lease = lease(&db);
+    lease.require_retirement();
+    let first = lease
+        .begin_lifetime(None)
+        .await
+        .expect("initial acquisition")
+        .expect("held lease");
+    first.lose();
+    let state = lease.subscribe();
+    let error = lease
+        .begin_lifetime(Some(first))
+        .await
+        .err()
+        .expect("a missing retirement must fail");
+    assert_eq!(error.to_string(), "lease epoch retirement is missing");
+    assert_eq!(*state.borrow(), LeaseState::Standby);
+    assert!(lease.write_fence().is_none());
 }
 
 #[tokio::test]

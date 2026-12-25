@@ -122,9 +122,12 @@ impl Gate {
         match self {
             Self::Ungated => true,
             Self::Recovery { progress, context } => {
+                // A new Active is published only after the preceding epoch's progress retires.
+                if context.lease_state() != Some(LeaseState::Active) {
+                    return false;
+                }
                 let reached = progress.current();
                 slots.iter().all(|slot| reached.succeeded.contains(slot))
-                    && context.lease_state() == Some(LeaseState::Active)
             }
             Self::Closed => false,
         }

@@ -307,6 +307,10 @@ impl RuntimeState {
         // The lifetime the next acquisition ends. A guard dropped any other way is abandoned
         // and keeps every other acquisition refused for the rest of the process.
         let mut previous: Option<LeaseLifetime> = None;
+        if let Some(lease) = &self.lease {
+            let mut guard = lease.lock_as("install lease recovery").await;
+            supervisor.configure_epoch_retirement(&mut guard);
+        }
         // Armed per admitted lifetime; prepare revoked it, since a lease runtime holds it.
         let serve_pool = self.lease.as_ref().and(families.ctx.serve_pool());
         loop {

@@ -2263,20 +2263,39 @@ mod gate {
             gobby_core::bootstrap::RunMode::Standalone,
             0,
         ));
-        let recovery = Arc::clone(&driver);
-        lease
-            .lock_as("fixture recovery")
-            .await
-            .on_fresh_epoch(move || {
-                recovery.after_lifetime(
-                    &Ok(SupervisorExit::LeaseLost),
-                    &**crate::startup::progress::shared(),
-                );
-            });
+        let supervisor = supervisor.with_recovery(driver);
+        let mut held = lease.lock_as("fixture recovery").await;
+        supervisor.configure_epoch_retirement(&mut held);
         progress.begin_attempt(1);
         progress.succeed(1, RecoverySlot::MemoryProjectionRepair);
         progress.succeed(1, RecoverySlot::MemoryDreamReconcile);
-        (supervisor.with_recovery(driver), progress)
+        (supervisor, progress)
+    }
+
+    #[tokio::test]
+    async fn no_worker_regains_the_lease_without_recovery() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::clone(&lease)),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .without_child();
+            let mut held = lease.lock_as("no-worker recovery").await;
+            supervisor.configure_epoch_retirement(&mut held);
+            let epoch = held.fence().expect("initial fence").epoch;
+            held.loss().publish();
+            assert!(held.try_acquire().await?);
+            assert!(held.fence().expect("new fence").epoch > epoch);
+            assert_eq!(
+                *held.subscribe().borrow(),
+                gobby_core::family::LeaseState::Active
+            );
+            held.release().await
+        })
+        .await
     }
 
     #[tokio::test]
