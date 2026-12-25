@@ -2,11 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::recovery_step::RecoverySlot;
+use gobby_sessions::processor::Processor;
 
 use super::recovery::RECOVERY_ORDER;
 use super::service_inventory::{
@@ -53,6 +55,16 @@ const PENDING_INTERACTION: &[OwnerKey] = &[
 
 /// Production claims are contributed by the cuts that transfer ownership.
 pub const OWNER_TABLE: &[OwnerRow] = &[
+    OwnerRow {
+        keys: &[OwnerKey::Start(StartEntry::MessageProcessor)],
+        family: "hooks",
+        cut: |ctx| {
+            matches!(
+                ctx.extension::<ProcessorOwner>().as_deref(),
+                Some(ProcessorOwner::Native(_))
+            )
+        },
+    },
     OwnerRow {
         keys: &[
             OwnerKey::PeriodicStep(crate::periodic::natives::dream_retention::PURGE),
@@ -104,6 +116,12 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         cut: |_| true,
     },
 ];
+
+/// Absence is the worker baseline. Only a successfully started generation owns the cut.
+pub(crate) enum ProcessorOwner {
+    Native(Arc<Processor>),
+    Unavailable(&'static str),
+}
 
 /// CP-WAVE3-CUT has not flipped at this head.
 fn dream_reconcile_cut(_ctx: &FamilyContext) -> bool {
@@ -192,6 +210,18 @@ impl OwnerSnapshot {
                     );
                 }
             }
+        }
+        match ctx.extension::<ProcessorOwner>().as_deref() {
+            Some(ProcessorOwner::Unavailable(reason)) => return Err(OwnerTableError(reason)),
+            Some(ProcessorOwner::Native(processor))
+                if !processor.is_running()
+                    || !snapshot.native_owns(OwnerKey::Start(StartEntry::MessageProcessor)) =>
+            {
+                return Err(OwnerTableError(
+                    "native message processor ownership unavailable",
+                ));
+            }
+            _ => {}
         }
         Ok(snapshot)
     }

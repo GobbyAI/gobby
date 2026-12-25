@@ -31,6 +31,7 @@ use crate::lifecycle::recovery::{RECOVERY_ORDER, SlotSpec};
 use crate::lifecycle::services::StartEntry;
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::{RunnerMode, WorkerSession};
+use crate::periodic::Registry;
 use crate::startup::progress::StartupProgress;
 
 static HOOKS: HooksFamily<FrontDoorState> = HooksFamily::new(|state| state.context.as_ref());
@@ -230,6 +231,29 @@ impl Fixture {
     }
 }
 
+// Rust readiness requires the agent monitor and its recovery prerequisites.
+static ORDER: LazyLock<Vec<SlotSpec>> = LazyLock::new(|| {
+    RECOVERY_ORDER
+        .iter()
+        .copied()
+        .filter(|spec| {
+            matches!(
+                spec.slot,
+                RecoverySlot::HookInboxDrain
+                    | RecoverySlot::HookBarrierClassification
+                    | RecoverySlot::RestartSessionReconciliation
+                    | RecoverySlot::DeadHandoffResume
+                    | RecoverySlot::WakeReplayOpen
+                    | RecoverySlot::AgentRunReconciliation
+                    | RecoverySlot::CompletionSubscriberRecovery
+                    | RecoverySlot::AgentLifecycleMonitor
+                    | RecoverySlot::PipelineRecovery
+                    | RecoverySlot::RecoveryReady
+            )
+        })
+        .collect()
+});
+
 fn supervisor(
     home: &Path,
     ctx: &FamilyContext,
@@ -256,20 +280,6 @@ fn supervisor(
                     .contains(&OwnerKey::Start(StartEntry::MessageProcessor))
             })
             .map_or(&[][..], std::slice::from_ref);
-        static ORDER: LazyLock<Vec<SlotSpec>> = LazyLock::new(|| {
-            RECOVERY_ORDER
-                .iter()
-                .copied()
-                .filter(|spec| {
-                    matches!(
-                        spec.slot,
-                        RecoverySlot::HookInboxDrain
-                            | RecoverySlot::HookBarrierClassification
-                            | RecoverySlot::RecoveryReady
-                    )
-                })
-                .collect()
-        });
         let supervisor = supervisor.with_owner_table(owners, &activation, ctx)?;
         Ok(supervisor.with_recovery(Arc::new(RecoveryDriver::new(
             &ORDER,
@@ -294,7 +304,9 @@ async fn attach(
     let mut session = WorkerSession::new(generation).expect("nonzero worker generation");
     let progress = StartupProgress::new();
     let driver = supervisor.recovery_driver();
+    let registry = Arc::new(Registry::new(crate::periodic::steps::groups()));
     if let Some(driver) = driver {
+        driver.monitor_readiness.set_registry(&registry);
         driver.begin_round(&progress);
         driver.note_spawned();
     }
@@ -322,8 +334,16 @@ async fn attach(
                 "queued_run_ids": [],
                 "queued_session_ids": [],
             }),
-            json!(true),
         ]);
+        for spec in &ORDER[2..] {
+            results.push(match spec.slot {
+                RecoverySlot::AgentLifecycleMonitor | RecoverySlot::PipelineRecovery => {
+                    json!({"completed": [], "errors": []})
+                }
+                RecoverySlot::RecoveryReady => json!(true),
+                _ => Value::Null,
+            });
+        }
     }
     let replies = results.into_iter().enumerate().map(|(index, result)| {
         Ok(json!({
@@ -353,11 +373,7 @@ async fn attach(
         expected.insert(0, "services.start.message_processor");
     }
     if recovery {
-        expected.extend([
-            "recovery.hook_inbox_drain",
-            "recovery.hook_barrier_classification",
-            "recovery.restart_recovery_ready",
-        ]);
+        expected.extend(ORDER.iter().filter_map(|spec| spec.python_op));
     }
     assert_eq!(operations, expected);
     if let Some(driver) = driver {
