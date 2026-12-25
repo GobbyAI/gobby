@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::session_variables::SessionVariableMutation;
 use gobby_sessions::end_status::{EndDisposition, end_session_status_in};
 use gobby_sessions::hook_rows::resume::{HookResumeRebind, ResumeOwner};
@@ -38,6 +38,30 @@ fn context() -> Value {
 fn takes_the_variable_lock_first(
     ended: &str,
     live: &str,
+    revive: impl AsyncFnOnce(&Pool, &HookRows<'_>) -> Result<()>,
+) -> Result<()> {
+    behind_a_variable_writer(
+        ended,
+        async |_| Ok(()),
+        async |pool, rows| {
+            revive(pool, rows).await?;
+            let stored: String = pool
+                .get()
+                .await?
+                .query_one("SELECT status FROM sessions WHERE id = $1", &[&SESSION])
+                .await?
+                .get(0);
+            ensure!(stored == live, "the session is {stored}, not {live}");
+            Ok(())
+        },
+    )
+}
+
+/// Runs `revive` against the session, stored as `ended`, while a variable writer holds its
+/// lock. Once the revive waits, and holds no session row, the writer runs `write` and commits.
+fn behind_a_variable_writer(
+    ended: &str,
+    write: impl AsyncFnOnce(&Transaction<'_>) -> Result<()>,
     revive: impl AsyncFnOnce(&Pool, &HookRows<'_>) -> Result<()>,
 ) -> Result<()> {
     with_session(ended, async |pool| {
@@ -70,7 +94,7 @@ fn takes_the_variable_lock_first(
                     )
                     .await
                     .context("the waiting revive holds the session row")?;
-                    return Ok(());
+                    return write(tx).await;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -88,19 +112,17 @@ fn takes_the_variable_lock_first(
             }
             wrote = &mut writer => wrote.context("the variable writer")?,
         }
-        revive.await.context("the revive")?;
-        let stored: String = pool
-            .get()
-            .await?
-            .query_one("SELECT status FROM sessions WHERE id = $1", &[&SESSION])
-            .await?
-            .get(0);
-        ensure!(stored == live, "the session is {stored}, not {live}");
-        Ok(())
+        revive.await.context("the revive")
     })
 }
 
 async fn register(rows: &HookRows<'_>, project_id: Option<Uuid>) -> Result<()> {
+    let id = registered(rows, project_id).await?;
+    ensure!(id == Some(SESSION), "registered {id:?}");
+    Ok(())
+}
+
+async fn registered(rows: &HookRows<'_>, project_id: Option<Uuid>) -> Result<Option<Uuid>> {
     let id = rows
         .register_session(HookRegistration {
             external_id: "fixture-session",
@@ -117,8 +139,7 @@ async fn register(rows: &HookRows<'_>, project_id: Option<Uuid>) -> Result<()> {
             sandbox_enabled: None,
         })
         .await?;
-    ensure!(id == Some(SESSION), "registered {id:?}");
-    Ok(())
+    Ok(id)
 }
 
 #[test]
@@ -204,6 +225,68 @@ fn a_registration_that_names_no_project() -> Result<()> {
     takes_the_variable_lock_first("completed", "active", async |_, rows| {
         register(rows, None).await
     })
+}
+
+#[test]
+fn a_registration_whose_session_is_deleted_while_it_waits() -> Result<()> {
+    behind_a_variable_writer(
+        "completed",
+        async |tx| {
+            let deleted = tx
+                .execute("DELETE FROM sessions WHERE id = $1", &[&SESSION])
+                .await?;
+            ensure!(deleted == 1, "deleted {deleted} rows");
+            Ok(())
+        },
+        async |pool, rows| {
+            let id = registered(rows, Some(PROJECT))
+                .await?
+                .context("the hook got no session")?;
+            ensure!(id != SESSION, "the deleted session came back");
+            let stored: String = pool
+                .get()
+                .await?
+                .query_one("SELECT status FROM sessions WHERE id = $1", &[&id])
+                .await?
+                .get(0);
+            ensure!(stored == "active", "the new session is {stored}");
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_registration_whose_session_moves_while_it_waits() -> Result<()> {
+    behind_a_variable_writer(
+        "completed",
+        async |tx| {
+            let elsewhere = Uuid::new_v4();
+            tx.execute(
+                "INSERT INTO projects (id, name) VALUES ($1, 'synthetic-elsewhere')",
+                &[&elsewhere],
+            )
+            .await?;
+            let moved = tx
+                .execute(
+                    "UPDATE sessions SET project_id = $2 WHERE id = $1",
+                    &[&SESSION, &elsewhere],
+                )
+                .await?;
+            ensure!(moved == 1, "moved {moved} rows");
+            Ok(())
+        },
+        async |pool, rows| {
+            register(rows, Some(PROJECT)).await?;
+            let project: Uuid = pool
+                .get()
+                .await?
+                .query_one("SELECT project_id FROM sessions WHERE id = $1", &[&SESSION])
+                .await?
+                .get(0);
+            ensure!(project == PROJECT, "the session is in {project}");
+            Ok(())
+        },
+    )
 }
 
 #[test]
