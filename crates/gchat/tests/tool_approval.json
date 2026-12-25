@@ -1,0 +1,13 @@
+{
+  "source": "ChatSessionPermissionsMixin._needs_tool_approval, captured with literal rules and no I/O",
+  "cases": [
+    {"mode":"bypass","tool":"Edit","session":[],"project":[],"global_rules":[],"needed":false,"read_count":0},
+    {"mode":"plan","tool":"Edit","session":[],"project":[],"global_rules":[],"needed":false,"read_count":0},
+    {"mode":"normal","tool":"Edit","session":[],"project":[],"global_rules":[],"needed":true,"read_count":1},
+    {"mode":"accept_edits","tool":"Edit","session":[],"project":[],"global_rules":[],"needed":true,"read_count":1},
+    {"mode":"normal","tool":"Edit","session":["Edit"],"project":[],"global_rules":[],"needed":false,"read_count":1},
+    {"mode":"normal","tool":"Edit","session":[],"project":["tool:Ed*"],"global_rules":[],"needed":false,"read_count":1},
+    {"mode":"accept_edits","tool":"Edit","session":[],"project":[],"global_rules":["tool:Edit"],"needed":false,"read_count":1},
+    {"mode":"normal","tool":"mcp__gobby__list_tools","session":[],"project":[],"global_rules":[],"needed":false,"read_count":1}
+  ]
+}

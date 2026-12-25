@@ -185,9 +185,13 @@ impl SessionHost<'_> {
         let Some(root) = self.checkout_root().await else {
             return Ok(Vec::new());
         };
-        tokio::task::spawn_blocking(move || load_project_approval_rules(&root))
-            .await
-            .context("the project approval rules reader stopped")
+        let deadline = self.deadline;
+        tokio::task::spawn_blocking(move || {
+            load_project_approval_rules(&root, deadline.saturating_duration_since(Instant::now()))
+        })
+        .await
+        .context("the project approval rules reader stopped")?
+        .map_err(|error| anyhow!("project metadata: {error:?}"))
     }
 
     async fn checkout_root(&self) -> Option<PathBuf> {

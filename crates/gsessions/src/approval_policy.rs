@@ -4,8 +4,10 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use gobby_core::json::Json;
+use gobby_core::project_metadata::MetadataRefusal;
 use gobby_core::tool_results::envelope::fnmatch::fnmatchcase;
 use gobby_runtime::pystr::{str_of, strip};
 use regex::Regex;
@@ -145,20 +147,23 @@ pub fn global_approval_rules(stored: Option<&Value>) -> Vec<String> {
 
 /// `load_project_approval_rules` (tool_approvals.py:273-299) from `root`'s
 /// `.gobby/project.json`. A file that is missing, unreadable or misshapen holds no rules.
-pub fn load_project_approval_rules(root: &Path) -> Vec<String> {
+pub fn load_project_approval_rules(
+    root: &Path,
+    _remaining: Duration,
+) -> Result<Vec<String>, MetadataRefusal> {
     let Ok(bytes) = std::fs::read(root.join(".gobby/project.json")) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(project) = serde_json::from_slice::<Value>(&bytes) else {
         tracing::debug!("project approval rules are not readable JSON");
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    project
+    Ok(project
         .get("tool_approvals")
         .and_then(|approvals| approvals.get("allow"))
         .and_then(Value::as_array)
         .map(|allow| coerced(allow))
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// The session's exact approval keys from `sessions.approved_tools_json`
