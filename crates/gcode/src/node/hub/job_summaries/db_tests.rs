@@ -290,3 +290,95 @@ fn attempts_stamp_only_unsummarized_rows_with_a_matching_hash() {
         0
     );
 }
+
+#[test]
+fn summary_runner_persists_success_stamps_failures_and_fences_changed_content() {
+    use super::super::job_sync::SyncHub;
+
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).unwrap();
+    seed_machine(&mut conn, MACHINE, "summary-runner@fixture.invalid");
+    let project = seed_project(&mut conn, &[MACHINE]);
+    let root = tempfile::tempdir().unwrap();
+    let path = "symbols.py";
+    std::fs::write(root.path().join(path), "\n\n\nfixture source\n").unwrap();
+    seed_file(&mut conn, &project, path, "file-hash", Some(MACHINE));
+    let written = seed_symbol(&mut conn, &row(&project, path, "file-hash", "written"));
+    let failed = seed_symbol(&mut conn, &row(&project, path, "file-hash", "failed"));
+    let changed = seed_symbol(&mut conn, &row(&project, path, "file-hash", "changed"));
+    seed_file(
+        &mut conn,
+        &project,
+        "missing.py",
+        "missing-hash",
+        Some(MACHINE),
+    );
+    let missing = seed_symbol(
+        &mut conn,
+        &row(&project, "missing.py", "missing-hash", "missing"),
+    );
+    let hub = SyncHub::new(run.url(), MACHINE);
+
+    let report = super::summarize_project(
+        &hub,
+        &project,
+        root.path(),
+        4,
+        || true,
+        |prompts| {
+            assert_eq!(prompts.len(), 3);
+            hub.with(|conn, _| {
+                conn.execute(
+                "UPDATE code_symbols SET content_hash = 'new-content' WHERE id = $1::text::uuid",
+                &[&changed],
+            )?;
+                Ok(())
+            })
+            .unwrap();
+            Some(
+                prompts
+                    .into_iter()
+                    .map(|prompt| {
+                        assert!(prompt.contains("fixture source"));
+                        if prompt.contains("sig failed") {
+                            None
+                        } else {
+                            Some("  A   fixture summary. ```discarded".to_owned())
+                        }
+                    })
+                    .collect(),
+            )
+        },
+    )
+    .unwrap();
+
+    assert_eq!((report.written, report.failed, report.skipped), (1, 1, 2));
+    assert_eq!(
+        summary_state(&mut conn, &written),
+        (Some("A fixture summary.".into()), false)
+    );
+    assert_eq!(summary_state(&mut conn, &failed), (None, true));
+    assert_eq!(summary_state(&mut conn, &changed), (None, false));
+    assert_eq!(summary_state(&mut conn, &missing), (None, false));
+    let pending = super::unsummarized_symbols(&mut conn, MACHINE, &project, 10).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().any(|symbol| symbol.id == changed));
+    assert!(pending.iter().any(|symbol| symbol.id == missing));
+
+    let active = std::cell::Cell::new(true);
+    let stopped = super::summarize_project(
+        &hub,
+        &project,
+        root.path(),
+        4,
+        || active.get(),
+        |prompts| {
+            assert_eq!(prompts.len(), 1);
+            active.set(false);
+            Some(vec![Some("Late summary".to_owned())])
+        },
+    )
+    .unwrap();
+    assert_eq!((stopped.written, stopped.skipped), (0, 2));
+    assert_eq!(summary_state(&mut conn, &changed), (None, false));
+}

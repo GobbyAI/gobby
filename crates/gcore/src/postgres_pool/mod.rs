@@ -9,12 +9,14 @@
 mod config;
 mod fence;
 mod listen;
+mod refusal;
 mod row;
 mod session;
 mod transaction;
 
 pub use fence::FenceCapture;
 pub use listen::{ListenError, NotificationListener};
+pub use refusal::statement_refusal;
 pub use row::{FromRow, RowError};
 pub use session::DedicatedSession;
 #[cfg(feature = "bounded-scope-park")]
@@ -34,9 +36,10 @@ use deadpool_postgres::{Hook, HookError, ManagerConfig, RecyclingMethod, Runtime
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::Client;
 
+use crate::database_concurrency::MINIMUM_SHARE;
+
 const RUNTIME_ROLE: &str = "gobby_daemon_runtime";
 const APPLICATION_NAME_PREFIX: &str = "gobby-gdaemon";
-pub(crate) const MINIMUM_SHARE: u32 = 2;
 
 /// The registry key whose value bounds `post_recycle`, in milliseconds.
 pub const RECYCLE_TIMEOUT_KEY: &str = "database_concurrency.pool_recycle_timeout_ms";

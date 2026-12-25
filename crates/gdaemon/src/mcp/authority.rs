@@ -281,21 +281,10 @@ impl EffectAuthority {
         {
             return false;
         }
-        let Ok(client) = db.get().await else {
-            return false;
-        };
-        client
-            .query_opt(
-                "SELECT 1 FROM agent_runs run
-                 JOIN sessions child ON child.id = run.child_session_id
-                 WHERE run.id = $1 AND run.status IN ('pending', 'running')
-                   AND run.child_session_id = $2 AND run.machine_id = $4
-                   AND child.agent_run_id = run.id AND child.project_id = $3
-                   AND child.machine_id = $4",
-                &[&run, &session, &project, &machine],
-            )
-            .await
-            .is_ok_and(|row| row.is_some())
+        matches!(
+            gobby_core::session_lineage::live_run_child(db, run, project, Some(machine)).await,
+            Ok(Some(child)) if child == session
+        )
     }
 
     /// The daemon-owned authority this is, if it is one.

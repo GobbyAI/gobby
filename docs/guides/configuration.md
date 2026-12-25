@@ -17,6 +17,34 @@ live keys activate in-process, restart keys remain pending until restart, and ma
 keys change only through their named lifecycle action. A committed mutation remains
 committed when local live activation fails and reports the failed-live keys.
 
+## Defining a configuration key
+
+Edit the canonical registry at `crates/gcore/assets/config/runtime_config_registry.json`.
+Declare the value type, default, visibility, activation, and secrecy alongside
+its validation schema. Define runtime limits as registry keys so they use the
+same validation and activation rules as other settings.
+
+From the repository root, regenerate the registry formatting and both Rust
+configuration assets, then run the freshness checks:
+
+```sh
+UPDATE_GCORE_CONFIG_REGISTRY=1 cargo nextest run -p gobby-core --features postgres-pool --test runtime_config_registry
+cargo nextest run -p gobby-core --features postgres-pool --test runtime_config_registry
+```
+
+Until #26054 removes the Python worker, update the Python configuration model
+in the same commit. The worker still reads runtime keys, and the native
+freshness test and Python contract drift test must agree on the checked-in
+assets at each commit.
+
+For a public key, re-record `tests/contracts/http/config_schema.json` and
+`tests/contracts/http/config_values.json`, their entries in
+`tests/contracts/http/v2_digests.json`, and the v3 `a1_config_*` and
+`a1_publisher_*` cases. Update the public key count in
+`schema_serves_the_public_contract_projection`. During the Python lockstep
+window, also re-record the configuration and candidate validation corpora if
+the accepted inputs or validation messages change.
+
 ## Configuration Sources
 
 | Source | Scope | Purpose |
