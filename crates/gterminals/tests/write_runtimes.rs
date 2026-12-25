@@ -40,6 +40,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 #[cfg(unix)]
+use tokio::sync::Notify;
+#[cfg(unix)]
 use tokio::task::JoinHandle;
 #[cfg(unix)]
 use tokio::time::Instant;
@@ -203,6 +205,7 @@ struct FakeHost {
     process: Child,
     epoch: Arc<Mutex<&'static str>>,
     log: Arc<Mutex<Vec<Logged>>>,
+    request_seen: Arc<Notify>,
     connections: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
@@ -234,6 +237,7 @@ impl FakeHost {
         let listener = UnixListener::bind(dir.path().join("gterm-control.sock")).unwrap();
         let epoch = Arc::new(Mutex::new(EPOCH));
         let log = Arc::new(Mutex::new(Vec::new()));
+        let request_seen = Arc::new(Notify::new());
         let connections = Arc::new(AtomicUsize::new(0));
         let ping_pid = if bad_pid { pid + 1 } else { pid };
         let task = tokio::spawn(serve(
@@ -242,6 +246,7 @@ impl FakeHost {
             epoch.clone(),
             script,
             log.clone(),
+            request_seen.clone(),
             connections.clone(),
         ));
         Self {
@@ -249,6 +254,7 @@ impl FakeHost {
             process,
             epoch,
             log,
+            request_seen,
             connections,
             task,
         }
@@ -295,6 +301,16 @@ impl FakeHost {
             .filter(|entry| entry.request["host_terminal_id"] == host_terminal_id)
             .collect()
     }
+
+    async fn wait_for_request(&self, seen: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !seen() {
+                self.request_seen.notified().await;
+            }
+        })
+        .await
+        .expect("request reached the host");
+    }
 }
 
 #[cfg(unix)]
@@ -313,11 +329,13 @@ async fn serve(
     epoch: Arc<Mutex<&'static str>>,
     script: Script,
     log: Arc<Mutex<Vec<Logged>>>,
+    request_seen: Arc<Notify>,
     connections: Arc<AtomicUsize>,
 ) {
     while let Ok((stream, _)) = listener.accept().await {
         let connection = connections.fetch_add(1, Ordering::SeqCst) + 1;
         let (epoch, script, log) = (epoch.clone(), script.clone(), log.clone());
+        let request_seen = request_seen.clone();
         tokio::spawn(async move {
             let (reader, mut writer) = stream.into_split();
             let mut lines = BufReader::new(reader).lines();
@@ -328,6 +346,7 @@ async fn serve(
                     connection,
                     request: request.clone(),
                 });
+                request_seen.notify_one();
                 let current = *epoch.lock().unwrap();
                 let mut close_after_reply = false;
                 let mut reply = match request["method"].as_str() {
@@ -925,7 +944,7 @@ fn batch_ok(request: &Value) -> Answer {
 }
 
 #[cfg(unix)]
-async fn assert_stalled_write_recovers(kind: Kind, submit: bool, stalled_kind: &'static str) {
+async fn stalled_write_kinds(kind: Kind, submit: bool, stalled_kind: &'static str) -> Vec<String> {
     let host = FakeHost::new(move |request| {
         if request["host_terminal_id"] == "stalled" && request["kind"] == stalled_kind {
             Answer::ReplyAfter(Duration::from_secs(7), json!({"ok": true, "written": true}))
@@ -961,34 +980,45 @@ async fn assert_stalled_write_recovers(kind: Kind, submit: bool, stalled_kind: &
     .expect("an unrelated terminal is no longer blocked");
     assert_eq!(outcome, Ok(Delivery::Delivered));
     let stalled = host.writes_to("stalled");
-    let kinds: Vec<_> = stalled.iter().map(|call| &call.request["kind"]).collect();
-    if stalled_kind == "key" {
-        assert_eq!(kinds, [&json!("text"), &json!("key")]);
-    } else {
-        assert_eq!(kinds, [&json!(stalled_kind)]);
-    }
     let next = host.writes_to("next");
     assert_eq!(next.len(), 1);
-    assert_ne!(next[0].connection, stalled[0].connection);
+    assert!(
+        stalled
+            .iter()
+            .all(|call| call.connection != next[0].connection)
+    );
     assert_eq!(next[0].request["operation_seq"], 1);
+    stalled
+        .iter()
+        .map(|call| call.request["kind"].as_str().unwrap().into())
+        .collect()
 }
 
 #[tokio::test]
 #[cfg(unix)]
 async fn native_write_deadline_on_submit_text_avoids_enter_and_recovers() {
-    assert_stalled_write_recovers(Kind::Text, true, "text").await;
+    assert_eq!(
+        stalled_write_kinds(Kind::Text, true, "text").await,
+        ["text"]
+    );
 }
 
 #[tokio::test]
 #[cfg(unix)]
 async fn native_write_deadline_on_enter_does_not_repeat_text_or_enter() {
-    assert_stalled_write_recovers(Kind::Text, true, "key").await;
+    assert_eq!(
+        stalled_write_kinds(Kind::Text, true, "key").await,
+        ["text", "key"]
+    );
 }
 
 #[tokio::test]
 #[cfg(unix)]
 async fn native_write_deadline_on_single_input_recovers() {
-    assert_stalled_write_recovers(Kind::Input, false, "input").await;
+    assert_eq!(
+        stalled_write_kinds(Kind::Input, false, "input").await,
+        ["input"]
+    );
 }
 
 #[tokio::test]
@@ -1080,13 +1110,8 @@ async fn native_write_queue_wait_does_not_spend_its_ack_budget() {
         &[(Kind::Text, "fixture", 0)],
     )]);
     let queued = async {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while host.logged("write_batch").is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("batch already holds the write connection");
+        host.wait_for_request(|| !host.logged("write_batch").is_empty())
+            .await;
         runtime
             .write(
                 &row(Some("queued"), Some(EPOCH)),
@@ -1130,13 +1155,8 @@ async fn native_write_admission_expiry_never_sends_and_keeps_the_active_batch() 
         &[(Kind::Text, "fixture", 700)],
     )]);
     let queued = async {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while host.logged("write_batch").is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("batch already holds the write connection");
+        host.wait_for_request(|| !host.logged("write_batch").is_empty())
+            .await;
         runtime
             .write(
                 &row(Some("queued"), Some(EPOCH)),
@@ -1177,11 +1197,7 @@ async fn native_write_is_independent_of_a_stalled_kill() {
     let mut kill = Box::pin(control.kill("held", 0));
     tokio::select! {
         result = &mut kill => panic!("host withheld the kill reply: {result:?}"),
-        result = tokio::time::timeout(Duration::from_secs(2), async {
-            while host.logged("kill").is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }) => result.expect("kill reached the host"),
+        () = host.wait_for_request(|| !host.logged("kill").is_empty()) => {},
     }
     let written = tokio::time::timeout(
         Duration::from_secs(2),
@@ -1215,11 +1231,7 @@ async fn native_write_cancellation_after_dispatch_retires_connection() {
     let mut write = runtime.write(&row_cancelled, &payload);
     tokio::select! {
         result = &mut write => panic!("host withheld the reply: {result:?}"),
-        result = tokio::time::timeout(Duration::from_secs(2), async {
-            while host.writes_to("cancelled").is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }) => result.expect("request reached the host"),
+        () = host.wait_for_request(|| !host.writes_to("cancelled").is_empty()) => {},
     }
     drop(write);
     let outcome = runtime
