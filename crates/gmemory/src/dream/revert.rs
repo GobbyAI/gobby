@@ -191,12 +191,15 @@ async fn revert_snapshot(
         "keep" => (&[], ""),
         "refresh" => (
             &["content", "tags"],
-            "content = data->>'content', tags = data->'tags',",
+            "content = data->>'content', tags = data->'tags',
+             graph_processed = FALSE, graph_attempts = 0, graph_status = 'pending',",
         ),
         "promote" => (&["is_global"], "is_global = (data->>'is_global')::boolean,"),
         "review" | "delete" => (
             &["deleted_at", "dream_action"],
-            "deleted_at = (data->>'deleted_at')::timestamptz, dream_action = data->>'dream_action',",
+            // A reconcile may have deleted the hidden memory's graph node.
+            "deleted_at = (data->>'deleted_at')::timestamptz, dream_action = data->>'dream_action',
+             graph_processed = FALSE, graph_attempts = 0, graph_status = 'pending',",
         ),
         _ => return Ok(Outcome::Invalid("has an unsupported action")),
     };
