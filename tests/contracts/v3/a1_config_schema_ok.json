@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:93c42922fbf85988cdbd860cc27cbc2588582605"
+    "head:c0e5f3c658da2f4987f3f822613db4130d3fe918"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -3162,6 +3162,56 @@
           "machineExport": false,
           "default": 16777216,
           "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
+        },
+        "hooks.codex_window_code_lifetime_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 10.0,
+          "description": "Seconds a printed Codex window code may link its thread to a pane after it was made. Python does not read it."
+        },
+        "hooks.codex_window_failed_proofs": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 3,
+          "description": "Failed links in a row after which a Codex thread gets no window code until it starts again. Python does not read it."
+        },
+        "hooks.codex_window_panes_at_once": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 4,
+          "description": "Panes read at once while the daemon looks for a Codex window code. Python does not read it."
+        },
+        "hooks.codex_window_screen_lines": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 400,
+          "description": "Lines read from the end of each pane while the daemon looks for a Codex window code. Python does not read it."
+        },
+        "hooks.codex_window_search_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 2.0,
+          "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it."
         },
         "hooks.compact_ghost_wait_seconds": {
           "type": "number",
