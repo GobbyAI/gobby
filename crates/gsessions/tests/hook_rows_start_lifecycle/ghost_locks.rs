@@ -24,6 +24,8 @@ use super::{SCOPE, TARGET, set_up_terminal, start_target};
 const FIRST: Uuid = Uuid::from_u128(0x32000000000040008000000000000081);
 const LAST: Uuid = Uuid::from_u128(0x32000000000040008000000000000082);
 const LIMIT: Duration = Duration::from_secs(20);
+/// Well past the five seconds that either door may wait for a ghost in use.
+const PAST_BOUND: Duration = Duration::from_secs(12);
 
 /// The process of [`SESSION`], which makes an empty later row its ghost, and another one.
 const OWN: i32 = 73;
@@ -289,17 +291,28 @@ async fn against_held_insert(
     insert: &str,
 ) -> Result<(Answer, bool, i64)> {
     let others = others(url)?;
-    let mut holder = others.get().await?;
-    let observer = others.get().await?;
-    seed(pool, &observer, OWN, OTHER).await?;
-    observer
+    let client = others.get().await?;
+    seed(pool, &client, OWN, OTHER).await?;
+    client
         .execute(
             "UPDATE sessions SET status = $2 WHERE id = $1",
             &[&FIRST, &ghost],
         )
         .await?;
+    against_held(door, pool, &others, insert).await
+}
+
+/// [`against_held_insert`] for any `write`, on rows that are seeded already.
+async fn against_held(
+    door: Door,
+    pool: &Pool,
+    others: &Pool,
+    write: &str,
+) -> Result<(Answer, bool, i64)> {
+    let mut holder = others.get().await?;
+    let observer = others.get().await?;
     let held = holder.transaction().await?;
-    held.batch_execute(insert).await?;
+    held.batch_execute(write).await?;
     let ended = Notify::new();
     let compact = async {
         let answer = door.enter(pool).await;
@@ -437,6 +450,161 @@ async fn state(client: &Client) -> Result<(Value, bool)> {
         .await?
         .get(0);
     Ok((session, stored(client, FIRST).await?))
+}
+
+/// An update of the variables takes no lock on the session row.
+#[test]
+fn unclaimed_edits_in_flight_on_an_active_ghost_are_kept() -> Result<()> {
+    with_fixture("active", async |pool, url| {
+        let others = others(url)?;
+        let client = others.get().await?;
+        let edits = json!({"/fixture": {"kept.rs": {"digest": null, "edited_at": 1.0}}});
+        let update = format!(
+            "UPDATE session_variables
+             SET variables = jsonb_build_object('session_unclaimed_edits', '{edits}'::jsonb)
+             WHERE session_id = '{FIRST}'"
+        );
+        let mut found = Vec::new();
+        for door in DOORS {
+            seed(&pool, &client, OWN, OTHER).await?;
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables) VALUES ($1, '{}')",
+                    &[&FIRST],
+                )
+                .await?;
+            let (answer, kept, _) = against_held(door, &pool, &others, &update).await?;
+            let stored: Option<Value> = client
+                .query_opt(
+                    "SELECT variables -> 'session_unclaimed_edits' FROM session_variables
+                     WHERE session_id = $1",
+                    &[&FIRST],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            found.push((answer, kept, stored));
+        }
+        let expected = (Answer::Conflict, true, Some(edits));
+        assert!(
+            found.iter().all(|one| *one == expected),
+            "(answer, ghost kept, edits) of {DOORS:?}: {found:#?}"
+        );
+        Ok(())
+    })
+}
+
+/// Holds the ghost twice: until `door` waits for it, and again before the second attempt can
+/// reach it. The variables key stops that attempt in between. Answers whether there was one.
+async fn hold_twice(
+    holder: &mut Client,
+    keys: &mut Client,
+    observer: &Client,
+    ended: &Notify,
+) -> Result<bool> {
+    // It does not count as a reference, so only the second hold can make a conflict.
+    let first = holder.transaction().await?;
+    first
+        .execute(
+            "INSERT INTO session_variables (session_id, variables) VALUES ($1, '{}')",
+            &[&FIRST],
+        )
+        .await?;
+    tokio::select! {
+        waits = lock_waits(observer, 1) => waits?,
+        () = ended.notified() => return Ok(false),
+    }
+    let key = keys.transaction().await?;
+    for name in advisory_lock_keys(&SessionVariableMutation {
+        session_id: SESSION,
+    }) {
+        let free: bool = key
+            .query_one("SELECT pg_try_advisory_xact_lock(hashtext($1))", &[&name])
+            .await?
+            .get(0);
+        if !free {
+            // The door waits with its transaction still open.
+            first.commit().await?;
+            return Ok(false);
+        }
+    }
+    first.commit().await?;
+    tokio::select! {
+        waits = lock_waits(observer, 1) => waits?,
+        () = ended.notified() => return Ok(false),
+    }
+    let second = holder.transaction().await?;
+    second.execute(MESSAGE, &[&LAST, &FIRST]).await?;
+    key.commit().await?;
+    ended.notified().await;
+    second.rollback().await?;
+    Ok(true)
+}
+
+#[test]
+fn a_ghost_in_use_at_both_attempts_is_a_conflict_that_changes_nothing() -> Result<()> {
+    with_fixture("active", async |pool, url| {
+        let others = others(url)?;
+        let mut holder = others.get().await?;
+        let mut keys = others.get().await?;
+        let observer = others.get().await?;
+        let mut found = Vec::new();
+        for door in DOORS {
+            seed(&pool, &observer, OWN, OTHER).await?;
+            let before = state(&observer).await?;
+            let ended = Notify::new();
+            let compact = async {
+                let answer = door.enter(&pool).await;
+                ended.notify_one();
+                answer
+            };
+            let hold = hold_twice(&mut holder, &mut keys, &observer, &ended);
+            let (answer, retried) =
+                tokio::time::timeout(LIMIT, async { tokio::join!(compact, hold) })
+                    .await
+                    .with_context(|| format!("{door:?} did not end"))?;
+            found.push((answer, retried?, state(&observer).await? == before));
+        }
+        assert!(
+            found
+                .iter()
+                .all(|one| *one == (Answer::Conflict, true, true)),
+            "(answer, second attempt, nothing changed) of {DOORS:?}: {found:#?}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_ghost_in_use_past_the_wait_bound_is_a_conflict_that_changes_nothing() -> Result<()> {
+    with_fixture("active", async |pool, url| {
+        let others = others(url)?;
+        let mut holder = others.get().await?;
+        let observer = others.get().await?;
+        let mut found = Vec::new();
+        for door in DOORS {
+            seed(&pool, &observer, OWN, OTHER).await?;
+            let before = state(&observer).await?;
+            let held = holder.transaction().await?;
+            held.batch_execute(&message_to_ghost()).await?;
+            let compact = door.enter(&pool);
+            tokio::pin!(compact);
+            let alone = tokio::time::timeout(PAST_BOUND, &mut compact).await.ok();
+            let unchanged = state(&observer).await? == before;
+            held.rollback().await?;
+            if alone.is_none() {
+                // Lets the statement end, so that the next door starts clean.
+                compact.await;
+            }
+            found.push((alone, unchanged));
+        }
+        assert!(
+            found
+                .iter()
+                .all(|one| *one == (Some(Answer::Conflict), true)),
+            "(answer without a release, nothing changed) of {DOORS:?}: {found:#?}"
+        );
+        Ok(())
+    })
 }
 
 #[test]
