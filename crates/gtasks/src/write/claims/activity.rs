@@ -23,7 +23,9 @@ pub trait SessionActivity: Send + Sync {
     fn confirm(&self, session: Uuid, project: Uuid) -> BoxFut<'_, bool>;
 }
 
-/// Hold the claimant active in `project_id` until `tx` ends.
+/// Hold the claimant active in `project_id` until `tx` ends. A writer of this session may lock its
+/// row again later in `tx`, so the first lock is already `FOR NO KEY UPDATE`: two transactions that
+/// both upgraded a shared lock would deadlock.
 pub(super) async fn require_active_claimant(
     tx: &Transaction<'_>,
     claimant: Uuid,
@@ -31,7 +33,7 @@ pub(super) async fn require_active_claimant(
 ) -> Result<(), WriteError> {
     tx.query_opt(
         "SELECT 1 FROM sessions
-         WHERE id = $1 AND project_id = $2 AND status = 'active' FOR SHARE",
+         WHERE id = $1 AND project_id = $2 AND status = 'active' FOR NO KEY UPDATE",
         &[&claimant, &project_id],
     )
     .await?

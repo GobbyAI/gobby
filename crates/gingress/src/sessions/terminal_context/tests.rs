@@ -145,6 +145,38 @@ fn uninspectable_local_codex_hook_drops_unverified_pane_hints() {
     );
 }
 
+/// Q2 of plan 27203 (FAIL at RED on the first refusal). A proven seat is recorded only when the
+/// process ingress reads still has the proven birth. If it differs, or the process is gone, no
+/// process identity is recorded. A birth the sender supplies changes nothing.
+#[test]
+fn a_proven_seat_is_recorded_only_with_its_proven_birth() {
+    for supplied in [42.5, 9.0] {
+        let context = json!({
+            "parent_pid": 51, "parent_create_time": supplied, "tty": "seat-tty",
+            "gobby_terminal_id": "seat-terminal", "terminal_label": "kept",
+        });
+        let enrich = |proven_birth, running: bool| {
+            let context = context.as_object().cloned();
+            let scope = Some(EpochScope::Local);
+            enrich_owned_terminal_context(context, None, scope, proven_birth, |_| {
+                running.then(fixture_facts)
+            })
+            .map(Value::Object)
+        };
+        let recorded = json!({
+            "parent_pid": 51, "parent_create_time": 42.5, "parent_name": "fixture-seat",
+            "tty": "seat-tty", "gobby_terminal_id": "seat-terminal", "terminal_label": "kept",
+        });
+        for proven_birth in [None, Some(42.5)] {
+            let output = enrich(proven_birth, true);
+            assert_eq!(output, Some(recorded.clone()), "{proven_birth:?}");
+        }
+        let refused = Some(json!({"terminal_label": "kept"}));
+        assert_eq!(enrich(Some(40.5), true), refused, "another birth");
+        assert_eq!(enrich(Some(42.5), false), refused, "a process that is gone");
+    }
+}
+
 /// T1 (RED 5376, PASS guard). A local parent that is Codex's shared app-server worker names no
 /// single session, so the whole process identity is cleared and nothing else is
 /// (`record_local_parent`). No other test reached this branch.
@@ -172,4 +204,39 @@ fn a_codex_shared_host_parent_clears_the_whole_process_identity() {
         Some(json!({"terminal_label": "kept"}))
     );
     assert_eq!(reads, vec![51]);
+}
+
+/// A `codex` whose arguments read empty may be a shared host, so its identity goes too. With
+/// readable arguments it stays the session's own CLI.
+#[test]
+fn a_codex_parent_without_arguments_clears_the_whole_process_identity() {
+    let recorded = |argv: &[&str]| {
+        let context: Map<String, Value> = PROCESS_IDENTITY_KEYS
+            .iter()
+            .map(|key| ((*key).to_owned(), json!(51)))
+            .chain([("terminal_label".to_owned(), json!("kept"))])
+            .collect();
+        enrich_terminal_context(Some(&context), None, Some(EpochScope::Local), |_| {
+            Some(ProcessFacts {
+                birth: ProcessBirthIdentity {
+                    name: "codex".into(),
+                    created_at: 42.5,
+                },
+                argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+                ..fixture_facts()
+            })
+        })
+        .expect("a terminal context")
+    };
+    let own = recorded(&["codex", "resume"]);
+    assert_eq!(
+        [&own["parent_pid"], &own["parent_name"]],
+        [&json!(51), &json!("codex")],
+        "a session's own CLI"
+    );
+    assert_eq!(
+        Value::Object(recorded(&[])),
+        json!({"terminal_label": "kept"}),
+        "empty arguments"
+    );
 }

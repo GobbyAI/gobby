@@ -25,7 +25,7 @@ use crate::frame_source::{FrameError, FrameSource, PaneFrameSource};
 use crate::ui::status::Toast;
 use crate::ui::Chrome;
 
-use super::super::attention::{PendingAttention, ResponseSubmission};
+use super::super::attention::{Answered, ResponseSubmission};
 use super::super::live::relist::Relist;
 use super::super::live::RosterSnapshot;
 use super::super::{PaneId, Workspace};
@@ -136,10 +136,7 @@ pub enum JobResult {
         kept: Vec<PaneId>,
         result: Result<(), DaemonError>,
     },
-    Responded {
-        pending: PendingAttention,
-        result: Result<(), DaemonError>,
-    },
+    Responded(Answered),
     /// A layout op or op chain; `unplaced` names a terminal whose expected
     /// placement it never made.
     Ops {
@@ -734,8 +731,7 @@ pub(super) fn issue_response(daemon: &LiveDaemon, jobs: &LoopJobs, submission: R
     };
     let daemon = daemon.clone();
     spawn_job(&jobs.tx, tag, async move {
-        let (pending, result) = submission.send(daemon).await;
-        JobResult::Responded { pending, result }
+        JobResult::Responded(submission.send(daemon).await)
     });
 }
 

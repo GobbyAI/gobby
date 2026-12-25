@@ -520,7 +520,7 @@ fn respond_dialog_buttons_answer_a_click() {
         entry_id: "run:term-blocked".to_string(),
         prompt: "Allow the edit?".to_string(),
         options: vec!["yes".to_string(), "no".to_string()],
-        selected: 0,
+        selected: Some(0),
         text: String::new(),
     });
     chrome.mode = Mode::Respond;

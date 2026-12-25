@@ -10,8 +10,9 @@ use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::periodic::{
     AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
 };
-use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_skills::registry::purge_soft_deleted_before;
+
+use crate::periodic::run_lease::RunLease;
 
 pub(super) const STEP: &str = "skill-retention-purge";
 pub(super) const CUT: &str = "CP-WAVE1-CUT";
@@ -32,21 +33,19 @@ pub(super) fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep
     let pool = family
         .serve_pool()
         .ok_or_else(|| io::Error::other("Skills retention requires the shared serve pool"))?;
-    let capture = pool.capture_fence_for(fence).ok_or_else(|| {
+    let lease = RunLease::new(pool, fence).ok_or_else(|| {
         io::Error::other("Skills retention requires the matching serve pool fence")
     })?;
     Ok(Arc::new(Retention {
         family: family.clone(),
-        pool,
-        capture,
+        lease,
         clock: context.clock.unwrap_or(SystemTime::now),
     }))
 }
 
 struct Retention {
     family: FamilyContext,
-    pool: Arc<Pool>,
-    capture: FenceCapture,
+    lease: RunLease,
     clock: fn() -> SystemTime,
 }
 
@@ -80,14 +79,11 @@ impl NativeStep for Retention {
             || (self.family.config_epoch(), (self.clock)()),
             |context| (context.epoch.clone(), context.utc_anchor),
         );
-        let pool = Arc::clone(&self.pool);
-        let capture = self.capture.clone();
-        Box::pin(async move {
+        let lease = self.lease.clone();
+        Box::pin(self.lease.clone().run(async move {
             let result = match cutoff(&epoch, anchor) {
                 Ok(before) if !*stop.0.borrow() => {
-                    capture
-                        .scope(purge_soft_deleted_before(&pool, before))
-                        .await
+                    purge_soft_deleted_before(lease.pool(), before).await
                 }
                 Ok(_) => Ok(0),
                 Err(error) => Err(error),
@@ -107,6 +103,6 @@ impl NativeStep for Retention {
                 next_delay: None,
                 count: None,
             }
-        })
+        }))
     }
 }
