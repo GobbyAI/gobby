@@ -90,20 +90,62 @@ impl<'a> Checkout<'a> {
         project: Uuid,
         owner: Option<&'a Owner>,
     ) -> Result<Self> {
-        if owner.is_some()
-            && !FenceCapture::current_for(pool)
-                .is_some_and(|f| f.is_armed_for(pool) && !f.refused())
-        {
-            return Err(Error::Denied);
+        if let Some(owner) = owner {
+            if project != owner.project
+                || !FenceCapture::current_for(pool)
+                    .is_some_and(|f| f.is_armed_for(pool) && !f.refused())
+            {
+                return Err(Error::Denied);
+            }
+            let path = root.to_str().ok_or(Error::Refused)?;
+            let admitted = pool
+                .get()
+                .await
+                .map_err(|_| Error::Store)?
+                .query_opt(
+                    "SELECT w.id FROM worktrees w JOIN sessions s ON s.id=w.agent_session_id
+                 JOIN machines m ON m.id=w.machine_id
+                 WHERE w.id=$1 AND w.project_id=$2 AND w.worktree_path=$3
+                   AND w.status='active' AND w.branch_name IS NOT NULL
+                   AND w.machine_id=$4 AND s.id=$5 AND s.project_id=w.project_id
+                   AND s.machine_id=w.machine_id AND s.status='active' AND m.owner_user_id=$6
+                   AND NOT EXISTS (SELECT 1 FROM worktrees other WHERE other.id<>w.id
+                       AND other.worktree_path=w.worktree_path AND other.status='active')",
+                    &[
+                        &id,
+                        &project,
+                        &path,
+                        &owner.machine,
+                        &owner.session,
+                        &owner.user,
+                    ],
+                )
+                .await
+                .map_err(|_| Error::Store)?;
+            if admitted.is_none() {
+                return Err(Error::Denied);
+            }
         }
-        let repo = Repository::open(root, TIMEOUT).await?;
-        Ok(Self {
+        // D63 precedes the transaction fence and locked checkout recheck.
+        let repo = Repository::acquire(root, TIMEOUT).await?;
+        let mut checkout = Self {
             pool,
             repo,
             owner,
             id,
             project,
-        })
+        };
+        checkout.repo.git_dir = if owner.is_some() {
+            checkout
+                .transaction(async |tx| {
+                    checkout.lock(tx).await?;
+                    Ok(checkout.repo.verify().await?)
+                })
+                .await?
+        } else {
+            checkout.repo.verify().await?
+        };
+        Ok(checkout)
     }
 
     pub async fn transaction<T>(
@@ -141,7 +183,7 @@ impl<'a> Checkout<'a> {
                 .query_opt(
                     "SELECT s.id FROM sessions s JOIN machines m ON m.id=s.machine_id
                  WHERE s.id=$1 AND s.project_id=$2 AND s.machine_id=$3 AND s.status='active'
-                   AND m.owner_user_id=$4 FOR UPDATE OF s,m",
+                   AND m.owner_user_id=$4",
                     &[&owner.session, &owner.project, &owner.machine, &owner.user],
                 )
                 .await?;

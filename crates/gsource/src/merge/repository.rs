@@ -25,7 +25,7 @@ pub(super) struct Repository {
     root: OwnedFd,
     identity: CheckoutIdentity,
     metadata: Option<MetadataGuard>,
-    git_dir: PathBuf,
+    pub(super) git_dir: PathBuf,
     deadline: Instant,
 }
 
@@ -35,24 +35,32 @@ fn refused<T>() -> Result<T, Error> {
 
 impl Repository {
     pub(super) async fn open(root: &Path, timeout: Duration) -> Result<Self, Error> {
+        let mut repo = Self::acquire(root, timeout).await?;
+        repo.git_dir = repo.verify().await?;
+        Ok(repo)
+    }
+
+    pub(super) async fn acquire(root: &Path, timeout: Duration) -> Result<Self, Error> {
         let path = root.to_owned();
-        let mut repo = tokio::task::spawn_blocking(move || Self::hold(&path, timeout))
+        tokio::task::spawn_blocking(move || Self::hold(&path, timeout))
             .await
-            .map_err(|_| Error::RefusedCheckout)??;
-        repo.config().await?;
-        let top = repo.text(&["rev-parse", "--show-toplevel"]).await?;
-        if Path::new(&top) != repo.identity.root_path() {
+            .map_err(|_| Error::RefusedCheckout)?
+    }
+
+    pub(super) async fn verify(&self) -> Result<PathBuf, Error> {
+        self.config().await?;
+        let top = self.text(&["rev-parse", "--show-toplevel"]).await?;
+        if Path::new(&top) != self.identity.root_path() {
             return refused();
         }
-        let dir = repo.text(&["rev-parse", "--absolute-git-dir"]).await?;
+        let dir = self.text(&["rev-parse", "--absolute-git-dir"]).await?;
         let dir = PathBuf::from(dir);
         let info = dir.metadata().map_err(|_| Error::RefusedCheckout)?;
-        if !dir.is_absolute() || repo.identity.directory_ids()[2] != (info.dev(), info.ino()) {
+        if !dir.is_absolute() || self.identity.directory_ids()[2] != (info.dev(), info.ino()) {
             return refused();
         }
-        repo.git_dir = dir;
-        repo.check_attrs(None).await?;
-        Ok(repo)
+        self.check_attrs(None).await?;
+        Ok(dir)
     }
 
     fn hold(root: &Path, timeout: Duration) -> Result<Self, Error> {

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -9,29 +9,23 @@ use super::repository::Repository;
 
 const CONFLICT_LIST_LIMIT: i64 = 100;
 
-#[derive(Debug)]
-enum LifecycleError {
-    Missing,
-    Store,
-}
-
-impl From<TransactionError> for LifecycleError {
-    fn from(_: TransactionError) -> Self {
-        Self::Store
-    }
-}
-
-async fn lock_resolution(tx: &Transaction<'_>, id: Uuid) -> Result<Value, LifecycleError> {
+async fn lock_resolution(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    worktree_id: Uuid,
+) -> Result<(Value, Option<Value>), Error> {
     let row = tx
         .query_opt(
-            "SELECT to_jsonb(r) - 'git_operation' AS resolution\n\
-             FROM merge_resolutions r JOIN worktrees w ON w.id = r.worktree_id\n\
-             WHERE r.id = $1 FOR UPDATE OF r",
-            &[&id],
+            "SELECT to_jsonb(r) - 'git_operation' AS resolution, git_operation
+             FROM merge_resolutions r WHERE r.id=$1 AND r.worktree_id=$2 FOR UPDATE",
+            &[&id, &worktree_id],
         )
         .await?
-        .ok_or(LifecycleError::Missing)?;
-    row.try_get("resolution").map_err(|_| LifecycleError::Store)
+        .ok_or(Error::Missing)?;
+    Ok((
+        row.try_get("resolution").map_err(|_| Error::Store)?,
+        row.try_get("git_operation").map_err(|_| Error::Store)?,
+    ))
 }
 
 fn resolution_id(value: &str) -> Result<Uuid, Value> {
@@ -91,7 +85,7 @@ async fn hydrate(
     tx: &Transaction<'_>,
     id: Uuid,
     conflicts: Vec<LiveConflict>,
-) -> Result<(), LifecycleError> {
+) -> Result<(), Error> {
     let namespace = Uuid::new_v5(&Uuid::NAMESPACE_URL, b"gobby:merge_conflicts");
     for conflict in conflicts {
         let updated = tx
@@ -166,20 +160,16 @@ pub(super) async fn status(
     };
     let result = checkout.transaction(async |tx| {
         checkout.lock(tx).await?;
-        let mut row = lock_resolution(tx, id).await.map_err(|_| Error::Store)?;
-        let operation: Option<Value> = tx.query_one(
-            "SELECT git_operation FROM merge_resolutions WHERE id=$1",
-            &[&id],
-        ).await?.get(0);
+        let (mut row, operation) = lock_resolution(tx, id, checkout.id).await?;
         let mut hydrated = false;
         match operation {
             Some(op) if op["phase"] == "active" => {
                 checkout.check(tx,&op,"active").await?;
-                hydrate(tx,id,live_conflicts(&checkout.repo).await?).await.map_err(|_|Error::Store)?;
+                hydrate(tx,id,live_conflicts(&checkout.repo).await?).await?;
                 hydrated = true;
             }
             None if owner.is_none() => {
-                hydrate(tx,id,live_conflicts(&checkout.repo).await?).await.map_err(|_|Error::Store)?;
+                hydrate(tx,id,live_conflicts(&checkout.repo).await?).await?;
                 hydrated = true;
             }
             _ => {}
@@ -209,8 +199,9 @@ pub(super) async fn status(
         }
         if hydrated && pending > 0 && row["status"] == "resolved" {
             let updated = tx.query_one(
-                "UPDATE merge_resolutions r SET status = 'pending', updated_at = now() WHERE id = $1 RETURNING to_jsonb(r) - 'git_operation' AS resolution",
-                &[&id],
+                "UPDATE merge_resolutions r SET status = 'pending', updated_at = now()
+                 WHERE id=$1 AND worktree_id=$2 RETURNING to_jsonb(r) - 'git_operation' AS resolution",
+                &[&id, &checkout.id],
             ).await?;
             row = updated.try_get("resolution").map_err(|_| Error::Store)?;
         }
