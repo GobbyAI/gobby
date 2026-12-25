@@ -287,14 +287,21 @@ mod tests {
     fn nightly_environment_keeps_certificate_locale_and_state_paths_but_uses_lease_credentials() {
         let inherited = [
             "TMPDIR",
+            "TMP",
+            "TEMP",
             "LANG",
             "LC_ALL",
+            "LC_CTYPE",
+            "LC_MESSAGES",
             "TZ",
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
             "REQUESTS_CA_BUNDLE",
             "CURL_CA_BUNDLE",
+            "XDG_CACHE_HOME",
             "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_RUNTIME_DIR",
             "XDG_STATE_HOME",
         ];
         let mut snapshot: ProviderEnvironment = inherited
@@ -310,10 +317,17 @@ mod tests {
 
         let env = compose_env(&snapshot, &scoped_env(&lease));
 
-        assert!(inherited.into_iter().all(|key| {
-            env.get(std::ffi::OsStr::new(key))
-                .is_some_and(|value| value == "fixture")
-        }));
+        let missing: Vec<_> = inherited
+            .into_iter()
+            .filter(|key| {
+                env.get(std::ffi::OsStr::new(key))
+                    .is_none_or(|value| value != "fixture")
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "missing safe environment keys: {missing:?}"
+        );
         assert!(!env.contains_key(std::ffi::OsStr::new("DATABASE_URL")));
         assert_eq!(
             env.get(std::ffi::OsStr::new("GOBBY_PROJECT_ID")),
