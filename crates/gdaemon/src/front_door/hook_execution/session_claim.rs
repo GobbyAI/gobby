@@ -141,7 +141,7 @@ fn unregistered_worker(caller: &HookCaller<'_>, git: bool, conversation: Option<
 }
 
 /// The 403 a claim refusal answers with.
-fn forbidden(refusal: ClaimRefusal) -> AdapterExecutionError {
+pub(super) fn forbidden(refusal: ClaimRefusal) -> AdapterExecutionError {
     AdapterExecutionError::Forbidden {
         code: match refusal {
             ClaimRefusal::ClaimantUnverified => "claimant_unverified",

@@ -6,6 +6,7 @@ mod launch_binding;
 mod preparation_reads;
 mod registration;
 pub mod resume;
+pub mod run_hook;
 pub mod start_refresh;
 mod terminal_backfill;
 mod transcript;
