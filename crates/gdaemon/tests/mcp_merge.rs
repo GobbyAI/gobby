@@ -838,8 +838,7 @@ fn protection_probe_leaves_bare_origin_and_checkout_unchanged() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn unassigned_and_foreign_worktrees_refuse_before_metadata_or_git() -> Result<()> {
+fn checkout_before_git_probe() -> Result<Gateway> {
     let gateway = Gateway::open()?;
     let root = &gateway.root;
     incoming(&gateway, false)?;
@@ -850,46 +849,75 @@ fn unassigned_and_foreign_worktrees_refuse_before_metadata_or_git() -> Result<()
         json!({"id": PROJECT}).to_string(),
     )?;
     git(root, &["config", "merge.synthetic.driver", "false"])?;
-    let lock = metadata.join(".project.json.lock");
+    Ok(gateway)
+}
+
+fn assert_owner_refusal_before_git(competing: bool) -> Result<()> {
+    let gateway = checkout_before_git_probe()?;
+    let root = &gateway.root;
+    let lock = root.join(".gobby/.project.json.lock");
     let mut db = connect_readwrite_without_grant(gateway._database.url())?;
-    let other = Uuid::new_v4();
-    let machine = Uuid::parse_str(MACHINE)?;
-    let project = Uuid::parse_str(PROJECT)?;
-    db.execute(
-        "INSERT INTO sessions (id,external_id,machine_id,source,project_id,status)
-         VALUES ($1,'competing-session',$2,'test',$3,'active')",
-        &[&other, &machine, &project],
-    )?;
+    let owner = if competing {
+        let other = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO sessions (id,external_id,machine_id,source,project_id,status)
+             VALUES ($1,'competing-session',$2,'test',$3,'active')",
+            &[
+                &other,
+                &Uuid::parse_str(MACHINE)?,
+                &Uuid::parse_str(PROJECT)?,
+            ],
+        )?;
+        Some(other)
+    } else {
+        None
+    };
+    db.execute("UPDATE worktrees SET agent_session_id=$1", &[&owner])?;
     let original = git(root, &["rev-parse", "HEAD"])?;
     let index = fs::read(root.join(".git/index"))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let args = start_args();
-    for owner in [None, Some(other)] {
-        db.execute("UPDATE worktrees SET agent_session_id=$1", &[&owner])?;
-        let refused = runtime.block_on(gateway.call("merge_start", &args));
-        assert_eq!(refused["error_code"], "checkout_refused", "{refused}");
-        assert!(!lock.exists());
-        assert_eq!(fs::read(root.join(".git/index"))?, index);
-        assert_eq!(git(root, &["rev-parse", "HEAD"])?, original);
-        assert!(!root.join(".git/MERGE_HEAD").exists());
-    }
+    let refused = runtime.block_on(gateway.call("merge_start", &start_args()));
+    assert_eq!(
+        (refused["error_code"].as_str(), lock.exists()),
+        (Some("checkout_refused"), false),
+        "{refused}"
+    );
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, original);
+    assert!(!root.join(".git/MERGE_HEAD").exists());
     assert_eq!(
         db.query_one("SELECT count(*) FROM merge_resolutions", &[])?
             .get::<_, i64>(0),
         0
     );
-    db.execute(
-        "UPDATE worktrees SET agent_session_id=$1",
-        &[&Uuid::parse_str(SESSION)?],
-    )?;
-    let refused = runtime.block_on(gateway.call("merge_start", &args));
+    Ok(())
+}
+
+#[test]
+fn unassigned_worktree_refuses_before_metadata_or_git() -> Result<()> {
+    assert_owner_refusal_before_git(false)
+}
+
+#[test]
+fn competing_owner_refuses_before_metadata_or_git() -> Result<()> {
+    assert_owner_refusal_before_git(true)
+}
+
+#[test]
+fn assigned_caller_reaches_guarded_git_configuration() -> Result<()> {
+    let gateway = checkout_before_git_probe()?;
+    let root = &gateway.root;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let refused = runtime.block_on(gateway.call("merge_start", &start_args()));
     assert_eq!(
         refused["error_code"], "git_execution_unavailable",
         "{refused}"
     );
-    assert!(lock.is_file());
+    assert!(root.join(".gobby/.project.json.lock").is_file());
     git(root, &["config", "--unset", "merge.synthetic.driver"])?;
     let verified = runtime.block_on(gateway.call(
         "verify_in_worktree",
