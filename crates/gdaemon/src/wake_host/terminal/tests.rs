@@ -2,7 +2,7 @@
 //! composer and turn reads under it, focus holds and their release, and the guard that rechecks
 //! every physical write (Python's events/wake.py terminal path, wake.py:235-245 for release).
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "tests/restart_handover.rs"]
 mod restart_handover;
 
