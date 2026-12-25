@@ -438,6 +438,9 @@ class HostClient:
                 if mutation is not None and mutation.on_dispatch is not None:
                     mutation.on_dispatch()
                 # After entering write, even a synchronous exception cannot prove zero bytes.
+                task = asyncio.current_task()
+                if task is not None and task in self._commit_write_states:
+                    self._commit_write_states[task] = True
                 if mutation is not None:
                     mutation.generation = generation
                 try:
@@ -445,10 +448,6 @@ class HostClient:
                 except Exception as exc:
                     self._abort_generation(generation)
                     raise HostConnectionLost("control write failed") from exc
-                task = asyncio.current_task()
-                if task is not None and task in self._commit_write_states:
-                    # The host deduplicates spawn_commit by terminal ID and spawn key.
-                    self._commit_write_states[task] = True
                 if mutation is not None:
                     mutation.deadline.reschedule(
                         asyncio.get_running_loop().time()
