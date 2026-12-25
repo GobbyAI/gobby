@@ -6,7 +6,7 @@ use gobby_core::postgres_pool::{Pool, Transaction};
 use uuid::Uuid;
 
 use super::author::{Author, agent_type, resolve_author};
-use super::{AppendError, AdmissionPolicy};
+use super::{AdmissionPolicy, AppendError};
 use crate::write::WriteError;
 use crate::write::claim_transfer::{
     Authority, CheckoutProbe, ClaimHandOff, PreparedHandOff, TransferError, prepare_hand_off,
@@ -33,8 +33,9 @@ pub(super) async fn select(
     agent: String,
     policy: &dyn AdmissionPolicy,
 ) -> Result<Selection, AppendError> {
-    let rows = tx.query(
-        "SELECT s.id, r.id, s.machine_id
+    let rows = tx
+        .query(
+            "SELECT s.id, r.id, s.machine_id
          FROM sessions s
          JOIN sessions holder ON holder.id = $1 AND holder.status = 'active'
          JOIN LATERAL (
@@ -45,8 +46,9 @@ pub(super) async fn select(
          WHERE s.project_id = $3 AND s.status = 'active'
            AND s.machine_id = holder.machine_id AND s.id <> holder.id
          ORDER BY s.id",
-        &[&author.session, &task, &project],
-    ).await?;
+            &[&author.session, &task, &project],
+        )
+        .await?;
     let mut recipient = None;
     for row in rows {
         let session: Uuid = row.try_get(0)?;
@@ -54,11 +56,15 @@ pub(super) async fn select(
             continue;
         }
         if recipient.is_some() {
-            return Err(AppendError::Refused("multiple active recipients match the claim handoff".into()));
+            return Err(AppendError::Refused(
+                "multiple active recipients match the claim handoff".into(),
+            ));
         }
         let resolved = resolve_author(tx, project, &session.to_string(), policy).await?;
         if resolved.definition != agent {
-            return Err(AppendError::Refused("claim handoff recipient changed".into()));
+            return Err(AppendError::Refused(
+                "claim handoff recipient changed".into(),
+            ));
         }
         recipient = Some((resolved, row.try_get(1)?, row.try_get(2)?));
     }
@@ -105,11 +111,22 @@ impl Selection {
             AppendError::Refused("claim handoff requires a local checkout probe".into())
         })?;
         if local_machine != self.machine {
-            return Err(AppendError::Refused("claim handoff belongs to another machine".into()));
+            return Err(AppendError::Refused(
+                "claim handoff belongs to another machine".into(),
+            ));
         }
         let machine = local_machine.to_string();
-        let handoff = prepare_hand_off(pool, &self.authority(&machine), &self.hand_off(), Some(probe)).await?;
-        Ok(Prepared { selection: self, handoff })
+        let handoff = prepare_hand_off(
+            pool,
+            &self.authority(&machine),
+            &self.hand_off(),
+            Some(probe),
+        )
+        .await?;
+        Ok(Prepared {
+            selection: self,
+            handoff,
+        })
     }
 }
 
@@ -124,7 +141,9 @@ impl Prepared {
     }
 
     pub(super) async fn lock_recipient(&self, tx: &Transaction<'_>) -> Result<(), AppendError> {
-        self.handoff.lock_recipient(tx, &self.selection.hand_off()).await?;
+        self.handoff
+            .lock_recipient(tx, &self.selection.hand_off())
+            .await?;
         Ok(())
     }
 
@@ -132,17 +151,24 @@ impl Prepared {
     /// roles before the final admission. A later run starts after this decision.
     pub(super) async fn lock_inputs(&self, tx: &Transaction<'_>) -> Result<(), AppendError> {
         let ids = [&self.selection.holder, &self.selection.recipient];
-        let sessions = tx.query(
-            "SELECT id FROM sessions WHERE id IN ($1::text::uuid, $2::text::uuid)
+        let sessions = tx
+            .query(
+                "SELECT id FROM sessions WHERE id IN ($1::text::uuid, $2::text::uuid)
              ORDER BY id FOR SHARE NOWAIT",
-            &[ids[0], ids[1]],
-        ).await?;
+                &[ids[0], ids[1]],
+            )
+            .await?;
         for session in sessions {
             let id: Uuid = session.try_get(0)?;
-            crate::write::claims::session_role(tx, id).await
+            crate::write::claims::session_role(tx, id)
+                .await
                 .map_err(|error| AppendError::Refused(error.to_string()))?;
         }
-        tx.query_opt("SELECT id FROM agent_runs WHERE id = $1 FOR SHARE NOWAIT", &[&self.selection.run]).await?;
+        tx.query_opt(
+            "SELECT id FROM agent_runs WHERE id = $1 FOR SHARE NOWAIT",
+            &[&self.selection.run],
+        )
+        .await?;
         // Shadowing a global rule or definition can insert a row where none existed.
         tx.execute(
             "LOCK TABLE rule_definitions, agent_definitions, agent_step_workflows IN SHARE MODE NOWAIT",
@@ -153,7 +179,13 @@ impl Prepared {
 
     pub(super) async fn apply(&self, tx: &Transaction<'_>) -> Result<(), AppendError> {
         let machine = self.selection.machine.to_string();
-        self.handoff.apply(tx, &self.selection.authority(&machine), &self.selection.hand_off()).await?;
+        self.handoff
+            .apply(
+                tx,
+                &self.selection.authority(&machine),
+                &self.selection.hand_off(),
+            )
+            .await?;
         Ok(())
     }
 }
@@ -163,7 +195,9 @@ impl From<TransferError> for AppendError {
         match error {
             TransferError::Write(WriteError::Transaction(error)) => Self::Database(error),
             TransferError::Write(error) => Self::Refused(error.to_string()),
-            TransferError::Refused(reason) => Self::Refused(format!("claim handoff refused: {reason:?}")),
+            TransferError::Refused(reason) => {
+                Self::Refused(format!("claim handoff refused: {reason:?}"))
+            }
         }
     }
 }

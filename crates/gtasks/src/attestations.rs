@@ -130,9 +130,11 @@ impl std::fmt::Display for AppendError {
 impl std::error::Error for AppendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Prepare(_) | Self::MissingTask | Self::DifferentEvidence | Self::Refused(_) | Self::Policy(_) => {
-                None
-            }
+            Self::Prepare(_)
+            | Self::MissingTask
+            | Self::DifferentEvidence
+            | Self::Refused(_)
+            | Self::Policy(_) => None,
             Self::History(error) => Some(error),
             Self::Database(error) => Some(error),
         }
@@ -209,7 +211,16 @@ pub async fn record_attestation_with_probe(
     };
     let first = pool
         .transaction(None, async |tx| {
-            append_checked(tx, task, caller, submission.clone(), Utc::now(), policy, None).await
+            append_checked(
+                tx,
+                task,
+                caller,
+                submission.clone(),
+                Utc::now(),
+                policy,
+                None,
+            )
+            .await
         })
         .await;
     let (record, created) = match first {
@@ -217,8 +228,18 @@ pub async fn record_attestation_with_probe(
             let prepared = (*selection).prepare(pool, checkout).await?;
             pool.transaction(Some(&crate::write::claims::ClaimedTransition), async |tx| {
                 prepared.lock_recipient(tx).await?;
-                append_checked(tx, task, caller, submission, Utc::now(), policy, Some(&prepared)).await
-            }).await?
+                append_checked(
+                    tx,
+                    task,
+                    caller,
+                    submission,
+                    Utc::now(),
+                    policy,
+                    Some(&prepared),
+                )
+                .await
+            })
+            .await?
         }
         result => result?,
     };
@@ -291,7 +312,16 @@ async fn append_attestation(
     recorded_at: DateTime<Utc>,
     policy: &dyn AdmissionPolicy,
 ) -> Result<(Value, bool), AppendError> {
-    append_checked(tx, task_id, session_id, submission, recorded_at, policy, None).await
+    append_checked(
+        tx,
+        task_id,
+        session_id,
+        submission,
+        recorded_at,
+        policy,
+        None,
+    )
+    .await
 }
 
 async fn append_checked(
@@ -374,7 +404,11 @@ async fn append_checked(
         (Some(selection), None) => return Err(AppendError::Prepare(Box::new(selection))),
         (Some(selection), Some(prepared)) if prepared.matches(&selection) => {}
         (None, None) => {}
-        _ => return Err(AppendError::Refused("claim handoff changed during checkout inspection".into())),
+        _ => {
+            return Err(AppendError::Refused(
+                "claim handoff changed during checkout inspection".into(),
+            ));
+        }
     }
     let sequence = history
         .last()

@@ -81,7 +81,9 @@ impl AdmissionPolicy for DefinitionAdmission {
         evidence: &Evidence<'_>,
     ) -> Result<Option<String>, PolicyError> {
         let Some(body) = validated(definition) else {
-            return Err(PolicyError("invalid installed author definition".to_owned()));
+            return Err(PolicyError(
+                "invalid installed author definition".to_owned(),
+            ));
         };
         let mut recipient = None;
         for row in selected_rules(&body, rules, &["task_attestation"]) {
@@ -95,12 +97,16 @@ impl AdmissionPolicy for DefinitionAdmission {
             }
             let applies = TaskScope::new(task)
                 .and_then(|mut scope| scope.evaluate(rule.when.as_deref()))
-                .ok_or_else(|| PolicyError(format!("{}: invalid claim handoff condition", row["name"])))?;
+                .ok_or_else(|| {
+                    PolicyError(format!("{}: invalid claim handoff condition", row["name"]))
+                })?;
             if !applies {
                 continue;
             }
             if recipient.replace(handoff.recipient_agent).is_some() {
-                return Err(PolicyError("multiple claim handoff rules match the attestation".into()));
+                return Err(PolicyError(
+                    "multiple claim handoff rules match the attestation".into(),
+                ));
             }
         }
         Ok(recipient)

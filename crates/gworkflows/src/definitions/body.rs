@@ -310,7 +310,10 @@ impl RuleDefinitionBody {
         };
         if event == RuleTriggerEvent::TaskAttestation {
             if claim_handoff.is_none() {
-                return Err(BodyValidationError::new("claim_handoff", ErrorKind::Missing));
+                return Err(BodyValidationError::new(
+                    "claim_handoff",
+                    ErrorKind::Missing,
+                ));
             }
             if match_.is_some() || tools.is_some() || agent_scope.is_some() || audience.is_some() {
                 return Err(invalid(
@@ -318,7 +321,9 @@ impl RuleDefinitionBody {
                 ));
             }
         } else if claim_handoff.is_some() {
-            return Err(invalid("claim_handoff is restricted to task_attestation rules"));
+            return Err(invalid(
+                "claim_handoff is restricted to task_attestation rules",
+            ));
         }
         if attestation_shape.is_some() && !event.is_closure() {
             return Err(invalid(

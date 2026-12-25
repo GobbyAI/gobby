@@ -137,7 +137,10 @@ pub(super) async fn resolve_author(
 
 /// The session's `_agent_type`: its stored variables over its project's defaults, when that is
 /// a nonempty string.
-pub(super) async fn agent_type(tx: &Transaction<'_>, session: Uuid) -> Result<Option<String>, AppendError> {
+pub(super) async fn agent_type(
+    tx: &Transaction<'_>,
+    session: Uuid,
+) -> Result<Option<String>, AppendError> {
     let stored = tx
         .query_opt(
             "SELECT variables::text FROM session_variables WHERE session_id = $1",

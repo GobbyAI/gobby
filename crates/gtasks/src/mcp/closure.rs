@@ -7,8 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::admission::AdmissionPolicy;
-use crate::attestations::{AttestationRefusal, record_attestation_with_probe};
-use crate::write::claim_transfer::CheckoutProbe;
+use crate::attestations::{AttestationRefusal, record_attestation, record_attestation_with_probe};
 use crate::close::envelope::{
     CloseEnvelope, ForeignClosePaths, archive_closed_plans, finalize,
     prepare_close_envelope_with_ownership,
@@ -16,6 +15,7 @@ use crate::close::envelope::{
 use crate::close::repair::{RepairRefusal, RepairRequest, repair_closed_candidate};
 use crate::close::{CloseRefusal, validate_reason};
 use crate::closure::ClosureEvaluator;
+use crate::write::claim_transfer::CheckoutProbe;
 
 use super::{
     Arguments, TASKS_DESCRIPTION, TASKS_SERVER, evidence, pool_failure, raised, recorded, scope,
@@ -370,7 +370,13 @@ fn attestations(
             ATTESTATION_DESCRIPTION,
             ATTESTATION_BRIEF,
             move |pool, context, arguments| {
-                attest(pool, Arc::clone(&policy), context, arguments, checkout.clone())
+                attest(
+                    pool,
+                    Arc::clone(&policy),
+                    context,
+                    arguments,
+                    checkout.clone(),
+                )
             },
         )
         .input_schema_title("AttestationSubmission"),
@@ -396,8 +402,21 @@ async fn attest(
     let Some((caller, _)) = verified_session(&context) else {
         return Ok(json!({"error": "task evidence requires an authenticated project session"}));
     };
-    let witness = checkout.as_ref().map(|(machine, probe)| (*machine, probe.as_ref()));
-    match record_attestation_with_probe(&pool, policy.as_ref(), caller, &task_id, submission, witness).await {
+    let recorded = match checkout.as_ref() {
+        Some((machine, probe)) => {
+            record_attestation_with_probe(
+                &pool,
+                policy.as_ref(),
+                caller,
+                &task_id,
+                submission,
+                Some((*machine, probe.as_ref())),
+            )
+            .await
+        }
+        None => record_attestation(&pool, policy.as_ref(), caller, &task_id, submission).await,
+    };
+    match recorded {
         Ok(result) => Ok(result),
         Err(AttestationRefusal::Refused(message)) => Ok(json!({"error": message})),
         Err(AttestationRefusal::Database) => Err(storage_failure()),
