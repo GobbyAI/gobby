@@ -12,10 +12,11 @@ use gobby_core::family::websocket::{
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 
+use crate::turn_hooks::ContextQueue;
 use crate::ws_config::{ConfigHost, ConfigTarget, LiveConfig, PendingChatConfig, config_claim};
 use crate::ws_decisions::{DecisionHost, decision_claim};
 use crate::ws_observe::{ObserveRuntime, observe_claim};
-use crate::ws_turn::{ActiveTurn, TurnHost, turn_claim};
+use crate::ws_turn::{ActiveTurn, TurnHost, TurnIdentity, turn_claim};
 
 const HEARTBEAT: &str = "heartbeat";
 const CLAIMS: &[WsClaim] = &[
@@ -58,6 +59,8 @@ pub(crate) struct ChatState {
     pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,
     pub(crate) unsettled_modes: HashSet<String>,
     pub(crate) active_turns: HashMap<String, ActiveTurn>,
+    /// The tool context a live conversation owes its next prompt, for one whole identity.
+    pub(crate) tool_contexts: HashMap<String, (TurnIdentity, ContextQueue)>,
 }
 
 pub(crate) struct ChatBinding {
@@ -68,7 +71,7 @@ pub(crate) struct ChatBinding {
 /// Single owner of live conversations and per-connection chat bindings.
 #[derive(Default)]
 pub struct ChatRuntime {
-    state: Mutex<ChatState>,
+    state: Arc<Mutex<ChatState>>,
     pub(crate) config_host: Option<Arc<dyn ConfigHost>>,
     pub(crate) decision_host: Option<Arc<dyn DecisionHost>>,
     pub(crate) reconnect_host: Option<Arc<dyn crate::ws_reconnect::ReconnectHost>>,
@@ -82,6 +85,11 @@ pub struct ChatRuntime {
 impl ChatRuntime {
     pub(crate) fn state(&self) -> MutexGuard<'_, ChatState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state itself, for a turn that reads the live mode while it runs.
+    pub(crate) fn shared_state(&self) -> Arc<Mutex<ChatState>> {
+        Arc::clone(&self.state)
     }
 
     /// Store a newly opened conversation without replacing an existing binding.
