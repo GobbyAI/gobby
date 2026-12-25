@@ -17,7 +17,7 @@ use super::ports::StoredChat;
 use super::*;
 use crate::caller_turn::CallerTurn;
 use crate::turn_hooks::{ToolCall, ToolGate, ToolRefusal};
-use crate::ws_config::LiveConfig;
+use crate::ws_config::{ChatMode, LiveConfig};
 use crate::ws_decisions::{ChatDecision, PlanDecision, ToolDecision};
 use crate::ws_heartbeat::ChatRuntime;
 use crate::ws_reconnect::ReconnectPlan;
@@ -97,6 +97,11 @@ struct Fake {
     hold_stop: AtomicBool,
     hold_interrupt: AtomicBool,
     hold_persist: AtomicBool,
+    hold_start: AtomicBool,
+    starting: Notify,
+    resume_start: Notify,
+    plan_mode: AtomicBool,
+    prompts: Mutex<Vec<String>>,
     started: Notify,
     finish: Notify,
     interrupted: Notify,
@@ -108,6 +113,14 @@ struct Fake {
 }
 
 impl Fake {
+    fn mode(&self) -> ChatMode {
+        if self.plan_mode.load(Ordering::SeqCst) {
+            ChatMode::Plan
+        } else {
+            ChatMode::Bypass
+        }
+    }
+
     fn record(&self, call: &str) {
         self.calls.lock().unwrap().push(call.into());
     }
@@ -139,6 +152,7 @@ impl HostPorts for Fake {
                 target,
                 config: LiveConfig {
                     provider: Some("claude".into()),
+                    mode: self.mode(),
                     ..LiveConfig::default()
                 },
                 model: Some("old".into()),
@@ -213,9 +227,14 @@ impl ProviderHost for Provider {
     fn start<'a>(&'a self, _: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
             self.1.record(&format!("start {}", self.0));
+            if self.1.hold_start.load(Ordering::SeqCst) {
+                self.1.starting.notify_one();
+                self.1.resume_start.notified().await;
+            }
             Ok(TurnSession {
                 config: LiveConfig {
                     provider: Some(self.0.into()),
+                    mode: self.1.mode(),
                     ..LiveConfig::default()
                 },
                 message_id: "message".into(),
@@ -237,10 +256,24 @@ impl ProviderHost for Provider {
         Box::pin(async move {
             self.1.record(&format!("stream {}", request.request_id));
             assert!(callbacks.hooks(&request.request_id).is_ok());
+            let plan_mode = self.1.plan_mode.load(Ordering::SeqCst);
+            if plan_mode {
+                self.1
+                    .prompts
+                    .lock()
+                    .unwrap()
+                    .push(request.injected_context.clone().unwrap_or_default());
+            }
             self.1.started.notify_one();
             self.1.finish.notified().await;
             if self.1.stream_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
+            }
+            if plan_mode {
+                callbacks
+                    .prompt_delivered(&request.request_id)
+                    .await
+                    .map_err(|_| "delivery failed".to_owned())?;
             }
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk".into(),
@@ -397,6 +430,45 @@ async fn routes_by_name_without_fallback() {
             ["read".to_owned(), format!("start {name}")]
         );
     }
+}
+
+#[tokio::test]
+async fn concurrent_prepares_cannot_start_competing_providers_for_one_identity() {
+    let rig = Rig::new();
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    let first = request("claude");
+    let second = request("codex");
+    let mut starting = rig.hosts.prepare(&first);
+    tokio::select! {
+        _ = &mut starting => panic!("first provider returned before release"),
+        result = tokio::time::timeout(WAIT, rig.fake.starting.notified()) => result.unwrap(),
+    }
+    let mut competing = rig.hosts.prepare(&second);
+    let mut refused = false;
+    for _ in 0..20 {
+        tokio::select! {
+            biased;
+            result = &mut competing => {
+                assert!(result.is_err());
+                refused = true;
+                break;
+            }
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    assert!(!rig.fake.calls().iter().any(|call| call == "start codex"));
+    rig.fake.hold_start.store(false, Ordering::SeqCst);
+    rig.fake.resume_start.notify_one();
+    assert!(tokio::time::timeout(WAIT, starting).await.unwrap().is_ok());
+    if !refused {
+        assert!(
+            tokio::time::timeout(WAIT, competing)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+    assert!(!rig.fake.calls().iter().any(|call| call == "start codex"));
 }
 
 #[tokio::test]
