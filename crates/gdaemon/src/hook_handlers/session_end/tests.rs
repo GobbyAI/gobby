@@ -14,6 +14,7 @@ const PANE: Uuid = Uuid::from_u128(12);
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Call {
     Effect(String),
+    WriteStatus(SessionEndStatus, bool),
     AttestedTurns,
     WorkflowCleanupAvailable,
     LiveTerminal,
@@ -34,6 +35,8 @@ struct RecordingPorts {
     bound: Option<SessionEndBinding>,
     terminal: Option<SessionEndTerminal>,
     workflow_cleanup: bool,
+    /// What the status write finds; `None` answers `Unchanged`.
+    written: Option<SessionEndWrite>,
     fail: Option<Call>,
     calls: Mutex<Vec<Call>>,
 }
@@ -79,6 +82,17 @@ impl SessionEndPorts for RecordingPorts {
 
     fn apply<'a>(&'a self, effect: SessionEndStep<'a>) -> BoxFut<'a, Result<(), HandlerError>> {
         Box::pin(async move { self.record(step(effect)) })
+    }
+
+    fn write_status(
+        &self,
+        status: SessionEndStatus,
+        spawned_clear: bool,
+    ) -> BoxFut<'_, Result<SessionEndWrite, HandlerError>> {
+        Box::pin(async move {
+            self.record(Call::WriteStatus(status, spawned_clear))?;
+            Ok(self.written.unwrap_or(SessionEndWrite::Unchanged))
+        })
     }
 
     fn attested_turns(&self) -> BoxFut<'_, Result<u32, HandlerError>> {
@@ -136,13 +150,13 @@ async fn check_allow(label: &str, mut hook: HookEvent, ports: &RecordingPorts, c
 fn ordinary_terminal() -> Vec<Call> {
     vec![
         step(MarkRecentlyHandled),
+        Call::WriteStatus(Expired, false),
         step(EnqueueAutoLink { cwd: None }),
         step(UnbindEpicWorkspace),
         Call::WorkflowCleanupAvailable,
         step(DeleteStepInstances),
         step(UnregisterProcessor),
         step(ReleasePlanningLocks),
-        step(WriteStatus(Expired)),
         Call::LiveTerminal,
     ]
 }
@@ -150,10 +164,10 @@ fn ordinary_terminal() -> Vec<Call> {
 fn ordinary_nonterminal(status: SessionEndStatus) -> Vec<Call> {
     vec![
         step(MarkRecentlyHandled),
+        Call::WriteStatus(status, false),
         step(EnqueueAutoLink { cwd: None }),
         step(UnregisterProcessor),
         step(ReleasePlanningLocks),
-        step(WriteStatus(status)),
     ]
 }
 
@@ -236,12 +250,12 @@ async fn session_end_spawned_clear_cancels_without_successor_or_duplicate_termin
     let calls = [
         step(MarkRecentlyHandled),
         step(CancelSpawnedClear),
+        Call::WriteStatus(Expired, true),
         step(EnqueueAutoLink { cwd: None }),
         Call::WorkflowCleanupAvailable,
         step(DeleteStepInstances),
         step(UnregisterProcessor),
         step(ReleasePlanningLocks),
-        step(WriteStatus(Expired)),
     ];
     assert_allow!("spawned clear", delivery(json!("clear")), &ports, &calls).await;
 }
@@ -292,9 +306,9 @@ async fn session_end_managed_completion_reads_attested_turns_only_for_remote_run
         let complete = step(CompleteAdmittedRun {
             attested_turns: turns,
         });
-        calls.insert(2, complete);
+        calls.insert(3, complete);
         if !hub_local {
-            calls.insert(2, Call::AttestedTurns);
+            calls.insert(3, Call::AttestedTurns);
         }
         assert_allow!(label, delivery(json!("other")), &ports, &calls).await;
     }
@@ -304,13 +318,12 @@ async fn session_end_managed_completion_reads_attested_turns_only_for_remote_run
 async fn session_end_preserves_awaiting_predecessors_and_skips_nonterminal_managed_cleanup() {
     let mut ports = RecordingPorts::owned();
     ports.seat().previous_status = Some("awaiting_handoff".into());
-    let mut calls = ordinary_terminal();
-    calls.retain(|call| *call != step(WriteStatus(Expired)));
+    ports.written = Some(SessionEndWrite::AwaitingHandoff);
     assert_allow!(
         "awaiting successor",
         delivery(json!("resume")),
         &ports,
-        &calls,
+        &ordinary_terminal(),
     )
     .await;
 
@@ -395,6 +408,7 @@ async fn session_end_orders_all_graceful_exit_effects_and_preserves_the_response
     let calls = [
         step(MarkRecentlyHandled),
         step(SettleGracefulOwner),
+        Call::WriteStatus(Expired, false),
         step(EnqueueAutoLink {
             cwd: Some("/recorded/checkout"),
         }),
@@ -407,7 +421,6 @@ async fn session_end_orders_all_graceful_exit_effects_and_preserves_the_response
         step(DeleteStepInstances),
         step(UnregisterProcessor),
         step(ReleasePlanningLocks),
-        step(WriteStatus(Expired)),
         Call::LiveTerminal,
         step(MarkTerminalExited { terminal_id: PANE }),
     ];
@@ -415,11 +428,49 @@ async fn session_end_orders_all_graceful_exit_effects_and_preserves_the_response
 }
 
 #[tokio::test]
+async fn session_end_lets_the_status_write_decide_the_later_effects() {
+    let run = step(CompleteAdmittedRun {
+        attested_turns: None,
+    });
+    let mut whole = ordinary_terminal();
+    whole.insert(3, run);
+    let link = step(EnqueueAutoLink { cwd: None });
+    let unlinked: Vec<Call> = (whole.iter().filter(|call| **call != link).cloned()).collect();
+    let mut summarized = whole.clone();
+    summarized.push(step(DispatchSummary));
+    let outside = vec![
+        step(MarkRecentlyHandled),
+        Call::WriteStatus(Expired, false),
+        step(UnregisterProcessor),
+    ];
+    for (written, calls) in [
+        (SessionEndWrite::Applied { expired: true }, summarized),
+        (SessionEndWrite::Applied { expired: false }, whole.clone()),
+        (SessionEndWrite::Unchanged, whole.clone()),
+        (SessionEndWrite::AwaitingHandoff, whole),
+        (SessionEndWrite::AlreadyTerminal, unlinked.clone()),
+        (SessionEndWrite::NotFoundInScope, outside),
+    ] {
+        let mut ports = RecordingPorts::owned();
+        ports.seat().has_admitted_run = true;
+        ports.written = Some(written);
+        let label = format!("{written:?}");
+        assert_allow!(&label, delivery(json!("other")), &ports, &calls).await;
+    }
+
+    let mut ports = RecordingPorts::owned();
+    ports.seat().has_admitted_run = true;
+    ports.written = Some(SessionEndWrite::Applied { expired: true });
+    ports.fail = Some(Call::WriteStatus(Expired, false));
+    assert_allow!("failed write", delivery(json!("other")), &ports, &unlinked).await;
+}
+
+#[tokio::test]
 async fn session_end_continues_after_best_effort_errors_and_stops_after_clear_errors() {
     let mut expected = ordinary_terminal();
     expected.insert(1, step(SettleGracefulOwner));
     expected.insert(
-        3,
+        4,
         step(CompleteAdmittedRun {
             attested_turns: None,
         }),
@@ -444,16 +495,18 @@ async fn session_end_continues_after_best_effort_errors_and_stops_after_clear_er
             stopped.push(step(UnregisterProcessor));
             assert_eq!(ports.trace(), stopped);
         } else {
-            let calls = if *effect == Call::LiveTerminal {
-                &expected[..expected.len() - 1]
-            } else {
-                &expected
-            };
+            let mut calls = expected.clone();
+            if *effect == Call::LiveTerminal {
+                calls.pop();
+            } else if *effect == Call::WriteStatus(Expired, false) {
+                // Nobody won the end, so nothing links its commits.
+                calls.remove(index + 1);
+            }
             assert_allow!(
                 &format!("best-effort failure {effect:?}"),
                 delivery(json!("exit")),
                 &ports,
-                calls,
+                &calls,
             )
             .await;
         }
@@ -534,7 +587,7 @@ async fn session_end_replays_the_recorded_admitted_bodies() {
                 cwd: payload["cwd"].as_str(),
             });
             let mut calls = ordinary_terminal();
-            calls[1] = auto_link.clone();
+            calls[2] = auto_link.clone();
             calls.insert(1, step(SettleGracefulOwner));
             replayed.push(label.to_owned());
             ports.fail = match failure_site {
@@ -590,11 +643,11 @@ async fn session_end_replays_the_recorded_admitted_bodies() {
     let mut ports = RecordingPorts::owned();
     ports.seat().has_admitted_run = true;
     let mut calls = ordinary_terminal();
-    calls[1] = step(EnqueueAutoLink {
+    calls[2] = step(EnqueueAutoLink {
         cwd: payload["cwd"].as_str(),
     });
     calls.insert(
-        2,
+        3,
         step(CompleteAdmittedRun {
             attested_turns: None,
         }),

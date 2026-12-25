@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
+    codex_thread_seat::is_running,
     hook_clear_seat::{ClearSeatOutcome, ClearSeatRequest, ClearSeatWitness, HubClearSeat},
     hook_handlers::session_start::{
         admission::{
@@ -38,6 +39,8 @@ pub struct NativeStartAuthority<'a> {
     project: Uuid,
     verified_session: Option<VerifiedSession>,
     cli: Option<LocalCliProof>,
+    /// The process the start records: the CLI, or the proven TUI of a shared host's thread.
+    seat: Option<Seat>,
     clear: Option<(String, ClearSeatOutcome)>,
     pub owner_context: &'a Map<String, Value>,
 }
@@ -45,6 +48,8 @@ pub struct NativeStartAuthority<'a> {
 pub struct LocalStartCaller<'a> {
     pub peer: &'a VerifiedSocketPeer,
     pub claim: Option<ProvenCli>,
+    /// The Codex TUI the claim proved for a thread on a shared host, which has no CLI of its own.
+    pub seat: Option<Seat>,
     pub source: SessionSource,
     pub external_id: &'a str,
     /// A resume-mode start, which may also prove a row whose CLI ended.
@@ -66,25 +71,38 @@ impl<'a> NativeStartAuthority<'a> {
             project,
             verified_session: None,
             cli: None,
+            seat: None,
             clear: None,
             owner_context,
         }
     }
 
-    /// Only the fresh verified local CLI route can supply terminal process authority.
+    /// Only the fresh verified local CLI route can supply terminal process authority. A proven
+    /// TUI of a shared host's thread supplies its process identity alone, and no pane.
     pub async fn prove_local_cli(
         mut self,
         pool: &Pool,
         caller: LocalStartCaller<'_>,
         clear: Option<ClearStartLookup<'_>>,
     ) -> Result<Self, HandlerError> {
-        let Some(cli) = LocalCliProof::from_verified_peer(caller.peer).await else {
+        let external_id = caller.external_id.trim();
+        self.cli = LocalCliProof::from_verified_peer(caller.peer).await;
+        let (seat, witness) = if let Some(cli) = &self.cli {
+            let seat = Seat {
+                pid: cli.pid,
+                create_time: cli.birth.created_at,
+            };
+            (seat, ClearSeatWitness::Caller(seat))
+        } else if let Some(seat) = caller.seat.filter(|seat| is_running(*seat)) {
+            (seat, ClearSeatWitness::SharedHost(seat))
+        } else {
             return Ok(self);
         };
-        let external_id = caller.external_id.trim();
+        self.seat = Some(seat);
         if let Some(claim) = caller.claim.filter(|claim| {
-            claim.cli_pid() == cli.pid
-                && create_time_matches(cli.birth.created_at, claim.create_time())
+            self.cli.is_some()
+                && claim.cli_pid() == seat.pid
+                && create_time_matches(seat.create_time, claim.create_time())
         }) {
             let verified = if caller.resume {
                 VerifiedSession::from_cli_resume(
@@ -122,10 +140,7 @@ impl<'a> NativeStartAuthority<'a> {
                         thread_id: external_id,
                         rollout_path: Some(clear.rollout_path),
                         cwd: Some(clear.cwd),
-                        witness: Some(ClearSeatWitness::Caller(Seat {
-                            pid: cli.pid,
-                            create_time: cli.birth.created_at,
-                        })),
+                        witness: Some(witness),
                         reported_predecessor: None,
                     },
                     clear.marks,
@@ -135,7 +150,6 @@ impl<'a> NativeStartAuthority<'a> {
                 .map_err(|_| authority_unavailable())?;
             self.clear = Some((external_id.to_owned(), outcome));
         }
-        self.cli = Some(cli);
         Ok(self)
     }
 
@@ -186,9 +200,9 @@ impl StartAuthority for NativeStartAuthority<'_> {
         Box::pin(async move {
             let mut context = self.owner_context.clone();
             context.remove("gobby_session_id");
-            if let Some(proof) = &self.cli {
-                context.insert("parent_pid".into(), json!(proof.pid));
-                context.insert("parent_create_time".into(), json!(proof.birth.created_at));
+            if let Some(seat) = self.seat {
+                context.insert("parent_pid".into(), json!(seat.pid));
+                context.insert("parent_create_time".into(), json!(seat.create_time));
             } else {
                 context.remove("parent_pid");
                 context.remove("parent_create_time");

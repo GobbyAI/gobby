@@ -410,6 +410,9 @@ impl HookExecution {
             .door()
             .ok_or_else(|| unavailable("no hook lanes are bound"))?;
         let skipped_begin = OnceLock::new();
+        let completion = self
+            .context
+            .extension::<std::sync::Arc<dyn gobby_agents::runs::completion::CompletionDelivery>>();
         let dispatched = door
             .lanes
             .dispatch(
@@ -429,6 +432,7 @@ impl HookExecution {
                     matches_no_row: binding.matches_no_row,
                     scope: binding.scope,
                     deadline: binding.deadline,
+                    completion: completion.as_deref().map(AsRef::as_ref),
                 },
                 event,
                 admission,
