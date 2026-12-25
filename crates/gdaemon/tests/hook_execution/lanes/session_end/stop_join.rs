@@ -579,8 +579,9 @@ fn an_end_that_never_finishes_leaves_the_stop_inside_its_bound() -> Result<()> {
     })
 }
 
-/// Row d: the stop waits while the end is held, and no longer once it has left.
-fn assert_leaving_end_releases_the_stop(panics: bool) -> Result<()> {
+/// Row d: the stop waits while the end is held, and no longer once it has left. Returns whether
+/// the services then stopped.
+fn stops_once_the_end_leaves(panics: bool) -> Result<bool> {
     let hub = managed_hub()?;
     runtime()?.block_on(async {
         let mut daemon = Daemon::start(&hub, HeldEnd::new(&hub, true, panics)?, false).await?;
@@ -596,17 +597,18 @@ fn assert_leaving_end_releases_the_stop(panics: bool) -> Result<()> {
         assert!(left.is_err(), "the end left without an answer");
         // Far inside the bound, which has some thirty seconds left.
         daemon.ended(PROMPT).await?;
-        assert!(daemon.at_stop().is_some(), "the services stopped");
-        Ok(())
+        Ok(daemon.at_stop().is_some())
     })
 }
 
 #[test]
 fn a_panicking_end_releases_the_stop() -> Result<()> {
-    assert_leaving_end_releases_the_stop(true)
+    assert!(stops_once_the_end_leaves(true)?, "the services stopped");
+    Ok(())
 }
 
 #[test]
 fn a_cancelled_end_releases_the_stop() -> Result<()> {
-    assert_leaving_end_releases_the_stop(false)
+    assert!(stops_once_the_end_leaves(false)?, "the services stopped");
+    Ok(())
 }
