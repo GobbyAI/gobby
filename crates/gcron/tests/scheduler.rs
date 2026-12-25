@@ -562,6 +562,93 @@ async fn one_parent_that_cannot_close_does_not_hold_back_the_others() -> Result<
 }
 
 #[tokio::test]
+async fn a_parent_no_longer_finished_after_the_read_is_left_alone() -> Result<()> {
+    let Some(fixture) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let [local, _] = machines(&fixture.client).await?;
+    let owner = Uuid::new_v4();
+    let now = fixed_now();
+    let mut db = fixture.connect().await?;
+    let mut scheduler = Scheduler::new(local, owner);
+    scheduler.reconcile(&mut db, now).await?;
+
+    // What happens to the other parent in the commit that closes the first.
+    let on_run = |set: &str| {
+        format!(
+            "UPDATE cron_runs r SET {set} FROM sessions s JOIN agent_runs a
+                 ON a.parent_session_id = s.id
+             WHERE s.status = 'active'
+               AND s.external_id = 'cron-' || r.cron_job_id || '-' || r.id || '-parent'"
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, change, kept) in [
+        ("runs again", on_run("status = 'running'"), "active"),
+        ("has a live child", on_run("agent_run_id = a.id"), "active"),
+        (
+            "holds a spawn identity",
+            on_run("status = 'failed', error = 'cron_spawn_identity_held:synthetic'"),
+            "active",
+        ),
+        (
+            "expired",
+            "UPDATE sessions SET status = 'expired' WHERE source = 'cron' AND status = 'active'"
+                .to_owned(),
+            "expired",
+        ),
+    ] {
+        db.batch_execute(
+            "DROP TRIGGER IF EXISTS on_close ON sessions;
+             DELETE FROM cron_runs; DELETE FROM agent_runs;
+             DELETE FROM sessions WHERE source = 'cron'",
+        )
+        .await?;
+        for side in ["one", "two"] {
+            let job = job(&fixture, &format!("{name} {side}")).await?;
+            let run = active(&db, job, local, owner).await?;
+            let session = parent(&fixture, job, run, local, "parent").await?;
+            db.execute(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status, prompt)
+                 VALUES ($1, $2, $3, 'codex', 'running', 'fixture')",
+                &[&Uuid::new_v4(), &local, &session],
+            )
+            .await?;
+        }
+        db.batch_execute(&format!(
+            "UPDATE cron_runs SET status = 'completed';
+             UPDATE cron_jobs SET enabled = FALSE, next_run_at = NULL;
+             CREATE OR REPLACE FUNCTION on_close() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN {change}; RETURN NULL; END $$;
+             CREATE TRIGGER on_close AFTER UPDATE OF status ON sessions
+             FOR EACH ROW WHEN (NEW.status = 'deleted') EXECUTE FUNCTION on_close();"
+        ))
+        .await?;
+        let tick = scheduler
+            .tick(&mut db, &SchedulerConfig::default(), now)
+            .await;
+        let mut states: Vec<String> = db
+            .query("SELECT status FROM sessions WHERE source = 'cron'", &[])
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        states.sort();
+        let mut expected = ["deleted", kept];
+        expected.sort_unstable();
+        if states != expected || tick.is_err() {
+            wrong.push((name, states, tick.err()));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "closed though no longer finished: {wrong:#?}"
+    );
+    scheduler.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn tick_holds_agent_identity_after_owned_dispatch_reply_loss() -> Result<()> {
     let Some(fixture) = TestDb::open().await? else {
         return Ok(());

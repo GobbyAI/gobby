@@ -521,14 +521,128 @@ fn expiring_steps() -> [(ExpiryStep, Value); 3] {
     ]
 }
 
-/// Replaces every session with three that are due under `row`.
-async fn seed_due(client: &Client, row: &Value, names: [&str; 3]) {
+/// Replaces every session with one per name, each due under `row`.
+async fn seed_due<const N: usize>(client: &Client, row: &Value, names: [&str; N]) {
     client.execute("DELETE FROM sessions", &[]).await.unwrap();
     for name in names {
         let mut row = row.clone();
         row["name"] = json!(name);
         seed_session(client, &row, None).await;
     }
+}
+
+/// Runs `change` in the commit of each expiry, so before the sweep turns to another session.
+async fn on_expiry(client: &Client, change: &str) {
+    client
+        .batch_execute(&format!(
+            "CREATE OR REPLACE FUNCTION on_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN {change}; RETURN NULL; END $$;
+             DROP TRIGGER IF EXISTS on_expiry ON sessions;
+             CREATE TRIGGER on_expiry AFTER UPDATE OF status ON sessions
+             FOR EACH ROW WHEN (NEW.status = 'expired') EXECUTE FUNCTION on_expiry();"
+        ))
+        .await
+        .unwrap();
+}
+
+async fn expired(client: &Client) -> usize {
+    let found = statuses(client).await;
+    found.values().filter(|status| *status == "expired").count()
+}
+
+#[tokio::test]
+async fn a_lease_lost_between_two_sessions_ends_the_sweep_and_fails_the_step() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let home = tempfile::tempdir().unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+
+    let mut wrong = Vec::new();
+    for lost in ["fencing_epoch = 3", "deployment_token = 'revoked'"] {
+        on_expiry(&client, &format!("UPDATE deployment_runtime SET {lost}")).await;
+        for (step, row) in expiring_steps() {
+            client
+                .batch_execute(&format!(
+                    "UPDATE deployment_runtime
+                     SET fencing_epoch = {EPOCH}, deployment_token = '{DEPLOYMENT}'"
+                ))
+                .await
+                .unwrap();
+            seed_due(&client, &row, ["one", "two", "three"]).await;
+            let sent = Sent::default();
+            let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+            let outcome = run(&pick(&steps, step)).await;
+            let found = (expired(&client).await, sent.lock().unwrap().len());
+            if found != (1, 1) || outcome.ok {
+                wrong.push((step.name(), lost, found, outcome.ok));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "after the lease was lost: {wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_session_no_longer_due_after_the_selection_is_left_alone() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("machine_id"), MACHINE.to_string()).unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+    let pid = std::process::id();
+    let started = process_birth_identity(pid)
+        .expect("this process's birth")
+        .created_at;
+    let running = json!({"parent_pid": pid, "parent_create_time": started});
+    let running = format!("terminal_context = '{running}'");
+    let changes: [&[&str]; 3] = [
+        &[
+            "status = 'active'",
+            "source = 'system'",
+            "updated_at = now()",
+            // A terminal that is not released.
+            r#"terminal_context = '{"gobby_terminal_id": "synthetic-not-an-id"}'"#,
+        ],
+        &[
+            "status = 'deleted'",
+            "source = 'system'",
+            "last_activity = now()",
+            &running,
+        ],
+        &[
+            "status = 'deleted'",
+            "source = 'system'",
+            "last_activity = now()",
+            "message_count = 1",
+        ],
+    ];
+
+    let mut wrong = Vec::new();
+    for ((step, row), changes) in expiring_steps().into_iter().zip(changes) {
+        for change in changes {
+            // Whichever session goes first changes the other one.
+            seed_due(&client, &row, ["one", "two"]).await;
+            on_expiry(
+                &client,
+                &format!("UPDATE sessions SET {change} WHERE status <> 'expired'"),
+            )
+            .await;
+            sent.lock().unwrap().clear();
+            let outcome = run(&pick(&steps, step)).await;
+            let found = (expired(&client).await, sent.lock().unwrap().len());
+            if found != (1, 1) || !outcome.ok {
+                wrong.push((step.name(), *change, found, outcome.error));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "expired though no longer due: {wrong:#?}");
 }
 
 #[tokio::test]
@@ -612,11 +726,7 @@ async fn a_stopped_sweep_finishes_its_session_and_starts_no_other() {
             .await
             .expect("the stopped sweep ends")
             .unwrap();
-        let expired = statuses(&client)
-            .await
-            .into_values()
-            .filter(|status| status == "expired")
-            .count();
+        let expired = expired(&client).await;
         if expired != 1 {
             wrong.push((step.name(), expired));
         }
