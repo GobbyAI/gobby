@@ -20,7 +20,7 @@ use gobby_test_support::full_daemon::{FullDaemon, SeedContext};
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
-use super::super::common::barrier_fault::restore_fence;
+use super::super::common::barrier_fault::{FenceLatch, restore_fence};
 use super::auth::{Credentials, DrainLatch, credentials, live_agent, native_hooks};
 use super::serving::{
     a_worker_unbound, assert_stopped_on_the_signal_path, degraded, printed_incomplete,
@@ -213,7 +213,7 @@ fn hook_post(
 /// Native counterpart of `serving::a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_
 /// stop_takes_the_signal_path`: the plain stop is refused while unbound, a generation bound after
 /// the arming parks in its Native drain bound and Pending, and the forced stop takes the signal
-/// path with that Native pass still waiting on the row.
+/// path with that generation's barrier still waiting on a latched row.
 #[test]
 fn native_a_parked_drain_keeps_a_sealed_barrier_pending_and_a_forced_stop_takes_the_signal_path() {
     let Some(_url) = test_hub() else { return };
@@ -237,10 +237,12 @@ fn native_a_parked_drain_keeps_a_sealed_barrier_pending_and_a_forced_stop_takes_
         gated(&write),
         "the refused stop left the daemon gated: {write:?}"
     );
+    // Once the drain's budget runs out, the classification waits on the run's row, so the parked
+    // generation stays Pending however long the CLI calls below take.
+    let fence = FenceLatch::hold(&database_url(&home), &unresolved_run(&home))
+        .expect("hold the unresolved run's row");
     let mut latch = DrainLatch::after_start(&daemon);
     let parked = latch.parked(&daemon);
-    // One read at the observed wait, inside the Native barrier budget. A read that missed it
-    // finds the generation sealed or unbound, never a forwarded pending answer.
     let health = get(&daemon, "/api/health");
     assert!(
         parked,
@@ -287,16 +289,17 @@ fn native_a_parked_drain_keeps_a_sealed_barrier_pending_and_a_forced_stop_takes_
     );
     let forced = gobby_cli(&daemon, &["stop", "--force"]);
     assert_stopped_on_the_signal_path(&daemon, &forced);
-    // The teardown drops the run database, closing the latch's connection with it.
+    // The teardown drops the run database, closing the latches' connections with it.
     latch.release();
+    fence.release();
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
 }
 
 /// Native counterpart of `serving::the_barrier_degraded_mark_names_only_the_incomplete_
-/// generation`: the first generation cannot record its fence, and while the replacement's Native drain
-/// is parked the mark, slot and count stay. The drain then settles all residue inside its budget
-/// and the open clears the mark, which the end of the classification does.
+/// generation`: the first generation cannot record its fence, and while the replacement's Native
+/// drain is parked the mark, slot and count stay. The drain then settles all residue inside its
+/// budget and the open clears the mark, which the end of the classification does.
 #[test]
 fn native_the_barrier_degraded_mark_names_only_the_incomplete_generation() {
     let Some(_url) = test_hub() else { return };
