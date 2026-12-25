@@ -17,6 +17,9 @@ mod support;
 #[path = "land_commit_tool/authority.rs"]
 mod authority;
 
+#[path = "land_commit_tool/lease.rs"]
+mod lease;
+
 #[path = "land_commit_tool/recovery.rs"]
 mod recovery;
 
@@ -34,6 +37,7 @@ use gobby_core::daemon_git::DaemonGit;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::{DedicatedSession, Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_tasks::closure::{
     ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
 };
@@ -50,6 +54,8 @@ use support::{FOREIGN_PROJECT, PROJECT, with_database_url};
 
 const OPS: &str = "gobby-tasks-ops";
 const TOOL: &str = "land_commit";
+/// The deployment whose lease the landing runs under, first at epoch 1.
+const LEASE: &str = "land-commit-tool-test";
 const UNREACHABLE: &str = "postgresql://test@127.0.0.1:1/test";
 const MACHINE: &str = "7f000000-0000-4000-8000-000000000001";
 const AWAY_MACHINE: &str = "7f000000-0000-4000-8000-000000000002";
@@ -302,6 +308,7 @@ struct Receipt {
 struct World {
     client: Client,
     registry: ToolRegistry,
+    pool: Arc<Pool>,
     /// One of the pool's two connections, so the tool has a single free one.
     _held: DedicatedSession,
     policy: Arc<Policy>,
@@ -318,7 +325,7 @@ impl World {
     async fn new(client: Client, url: &str) -> Result<Self> {
         let temp = Temp::new()?;
         seed(&client).await?;
-        let pool = pool(url)?;
+        let pool = Arc::new(pool(url)?.with_fence(WriteFence::new(LEASE, 1)));
         let policy = Arc::new(Policy {
             judge: Mutex::new(Judge::Allow),
             snapshots: Mutex::default(),
@@ -342,7 +349,11 @@ impl World {
         };
         let mut world = Self {
             _held: pool.dedicated_session().await?,
-            registry: ToolRegistry::new(compose(land_commit_candidate_fragments(pool, services)))?,
+            registry: ToolRegistry::new(compose(land_commit_candidate_fragments(
+                Arc::clone(&pool),
+                services,
+            )))?,
+            pool,
             client,
             policy,
             index,
@@ -502,7 +513,21 @@ impl World {
         &self,
         task: &Task,
         sha: &str,
-        (command, run): (&str, usize),
+        when: (&str, usize),
+        change: impl AsyncFnOnce(&Self) -> Result<()>,
+    ) -> Result<Value> {
+        let (command, run) = when;
+        self.land_around(task, sha, (command, run, When::Before), change)
+            .await
+    }
+
+    /// Lands while the tool waits on one side of its n-th run of `command`, and runs `change`
+    /// there.
+    async fn land_around(
+        &self,
+        task: &Task,
+        sha: &str,
+        (command, run, when): (&str, usize, When),
         change: impl AsyncFnOnce(&Self) -> Result<()>,
     ) -> Result<Value> {
         let (reached, go) = (self.shim.0.join("reached"), self.shim.0.join("go"));
@@ -511,7 +536,7 @@ impl World {
             reached.display(),
             go.display()
         );
-        self.shim.arm(&[(command, run, When::Before, wait)])?;
+        self.shim.arm(&[(command, run, when, wait)])?;
         let (answer, changed) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(self.land(task, sha), async {
                 let mut outcome = Err(anyhow::anyhow!("the landing never ran git {command}"));
@@ -692,6 +717,14 @@ async fn seed(client: &Client) -> Result<()> {
                  'active', 1);"
         ))
         .await?;
+    client
+        .execute(
+            "INSERT INTO deployment_runtime
+                (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 1, 'fixture')",
+            &[&LEASE],
+        )
+        .await?;
     let definitions = [
         (
             PROJECT,
@@ -734,15 +767,15 @@ async fn seed(client: &Client) -> Result<()> {
     Ok(())
 }
 
-fn pool(url: &str) -> Result<Arc<Pool>> {
-    Ok(Arc::new(Pool::build(
+fn pool(url: &str) -> Result<Pool> {
+    Ok(Pool::build(
         url,
         PoolSettings {
             max_size: 2,
             application_name: "gobby-gdaemon-land-commit-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },
-    )?))
+    )?)
 }
 
 /// A call dispatched for `session`, verified as it.
@@ -778,7 +811,7 @@ fn with_world(test: impl AsyncFnOnce(World) -> Result<()>) -> Result<()> {
 
 /// The tool on a hub that cannot be reached.
 fn unreachable_registry(others: bool) -> Result<ToolRegistry> {
-    let pool = pool(UNREACHABLE)?;
+    let pool = Arc::new(pool(UNREACHABLE)?);
     let services = LandCandidateServices {
         git: Arc::new(DaemonGit::new()),
         machine: Uuid::parse_str(MACHINE)?,
@@ -819,7 +852,7 @@ fn conflict_reason(sha: &str, blocker: &str, shared: &str) -> String {
 
 #[test]
 fn descriptor_matches_python_and_stays_dormant() -> Result<()> {
-    let unreachable = pool(UNREACHABLE)?;
+    let unreachable = Arc::new(pool(UNREACHABLE)?);
     let mut production = read_fragments(Arc::clone(&unreachable));
     production.extend(write_fragments(unreachable));
     let production = ToolRegistry::new(compose(production))?;
@@ -988,6 +1021,8 @@ fn a_fast_forward_lands_the_exact_candidate() -> Result<()> {
         expected["admission_snapshot_revision"] = json!("snapshot-1");
         expected["receipt_id"] = json!(receipt.id);
         expected["landed_by_session_id"] = json!(LANDER);
+        // Current-contract witness: Python has answered this key since 6fb596f2e5, after the
+        // recording was taken.
         expected["worktree_merged"] = json!(false);
         assert_eq!(answer.to_string(), expected.to_string());
         assert_eq!(world.tip()?, sha);
@@ -1654,7 +1689,7 @@ fn the_landing_branch_is_the_main_checkouts() -> Result<()> {
         let path = linked.to_str().context("UTF-8")?;
         world.git(&["worktree", "add", "-q", path, "lane"])?;
         world.bind(&linked).await?;
-        // From a linked tree, any change in the main checkout blocks.
+        // From a linked tree, an ordinary change in the main checkout blocks.
         world.write("README.md", "dirty\n")?;
         let answer = world.land(&task, &sha).await?;
         let mut expected = refused(&sha, "none", &[], &["checkout_dirty"]);
