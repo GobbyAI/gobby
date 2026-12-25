@@ -65,7 +65,9 @@ pub(crate) async fn transaction<T>(
     pool: &Pool,
     work: impl AsyncFnOnce(&Transaction<'_>) -> Result<T, WriteError>,
 ) -> Result<T, WriteError> {
+    // On the heap: held inline, the transaction grows every scheduler step above it until a
+    // default thread stack overflows.
     capture(pool)?
-        .scope(pool.fenced_transaction(None, work))
+        .scope(Box::pin(pool.fenced_transaction(None, work)))
         .await
 }
