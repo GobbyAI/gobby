@@ -33,6 +33,9 @@ use crate::mcp_runtime::ContextHandles;
 mod mcp_apply_agent_definition;
 #[path = "mcp_apply_persona.rs"]
 mod mcp_apply_persona;
+#[cfg(unix)]
+#[path = "mcp_merge.rs"]
+mod mcp_merge;
 
 fn lazy_pool() -> Arc<Pool> {
     Arc::new(
