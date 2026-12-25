@@ -188,11 +188,10 @@ struct GenerationInput<'a> {
 pub struct TextGenerationService {
     state: Arc<AiState>,
     breaker: Mutex<Breaker>,
-    spawn_cold: SpawnColdGate,
 }
 
 #[derive(Default)]
-struct SpawnColdGate {
+pub(crate) struct SpawnColdGate {
     // A single FIFO waiter observes releases and config updates at a time.
     queue: tokio::sync::Mutex<()>,
     active: Mutex<u64>,
@@ -213,7 +212,6 @@ impl TextGenerationService {
         TextGenerationService {
             state,
             breaker: Mutex::new(Breaker::default()),
-            spawn_cold: SpawnColdGate::default(),
         }
     }
 
@@ -222,7 +220,7 @@ impl TextGenerationService {
     }
 
     async fn acquire_spawn_cold(&self) -> SpawnColdPermit<'_> {
-        let gate = &self.spawn_cold;
+        let gate = &self.state.spawn_cold;
         let _turn = gate.queue.lock().await;
         let mut config = self.state.config_updates();
         loop {

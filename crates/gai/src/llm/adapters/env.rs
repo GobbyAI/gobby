@@ -299,6 +299,7 @@ fn policy(
         "claude" => Ok((
             REMOVE_CLAUDE,
             ProviderEnvironment::from([
+                hooks_off,
                 pair("CLAUDE_CODE_ENTRYPOINT", OsStr::new("sdk-py")),
                 pair("CLAUDE_CODE_DISABLE_AUTO_MEMORY", OsStr::new("1")),
                 pair("CLAUDE_AGENT_SDK_VERSION", OsStr::new(SDK_VERSION)),
