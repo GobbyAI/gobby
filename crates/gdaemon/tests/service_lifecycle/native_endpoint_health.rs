@@ -130,6 +130,10 @@ impl Endpoint {
 }
 
 fn answer(mut stream: TcpStream, reads: &AtomicUsize, hold: &AtomicBool, dropped: &AtomicUsize) {
+    // Some platforms inherit the listener's nonblocking mode on accept.
+    stream
+        .set_nonblocking(false)
+        .expect("wait for probe bytes or client disconnect");
     stream
         .set_read_timeout(Some(STOP))
         .expect("bound probe reads");
@@ -151,12 +155,15 @@ fn answer(mut stream: TcpStream, reads: &AtomicUsize, hold: &AtomicBool, dropped
     reads.fetch_add(1, Ordering::SeqCst);
     if held {
         // Only a disconnect proves the probe ended. A timeout is not a disconnect.
-        let disconnected = match stream.read(&mut byte) {
-            Ok(n) => n == 0,
-            Err(error) => error.kind() == ErrorKind::ConnectionReset,
-        };
-        if disconnected {
-            dropped.fetch_add(1, Ordering::SeqCst);
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                dropped.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => {
+                dropped.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(error) => panic!("held probe read failed: {:?}", error.kind()),
+            Ok(_) => panic!("unexpected bytes following the held probe request"),
         }
         return;
     }
@@ -320,6 +327,11 @@ fn native_ai_owns_endpoint_health_from_start_through_stop() {
     assert!(
         wait_until(REFRESH, || second.reads() == 2),
         "the rebound endpoint is probed"
+    );
+    assert_eq!(
+        second.dropped.load(Ordering::SeqCst),
+        0,
+        "the held probe is still connected at the stop request"
     );
     daemon.request_stop().expect("ask the daemon to stop");
     let status = daemon
