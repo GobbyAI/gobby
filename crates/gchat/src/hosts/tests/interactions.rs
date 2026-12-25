@@ -455,30 +455,33 @@ async fn end_joins_approval_writes_or_fails_without_storing_effects() {
                 }
                 drop(answer);
                 let mut ending = Box::pin(end_while_persisting(&rig, kind));
+                let remaining = Duration::from_millis(1);
                 tokio::select! {
+                    biased;
                     result = &mut ending => panic!("end raced a held write: {result:?}"),
-                    () = tokio::time::sleep(PERSIST_LIMIT - Duration::from_millis(1)) => {}
+                    () = tokio::time::advance(PERSIST_LIMIT - remaining) => {}
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut ending => panic!("end returned before the limit: {result:?}"),
+                    () = std::future::ready(()) => {}
                 }
                 assert!(callbacks.approval(TURN, "b", "other").await.is_err());
-                if timeout {
-                    assert!(!ending.await);
-                    assert!(!end_while_persisting(&rig, kind).await);
-                    assert!(
-                        !rig.fake
-                            .calls()
-                            .iter()
-                            .any(|call| call == "stop" || call == "store")
-                    );
+                if !timeout {
                     rig.fake.resume_persist.notify_one();
-                    assert!(end_while_persisting(&rig, kind).await);
-                } else {
-                    rig.fake.resume_persist.notify_one();
-                    assert!(ending.await);
                 }
+                assert!(ending.await, "the first teardown must finish");
                 let calls = rig.fake.calls();
-                let stored = calls.iter().position(|call| call == "persisted").unwrap();
+                let persisted = calls.iter().position(|call| call == "persisted");
                 let stopped = calls.iter().position(|call| call == "stop").unwrap();
-                assert!(stored < stopped);
+                if timeout {
+                    assert!(
+                        persisted.is_none(),
+                        "the cancelled fake write cannot persist"
+                    );
+                } else {
+                    assert!(persisted.unwrap() < stopped);
+                }
                 if kind == "project" {
                     assert!(stopped < calls.iter().position(|call| call == "store").unwrap());
                 }
@@ -730,6 +733,200 @@ async fn stale_delivery_cannot_settle_a_later_turns_feedback() {
         1
     );
     finish_prompt(&rig, &callbacks, "next").await;
+}
+
+async fn begin_with_wire_id(rig: &Rig, wire_id: Option<&str>) -> Callbacks {
+    let mut frame =
+        json!({"type":"chat_message","conversation_id":ID,"content":"hello","provider":"claude"});
+    if let Some(id) = wire_id {
+        frame["request_id"] = json!(id);
+    }
+    rig.runtime
+        .handle(&rig.connection, "chat_message", frame)
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, rig.fake.started.notified())
+        .await
+        .unwrap();
+    rig.fake.stream_callbacks.lock().unwrap().take().unwrap()
+}
+
+async fn refuses_without_waiting<T>(work: impl Future<Output = Result<T, ToolRefusal>>) -> bool {
+    tokio::select! {
+        biased;
+        result = work => matches!(result, Err(ToolRefusal::Stopped)),
+        () = std::future::ready(()) => false,
+    }
+}
+
+async fn old_callback_results(wire_id: Option<&str>) -> ([bool; 5], bool) {
+    let rig = Rig::new();
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    let id = wire_id.unwrap_or_default();
+    let old = begin_with_wire_id(&rig, wire_id).await;
+    request_revision(&rig, &old, id, "owed to the next prompt").await;
+    finish_prompt(&rig, &old, id).await;
+    let current = begin_with_wire_id(&rig, wire_id).await;
+    assert!(current.hooks(id).is_ok());
+
+    let approval = current.approval(id, "current", "Current tool");
+    let exercise_old = async {
+        wait_for_prompt(&rig).await.unwrap();
+        let refused = [
+            old.prompt_delivered(id).await.is_err(),
+            old.hooks(id).is_err(),
+            refuses_without_waiting(old.approval(id, "old-tool", "Old tool")).await,
+            refuses_without_waiting(old.plan(id, "old-plan", plan())).await,
+            refuses_without_waiting(old.question(id, "old-question", questions(), true)).await,
+        ];
+        let session = rig.hosts.session(&target()).unwrap();
+        assert_eq!(session.state().pending.len(), 1);
+        assert!(session.state().pending.contains_key("current"));
+        let feedback_owed = session
+            .state()
+            .plan
+            .context(ChatMode::Plan)
+            .is_some_and(|context| context.contains("owed to the next prompt"));
+        assert!(!rig.fake.calls().iter().any(|call| call == "interrupt"));
+        assert_eq!(
+            rig.decide(&target(), tool("current", ToolDecision::Approve))
+                .await,
+            DecisionOutcome::Quiet
+        );
+        (refused, feedback_owed)
+    };
+    let (current_result, (refused, feedback_owed)) = tokio::join!(approval, exercise_old);
+    assert!(
+        current_result.is_ok(),
+        "the successor's own approval must work"
+    );
+    current.prompt_delivered(id).await.unwrap();
+    (refused, feedback_owed)
+}
+
+#[tokio::test]
+async fn callbacks_from_a_reused_wire_id_refuse_the_successor() {
+    assert_eq!(
+        old_callback_results(Some(TURN)).await,
+        ([true; 5], true),
+        "stale delivery, hooks, approval, plan and question must refuse and preserve feedback"
+    );
+}
+
+#[tokio::test]
+async fn callbacks_from_an_omitted_wire_id_refuse_the_successor() {
+    assert_eq!(
+        old_callback_results(None).await,
+        ([true; 5], true),
+        "stale delivery, hooks, approval, plan and question must refuse and preserve feedback"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_plan_timeout_cannot_interrupt_a_successor_with_the_same_wire_id() {
+    let rig = Rig::new();
+    rig.fake.hold_plan_timeout.store(true, Ordering::SeqCst);
+    let old = begin_with_wire_id(&rig, Some(TURN)).await;
+    let waiting = old.plan(TURN, "expiring-plan", plan());
+    let replace = async {
+        wait_for_prompt(&rig).await.unwrap();
+        tokio::time::advance(PLAN_LIMIT).await;
+        tokio::time::timeout(WAIT, rig.fake.reporting_plan_timeout.notified())
+            .await
+            .unwrap();
+        finish_prompt(&rig, &old, TURN).await;
+        let current = begin_with_wire_id(&rig, Some(TURN)).await;
+        rig.fake.resume_plan_timeout.notify_one();
+        current
+    };
+    let (outcome, current) = tokio::join!(waiting, replace);
+    assert_eq!(outcome.unwrap(), PlanOutcome::TimedOut);
+    assert!(
+        current.hooks(TURN).is_ok(),
+        "the old timeout revoked the successor"
+    );
+    assert!(!rig.fake.calls().iter().any(|call| call == "interrupt"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_approve_always_releases_both_waiters_and_teardown() {
+    let rig = Rig::new();
+    let callbacks = rig.start().await;
+    rig.fake.hold_persist.store(true, Ordering::SeqCst);
+    let approval = callbacks.approval(TURN, "held", "Write");
+    let decide = async {
+        wait_for_prompt(&rig).await.unwrap();
+        let identity = target();
+        let answer = rig.decide(&identity, tool("held", ToolDecision::ApproveAlways));
+        tokio::pin!(answer);
+        tokio::select! {
+            decision = &mut answer => panic!("decision returned before persistence: {decision:?}"),
+            () = rig.fake.persisting.notified() => {}
+        }
+        assert_eq!(rig.hosts.session(&target()).unwrap().state().writes, 1);
+        tokio::time::timeout(PERSIST_LIMIT + Duration::from_millis(1), answer)
+            .await
+            .expect("decision must finish within the persistence limit")
+    };
+    let (result, outcome) = tokio::time::timeout(PERSIST_LIMIT + Duration::from_millis(1), async {
+        tokio::join!(approval, decide)
+    })
+    .await
+    .expect("both decision and provider wait must finish within the persistence limit");
+    assert_eq!(outcome, DecisionOutcome::Quiet);
+    assert!(result.is_err(), "a stalled write must decline approval");
+    assert_eq!(rig.hosts.session(&target()).unwrap().state().writes, 0);
+    assert_eq!(rig.hosts.tool_policy(&target()).approved_tools, ["stored"]);
+    let retry = callbacks.approval(TURN, "retry", "Write");
+    let decline = async {
+        wait_for_prompt(&rig).await.unwrap();
+        rig.decide(&target(), tool("retry", ToolDecision::Reject))
+            .await
+    };
+    let (result, _) = tokio::join!(retry, decline);
+    assert!(result.is_err(), "the same tool must request approval again");
+    assert!(
+        end_while_persisting(&rig, "clear").await,
+        "teardown is free"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn approve_always_settles_across_the_selection_deadline() {
+    let rig = Rig::new();
+    let callbacks = rig.start().await;
+    rig.fake.hold_persist.store(true, Ordering::SeqCst);
+    let approval = callbacks.approval(TURN, "near-deadline", "Write");
+    let decide = async {
+        wait_for_prompt(&rig).await.unwrap();
+        tokio::time::advance(APPROVAL_LIMIT - Duration::from_secs(1)).await;
+        let identity = target();
+        let answer = rig.decide(
+            &identity,
+            tool("near-deadline", ToolDecision::ApproveAlways),
+        );
+        tokio::pin!(answer);
+        tokio::select! {
+            decision = &mut answer => panic!("decision returned before persistence: {decision:?}"),
+            () = rig.fake.persisting.notified() => {}
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        rig.fake.resume_persist.notify_one();
+        answer.await
+    };
+    let (result, outcome) = tokio::join!(approval, decide);
+    assert_eq!(outcome, DecisionOutcome::Quiet);
+    assert!(
+        result.is_ok(),
+        "the timely selection may settle within the persistence limit"
+    );
+    assert!(
+        rig.hosts
+            .tool_policy(&target())
+            .approved_tools
+            .iter()
+            .any(|key| key == "Write")
+    );
 }
 
 #[test]

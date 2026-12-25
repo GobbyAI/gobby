@@ -104,7 +104,11 @@ struct Fake {
     starting: Notify,
     resume_start: Notify,
     plan_mode: AtomicBool,
+    hold_plan_timeout: AtomicBool,
+    reporting_plan_timeout: Notify,
+    resume_plan_timeout: Notify,
     prompts: Mutex<Vec<String>>,
+    stream_callbacks: Mutex<Option<Callbacks>>,
     started: Notify,
     finish: Notify,
     interrupted: Notify,
@@ -220,6 +224,10 @@ impl HostPorts for Fake {
     fn plan_timed_out<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             self.record("plan_approval_timed_out");
+            if self.hold_plan_timeout.load(Ordering::SeqCst) {
+                self.reporting_plan_timeout.notify_one();
+                self.resume_plan_timeout.notified().await;
+            }
             if self.report_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
             }
@@ -278,6 +286,7 @@ impl ProviderHost for Provider {
                     .unwrap()
                     .push(request.injected_context.clone().unwrap_or_default());
             }
+            *self.1.stream_callbacks.lock().unwrap() = Some(callbacks.clone());
             self.1.started.notify_one();
             self.1.finish.notified().await;
             if self.1.stream_failed.load(Ordering::SeqCst) {
