@@ -2827,7 +2827,9 @@ async fn select_spawn_attach_terminate_loop() {
         let mock = MockDaemon::start("local-token").await;
         mock.queue_owned_terminal_id("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
         mock.use_unique_attachment_ids();
-        mock.enqueue(
+        // The startup roster lands only after the spawn, so the client discards
+        // it as outdated and asks again.
+        let startup_roster = mock.enqueue_held(
             "GET",
             "/api/terminals?",
             200,
@@ -2872,9 +2874,11 @@ async fn select_spawn_attach_terminate_loop() {
         let (input_tx, input_rx) = mpsc::channel(16);
 
         let driver = async {
-            settle_live_event().await;
+            wait_for_http_requests(&mock, "GET", "/api/terminals?", 1).await;
             send_key(&input_tx, KeyCode::Char('b'), KeyModifiers::CONTROL).await;
             send_key(&input_tx, KeyCode::Char('i'), KeyModifiers::NONE).await;
+            wait_for_http_requests(&mock, "GET", "/api/terminals/", 1).await;
+            startup_roster.notify_one();
             wait_for_websocket_requests(&mock, "terminal_set_viewport", 1).await;
             assert_eq!(
                 websocket_requests(&mock, "terminal_attach")
