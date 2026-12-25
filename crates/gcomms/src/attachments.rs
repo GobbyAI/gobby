@@ -420,7 +420,17 @@ impl ConversationBindings {
             let key = BindingKey::new(channel.id, conversation_id);
             if self.state().managed.contains(&key) {
                 match crate::telegram_fallback::lineage(sessions, ended).await? {
-                    Some(lineage) if lineage.resumable => return Ok(None),
+                    // A resume brings the session back only to a channel that still owns it.
+                    Some(lineage)
+                        if lineage.resumable
+                            && self
+                                .comms
+                                .session(ended)
+                                .await?
+                                .is_some_and(|session| owns_channel(channel, &session)) =>
+                    {
+                        return Ok(None);
+                    }
                     Some(_) => {}
                     // Live again since the check above, though perhaps not as a terminal the
                     // channel owns.
