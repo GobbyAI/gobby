@@ -23,6 +23,7 @@ export function useChatLifecycle(params: UseChatLifecycleParams) {
     initialViewingSessionIdRef,
     lastSeqRef,
     backoff,
+    streamExpiryRef,
     setIsConnected,
     setIsReconnecting,
     setIsLoadingMessages,
@@ -166,6 +167,10 @@ export function useChatLifecycle(params: UseChatLifecycleParams) {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       clearInterval(heartbeatInterval);
       backoff.reset();
+      if (streamExpiryRef.current !== null) {
+        window.clearTimeout(streamExpiryRef.current);
+        streamExpiryRef.current = null;
+      }
       const ws = wsRef.current;
       if (ws) {
         ws.onopen = null;

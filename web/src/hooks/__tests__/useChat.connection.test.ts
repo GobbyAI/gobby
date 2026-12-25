@@ -228,7 +228,8 @@ describe("useChat connection lifecycle", () => {
 
       for (const delay of [2_000, 4_000, 8_000]) {
         act(() => vi.advanceTimersByTime(delay));
-        act(() => mockWs.instances.at(-1)?.simulateClose());
+        const retry = mockWs.instances[mockWs.instances.length - 1];
+        act(() => retry.simulateClose());
       }
 
       act(() => vi.advanceTimersByTime(15_999));

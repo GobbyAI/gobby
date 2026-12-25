@@ -69,6 +69,7 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const [backoff] = useState(() => createSocketBackoff(2_000));
+  const streamExpiryRef = useRef<number | null>(null);
   const lastServerModeTimestampRef = useRef<number>(0);
   const transportErrorSeqRef = useRef(0);
   const transportErrorTimerRef = useRef<number | null>(null);
@@ -440,6 +441,7 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
     planToolCallIdRef,
     preAttachContextUsageRef,
     backoff,
+    streamExpiryRef,
     reportTransportError,
     resolveAgentName,
     restoreContinuationState,
@@ -670,6 +672,7 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
     initialViewingSessionIdRef,
     lastSeqRef,
     backoff,
+    streamExpiryRef,
     setIsConnected,
     setIsReconnecting,
     setIsLoadingMessages,

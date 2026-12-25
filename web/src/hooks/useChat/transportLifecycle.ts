@@ -45,6 +45,10 @@ export function connectChatTransport(
 
   ws.onopen = () => {
     if (ctx.wsRef.current !== ws) return;
+    if (ctx.streamExpiryRef.current !== null) {
+      window.clearTimeout(ctx.streamExpiryRef.current);
+      ctx.streamExpiryRef.current = null;
+    }
     ctx.backoff.opened(
       () => ctx.wsRef.current === ws && ws.readyState === WebSocket.OPEN,
     );
@@ -139,21 +143,19 @@ export function connectChatTransport(
     }
     ctx.setIsConnected(false);
     ctx.setIsReconnecting(true);
-    // Don't clear isStreaming/isThinking/activeRequestIdRef — the backend
-    // may still be working. Clearing these causes post-reconnect tool_status
-    // updates to be dropped as "stale". Only clear on explicit cancel or
-    // if reconnect timeout expires (30s).
-    window.setTimeout(() => {
-      // If still disconnected after 30s, assume the stream is dead
-      if (
-        !ctx.wsRef.current ||
-        ctx.wsRef.current.readyState !== WebSocket.OPEN
-      ) {
+    // The backend may still be working. Keep one deadline for the entire
+    // outage so failed attempts don't extend it or invalidate a later request.
+    if (ctx.streamExpiryRef.current === null) {
+      const timer = window.setTimeout(() => {
+        if (ctx.streamExpiryRef.current !== timer) return;
+        ctx.streamExpiryRef.current = null;
+        if (ctx.wsRef.current?.readyState === WebSocket.OPEN) return;
         ctx.setIsStreaming(false);
         ctx.setIsThinking(false);
         ctx.activeRequestIdRef.current = null;
-      }
-    }, 30_000);
+      }, 30_000);
+      ctx.streamExpiryRef.current = timer;
+    }
 
     ctx.backoff.schedule(() => connectRef.current?.());
   };

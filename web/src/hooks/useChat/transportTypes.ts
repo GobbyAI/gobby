@@ -123,6 +123,7 @@ export interface StateSetters {
 
 export interface ConnectionRefs {
   backoff: SocketBackoff;
+  streamExpiryRef: MutableRefObject<number | null>;
   wsRef: MutableRefObject<WebSocket | null>;
 }
 
