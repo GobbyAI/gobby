@@ -286,14 +286,20 @@ async fn replacing_the_staged_parent_during_fence_wait_refuses_publication() {
     )
     .await
     .unwrap();
+    let blocker: i32 = lock
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let observer = pool.get().await.unwrap();
     release.send(()).unwrap();
     timeout(LIMIT, async {
         loop {
-            let waiting: bool = lock
+            let waiting: bool = observer
                 .query_one(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                 WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-                    &[],
+                 WHERE $1::int = ANY(pg_blocking_pids(pid)))",
+                    &[&blocker],
                 )
                 .await
                 .unwrap()
