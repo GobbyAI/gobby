@@ -226,6 +226,78 @@ fn python_reads(harness: &GatewayHarness) -> usize {
         .count()
 }
 
+#[test]
+fn native_get_task_returns_a_large_record_inline_and_offloaded() {
+    let harness = harness(true);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let description = format!(
+        "{}End of synthetic description.",
+        "Synthetic line.\n".repeat(42_000)
+    );
+    let commits = json!((1..=240).map(|n| format!("{n:040x}")).collect::<Vec<_>>());
+    harness.execute(
+        "INSERT INTO tasks (id, project_id, title, description, commits, priority, task_type,
+                            review_status, category, review_fail_count, seq_num, path_cache)
+         VALUES ($1::text::uuid, $2::text::uuid, 'Synthetic large task', $3, $4::text::jsonb,
+                 2, 'task', 'pending', 'code', 0, 1, '1')",
+        &[&EPIC, &SEED_PROJECT_ID, &description, &commits.to_string()],
+    );
+
+    let read = |reference, brief, offload| {
+        let body = json!({
+            "server_name": TASKS, "tool_name": GET_TASK, "offload": offload,
+            "arguments": {"task_id": reference, "brief": brief},
+        });
+        let (status, answer) = post(&harness, CALL_PATH, &agent.headers(), &body);
+        assert_eq!(status, 200, "brief={brief} offload={offload}");
+        assert_eq!(
+            answer["success"], true,
+            "brief={brief} offload={offload} error_code={}",
+            answer["error_code"]
+        );
+        answer["result"].clone()
+    };
+
+    let full = read(EPIC, false, false);
+    assert_eq!(full["id"], EPIC);
+    assert!(full["description"].as_str() == Some(description.as_str()));
+    assert_eq!(full["commits"], commits);
+
+    for brief in [true, false] {
+        let envelope = read("#1", brief, true);
+        assert_eq!(envelope["offloaded"], true, "brief={brief}");
+        let id = envelope["result_id"].as_str().expect("stored result id");
+        let rows = harness.query(
+            "SELECT content, total_chars, stored_chars FROM tool_results
+             WHERE id::text = $1 AND project_id::text = $2 AND session_id::text = $3",
+            &[&id, &SEED_PROJECT_ID, &agent.session_id],
+        );
+        assert_eq!(rows.len(), 1);
+        let content: String = rows[0].get(0);
+        let total: i64 = rows[0].get(1);
+        let stored: i32 = rows[0].get(2);
+        assert!((700_256..750_000).contains(&content.len()));
+        assert_eq!(total, i64::from(stored));
+        let page_request = json!({
+            "server_name": "gobby-results", "tool_name": "get_tool_result",
+            "arguments": {"result_id": id, "offset": 700_000, "limit": 256},
+        });
+        let (status, page) = post(&harness, CALL_PATH, &agent.headers(), &page_request);
+        assert_eq!((status, &page["success"]), (200, &json!(true)));
+        assert_eq!(page["result"]["content"], &content[700_000..700_256]);
+        let task: Value = serde_json::from_str(&content).expect("complete JSON task");
+        assert_eq!(task["id"], EPIC);
+        assert!(task["description"].as_str() == Some(description.as_str()));
+        if brief {
+            assert!(task.get("commits").is_none());
+        } else {
+            assert!(task == full, "stored and inline full records differ");
+        }
+    }
+    assert_eq!(python_reads(&harness), 0, "Python ran a Native read");
+    harness.teardown();
+}
+
 /// The status and text of the tool list, both schemas and every case, asked by one agent.
 fn answers(harness: &GatewayHarness) -> Vec<(String, u16, String)> {
     let agent = harness.agent_session(SEED_PROJECT_ID);
