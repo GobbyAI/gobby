@@ -10,7 +10,8 @@
 //! thread's own credential (see `daemon::Dialer`).
 
 use gobby_core::process_identity::{
-    ProcessInfo, current_cli_pid, is_codex_shared_host, parent_is_codex_shared_host, parent_process,
+    ProcessInfo, current_cli_pid, is_single_session_cli, parent_is_codex_shared_host,
+    parent_process,
 };
 use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
 use serde_json::{Map, Value};
@@ -25,7 +26,7 @@ fn cli_binding_with_parent(
     parent: impl FnOnce() -> Option<ProcessInfo>,
 ) -> Option<SessionCredential> {
     if session_credential::is_managed_environment()
-        || parent().is_some_and(|parent| is_codex_shared_host(&parent))
+        || parent().is_none_or(|parent| !is_single_session_cli(&parent))
     {
         return None;
     }

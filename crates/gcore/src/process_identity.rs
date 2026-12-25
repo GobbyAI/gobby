@@ -102,7 +102,8 @@ fn listens_on_unix_socket(argv: &[String]) -> bool {
 /// credential. A Codex shared host is not, and neither is a `codex` whose arguments read
 /// empty or not at all, because it may be one.
 pub fn is_single_session_cli(process: &ProcessInfo) -> bool {
-    !is_codex_shared_host(process)
+    let unprovable_codex = process.name == CODEX && process.argv.as_ref().is_none_or(Vec::is_empty);
+    !unprovable_codex && !is_codex_shared_host(process)
 }
 
 /// The process that spawned this one, or `None` when it cannot be read.
