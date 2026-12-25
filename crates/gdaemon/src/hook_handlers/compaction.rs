@@ -2,12 +2,16 @@ use chrono::{DateTime, Utc};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::lookup::BoundSession;
-use gobby_sessions::hook_rows::{HookContextUsage, HookMutationScope};
+use gobby_sessions::{
+    compact_continuation::SameTerminal,
+    hook_rows::{HookContextUsage, HookMutationScope},
+};
 use gobby_workflows::event::{HookEvent, HookResponse, SessionSource};
 use serde_json::Value;
 use uuid::Uuid;
 
 /// Authenticated scope and owners for one admitted delivery.
+#[derive(Clone, Copy)]
 pub struct CompactionPorts<'a> {
     pub bound: Option<&'a BoundSession>,
     pub scope: HookMutationScope,
@@ -53,6 +57,13 @@ pub trait CompactionAttention: Sync {
 pub trait CompactionSessions: Sync {
     fn load(&self, target: CompactionTarget) -> CompactionEffect<'_, Option<CompactionSession>>;
     fn set_awaiting_handoff(&self, target: CompactionTarget) -> CompactionEffect<'_, bool>;
+    fn set_awaiting_handoff_with_proof<'a>(
+        &'a self,
+        target: CompactionTarget,
+        _proof: Option<&'a dyn SameTerminal>,
+    ) -> CompactionEffect<'a, bool> {
+        self.set_awaiting_handoff(target)
+    }
     fn reset_context_usage<'a>(
         &'a self,
         target: CompactionTarget,
@@ -100,6 +111,14 @@ pub async fn pre_compact(
     event: &mut HookEvent,
     ports: &CompactionPorts<'_>,
 ) -> Result<HookResponse, HandlerError> {
+    pre_compact_with_proof(event, ports, None).await
+}
+
+pub async fn pre_compact_with_proof(
+    event: &mut HookEvent,
+    ports: &CompactionPorts<'_>,
+    proof: Option<&dyn SameTerminal>,
+) -> Result<HookResponse, HandlerError> {
     let Some((target, bound)) = bound_target(ports) else {
         return Ok(HookResponse::default());
     };
@@ -114,7 +133,9 @@ pub async fn pre_compact(
         }
         if let Some(sessions) = ports.sessions {
             if !ports.shutting_down {
-                sessions.set_awaiting_handoff(target).await?;
+                sessions
+                    .set_awaiting_handoff_with_proof(target, proof)
+                    .await?;
             }
             if event.source == SessionSource::Codex
                 && let Some(terminal) = ports.terminal

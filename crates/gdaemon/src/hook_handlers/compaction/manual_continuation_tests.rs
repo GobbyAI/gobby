@@ -19,7 +19,7 @@ use gobby_core::{
 };
 use gobby_ingress::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
 use gobby_sessions::{
-    compact_continuation::SameTerminal,
+    compact_continuation::{SameTerminal, confirmed_compact_wait},
     hook_rows::{HookRegistration, HookRows, RegistrationParent},
     model::SessionRow,
     mutate::StatusSink,
@@ -45,6 +45,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::*;
 use crate::{
+    front_door::hook_execution::lanes::CompactionDelivery,
     hook_handlers::{
         compact_continuation::{
             BoundaryWaiter, ContinuationJob, Delivery, Effect, Owner, Scheduled, Scheduler, Target,
@@ -316,6 +317,14 @@ struct Rig {
     provider: Arc<ProviderFixture>,
 }
 
+struct FixtureDelivery<'a>(CompactionPorts<'a>);
+
+impl CompactionDelivery for FixtureDelivery<'_> {
+    fn ports(&self) -> CompactionPorts<'_> {
+        self.0
+    }
+}
+
 impl Delivery for Rig {
     fn acknowledge_command<'a>(
         &'a self,
@@ -369,6 +378,16 @@ impl Rig {
     }
 
     async fn hook_pair(&self, id: Uuid, external: &str) -> Result<[String; 2]> {
+        self.hook_pair_with_proof(id, external, Some(self.provider.as_ref()))
+            .await
+    }
+
+    async fn hook_pair_with_proof(
+        &self,
+        id: Uuid,
+        external: &str,
+        proof: Option<&dyn SameTerminal>,
+    ) -> Result<[String; 2]> {
         let status_sink = sink();
         let rows = HookRows::new(&self.pool, &status_sink, None, SCOPE.machine_id);
         let sessions = NativeCompactionSessions {
@@ -411,7 +430,8 @@ impl Rig {
             terminal: None,
             summaries: None,
         };
-        pre_compact(&mut pre, &ports)
+        FixtureDelivery(ports)
+            .pre_compact(&mut pre, proof)
             .await
             .expect("native pre-compact");
         let after_pre = self.status(id).await?;
@@ -815,6 +835,138 @@ fn genuinely_active_turn_refuses_the_continuation_wake() -> Result<()> {
             rig.wake().await?,
             LiveWake::Deferred(_, "session_active")
         ));
+        assert!(rig.writes().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn retiring_a_queued_compact_attempt_releases_status_protection() -> Result<()> {
+    with_rig(async |rig| {
+        rig.marker(SESSION, true).await?;
+        rig.hook_pair(SESSION, EXTERNAL).await?;
+        let jobs = Arc::new(Jobs::default());
+        assert_eq!(
+            rig.owner(&jobs)
+                .schedule_for_attempt(&target(SESSION, EXTERNAL), None, Utc::now(), ATTEMPT)
+                .await?,
+            Scheduled::Accepted,
+        );
+        let job = jobs
+            .0
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("queue the confirmed attempt");
+        rig.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE session_variables SET variables = variables - 'set_handoff_pending'
+                 WHERE session_id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        let (_stop, shutdown) = watch::channel(false);
+        job.run(shutdown).await?;
+        assert!(rig.writes().is_empty());
+        end_turn(
+            &rig.pool,
+            SESSION,
+            TurnDisposition::UserInterrupted,
+            turn_evidence("retired-compact"),
+            None,
+            sink(),
+        )
+        .await?;
+        assert_eq!(rig.status(SESSION).await?, "interrupted");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_new_turn_after_compact_continuation_delivery_becomes_active() -> Result<()> {
+    with_rig(async |rig| {
+        rig.marker(SESSION, true).await?;
+        rig.hook_pair(SESSION, EXTERNAL).await?;
+        let jobs = Arc::new(Jobs::default());
+        assert_eq!(
+            rig.owner(&jobs)
+                .schedule_for_attempt(&target(SESSION, EXTERNAL), None, Utc::now(), ATTEMPT)
+                .await?,
+            Scheduled::Accepted,
+        );
+        let job = jobs
+            .0
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("queue the current attempt");
+        let (_stop, shutdown) = watch::channel(false);
+        job.run(shutdown).await?;
+        assert_eq!(rig.writes(), [Kind::Text, Kind::Key]);
+        assert!(
+            rig.pool
+                .read_snapshot(async |tx| confirmed_compact_wait(tx, SESSION).await)
+                .await?
+                .is_none()
+        );
+        end_turn(
+            &rig.pool,
+            SESSION,
+            TurnDisposition::Completed,
+            turn_evidence("continuation"),
+            None,
+            sink(),
+        )
+        .await?;
+        assert_eq!(rig.status(SESSION).await?, "idle");
+        let next = begin_turn(&rig.pool, SESSION, turn_evidence("new-turn"), sink()).await?;
+        assert!(next.applied);
+        assert_eq!(rig.status(SESSION).await?, "active");
+        Ok(())
+    })
+}
+
+#[test]
+fn split_hook_row_without_pane_proof_cannot_move_or_continue_the_owner() -> Result<()> {
+    with_rig(async |rig| {
+        rig.marker(SESSION, true).await?;
+        rig.hook_pair_with_proof(HOOK_SESSION, HOOK_EXTERNAL, None)
+            .await?;
+        assert_eq!(rig.status(SESSION).await?, "idle");
+        let jobs = Arc::new(Jobs::default());
+        assert_eq!(
+            rig.owner(&jobs)
+                .schedule_for_attempt(
+                    &target(HOOK_SESSION, HOOK_EXTERNAL),
+                    None,
+                    Utc::now(),
+                    ATTEMPT,
+                )
+                .await?,
+            Scheduled::NoMarker,
+        );
+        assert!(jobs.0.lock().unwrap().is_empty());
+        assert!(rig.writes().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn native_compact_continuation_defers_if_the_seat_begins_a_real_turn() -> Result<()> {
+    with_rig(async |rig| {
+        rig.marker(SESSION, true).await?;
+        rig.hook_pair(SESSION, EXTERNAL).await?;
+        begin_turn(&rig.pool, SESSION, turn_evidence("operator-turn"), sink()).await?;
+        let jobs = Arc::new(Jobs::default());
+        assert_eq!(
+            rig.owner(&jobs)
+                .schedule_for_attempt(&target(SESSION, EXTERNAL), None, Utc::now(), ATTEMPT)
+                .await?,
+            Scheduled::NoMarker,
+        );
+        assert!(jobs.0.lock().unwrap().is_empty());
         assert!(rig.writes().is_empty());
         Ok(())
     })

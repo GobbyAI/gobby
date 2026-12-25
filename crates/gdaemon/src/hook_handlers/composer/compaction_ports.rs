@@ -4,6 +4,9 @@ use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::{
+    compact_continuation::{
+        CompactSeat, SameTerminal, arm_native_compact_wait, resolve_compact_seat,
+    },
     hook_rows::{HookContextUsage, HookRows},
     model::SessionRow,
 };
@@ -75,12 +78,40 @@ impl<'r, R: Deref<Target = HookRows<'r>> + Sync> CompactionSessions
     }
 
     fn set_awaiting_handoff(&self, target: CompactionTarget) -> CompactionEffect<'_, bool> {
+        self.set_awaiting_handoff_with_proof(target, None)
+    }
+
+    fn set_awaiting_handoff_with_proof<'a>(
+        &'a self,
+        target: CompactionTarget,
+        proof: Option<&'a dyn SameTerminal>,
+    ) -> CompactionEffect<'a, bool> {
         Box::pin(async move {
-            if self.get(target).await?.is_none() {
+            let Some(row) = self.get(target).await? else {
+                return Ok(false);
+            };
+            let session = match resolve_compact_seat(
+                self.pool,
+                target.scope,
+                row.id,
+                (&row.source, &row.external_id),
+                proof,
+            )
+            .await
+            .map_err(|_| unavailable())?
+            {
+                CompactSeat::Bound => row.id,
+                CompactSeat::VerifiedOwner { session, .. } => session,
+                CompactSeat::Refused => return Ok(false),
+            };
+            let armed = arm_native_compact_wait(self.pool, row.id, session)
+                .await
+                .map_err(|_| unavailable())?;
+            if session != row.id && !armed {
                 return Ok(false);
             }
             self.rows
-                .update_session_status(target.id, "awaiting_handoff", false)
+                .update_session_status(session, "awaiting_handoff", false)
                 .await
                 .map_err(|_| unavailable())
         })
