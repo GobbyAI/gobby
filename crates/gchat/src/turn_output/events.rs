@@ -28,8 +28,8 @@ pub struct ToolCallEvent {
     pub arguments: Map<String, Value>,
     pub status: Option<String>,
     pub tool_kind: Option<String>,
-    pub locations: Vec<Value>,
-    pub content_blocks: Vec<Value>,
+    pub locations: Option<Vec<Value>>,
+    pub content_blocks: Option<Vec<Value>>,
     pub raw_output: Option<Value>,
 }
 
@@ -39,8 +39,8 @@ pub struct ToolResultEvent {
     pub success: bool,
     pub result: Option<Value>,
     pub error: Option<String>,
-    pub locations: Vec<Value>,
-    pub content_blocks: Vec<Value>,
+    pub locations: Option<Vec<Value>>,
+    pub content_blocks: Option<Vec<Value>>,
     pub raw_output: Option<Value>,
 }
 
