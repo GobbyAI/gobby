@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use gobby_sessions::variables::EDIT_LEDGERS;
 use serde_json::{Map, Value, json};
 
 const ALWAYS_REAPPLY: &[&str] = &[
@@ -167,9 +168,21 @@ fn activation_delta(
     pin: Option<&str>,
     identity_change: bool,
 ) -> Map<String, Value> {
+    let skipped: Vec<_> = EDIT_LEDGERS
+        .into_iter()
+        .filter(|name| change.definition_variable_names.contains(*name))
+        .collect();
+    if !skipped.is_empty() {
+        tracing::warn!(
+            definition = change.agent,
+            ?skipped,
+            "Definition declares edit ledgers; activation leaves them unchanged"
+        );
+    }
     let mut delta: Map<String, Value> = change
         .changes
         .iter()
+        .filter(|(key, _)| !EDIT_LEDGERS.contains(&key.as_str()))
         .filter(|(key, _)| {
             ALWAYS_REAPPLY.contains(&key.as_str())
                 || change.definition_variable_names.contains(key.as_str())
@@ -184,6 +197,7 @@ fn activation_delta(
         delta.extend(
             previous
                 .difference(&keys)
+                .filter(|key| !EDIT_LEDGERS.contains(*key))
                 .map(|key| (key.to_string(), Value::Null)),
         );
         if let Some(value) = change.changes.get("step_workflow_complete") {
