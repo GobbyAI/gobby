@@ -1850,8 +1850,14 @@ class _FrameHost:
                     writer.write((_WIRE_GOLDEN / "welcome.bin").read_bytes())
                     await writer.drain()
                 elif message["type"] == "attach_terminal":
+                    terminal_id = str(message["host_terminal_id"])
+                    # Attached: tag, created flag, length-prefixed id, attachment id.
+                    encoded_id = terminal_id.encode("utf-8")
+                    attached = bytes((8, 0, len(encoded_id))) + encoded_id + bytes((index + 1,))
+                    writer.write(len(attached).to_bytes(4, "little") + attached)
+                    await writer.drain()
                     self.attaches.put_nowait(
-                        (index, str(message["host_terminal_id"]), message.get("reservation_id"))
+                        (index, terminal_id, message.get("reservation_id"))
                     )
         except (asyncio.IncompleteReadError, ConnectionError):
             return
