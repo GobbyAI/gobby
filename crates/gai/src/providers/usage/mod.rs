@@ -2,6 +2,7 @@
 //! components per machine and provider, refreshed from usage reporters, and read as one
 //! four-state snapshot.
 
+mod agy;
 mod alerts;
 mod components;
 mod instant;
@@ -18,6 +19,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+pub(super) use agy::AgyUsage;
 pub use alerts::{AlertEdge, AlertSink};
 use components::PaneHints;
 pub use components::{

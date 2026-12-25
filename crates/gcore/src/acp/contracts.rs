@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 use super::diagnostics::initialize_diagnostic;
 use super::filesystem::{commit_atomic_write, resolve_contained as resolve_without_roots};
 use super::protocol::{cancel_preserving_interruption, prompt_idle_timeout};
-use super::transport::{ShutdownStep, stop_ladder, write_rpc_result};
+use super::transport::{SHUTDOWN_STEPS, ShutdownStep, next_shutdown_step, write_rpc_result};
 
-#[tokio::test]
-async fn acp_stop_uses_eof_terminate_kill_ladder() {
+#[test]
+fn acp_stop_uses_eof_terminate_kill_ladder() {
     use ShutdownStep::{CloseStdin, Kill, Terminate, Wait};
     let grace = Duration::from_secs(15);
     let full = [
@@ -21,14 +21,14 @@ async fn acp_stop_uses_eof_terminate_kill_ladder() {
         Kill,
         Wait(None),
     ];
-    for steps in [&full[..2], &full[..4], &full[..]] {
+    // The process exits during the first wait, the second, or the final reap.
+    for expected in [&full[..2], &full[..4], &full[..]] {
+        let mut steps = SHUTDOWN_STEPS.into_iter();
         let mut observed = Vec::new();
-        stop_ladder(async |step| {
+        while let Some(step) = next_shutdown_step(&mut steps, observed.len() == expected.len()) {
             observed.push(step);
-            observed.len() == steps.len()
-        })
-        .await;
-        assert_eq!(observed, steps);
+        }
+        assert_eq!(observed, expected);
     }
 }
 
