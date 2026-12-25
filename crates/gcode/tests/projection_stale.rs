@@ -444,6 +444,7 @@ mod serial_db {
         ignore = "requires PostgreSQL test database URL"
     )]
     fn an_interrupted_vector_sync_is_repaired_by_the_next_pass() {
+        // test-quality: allow SLEEP_IN_TEST -- bounded polling observes the fake service's paused PUT before killing the child.
         use std::process::Stdio;
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};

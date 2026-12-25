@@ -135,6 +135,7 @@ mod serial_db {
     )]
     #[serial_test::serial(serial_db)]
     fn an_interrupted_cli_index_is_repaired_without_a_daemon_fence() {
+        // test-quality: allow SLEEP_IN_TEST -- bounded polling observes a blocked PostgreSQL lock before killing the child.
         use std::process::Stdio;
 
         let project = TestProject::new("interrupted-cli-index");

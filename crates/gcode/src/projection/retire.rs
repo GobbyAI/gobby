@@ -112,6 +112,9 @@ fn retire_path(
     for hash in &plan.retired_hashes {
         if let Some(lease) = lease {
             let mut tx = conn.transaction()?;
+            // A generic client can open a savepoint. Refuse it here if it cannot
+            // set the isolation required for a fresh epoch read after the fence.
+            tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
             lease.guard(&mut tx)?;
             reset_retired_version(&mut tx, &project_param, path, hash)?;
             lease.check()?;
@@ -125,8 +128,10 @@ fn retire_path(
     if plan.delete_file_node {
         if let Some(lease) = lease {
             let mut tx = conn.transaction()?;
+            tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
             lease.guard(&mut tx)?;
             tx.rollback()?;
+            lease.check()?;
         }
         graph.delete_bare_file_node(path)?;
     }

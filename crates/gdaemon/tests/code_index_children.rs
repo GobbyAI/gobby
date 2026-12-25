@@ -18,11 +18,13 @@ const OWNER: &str = "GOBBY_TEST_CODE_INDEX_OWNER";
 
 #[test]
 fn sync_child_dies_with_its_owner() {
+    // test-quality: allow NO_ASSERTION -- owner_loss verifies the owner was killed and asserts that its child was reaped.
     owner_loss("sync_child_dies_with_its_owner", false);
 }
 
 #[test]
 fn maintenance_child_dies_with_its_owner() {
+    // test-quality: allow NO_ASSERTION -- owner_loss verifies the owner was killed and asserts that its child was reaped.
     owner_loss("maintenance_child_dies_with_its_owner", true);
 }
 

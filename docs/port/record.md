@@ -4535,6 +4535,8 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
   adding a child-side database fence would require a schema change. The
   accepted repair path is the next index or sync pass. The interrupted
   CLI index and vector sync cases exercise replay from persisted state.
+  If lease loss prevents grant revocation, the grant ends at its original
+  configured expiry, at most 24 hours after issue.
   FalkorDB and Qdrant cannot validate the daemon lease. An operation those
   stores already received can finish after lease loss. Daemon-side
   projection admission and PostgreSQL marks check the lease separately,

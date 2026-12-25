@@ -418,6 +418,7 @@ fn edits_notified_during_a_queued_whole_tree_run_are_indexed_after_it() {
 
 #[test]
 fn losing_the_lease_at_a_file_lock_prevents_the_edit_write() {
+    // test-quality: allow NO_ASSERTION -- interrupt_edit asserts scheduling, batch completion and persistent rows at observed barriers.
     with_gobby_home(
         "losing_the_lease_at_a_file_lock_prevents_the_edit_write",
         |home| {
@@ -429,6 +430,7 @@ fn losing_the_lease_at_a_file_lock_prevents_the_edit_write() {
 #[cfg(unix)]
 #[test]
 fn successor_skips_sync_while_the_previous_pass_owns_the_slot() {
+    // test-quality: allow NO_ASSERTION -- native_pass_with_active_child asserts child exit, successor exclusion and persisted effects.
     native_pass_with_active_child(
         "successor_skips_sync_while_the_previous_pass_owns_the_slot",
         ChildChange::Successor,
@@ -438,6 +440,7 @@ fn successor_skips_sync_while_the_previous_pass_owns_the_slot() {
 #[cfg(unix)]
 #[test]
 fn superseding_a_sync_lease_ends_its_child_without_stop() {
+    // test-quality: allow NO_ASSERTION -- native_pass_with_active_child asserts child exit, successor exclusion and persisted effects.
     native_pass_with_active_child(
         "superseding_a_sync_lease_ends_its_child_without_stop",
         ChildChange::SyncSuperseded,
@@ -447,6 +450,7 @@ fn superseding_a_sync_lease_ends_its_child_without_stop() {
 #[cfg(unix)]
 #[test]
 fn revoking_a_sync_lease_ends_its_child_without_stop() {
+    // test-quality: allow NO_ASSERTION -- native_pass_with_active_child asserts child exit, successor exclusion and persisted effects.
     native_pass_with_active_child(
         "revoking_a_sync_lease_ends_its_child_without_stop",
         ChildChange::SyncRevoked,
@@ -456,6 +460,7 @@ fn revoking_a_sync_lease_ends_its_child_without_stop() {
 #[cfg(unix)]
 #[test]
 fn superseding_a_maintenance_lease_ends_its_child_without_stop() {
+    // test-quality: allow NO_ASSERTION -- native_pass_with_active_child asserts child exit, successor exclusion and persisted effects.
     native_pass_with_active_child(
         "superseding_a_maintenance_lease_ends_its_child_without_stop",
         ChildChange::MaintenanceSuperseded,
@@ -465,6 +470,7 @@ fn superseding_a_maintenance_lease_ends_its_child_without_stop() {
 #[cfg(unix)]
 #[test]
 fn revoking_a_maintenance_lease_ends_its_child_without_stop() {
+    // test-quality: allow NO_ASSERTION -- native_pass_with_active_child asserts child exit, successor exclusion and persisted effects.
     native_pass_with_active_child(
         "revoking_a_maintenance_lease_ends_its_child_without_stop",
         ChildChange::MaintenanceRevoked,
@@ -728,20 +734,20 @@ echo '{}'
 }
 
 #[test]
-fn superseded_after_partition_cannot_commit_community_changes() {
+fn revoked_during_prior_community_read_cannot_commit_community_changes() {
     with_gobby_home(
-        "superseded_after_partition_cannot_commit_community_changes",
+        "revoked_during_prior_community_read_cannot_commit_community_changes",
         |home| {
             let hub = Hub::new();
             hub.publish(home, &json!({}));
             write(&hub.root, "src/edited.rs", "pub fn edited() {}\n");
             let trigger = Arc::new(EditTrigger::new());
-            let (step, _) = hub.fenced_step(home, &trigger);
+            let (step, pool) = hub.fenced_step(home, &trigger);
             let mut conn =
                 connect_readwrite_without_grant(hub.run.url()).expect("fixture database");
             let mut lock = conn.transaction().expect("hold the community read");
-            // The refresh takes the project row lock, builds its partition, then
-            // reads the prior communities. Earlier file and stats commits can finish.
+            // The final transaction takes the fence before reading the prior rows.
+            // The earlier file transaction and the partition build can finish.
             lock.batch_execute("LOCK TABLE code_communities IN ACCESS EXCLUSIVE MODE")
                 .expect("block the prior community read");
             trigger.notify_file_changed(&hub.root, Path::new("src/edited.rs"));
@@ -772,29 +778,43 @@ fn superseded_after_partition_cannot_commit_community_changes() {
                 )
                 .expect("check successor access during the read")
                 .get(0);
-            assert!(free, "the fence was held across the partition read");
-            lock.execute("UPDATE deployment_runtime SET fencing_epoch = 2", &[])
-                .expect("supersede before the community write");
+            assert!(!free, "the final transaction must already hold the fence");
+            pool.revoke_fence();
             lock.commit().expect("release the prior community read");
-            if !returned {
-                rt.block_on(run);
-            }
+            assert!(
+                !returned,
+                "the step must still be waiting on the prior rows"
+            );
+            let stopped = rt.block_on(run);
+            assert!(
+                !stopped.ok
+                    && stopped
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("lease")),
+                "expected local lease loss, got {stopped:?}"
+            );
             wait_for_batch(&hub, &trigger);
             let writes: i64 = conn
                 .query_one(
-                    "SELECT count(*) FROM code_indexed_project_states
-             WHERE community_input_digest IS NOT NULL OR partition_signature IS NOT NULL",
+                    "SELECT (SELECT count(*) FROM code_indexed_project_states
+             WHERE community_input_digest IS NOT NULL OR partition_signature IS NOT NULL)
+             + (SELECT count(*) FROM code_communities)",
                     &[],
                 )
                 .expect("read persisted partition state")
                 .get(0);
-            assert_eq!(writes, 0, "the old lease committed a community replacement");
+            assert_eq!(
+                writes, 0,
+                "the revoked lease committed a community replacement"
+            );
         },
     );
 }
 
 #[test]
 fn revoking_the_pool_at_a_file_lock_prevents_the_edit_write() {
+    // test-quality: allow NO_ASSERTION -- interrupt_edit asserts scheduling, batch completion and persistent rows at observed barriers.
     with_gobby_home(
         "revoking_the_pool_at_a_file_lock_prevents_the_edit_write",
         |home| {
@@ -805,6 +825,7 @@ fn revoking_the_pool_at_a_file_lock_prevents_the_edit_write() {
 
 #[test]
 fn stopping_a_live_lease_waits_for_the_locked_edit_batch() {
+    // test-quality: allow NO_ASSERTION -- interrupt_edit asserts scheduling, batch completion and persistent rows at observed barriers.
     with_gobby_home(
         "stopping_a_live_lease_waits_for_the_locked_edit_batch",
         |home| {
@@ -815,6 +836,7 @@ fn stopping_a_live_lease_waits_for_the_locked_edit_batch() {
 
 #[test]
 fn a_ready_root_starts_while_another_root_waits_for_a_file() {
+    // test-quality: allow NO_ASSERTION -- interrupt_edit asserts scheduling, batch completion and persistent rows at observed barriers.
     with_gobby_home(
         "a_ready_root_starts_while_another_root_waits_for_a_file",
         |home| {
@@ -825,6 +847,7 @@ fn a_ready_root_starts_while_another_root_waits_for_a_file() {
 
 #[test]
 fn disabling_edits_during_a_batch_prevents_another_start() {
+    // test-quality: allow NO_ASSERTION -- interrupt_edit asserts scheduling, batch completion and persistent rows at observed barriers.
     with_gobby_home(
         "disabling_edits_during_a_batch_prevents_another_start",
         |home| {
@@ -846,6 +869,7 @@ enum EditInterruption {
 
 #[test]
 fn a_superseded_overlay_cannot_commit_a_tombstone() {
+    // test-quality: allow NO_ASSERTION -- interrupt_edit asserts scheduling, batch completion and persistent rows at observed barriers.
     with_gobby_home("a_superseded_overlay_cannot_commit_a_tombstone", |home| {
         interrupt_edit(home, EditInterruption::OverlaySuperseded);
     });
@@ -853,6 +877,7 @@ fn a_superseded_overlay_cannot_commit_a_tombstone() {
 
 #[test]
 fn a_revoked_overlay_cannot_commit_a_tombstone() {
+    // test-quality: allow NO_ASSERTION -- interrupt_edit asserts scheduling, batch completion and persistent rows at observed barriers.
     with_gobby_home("a_revoked_overlay_cannot_commit_a_tombstone", |home| {
         interrupt_edit(home, EditInterruption::OverlayRevoked);
     });
@@ -1133,14 +1158,6 @@ fn the_step_indexes_edits_under_the_published_settings() {
             let outcome = attempt(&runtime, &step);
             assert!(outcome.ok, "{outcome:?}");
 
-            // The step does not wait for its batch. A root starts another one only once the
-            // first has ended, so a new notice that can start marks the end.
-            trigger.notify_file_changed(&hub.root, Path::new("src/kept.rs"));
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while take_pending(&trigger).is_empty() {
-                assert!(Instant::now() < deadline, "the step's batch never ended");
-                std::thread::sleep(Duration::from_millis(20));
-            }
             assert_eq!(
                 hub.selected(),
                 ["src/kept.rs"],

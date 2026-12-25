@@ -34,21 +34,25 @@ enum Authority {
 
 #[test]
 fn superseded_hub_refuses_every_store_mutation() {
+    // test-quality: allow NO_ASSERTION -- exercise_stores asserts the result and persisted state of every mutation for this authority.
     exercise_stores(Authority::Superseded);
 }
 
 #[test]
 fn revoked_hub_refuses_every_store_mutation() {
+    // test-quality: allow NO_ASSERTION -- exercise_stores asserts the result and persisted state of every mutation for this authority.
     exercise_stores(Authority::Revoked);
 }
 
 #[test]
 fn old_stores_refuse_every_mutation_after_pool_rebind() {
+    // test-quality: allow NO_ASSERTION -- exercise_stores asserts the result and persisted state of every mutation for this authority.
     exercise_stores(Authority::Rebound);
 }
 
 #[test]
 fn live_hub_commits_every_store_mutation() {
+    // test-quality: allow NO_ASSERTION -- exercise_stores asserts the result and persisted state of every mutation for this authority.
     exercise_stores(Authority::Live);
 }
 

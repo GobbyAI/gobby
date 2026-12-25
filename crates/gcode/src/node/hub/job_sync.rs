@@ -326,8 +326,6 @@ impl SyncHub {
         &self.machine_id
     }
 
-    /// Runs `statement` on the shared connection, opening it first when there is none.
-    /// Any failed statement drops the connection, so the next call opens a fresh one.
     pub fn with_lease(mut self, lease: IndexLease) -> Self {
         self.lease = Some(lease);
         self
@@ -357,6 +355,8 @@ impl SyncHub {
         })
     }
 
+    /// Runs `statement` on the shared connection, opening it first when there is none.
+    /// Any failed statement drops the connection, so the next call opens a fresh one.
     pub fn read<T>(
         &self,
         statement: impl FnOnce(&mut Client, &str) -> anyhow::Result<T>,

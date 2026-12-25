@@ -184,8 +184,8 @@ pub mod sync {
         Ok(transaction)
     }
 
-    /// For work that must take its own row locks before computing a replacement,
-    /// take the deployment lock only when the replacement is ready to write.
+    /// Acquire the deployment lock in a READ COMMITTED transaction before taking row locks.
+    /// Keep external work and replacement computation outside the fenced transaction.
     pub fn guard(
         transaction: &mut postgres::Transaction<'_>,
         fence: &WriteFence,

@@ -627,24 +627,28 @@ fn a_degraded_zero_exit_child_is_a_command_failure() {
 }
 
 #[cfg(unix)]
+// test-quality: allow NO_ASSERTION -- stop_child checks child exit and that the released child cannot persist a write.
 #[test]
 fn stopped_sync_reaps_its_child_before_returning() {
     stop_child(false, End::Stop);
 }
 
 #[cfg(unix)]
+// test-quality: allow NO_ASSERTION -- stop_child checks child exit and that the released child cannot persist a write.
 #[test]
 fn stopped_maintenance_reaps_its_child_before_returning() {
     stop_child(true, End::Stop);
 }
 
 #[cfg(unix)]
+// test-quality: allow NO_ASSERTION -- stop_child checks child exit and that the released child cannot persist a write.
 #[test]
 fn dropping_the_driver_future_cancels_the_sync_child() {
     stop_child(false, End::Drop);
 }
 
 #[cfg(unix)]
+// test-quality: allow NO_ASSERTION -- stop_child checks child exit and that the released child cannot persist a write.
 #[test]
 fn a_maintenance_child_cannot_write_after_the_pass_deadline_and_stop() {
     stop_child(true, End::Deadline);

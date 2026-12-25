@@ -220,11 +220,13 @@ async fn target_not_admitted_issues_nothing() -> Result<()> {
 
 #[tokio::test]
 async fn revoked_pool_refuses_maintenance_mint_and_revoke() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- lose_maintenance_lease checks issue and revoke refusals plus the surviving binding rows.
     lose_maintenance_lease(true).await
 }
 
 #[tokio::test]
 async fn superseded_issuer_cannot_use_the_successors_pool_binding() -> Result<()> {
+    // test-quality: allow NO_ASSERTION -- lose_maintenance_lease checks issue and revoke refusals plus the surviving binding rows.
     lose_maintenance_lease(false).await
 }
 

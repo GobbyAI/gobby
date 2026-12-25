@@ -134,10 +134,7 @@ pub(super) fn resolve_pending_in_chunks(
         }
         let mut tx = {
             let mut timings = IndexTimings::counted("local_import_calls.begin");
-            let tx = conn
-                .build_transaction()
-                .isolation_level(postgres::IsolationLevel::ReadCommitted)
-                .start()?;
+            let tx = db::transaction(conn, lease)?;
             timings.statement_completed();
             tx
         };
@@ -167,9 +164,6 @@ pub(super) fn resolve_pending_in_chunks(
                 }
             }
         }
-        if let Some(lease) = lease {
-            lease.guard(&mut tx)?;
-        }
         let replaced = api::promote_local_import_calls(&mut tx, project_id, chunk, &replacements)?;
         // Only a hit whose pending row was still stored adds a CALLS edge to its owner.
         let promoted_owners = chunk
@@ -186,6 +180,9 @@ pub(super) fn resolve_pending_in_chunks(
                 db::dirty_graph_sync_for_file(&mut tx, project_id, file_path, content_hash)?;
                 timings.statement_completed();
             }
+        }
+        if let Some(lease) = lease {
+            lease.check()?;
         }
         IndexTimings::sql("local_import_calls.commit", || tx.commit())?;
         repair.pending += chunk.len();
@@ -420,10 +417,7 @@ fn resolve_pending_local_import_inheritance(
     }
     let resolved_count = to_promote.len();
     for chunk in to_promote.chunks(INHERITANCE_PROMOTION_BATCH) {
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(postgres::IsolationLevel::ReadCommitted)
-            .start()?;
+        let mut tx = db::transaction(conn, lease)?;
         api::lock_version_owners(
             &mut tx,
             project_id,
@@ -431,9 +425,6 @@ fn resolve_pending_local_import_inheritance(
                 .iter()
                 .map(|(original, _)| (original.file_path.as_str(), original.content_hash.as_str())),
         )?;
-        if let Some(lease) = lease {
-            lease.guard(&mut tx)?;
-        }
         let mut changed = Vec::with_capacity(chunk.len());
         for (original, updated) in chunk {
             // A row a reparse has since retired is not resurrected and dirties nothing.
@@ -446,6 +437,9 @@ fn resolve_pending_local_import_inheritance(
                 )?;
                 changed.push(original.file_path.clone());
             }
+        }
+        if let Some(lease) = lease {
+            lease.check()?;
         }
         tx.commit()?;
         owners.extend(changed);
