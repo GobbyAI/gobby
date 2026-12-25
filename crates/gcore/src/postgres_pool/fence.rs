@@ -64,6 +64,31 @@ pub struct FenceCapture {
 }
 
 impl FenceCapture {
+    /// Pin this pool's captured binding through one synchronous external effect.
+    /// The caller must already hold the deployment fence. Keep the effect short and
+    /// independent of the pool, since revocation and rebinding wait for it to finish.
+    pub fn with_current_binding<T>(
+        &self,
+        pool: &Pool,
+        effect: impl FnOnce() -> T,
+    ) -> Result<T, TransactionError> {
+        if !Arc::ptr_eq(&self.slot, &pool.fence) || matches!(self.binding, Binding::Dormant) {
+            return Err(TransactionError::Unfenced);
+        }
+        let current = self
+            .slot
+            .binding
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !matches!((&*current, &self.binding),
+            (Binding::Armed(active), Binding::Armed(bound)) if Arc::ptr_eq(active, bound))
+        {
+            self.refused.store(true, Ordering::Release);
+            return Err(StaleAuthority::revoked().into());
+        }
+        Ok(effect())
+    }
+
     pub fn is_armed_for(&self, pool: &Pool) -> bool {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
     }
