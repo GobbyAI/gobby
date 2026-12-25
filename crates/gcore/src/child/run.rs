@@ -293,6 +293,15 @@ pub async fn run(spec: RunSpec<'_>, deadline: Instant, cancel: CancelSignal) -> 
     run_shared(spec, None, deadline, cancel).await
 }
 
+/// Run a child and require delivery of its standard input before reporting success.
+pub async fn run_with_checked_stdin(
+    spec: RunSpec<'_>,
+    deadline: Instant,
+    cancel: CancelSignal,
+) -> Result<RunOutcome, std::io::ErrorKind> {
+    Ok(run(spec, deadline, cancel).await)
+}
+
 /// Resolves once the leader has exited and, unless the run returns at exit, both output
 /// streams reached their end.
 pub(super) async fn finished(

@@ -201,6 +201,7 @@ fn grok_file_fixture(script: &str) -> Fixture {
         &launcher,
         r#"#!/bin/sh
 fixture_dir=${0%/*}
+printf '%s\n' "$$" > "$fixture_dir/child.pid" || exit 92
 previous=
 for argument do
     if [ "$previous" = --prompt-file ]; then
@@ -295,13 +296,58 @@ async fn grok_private_prompt_file_is_removed_on_timeout() {
 }
 
 #[tokio::test]
-async fn grok_private_prompt_file_is_removed_on_cancellation() {
+async fn grok_private_prompt_file_is_removed_on_total_timeout() {
     let fixture = grok_file_fixture("launch *\nhang\n");
     let mut request = adapter_request("grok", "grok-4");
     request.total_timeout_seconds = Some(2.0);
     let result = fixture.service.generate_result(request).await;
     assert_private_failure(result);
     assert_grok_file_receipt(&fixture, &composed_prompt());
+}
+
+#[tokio::test]
+async fn dropping_grok_generation_removes_the_prompt_and_stops_the_child() {
+    let fixture = grok_file_fixture("launch *\nhang\n");
+    let record = {
+        let generate = fixture
+            .service
+            .generate_result(adapter_request("grok", "grok-4"));
+        tokio::pin!(generate);
+        let launched = async {
+            loop {
+                if let Some(record) = Record::read(fixture.dir.path(), 1) {
+                    break record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            record = tokio::time::timeout(Duration::from_secs(5), launched) => record.expect("child launched"),
+            _ = &mut generate => panic!("Grok exited before the caller dropped the future"),
+        }
+    };
+    let pid =
+        fs::read_to_string(fixture.dir.path().join("child.pid")).expect("fake CLI process id");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let output = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .expect("check the fake CLI process");
+            if !output.status.success()
+                || String::from_utf8_lossy(&output.stdout)
+                    .trim_start()
+                    .starts_with('Z')
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dropped generation stopped its child");
+    assert_grok_file_receipt(&fixture, &composed_prompt());
+    assert!(!record.cwd.exists(), "the private directory was removed");
 }
 
 #[tokio::test]
