@@ -160,6 +160,53 @@ pub(crate) async fn task_scope_refusal(
         })
 }
 
+/// Whether a normalized definition body declares `capability` (`AgentDefinitionBody.holds`).
+pub(super) fn holds(agent: &Value, capability: &str) -> bool {
+    agent["capabilities"]
+        .as_array()
+        .is_some_and(|held| held.iter().any(|entry| entry == capability))
+}
+
+/// Whether `agent` holds `land_tasks` and its landing scope takes in the task.
+pub(super) async fn agent_may_land(
+    tx: &Transaction<'_>,
+    task_id: Uuid,
+    session_id: Uuid,
+    agent: &Value,
+) -> Result<bool, CloseRefusal> {
+    if !holds(agent, "land_tasks") {
+        return Ok(false);
+    }
+    let Some(task) = ScopedTask::read(tx, task_id).await? else {
+        return Ok(false);
+    };
+    let refusal = task
+        .refusal(tx, session_id, &agent["task_land_scope"], false)
+        .await?;
+    Ok(refusal.is_none())
+}
+
+/// `_manages_task` (`tasks/land_commit.py:374-392`): the caller is a session of this machine
+/// whose own installed definition may land the task. The `default` fallback grants nothing.
+pub(super) async fn may_land(
+    tx: &Transaction<'_>,
+    task_id: Uuid,
+    session_id: Uuid,
+    machine: Uuid,
+) -> Result<bool, CloseRefusal> {
+    let Some(session) = Session::read(tx, session_id).await? else {
+        return Ok(false);
+    };
+    if session.machine_id != Some(machine.to_string()) {
+        return Ok(false);
+    }
+    let role = agent_type(tx, session_id).await?;
+    match session_definition(tx, &session, role.as_ref()).await? {
+        Some(resolved) => agent_may_land(tx, task_id, session_id, &resolved.agent).await,
+        None => Ok(false),
+    }
+}
+
 /// The task fields a declared task scope reads.
 struct ScopedTask {
     id: Uuid,

@@ -457,6 +457,25 @@ async fn git_index_runner_overlays_only_the_inherited_index() {
 }
 
 #[tokio::test]
+async fn git_variables_runner_adds_to_the_inherited_environment() {
+    let fx = Fixture::new();
+    let git = fx.base(&[
+        ("GIT_INDEX_FILE", "original-index"),
+        ("GOBBY_BASE_ONLY", "inherited"),
+    ]);
+    let derived = git.with_variables([("GIT_INDEX_FILE", "named-index")]);
+
+    let outcome = derived.run(request(&fx.repo, &["probe"], LONG)).await;
+    assert!(exited_ok(&outcome), "{outcome:?}");
+    assert_eq!(fx.read("base_only"), "inherited");
+    assert_eq!(fx.read("index_file"), "named-index");
+
+    let outcome = git.run(request(&fx.repo, &["probe"], LONG)).await;
+    assert!(exited_ok(&outcome), "{outcome:?}");
+    assert_eq!(fx.read("index_file"), "original-index");
+}
+
+#[tokio::test]
 async fn git_missing_cwd_has_distinct_mapping() {
     let fx = Fixture::new();
     let git = fx.base(&[]);

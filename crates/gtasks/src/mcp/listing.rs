@@ -329,7 +329,7 @@ pub(super) async fn list_tasks(
     let task_types = text("task_type")
         .map(task_type_filter_values)
         .transpose()
-        .map_err(raised)?;
+        .map_err(ToolError::InvalidArguments)?;
     let labels = arguments.strings("labels");
     let filters = ListFilters {
         project,
@@ -345,7 +345,7 @@ pub(super) async fn list_tasks(
         updated_since,
         state: arguments.str("state"),
         candidate: arguments.bool("candidate"),
-        sort: sort(arguments.str("sort_by")).map_err(raised)?,
+        sort: sort(arguments.str("sort_by")).map_err(ToolError::InvalidArguments)?,
         ..ListFilters::default()
     };
     let page = list_tasks_snapshot(&mut client, &filters, limit, offset)
