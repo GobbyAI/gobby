@@ -993,7 +993,8 @@ async fn a_failed_expiry_step_skips_only_its_later_siblings() {
     };
     let client = connect(database.url()).await;
     seed_world(&client).await;
-    // The row named in synthetic_fault refuses every change.
+    // A change to the row named in synthetic_fault fails as a lost connection does. An ordinary
+    // refusal would skip only that session.
     client
         .batch_execute(
             "CREATE TABLE synthetic_fault (step text NOT NULL);
@@ -1008,7 +1009,7 @@ async fn a_failed_expiry_step_skips_only_its_later_siblings() {
                  IF EXISTS (SELECT 1 FROM sessions s
                             JOIN synthetic_fault f ON f.step = s.external_id
                             WHERE s.id = owner) THEN
-                     RAISE EXCEPTION 'synthetic fault';
+                     RAISE EXCEPTION 'synthetic fault' USING ERRCODE = 'connection_failure';
                  END IF;
                  IF TG_OP = 'DELETE' THEN
                      RETURN OLD;
