@@ -25,7 +25,7 @@ use crate::node_commands::{
 #[cfg(unix)]
 use crate::node_commands::{CancelSignal, ExitReason, WriteKind};
 #[cfg(unix)]
-use crate::pane_detection::pane_fingerprint;
+use crate::pane_detection::{PROMPT_PANE_BYTES, PROMPT_PANE_LINES, pane_fingerprint};
 #[cfg(unix)]
 use gobby_terminals::control::{
     ControlError, KillSignal, WriteKind as TerminalWriteKind, WriteRequest,
@@ -56,12 +56,6 @@ const SEED_TIMEOUT: Duration = Duration::from_secs(180);
 /// Providers a spawn may name. Each maps to a command in `provider_command`.
 #[cfg(unix)]
 const PROVIDERS: [&str; 5] = ["claude", "codex", "grok", "droid", "agy"];
-/// The pane window a guarded attention answer is fingerprinted over, as Python's respond
-/// captures it: 15 lines within the host's default byte bound.
-#[cfg(unix)]
-const PROMPT_PANE_LINES: usize = 15;
-#[cfg(unix)]
-const PROMPT_PANE_BYTES: usize = 262_144;
 
 /// One admitted command. A reply decided at admission still waits for its run's earlier turns
 /// when it names a run; a cancel or write waits for them before it acts.

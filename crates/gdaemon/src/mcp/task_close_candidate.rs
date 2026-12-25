@@ -11,7 +11,10 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_tasks::close::envelope::ForeignClosePaths;
 use gobby_tasks::closure::ClosureEvaluator;
-use gobby_tasks::mcp::{CloseCandidateServices, Fragment, close_candidate_fragments};
+use gobby_tasks::mcp::{
+    CloseCandidateServices, Fragment, attestation_fragment, close_candidate_fragments,
+    commit_link_candidate_fragments,
+};
 use gobby_workflows::engine::FactReads;
 use gobby_workflows::seams::admission::DefinitionAdmission;
 use uuid::Uuid;
@@ -75,8 +78,8 @@ pub fn fragments(
         pool: Arc::clone(&pool),
         machine,
     });
-    close_candidate_fragments(
-        pool,
+    let mut fragments = close_candidate_fragments(
+        Arc::clone(&pool),
         CloseCandidateServices {
             machine,
             evaluator,
@@ -84,5 +87,11 @@ pub fn fragments(
             admission: Arc::new(DefinitionAdmission),
             publisher,
         },
-    )
+    );
+    fragments.extend(commit_link_candidate_fragments(
+        Arc::clone(&pool),
+        machine.to_string(),
+    ));
+    fragments.push(attestation_fragment(pool));
+    fragments
 }

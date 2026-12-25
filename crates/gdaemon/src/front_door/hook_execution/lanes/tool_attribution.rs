@@ -1,6 +1,6 @@
 //! The tool attribution lane: event normalization, handoff scheduling, shell receipts and skill
 //! metadata. The door resolves the project before a tool hook runs, so the lane resolves none.
-//! Edit index notification is unbound.
+//! Successful local edits notify the shared index trigger after attribution commits.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::Context as _;
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::{
     hook_ledger::EpochScope, postgres_pool::Transaction, route_family::BoxFut,
     session_variables::SessionVariableMutation,
@@ -195,6 +196,19 @@ pub(super) fn services(
     })
 }
 
+/// The trigger canonicalizes paths and takes a lock. Neither belongs on the hook response path.
+fn index_notifier(trigger: &Arc<EditTrigger>) -> impl Fn(Uuid, &str, &str) + Sync + '_ {
+    move |_, root, path| {
+        let trigger = Arc::clone(trigger);
+        let root = PathBuf::from(root);
+        let path = PathBuf::from(path);
+        // Detach the notification. The worker owns batching and retries.
+        drop(tokio::task::spawn_blocking(move || {
+            trigger.notify_file_changed(&root, &path);
+        }));
+    }
+}
+
 /// The owners for one delivery; `scope` is that delivery's, never cached.
 pub(super) fn bundle<'a>(
     handles: &'a LaneHandles,
@@ -209,7 +223,6 @@ pub(super) fn bundle<'a>(
             scope,
             handles.hub,
         ),
-        notify_index: None,
         skills: services,
     }
 }

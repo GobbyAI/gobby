@@ -17,7 +17,11 @@ use crate::AiState;
 use crate::config::{AiConfigSnapshot, SecretSource};
 use crate::host::{AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError};
 
-struct FixtureIo(Option<PathBuf>);
+#[derive(Default)]
+struct FixtureIo {
+    program: Option<PathBuf>,
+    prompt_file: Option<PathBuf>,
+}
 
 #[tokio::test(start_paused = true)]
 async fn hard_deadline_reserves_cleanup_after_the_model_budget_when_time_allows() {
@@ -38,38 +42,48 @@ async fn hard_deadline_reserves_cleanup_after_the_model_budget_when_time_allows(
 
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn cli_preparation_at_the_model_cutoff_cannot_launch() -> std::io::Result<()> {
+async fn grok_preparation_at_the_model_cutoff_removes_the_prompt_without_launching()
+-> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir()?;
-    let program = dir.path().join("agy");
+    let program = dir.path().join("grok");
     std::fs::write(&program, "#!/bin/sh\ntouch \"${0%/*}/launched\"\n")?;
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
     let (_, config) = watch::channel(Some(snapshot(1, 1)));
+    let workspace = tempfile::tempdir_in(dir.path())?;
+    let prompt_file = workspace.path().join("prompt.txt");
     let state = AiState::new(
         config,
-        Arc::new(FixtureIo(None)),
-        Arc::new(FixtureIo(Some(program))),
+        Arc::new(FixtureIo::default()),
+        Arc::new(FixtureIo {
+            program: Some(program),
+            prompt_file: Some(prompt_file.clone()),
+        }),
     );
     let (_cancel, signal) = watch::channel(false);
     let cutoff = tokio::time::Instant::now();
     let window = super::cli_runner::LaunchWindow::new(cutoff);
 
-    let result = super::cli_runner::generate(
+    let result = super::cli_runner::generate_once(
         &state,
-        "agy",
+        "grok",
         &super::TextGenerationRequest::default(),
-        (Some("gemini-3.7-flash"), None),
-        (8.0, Some(&window)),
+        (Some("grok-4"), None),
+        (8.0, cutoff.into_std(), Some(&window)),
         signal,
-        None,
+        (None, || Ok(workspace)),
     )
     .await;
 
     assert_eq!(tokio::time::Instant::now(), cutoff);
-    assert_eq!(result.err(), Some(super::cancellation_error()));
+    assert_eq!(
+        result.err().map(|failure| failure.into_error()),
+        Some(super::cancellation_error())
+    );
     assert!(!window.started());
     assert!(!dir.path().join("launched").exists());
+    assert!(!prompt_file.exists());
     Ok(())
 }
 
@@ -83,7 +97,13 @@ impl AiHost for FixtureIo {
     }
 
     fn which(&self, _: &str) -> Option<PathBuf> {
-        self.0.clone()
+        if let Some(prompt_file) = &self.prompt_file {
+            assert!(
+                prompt_file.is_file(),
+                "Grok prepared its prompt before launch"
+            );
+        }
+        self.program.clone()
     }
 
     fn jitter(&self, low: f64, _: f64) -> f64 {
@@ -125,7 +145,8 @@ fn snapshot(revision: i64, limit: u64) -> Arc<AiConfigSnapshot> {
 #[tokio::test]
 async fn spawn_cold_limit_follows_config_published_after_service_creation() {
     let (publish, config) = watch::channel(None);
-    let state = AiState::new(config, Arc::new(FixtureIo(None)), Arc::new(FixtureIo(None)));
+    let io = Arc::new(FixtureIo::default());
+    let state = AiState::new(config, io.clone(), io);
     let service = TextGenerationService::new(state);
 
     publish.send_replace(Some(snapshot(1, 1)));
@@ -147,7 +168,8 @@ async fn spawn_cold_limit_follows_config_published_after_service_creation() {
 #[tokio::test]
 async fn spawn_cold_limit_is_shared_across_services_on_the_same_state() {
     let (_publish, config) = watch::channel(Some(snapshot(1, 1)));
-    let state = AiState::new(config, Arc::new(FixtureIo(None)), Arc::new(FixtureIo(None)));
+    let io = Arc::new(FixtureIo::default());
+    let state = AiState::new(config, io.clone(), io);
     let general = TextGenerationService::new(Arc::clone(&state));
     let router = TextGenerationService::new(state);
     let holder = general.acquire_spawn_cold().await;
@@ -184,7 +206,8 @@ impl Wake for AdmissionWake {
 #[tokio::test]
 async fn spawn_cold_limit_updates_admission_while_slots_are_held() {
     let (publish, config) = watch::channel(Some(snapshot(1, 1)));
-    let state = AiState::new(config, Arc::new(FixtureIo(None)), Arc::new(FixtureIo(None)));
+    let io = Arc::new(FixtureIo::default());
+    let state = AiState::new(config, io.clone(), io);
     let service = TextGenerationService::new(state);
     let first = service.acquire_spawn_cold().await;
 

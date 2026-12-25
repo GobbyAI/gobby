@@ -80,9 +80,11 @@ pub(super) async fn retry_orphans(
     if ids.is_empty() {
         return Ok(());
     }
-    let client = db.get().await.map_err(DomainError::internal)?;
-    let existing: std::collections::HashSet<Uuid> = client
-        .query(
+    // A run's row commits before its output is captured, so listing first means a listed file
+    // without a row has lost it. Run IDs are never reused: the file stays an orphan even if the
+    // lease is lost after this commit.
+    let existing = write(db, async |tx| {
+        tx.query(
             "SELECT id FROM cron_runs WHERE id = ANY($1::uuid[])",
             &[&ids],
         )
@@ -90,8 +92,9 @@ pub(super) async fn retry_orphans(
         .map_err(storage_error)?
         .into_iter()
         .map(|row| row.try_get(0).map_err(storage_error))
-        .collect::<Result<_, _>>()?;
-    drop(client);
+        .collect::<Result<std::collections::HashSet<Uuid>, _>>()
+    })
+    .await?;
     let orphaned = ids
         .into_iter()
         .filter(|id| !existing.contains(id))

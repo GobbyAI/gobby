@@ -123,7 +123,7 @@ pub(super) async fn generate(
                     selection,
                     (timeout_seconds, limit, window),
                     signal.clone(),
-                    None,
+                    (None, workspace),
                 )
                 .await
             },
@@ -150,20 +150,23 @@ pub(super) async fn generate(
         selection,
         (timeout_seconds, limit, window),
         signal,
-        endpoint,
+        (endpoint, workspace),
     )
     .await
     .map_err(AttemptFailure::into_error)
 }
 
-async fn generate_once(
+pub(super) async fn generate_once(
     state: &AiState,
     provider: &str,
     request: &TextGenerationRequest,
     selection: (Option<&str>, Option<&str>),
     (timeout_seconds, limit, window): (f64, Instant, Option<&LaunchWindow>),
     signal: watch::Receiver<bool>,
-    endpoint: Option<Endpoint>,
+    (endpoint, make_workspace): (
+        Option<Endpoint>,
+        impl FnOnce() -> Result<tempfile::TempDir, GenerationError> + Send + 'static,
+    ),
 ) -> Result<TextResult, AttemptFailure> {
     let prepared_images = if provider == "codex"
         && let Some(images) = request.images.as_deref()
@@ -172,9 +175,13 @@ async fn generate_once(
     } else {
         Vec::new()
     };
+    let file_prompt = (provider == "grok").then(|| adapters::compose_prompt(request, true));
     // On a cancel the detached task keeps the workspace it made and removes it as it ends.
     let making = tokio::task::spawn_blocking(move || {
-        let cwd = workspace()?;
+        let cwd = make_workspace()?;
+        if let Some(prompt) = file_prompt {
+            adapters::grok::write_prompt(cwd.path(), &prompt)?;
+        }
         let paths = adapters::codex_images::materialize(&prepared_images, cwd.path())?;
         Ok::<_, GenerationError>((cwd, paths))
     });
@@ -226,8 +233,11 @@ async fn generate_once(
         let run_cancel = cancel.clone();
         let call = async move {
             match stage {
-                Some(stage) => child::run_staged(spec, stage, limit, run_cancel).await,
-                None => child::run(spec, limit, run_cancel).await,
+                Some(stage) => Ok(child::run_staged(spec, stage, limit, run_cancel).await),
+                None if matches!(provider, "agy" | "droid") => {
+                    child::run_with_checked_stdin(spec, limit, run_cancel).await
+                }
+                None => Ok(child::run(spec, limit, run_cancel).await),
             }
         };
         tokio::pin!(call);
@@ -239,6 +249,9 @@ async fn generate_once(
                 return Err(cancellation_error().into());
             }
         };
+        let outcome = outcome.map_err(|kind| {
+            GenerationError::Failed(format!("Could not deliver the CLI prompt ({kind:?})"))
+        })?;
         match outcome {
             RunOutcome::Exited {
                 code: 0, capture, ..
@@ -312,12 +325,15 @@ async fn generate_once(
         }
     }
     .await;
-    // Removing the workspace tree is file work too. TempDir's drop already ignores removal
-    // errors, and a join error (a panic or runtime shutdown) leaves only the tree behind, so the
-    // generation result stands either way. A cancel, set before or during the removal, detaches
-    // it rather than awaiting it; the detached task keeps owning the tree.
+    // Keep filesystem removal off the async worker. The blocking task owns the directory even
+    // when the caller drops the future. A daemon crash can leave this private directory behind.
     let removal = tokio::task::spawn_blocking(move || drop(cwd));
-    let _ = unless_cancelled(removal, signal).await;
+    if provider == "grok" {
+        // Once a prompt file has been published, complete its cleanup before returning.
+        let _ = removal.await;
+    } else {
+        let _ = unless_cancelled(removal, signal).await;
+    }
     result
 }
 

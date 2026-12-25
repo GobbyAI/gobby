@@ -75,11 +75,11 @@ pub async fn run_workspace_cron(workspaces_root: &Path) -> Result<String> {
         .context("resolve workspace root")?;
     let mut committed = 0;
     let mut failed = 0;
+    let mut invalid_names = 0;
     let git = backup_git();
     for name in names {
         let Some(name) = name.to_str() else {
-            failed += 1;
-            tracing::warn!("workspace project directory name is not UTF-8");
+            invalid_names += 1;
             continue;
         };
         let repo = WorkspaceRepo {
@@ -93,11 +93,20 @@ pub async fn run_workspace_cron(workspaces_root: &Path) -> Result<String> {
             repo.maybe_gc().await
         }
         .await;
-        if let Err(error) = result {
+        if result.is_err() {
             failed += 1;
-            tracing::warn!(project = %name, %error, "agent workspace backup failed");
         }
     }
+    if invalid_names > 0 {
+        tracing::warn!(
+            count = invalid_names,
+            "workspace project directory name is not UTF-8"
+        );
+    }
+    if failed > 0 {
+        tracing::warn!(count = failed, "agent workspace backup failed");
+    }
+    failed += invalid_names;
     Ok(format!(
         "agent workspaces: {committed} committed, {failed} failed"
     ))
