@@ -1,10 +1,11 @@
 use std::ffi::OsString;
 use std::fs;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 
 use gobby_core::child::ProviderEnvironment;
 use gobby_core::project::code_index_id_for_root;
 use serde_json::json;
+use tokio::sync::Notify;
 
 use super::super::maintenance_launch::LaunchLease;
 use super::tests::{fake_gcode, wait_for_fixture};
@@ -16,10 +17,24 @@ struct Store {
     unregistered: Option<String>,
     receipt_fails: bool,
     receipts: Mutex<Vec<NightlyReconcileReceipt>>,
+    inventory_gate: Option<InventoryGate>,
+}
+
+struct InventoryGate {
+    started: Arc<Notify>,
+    resume: Mutex<mpsc::Receiver<()>>,
 }
 
 impl NightlyStore for Store {
     fn list_projects(&self) -> Result<Vec<IndexedProject>, StoreError> {
+        if let Some(gate) = &self.inventory_gate {
+            gate.started.notify_one();
+            gate.resume
+                .lock()
+                .expect("inventory gate")
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release project inventory");
+        }
         Ok(self.projects.clone())
     }
 
@@ -619,4 +634,51 @@ async fn dropping_an_active_pass_cancels_children_and_retains_its_slot_until_rev
         *events.lock().expect("events"),
         ["open:discarded", "release:discarded"]
     );
+}
+
+#[tokio::test]
+async fn dropping_a_pass_during_inventory_keeps_the_slot_and_admits_no_project() {
+    let fixture = tempfile::tempdir().expect("temporary fixture");
+    let inventory_started = Arc::new(Notify::new());
+    let (resume, blocked) = mpsc::channel();
+    let store = Arc::new(Store {
+        projects: vec![project(fixture.path(), "discarded")],
+        inventory_gate: Some(InventoryGate {
+            started: Arc::clone(&inventory_started),
+            resume: Mutex::new(blocked),
+        }),
+        ..Store::default()
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let job = NightlyJob::new(
+        fake_gcode(fixture.path(), "#!/bin/sh\nexit 7\n"),
+        Arc::new(Launch {
+            events: Arc::clone(&events),
+            pid: None,
+        }),
+        store,
+    );
+    let (_sender, stop) = watch::channel(false);
+    let mut pass = Box::pin(job.run("inventory-pass", settings(fixture.path(), false), stop));
+    tokio::select! {
+        result = &mut pass => panic!("pass finished before inventory started: {result:?}"),
+        started = tokio::time::timeout(Duration::from_secs(5), inventory_started.notified()) => {
+            started.expect("project inventory started");
+        }
+    }
+
+    drop(pass);
+    let retained = job.slot.is_busy();
+    resume.send(()).expect("release project inventory");
+    assert!(
+        retained,
+        "dropping the caller released the slot during inventory"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_fixture(|| (!job.slot.is_busy()).then_some(())),
+    )
+    .await
+    .expect("slot released after inventory finished");
+    assert!(events.lock().expect("events").is_empty());
 }
