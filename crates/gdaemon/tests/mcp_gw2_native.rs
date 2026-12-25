@@ -37,6 +37,8 @@ const NATIVE_PROJECT: &str = "fixture_native_gateway_project";
 
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
+#[path = "mcp_gw2_native_task_reads.rs"]
+mod native_task_reads;
 
 /// A harness on the native mount with [`GET_TASK`] and [`GET_FILES`] compiled Native.
 fn native_harness() -> GatewayHarness {
@@ -295,6 +297,37 @@ fn a_full_task_read_offloads_the_complete_native_reply() {
         "the full task read",
     );
 
+    // Python admits a task write from a session whose definition is active.
+    const WRITER: &str = "fixture-task-writer";
+    harness.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2, $3::text::jsonb, true)",
+        &[
+            &SEED_PROJECT_ID,
+            &WRITER,
+            &json!({"capabilities": [], "surfaces": [], "workflows": {"rule_selectors": {}}})
+                .to_string(),
+        ],
+    );
+    harness.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)
+         ON CONFLICT (session_id) DO UPDATE
+         SET variables = session_variables.variables || EXCLUDED.variables",
+        &[
+            &agent.session_id,
+            &json!({"_agent_type": WRITER}).to_string(),
+        ],
+    );
+    let python_writes = || {
+        let log = harness.backend_log();
+        log.iter()
+            .filter(|record| {
+                record["event"] == "internal_call" && record["tool_name"] == "update_task"
+            })
+            .count()
+    };
+    assert_eq!(python_writes(), 0);
     let python_before = python_runs(&harness);
     let (status, updated) = post(
         &harness,
@@ -311,7 +344,7 @@ fn a_full_task_read_offloads_the_complete_native_reply() {
         (200, &json!(true)),
         "{updated}"
     );
-    assert_eq!(python_runs(&harness), python_before + 1);
+    assert_eq!(python_writes(), 1, "Python ran the write");
     let (status, answer) = post(&harness, CALL_PATH, &agent.headers(), &body);
     assert_eq!((status, &answer["success"]), (200, &json!(true)));
     let fresh_id = answer["result"]["result_id"]
@@ -325,7 +358,7 @@ fn a_full_task_read_offloads_the_complete_native_reply() {
     let content: String = rows[0].get(0);
     let fresh: Value = serde_json::from_str(&content).expect("the fresh task is complete JSON");
     assert_eq!(fresh["title"], "Updated by the Python Tasks tool");
-    assert_eq!(python_runs(&harness), python_before + 1);
+    assert_eq!(python_runs(&harness), python_before, "Python ran a read");
     harness.teardown();
 }
 

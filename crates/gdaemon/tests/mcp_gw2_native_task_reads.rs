@@ -1,0 +1,304 @@
+//! The two Tasks reads production compiles Native, answered beside Python's own tools: one full
+//! daemon runs both tools in Python, the other runs both Native, and every synthetic case must
+//! answer the same status and the same JSON text on each.
+
+use super::*;
+
+const LIST_TASKS: &str = "list_tasks";
+/// The agents' project's tasks, numbered in this order from `#1`.
+const EPIC: &str = "7e000000-0000-4000-8000-000000000c01";
+const BLOCKER: &str = "7e000000-0000-4000-8000-000000000c02";
+const BLOCKED: &str = "7e000000-0000-4000-8000-000000000c03";
+const CLOSED: &str = "7e000000-0000-4000-8000-000000000c04";
+const ESCALATED: &str = "7e000000-0000-4000-8000-000000000c05";
+/// The other project's `#1`.
+const FOREIGN: &str = "7e000000-0000-4000-8000-000000000c06";
+const MISSING: &str = "7e000000-0000-4000-8000-000000000cff";
+const ATTESTATION: &str = "7e000000-0000-4000-8000-000000000ca1";
+const AUTHOR: &str = "7e000000-0000-4000-8000-000000000ca2";
+/// Stands for the calling session, whose id differs between the two daemons.
+const CALLER: &str = "<caller>";
+
+/// A daemon with both reads Native, or both left to Python.
+fn harness(native: bool) -> GatewayHarness {
+    let keys = [GET_TASK, LIST_TASKS].map(|tool| format!("{TASKS}:{tool}"));
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                seed_project(context, OTHER_PROJECT, "fixture-other")
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: native,
+            connect_fixture: false,
+        },
+        if native { &keys } else { &[] },
+    )
+}
+
+/// An epic with a blocker, the task it blocks (claimed by `owner`), a closed task and an
+/// escalated one, and a task of the other project. Every shown time is fixed.
+fn seed(harness: &GatewayHarness, owner: &str) {
+    harness.execute(
+        "INSERT INTO tasks (id, project_id, title, description, priority, task_type, review_status,
+                            category, review_fail_count, seq_num, path_cache, parent_task_id,
+                            labels, claimed_by_session_id, closed_at, closed_reason, escalated_at,
+                            escalation_reason, is_escalated, created_at, updated_at)
+         SELECT id::uuid, project::uuid, title, 'Synthetic description', priority, kind, 'pending',
+                'code', 0, seq, path, parent::uuid, labels::jsonb, owner::uuid,
+                closed::timestamptz, CASE WHEN closed IS NOT NULL THEN 'done' END,
+                escalated::timestamptz,
+                CASE WHEN escalated IS NOT NULL THEN 'Synthetic escalation' END,
+                escalated IS NOT NULL, created::timestamptz, created::timestamptz
+         FROM (VALUES
+            ($1, $7, 'Synthetic epic', 1, 'epic', 1, '1', NULL, '[]', NULL, NULL, NULL,
+             '2026-01-01T00:00:00Z'),
+            ($2, $7, 'Synthetic 100%_blocker', 3, 'task', 2, '1.2', $1, '[\"alpha\"]', NULL, NULL,
+             NULL, '2026-01-02T00:00:00Z'),
+            ($3, $7, 'Synthetic blocked', 2, 'bug', 3, '1.3', $1, '[\"alpha\", \"beta\"]', $9, NULL,
+             NULL, '2026-01-03T00:00:00Z'),
+            ($4, $7, 'Synthetic closed', 2, 'task', 4, '1.4', $1, '[]', NULL,
+             '2026-01-05T00:00:00Z', NULL, '2026-01-04T00:00:00Z'),
+            ($5, $7, 'Synthetic escalated', 0, 'task', 5, '5', NULL, '[]', NULL, NULL,
+             '2026-01-06T00:00:00Z', '2026-01-05T00:00:00Z'),
+            ($6, $8, 'Synthetic foreign', 2, 'task', 1, '1', NULL, '[]', NULL, NULL, NULL,
+             '2026-01-06T00:00:00Z')
+         ) AS seeded(id, project, title, priority, kind, seq, path, parent, labels, owner, closed,
+                     escalated, created)",
+        &[
+            &EPIC,
+            &BLOCKER,
+            &BLOCKED,
+            &CLOSED,
+            &ESCALATED,
+            &FOREIGN,
+            &SEED_PROJECT_ID,
+            &OTHER_PROJECT,
+            &owner,
+        ],
+    );
+    harness.execute(
+        "INSERT INTO task_dependencies (task_id, depends_on, dep_type, created_at)
+         VALUES ($1::text::uuid, $2::text::uuid, 'blocks', '2026-01-03T00:00:00Z')",
+        &[&BLOCKED, &BLOCKER],
+    );
+    let attestation = json!({
+        "id": ATTESTATION, "task_id": BLOCKED, "sequence": 1, "session_id": AUTHOR,
+        "agent_definition": "synthetic-plain", "agent_definition_hash": "5e".repeat(32),
+        "agent_capabilities": [], "kind": "synthetic-implementation", "result": "approved",
+        "summary": "Synthetic implementation recorded.", "evidence": {}, "reference": null,
+        "supersedes_id": null, "idempotency_key": null, "created_at": "2026-01-01T00:00:00+00:00",
+    })
+    .to_string();
+    harness.execute(
+        "INSERT INTO task_comments (id, task_id, author, author_type, body, created_at, updated_at)
+         VALUES ($1::text::uuid, $2::text::uuid, $3, 'task_attestation', $4,
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        &[&ATTESTATION, &BLOCKED, &AUTHOR, &attestation],
+    );
+}
+
+/// The arguments of each compared call.
+fn cases() -> Vec<(&'static str, Value)> {
+    let mut cases = Vec::new();
+    for reference in [
+        "#1",
+        "1",
+        "1.3",
+        BLOCKER,
+        BLOCKED,
+        CLOSED,
+        ESCALATED,
+        // Another project's task, by id and by number, and references that name none.
+        FOREIGN,
+        "fixture-other#1",
+        "#999",
+        MISSING,
+        "no-such-task",
+        "",
+    ] {
+        for brief in [true, false] {
+            cases.push((GET_TASK, json!({"task_id": reference, "brief": brief})));
+        }
+    }
+    cases.extend([(GET_TASK, json!({"task_id": "#3"})), (GET_TASK, json!({}))]);
+    cases.extend(
+        [
+            json!({}),
+            json!({"limit": 1}),
+            json!({"limit": 2, "offset": 1}),
+            json!({"offset": 99}),
+            json!({"limit": 0}),
+            json!({"offset": -1}),
+            json!({"limit": "many"}),
+            json!({"view": "wide"}),
+            json!({"view": "compact"}),
+            json!({"view": "compact", "limit": 2}),
+            json!({"priority": 2}),
+            json!({"task_type": "epic"}),
+            json!({"task_type": "no-such-type"}),
+            json!({"label": "beta"}),
+            json!({"labels": ["alpha", "gamma"]}),
+            json!({"labels": []}),
+            json!({"closed": true}),
+            json!({"closed": false}),
+            json!({"claimed": true}),
+            json!({"claimed": false}),
+            json!({"escalated": true}),
+            json!({"candidate": false}),
+            json!({"state": "blocked"}),
+            json!({"state": "closed"}),
+            json!({"state": "no-such-state"}),
+            json!({"parent_task_id": "#1"}),
+            json!({"parent_task_id": EPIC, "closed": true, "view": "compact"}),
+            json!({"parent_task_id": "#999"}),
+            json!({"title_like": "%_b"}),
+            json!({"sort_by": "hierarchy"}),
+            json!({"sort_by": "priority"}),
+            json!({"sort_by": "created_at"}),
+            json!({"sort_by": "updated_at"}),
+            json!({"sort_by": "no-such-sort"}),
+            json!({"updated_since": "2026-01-04T00:00:00Z"}),
+            json!({"updated_since": "2026-01-04T00:00:00"}),
+            json!({"updated_since": "yesterday"}),
+            json!({"all_projects": true, "title_like": "Synthetic"}),
+            json!({"project": "fixture-other"}),
+            json!({"project": OTHER_PROJECT}),
+            json!({"project": "no-such-project"}),
+            json!({"refs": ["#3", "#999", BLOCKER, FOREIGN, "#3"]}),
+            json!({"refs": ["#3", "#999", BLOCKER], "view": "compact", "limit": 2}),
+            json!({"refs": []}),
+        ]
+        .map(|arguments| (LIST_TASKS, arguments)),
+    );
+    cases
+}
+
+/// Everything the two reads can see, as one text.
+fn task_state(harness: &GatewayHarness) -> String {
+    harness.query(
+        "SELECT concat(
+            (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM tasks t),
+            (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM task_dependencies d),
+            (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM task_comments c),
+            (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM projects p))",
+        &[],
+    )[0]
+    .get(0)
+}
+
+/// How often Python's own registry ran either read.
+fn python_reads(harness: &GatewayHarness) -> usize {
+    harness
+        .backend_log()
+        .iter()
+        .filter(|record| {
+            record["event"] == "internal_call"
+                && record["server_name"] == TASKS
+                && (record["tool_name"] == GET_TASK || record["tool_name"] == LIST_TASKS)
+        })
+        .count()
+}
+
+/// The status and text of the tool list, both schemas and every case, asked by one agent.
+fn answers(harness: &GatewayHarness) -> Vec<(String, u16, String)> {
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    seed(harness, &agent.session_id);
+    let before = task_state(harness);
+    let mut answers = Vec::new();
+    let mut note = |asked: String, (status, answer): (u16, Value)| {
+        let text = answer.to_string().replace(&agent.session_id, CALLER);
+        answers.push((asked, status, text));
+    };
+    note(
+        "the tool list".to_owned(),
+        harness.get(&format!("/api/mcp/{TASKS}/tools")),
+    );
+    for tool in [GET_TASK, LIST_TASKS] {
+        let body = json!({"server_name": TASKS, "tool_name": tool});
+        note(
+            format!("the schema of {tool}"),
+            post(harness, "/api/mcp/tools/schema", &agent.headers(), &body),
+        );
+    }
+    for (tool, arguments) in cases() {
+        let body = json!({"server_name": TASKS, "tool_name": tool, "arguments": arguments});
+        note(
+            format!("{tool} {arguments}"),
+            post(harness, CALL_PATH, &agent.headers(), &body),
+        );
+    }
+    assert_eq!(task_state(harness), before, "a read changed task state");
+    answers
+}
+
+#[test]
+fn both_native_task_reads_answer_every_synthetic_case_as_python_does() {
+    let proxy = harness(false);
+    let python = answers(&proxy);
+    assert!(
+        python_reads(&proxy) > cases().len() / 2,
+        "Python ran the reads it is the oracle for"
+    );
+    proxy.teardown();
+
+    let harness = harness(true);
+    let native = answers(&harness);
+    assert_eq!(python_reads(&harness), 0, "Python ran a Native read");
+    assert_eq!(native.len(), python.len());
+    let differing: Vec<String> = native
+        .iter()
+        .zip(&python)
+        .filter(|(native, python)| native != python)
+        .map(|(native, python)| format!("native {native:?}\npython {python:?}"))
+        .collect();
+    assert!(differing.is_empty(), "{}", differing.join("\n\n"));
+    // Equal refusals also compare equal, so the plain reads are first successes that name tasks.
+    for (asked, named) in [
+        (format!("{GET_TASK} {}", json!({"task_id": "#3"})), BLOCKER),
+        (format!("{LIST_TASKS} {}", json!({})), ESCALATED),
+    ] {
+        let (_, status, text) = native
+            .iter()
+            .find(|(case, _, _)| *case == asked)
+            .expect("a compared case");
+        assert_eq!(*status, 200, "{asked}");
+        assert!(
+            text.contains(r#""success":true"#) && text.contains(named),
+            "{asked}: {text}"
+        );
+    }
+
+    // A rule that names each tool blocks it before its handler runs.
+    const RULE: &str = "fixture-refuse-task-reads";
+    create_rule(
+        &harness,
+        RULE,
+        json!({
+            "event": "before_tool",
+            "when": format!(
+                "tool_input.get('server_name') == '{TASKS}' and \
+                 tool_input.get('tool_name') in ['{GET_TASK}', '{LIST_TASKS}']"
+            ),
+            "effects": [{"type": "block", "reason": "Refused by the reads rule"}],
+        }),
+    );
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let runs = || -> i64 {
+        harness.query(
+            "SELECT count(*) FROM metrics_events WHERE event_type = 'tool_call'
+             AND session_id = $1::text::uuid",
+            &[&agent.session_id],
+        )[0]
+        .get(0)
+    };
+    for (tool, arguments) in [
+        (GET_TASK, json!({"task_id": "#1"})),
+        (LIST_TASKS, json!({})),
+    ] {
+        let body = json!({"server_name": TASKS, "tool_name": tool, "arguments": arguments});
+        assert_blocked(&post(&harness, CALL_PATH, &agent.headers(), &body), RULE);
+    }
+    assert_eq!(runs(), 0, "a blocked read reached its handler");
+    harness.teardown();
+}

@@ -523,7 +523,23 @@ fn tasks_mcp_read_descriptors_and_projection_match() -> Result<()> {
             let context = replay(&client, &case).await?;
             cases.push((case, context));
         }
-        let registry = registry(read_fragments(pool(&url)?))?;
+        // Every session opened from here on refuses a write, so a read that wrote would fail.
+        client
+            .batch_execute(
+                "DO $$ BEGIN EXECUTE format(
+                    'ALTER DATABASE %I SET default_transaction_read_only = on',
+                    current_database()); END $$",
+            )
+            .await?;
+        let pool = pool(&url)?;
+        let read_only: String = pool
+            .get()
+            .await?
+            .query_one("SHOW transaction_read_only", &[])
+            .await?
+            .get(0);
+        assert_eq!(read_only, "on");
+        let registry = registry(read_fragments(pool))?;
 
         // Server descriptions (`tasks/_factory.py:63-66`, `tasks/_ops_factory.py:69-72`,
         // `hub.py:43-46`), in the registry's public-name order.
