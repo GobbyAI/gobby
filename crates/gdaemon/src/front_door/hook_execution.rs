@@ -45,6 +45,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use super::hook_runtime::policy::status_sink;
+use crate::lifecycle::stop::control::EndHold;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
 use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 
@@ -148,12 +149,42 @@ impl HookExecution {
         }))
     }
 
+    /// Runs one delivery. A session end that a stop still waits for at its bound is dropped
+    /// there and answers `Unavailable`, so it settles nothing and is replayed.
     async fn adapt(
         &self,
         delivery: AdmittedDelivery,
         mode: SweepMode,
         proven: &mut Option<ProvenClaim>,
         replay: Option<ReplayBinding>,
+    ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        let stop = self.door().map(|door| &door.lanes.handles().stop);
+        // Outlives the delivery's future, so the stop waits until all of it is gone.
+        let end = OnceLock::new();
+        let cut = async {
+            match stop {
+                Some(stop) => stop.ends_cut().await,
+                None => std::future::pending().await,
+            }
+            // Any other delivery runs on.
+            if end.get().is_none() {
+                std::future::pending().await
+            }
+        };
+        tokio::select! { biased;
+            () = cut => Err(unavailable("the daemon stopped before the session end finished")),
+            outcome = self.adapt_admitted(delivery, mode, proven, replay, &end) => outcome,
+        }
+    }
+
+    /// `end` holds the stop from before a session end's first rule until the delivery is over.
+    async fn adapt_admitted(
+        &self,
+        delivery: AdmittedDelivery,
+        mode: SweepMode,
+        proven: &mut Option<ProvenClaim>,
+        replay: Option<ReplayBinding>,
+        end: &OnceLock<EndHold>,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
         let (hub, admitted_machine) = origin::bind(delivery.hub, delivery.scope)?;
         let AdmittedDelivery {
@@ -345,6 +376,15 @@ impl HookExecution {
             AgyDispatches::One(event) => (None, event),
             AgyDispatches::Pair { start, original } => (Some(start), original),
         };
+        if event.event_type == HookEventType::SessionEnd
+            && let Some(door) = self.door()
+        {
+            let stop = &door.lanes.handles().stop;
+            let held = stop
+                .hold_end()
+                .ok_or_else(|| unavailable("the daemon is stopping"))?;
+            end.get_or_init(|| held);
+        }
         let (mut delivery, delivery_id) =
             replay_evidence::AdmittedHookDelivery::project(&adapter, replayed);
         delivery.mutation_scope = mutation_scope;
