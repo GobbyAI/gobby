@@ -2219,8 +2219,9 @@ async fn fall_through_spellings_and_upgrades_are_never_served_natively() {
 }
 
 /// A class A cookie meeting every condition is served natively in the session its cookie
-/// session opened; an API key naming that session is relayed. The class A session lives in
-/// a run database on the test hub.
+/// session opened; an API key of another user naming that session is answered that the
+/// session is not found, with nothing relayed. The class A session lives in a run database
+/// on the test hub.
 #[test]
 fn a_class_a_cookie_meeting_every_condition_is_served_natively() {
     // A fixed fixture value with no secret in it.
@@ -2267,12 +2268,13 @@ fn a_class_a_cookie_meeting_every_condition_is_served_natively() {
                     dispatched: 1,
                     relayed: 0
                 },
-                key.relayed(),
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Session not found"}}"#
+                    .to_owned(),
                 Effects {
                     probes: 0,
                     passes: 0,
                     dispatched: 0,
-                    relayed: 1
+                    relayed: 0
                 }
             )
         );
