@@ -59,6 +59,7 @@ mod pending_messages;
 mod ports;
 pub(crate) mod replay;
 mod replay_evidence;
+mod run_session;
 mod session_claim;
 mod steps;
 
@@ -225,7 +226,8 @@ impl HookExecution {
         // The session family's own sink; it exists exactly when the pool does.
         let sink = status_sink(&self.context)
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
-        let rows = HookRows::new(&pool, &sink, None, hub);
+        let rows = HookRows::new(&pool, &sink, None, hub)
+            .with_ghost_wait(&self.context.config_epoch().active_values);
         let caller = HookCaller {
             scope,
             key_machine: key_machine.as_deref(),
@@ -248,6 +250,17 @@ impl HookExecution {
                 proven: false,
             }
         } else {
+            let agent = verified_agent.as_ref();
+            let header = platform_session_id.as_deref();
+            let moved = run_session::admit(&pool, &rows, &caller, agent, header, &envelope).await?;
+            // Only Claude's compact start is held, under its conversation.
+            if let Some(moved) = moved
+                && kind == AdapterKind::ClaudeCode
+                && let Some(door) = self.door()
+            {
+                door.manager
+                    .carry_compaction(&moved.from, &moved.to, moved.project);
+            }
             let lane = self.door().map(|door| door.lanes.session_start());
             (*proven, seat) = claim(&pool, &rows, lane, &caller, &mut envelope).await?;
             attributed_session(

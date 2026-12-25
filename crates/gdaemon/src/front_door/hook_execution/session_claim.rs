@@ -124,7 +124,10 @@ fn claimant(caller: &HookCaller<'_>) -> Option<Claimant> {
 
 /// The local shared app-server worker a hub hook comes from, unless a verified run owns the
 /// hook or it is the Git guard, which is no CLI.
-fn shared_worker<'a>(caller: &HookCaller<'a>, git: bool) -> Option<&'a VerifiedSocketPeer> {
+pub(super) fn shared_worker<'a>(
+    caller: &HookCaller<'a>,
+    git: bool,
+) -> Option<&'a VerifiedSocketPeer> {
     caller
         .peer
         .filter(|peer| matches!(peer.claimant(), Some(PeerClaimant::SharedHost { .. })))
@@ -144,7 +147,7 @@ fn unregistered_worker(caller: &HookCaller<'_>, git: bool, conversation: Option<
 }
 
 /// The 403 a claim refusal answers with.
-fn forbidden(refusal: ClaimRefusal) -> AdapterExecutionError {
+pub(super) fn forbidden(refusal: ClaimRefusal) -> AdapterExecutionError {
     AdapterExecutionError::Forbidden {
         code: match refusal {
             ClaimRefusal::ClaimantUnverified => "claimant_unverified",

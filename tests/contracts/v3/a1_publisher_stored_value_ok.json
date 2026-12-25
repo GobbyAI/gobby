@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:814aa17ca4de37c4827a31d2c2579e57aabf961a"
+    "head:93c42922fbf85988cdbd860cc27cbc2588582605"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -653,6 +653,7 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "compact_ghost_wait_seconds": 5.0,
           "grok_pending_message_selection": 16,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
@@ -1841,6 +1842,7 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "compact_ghost_wait_seconds": 5.0,
           "grok_pending_message_selection": 16,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
