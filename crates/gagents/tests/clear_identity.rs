@@ -239,3 +239,36 @@ fn clear_identity_resets_the_current_prompt() -> Result<()> {
 fn clear_identity_resets_the_deferred_found_work() -> Result<()> {
     clear_resets("_found_work_deferred_tasks", json!(["#1"]))
 }
+
+/// A definition that names an edit ledger does not make the clear erase the session's evidence.
+#[test]
+fn clear_identity_keeps_the_edit_ledgers_a_definition_names() -> Result<()> {
+    with_db(async |pool| {
+        let ledgers = json!({
+            "task_edited_checkout_hashes": {"fixture": "kept"},
+            "task_edited_checkout_times": {"fixture": "kept"},
+            "task_live_edit_starts": {"fixture": "kept"},
+            "task_edited_file_times": {"fixture": "kept"},
+            "task_edited_file_checkouts_history": {"fixture": "kept"},
+            "task_edited_file_checkouts_history_started_at": {"fixture": "kept"},
+            "session_edited_files": {"fixture": "kept"},
+            "task_edited_files": {"fixture": "kept"},
+        });
+        let ledgers = ledgers.as_object().unwrap();
+        let names: Vec<_> = ledgers.keys().collect();
+        let mut before = json!({
+            "_agent_definition_keys": names,
+            "_agent_definition_explicit_keys": names,
+        });
+        before.as_object_mut().unwrap().extend(ledgers.clone());
+        put_variables(&pool, &before).await?;
+
+        reset_operator_identity(&pool, SCOPE).await?;
+
+        let stored = stored_variables(&pool).await?;
+        for (name, value) in ledgers {
+            assert_eq!(stored.get(name), Some(value), "{name}");
+        }
+        Ok(())
+    })
+}

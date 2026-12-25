@@ -575,6 +575,24 @@ async fn mutation_records_frozen_task_and_deduplicates_index_notifications() -> 
         stored["task_edited_checkout_times"][&task][root]["two.rs"].as_f64(),
         Some(120.0)
     );
+    // `one.rs` has a newer recorded edit, so this older one leaves its hash alone.
+    assert_eq!(
+        stored["task_edited_checkout_hashes"][&task][root],
+        json!({"two.rs": gobby_sessions::git_blob_sha1(b"two")})
+    );
+    assert_eq!(
+        stored["task_live_edit_starts"][&task][root],
+        json!({"one.rs": 120.0, "two.rs": 120.0})
+    );
+    assert_eq!(
+        stored["task_edited_file_checkouts_history"][&task][root],
+        json!(["one.rs", "two.rs"])
+    );
+    assert!(
+        stored["task_edited_file_checkouts_history_started_at"]
+            .as_f64()
+            .is_some_and(|started| started > 0.0)
+    );
     assert_eq!(stored[OVERLAPS][root], json!(["foreign.rs"]));
     assert!(stored["task_edited_files"].get(&other).is_none());
     assert_eq!(fixture.variables(SIBLING).await?, json!({}));

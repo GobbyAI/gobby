@@ -565,6 +565,53 @@ async fn a_reserved_success_variable_from_an_ordinary_rule_writes_nothing() {
     );
 }
 
+/// An inline call's success variable may not be an edit ledger, whichever way it is delivered.
+#[tokio::test]
+async fn an_ordinary_inline_call_cannot_write_the_edit_ledgers() {
+    let mut written = Vec::new();
+    for name in [
+        "task_edited_checkout_hashes",
+        "task_edited_checkout_times",
+        "task_live_edit_starts",
+        "task_edited_file_times",
+        "task_edited_file_checkouts_history",
+        "task_edited_file_checkouts_history_started_at",
+        "session_edited_files",
+        "task_edited_files",
+        "fixture_probe_ok",
+    ] {
+        for delivery in [json!({}), json!({"delivery": "on_receipt"})] {
+            let port = Arc::new(ScriptedMcp {
+                outcomes: vec![("probe", InlineMcpOutcome::Succeeded(json!({"count": 2})))],
+                ..Default::default()
+            });
+            let mut extra = json!({"inject_result": true, "success_variable": name});
+            extra
+                .as_object_mut()
+                .unwrap()
+                .extend(delivery.as_object().unwrap().clone());
+            let rows = vec![rule(1, "fixture-inline", json!([call("probe", extra)]))];
+
+            let outcome = run(rows, Some(port.clone())).await;
+
+            assert_eq!(port.dispatched().len(), 1, "{name}");
+            if outcome.eager_changes.contains_key(name)
+                || outcome.receipt_variables.contains_key(name)
+            {
+                written.push((name, delivery));
+            }
+        }
+    }
+    // Only the control, by both deliveries.
+    assert_eq!(
+        written,
+        [
+            ("fixture_probe_ok", json!({})),
+            ("fixture_probe_ok", json!({"delivery": "on_receipt"})),
+        ]
+    );
+}
+
 /// Late delivery at the lifecycle: only after the final allow, on a hook with model context,
 /// once, and never in the block-only replay (mcp_injections.py:267-301, core.py:641, 750).
 mod late {
