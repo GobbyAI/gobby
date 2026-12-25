@@ -194,10 +194,12 @@ pub(super) fn index_overlay_files(
 
     // `None` means complete discovery is required: `--full`, no pin provenance,
     // or a Git failure. Persisted pin gaps are tracked but unpinned, so no diff
-    // names them; they join the divergent candidates to be indexed.
+    // names them. The freshness scan can also find unchanged paths missing from
+    // both pins and gaps, such as when pinning was skipped or a pin was retired.
     let mut divergence = overlay_divergence(request, root_path);
     if let Some(paths) = divergence.as_mut() {
         paths.extend(db::persisted_gaps(conn, machine_id, overlay_project_id)?);
+        paths.extend(options.overlay_stale_paths.iter().cloned());
     }
     let candidate_only = !explicit_request && divergence.is_some();
     let (mut ast_by_rel, mut content_by_rel, mut import_candidates) = if explicit_request {

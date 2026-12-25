@@ -194,7 +194,7 @@ fn project_read_freshness(ctx: &Context) -> anyhow::Result<ReadFreshness> {
         });
     }
     let deadline = Instant::now() + FOREGROUND_REFRESH_DEADLINE;
-    let status = match refresh_project(ctx, Some(deadline))? {
+    let status = match refresh_project(ctx, Some(deadline), &stale)? {
         FreshnessStatus::Checked if Instant::now() >= deadline => {
             FreshnessStatus::Deferred(stale.len())
         }
@@ -222,14 +222,27 @@ fn project_freshness(ctx: &Context) -> anyhow::Result<FreshnessStatus> {
     if !project_needs_refresh(ctx)? {
         return Ok(FreshnessStatus::Checked);
     }
-    refresh_project(ctx, None)
+    refresh_project(ctx, None, &[])
 }
 
-fn refresh_project(ctx: &Context, deadline: Option<Instant>) -> anyhow::Result<FreshnessStatus> {
+fn refresh_project(
+    ctx: &Context,
+    deadline: Option<Instant>,
+    stale_paths: &[String],
+) -> anyhow::Result<FreshnessStatus> {
     let _guard = FreshnessGuard::enter();
     let result =
         index_lock::with_project_lock(ctx, IndexLockPolicy::brief_freshness_try(), || {
-            Ok(refresh_files(ctx, Vec::new(), deadline).map_err(|error| degraded_detail(&error)))
+            Ok(refresh_files(
+                ctx,
+                Vec::new(),
+                api::IndexOptions {
+                    deadline,
+                    overlay_stale_paths: stale_paths,
+                    ..api::IndexOptions::default()
+                },
+            )
+            .map_err(|error| degraded_detail(&error)))
         })?;
     Ok(freshness_from_lock(result))
 }
@@ -247,7 +260,11 @@ fn files_freshness(ctx: &Context, paths: &[PathBuf]) -> anyhow::Result<Freshness
     if locks.acquired_files.is_empty() {
         return Ok(FreshnessStatus::SkippedBusy(None));
     }
-    match refresh_files(ctx, locks.acquired_files.clone(), None) {
+    match refresh_files(
+        ctx,
+        locks.acquired_files.clone(),
+        api::IndexOptions::default(),
+    ) {
         Ok(()) if locks.busy_files.is_empty() => Ok(FreshnessStatus::Checked),
         Ok(()) => Ok(FreshnessStatus::SkippedBusy(None)),
         Err(error) => Ok(FreshnessStatus::Degraded(degraded_detail(&error))),
@@ -328,7 +345,7 @@ fn degraded_detail(error: &anyhow::Error) -> String {
 fn refresh_files(
     ctx: &Context,
     explicit_files: Vec<PathBuf>,
-    deadline: Option<Instant>,
+    options: api::IndexOptions<'_>,
 ) -> anyhow::Result<()> {
     let outcome = api::index_files_for_freshness(
         api::IndexRequest {
@@ -340,10 +357,7 @@ fn refresh_files(
             sync_projections: false,
         },
         ctx,
-        api::IndexOptions {
-            deadline,
-            ..api::IndexOptions::default()
-        },
+        options,
     )?;
     retire::retire_overlay_paths(
         ctx,

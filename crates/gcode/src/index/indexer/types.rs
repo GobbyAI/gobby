@@ -32,13 +32,15 @@ pub struct IndexOptions<'a> {
     /// When set, the run stops starting new overlay files and new local-import
     /// lookups once this passes, leaving the rest stale or pending for a later run.
     pub deadline: Option<std::time::Instant>,
+    /// Checkout-relative paths found stale by the project-read freshness scan.
+    pub(crate) overlay_stale_paths: &'a [String],
 }
 
 impl<'a> IndexOptions<'a> {
     pub fn with_progress(progress: &'a mut dyn IndexProgressSink) -> Self {
         Self {
             progress: Some(progress),
-            deadline: None,
+            ..Self::default()
         }
     }
 }
