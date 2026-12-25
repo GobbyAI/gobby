@@ -346,6 +346,70 @@ mod tests {
         ignore = "requires a PostgreSQL test database URL"
     )]
     #[serial_test::serial(serial_db)]
+    fn scoped_ai_config_falls_back_without_a_refused_read() {
+        use gobby_core::ai_context::PostgresAiConfigSource;
+        use gobby_core::config::{ConfigSource, DaemonOrPrimary};
+
+        let mut conn = scoped_connection("scoped AI configuration");
+        conn.batch_execute("BEGIN READ ONLY").unwrap();
+        let revision = gobby_core::postgres::read_config_revision(&mut conn).unwrap();
+        let daemon = gobby_core::config::DaemonServedConfig::new(
+            revision,
+            [("ai.embeddings.model".to_owned(), "served-model".to_owned())].into(),
+        );
+        let primary =
+            PostgresAiConfigSource::new(&mut conn, |value: &str, _: &mut postgres::Client| {
+                Ok(value.to_owned())
+            });
+        let mut source = DaemonOrPrimary::DaemonWithSecrets(daemon, primary);
+        assert_eq!(source.config_value("ai.embeddings.api_key"), None);
+        assert_eq!(
+            source.config_value("ai.embeddings.model").as_deref(),
+            Some("served-model")
+        );
+        // A swallowed permission error still aborts the transaction.
+        assert!(
+            conn.simple_query("SELECT 1").is_ok(),
+            "the scoped lookup must leave the transaction usable"
+        );
+        conn.batch_execute("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn readable_ai_config_uses_the_stored_value() {
+        use gobby_core::ai_context::PostgresAiConfigSource;
+        use gobby_core::config::ConfigSource;
+
+        let database_url = crate::test_env::postgres_test_database_url("readable AI configuration");
+        let mut conn = gobby_core::postgres::connect_readwrite(&database_url).unwrap();
+        conn.batch_execute(
+            r#"BEGIN;
+             CREATE TEMP TABLE config_store (key text PRIMARY KEY, value text);
+             INSERT INTO config_store VALUES ('ai.embeddings.model', '"stored-model"')"#,
+        )
+        .unwrap();
+        let mut source =
+            PostgresAiConfigSource::new(&mut conn, |value: &str, _: &mut postgres::Client| {
+                Ok(value.to_owned())
+            });
+        assert_eq!(
+            source.config_value("ai.embeddings.model").as_deref(),
+            Some("stored-model")
+        );
+        conn.batch_execute("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
     fn scoped_hub_capture_degrades_once_for_best_effort_reads() {
         install_capture_logger();
         crate::test_env::clear_captured_logs();
