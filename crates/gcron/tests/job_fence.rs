@@ -6,7 +6,7 @@ mod support;
 
 use anyhow::{Context, Result};
 use gobby_core::admission::{AgentClaims, Caller};
-use gobby_core::domain_error::DomainErrorClass;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
 use gobby_cron::runs::Runs;
@@ -63,6 +63,11 @@ async fn snapshot(db: &TestDb) -> Result<Value> {
         )
         .await?
         .get(0))
+}
+
+fn refused<T>(result: &Result<T, DomainError>) -> bool {
+    matches!(result, Err(error) if error.class() == DomainErrorClass::Conflict
+        && error.detail().is_some_and(|detail| detail["code"] == "stale_epoch"))
 }
 
 #[tokio::test]
@@ -165,10 +170,7 @@ async fn mcp_job_writes_refuse_rotated_epoch() -> Result<()> {
         )
         .await;
         let changed = snapshot(&db).await? != before;
-        if !matches!(&result, Err(error) if error.class() == DomainErrorClass::Conflict
-            && error.detail().is_some_and(|detail| detail["code"] == "stale_epoch"))
-            || changed
-        {
+        if !refused(&result) || changed {
             escaped.push((name, result.is_ok(), changed));
         }
         drop(writer);
@@ -313,8 +315,9 @@ async fn scheduler_writes_refuse_rotated_epoch() -> Result<()> {
     let finish = scheduler
         .finish(&mut writer, pending, RunOutcome::Completed, now)
         .await;
-    if finish.is_ok() || snapshot(&db).await? != before {
-        escaped.push("finish");
+    let changed = snapshot(&db).await? != before;
+    if !refused(&finish) || changed {
+        escaped.push(("finish", finish.is_ok(), changed));
     }
     let before = snapshot(&db).await?;
     let failure = Runs::fail_dispatched_pipeline(
@@ -327,31 +330,36 @@ async fn scheduler_writes_refuse_rotated_epoch() -> Result<()> {
         now,
     )
     .await;
-    if failure.is_ok() || snapshot(&db).await? != before {
-        escaped.push("fail_dispatched_pipeline");
+    let changed = snapshot(&db).await? != before;
+    if !refused(&failure) || changed {
+        escaped.push(("fail_dispatched_pipeline", failure.is_ok(), changed));
     }
     let before = snapshot(&db).await?;
     let result = scheduler.cleanup(&mut writer, &config, 30, now).await;
-    if result.is_ok() || snapshot(&db).await? != before {
-        escaped.push("cleanup");
+    let changed = snapshot(&db).await? != before;
+    if !refused(&result) || changed {
+        escaped.push(("cleanup", result.is_ok(), changed));
     }
     let before = snapshot(&db).await?;
     let result = scheduler
         .manual(&mut writer, db.project, manual, &config, now)
         .await;
-    if result.is_ok() || snapshot(&db).await? != before {
-        escaped.push("manual");
+    let changed = snapshot(&db).await? != before;
+    if !refused(&result) || changed {
+        escaped.push(("manual", result.is_ok(), changed));
     }
     let before = snapshot(&db).await?;
     let result = scheduler.tick(&mut writer, &config, now).await;
-    if result.is_ok() || snapshot(&db).await? != before {
-        escaped.push("tick");
+    let changed = snapshot(&db).await? != before;
+    if !refused(&result) || changed {
+        escaped.push(("tick", result.is_ok(), changed));
     }
     let before = snapshot(&db).await?;
     let mut successor = Scheduler::new(machine, Uuid::new_v4());
     let result = successor.reconcile(&mut writer, now).await;
-    if result.is_ok() || snapshot(&db).await? != before {
-        escaped.push("recover");
+    let changed = snapshot(&db).await? != before;
+    if !refused(&result) || changed {
+        escaped.push(("recover", result.is_ok(), changed));
     }
     drop(writer);
     drop(pool);
