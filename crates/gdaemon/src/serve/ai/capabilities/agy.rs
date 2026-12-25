@@ -98,3 +98,54 @@ impl AiHost for CatalogHost {
 fn unavailable() -> CommandError {
     CommandError::Other("AGY catalog command unavailable".into())
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// Resolves `agy` to a synthetic executable.
+    struct FixtureHost(PathBuf);
+
+    impl AiHost for FixtureHost {
+        fn send(&self, _: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+            unreachable!("the catalog host sends no request")
+        }
+
+        fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+            unreachable!("the catalog host runs its own child")
+        }
+
+        fn which(&self, _: &str) -> Option<PathBuf> {
+            Some(self.0.clone())
+        }
+
+        fn jitter(&self, low: f64, _: f64) -> f64 {
+            low
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_catalog_child_runs_with_hooks_disabled() {
+        let home = tempfile::tempdir().expect("a temporary home");
+        let agy = home.path().join("agy");
+        std::fs::write(
+            &agy,
+            "#!/bin/sh\nprintf '%s' \"${GOBBY_HOOKS_DISABLED-unset}\"\n",
+        )
+        .expect("the synthetic agy");
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755))
+            .expect("an executable agy");
+
+        let output = CatalogHost(Arc::new(FixtureHost(agy)))
+            .run(
+                &["agy", "--output-format", "json", "models"],
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("the synthetic agy runs");
+
+        assert_eq!((output.code, output.stdout.as_str()), (Some(0), "1"));
+    }
+}
