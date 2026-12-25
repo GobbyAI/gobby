@@ -147,10 +147,18 @@ impl CompactionOwnership {
                 project,
                 session: session.to_owned(),
             };
-            let state = sessions.remove(&key(from)).unwrap_or_else(|| SessionState {
+            let mut state = sessions.remove(&key(from)).unwrap_or_else(|| SessionState {
                 baseline_at: Some(received_at),
                 ..Default::default()
             });
+            // No row has the old conversation now, so a held hook names the new one.
+            let post = state.post.as_mut().map(|(event, _)| event);
+            for event in [state.pre.as_mut(), state.start.as_mut(), post]
+                .into_iter()
+                .flatten()
+            {
+                event.session_id = to.to_owned();
+            }
             sessions.entry(key(to)).or_insert(state);
         }
     }

@@ -98,16 +98,23 @@ async fn target_session(
     hub: Uuid,
     envelope: &Map<String, Value>,
 ) -> Result<Option<Uuid>> {
-    if let Some(session) = named_session(envelope).and_then(|named| Uuid::try_parse(named).ok()) {
-        return Ok(Some(session));
-    }
     let status: StatusSink = Arc::new(|_| {});
     let rows = HookRows::new(pool, &status, None, hub);
-    // A hook that names only its run is held to that run's child, whatever it reports.
+    let named = named_session(envelope).and_then(|named| Uuid::try_parse(named).ok());
+    if let Some(session) = named
+        && rows.get(session).await?.is_some()
+    {
+        return Ok(named);
+    }
+    // A hook that names no stored session but its run is held to that run's child, whatever it
+    // reports.
     if let Some(run) = named_run(envelope)
         && let Some(run) = rows.recorded_run(run).await?
     {
         return Ok(Some(run.child));
+    }
+    if named.is_some() {
+        return Ok(named);
     }
     let (Some(external_id), Some(source)) = (
         provider_session_id(envelope.get("input_data")),
