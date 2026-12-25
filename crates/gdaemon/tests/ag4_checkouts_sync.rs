@@ -88,7 +88,7 @@ pub(crate) struct Fixture {
     pub(crate) worktree: PathBuf,
     clone: PathBuf,
     _temp: TempDir,
-    _database: RunDatabase,
+    pub(crate) _database: RunDatabase,
 }
 
 impl Fixture {
@@ -763,6 +763,77 @@ async fn sync_clone(fixture: &Fixture) -> Value {
             &json!({"clone_id": CLONE.to_string()}),
         )
         .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_lease_refuses_worktree_activity() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rotate};
+    let fixture = Fixture::open(Base::Advanced).await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    rotate(&owner).await?;
+    let reply = fixture
+        .mcp(
+            &api_key(),
+            "gobby-worktrees",
+            "sync_worktree",
+            &json!({"worktree_id": WORKTREE}),
+        )
+        .await;
+    assert_eq!(
+        fixture.rows().await?.1["worktree"]["last_activity_at"],
+        false,
+        "{reply}"
+    );
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_lease_refuses_clone_reservation() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rotate};
+    let fixture = Fixture::open(Base::Advanced).await?;
+    let before = fixture.rows().await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    rotate(&owner).await?;
+    let reply = sync_clone(&fixture).await;
+    assert_eq!(fixture.rows().await?, before, "{reply}");
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn rotate_during_fetch(fail: bool) -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rotate};
+    let fixture = Arc::new(Fixture::open(Base::Advanced).await?);
+    hold_clone_fetch(&fixture)?;
+    if fail {
+        let script = fixture.root.join("wait-pack.sh");
+        let content = std::fs::read_to_string(&script)?;
+        std::fs::write(&script, content.replace("exec git upload-pack", "exit 1 #"))?;
+    }
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    let first = spawn_sync(&fixture);
+    wait_for_fetch(&fixture).await?;
+    assert_eq!(clone_status(&fixture).await?, "syncing");
+    rotate(&owner).await?;
+    release_fetch(&fixture)?;
+    let reply = first.await?;
+    assert_eq!(clone_status(&fixture).await?, "syncing", "{reply}");
+    assert_eq!(fixture.rows().await?.1["clone"]["last_sync_at"], false);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_lease_refuses_clone_settlement() -> Result<()> {
+    rotate_during_fetch(false).await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_lease_refuses_clone_restore() -> Result<()> {
+    rotate_during_fetch(true).await
 }
 
 #[cfg(unix)]

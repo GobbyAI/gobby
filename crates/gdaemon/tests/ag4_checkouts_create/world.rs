@@ -132,6 +132,7 @@ pub(super) enum Call {
 
 /// A `CreateEffects` that records each call and answers as configured.
 pub(super) struct Recorder {
+    rotate_at_marker: Mutex<Option<tokio_postgres::Client>>,
     calls: Mutex<Vec<Call>>,
     marker: Effect,
     pin: Effect,
@@ -155,7 +156,15 @@ impl CreateEffects for Recorder {
                 base_commit: base_commit.to_owned(),
             });
         let result = self.marker.apply(checkout);
-        Box::pin(async move { result })
+        let owner = self.rotate_at_marker.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(owner) = owner {
+                crate::ag4_checkouts_fence::rotate(&owner)
+                    .await
+                    .expect("rotate after insert");
+            }
+            result
+        })
     }
 
     fn pin(&self, checkout: &Path) -> BoxFut<'_, Result<(), String>> {
@@ -215,7 +224,7 @@ pub(super) struct Fixture {
     pub existing_worktree: PathBuf,
     recorder: Option<Arc<Recorder>>,
     _temp: TempDir,
-    _database: RunDatabase,
+    pub(super) _database: RunDatabase,
 }
 
 impl Fixture {
@@ -368,6 +377,7 @@ impl Fixture {
         }
         let recorder = (setup.effects && !setup.native).then(|| {
             Arc::new(Recorder {
+                rotate_at_marker: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
                 marker: setup.marker,
                 pin: setup.pin,
@@ -416,6 +426,16 @@ impl Fixture {
 
     pub async fn open_default() -> Result<Self> {
         Self::open(Setup::default()).await
+    }
+
+    pub fn rotate_at_marker(&self, owner: tokio_postgres::Client) {
+        *self
+            .recorder
+            .as_ref()
+            .unwrap()
+            .rotate_at_marker
+            .lock()
+            .unwrap() = Some(owner);
     }
 
     /// The managed root, `<home>/worktrees`.
