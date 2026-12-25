@@ -104,13 +104,13 @@ impl CapabilityLiveness for LiveFixture {
     }
 }
 
-struct FixtureKey;
+struct FixtureKey(&'static str);
 
 impl KeyResolver for FixtureKey {
     fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
-        Box::pin(async {
+        Box::pin(async move {
             Ok(Some(KeyIdentity {
-                user_id: IDENTITY.into(),
+                user_id: self.0.into(),
                 machine_id: IDENTITY.into(),
                 key_id: IDENTITY.into(),
             }))
@@ -131,7 +131,7 @@ fn browser_state_for(addr: SocketAddr, project: &str) -> Result<(FrontDoorState,
     );
     let auth = AuthState::new(
         "source-fixture-auth".into(),
-        Some(Arc::new(FixtureKey)),
+        Some(Arc::new(FixtureKey(IDENTITY))),
         Default::default(),
     )?;
     let state = FrontDoorState::new(addr, BackendState::Down, Arc::new(auth)).with_browser_testing(
@@ -616,6 +616,32 @@ fn resolving_family(pool: Arc<Pool>) -> &'static dyn RouteFamily<FrontDoorState>
     )))
 }
 
+fn source_state(addr: SocketAddr, user: &'static str) -> Result<FrontDoorState> {
+    let auth = AuthState::new(
+        "source-fixture-auth".into(),
+        Some(Arc::new(FixtureKey(user))),
+        Default::default(),
+    )?;
+    Ok(FrontDoorState::new(
+        addr,
+        BackendState::Down,
+        Arc::new(auth),
+    ))
+}
+
+fn source_request(method: Method, target: &str, body: &'static str) -> Result<Request> {
+    Ok(Request::builder()
+        .method(method)
+        .uri(target)
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", gobby_core::api_key_format::generate()),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(MARKER, "native source fixture")
+        .body(Body::from(body))?)
+}
+
 #[test]
 fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Result<()> {
     with_checkout_database(|pool| async move {
@@ -652,13 +678,12 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
             )
             .await?;
         let (addr, mut rx) = stub_backend().await?;
-        let door = native_door(resolving_family(pool), unconfigured_state(addr)?);
+        let door = native_door(resolving_family(pool), source_state(addr, OWNER)?);
         for path in GET_ROUTES {
-            let request =
-                Request::get(format!("{path}?project_id={PROJECT}")).body(Body::empty())?;
+            let request = source_request(Method::GET, &format!("{path}?project_id={PROJECT}"), "")?;
             let response = door.handle(request, PEER, false).await;
-            assert_eq!(response.status(), StatusCode::OK, "{path}");
             assert!(rx.try_recv().is_err(), "{path} reached the worker");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
             let body: serde_json::Value =
                 serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
             match path {
@@ -668,9 +693,11 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
                 _ => unreachable!(),
             }
         }
-        let request = Request::post(format!("{CHECKOUT}?project_id={PROJECT}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"branch_name":"topic/fixture"}"#))?;
+        let request = source_request(
+            Method::POST,
+            &format!("{CHECKOUT}?project_id={PROJECT}"),
+            r#"{"branch_name":"topic/fixture"}"#,
+        )?;
         let response = door.handle(request, PEER, false).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(
@@ -678,6 +705,93 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
             "checkout must not fall through to a worker"
         );
         assert_eq!(git(&["status", "--porcelain=v2", "--branch"])?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn native_status_binds_node_commands_to_the_admitted_checkout() -> Result<()> {
+    use gobby_daemon::node_commands::{
+        CommandFrame, OkReply, ReplyFrame, ReplyResult, ReplyTag, StatusResult, TrueFlag,
+    };
+    use gobby_daemon::nodes::{HubNodes, NativeRoutes};
+
+    with_checkout_database(|pool| async move {
+        seed_project(&pool, PROJECT, "src-case", false).await?;
+        seed_project(&pool, OTHER, "other", false).await?;
+        seed_checkout(&pool, REMOTE_MACHINE, PROJECT).await?;
+        let nodes = Arc::new(HubNodes {
+            db: Arc::clone(&pool),
+            registry: Default::default(),
+            timing: Default::default(),
+        });
+        let machine = uuid::Uuid::parse_str(REMOTE_MACHINE)?;
+        let (connection, _close, mut commands) = nodes.registry.register(machine);
+        assert!(nodes.registry.mark_live(machine, connection));
+        let (addr, mut rx) = stub_backend().await?;
+        let mut state = source_state(addr, OWNER)?;
+        state.native = NativeRoutes::Hub(Arc::clone(&nodes));
+        let family = resolving_family(pool);
+        let door = native_door(family, state.clone());
+        let remote = format!("{STATUS}?machine_id={REMOTE_MACHINE}");
+        let target = format!("{remote}&project_id={PROJECT}");
+        let mut foreign = source_state(addr, IDENTITY)?;
+        foreign.native = state.native;
+        let denied = native_door(family, foreign);
+        for (door, uri, expected) in [
+            (&denied, target.clone(), StatusCode::FORBIDDEN),
+            (&door, remote.clone(), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                &door,
+                format!("{remote}&project_id={OTHER}"),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let response = door
+                .handle(source_request(Method::GET, &uri, "")?, PEER, false)
+                .await;
+            assert_eq!(response.status(), expected, "{uri}");
+            assert!(rx.try_recv().is_err());
+        }
+        let answer = door.handle(source_request(Method::GET, &target, "")?, PEER, false);
+        let node = async {
+            let frame = tokio::time::timeout(Duration::from_secs(3), commands.recv()).await?;
+            let Some(CommandFrame::Status(status)) = frame else {
+                anyhow::bail!("expected checkout.status");
+            };
+            assert_eq!(status.payload.project_id, PROJECT);
+            assert_eq!(status.payload.root_path, format!("/checkouts/{PROJECT}"));
+            commands.resolve(ReplyFrame::Ok(OkReply {
+                frame_type: ReplyTag,
+                v: status.v,
+                request_id: status.request_id,
+                ok: TrueFlag,
+                result: ReplyResult::Status(StatusResult {
+                    current_branch: Some("node-main".into()),
+                    branch_count: 3,
+                    ahead: Some(1),
+                    behind: None,
+                }),
+            }));
+            Ok::<_, anyhow::Error>(())
+        };
+        let (response, result) = tokio::join!(answer, node);
+        result?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body["current_branch"], "node-main");
+        assert_eq!(body["worktree_count"], 0);
+        assert_eq!(body["clone_count"], 0);
+        nodes.registry.remove(machine, connection);
+        let response = door
+            .handle(source_request(Method::GET, &target, "")?, PEER, false)
+            .await;
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body["current_branch"], serde_json::Value::Null);
+        assert_eq!(body["repo_path"], format!("/checkouts/{PROJECT}"));
+        assert!(rx.try_recv().is_err());
         Ok(())
     })
 }
