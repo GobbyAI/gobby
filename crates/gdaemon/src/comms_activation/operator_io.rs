@@ -4,7 +4,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
-use gobby_comms::adapter::{AdapterError, ChannelAdapter, InboundMessage, OutboundMessage};
+use gobby_comms::adapter::{AdapterError, ChannelAdapter, InboundMessage};
 use gobby_comms::attachments::tools::AttachmentTools;
 use gobby_comms::attachments::{
     BindingComms, BindingSession, ConversationBindings, TELEGRAM_AGENT_TARGETS,
@@ -33,6 +33,7 @@ use tokio::time::Instant;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use super::outbound::{NativeSend, Outgoing};
 use super::{NativeCommsInputs, RuntimeView};
 
 mod mirror_read;
@@ -66,6 +67,7 @@ impl NativeOperator {
     pub(super) fn new(
         inputs: &NativeCommsInputs,
         view: Arc<RuntimeView>,
+        sender: NativeSend,
         operator: OperatorIoInputs,
         home: &Path,
         config: &watch::Receiver<ConfigEpoch>,
@@ -82,6 +84,7 @@ impl NativeOperator {
             pool: inputs.pool.clone(),
             machine: inputs.machine_id,
             view,
+            sender,
             roots: operator.transcript_roots.into(),
             writes: Arc::default(),
         });

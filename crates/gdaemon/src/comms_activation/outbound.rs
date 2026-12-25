@@ -254,8 +254,8 @@ impl NativeSend {
         outgoing: Outgoing,
     ) -> Result<CommsMessage, Unsent> {
         // One lease for the whole send, taken before its row is stored.
-        let lease = FenceCapture::current_for(&self.0.pool)
-            .unwrap_or_else(|| self.0.pool.capture_fence());
+        let lease =
+            FenceCapture::current_for(&self.0.pool).unwrap_or_else(|| self.0.pool.capture_fence());
         let message = CommsMessage {
             id: Uuid::new_v4(),
             channel_id: channel.config.id,

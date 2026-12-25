@@ -5,28 +5,31 @@
 //! digest; the parent's channel is only compared, S3); the send reads the admitted file once
 //! via the held no-follow walk ([`open_admitted`]), all on blocking threads. Destination:
 //! `metadata.platform_destination`, else `default_destination` (L13); SMS and Teams take no
-//! local bytes (L5). No outbound row (R3): the provider call is the commit point. Fixed texts
-//! only; no error or log line carries a path, a digest or provider text.
+//! local bytes (L5). The attachment tools' own sends resolve their destination as text sends
+//! do. Every send goes through [`NativeSend`], which records it. Fixed texts only; no error
+//! or log line carries a path, a digest or provider text.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use gobby_comms::adapter::{AdapterError, OutboundAttachment, OutboundMessage};
 use gobby_comms::attachment_send::roots::{AttachmentScope, admit_attachment_path, open_admitted};
 use gobby_comms::attachment_send::{
     AttachmentCall, AttachmentOutcome, AttachmentSend, AttachmentSendRequest, SendError,
     attachment_cap, guess_content_type,
 };
 use gobby_comms::inbound::files::{AttachmentRecord, AttachmentRoot};
+use gobby_comms::model::CommsMessage;
+use gobby_comms::outbound::OutboundFile;
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
 use gobby_comms::store;
+use gobby_comms::threads::{MAX_THREADS, ThreadMap};
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::outbound::NativeSend;
+use super::outbound::{NativeSend, NativeSendParts, NewFile, NoEvents, Unsent};
 
 /// The public refusal for an attachment that is not delivered: no record, a bad digest, a
 /// consumer that is not the parent's channel, a refused path, or no destination. Fixed text,
@@ -76,7 +79,8 @@ pub struct Destination {
 pub enum DeliveryError {
     /// Refused before the provider was called; answered as [`ATTACHMENT_UNAVAILABLE`].
     Refused,
-    /// The provider was called and refused; answered as [`ATTACHMENT_SEND_FAILED`].
+    /// The recorded send failed, as a rule because the provider refused it; answered as
+    /// [`ATTACHMENT_SEND_FAILED`].
     ProviderRefused,
     /// The pending rows could not be stored, so the provider was not called; answered as
     /// [`ATTACHMENT_NOT_RECORDED`].
@@ -105,35 +109,39 @@ struct StoredFile {
     content_type: String,
 }
 
-/// A connected destination channel and the platform destination a send goes to.
+/// A connected destination channel, and a send's metadata with its destination set.
 struct Target {
     channel: ActiveChannel,
-    platform_destination: String,
-}
-
-struct Outgoing<'a> {
-    id: Uuid,
-    bytes: &'a [u8],
-    filename: String,
-    content_type: String,
-    caption: &'a str,
-    session_id: Option<String>,
-    metadata: &'a Map<String, Value>,
+    metadata: Map<String, Value>,
 }
 
 /// Download, resend and the shared send over one set of parts.
 pub struct AttachmentDelivery {
     parts: DeliveryParts,
+    sender: NativeSend,
 }
 
 impl AttachmentDelivery {
+    /// Delivery with a send owner of its own: it shares no rate limit or thread with text
+    /// sends, and nobody hears its events.
     pub fn new(parts: DeliveryParts) -> Self {
-        Self { parts }
+        let sender = NativeSend::new(NativeSendParts {
+            pool: Arc::clone(&parts.pool),
+            // The hub knows no nil machine, so a send under a malformed id is not recorded
+            // and therefore not sent.
+            machine_id: Uuid::parse_str(&parts.machine_id).unwrap_or_default(),
+            channels: Arc::clone(&parts.channels),
+            config: parts.config.clone(),
+            limiter: Arc::default(),
+            threads: Arc::new(Mutex::new(ThreadMap::new(MAX_THREADS))),
+            events: Arc::new(NoEvents),
+        });
+        Self::with_sender(parts, sender)
     }
 
     /// Delivery whose sends go through `sender`, the owner that text sends use too.
-    pub fn with_sender(parts: DeliveryParts, _sender: NativeSend) -> Self {
-        Self::new(parts)
+    pub fn with_sender(parts: DeliveryParts, sender: NativeSend) -> Self {
+        Self { parts, sender }
     }
 
     /// The verified bytes of a stored inbound attachment, for a consumer acting for
@@ -157,16 +165,12 @@ impl AttachmentDelivery {
     ) -> Result<Option<String>, DeliveryError> {
         let (bytes, stored) = self.stored(consumer_channel, attachment_id).await?;
         let target = self.target(&destination.channel, &destination.metadata)?;
-        let outgoing = Outgoing {
-            id: Uuid::new_v4(),
-            bytes: &bytes,
+        let file = NewFile {
             filename: stored.filename,
             content_type: stored.content_type,
-            caption: &destination.caption,
-            session_id: None,
-            metadata: &destination.metadata,
+            bytes,
         };
-        self.deliver(&target, &outgoing).await
+        self.deliver(target, &destination.caption, file).await
     }
 
     /// Sends the admitted bytes of a caller-named file to `destination`. Answers the
@@ -194,16 +198,12 @@ impl AttachmentDelivery {
         let bytes = open_admitted(admitted, cap)
             .await
             .map_err(|_| DeliveryError::Refused)?;
-        let outgoing = Outgoing {
-            id: Uuid::new_v4(),
-            bytes: &bytes,
+        let file = NewFile {
             content_type: guess_content_type(&filename).to_owned(),
             filename,
-            caption: &destination.caption,
-            session_id: None,
-            metadata: &destination.metadata,
+            bytes,
         };
-        self.deliver(&target, &outgoing).await
+        self.deliver(target, &destination.caption, file).await
     }
 
     fn cap(&self) -> Result<u64, DeliveryError> {
@@ -279,40 +279,33 @@ impl AttachmentDelivery {
         })
     }
 
-    /// The provider call: the commit point. A failure logs its kind only.
+    /// Records and sends `file`, and answers the platform message id.
     async fn deliver(
         &self,
-        target: &Target,
-        outgoing: &Outgoing<'_>,
+        target: Target,
+        caption: &str,
+        file: NewFile,
     ) -> Result<Option<String>, DeliveryError> {
-        let message = OutboundMessage {
-            platform_destination: target.platform_destination.clone(),
-            content: outgoing.caption.to_owned(),
-            content_type: "attachment".to_owned(),
-            platform_thread_id: thread_id(outgoing.metadata),
-            id: Some(outgoing.id.to_string()),
-            session_id: outgoing.session_id.clone(),
-            metadata: outgoing.metadata.clone(),
-        };
-        let attachment = OutboundAttachment {
-            filename: outgoing.filename.clone(),
-            content_type: outgoing.content_type.clone(),
-            platform_url: None,
-        };
-        target
-            .channel
-            .adapter
-            .send_attachment(&message, &attachment, outgoing.bytes)
+        let (message, _) = self
+            .sender
+            .send_file(target.channel, None, caption, target.metadata, file)
             .await
-            .map_err(|error| {
-                tracing::warn!(
-                    kind = error_kind(&error),
-                    channel_type = %target.channel.config.channel_type,
-                    "attachment send refused by the provider"
-                );
-                DeliveryError::ProviderRefused
-            })
+            .map_err(|unsent| match unsent {
+                Unsent::NotRecorded => DeliveryError::NotRecorded,
+                Unsent::Invalid(_) | Unsent::Unavailable => DeliveryError::Refused,
+                Unsent::Unknown => DeliveryError::ProviderRefused,
+            })?;
+        if message.status == "sent" {
+            Ok(message.platform_message_id)
+        } else {
+            Err(DeliveryError::ProviderRefused)
+        }
     }
+}
+
+/// Whether the channel's platform takes local bytes (L5).
+fn takes_local_bytes(channel: &ActiveChannel) -> bool {
+    !NO_LOCAL_BYTES.contains(&channel.config.channel_type.as_str())
 }
 
 /// `channel` as a destination for local bytes, with its platform destination (L5, L13).
@@ -320,7 +313,7 @@ fn target_of(
     channel: ActiveChannel,
     metadata: &Map<String, Value>,
 ) -> Result<Target, DeliveryError> {
-    if NO_LOCAL_BYTES.contains(&channel.config.channel_type.as_str()) {
+    if !takes_local_bytes(&channel) {
         return Err(DeliveryError::Refused);
     }
     let text = |value: Option<&Value>| {
@@ -329,33 +322,12 @@ fn target_of(
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
-    let platform_destination = text(metadata.get("platform_destination"))
+    let destination = text(metadata.get("platform_destination"))
         .or_else(|| text(channel.config.config_json.get("default_destination")))
         .ok_or(DeliveryError::Refused)?;
-    Ok(Target {
-        channel,
-        platform_destination,
-    })
-}
-
-/// Python's explicit `metadata["thread_id"]`: a stripped, non-empty text, else none.
-fn thread_id(metadata: &Map<String, Value>) -> Option<String> {
-    metadata
-        .get("thread_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|thread| !thread.is_empty())
-        .map(str::to_owned)
-}
-
-fn error_kind(error: &AdapterError) -> &'static str {
-    match error {
-        AdapterError::Config(_) => "config",
-        AdapterError::Platform(_) => "platform",
-        AdapterError::Transient(_) => "transient",
-        AdapterError::Malformed => "malformed",
-        AdapterError::Unsupported => "unsupported",
-    }
+    let mut metadata = metadata.clone();
+    metadata.insert("platform_destination".to_owned(), destination.into());
+    Ok(Target { channel, metadata })
 }
 
 /// The attachment tools' send seam over [`AttachmentDelivery`].
@@ -379,24 +351,39 @@ impl AttachmentSend for DeliverySend {
                     "Channel '{name}' not found or not active"
                 )));
             };
-            let metadata = request.metadata.clone().unwrap_or_default();
-            let target = target_of(channel, &metadata).map_err(raised)?;
+            if !takes_local_bytes(&channel) {
+                return Err(raised(DeliveryError::Refused));
+            }
             let filename = request
                 .filename
                 .clone()
                 .filter(|filename| !filename.is_empty())
                 .unwrap_or_else(|| request.source_name.clone());
-            let outgoing = Outgoing {
-                id: Uuid::new_v4(),
-                bytes: &request.bytes,
+            let file = NewFile {
                 filename,
                 content_type: request.content_type.clone(),
-                caption: &request.caption,
-                session_id: request.session_id.clone(),
-                metadata: &metadata,
+                bytes: request.bytes.clone(),
             };
-            let platform_id = delivery.deliver(&target, &outgoing).await.map_err(raised)?;
-            Ok(sent(&outgoing, platform_id))
+            let sent = delivery
+                .sender
+                .send_file(
+                    channel,
+                    request.session_id.as_deref(),
+                    &request.caption,
+                    request.metadata.clone().unwrap_or_default(),
+                    file,
+                )
+                .await;
+            match sent {
+                Ok((message, file)) => Ok(answer(message, &file)),
+                Err(Unsent::Invalid(error)) => Ok(AttachmentOutcome::Invalid {
+                    error,
+                    error_type: "ValueError".to_owned(),
+                }),
+                Err(Unsent::NotRecorded) => Err(raised(DeliveryError::NotRecorded)),
+                Err(Unsent::Unavailable) => Err(raised(DeliveryError::Refused)),
+                Err(Unsent::Unknown) => Err(SendError::Unknown),
+            }
         })
     }
 
@@ -409,27 +396,37 @@ fn raised(error: DeliveryError) -> SendError {
     SendError::Raised(error.to_string())
 }
 
-/// A provider-accepted send. No row exists until A8-G2 (R3), so every row id is null.
-fn sent(outgoing: &Outgoing<'_>, platform_id: Option<String>) -> AttachmentOutcome {
+/// The answer to a recorded send, with the ids of its rows.
+fn answer(message: CommsMessage, file: &OutboundFile) -> AttachmentOutcome {
     let object = |value: Value| match value {
         Value::Object(map) => map,
         _ => Map::new(),
     };
-    AttachmentOutcome::Sent {
-        message: object(json!({
-            "id": null,
-            "status": "sent",
-            "platform_message_id": platform_id,
-            "content": outgoing.caption,
-            "error": null,
-        })),
-        attachment: object(json!({
-            "id": null,
-            "message_id": null,
-            "filename": outgoing.filename,
-            "content_type": outgoing.content_type,
-            "size_bytes": outgoing.bytes.len(),
-            "platform_url": null,
-        })),
+    let attachment = object(json!({
+        "id": file.id,
+        "message_id": message.id,
+        "filename": file.filename,
+        "content_type": file.content_type,
+        "size_bytes": file.size_bytes,
+        "platform_url": null,
+    }));
+    let fields = object(json!({
+        "id": message.id,
+        "status": message.status,
+        "platform_message_id": message.platform_message_id,
+        "content": message.content,
+        "error": message.error,
+    }));
+    if message.status == "sent" {
+        AttachmentOutcome::Sent {
+            message: fields,
+            attachment,
+        }
+    } else {
+        AttachmentOutcome::Failed {
+            message: fields,
+            attachment,
+            error: message.error,
+        }
     }
 }
