@@ -396,7 +396,7 @@ async fn five_routes_match_python_admission_matrix() -> Result<()> {
     Ok(())
 }
 
-async fn confined_stays_on_python(method: Method, path: &str) -> Result<()> {
+async fn confined_stays_on_python(method: Method, path: &str) -> Result<String> {
     let family = ObservedFamily::new(source_family()?);
     let (addr, mut rx) = stub_backend().await?;
     let (state, cookie) = browser_state(addr)?;
@@ -423,45 +423,53 @@ async fn confined_stays_on_python(method: Method, path: &str) -> Result<()> {
     assert_eq!(family.confined_claims.load(Ordering::SeqCst), 1);
     assert_eq!(family.router_claims.load(Ordering::SeqCst), 0);
     assert_backend_response(response).await?;
+    let forwarded = rx.try_recv()?;
+    assert_eq!(forwarded.method, method);
     assert_eq!(
-        rx.try_recv()?,
-        Forwarded {
-            method,
-            target,
-            marker: HeaderValue::from_static("forward unchanged"),
-            body: Bytes::from_static(body.as_bytes()),
-        }
+        forwarded.marker,
+        HeaderValue::from_static("forward unchanged")
     );
+    assert_eq!(forwarded.body, Bytes::from_static(body.as_bytes()));
     assert!(
         rx.try_recv().is_err(),
         "backend must receive exactly one request"
     );
-    Ok(())
+    Ok(forwarded.target)
 }
 
 #[tokio::test]
 async fn confined_status_stays_on_python() -> Result<()> {
-    confined_stays_on_python(Method::GET, STATUS).await
+    let target = confined_stays_on_python(Method::GET, STATUS).await?;
+    assert_eq!(target, format!("{STATUS}?project_id={PROJECT}"));
+    Ok(())
 }
 
 #[tokio::test]
 async fn confined_branches_stays_on_python() -> Result<()> {
-    confined_stays_on_python(Method::GET, BRANCHES).await
+    let target = confined_stays_on_python(Method::GET, BRANCHES).await?;
+    assert_eq!(target, format!("{BRANCHES}?project_id={PROJECT}"));
+    Ok(())
 }
 
 #[tokio::test]
 async fn confined_commits_stays_on_python() -> Result<()> {
-    confined_stays_on_python(Method::GET, COMMITS).await
+    let target = confined_stays_on_python(Method::GET, COMMITS).await?;
+    assert_eq!(target, format!("{COMMITS}?project_id={PROJECT}"));
+    Ok(())
 }
 
 #[tokio::test]
 async fn confined_diff_stays_on_python() -> Result<()> {
-    confined_stays_on_python(Method::GET, DIFF).await
+    let target = confined_stays_on_python(Method::GET, DIFF).await?;
+    assert_eq!(target, format!("{DIFF}?project_id={PROJECT}"));
+    Ok(())
 }
 
 #[tokio::test]
 async fn confined_checkout_stays_on_python() -> Result<()> {
-    confined_stays_on_python(Method::POST, CHECKOUT).await
+    let target = confined_stays_on_python(Method::POST, CHECKOUT).await?;
+    assert_eq!(target, format!("{CHECKOUT}?project_id={PROJECT}"));
+    Ok(())
 }
 
 #[tokio::test]
