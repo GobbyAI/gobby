@@ -87,13 +87,13 @@ fn clear_projections(
     let vector_result = match &ctx.qdrant {
         Some(config) => {
             guard.before_remote(conn)?;
-            clear_project_points(config, &ctx.project_id)
-                .map_err(anyhow::Error::from)
-                .and_then(|_| {
+            clear_project_points(config, &ctx.project_id, || guard.before_remote(conn)).and_then(
+                |_| {
                     guard
                         .write(conn, |tx| db::reset_vectors_sync_by_id(tx, project))
                         .map(|_| ())
-                })
+                },
+            )
         }
         None if has_vectors => Err(anyhow::anyhow!("vector projection store unavailable")),
         None => return Ok(()),

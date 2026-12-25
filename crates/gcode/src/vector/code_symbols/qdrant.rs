@@ -437,10 +437,17 @@ fn delete_qdrant_collection(
 pub(crate) fn clear_project_points(
     qdrant: &QdrantConfig,
     project_id: &str,
-) -> Result<usize, VectorLifecycleError> {
+    before_delete: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<usize> {
     let client = qdrant_http_client()?;
     let collection = collection_name(CODE_SYMBOL_COLLECTION_PREFIX, project_id)?;
-    delete_vectors_for_filter(&client, qdrant, &collection, project_id, None)
+    let Some(points) = count_matching_points(&client, qdrant, &collection, project_id, None, &[])?
+    else {
+        return Ok(0);
+    };
+    // A scheduled pass can lose its lease while waiting for the count response.
+    before_delete()?;
+    Ok(delete_counted_points(&client, qdrant, &collection, points)?)
 }
 
 pub(super) fn delete_vectors_for_filter(
@@ -461,6 +468,33 @@ pub(super) fn delete_vectors_for_filter_excluding_ids(
     file_path: Option<&str>,
     keep_point_ids: &[String],
 ) -> Result<usize, VectorLifecycleError> {
+    let Some(points) = count_matching_points(
+        client,
+        qdrant,
+        collection,
+        project_id,
+        file_path,
+        keep_point_ids,
+    )?
+    else {
+        return Ok(0);
+    };
+    delete_counted_points(client, qdrant, collection, points)
+}
+
+struct CountedPoints {
+    filter: Value,
+    count: usize,
+}
+
+fn count_matching_points(
+    client: &reqwest::blocking::Client,
+    qdrant: &QdrantConfig,
+    collection: &str,
+    project_id: &str,
+    file_path: Option<&str>,
+    keep_point_ids: &[String],
+) -> Result<Option<CountedPoints>, VectorLifecycleError> {
     let mut must = vec![json!({
         "key": "project_id",
         "match": {"value": project_id},
@@ -492,7 +526,7 @@ pub(super) fn delete_vectors_for_filter_excluding_ids(
     .map_err(|err| VectorLifecycleError::QdrantOperation(err.to_string()))?;
     let status = resp.status();
     if status == StatusCode::NOT_FOUND {
-        return Ok(0);
+        return Ok(None);
     }
     if !status.is_success() {
         return Err(qdrant_http_error("count points", status, resp));
@@ -501,10 +535,15 @@ pub(super) fn delete_vectors_for_filter_excluding_ids(
         .json()
         .map_err(|err| VectorLifecycleError::QdrantOperation(err.to_string()))?;
     let count = parse_points_count(&data)?;
-    if count == 0 {
-        return Ok(0);
-    }
+    Ok((count != 0).then_some(CountedPoints { filter, count }))
+}
 
+fn delete_counted_points(
+    client: &reqwest::blocking::Client,
+    qdrant: &QdrantConfig,
+    collection: &str,
+    CountedPoints { filter, count }: CountedPoints,
+) -> Result<usize, VectorLifecycleError> {
     let body = json!({ "filter": filter });
     let resp = qdrant_request_for_config(
         client,
