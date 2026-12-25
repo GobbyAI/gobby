@@ -205,7 +205,8 @@ impl<'a, P: DreamPlanner> DreamSweep<'a, P> {
         self
     }
 
-    /// Supply the service context for the existing MEM-2 reconciliation pass.
+    /// Supply the service context for the existing MEM-2 reconciliation pass. Related evidence
+    /// then also requires [`Self::with_vectors`].
     pub fn with_reconcile_context(mut self, context: &'a FamilyContext) -> Self {
         self.reconcile_context = Some(context);
         self
@@ -411,6 +412,11 @@ impl<'a, P: DreamPlanner> DreamSweep<'a, P> {
                 return Ok(0);
             }
             if config.related_evidence_enabled {
+                // Python refuses evidence without a vector store, so a bound sweep never
+                // falls back to keywords alone.
+                if self.reconcile_context.is_some() && self.vectors.is_none() {
+                    return Err(DreamSweepError::Evidence("vector"));
+                }
                 related::attach(self.store, &mut candidates, scope, config, self.vectors).await?;
             }
             let planned = planner::plan(

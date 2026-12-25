@@ -4240,6 +4240,14 @@ fn variable_route_refuses_turn_end_state() -> anyhow::Result<()> {
             "_current_user_prompt",
             "_found_work_deferred_tasks",
             "_found_work_gate_armed_at",
+            "task_edited_checkout_hashes",
+            "task_edited_checkout_times",
+            "task_live_edit_starts",
+            "task_edited_file_times",
+            "task_edited_file_checkouts_history",
+            "task_edited_file_checkouts_history_started_at",
+            "session_edited_files",
+            "task_edited_files",
         ] {
             let expected = (
                 200,

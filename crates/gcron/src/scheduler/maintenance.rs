@@ -1,6 +1,8 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::files_home::DirectoryScan;
+use gobby_core::postgres_pool::statement_refusal;
+use tokio::sync::watch;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
@@ -156,29 +158,54 @@ pub(super) async fn sweep(
     Ok(())
 }
 
+/// The cron sessions of machine `$1` whose run has finished, with everything it started.
+const FINISHED_PARENTS: &str = "SELECT s.id
+     FROM sessions s JOIN cron_runs r ON s.machine_id = r.machine_id
+     JOIN cron_jobs j ON j.id = r.cron_job_id AND s.project_id = j.project_id
+     LEFT JOIN pipeline_executions p ON p.id = r.pipeline_execution_id
+     LEFT JOIN agent_runs a ON a.id = r.agent_run_id
+     WHERE r.machine_id = $1
+       AND s.source = 'cron' AND s.status NOT IN ('deleted', 'expired')
+       AND starts_with(s.external_id, 'cron-' || j.id::text || '-' || r.id::text || '-')
+       AND r.status IN ('dispatched', 'completed', 'failed', 'skipped')
+       AND NOT (r.status = 'failed' AND r.agent_run_id IS NULL
+                AND starts_with(COALESCE(r.error, ''), 'cron_spawn_identity_held:')
+                AND EXISTS (SELECT 1 FROM agent_runs held WHERE held.parent_session_id = s.id
+                             AND held.status IN ('queued', 'pending', 'running')))
+       AND CASE WHEN r.pipeline_execution_id IS NOT NULL THEN p.status IN ('completed', 'failed', 'cancelled')
+                WHEN r.agent_run_id IS NOT NULL THEN a.status IN ('success', 'error', 'timeout', 'cancelled')
+                ELSE r.status IN ('completed', 'failed', 'skipped') END";
+
+/// Closes each finished parent in its own commit, so one that cannot close holds back no
+/// other. None is started once `stop` is set.
 pub(super) async fn reap_finished_parents(
     db: &Client,
     machine_id: Uuid,
     now: DateTime<Utc>,
+    stop: &watch::Sender<bool>,
 ) -> Result<(), DomainError> {
-    db.execute(
-        "UPDATE sessions s SET status = 'deleted', updated_at = $2
-         FROM cron_runs r JOIN cron_jobs j ON j.id = r.cron_job_id
-         LEFT JOIN pipeline_executions p ON p.id = r.pipeline_execution_id
-         LEFT JOIN agent_runs a ON a.id = r.agent_run_id
-         WHERE r.machine_id = $1 AND s.machine_id = r.machine_id AND s.project_id = j.project_id
-           AND s.source = 'cron' AND s.status NOT IN ('deleted', 'expired')
-           AND starts_with(s.external_id, 'cron-' || j.id::text || '-' || r.id::text || '-')
-           AND r.status IN ('dispatched', 'completed', 'failed', 'skipped')
-           AND NOT (r.status = 'failed' AND r.agent_run_id IS NULL
-                    AND starts_with(COALESCE(r.error, ''), 'cron_spawn_identity_held:')
-                    AND EXISTS (SELECT 1 FROM agent_runs held WHERE held.parent_session_id = s.id
-                                 AND held.status IN ('queued', 'pending', 'running')))
-           AND CASE WHEN r.pipeline_execution_id IS NOT NULL THEN p.status IN ('completed', 'failed', 'cancelled')
-                    WHEN r.agent_run_id IS NOT NULL THEN a.status IN ('success', 'error', 'timeout', 'cancelled')
-                    ELSE r.status IN ('completed', 'failed', 'skipped') END",
-        &[&machine_id, &now],
-    ).await.map_err(storage_error)?;
+    let parents = db
+        .query(&format!("{FINISHED_PARENTS} ORDER BY s.id"), &[&machine_id])
+        .await
+        .map_err(storage_error)?;
+    // The whole condition again, because a parent may have changed since it was selected.
+    let close = format!(
+        "UPDATE sessions SET status = 'deleted', updated_at = $2
+         WHERE id = $3 AND status NOT IN ('deleted', 'expired')
+           AND id IN ({FINISHED_PARENTS} AND s.id = $3)"
+    );
+    for row in parents {
+        if *stop.borrow() {
+            break;
+        }
+        let session_id: Uuid = row.try_get(0).map_err(storage_error)?;
+        if let Err(error) = db.execute(&close, &[&machine_id, &now, &session_id]).await {
+            let Some(sqlstate) = statement_refusal(&error) else {
+                return Err(storage_error(error));
+            };
+            tracing::warn!(%session_id, sqlstate, "a finished cron session could not be closed");
+        }
+    }
     Ok(())
 }
 

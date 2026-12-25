@@ -1241,6 +1241,32 @@ async fn completed_and_reverted_runs_cannot_accept_pending_actions() {
 }
 
 #[tokio::test]
+async fn purge_refuses_nonpositive_windows_without_deleting_or_journaling() {
+    let (db, store) = action_database().await;
+    let db = change_fixture(
+        db,
+        "UPDATE memories SET deleted_at = '2024-12-31 00:00:00+00', dream_action = 'review'
+            WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264401';
+         UPDATE memories SET deleted_at = '2024-12-31 00:00:00+00', dream_action = 'delete'
+            WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264402';",
+    )
+    .await;
+    for action in [DreamHiddenAction::Delete, DreamHiddenAction::Review] {
+        for days in [0, -1] {
+            assert!(
+                store
+                    .purge_dream_hidden(action, days, applied_at())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["memory"].as_array().unwrap().len(), 5);
+    assert_eq!(evidence["ledger"], json!([]));
+}
+
+#[tokio::test]
 async fn purge_matches_python() {
     let (db, store) = action_database().await;
     let db = change_fixture(

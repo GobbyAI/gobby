@@ -26,8 +26,8 @@ pub fn project_error(error: &ProjectError) -> AdapterExecutionError {
 
 /// Python's answer to a failed rule pass (rule_evaluator.py:185-203): a timeout is retried
 /// except on Stop and StopFailure, any other failure blocks a tool decision, and every other
-/// hook continues. Stop blocks when its session variables cannot be read
-/// (workflows/hooks.py:389-405). A block is audited under the bound session.
+/// hook continues. A turn end continues even if its session state cannot be loaded.
+/// That failure and blocked decisions are audited under the bound session.
 pub(super) async fn failed_pass(
     pool: &Pool,
     event: &HookEvent,
@@ -43,6 +43,20 @@ pub(super) async fn failed_pass(
     }
     tracing::warn!("Workflow evaluation failed: {error:?}");
     let (rule_name, reason) = if error == DriverError::StopLoadFailure {
+        if stopping {
+            if let Some(session_id) = session_id {
+                HubDriverStore::new(pool)
+                    .audit_suppression(
+                        session_id,
+                        "-",
+                        "-",
+                        "variable-load-failure",
+                        "Could not load session state. Continuing the turn end.",
+                    )
+                    .await;
+            }
+            return Ok(HookResponse::default());
+        }
         (
             "variable-load-failure",
             "Could not load session state. Try again.".to_owned(),

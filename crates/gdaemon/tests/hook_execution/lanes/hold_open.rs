@@ -10,8 +10,10 @@
 //! store, the browser frame and the Telegram question behind the real Interactions are pinned
 //! with their owner, `crate::hold_open_interactions`.
 
+use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
@@ -20,6 +22,7 @@ use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::project_metadata;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{
     HoldInput, Interactions, LaneHandles, Lanes,
@@ -527,6 +530,122 @@ fn an_auto_allowed_tool_is_approved_without_an_interaction() -> Result<()> {
         assert_eq!(held, Some(approved()), "{name}");
         assert_eq!(double.take(), Vec::<Value>::new(), "{name}");
     }
+    Ok(())
+}
+
+fn assert_project_metadata_denies<T>(
+    tool: &str,
+    prepare: impl FnOnce(&Path) -> Result<T>,
+) -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    project_rules(&hub, &[])?;
+    let root = Path::new(&hub.project_dir);
+    let _prepared = prepare(root)?;
+    let row = session(&hub, "web_chat", Some(json!(["tool:Edit"])))?;
+    let double = Arc::new(Scripted::default());
+    let held = hold_with(
+        &hub,
+        global_rules(json!(["tool:Edit"])),
+        Some(double.clone()),
+        web_tool(&row, tool, json!({})),
+    )??;
+    assert!(
+        double.take().is_empty(),
+        "metadata refusal creates no interaction"
+    );
+    assert_eq!(
+        held,
+        Some(json!({"hookSpecificOutput": {
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "project_metadata_unavailable",
+        }})),
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_project_metadata_denies_an_allowed_tool() -> Result<()> {
+    assert_project_metadata_denies("Edit", |root| {
+        fs::write(root.join(".gobby/project.json"), "{")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn non_object_project_metadata_denies_an_allowed_tool() -> Result<()> {
+    assert_project_metadata_denies("Edit", |root| {
+        fs::write(root.join(".gobby/project.json"), "[]")?;
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_project_metadata_denies_an_allowed_tool() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(fs::File, fs::Permissions);
+
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = self.0.set_permissions(self.1.clone());
+        }
+    }
+
+    assert_project_metadata_denies("Edit", |root| {
+        let file = fs::File::open(root.join(".gobby/project.json"))?;
+        let original = file.metadata()?.permissions();
+        let restore = RestorePermissions(file, original);
+        restore
+            .0
+            .set_permissions(fs::Permissions::from_mode(0o000))?;
+        Ok(restore)
+    })
+}
+
+#[test]
+fn a_project_metadata_lock_deadline_denies_an_allowed_tool() -> Result<()> {
+    assert_project_metadata_denies("Edit", |root| {
+        Ok(project_metadata::lock(root, Duration::ZERO).expect("hold project metadata lock"))
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_project_metadata_recovery_denies_an_allowed_tool() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    assert_project_metadata_denies("Edit", |root| {
+        let recovery = root.join(".gobby/.project-update-recovery");
+        fs::DirBuilder::new().mode(0o700).create(&recovery)?;
+        fs::write(recovery.join("pending.json"), "{}")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn malformed_project_metadata_denies_a_builtin_exempt_tool() -> Result<()> {
+    assert_project_metadata_denies("mcp__gobby__list_tools", |root| {
+        fs::write(root.join(".gobby/project.json"), "{")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn missing_project_metadata_keeps_session_tool_approval() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    project_rules(&hub, &[])?;
+    fs::remove_file(Path::new(&hub.project_dir).join(".gobby/project.json"))?;
+    let row = session(&hub, "web_chat", Some(json!(["tool:Edit"])))?;
+    let double = Arc::new(Scripted::default());
+    let held = hold_with(
+        &hub,
+        global_rules(json!([])),
+        Some(double.clone()),
+        web_tool(&row, "Edit", json!({})),
+    )??;
+    assert_eq!(held, Some(approved()));
+    assert!(double.take().is_empty());
     Ok(())
 }
 

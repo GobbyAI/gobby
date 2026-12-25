@@ -13,7 +13,7 @@ mod rebuild;
 #[path = "maintenance/reindex.rs"]
 mod reindex;
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use axum::Router;
 use gobby_core::family::FamilyContext;
@@ -23,6 +23,7 @@ use uuid::Uuid;
 use self::{jobs::Jobs, qdrant::Vectors, reindex::Reindex};
 use super::clustering;
 use crate::{
+    dream::DreamStoredVectors,
     graph::prompts::PromptError,
     store::{ListFilter, MemoryStore, RECORD, Result, StoreError, Visibility, decode},
     write::projection::{VectorRepairError, rebuild_links, reconcile_vector, repair_vector},
@@ -411,6 +412,18 @@ pub(super) fn fixture_with_queue(context: &FamilyContext) -> Option<(Router, Gra
     let service = Maintenance::new(context)?;
     let router = http::router(Arc::clone(&service)).merge(graph_jobs::router(Arc::clone(&service)));
     Some((router, GraphQueue(service)))
+}
+
+/// The collection now serving, for one dream run. `None` when no vector store is configured.
+pub(crate) fn dream_vectors(
+    context: &FamilyContext,
+    timeout: Duration,
+) -> Result<Option<DreamStoredVectors>> {
+    let Some(pool) = context.serve_pool() else {
+        return Ok(None);
+    };
+    let captured = Vectors::capture(&MemoryStore::new(pool, context.clone()))?;
+    Ok(captured.map(|vectors| vectors.into_dream(timeout)))
 }
 
 #[doc(hidden)]

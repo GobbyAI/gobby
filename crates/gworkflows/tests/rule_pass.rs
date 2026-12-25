@@ -997,3 +997,66 @@ async fn an_ordinary_rule_cannot_write_turn_end_state() {
         json!({"fixture_permitted": true})
     );
 }
+
+/// Only a rule from an installed source may write the project policy.
+#[tokio::test]
+async fn only_an_installed_rule_writes_the_project_policy() {
+    for (source, written) in [
+        ("installed", json!({"project_policy": {"fixture": true}})),
+        ("fixture-other", json!({})),
+    ] {
+        let mut rule = row(
+            1,
+            "fixture-policy",
+            10,
+            None,
+            json!({"event": "before_tool", "effects": [
+                {"type": "set_variable", "variable": "project_policy", "value": {"fixture": true}}
+            ]}),
+        );
+        rule.source = source.to_owned();
+
+        let result = subject()
+            .evaluate(&mut Repository::new(vec![rule]), &PassInput::default())
+            .await
+            .unwrap();
+
+        assert_eq!(Value::Object(result.eager_changes), written, "{source}");
+    }
+}
+
+/// An ordinary rule may not write the ledgers that decide who owns an edit.
+#[tokio::test]
+async fn an_ordinary_rule_cannot_write_the_edit_ledgers() {
+    let mut effects: Vec<_> = [
+        "task_edited_checkout_hashes",
+        "task_edited_checkout_times",
+        "task_live_edit_starts",
+        "task_edited_file_times",
+        "task_edited_file_checkouts_history",
+        "task_edited_file_checkouts_history_started_at",
+        "session_edited_files",
+        "task_edited_files",
+    ]
+    .iter()
+    .map(|name| json!({"type": "set_variable", "variable": name, "value": {}}))
+    .collect();
+    effects.push(json!({"type": "set_variable", "variable": "fixture_permitted", "value": true}));
+    let mut repo = Repository::new(vec![row(
+        1,
+        "fixture-edit-ledgers",
+        10,
+        None,
+        json!({"event": "before_tool", "effects": effects}),
+    )]);
+
+    let result = subject()
+        .evaluate(&mut repo, &PassInput::default())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        Value::Object(result.eager_changes),
+        json!({"fixture_permitted": true})
+    );
+}

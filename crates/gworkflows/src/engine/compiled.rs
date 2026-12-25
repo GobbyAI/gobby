@@ -12,14 +12,16 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
+use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::condition::{Condition, ConditionError, FunctionSet, helpers};
 use crate::definitions::{
     DefinitionsUnavailable, EffectType, RuleDefinitionBody, RuleDefinitionSource, RuleEffect,
-    RuleRepository, RuleTriggerEvent, StoredRule,
+    RuleRepository, RuleTriggerEvent, StoredRule, decode_tags,
 };
 use crate::matching::patterns::{self, CompiledPattern};
 use crate::templates::{TemplateMode, Templates};
@@ -241,6 +243,98 @@ pub struct CompiledRules {
     state: Mutex<State>,
 }
 
+/// A diagnostic class safe to publish without the rule body or compiler error text.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CensusRefusal {
+    BothEngine,
+    VerboseFlag,
+    Condition,
+    Template,
+    Other,
+}
+
+/// The public metadata and compile outcome for one enabled stored rule.
+#[derive(Serialize)]
+pub struct CensusRow {
+    id: Uuid,
+    name: String,
+    scope: String,
+    revision: i64,
+    status: &'static str,
+    pub refusal_class: Option<CensusRefusal>,
+    still_blocks: Option<bool>,
+}
+
+/// Compile all enabled, non-deleted rules from a single read-only hub snapshot.
+/// The isolated compiler has no access to the daemon's caches or effect handlers.
+pub fn census_stored_rules(database_url: &str) -> Result<Vec<CensusRow>, DefinitionsUnavailable> {
+    // An authentication failure must stay bound to the caller's URL, without a grant refresh.
+    let mut connection =
+        connect_readwrite_without_grant(database_url).map_err(|_| DefinitionsUnavailable)?;
+    let mut snapshot = connection
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .map_err(|_| DefinitionsUnavailable)?;
+    // One statement binds the rules revision and rows to the same PostgreSQL snapshot.
+    let rows = snapshot
+        .query(
+            "SELECT id, project_id, name, coalesce(priority, 100), definition_json::text,
+                    tags::text, source,
+                    (SELECT coalesce(max(revision), 0) FROM definition_revisions
+                     WHERE domain = 'rules')
+             FROM rule_definitions
+             WHERE enabled AND deleted_at IS NULL
+             ORDER BY id",
+            &[],
+        )
+        .map_err(|_| DefinitionsUnavailable)?;
+    snapshot.commit().map_err(|_| DefinitionsUnavailable)?;
+
+    let compiler = CompiledRules::new(Arc::new(rule_functions), Arc::new(Templates::new()));
+    rows.into_iter()
+        .map(|row| {
+            let text: String = row.try_get(4).map_err(|_| DefinitionsUnavailable)?;
+            let stored = StoredRule {
+                id: row.try_get(0).map_err(|_| DefinitionsUnavailable)?,
+                project_id: row.try_get(1).map_err(|_| DefinitionsUnavailable)?,
+                name: row.try_get(2).map_err(|_| DefinitionsUnavailable)?,
+                priority: row.try_get(3).map_err(|_| DefinitionsUnavailable)?,
+                definition: serde_json::from_str(&text).ok(),
+                tags: decode_tags(row.try_get(5).map_err(|_| DefinitionsUnavailable)?),
+                source: row.try_get(6).map_err(|_| DefinitionsUnavailable)?,
+            };
+            let (refusal_class, still_blocks) = match compiler.compile_row(&stored) {
+                Ok((rule, _, diagnostic)) => (
+                    diagnostic,
+                    diagnostic.map(|_| {
+                        rule.effects
+                            .iter()
+                            .any(|effect| effect.effect.effect_type == EffectType::Block)
+                    }),
+                ),
+                Err(refusal) => (Some(refusal.class), Some(refusal.rule.is_some())),
+            };
+            Ok(CensusRow {
+                id: stored.id,
+                name: stored.name,
+                scope: stored
+                    .project_id
+                    .map_or_else(|| "global".into(), |id| id.to_string()),
+                revision: row.try_get(7).map_err(|_| DefinitionsUnavailable)?,
+                status: if refusal_class.is_some() {
+                    "refused"
+                } else {
+                    "compiled"
+                },
+                refusal_class,
+                still_blocks,
+            })
+        })
+        .collect()
+}
+
 impl CompiledRules {
     pub fn new(functions: FunctionNames, templates: Arc<Templates>) -> Self {
         Self {
@@ -305,14 +399,14 @@ impl CompiledRules {
         let mut rules = Vec::with_capacity(rows.len());
         for row in rows {
             match self.compile_row(&row) {
-                Ok((rule, row_counts)) => {
+                Ok((rule, row_counts, _)) => {
                     counts.conditions += row_counts.conditions;
                     counts.patterns += row_counts.patterns;
                     counts.templates += row_counts.templates;
                     counts.rules += 1;
                     rules.push(rule);
                 }
-                Err(Refusal { detail, rule }) => {
+                Err(Refusal { detail, rule, .. }) => {
                     refused.push((row.id, format!("rule {}: {detail}", row.name)));
                     rules.extend(rule.map(|rule| *rule));
                 }
@@ -346,12 +440,17 @@ impl CompiledRules {
         })
     }
 
-    fn compile_row(&self, row: &StoredRule) -> Result<(CompiledRule, CompileCounts), Refusal> {
+    fn compile_row(
+        &self,
+        row: &StoredRule,
+    ) -> Result<(CompiledRule, CompileCounts, Option<CensusRefusal>), Refusal> {
         let definition = row.definition.as_ref().ok_or_else(|| Refusal {
+            class: CensusRefusal::Other,
             detail: "stored definition is not representable JSON".into(),
             rule: None,
         })?;
         let body = RuleDefinitionBody::parse(definition).map_err(|error| Refusal {
+            class: CensusRefusal::Other,
             detail: format!("invalid definition: {error}"),
             rule: None,
         })?;
@@ -364,8 +463,8 @@ impl CompiledRules {
                     counts.patterns += usize::from(matches!(slot, PatternSlot::Ready(_)));
                     slot
                 }
-                Err(reason) => {
-                    refusal.get_or_insert(format!("{field} {reason}"));
+                Err((class, reason)) => {
+                    refusal.get_or_insert_with(|| (class, format!("{field} {reason}")));
                     PatternSlot::Refused
                 }
             };
@@ -379,10 +478,12 @@ impl CompiledRules {
                 command_not_pattern,
             });
         }
+        let mut condition_failed = false;
         let mut condition = |source: &Option<String>| {
             source.as_deref().map(|source| {
                 let compiled = self.compile_condition(source);
                 counts.conditions += usize::from(compiled.is_ok());
+                condition_failed |= compiled.is_err();
                 compiled
             })
         };
@@ -390,10 +491,13 @@ impl CompiledRules {
         for compiled in &mut effects {
             compiled.when = condition(&compiled.effect.when);
         }
+        let mut template_failed = false;
         for effect in &body.effects {
             for source in template_sources(effect) {
                 if self.templates.compile(TemplateMode::Rule, source).is_ok() {
                     counts.templates += 1;
+                } else {
+                    template_failed = true;
                 }
             }
         }
@@ -410,14 +514,20 @@ impl CompiledRules {
             source: row.source.clone(),
             refused: None,
         };
-        let Some(detail) = refusal else {
-            return Ok((rule, counts));
+        let Some((class, detail)) = refusal else {
+            let diagnostic = if condition_failed {
+                Some(CensusRefusal::Condition)
+            } else {
+                template_failed.then_some(CensusRefusal::Template)
+            };
+            return Ok((rule, counts, diagnostic));
         };
         rule.effects
             .retain(|effect| effect.effect.effect_type == EffectType::Block);
         let keeps_policy = !rule.effects.is_empty();
         rule.refused = Some(detail.clone());
         Err(Refusal {
+            class,
             detail: if keeps_policy {
                 format!("{detail}; its block effects fail closed")
             } else {
@@ -430,21 +540,24 @@ impl CompiledRules {
 
 /// A row load refused, and the fail-closed rule it leaves when it carries a block effect.
 struct Refusal {
+    class: CensusRefusal,
     detail: String,
     rule: Option<Box<CompiledRule>>,
 }
 
 /// D33 compile through RULE-N2's engine, after the verbose-flag refusal (GO disposition,
 /// Dec 5): a stored pattern carrying the flag is refused before any engine fallback.
-fn compile_pattern(pattern: Option<&str>) -> Result<PatternSlot, String> {
+fn compile_pattern(pattern: Option<&str>) -> Result<PatternSlot, (CensusRefusal, String)> {
     let Some(pattern) = pattern else {
         return Ok(PatternSlot::Absent);
     };
     match patterns::compile(pattern) {
-        Ok(compiled) if compiled.uses_verbose_flag() => Err(VERBOSE.into()),
+        Ok(compiled) if compiled.uses_verbose_flag() => {
+            Err((CensusRefusal::VerboseFlag, VERBOSE.into()))
+        }
         Ok(compiled) => Ok(PatternSlot::Ready(Box::new(compiled))),
-        Err(error) if error.verbose => Err(VERBOSE.into()),
-        Err(error) => Err(error.to_string()),
+        Err(error) if error.verbose => Err((CensusRefusal::VerboseFlag, VERBOSE.into())),
+        Err(error) => Err((CensusRefusal::BothEngine, error.to_string())),
     }
 }
 

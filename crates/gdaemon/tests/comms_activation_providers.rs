@@ -5,7 +5,7 @@
 //! Every provider is a loopback fake; nothing reaches a real provider.
 
 mod discord;
-mod fixtures;
+pub(super) mod fixtures;
 mod slack;
 mod sms;
 mod teams;
