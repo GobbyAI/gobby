@@ -53,6 +53,14 @@ const PENDING_INTERACTION: &[OwnerKey] = &[
 
 /// Production claims are contributed by the cuts that transfer ownership.
 pub const OWNER_TABLE: &[OwnerRow] = &[
+    OwnerRow {
+        keys: &[
+            OwnerKey::PeriodicStep(crate::periodic::natives::dream_retention::PURGE),
+            OwnerKey::PeriodicStep(crate::periodic::natives::dream_retention::PRUNE),
+        ],
+        family: crate::periodic::natives::dream_retention::FAMILY,
+        cut: crate::periodic::natives::dream_retention::owner_cut_active,
+    },
     // The web-chat start (#27031). Dormant: CP-WAVE3-CUT activates it, after #26936(b) registers
     // the native step; an active cut without that registration fails the slot (D-27031-2).
     OwnerRow {

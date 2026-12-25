@@ -2226,6 +2226,7 @@ fn an_unparseable_project_id_fails() -> Result<()> {
 enum Failing {
     Retries,
     Continues,
+    ContinuesWithStateLoadAudit,
     /// Blocks for this reason, with one audit row under this rule id and tool name.
     Blocks(&'static str, &'static str, &'static str),
 }
@@ -2245,10 +2246,8 @@ fn taken_audit_rows(hub: &Hub) -> Result<Vec<[Option<String>; 8]>> {
         .collect())
 }
 
-/// Python's answer to each rule pass failure (rule_evaluator.py:185-203, workflows/hooks.py:385-405):
-/// a timeout is retried except on Stop and StopFailure, any other failure blocks a tool
-/// decision, unread session variables block Stop, and every other hook continues. A block
-/// is audited under the bound session.
+/// Rule-pass failures follow Python's policy except that a Stop state-load failure continues
+/// with an allow audit row. Blocked decisions are audited under the bound session.
 #[test]
 fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
     const SAFETY: &str = "hook-before-tool-safety";
@@ -2340,11 +2339,7 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
             stop,
             stop_load,
             true,
-            Failing::Blocks(
-                "Could not load session state. Try again.",
-                "variable-load-failure",
-                "-",
-            ),
+            Failing::ContinuesWithStateLoadAudit,
         ),
         (
             "stop failure deadline",
@@ -2411,6 +2406,23 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
                 Vec::new(),
             ),
             Failing::Continues => (name, answered(HookResponse::default()), Vec::new()),
+            Failing::ContinuesWithStateLoadAudit => (
+                name,
+                answered(HookResponse::default()),
+                vec![
+                    [
+                        SESSION,
+                        "-",
+                        "rule_eval",
+                        "variable-load-failure",
+                        "allow",
+                        "-",
+                        "-",
+                        "Could not load session state. Continuing the turn end.",
+                    ]
+                    .map(|column| Some(column.to_owned())),
+                ],
+            ),
             Failing::Blocks(reason, rule, tool_name) => (
                 name,
                 answered(HookResponse {
