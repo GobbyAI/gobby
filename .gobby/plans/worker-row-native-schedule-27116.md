@@ -51,7 +51,7 @@ Prerequisites, by name. "None" means that no open task owns the native step.
 | PendingInteractionExpire | built, dormant (`hold_open_interactions/startup.rs`, about line 154) | #26013 activates it |
 | FeedbackOrphanMark | none | #26037 |
 | MemoryDreamReconcile | none | #26007 |
-| WorktreeDeleteRecovery | none | none (the port map names no owner) |
+| WorktreeDeleteRecovery | none | #25998 (port map, R5 goal: until the chunk that ports worktree deletion takes it) |
 | CommunicationsStart | none, and `services.communications_inbound_open` has no native form | #26040 |
 | HookInboxDrain | yes (`hook_inbox_drain/registration.rs`) | Windows: #27211 |
 | HookBarrierClassification | yes (`hook_inbox_drain/registration.rs`, #27163) | Windows: #27211 |
@@ -157,7 +157,7 @@ The intervals are in `crates/gdaemon/src/periodic/steps.rs` (`ROWS`, about lines
 | session-expire | expire-stale-sessions | skip, expire-pass | entry :491 | - |
 | session-expire | retire-hook-effects | no skip, expire-pass | entry :499 | - |
 | session-expire | prune-startup-marks | skip, expire-pass | entry :507 | - |
-| session-expire | prune-thread-hosts | skip, expire-pass | none | none (recorded as unowned) |
+| session-expire | prune-thread-hosts | skip, expire-pass | none | #26029 (port map, HOOK-3 registration) |
 | session-expire | expire-empty-sessions | skip, expire-pass | entry :508 | - |
 | session-expire | prune-empty-sessions | skip, expire-pass | entry :509 | - |
 | session-expire | soft-deleted-definition-purge | no skip, definition-purge | entry :517 | - |
@@ -200,6 +200,13 @@ The intervals are in `crates/gdaemon/src/periodic/steps.rs` (`ROWS`, about lines
 | service-health | graph-ping | no skip, pass | none | #25989 |
 
 "None" was checked by searching `crates/` for each step name. A few helper functions exist, for example `expire_zombies` in `crates/gagents/src/messaging/mailbox.rs`, but none is bound as a periodic step.
+
+19 steps and two slots (SandboxReaping and AgentLifecycleMonitor) have no open owner. Part of their code exists from the closed tasks but is not bound, so their new tasks start from it:
+
+- memory-reconcile and graph-queue: both passes are in `crates/gmemory/src/background.rs` (`run_reconcile_fixture`, `run_graph_queue_fixture`). The only caller found is `crates/gmemory/tests/background.rs`.
+- reap-stale-pending and acknowledged-stale-sweep: parts in `crates/gagents/src/stale.rs`. initialization-timeout: `crates/gagents/src/init_timeout.rs`. reconcile-pending-terminations: `crates/gagents/src/retry.rs`. idle-agents: the recency read in `crates/gagents/src/idle_activity.rs`. Each header says the module is dormant, and the first three name what a caller must do first.
+- SandboxReaping: the reaper is in `crates/gdaemon/src/nodes/agents/sandbox/reaper.rs`. No production code registers it for the slot.
+- The other agent-monitor steps were not checked for unbound code.
 
 Ports of the missing steps and slots are not leaves of this plan. Each belongs to the task in the last column. The rows marked "none" need a task before leaf 1.5 can pass, and leaf 1.5's inventory test fails until every one of them is bound.
 
@@ -396,7 +403,7 @@ Targets:
 
 **Research context:**
 
-- Condition for starting this leaf: `missing_owners` from leaf 1.4 is empty on a hub, on a node and on Windows. #26043 makes the wave 5 owners active. The rows marked "none" in C3 and C5 need their own tasks first. They are the worktree-delete, sandbox-reaping and agent-monitor slots, the thread-host prune, the two memory steps, and the agent-monitor steps of the closed task #26002.
+- Condition for starting this leaf: `missing_owners` from leaf 1.4 is empty on a hub, on a node and on Windows. #26043 makes the wave 5 owners active. The rows marked "none" in C3 and C5 need their own tasks first. They are the sandbox-reaping and agent-monitor slots, the two memory steps of the closed task #26006, and the agent-monitor steps of the closed task #26002. The worktree-delete slot (#25998) and the thread-host prune (#26029) must be bound by their owners first.
 - The refusal: after `start_lease_work` binds the registry and before `periodic::start`, a no-worker start with a non-empty list calls the supervisor's `refuse` with the names, and starts no group. The hold loop then returns the refused exit before a round begins. The status is the existing sticky `BackendStatus::Refused`: the daemon stays up, and the front door answers 503 with the reason. A service manager therefore does not relaunch it in a loop.
 - The inventory test builds the production registries for hub and node and requires an empty list. It keeps commit A of #26054 from landing with a gap, so the refusal at run time is the second guard and not the first.
 - The split into `refusal.rs` follows from size: move the check out of `crates/gdaemon/src/lifecycle/backend/periodic.rs` into the new `crates/gdaemon/src/lifecycle/backend/periodic/refusal.rs`, which stays small.
