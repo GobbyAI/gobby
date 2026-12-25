@@ -99,6 +99,7 @@ struct Fake {
     hold_persist: AtomicBool,
     hold_start: AtomicBool,
     wrong_provider: AtomicBool,
+    stopped_provider: Mutex<Option<&'static str>>,
     starting: Notify,
     resume_start: Notify,
     plan_mode: AtomicBool,
@@ -225,7 +226,7 @@ impl HostPorts for Fake {
 struct Provider(&'static str, Arc<Fake>);
 
 impl ProviderHost for Provider {
-    fn start<'a>(&'a self, _: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+    fn start<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
             self.1.record(&format!("start {}", self.0));
             if self.1.hold_start.load(Ordering::SeqCst) {
@@ -242,7 +243,10 @@ impl ProviderHost for Provider {
                     mode: self.1.mode(),
                     ..LiveConfig::default()
                 },
-                message_id: "message".into(),
+                message_id: request
+                    .message_id
+                    .clone()
+                    .unwrap_or_else(|| "message".into()),
                 session_ref: "#1".into(),
                 current_branch: None,
                 worktree_path: None,
@@ -319,6 +323,7 @@ impl ProviderHost for Provider {
     fn stop<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(async move {
             self.1.record("stop");
+            *self.1.stopped_provider.lock().unwrap() = Some(self.0);
             self.1.stopped.notify_one();
             if self.1.hold_stop.load(Ordering::SeqCst) {
                 self.1.resume_stop.notified().await;
@@ -490,8 +495,11 @@ async fn concurrent_prepares_cannot_start_competing_providers_for_one_identity()
 async fn concurrent_prepares_for_one_provider_share_the_started_session() {
     let rig = Rig::new();
     rig.fake.hold_start.store(true, Ordering::SeqCst);
-    let first = request("claude");
-    let second = request("claude");
+    let mut first = request("claude");
+    first.message_id = Some("message-one".into());
+    let mut second = request("claude");
+    second.request_id = "second".into();
+    second.message_id = Some("message-two".into());
     let mut starting = rig.hosts.prepare(&first);
     tokio::select! {
         _ = &mut starting => panic!("first provider returned before release"),
@@ -521,6 +529,8 @@ async fn concurrent_prepares_for_one_provider_share_the_started_session() {
         .unwrap()
         .unwrap();
     assert_eq!(first.session_ref, second.session_ref);
+    assert_eq!(first.message_id, "message-one");
+    assert_eq!(second.message_id, "message-two");
     assert_eq!(second.config.provider.as_deref(), Some("claude"));
     assert_eq!(
         rig.fake
@@ -571,6 +581,7 @@ async fn wrong_provider_report_is_stopped_before_prepare_returns_an_error() {
             .calls()
             .ends_with(&["start claude".into(), "stop".into()])
     );
+    assert_eq!(*rig.fake.stopped_provider.lock().unwrap(), Some("claude"));
     assert!(rig.hosts.callbacks(&target()).is_none());
 }
 
