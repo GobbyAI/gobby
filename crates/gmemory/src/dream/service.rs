@@ -6,7 +6,7 @@ use std::{
 };
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{family::FamilyContext, postgres_pool::Pool, route_family::BoxFut};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::Mutex, task::JoinSet};
@@ -14,9 +14,10 @@ use uuid::Uuid;
 
 use super::{
     ActiveRun, Admission, DreamApplyError, DreamPlanner, DreamRun, DreamScope, DreamStore,
-    DreamStoreError, DreamSweep, DreamSweepConfig, DreamSweepError, DreamSweepMode,
-    DreamSweepOptions, DreamSweepResult, RunEnding, aggregate, report,
+    DreamStoreError, DreamStoredVectors, DreamSweep, DreamSweepConfig, DreamSweepError,
+    DreamSweepMode, DreamSweepOptions, DreamSweepResult, RunEnding, aggregate, report,
 };
+use crate::graph::{GraphQueue, dream_vectors};
 
 pub(crate) const UNAVAILABLE: &str = "memory dream coordinator is unavailable";
 
@@ -176,9 +177,11 @@ impl DreamRunRequest {
     }
 }
 
+#[derive(Clone)]
 pub struct DreamServiceConfig {
     pub enabled: bool,
     pub include_global_memories: bool,
+    pub reconcile_after_revert: bool,
     pub sweep: DreamSweepConfig,
     pub report_roots: BTreeMap<Uuid, PathBuf>,
     pub current_project_id: Option<Uuid>,
@@ -190,6 +193,7 @@ impl Default for DreamServiceConfig {
         Self {
             enabled: true,
             include_global_memories: true,
+            reconcile_after_revert: true,
             sweep: DreamSweepConfig::default(),
             report_roots: BTreeMap::new(),
             current_project_id: None,
@@ -224,19 +228,47 @@ pub struct MemoryDreamService<P> {
     store: DreamStore,
     planner: P,
     config: DreamServiceConfig,
+    context: Option<FamilyContext>,
     execution: Mutex<()>,
     background: Mutex<Background>,
 }
 
 impl<P: DreamPlanner> MemoryDreamService<P> {
+    /// The settings in force now: a bound context's live values, with this service's own scope.
+    fn settings(&self) -> DreamServiceConfig {
+        let config = self.config.clone();
+        let Some(context) = &self.context else {
+            return config;
+        };
+        let mut live = DreamServiceConfig::from_epoch(&context.config_epoch());
+        live.report_roots = config.report_roots;
+        live.current_project_id = config.current_project_id;
+        live.platform_truth_digest_hash = config.platform_truth_digest_hash;
+        live.sweep.truth_digest = config.sweep.truth_digest;
+        live
+    }
+
+    /// The vector store one run searches. A run that needs one fails without it.
+    fn vectors(&self, config: &DreamSweepConfig) -> Option<DreamStoredVectors> {
+        let context = self.context.as_ref()?;
+        if !config.related_evidence_enabled {
+            return None;
+        }
+        // Store errors can name the database endpoint, so the log keeps only the class.
+        dream_vectors(context, config.evidence_channel_timeout).unwrap_or_else(|_| {
+            log::warn!(target: "gobby.memory", "Memory dream vector store unavailable");
+            None
+        })
+    }
+
     /// Return the restart-protected action settings for the configured sweep.
     pub fn nightly_action_config(&self) -> Result<Value, super::NightlyDreamError> {
-        super::nightly::action_config(&self.config.sweep)
+        super::nightly::action_config(&self.settings().sweep)
     }
 
     /// Run the nightly aggregate inline, or report the run that already owns admission.
     pub async fn run_nightly(&self) -> Result<String, super::NightlyDreamError> {
-        self.config
+        self.settings()
             .sweep
             .max_runtime
             .ok_or(super::NightlyDreamError::Unbounded)?;
@@ -267,9 +299,16 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
             store: DreamStore::new(pool),
             planner,
             config,
+            context: None,
             execution: Mutex::new(()),
             background: Mutex::new(Background::default()),
         }
+    }
+
+    /// Binds runs and reverts to the family's live settings, vector store and reconciliation.
+    pub fn with_context(mut self, context: FamilyContext) -> Self {
+        self.context = Some(context);
+        self
     }
 
     pub async fn admit(&self, request: &DreamRunRequest) -> Result<Admission, DreamServiceError> {
@@ -288,7 +327,8 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         request: &DreamRunRequest,
         all_due: bool,
     ) -> Result<Admission, DreamServiceError> {
-        if !self.config.enabled {
+        let config = self.settings();
+        if !config.enabled {
             return Err(DreamServiceError::Disabled);
         }
         if request.global_only && request.project_id.is_some() {
@@ -302,7 +342,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
             options["include_global"] = json!(
                 request
                     .include_global
-                    .unwrap_or(self.config.include_global_memories)
+                    .unwrap_or(config.include_global_memories)
             );
         }
         if all_due || (request.project_id.is_none() && !request.global_only) {
@@ -325,7 +365,25 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
 
     pub async fn revert(&self, id: Uuid) -> Result<Value, DreamApplyError> {
         let _execution = self.execution.lock().await;
-        self.store.revert_run(id, SystemTime::now()).await
+        let mut result = self.store.revert_run(id, SystemTime::now()).await?;
+        let restored = ["restored", "deleted_created_memories"]
+            .iter()
+            .any(|count| result[*count].as_u64().is_some_and(|count| count > 0));
+        // The revert has committed, so a failed reconcile is reported beside its result.
+        if let Some(context) = &self.context
+            && result["success"] == true
+            && restored
+            && self.settings().reconcile_after_revert
+        {
+            match GraphQueue::reconcile_applied(context).await {
+                Ok(report) => result["reconcile"] = report,
+                Err(_) => {
+                    log::warn!(target: "gobby.memory", "Memory dream revert reconcile failed");
+                    result["reconcile_error"] = json!("Memory reconciliation failed");
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub async fn run(&self, request: &DreamRunRequest) -> Result<DreamRun, DreamServiceError> {
@@ -363,29 +421,29 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         let mut request: DreamRunRequest = serde_json::from_value(run.options.clone())?;
         request.project_id = run.project_id;
         request.dry_run = run.dry_run;
-        let sweep = DreamSweep::new(&self.store, &self.planner);
-        let mut config = self.config.sweep.clone();
+        let service = self.settings();
+        let mut config = service.sweep.clone();
+        let vectors = self.vectors(&config);
+        let mut sweep = DreamSweep::new(&self.store, &self.planner);
+        if let Some(context) = &self.context {
+            sweep = sweep.with_reconcile_context(context);
+        }
+        if let Some(vectors) = &vectors {
+            sweep = sweep.with_vectors(vectors);
+        }
         if request.full_sweep {
             config.redream_after = Duration::ZERO;
         }
         if run.options["aggregate"] == true {
-            return match aggregate::execute(
-                &self.store,
-                &sweep,
-                &run,
-                &request,
-                &config,
-                &self.config,
-            )
-            .await
+            return match aggregate::execute(&self.store, &sweep, &run, &request, &config, &service)
+                .await
             {
                 Ok(run) => Ok(run),
                 Err(error) => fail_scope(&self.store, id, &DreamSweepError::Store(error)).await,
             };
         }
         if !request.global_only
-            && (request.project_id.is_none()
-                || request.project_id != self.config.current_project_id)
+            && (request.project_id.is_none() || request.project_id != service.current_project_id)
         {
             config.truth_digest = None;
         }
@@ -403,7 +461,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
             Ok(result) => complete_scope(&self.store, id, result, false).await,
             Err(error) => fail_scope(&self.store, id, &error).await,
         }?;
-        report::publish(&self.store, &mut finished, &self.config.report_roots).await;
+        report::publish(&self.store, &mut finished, &service.report_roots).await;
         Ok(finished)
     }
 

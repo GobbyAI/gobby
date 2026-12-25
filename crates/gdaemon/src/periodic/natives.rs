@@ -3,6 +3,7 @@
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
+mod provider_capabilities;
 mod skills_retention;
 mod workflow_audit_retention;
 
@@ -617,6 +618,17 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     .cohort(comms_retention::COHORT)
     .cut(comms_retention::CUT, comms_retention::cut_active),
     NativeEntry::existing(
+        provider_capabilities::STEP,
+        provider_capabilities::STEP,
+        Some("ai"),
+        true,
+        provider_capabilities::step,
+    )
+    .cut(
+        provider_capabilities::CUT,
+        provider_capabilities::cut_active,
+    ),
+    NativeEntry::existing(
         code_index::MAINTENANCE_GROUP,
         code_index::MAINTENANCE_STEP,
         Some(code_index::FAMILY),
@@ -820,5 +832,47 @@ mod chat_attachment_cleanup_tests {
             .map(|entry| (entry.hub_only, entry.spec.is_none()))
             .collect();
         assert_eq!(overlays, [(true, true)]);
+    }
+}
+
+#[cfg(test)]
+mod capability_refresh_tests {
+    use super::registered;
+    use crate::periodic::registry::SegmentSpec;
+    use crate::periodic::steps::groups;
+    use std::time::Duration;
+
+    #[test]
+    fn capability_refresh_takes_the_existing_worker_slot_at_the_ai_cut() {
+        const STEP: &str = "provider-capability-refresh";
+        let worker_groups = groups();
+        let worker = worker_groups
+            .iter()
+            .find(|group| group.group == STEP)
+            .expect("worker schedules capability refresh before the AI cut");
+        assert_eq!(worker.cadence.first_run, Duration::ZERO);
+        assert!(worker.hub_only);
+        assert_eq!(
+            worker.segments,
+            [SegmentSpec::Python {
+                steps: vec![STEP.to_owned()],
+            }]
+        );
+
+        let overlay: Vec<_> = registered().filter(|entry| entry.step == STEP).collect();
+        let [native] = overlay.as_slice() else {
+            panic!(
+                "expected one native capability refresh owner, got {}",
+                overlay.len()
+            );
+        };
+        assert_eq!(native.group, worker.group);
+        assert!(
+            native.spec.is_none(),
+            "the overlay must reuse the worker cadence"
+        );
+        assert!(native.hub_only);
+        assert_eq!(native.family, Some("ai"));
+        assert_eq!(native.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE1-CUT"));
     }
 }

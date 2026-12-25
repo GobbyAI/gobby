@@ -584,7 +584,8 @@ pub async fn claim_staged_compact(
 }
 
 /// Lock the authored session before its variables, in the same order as restore
-/// and consume. Lock the boundary's continuation session too when it differs.
+/// and consume. Lock the boundary's continuation session too when it differs. The lock admits
+/// foreign key checks, which take the same rows in any order (#27260).
 async fn lock_receipt_sessions(
     tx: &Transaction<'_>,
     authored: Uuid,
@@ -592,7 +593,7 @@ async fn lock_receipt_sessions(
 ) -> Result<bool, TransactionError> {
     let rows = tx
         .query(
-            "SELECT id FROM sessions WHERE id IN ($1, $2) ORDER BY id FOR UPDATE",
+            "SELECT id FROM sessions WHERE id IN ($1, $2) ORDER BY id FOR NO KEY UPDATE",
             &[&authored, &continuation],
         )
         .await?;
