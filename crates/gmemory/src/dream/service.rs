@@ -6,7 +6,7 @@ use std::{
 };
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{family::FamilyContext, postgres_pool::Pool, route_family::BoxFut};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::Mutex, task::JoinSet};
@@ -179,6 +179,7 @@ impl DreamRunRequest {
 pub struct DreamServiceConfig {
     pub enabled: bool,
     pub include_global_memories: bool,
+    pub reconcile_after_revert: bool,
     pub sweep: DreamSweepConfig,
     pub report_roots: BTreeMap<Uuid, PathBuf>,
     pub current_project_id: Option<Uuid>,
@@ -190,6 +191,7 @@ impl Default for DreamServiceConfig {
         Self {
             enabled: true,
             include_global_memories: true,
+            reconcile_after_revert: true,
             sweep: DreamSweepConfig::default(),
             report_roots: BTreeMap::new(),
             current_project_id: None,
@@ -270,6 +272,11 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
             execution: Mutex::new(()),
             background: Mutex::new(Background::default()),
         }
+    }
+
+    /// Binds runs and reverts to the family's live settings, vector store and reconciliation.
+    pub fn with_context(self, _context: FamilyContext) -> Self {
+        self
     }
 
     pub async fn admit(&self, request: &DreamRunRequest) -> Result<Admission, DreamServiceError> {

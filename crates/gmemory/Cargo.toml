@@ -100,3 +100,7 @@ path = "tests/dream_routes.rs"
 [[test]]
 name = "dream_binding"
 path = "tests/dream_binding.rs"
+
+[[test]]
+name = "dream_runs"
+path = "tests/dream_runs.rs"
