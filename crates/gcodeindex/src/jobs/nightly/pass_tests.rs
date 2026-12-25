@@ -7,13 +7,14 @@ use gobby_core::project::code_index_id_for_root;
 use serde_json::json;
 
 use super::super::maintenance_launch::LaunchLease;
-use super::tests::fake_gcode;
+use super::tests::{fake_gcode, wait_for_fixture};
 use super::*;
 
 #[derive(Default)]
 struct Store {
     projects: Vec<IndexedProject>,
     unregistered: Option<String>,
+    receipt_fails: bool,
     receipts: Mutex<Vec<NightlyReconcileReceipt>>,
 }
 
@@ -27,6 +28,11 @@ impl NightlyStore for Store {
     }
 
     fn record_receipt(&self, receipt: &NightlyReconcileReceipt) -> Result<(), StoreError> {
+        if self.receipt_fails {
+            return Err(StoreError::Other(
+                "fixture could not store receipt".to_owned(),
+            ));
+        }
         self.receipts
             .lock()
             .expect("receipts")
@@ -191,15 +197,17 @@ fi
 
 #[tokio::test]
 async fn nightly_pass_stays_single_flight_and_reaps_before_revocation() {
-    stopped_pass_reaps_child(false).await;
+    assert!(stopped_pass_reaps_child(false).await.is_empty());
 }
 
 #[tokio::test]
 async fn nightly_pass_stops_during_reconcile_without_opening_the_next_project() {
-    stopped_pass_reaps_child(true).await;
+    let receipts = stopped_pass_reaps_child(true).await;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome, "failed");
 }
 
-async fn stopped_pass_reaps_child(during_reconcile: bool) {
+async fn stopped_pass_reaps_child(during_reconcile: bool) -> Vec<NightlyReconcileReceipt> {
     let fixture = tempfile::tempdir().expect("temporary fixture");
     let pid = fixture.path().join("pid");
     let store = Arc::new(Store {
@@ -236,11 +244,9 @@ async fn stopped_pass_reaps_child(during_reconcile: bool) {
     tokio::pin!(first);
     tokio::select! {
         result = &mut first => panic!("pass finished before the child started: {result:?}"),
-        started = tokio::time::timeout(Duration::from_secs(5), async {
-            while !fs::read_to_string(&pid).is_ok_and(|text| text.ends_with('\n')) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }) => started.expect("running repair child"),
+        started = tokio::time::timeout(Duration::from_secs(5), wait_for_fixture(|| {
+            fs::read_to_string(&pid).ok().filter(|text| text.ends_with('\n')).map(drop)
+        })) => started.expect("running repair child"),
     }
     assert_eq!(
         job.run("second-run", settings(fixture.path(), false), stop)
@@ -259,13 +265,7 @@ async fn stopped_pass_reaps_child(during_reconcile: bool) {
         *events.lock().expect("events"),
         ["open:first", "release:first"]
     );
-    let receipts = store.receipts.lock().expect("receipts");
-    if during_reconcile {
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(receipts[0].outcome, "failed");
-    } else {
-        assert!(receipts.is_empty());
-    }
+    std::mem::take(&mut *store.receipts.lock().expect("receipts"))
 }
 
 #[tokio::test]
@@ -426,18 +426,20 @@ fi
     let pass = job.run("parallel", config, stop);
     tokio::pin!(pass);
 
+    let order_path = &order;
+    let order_at_least = |count: usize| {
+        wait_for_fixture(move || {
+            fs::read_to_string(order_path)
+                .ok()
+                .filter(|rows| rows.lines().count() >= count)
+        })
+    };
     let started = tokio::select! {
         result = &mut pass => panic!("pass finished before parallel dispatch: {result:?}"),
         started = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let rows = fs::read_to_string(&order).unwrap_or_default();
-                if rows.lines().count() >= 2 {
-                    // Keep both admitted children blocked while an over-admitted third could start.
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    break fs::read_to_string(&order).expect("dispatch while children are blocked");
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            let two = order_at_least(2).await;
+            // Both admitted children remain blocked until this observation ends.
+            tokio::time::timeout(Duration::from_millis(500), order_at_least(3)).await.unwrap_or(two)
         }) => started,
     };
     fs::write(fixture.path().join("release"), "").expect("release fixture children");
@@ -463,4 +465,158 @@ fi
         "a third project started before either active repair finished: {rows}"
     );
     assert_eq!(rows.lines().count(), 6);
+}
+
+#[tokio::test]
+async fn nightly_pass_accepts_large_repair_and_reconcile_output() {
+    let fixture = tempfile::tempdir().expect("temporary fixture");
+    let store = Arc::new(Store {
+        projects: vec![
+            project(fixture.path(), "large-repair"),
+            project(fixture.path(), "large-reconcile"),
+        ],
+        ..Store::default()
+    });
+    let binary = fake_gcode(
+        fixture.path(),
+        r#"#!/bin/sh
+if [ "$1:$NIGHTLY_TEST_PROJECT" = 'repair:large-repair' ]; then
+    /usr/bin/awk 'BEGIN { for (i=0; i<25000; i++) print "repair fixture output to be discarded entirely" }'
+elif [ "$1:$NIGHTLY_TEST_PROJECT" = 'vector:large-reconcile' ]; then
+    printf '%s' '{"success":true,"inventory_digest":"large","points_scanned":30000,"pg_symbols":1,"orphan_ids":['
+    /usr/bin/awk 'BEGIN { for (i=0; i<30000; i++) printf "\"fixture-point-with-a-long-distinct-id-%06d\",", i }'
+    printf '%s\n' '"last"]}'
+else
+    printf '%s\n' '{"success":true,"inventory_digest":"small","points_scanned":1,"pg_symbols":1}'
+fi
+"#,
+    );
+    let job = NightlyJob::new(
+        binary,
+        Arc::new(Launch {
+            events: Arc::default(),
+            pid: None,
+        }),
+        store.clone(),
+    );
+    let (_sender, stop) = watch::channel(false);
+
+    let outcome = job
+        .run("large-output", settings(fixture.path(), false), stop)
+        .await;
+
+    let receipts = store.receipts.lock().expect("receipts");
+    let digests: Vec<_> = receipts
+        .iter()
+        .map(|receipt| receipt.digest.as_deref())
+        .collect();
+    assert_eq!(
+        (outcome, digests.as_slice()),
+        (
+            JobOutcome::Completed(NightlyReport {
+                completed: 2,
+                failed: 0,
+                skipped: 0
+            }),
+            &[Some("small"), Some("large")][..]
+        )
+    );
+}
+
+#[tokio::test]
+async fn nightly_pass_reports_receipt_storage_failure_after_revoking_the_lease() {
+    let fixture = tempfile::tempdir().expect("temporary fixture");
+    let store = Arc::new(Store {
+        projects: vec![project(fixture.path(), "no-receipt")],
+        receipt_fails: true,
+        ..Store::default()
+    });
+    let binary = fake_gcode(
+        fixture.path(),
+        r#"#!/bin/sh
+printf '%s\n' '{"success":true,"inventory_digest":"dry","points_scanned":2,"pg_symbols":1}'
+"#,
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let job = NightlyJob::new(
+        binary,
+        Arc::new(Launch {
+            events: Arc::clone(&events),
+            pid: None,
+        }),
+        store,
+    );
+    let (_sender, stop) = watch::channel(false);
+
+    let outcome = job
+        .run("storage-failure", settings(fixture.path(), false), stop)
+        .await;
+
+    assert_eq!(
+        *events.lock().expect("events"),
+        ["open:no-receipt", "release:no-receipt"]
+    );
+    assert_eq!(
+        outcome,
+        JobOutcome::Completed(NightlyReport {
+            completed: 0,
+            failed: 1,
+            skipped: 0
+        })
+    );
+}
+
+#[tokio::test]
+async fn dropping_an_active_pass_cancels_children_and_retains_its_slot_until_revocation() {
+    let fixture = tempfile::tempdir().expect("temporary fixture");
+    let pid = fixture.path().join("pid");
+    let store = Arc::new(Store {
+        projects: vec![project(fixture.path(), "discarded")],
+        ..Store::default()
+    });
+    let release = fixture.path().join("discarded/emergency-release");
+    let binary = fake_gcode(
+        fixture.path(),
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$NIGHTLY_TEST_PID\"\nwhile [ ! -f \"$3/emergency-release\" ]; do /bin/sleep 0.01; done\nexit 7\n",
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let job = NightlyJob::new(
+        binary,
+        Arc::new(Launch {
+            events: Arc::clone(&events),
+            pid: Some(pid.clone()),
+        }),
+        store,
+    );
+    let (_sender, stop) = watch::channel(false);
+    let mut pass = Box::pin(job.run("discarded-pass", settings(fixture.path(), false), stop));
+    tokio::select! {
+        result = &mut pass => panic!("pass finished before repair started: {result:?}"),
+        started = tokio::time::timeout(Duration::from_secs(5), wait_for_fixture(|| {
+            fs::read_to_string(&pid).ok()?.trim().parse::<u32>().ok()
+        })) => { started.expect("repair started"); }
+    }
+
+    drop(pass);
+    let retained = job.slot.is_busy();
+    if !retained {
+        // Let the unfixed worker exit while the runtime still drives its child.
+        fs::write(release, "").expect("release an orphaned RED fixture");
+    }
+    let cleanup = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_fixture(|| {
+            (!job.slot.is_busy() && events.lock().expect("events").len() >= 2).then_some(())
+        }),
+    )
+    .await;
+    assert!(
+        retained,
+        "dropping the caller released the slot before child cleanup"
+    );
+    cleanup.expect("dropped pass finishes cleanup promptly");
+    assert_eq!(
+        *events.lock().expect("events"),
+        ["open:discarded", "release:discarded"]
+    );
 }

@@ -161,13 +161,9 @@ async fn run_command(
     cancel: CancelSignal,
     args: Vec<OsString>,
 ) -> RunOutcome {
-    let child = ChildSpec::new(binary.as_os_str(), root).args(args).env(
-        std::env::vars_os().collect(),
-        EnvPolicy::Clear {
-            allow: BASE_ENV_ALLOW,
-            overlay: env.clone(),
-        },
-    );
+    let child = ChildSpec::new(binary.as_os_str(), root)
+        .args(args)
+        .env(std::env::vars_os().collect(), scoped_env(env));
     let spec = RunSpec {
         child,
         stdin: None,
@@ -176,6 +172,13 @@ async fn run_command(
         leader_exit: LeaderExit::AwaitEof,
     };
     run(spec, deadline(timeout), cancel).await
+}
+
+fn scoped_env(overlay: &ProviderEnvironment) -> EnvPolicy<'static> {
+    EnvPolicy::Clear {
+        allow: BASE_ENV_ALLOW,
+        overlay: overlay.clone(),
+    }
 }
 
 fn command_result(outcome: RunOutcome, timeout: Duration) -> Result<Vec<u8>, ProjectionFailure> {
@@ -250,9 +253,47 @@ fn unconfirmed(outcome: &RunOutcome) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use gobby_core::child::Captured;
+    use gobby_core::child::{Captured, compose_env};
 
     use super::*;
+
+    #[test]
+    fn nightly_environment_keeps_certificate_locale_and_state_paths_but_uses_lease_credentials() {
+        let inherited = [
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+        ];
+        let mut snapshot: ProviderEnvironment = inherited
+            .into_iter()
+            .map(|key| (key.into(), "fixture".into()))
+            .collect();
+        snapshot.insert("DATABASE_URL".into(), "ambient credential".into());
+        snapshot.insert("GOBBY_PROJECT_ID".into(), "ambient project".into());
+        let lease = ProviderEnvironment::from([(
+            OsString::from("GOBBY_PROJECT_ID"),
+            OsString::from("granted project"),
+        )]);
+
+        let env = compose_env(&snapshot, &scoped_env(&lease));
+
+        assert!(inherited.into_iter().all(|key| {
+            env.get(std::ffi::OsStr::new(key))
+                .is_some_and(|value| value == "fixture")
+        }));
+        assert!(!env.contains_key(std::ffi::OsStr::new("DATABASE_URL")));
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("GOBBY_PROJECT_ID")),
+            lease.get(std::ffi::OsStr::new("GOBBY_PROJECT_ID"))
+        );
+    }
 
     #[test]
     fn unconfirmed_exit_disables_further_commands_for_the_project() {

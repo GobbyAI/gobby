@@ -254,6 +254,16 @@ mod tests {
     use super::command::repair_project;
     use super::*;
 
+    pub(super) async fn wait_for_fixture<T>(mut observe: impl FnMut() -> Option<T>) -> T {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            poll.tick().await;
+            if let Some(value) = observe() {
+                return value;
+            }
+        }
+    }
+
     pub(super) fn fake_gcode(root: &Path, body: &str) -> std::path::PathBuf {
         let binary = root.join("gcode");
         fs::write(&binary, body).expect("fake gcode");
@@ -368,16 +378,9 @@ mod tests {
 
         let pid = tokio::select! {
             result = &mut repair => panic!("repair finished before child startup: {result:?}"),
-            pid = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if let Ok(pid) = fs::read_to_string(&record)
-                        && let Ok(pid) = pid.trim().parse::<u32>()
-                    {
-                        break pid;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }) => pid.expect("child records its PID"),
+            pid = tokio::time::timeout(Duration::from_secs(5), wait_for_fixture(|| {
+                fs::read_to_string(&record).ok()?.trim().parse::<u32>().ok()
+            })) => pid.expect("child records its PID"),
         };
         cancel.cancel();
         let error = tokio::time::timeout(Duration::from_secs(5), repair)
