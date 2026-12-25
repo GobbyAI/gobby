@@ -27,8 +27,7 @@ fn reports_each_enabled_row_and_returns_one_for_refusals() {
         )
         .expect("seed project scope");
 
-    let valid =
-        json!({"event":"before_tool","effects":[{"type":"block","reason":PRIVATE_TEXT}]});
+    let valid = json!({"event":"before_tool","effects":[{"type":"block","reason":PRIVATE_TEXT}]});
     let mut invalid_pattern = valid.clone();
     invalid_pattern["effects"][0]["command_pattern"] = json!("[");
     let mut verbose = valid.clone();
@@ -38,6 +37,10 @@ fn reports_each_enabled_row_and_returns_one_for_refusals() {
     let mut invalid_template = valid.clone();
     invalid_template["effects"][0]["reason"] = json!("{{ fixture-private-source");
     let invalid_body = json!({"event":"before_tool","effects":PRIVATE_TEXT});
+    let invalid_observer = json!({
+        "event":"before_tool",
+        "effects":[{"type":"observe","command_pattern":"["}],
+    });
     for (id, scope, name, definition) in [
         (1, None, "same-name", &valid),
         (2, Some(project), "same-name", &valid),
@@ -47,6 +50,7 @@ fn reports_each_enabled_row_and_returns_one_for_refusals() {
         (6, None, "bad-template", &invalid_template),
         (7, None, "bad-body", &invalid_body),
         (8, None, "disabled", &valid),
+        (9, None, "bad-observer", &invalid_observer),
     ] {
         client
             .execute(
@@ -79,22 +83,33 @@ fn reports_each_enabled_row_and_returns_one_for_refusals() {
             .collect();
         let summary = lines.pop();
         let expected = [
-            (1, "same-name", None, None, false),
-            (2, "same-name", Some(project), None, false),
-            (3, "bad-pattern", None, Some("both-engine"), true),
-            (4, "verbose-pattern", Some(project), Some("verbose-flag"), true),
-            (5, "bad-condition", None, Some("condition"), true),
-            (6, "bad-template", None, Some("template"), false),
-            (7, "bad-body", None, Some("other"), false),
+            (1, "same-name", None, None, None),
+            (2, "same-name", Some(project), None, None),
+            (3, "bad-pattern", None, Some("both-engine"), Some(true)),
+            (
+                4,
+                "verbose-pattern",
+                Some(project),
+                Some("verbose-flag"),
+                Some(true),
+            ),
+            (5, "bad-condition", None, Some("condition"), Some(true)),
+            (6, "bad-template", None, Some("template"), Some(true)),
+            (7, "bad-body", None, Some("other"), Some(false)),
+            (9, "bad-observer", None, Some("both-engine"), Some(false)),
         ];
         let mut failures = Vec::new();
-        for (id, name, project, refusal, fail_closed) in expected {
+        for (id, name, project, refusal, still_blocks) in expected {
             let id = Uuid::from_u128(id).to_string();
             let scope = project.map_or_else(|| "global".into(), |id| id.to_string());
-            let status = if refusal.is_some() { "refused" } else { "compiled" };
+            let status = if refusal.is_some() {
+                "refused"
+            } else {
+                "compiled"
+            };
             let want = json!({
                 "id": id, "name": name, "scope": scope, "revision": revision,
-                "status": status, "refusal_class": refusal, "fail_closed": fail_closed,
+                "status": status, "refusal_class": refusal, "still_blocks": still_blocks,
             });
             let found: Vec<_> = lines.iter().filter(|row| row["id"] == id).collect();
             if found.as_slice() != [&want] {
@@ -102,10 +117,12 @@ fn reports_each_enabled_row_and_returns_one_for_refusals() {
             }
         }
         if lines.len() != expected.len() {
-            failures.push(format!("expected seven enabled rows, got {}", lines.len()));
+            failures.push(format!("expected eight enabled rows, got {}", lines.len()));
         }
-        if summary != Some(json!({"total":7,"compiled":2,"refused":5})) {
-            failures.push(format!("expected 7 total, 2 compiled, 5 refused; got {summary:?}"));
+        if summary != Some(json!({"total":8,"compiled":2,"refused":6})) {
+            failures.push(format!(
+                "expected 8 total, 2 compiled, 6 refused; got {summary:?}"
+            ));
         }
         if exit != ExitCode::from(1) {
             failures.push(format!("expected exit 1 for refusals, got {exit:?}"));
@@ -121,9 +138,8 @@ fn distinguishes_empty_hub_from_unreachable_hub() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve a loopback port");
     let port = listener.local_addr().expect("get reserved port").port();
     drop(listener);
-    let unreachable = format!(
-        "postgresql://fixture:{PRIVATE_TEXT}@127.0.0.1:{port}/fixture?connect_timeout=1"
-    );
+    let unreachable =
+        format!("postgresql://fixture:{PRIVATE_TEXT}@127.0.0.1:{port}/fixture?connect_timeout=1");
     fixture_runtime().block_on(async {
         let mut output = Vec::new();
         let mut errors = Vec::new();
