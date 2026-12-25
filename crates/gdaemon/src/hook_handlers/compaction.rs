@@ -244,3 +244,7 @@ async fn apply_context_loss(
 #[cfg(test)]
 #[path = "compaction/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "compaction/manual_continuation_tests.rs"]
+mod manual_continuation_tests;
