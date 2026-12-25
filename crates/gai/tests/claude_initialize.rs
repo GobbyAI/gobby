@@ -128,12 +128,12 @@ async fn claude_json_checks_streaming_text_against_the_caller_schema() {
         .service
         .generate_json_checked(request, |_| Err("fixture rejects this object".into()))
         .await;
-    assert!(
-        rejected
-            .expect_err("local schema refusal")
-            .to_string()
-            .contains("fixture rejects this object")
-    );
+    let gobby_ai::llm::GenerationError::Failed(message) =
+        rejected.expect_err("local schema refusal")
+    else {
+        panic!("expected a failed generation after local schema refusal");
+    };
+    assert!(message.contains("fixture rejects this object"));
 }
 
 fn failing_launch(stderr: &str) -> String {

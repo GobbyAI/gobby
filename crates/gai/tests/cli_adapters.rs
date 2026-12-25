@@ -210,7 +210,7 @@ async fn cli_json_uses_existing_transport_with_a_json_system_instruction() {
                 ..Default::default()
             })
             .await
-            .unwrap_or_else(|error| panic!("{provider} JSON generation: {error}"));
+            .unwrap_or_else(|error| panic!("{provider} JSON generation: {error:?}"));
         assert_eq!(object.get("block"), Some(&Value::Bool(true)), "{provider}");
         let record = fixture.record();
         if provider == "codex" {
@@ -273,7 +273,7 @@ async fn cli_json_rejects_prose_multiple_objects_and_fenced_non_objects() {
             .generate_json(agy_json_request())
             .await
             .expect_err("reply refused");
-        assert!(!error.to_string().contains("private-marker"));
+        assert!(!format!("{error:?}").contains("private-marker"));
         fixture.record();
     }
 }
