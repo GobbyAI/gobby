@@ -32,6 +32,7 @@ import { useSessionAttachmentState } from "./useChat/sessionAttachmentState";
 import { useSessionIdentityState } from "./useChat/sessionIdentityState";
 import { useChatSessionViewing } from "./useChat/sessionViewing";
 import { useChatTransport } from "./useChat/transport";
+import type { StreamExpiry } from "./useChat/transportTypes";
 import { useContinuationRestore } from "./useChat/useContinuationRestore";
 
 interface TransportErrorNotice {
@@ -69,7 +70,7 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const [backoff] = useState(() => createSocketBackoff(2_000));
-  const streamExpiryRef = useRef<number | "expired" | null>(null);
+  const streamExpiryRef = useRef<StreamExpiry | null>(null);
   const lastServerModeTimestampRef = useRef<number>(0);
   const transportErrorSeqRef = useRef(0);
   const transportErrorTimerRef = useRef<number | null>(null);

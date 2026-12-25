@@ -121,9 +121,15 @@ export interface StateSetters {
   setWorktreePath: Setter<string | null>;
 }
 
+export interface StreamExpiry {
+  requestId: string | null;
+  // An elapsed deadline stays pending while the socket is provisionally open.
+  timer: number | null;
+}
+
 export interface ConnectionRefs {
   backoff: SocketBackoff;
-  streamExpiryRef: MutableRefObject<number | "expired" | null>;
+  streamExpiryRef: MutableRefObject<StreamExpiry | null>;
   wsRef: MutableRefObject<WebSocket | null>;
 }
 

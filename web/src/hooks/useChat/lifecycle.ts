@@ -9,6 +9,7 @@ import {
   saveDbSessionId,
 } from "./conversationPersistence";
 import { isRestorableSessionRecord } from "./sessionRecords";
+import { cancelStreamExpiry } from "./transportLifecycle";
 
 type UseChatLifecycleParams = Record<string, any>;
 
@@ -167,11 +168,7 @@ export function useChatLifecycle(params: UseChatLifecycleParams) {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       clearInterval(heartbeatInterval);
       backoff.reset();
-      const expiry = streamExpiryRef.current;
-      if (expiry !== null && expiry !== "expired") {
-        window.clearTimeout(expiry);
-      }
-      streamExpiryRef.current = null;
+      cancelStreamExpiry(streamExpiryRef);
       const ws = wsRef.current;
       if (ws) {
         ws.onopen = null;
