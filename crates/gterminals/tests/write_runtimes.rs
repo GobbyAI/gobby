@@ -929,6 +929,12 @@ async fn assert_stalled_write_recovers(kind: Kind, submit: bool, stalled_kind: &
     let host = FakeHost::new(move |request| {
         if request["host_terminal_id"] == "stalled" && request["kind"] == stalled_kind {
             Answer::ReplyAfter(Duration::from_secs(7), json!({"ok": true, "written": true}))
+        } else if request["host_terminal_id"] == "next" {
+            // The old reply is attempted before this new connection's reply.
+            Answer::ReplyAfter(
+                Duration::from_millis(1_250),
+                json!({"ok": true, "written": true}),
+            )
         } else {
             ok()
         }
@@ -945,7 +951,7 @@ async fn assert_stalled_write_recovers(kind: Kind, submit: bool, stalled_kind: &
     assert!(matches!(outcome, Ok(Ok(Delivery::Uncertain { .. }))));
 
     let outcome = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(3),
         runtime.write(
             &row(Some("next"), Some(EPOCH)),
             &step(Kind::Input, "fixture", false),
@@ -1049,6 +1055,110 @@ async fn native_batch_scheduled_delay_extends_ack_budget() {
         outcomes(results),
         vec![("scheduled".into(), json!("delivered"))]
     );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_write_queue_wait_does_not_spend_its_ack_budget() {
+    let host = FakeHost::new(|request| match request["method"].as_str() {
+        Some("write_batch") => {
+            let Answer::Reply(reply) = batch_ok(request) else {
+                unreachable!();
+            };
+            Answer::ReplyAfter(Duration::from_millis(3_500), reply)
+        }
+        _ => Answer::ReplyAfter(
+            Duration::from_millis(3_500),
+            json!({"ok": true, "written": true}),
+        ),
+    });
+    let runtime = NativeWrite::new(host.options());
+    let batch = runtime.batch().unwrap();
+    let holding = batch.write_batch(vec![target(
+        "scheduled",
+        row(Some("scheduled"), Some(EPOCH)),
+        &[(Kind::Text, "fixture", 0)],
+    )]);
+    let queued = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while host.logged("write_batch").is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("batch already holds the write connection");
+        runtime
+            .write(
+                &row(Some("queued"), Some(EPOCH)),
+                &step(Kind::Input, "x", false),
+            )
+            .await
+    };
+    let (batch, queued) = tokio::time::timeout(Duration::from_secs(9), async {
+        tokio::join!(holding, queued)
+    })
+    .await
+    .expect("both exchanges settle");
+    assert_eq!(
+        outcomes(batch.unwrap()),
+        vec![("scheduled".into(), json!("delivered"))]
+    );
+    assert_eq!(queued, Ok(Delivery::Delivered));
+    assert_eq!(host.connections(), 1);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_write_admission_expiry_never_sends_and_keeps_the_active_batch() {
+    let host = FakeHost::new(|request| match request["method"].as_str() {
+        Some("write_batch") => {
+            let Answer::Reply(reply) = batch_ok(request) else {
+                unreachable!();
+            };
+            Answer::ReplyAfter(Duration::from_millis(700), reply)
+        }
+        _ => ok(),
+    });
+    let runtime = NativeWrite::new(HostOptions {
+        write_ack_timeout: Duration::from_millis(350),
+        ..host.options()
+    });
+    let batch = runtime.batch().unwrap();
+    let holding = batch.write_batch(vec![target(
+        "scheduled",
+        row(Some("scheduled"), Some(EPOCH)),
+        &[(Kind::Text, "fixture", 700)],
+    )]);
+    let queued = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while host.logged("write_batch").is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("batch already holds the write connection");
+        runtime
+            .write(
+                &row(Some("queued"), Some(EPOCH)),
+                &step(Kind::Input, "x", false),
+            )
+            .await
+    };
+    let (batch, queued) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(holding, queued)
+    })
+    .await
+    .expect("both requests settle");
+    assert_eq!(
+        refusal(queued),
+        (Stage::None, "host_write_admission_timeout".into())
+    );
+    assert!(host.writes_to("queued").is_empty());
+    assert_eq!(
+        outcomes(batch.unwrap()),
+        vec![("scheduled".into(), json!("delivered"))]
+    );
+    assert_eq!(host.connections(), 1);
 }
 
 #[tokio::test]
@@ -1296,6 +1406,40 @@ async fn native_write_oversized_reply_is_uncertain_and_reopens() {
         .await;
     assert_eq!(outcome, Ok(Delivery::Delivered));
     assert_eq!(host.connections(), 2, "the uncertain connection is dropped");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_write_without_delivery_confirmation_withholds_enter() {
+    let host = FakeHost::new(|request| {
+        if request["host_terminal_id"] == "unconfirmed" {
+            Answer::Reply(json!({"ok": true}))
+        } else {
+            ok()
+        }
+    });
+    let runtime = NativeWrite::new(host.options());
+    let outcome = runtime
+        .write(
+            &row(Some("unconfirmed"), Some(EPOCH)),
+            &step(Kind::Text, "x", true),
+        )
+        .await;
+    assert!(matches!(outcome, Ok(Delivery::Uncertain { .. })));
+    let unconfirmed = host.writes_to("unconfirmed");
+    assert_eq!(unconfirmed.len(), 1);
+    assert_eq!(unconfirmed[0].request["kind"], "text");
+    let outcome = runtime
+        .write(
+            &row(Some("next"), Some(EPOCH)),
+            &step(Kind::Input, "x", false),
+        )
+        .await;
+    assert_eq!(outcome, Ok(Delivery::Delivered));
+    assert_ne!(
+        unconfirmed[0].connection,
+        host.writes_to("next")[0].connection
+    );
 }
 
 #[tokio::test]

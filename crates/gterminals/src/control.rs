@@ -3,16 +3,16 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::time::{Duration, Instant, sleep_until};
 
 #[path = "control/composer.rs"]
 mod composer;
 pub use composer::ComposerInput;
+#[path = "control/write.rs"]
+mod write;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_CONTROL_LINE: usize = 2 * 1024 * 1024;
@@ -54,6 +54,10 @@ pub enum ControlError {
     /// The transport accepted zero bytes of the request.
     #[error("control request was not sent: {0}")]
     NotSent(std::io::Error),
+    #[error("host write admission deadline exceeded")]
+    AdmissionTimeout,
+    #[error("host write acknowledgement deadline exceeded")]
+    AckTimeout,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -190,6 +194,12 @@ pub struct WriteRequest {
     pub kind: WriteKind,
     pub data: Vec<u8>,
     pub submit: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WriteLimits {
+    pub admission: Instant,
+    pub acknowledgement: Duration,
 }
 
 /// The `subscribe_events` acknowledgement.
@@ -685,51 +695,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         .map(drop)
     }
 
-    pub async fn write(&mut self, request: &WriteRequest) -> Result<Value, ControlError> {
-        let mut fields = json!({
-            "host_terminal_id": request.host_terminal_id,
-            "kind": request.kind.as_str(),
-            "encoding": "utf8-b64",
-            "data": BASE64.encode(&request.data),
-        });
-        if let Some(submit) = request.submit {
-            fields["submit"] = json!(submit);
-        }
-        self.mutating("write", fields).await
-    }
-
-    /// Writes every target's operations in one host request; the reply's
-    /// `results` carries one entry per target.
-    pub async fn write_batch(
-        &mut self,
-        targets: &[WriteBatchTarget],
-    ) -> Result<Value, ControlError> {
-        let targets: Vec<Value> = targets
-            .iter()
-            .map(|target| {
-                let operations: Vec<Value> = target
-                    .operations
-                    .iter()
-                    .map(|operation| {
-                        json!({
-                            "kind": operation.kind.as_str(),
-                            "encoding": "utf8-b64",
-                            "data": BASE64.encode(&operation.data),
-                            "delay_ms": operation.delay_ms,
-                        })
-                    })
-                    .collect();
-                json!({
-                    "recipient_id": target.recipient_id,
-                    "host_terminal_id": target.host_terminal_id,
-                    "operations": operations,
-                })
-            })
-            .collect();
-        self.mutating("write_batch", json!({"targets": targets}))
-            .await
-    }
-
     pub async fn reserve_observer(
         &mut self,
         terminal_id: &str,
@@ -811,10 +776,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         }
     }
 
-    async fn mutating(&mut self, method: &str, mut fields: Value) -> Result<Value, ControlError> {
+    async fn mutating(&mut self, method: &str, fields: Value) -> Result<Value, ControlError> {
+        self.mutate_with_limits(method, fields, None).await
+    }
+
+    async fn mutate_with_limits(
+        &mut self,
+        method: &str,
+        mut fields: Value,
+        limits: Option<WriteLimits>,
+    ) -> Result<Value, ControlError> {
+        if self.host_epoch.is_none() {
+            return Err(ControlError::NotAuthenticated);
+        }
         let seq = self.next_seq;
         fields["operation_seq"] = json!(seq);
-        let result = self.request(method, fields).await;
+        let result = self.roundtrip_with_limits(method, fields, limits).await;
         let consumed = match &result {
             Ok(_) => true,
             Err(ControlError::Host { error, .. }) => {
@@ -835,7 +812,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         self.roundtrip(method, fields).await
     }
 
-    async fn roundtrip(&mut self, method: &str, mut fields: Value) -> Result<Value, ControlError> {
+    async fn roundtrip(&mut self, method: &str, fields: Value) -> Result<Value, ControlError> {
+        self.roundtrip_with_limits(method, fields, None).await
+    }
+
+    async fn roundtrip_with_limits(
+        &mut self,
+        method: &str,
+        mut fields: Value,
+        limits: Option<WriteLimits>,
+    ) -> Result<Value, ControlError> {
         let id = self.next_id.to_string();
         self.next_id += 1;
         let object = fields
@@ -849,15 +835,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         if line.len() > MAX_CONTROL_LINE {
             return Err(ControlError::RequestTooLarge);
         }
-        // write_all_buf advances the slice after each successful write, even if a later write fails.
-        let mut remaining = line.as_slice();
-        if let Err(error) = self.stream.write_all_buf(&mut remaining).await {
-            return Err(if remaining.len() == line.len() {
-                ControlError::NotSent(error)
-            } else {
-                ControlError::Io(error)
-            });
+        let first_write = self.stream.write(&line);
+        let accepted = match limits {
+            Some(limits) => tokio::select! {
+                biased;
+                () = sleep_until(limits.admission) => return Err(ControlError::AdmissionTimeout),
+                result = first_write => result,
+            },
+            None => first_write.await,
         }
+        .map_err(ControlError::NotSent)?;
+        if accepted == 0 {
+            return Err(ControlError::NotSent(std::io::ErrorKind::WriteZero.into()));
+        }
+
+        let finish = self.finish_roundtrip(&id, &line[accepted..], limits.is_some());
+        match limits {
+            Some(limits) => tokio::select! {
+                biased;
+                () = sleep_until(Instant::now() + limits.acknowledgement) => Err(ControlError::AckTimeout),
+                result = finish => result,
+            },
+            None => finish.await,
+        }
+    }
+
+    async fn finish_roundtrip(
+        &mut self,
+        id: &str,
+        remaining: &[u8],
+        bounded_write: bool,
+    ) -> Result<Value, ControlError> {
+        self.stream.write_all(remaining).await?;
         self.stream.flush().await?;
         loop {
             let reply = self.read_line().await?;
@@ -866,16 +875,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
                 continue;
             }
             match reply.get("id") {
-                Some(Value::String(actual)) if *actual == id => {}
+                Some(Value::String(actual)) if actual == id => {}
                 Some(actual) => {
                     return Err(ControlError::UnexpectedResponseId {
-                        expected: id,
-                        actual: actual.to_string(),
+                        expected: id.into(),
+                        actual: if bounded_write {
+                            "unexpected".into()
+                        } else {
+                            actual.to_string()
+                        },
                     });
                 }
                 // gterm sends id-less errors only for unparseable lines.
                 None => {
-                    raise_for_reply(&reply)?;
+                    if !bounded_write {
+                        raise_for_reply(&reply)?;
+                    }
                     return Err(ControlError::Malformed("reply without id".into()));
                 }
             }
