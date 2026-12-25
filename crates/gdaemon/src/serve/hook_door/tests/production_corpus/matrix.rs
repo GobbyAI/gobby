@@ -630,15 +630,17 @@ fn production_hook_corpus_clean_delivery_cannot_prove_a_fault() -> Result<()> {
 
 #[test]
 fn production_hook_corpus_ordinary_matrix() -> Result<()> {
-    run_matrix(CaseKind::Ordinary, 43, 82)
+    assert_eq!(run_matrix(CaseKind::Ordinary)?, (43, 82));
+    Ok(())
 }
 
 #[test]
 fn production_hook_corpus_failure_matrix() -> Result<()> {
-    run_matrix(CaseKind::Failure, 22, 41)
+    assert_eq!(run_matrix(CaseKind::Failure)?, (22, 41));
+    Ok(())
 }
 
-fn run_matrix(kind: CaseKind, targets: usize, deliveries: usize) -> Result<()> {
+fn run_matrix(kind: CaseKind) -> Result<(usize, usize)> {
     let mut measured = 0;
     let mut setups = 0;
     let mut verdicts = BTreeMap::new();
@@ -672,6 +674,5 @@ fn run_matrix(kind: CaseKind, targets: usize, deliveries: usize) -> Result<()> {
         failures.is_empty(),
         "{kind:?} corpus harness errors: {failures:?}"
     );
-    assert_eq!((measured, setups), (targets, deliveries));
-    Ok(())
+    Ok((measured, setups))
 }
