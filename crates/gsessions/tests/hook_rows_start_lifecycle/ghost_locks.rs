@@ -180,7 +180,8 @@ async fn against_messages(door: Door, pool: &Pool, url: &str, pid: i32) -> Resul
     ] {
         seed(pool, &observer, pid, pid).await?;
         // An ordinary update of the last row stops a scan that locks it, with every earlier
-        // row locked. It does not stop a foreign key check.
+        // row locked. It does not stop a foreign key check, but it does stop a message that the
+        // last row sends: `coordination_message_committed` locks the sender's row in full.
         let update = holder.transaction().await?;
         update
             .execute(
@@ -197,13 +198,21 @@ async fn against_messages(door: Door, pool: &Pool, url: &str, pid: i32) -> Resul
         let send = async {
             tokio::select! {
                 waits = lock_waits(&observer, 1) => waits?,
-                () = ended.notified() => {}
+                // Kept for the wait below.
+                () = ended.notified() => ended.notify_one(),
             }
             let insert = async { sender.execute(MESSAGE, &[&from, &to]).await };
             tokio::pin!(insert);
+            // The message and the door both wait, or the message alone once the door has ended.
+            let both_wait = async {
+                tokio::select! {
+                    waits = lock_waits(&observer, 2) => waits,
+                    () = ended.notified() => lock_waits(&observer, 1).await,
+                }
+            };
             let sent = tokio::select! {
                 sent = &mut insert => Some(sent),
-                waits = lock_waits(&observer, 2) => {
+                waits = both_wait => {
                     waits?;
                     None
                 }
