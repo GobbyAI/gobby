@@ -256,7 +256,11 @@ async fn race_with_create<T>(
     Ok((created, mutated?))
 }
 
-fn close_races_ancestor_claim(pause_on: usize, claim_first: bool) -> Result<()> {
+fn close_races_ancestor_claim(
+    pause_on: usize,
+    claim_first: bool,
+    assert_sqlstates: impl FnOnce([Option<SqlState>; 2]),
+) -> Result<()> {
     with_lock_fixture(async |mut client, pool| {
         let evaluator = GatedEvaluator::new(pause_on);
         let request = close_child_as_holder();
@@ -319,8 +323,7 @@ fn close_races_ancestor_claim(pause_on: usize, claim_first: bool) -> Result<()> 
             tokio::time::timeout(LIMIT, async { tokio::join!(close, claim_then_resume) })
                 .await
                 .context("close and ancestor claim did not finish")?;
-        let states = [close_state(close)?, write_state(claim?)?];
-        assert_eq!(states, [None, None], "[close, claim] SQLSTATE");
+        assert_sqlstates([close_state(close)?, write_state(claim?)?]);
         let leaf = client
             .query_one(
                 "SELECT closed_at IS NOT NULL FROM tasks WHERE id = $1::text::uuid",
@@ -345,22 +348,30 @@ fn close_races_ancestor_claim(pause_on: usize, claim_first: bool) -> Result<()> 
 
 #[test]
 fn prospective_close_and_ancestor_claim_use_one_task_row_order() -> Result<()> {
-    close_races_ancestor_claim(1, false)
+    close_races_ancestor_claim(1, false, |states| {
+        assert_eq!(states, [None, None], "[prospective close, claim] SQLSTATE");
+    })
 }
 
 #[test]
 fn ancestor_claim_can_start_before_prospective_close() -> Result<()> {
-    close_races_ancestor_claim(1, true)
+    close_races_ancestor_claim(1, true, |states| {
+        assert_eq!(states, [None, None], "[prospective close, claim] SQLSTATE");
+    })
 }
 
 #[test]
 fn final_close_and_ancestor_claim_use_one_task_row_order() -> Result<()> {
-    close_races_ancestor_claim(2, false)
+    close_races_ancestor_claim(2, false, |states| {
+        assert_eq!(states, [None, None], "[final close, claim] SQLSTATE");
+    })
 }
 
 #[test]
 fn ancestor_claim_can_start_before_final_close() -> Result<()> {
-    close_races_ancestor_claim(2, true)
+    close_races_ancestor_claim(2, true, |states| {
+        assert_eq!(states, [None, None], "[final close, claim] SQLSTATE");
+    })
 }
 
 #[test]

@@ -1,15 +1,22 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use gobby_agents::activation::{
+    ActivationCommit, ActivationError, ActivationOutcome, commit_activation,
+};
+use gobby_agents::definitions::ActivationPolicy;
 use gobby_core::postgres_pool::{Pool, Transaction};
-use gobby_core::session_variables::SessionVariableMutation;
+use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation};
 use gobby_sessions::hook_rows::HookMutationScope;
-use gobby_sessions::variables::StepInstanceMutation;
+use gobby_templates::{AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision};
+use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::super::tests::with_step_lock_lanes;
 use super::{LaneEnd, WakeBinding};
+use crate::agent_workspaces::AgentWorkspaceBinding;
 
 const BUDGET: Duration = Duration::from_secs(15);
 
@@ -75,19 +82,56 @@ async fn step_count(pool: &Pool, session: Uuid) -> Result<i64> {
     .await
 }
 
-// Hold the activation transaction at the same lock boundary as commit_activation_with_binding.
-// The fixture writes no activation data, so the row left by cleanup can be checked independently.
-async fn activation_row(tx: &Transaction<'_>, session: Uuid) -> Result<()> {
-    tx.acquire_lock(&SessionVariableMutation {
-        session_id: session,
-    })
-    .await?;
-    tx.query_one(
-        "SELECT id FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
-        &[&session],
+// Use the native activation transaction with a synthetic definition and no workspace binding.
+async fn activate(pool: &Pool, session: Uuid) -> Result<()> {
+    let name = "fixture-step-lock";
+    let definition = AgentDefinitionPin {
+        identity: AgentDefinitionIdentity {
+            id: "synthetic-step-lock".into(),
+            name: name.into(),
+            project_id: None,
+            step_workflow_id: None,
+        },
+        revision: AgentRegistryRevision {
+            agents: 1,
+            agent_step_workflows: 1,
+        },
+        definition_hash: "fixture-step-lock-digest".into(),
+    };
+    let changes = Map::from_iter([("_agent_type".into(), Value::String(name.into()))]);
+    let outcome = commit_activation(
+        pool,
+        ActivationCommit::<AgentWorkspaceBinding> {
+            session_id: session,
+            definition: &definition,
+            changes: &changes,
+            definition_variable_names: &BTreeSet::new(),
+            overlays: &Map::new(),
+            expected_agent_type: None,
+            policy: ActivationPolicy {
+                configured_base: None,
+                relaunch: true,
+                same_pin_noop: false,
+            },
+            workspace: None,
+            reset_pane_label: false,
+        },
     )
-    .await?;
-    Ok(())
+    .await
+    .map_err(|error| match error {
+        ActivationError::Variables(SessionVariableError::Transaction(error)) => error.into(),
+        other => anyhow::Error::new(other),
+    })?;
+    match outcome {
+        ActivationOutcome::Applied { variables, .. } => {
+            ensure!(
+                variables["_agent_type"] == name,
+                "activation committed its definition"
+            );
+            Ok(())
+        }
+        ActivationOutcome::Held { status, .. } => anyhow::bail!("activation held: {status}"),
+    }
 }
 
 fn sqlstate(error: &anyhow::Error) -> Option<&str> {
@@ -111,38 +155,36 @@ fn completed(cleanup: Result<()>, activation: Result<()>) {
 async fn activation_first(pool: &Pool, lane: &LaneEnd, owner: WakeBinding<'_>) -> Result<()> {
     let session = owner.session;
     let (ready_tx, ready_rx) = oneshot::channel();
-    let (proceed_tx, proceed_rx) = oneshot::channel();
-    let step = StepInstanceMutation::new(session);
-    let activation = pool.transaction(Some(&step), async |tx| -> Result<()> {
-        let pid = backend(tx).await?;
+    let (cleanup_tx, cleanup_rx) = oneshot::channel();
+    let variables = SessionVariableMutation {
+        session_id: session,
+    };
+    let gate = pool.transaction(Some(&variables), async |tx| -> Result<()> {
+        let gate_pid = backend(tx).await?;
         ready_tx
-            .send(pid)
+            .send(())
             .map_err(|_| anyhow::anyhow!("no fixture monitor"))?;
-        proceed_rx.await?;
-        activation_row(tx, session).await
+        let activation_pid = waiter(tx, &[gate_pid], &[]).await?;
+        cleanup_tx
+            .send(())
+            .map_err(|_| anyhow::anyhow!("cleanup never waited to start"))?;
+        waiter(tx, &[activation_pid], &[]).await?;
+        Ok(())
     });
     let cleanup = async {
-        let activation_pid = ready_rx.await?;
-        let inspect = async {
-            let cleanup_pid = pool
-                .read_snapshot(async |tx| waiter(tx, &[activation_pid], &[]).await)
-                .await?;
-            ensure!(
-                cleanup_pid != activation_pid,
-                "distinct cleanup and activation backends"
-            );
-            proceed_tx
-                .send(())
-                .ok()
-                .context("activation must still wait")
-        };
-        let (cleanup, waited) = tokio::join!(lane.delete_step_instances(owner), inspect);
-        waited?;
-        Ok::<_, anyhow::Error>(cleanup)
+        cleanup_rx.await?;
+        lane.delete_step_instances(owner).await
     };
-    let (activation, cleanup) =
-        tokio::time::timeout(BUDGET * 2, async { tokio::join!(activation, cleanup) }).await?;
-    completed(cleanup?, activation);
+    let activation = async {
+        ready_rx.await?;
+        activate(pool, session).await
+    };
+    let (gate, activation, cleanup) = tokio::time::timeout(BUDGET * 2, async {
+        tokio::join!(gate, activation, cleanup)
+    })
+    .await?;
+    gate?;
+    completed(cleanup, activation);
     Ok(())
 }
 
@@ -179,10 +221,7 @@ async fn cleanup_first(pool: &Pool, lane: &LaneEnd, owner: WakeBinding<'_>) -> R
     };
     let activation = async {
         activation_rx.await?;
-        pool.transaction(Some(&StepInstanceMutation::new(session)), async |tx| {
-            activation_row(tx, session).await
-        })
-        .await
+        activate(pool, session).await
     };
     let (gate, cleanup, activation) = tokio::time::timeout(BUDGET * 2, async {
         tokio::join!(gate, cleanup, activation)
@@ -208,6 +247,19 @@ fn session_end_and_activation_finish_when_cleanup_starts_first() -> Result<()> {
     with_step_lock_lanes(async |pool, lane, session, scope| {
         seed_step(&pool, session).await?;
         cleanup_first(&pool, &lane, owner(session, scope)).await?;
+        assert_eq!(step_count(&pool, session).await?, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn activation_and_session_end_each_clear_steps_in_the_same_scope() -> Result<()> {
+    with_step_lock_lanes(async |pool, lane, session, scope| {
+        seed_step(&pool, session).await?;
+        activate(&pool, session).await?;
+        assert_eq!(step_count(&pool, session).await?, 0);
+        seed_step(&pool, session).await?;
+        lane.delete_step_instances(owner(session, scope)).await?;
         assert_eq!(step_count(&pool, session).await?, 0);
         Ok(())
     })

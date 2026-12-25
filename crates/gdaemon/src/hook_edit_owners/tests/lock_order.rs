@@ -291,7 +291,7 @@ async fn send(tx: &Transaction<'_>, recipient: Uuid) -> Result<()> {
     Ok(())
 }
 
-async fn race_with_messages(kind: HookEventType) -> Result<()> {
+async fn race_with_messages(kind: HookEventType) -> Result<[Option<SqlState>; 2]> {
     let (fixture, key) = contended().await?;
     if kind == HookEventType::AfterTool {
         let own = format!("edit:call:{}", fixture.root());
@@ -317,22 +317,33 @@ async fn race_with_messages(kind: HookEventType) -> Result<()> {
         send(tx, SESSION).await
     })
     .await?;
-    assert_eq!(refused, [None, None], "[hook, messages]");
+    if refused == [None, None] {
+        assert_eq!(
+            fixture.variables(SIBLING).await?[CALLS][&key]["overlapped"],
+            true
+        );
+    }
+    Ok(refused)
+}
+
+#[tokio::test]
+async fn a_reservation_does_not_deadlock_with_message_inserts() -> Result<()> {
     assert_eq!(
-        fixture.variables(SIBLING).await?[CALLS][&key]["overlapped"],
-        true
+        race_with_messages(HookEventType::BeforeTool).await?,
+        [None, None],
+        "[reservation, messages] SQLSTATE"
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn a_reservation_does_not_deadlock_with_message_inserts() -> Result<()> {
-    race_with_messages(HookEventType::BeforeTool).await
-}
-
-#[tokio::test]
 async fn a_release_does_not_deadlock_with_message_inserts() -> Result<()> {
-    race_with_messages(HookEventType::AfterTool).await
+    assert_eq!(
+        race_with_messages(HookEventType::AfterTool).await?,
+        [None, None],
+        "[release, messages] SQLSTATE"
+    );
+    Ok(())
 }
 
 #[tokio::test]
