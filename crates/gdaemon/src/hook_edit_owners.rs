@@ -573,7 +573,7 @@ async fn admitted_workspace(
         "edit admission machine disagrees with checkout epoch"
     );
     let query = if lock {
-        "SELECT workspace_path FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 AND source = $4 FOR UPDATE"
+        "SELECT workspace_path FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 AND source = $4 FOR NO KEY UPDATE"
     } else {
         "SELECT workspace_path FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 AND source = $4"
     };
@@ -632,7 +632,7 @@ async fn mark_other_calls(
     let mut overlaps = BTreeSet::new();
     for &session in members.iter().filter(|&&session| session != scope.session) {
         let scoped = tx.query_opt(
-            "SELECT id FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 FOR UPDATE",
+            "SELECT id FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 FOR NO KEY UPDATE",
             &[&session, &scope.project, &scope.machine],
         ).await?.is_some();
         if scoped {
