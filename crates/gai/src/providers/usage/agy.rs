@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::admission::json_decode_error;
+use gobby_core::redaction::redact_and_bound;
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::pystr::{repr, strip};
 use serde_json::{Map, Value};
@@ -19,6 +20,7 @@ use crate::host::CommandError;
 use crate::providers::version_gate;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+const REASON_MAX_CHARS: usize = 512;
 
 /// Reads the installed Antigravity's version support and usage through the AI host.
 pub struct AgyUsage {
@@ -95,10 +97,13 @@ impl UsageReporter for AgyUsage {
     }
 }
 
+/// The reason reaches the HTTP response and may quote the command, which runs with the user's
+/// stored login. Python returns it raw.
 fn failure(code: &str, reason: String) -> TransientFailure {
     TransientFailure {
         code: code.into(),
-        reason,
+        reason: redact_and_bound(&reason, REASON_MAX_CHARS)
+            .unwrap_or_else(|_| "reason withheld".into()),
     }
 }
 
