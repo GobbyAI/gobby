@@ -584,8 +584,12 @@ fn agy_current_write_attributes_only_an_admitted_path() -> Result<()> {
         };
 
         let pre = answer("PreToolUse", "n-1767225600000-agy-edit-pre")?;
+        assert_eq!(
+            pre.get("decision").and_then(Value::as_str) == Some("deny"),
+            held,
+            "{pre:?}"
+        );
         if held {
-            assert_eq!(pre["decision"], "deny", "{pre:?}");
             assert!(
                 pre["reason"]
                     .as_str()
@@ -594,7 +598,6 @@ fn agy_current_write_attributes_only_an_admitted_path() -> Result<()> {
             );
             assert_eq!(claimed.edited()?, Value::Null);
         } else {
-            assert_ne!(pre["decision"], "deny", "{pre:?}");
             claimed.write(name)?;
             answer("PostToolUse", "n-1767225600000-agy-edit-post")?;
             assert_eq!(claimed.edited()?, json!([name]));

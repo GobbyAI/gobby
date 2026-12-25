@@ -1220,12 +1220,26 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
         json!({
             "event": "before_tool",
             "when": "event.data.get('canonical_tool_kind') == 'write' and (not event.data.get('canonical_file_paths') or touches_docker_policy_path(event.data, tool_input))",
-            "effects": [{"type": "block", "reason": reason}],
+            "effects": [{"type": "block", "reason": format!("{reason}: {{{{ event.data.get('canonical_file_paths') }}}}")}],
         }),
     )?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::new()));
-    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            hub_paths: Some(HubPathFacts {
+                home: hub.home.clone(),
+                gobby_home: hub.home.join(".gobby"),
+                claude_config_home: hub.home.join(".claude"),
+                temp_dir: hub.home.join("scratch"),
+                cwd: PathBuf::from(&hub.project_dir),
+                environment: HostEnvironment::new([]),
+            }),
+            ..seams(&hub)
+        },
+    );
     let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
 
     for (label, tool_name, mut args, refused) in [
@@ -1291,7 +1305,7 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
             .map_err(|error| anyhow::anyhow!("{label} delivery failed: {error:?}"))?;
         assert!(outcome.evaluated, "{label} reached the rule pass");
         assert_eq!(
-            outcome.response["decision"] == json!("deny"),
+            outcome.response.get("decision").and_then(Value::as_str) == Some("deny"),
             refused,
             "{label}: {:?}",
             outcome.response
