@@ -829,29 +829,58 @@ async fn a_target_that_changes_after_the_capture_takes_nothing() -> Result<()> {
     Ok(())
 }
 
-/// R13, between the clear and the write.
+impl Rig {
+    /// Runs `change` in the transaction that clears an episode, so it holds before the write.
+    async fn on_clear(&self, change: &str) -> Result<()> {
+        // Only the database owner may create these. The role returns to the runtime's at COMMIT.
+        self.sql(&format!(
+            "BEGIN;
+             SET LOCAL ROLE NONE;
+             CREATE FUNCTION change_on_clear() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN {change}; RETURN NULL; END; $$;
+             CREATE TRIGGER change_on_clear AFTER UPDATE ON attention_states FOR EACH ROW
+               WHEN (NEW.state IS NULL) EXECUTE FUNCTION change_on_clear();
+             COMMIT;"
+        ))
+        .await
+    }
+}
+
+/// R13, between the clear and the write. The terminal is no longer the entry's, so the prompt on
+/// it stays cleared.
 #[tokio::test]
 async fn a_target_that_changes_after_the_clear_takes_nothing() -> Result<()> {
     let rig = Rig::new().await?;
     let (terminal, episode) = rig.seat(0x10, LOCAL).await?;
-    // Only the database owner may create these. The role returns to the runtime's at COMMIT.
-    rig.sql(&format!(
-        "BEGIN;
-         SET LOCAL ROLE NONE;
-         CREATE FUNCTION rebind_on_clear() RETURNS trigger LANGUAGE plpgsql AS $$
-           BEGIN
-             UPDATE terminals SET session_id = NULL WHERE id = '{terminal}';
-             RETURN NULL;
-           END; $$;
-         CREATE TRIGGER rebind_on_clear AFTER UPDATE ON attention_states FOR EACH ROW
-           WHEN (NEW.state IS NULL) EXECUTE FUNCTION rebind_on_clear();
-         COMMIT;"
+    rig.on_clear(&format!(
+        "UPDATE terminals SET session_id = NULL WHERE id = '{terminal}'"
     ))
     .await?;
     let answer = rig.respond(&episode, owner(), json!({"option": 1})).await?;
     assert_eq!(answer, injection_failed());
     assert_eq!(rig.pane.captures(), 1);
     assert_eq!(rig.pane.steps(), []);
+    assert_eq!(rig.episode(&episode.entry_id).await?.state, None);
+    Ok(())
+}
+
+/// R13, between the clear and the write, on a terminal that is still the entry's: the answer's own
+/// redetect blocks the entry again before it returns.
+#[tokio::test]
+async fn a_new_attempt_after_the_clear_shows_the_prompt_again() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (terminal, episode) = rig.seat(0x10, LOCAL).await?;
+    rig.on_clear(&format!(
+        "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{terminal}'"
+    ))
+    .await?;
+    let answer = rig.respond(&episode, owner(), json!({"option": 1})).await?;
+    assert_eq!(answer, injection_failed());
+    assert_eq!(rig.pane.steps(), []);
+    let again = rig.episode(&episode.entry_id).await?;
+    assert_eq!(again.state.as_deref(), Some("blocked"));
+    assert_eq!(again.fingerprint, episode.fingerprint);
+    assert_ne!(again.attention_id, episode.attention_id);
     Ok(())
 }
 
@@ -962,12 +991,37 @@ async fn a_lost_lease_types_no_answer() -> Result<()> {
 /// R11, with the lease lost while the answer is under way.
 #[tokio::test]
 async fn a_lease_lost_after_the_capture_types_no_answer() -> Result<()> {
+    for loss in [Loss::Superseded, Loss::Revoked] {
+        let rig = Rig::new().await?;
+        let (_, episode) = rig.seat(0x10, LOCAL).await?;
+        rig.pane.hold.store(true, Ordering::SeqCst);
+        let lost = async {
+            tokio::time::timeout(LIMIT, rig.pane.held.notified()).await?;
+            rig.lose(loss).await?;
+            rig.pane.resume.notify_one();
+            anyhow::Ok(())
+        };
+        let answer = rig.refused(&episode, owner(), unavailable(), true);
+        let (answer, lost) = tokio::join!(answer, lost);
+        answer.context(format!("{loss:?}"))?;
+        lost?;
+        assert_eq!(*rig.events.lock().unwrap(), Vec::<Value>::new());
+    }
+    Ok(())
+}
+
+/// R11, with the lease lost between the clear and the write. The clear was still allowed.
+#[tokio::test]
+async fn a_lease_lost_after_the_clear_types_no_answer() -> Result<()> {
     let rig = Rig::new().await?;
     let (_, episode) = rig.seat(0x10, LOCAL).await?;
-    *rig.pane.after_capture.lock().unwrap() =
-        Some("UPDATE deployment_runtime SET fencing_epoch = 2".into());
-    rig.refused(&episode, owner(), unavailable(), true).await?;
-    assert_eq!(*rig.events.lock().unwrap(), Vec::<Value>::new());
+    rig.on_clear("UPDATE deployment_runtime SET fencing_epoch = 2")
+        .await?;
+    let answer = rig.respond(&episode, owner(), json!({"option": 1})).await?;
+    assert_eq!(answer, unavailable());
+    assert_eq!(rig.pane.captures(), 1);
+    assert_eq!(rig.pane.steps(), []);
+    assert_eq!(rig.episode(&episode.entry_id).await?.state, None);
     Ok(())
 }
 

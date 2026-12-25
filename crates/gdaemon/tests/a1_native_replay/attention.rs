@@ -32,9 +32,6 @@ use super::{
 use crate::session_terminal_expiry::NoEffects;
 
 const ROSTER: &str = "/api/attention/roster";
-/// The one recorded body the native family answers differently: Pydantic's own error text. The
-/// status, the field and the error type are the same.
-const PYDANTIC_TEXT: &str = "agents_http_attention_metadata_ttl_invalid";
 const OPERATOR_CASE: &str = "agents_http_admission_post_attention_entry_id_respond_local_operator";
 
 /// A host whose entries have no terminal. It records who asked for one.
@@ -124,8 +121,9 @@ impl Handles {
     }
 }
 
-/// The recorded cases. A roster read with an API key also expects the field only the native family
-/// sends (#26675), so the rest of the body is still compared.
+/// The recorded cases, with the native answer in the two places it differs on purpose, so
+/// everything else is still compared: the field only the native family sends an API key's roster
+/// read (#26675), and its own error text where Python sends Pydantic's.
 fn recorded() -> Vec<Case> {
     let mut cases: Vec<Case> = corpus::load_manifest(&v3_manifest())
         .expect("v3 manifest")
@@ -138,23 +136,35 @@ fn recorded() -> Vec<Case> {
         })
         .collect();
     assert_eq!(cases.len(), 52, "the recorded attention cases");
-    for (name, reasons) in [
+    const REASONS: &str = "blocked_reasons_by_session";
+    for (name, field, native) in [
         (
             "agents_http_attention_roster_listed",
+            REASONS,
             json!({"9904b7fc-f906-55b3-8f3f-58465fd57f5a": ["synthetic_prompt"]}),
         ),
         (
             "agents_http_admission_get_attention_roster_local_operator",
+            REASONS,
             json!({}),
         ),
         (
             "agents_http_admission_get_attention_roster_api_key",
+            REASONS,
             json!({}),
+        ),
+        (
+            "agents_http_attention_metadata_ttl_invalid",
+            "detail",
+            json!([{
+                "loc": ["body", "ttl_ms"], "type": "value_error",
+                "msg": "Invalid attention request",
+            }]),
         ),
     ] {
         let case = cases.iter_mut().find(|case| case.name == name);
         let response = case.and_then(|case| case.response.as_mut());
-        response.expect("a recorded answer")["body"]["blocked_reasons_by_session"] = reasons;
+        response.expect("a recorded answer")["body"][field] = native;
     }
     cases
 }
@@ -212,13 +222,6 @@ fn every_recorded_attention_case_replays_natively() {
         outcomes.extend(replayed(&[case]));
     }
     assert_eq!(outcomes.len(), cases.len(), "every case is replayed");
-    for (name, outcome) in &mut outcomes {
-        if name == PYDANTIC_TEXT
-            && matches!(outcome, Outcome::Diff(at) if at.starts_with("/response/body/detail/0"))
-        {
-            *outcome = Outcome::Match;
-        }
-    }
     assert_native("Attention", &outcomes, "the family is not mounted");
 }
 
