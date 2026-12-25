@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 const MACHINE: &str = "6f0b7a52-3c1e-4c55-9d1e-2b8f1c7d4a01";
 const OWNER: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
 const PROJECT: &str = "5c4b3a29-1807-4f6e-8d5c-4b3a29180716";
+const OTHER: &str = "5c4b3a29-1807-4f6e-8d5c-4b3a29180719";
 
 /// Runs `body` in a child process whose `GOBBY_HOME` is a temporary directory, so a batch
 /// looks for queued work there and never under the installed home.
@@ -98,6 +99,30 @@ impl Hub {
             root,
             _checkout: checkout,
         }
+    }
+
+    /// A second project with its own root and one source file.
+    fn register_other(&self) -> PathBuf {
+        let root = self.root.join("other");
+        write(
+            &root,
+            ".gobby/project.json",
+            &json!({"id":OTHER}).to_string(),
+        );
+        write(&root, "src/other.rs", "pub fn other() {}\n");
+        let mut conn = connect_readwrite_without_grant(self.run.url()).expect("fixture database");
+        conn.execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'other')",
+            &[&OTHER],
+        )
+        .expect("register second project");
+        conn.execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[&MACHINE, &OTHER, &root.to_str().unwrap()],
+        )
+        .expect("register second checkout");
+        root
     }
 
     /// The hub machine's selected source files.
@@ -404,41 +429,61 @@ fn losing_the_lease_at_a_file_lock_prevents_the_edit_write() {
 #[cfg(unix)]
 #[test]
 fn successor_skips_sync_while_the_previous_pass_owns_the_slot() {
-    sync_with_active_child(
+    native_pass_with_active_child(
         "successor_skips_sync_while_the_previous_pass_owns_the_slot",
-        SyncChange::Successor,
+        ChildChange::Successor,
     );
 }
 
 #[cfg(unix)]
 #[test]
 fn superseding_a_sync_lease_ends_its_child_without_stop() {
-    sync_with_active_child(
+    native_pass_with_active_child(
         "superseding_a_sync_lease_ends_its_child_without_stop",
-        SyncChange::Superseded,
+        ChildChange::SyncSuperseded,
     );
 }
 
 #[cfg(unix)]
 #[test]
 fn revoking_a_sync_lease_ends_its_child_without_stop() {
-    sync_with_active_child(
+    native_pass_with_active_child(
         "revoking_a_sync_lease_ends_its_child_without_stop",
-        SyncChange::Revoked,
+        ChildChange::SyncRevoked,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn superseding_a_maintenance_lease_ends_its_child_without_stop() {
+    native_pass_with_active_child(
+        "superseding_a_maintenance_lease_ends_its_child_without_stop",
+        ChildChange::MaintenanceSuperseded,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn revoking_a_maintenance_lease_ends_its_child_without_stop() {
+    native_pass_with_active_child(
+        "revoking_a_maintenance_lease_ends_its_child_without_stop",
+        ChildChange::MaintenanceRevoked,
     );
 }
 
 #[cfg(unix)]
 #[derive(Clone, Copy, PartialEq)]
-enum SyncChange {
+enum ChildChange {
     Successor,
-    Superseded,
-    Revoked,
+    SyncSuperseded,
+    SyncRevoked,
+    MaintenanceSuperseded,
+    MaintenanceRevoked,
 }
 
 #[cfg(unix)]
-fn sync_with_active_child(test: &str, change: SyncChange) {
-    use gobby_codeindex::jobs::native::sync_step;
+fn native_pass_with_active_child(test: &str, change: ChildChange) {
+    use gobby_codeindex::jobs::native::{maintenance_step, sync_step};
     use std::os::unix::fs::PermissionsExt;
 
     struct ReleaseOnDrop(PathBuf);
@@ -450,6 +495,10 @@ fn sync_with_active_child(test: &str, change: SyncChange) {
 
     with_gobby_home(test, |home| {
         let hub = Hub::new();
+        let maintenance = matches!(
+            change,
+            ChildChange::MaintenanceSuperseded | ChildChange::MaintenanceRevoked
+        );
         hub.publish(
             home,
             &json!({
@@ -457,21 +506,27 @@ fn sync_with_active_child(test: &str, change: SyncChange) {
                 "code_index.graph_enabled": true,
                 "code_index.embedding_enabled": false,
                 "code_index.sync_worker_concurrency": 1,
-                "code_index.sync_worker_batch_size": 1
+                "code_index.sync_worker_batch_size": 1,
+                "code_index.maintenance_log_file": home.join("maintenance.log")
             }),
         );
         let trigger = Arc::new(EditTrigger::new());
         let (family, fence) = hub.lease(home, &trigger);
         let build = |fence: &WriteFence| {
-            sync_step(&NativeContext {
+            let context = NativeContext {
                 database_url: hub.run.url(),
                 home,
                 fence: Some(fence),
                 family: Some(&family),
                 native_families: None,
                 clock: None,
-            })
-            .expect("build the native sync step")
+            };
+            if maintenance {
+                maintenance_step(&context)
+            } else {
+                sync_step(&context)
+            }
+            .expect("build the native step")
         };
         let bin = home.join("bin");
         let binary = bin.join("gcode");
@@ -506,6 +561,20 @@ echo '{}'
             None,
         )
         .expect("seed two pending graph versions");
+        if maintenance {
+            gobby_core::capability_signing_key::ensure_capability_signing_key(home)
+                .expect("fixture signing context");
+            let second = hub.register_other();
+            index_files(
+                hub.run.url(),
+                MACHINE,
+                &second,
+                &[PathBuf::from("src/other.rs")],
+                &IndexingConfig::default(),
+                None,
+            )
+            .expect("seed a second maintenance target");
+        }
         let rt = runtime();
         let (_stopper, stop) = tokio::sync::watch::channel(false);
         let mut run = old.run(NativeStop(stop));
@@ -530,7 +599,22 @@ echo '{}'
             .expect("check the fence while the child runs")
             .get(0);
         assert!(free, "old pass held the fence across an external call");
-        if change == SyncChange::Revoked {
+        let snapshot = || -> String {
+            let mut observer = connect_readwrite_without_grant(hub.run.url()).expect("observer");
+            observer.query_one(
+                "SELECT jsonb_build_array(
+                   (SELECT jsonb_agg(s ORDER BY project_id) FROM code_indexed_project_states s),
+                   (SELECT jsonb_agg(f ORDER BY id) FROM code_indexed_files f),
+                   (SELECT jsonb_agg(b ORDER BY id) FROM gobby_agent_auth.principal_bindings b),
+                   (SELECT jsonb_agg(p ORDER BY project_id) FROM code_index_projection_cleanup_pending p)
+                 )::text", &[]
+            ).expect("snapshot maintenance effects").get(0)
+        };
+        let before = maintenance.then(snapshot);
+        if matches!(
+            change,
+            ChildChange::SyncRevoked | ChildChange::MaintenanceRevoked
+        ) {
             family.serve_pool().expect("fixture pool").revoke_fence();
         } else {
             lease
@@ -538,7 +622,7 @@ echo '{}'
                 .expect("supersede the lease");
         }
         lease.commit().expect("commit successor lease");
-        if change != SyncChange::Successor {
+        if change != ChildChange::Successor {
             let pid = std::fs::read_to_string(bin.join("child_pid"))
                 .expect("read child pid")
                 .trim()
@@ -555,6 +639,21 @@ echo '{}'
                 "expected lost lease, got {result:?}"
             );
             assert!(!bin.join("overlap").exists(), "a second child started");
+            if let Some(before) = before {
+                assert!(
+                    snapshot() == before,
+                    "maintenance wrote after losing its lease"
+                );
+                let active: i64 = conn
+                    .query_one(
+                        "SELECT count(*) FROM gobby_agent_auth.principal_bindings
+                     WHERE owner_kind = 'maintenance' AND revoked_at IS NULL",
+                        &[],
+                    )
+                    .expect("read surviving grant count")
+                    .get(0);
+                assert_eq!(active, 1, "only the first launch may issue a grant");
+            }
             return;
         }
         let next = WriteFence::new(fence.token(), 2);
@@ -830,25 +929,7 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
     let (step, pool) = hub.fenced_step(home, &trigger);
     let token = gobby_core::grant::deployment_token(home);
     let mut conn = connect_readwrite_without_grant(hub.run.url()).expect("fixture database");
-    let second = hub.root.join("other");
-    let other_project = "5c4b3a29-1807-4f6e-8d5c-4b3a29180719";
-    write(
-        &second,
-        ".gobby/project.json",
-        &format!("{{\"id\":\"{other_project}\"}}"),
-    );
-    write(&second, "src/other.rs", "pub fn other() {}\n");
-    conn.execute(
-        "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'other')",
-        &[&other_project],
-    )
-    .expect("register second project");
-    conn.execute(
-        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
-         VALUES ($1::text::uuid, $2::text::uuid, $3)",
-        &[&MACHINE, &other_project, &second.to_str().unwrap()],
-    )
-    .expect("register second checkout");
+    let second = hub.register_other();
     // Hold the same file key as the indexer, on a different connection.
     let mut lock_key = |name: &str| -> i64 {
         conn.query_one(
@@ -949,7 +1030,7 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM code_indexed_file_states
               WHERE project_id::text = $1 AND file_path = 'src/other.rs')",
-                &[&other_project],
+                &[&OTHER],
             )
             .expect("observe the second root")
             .get(0)

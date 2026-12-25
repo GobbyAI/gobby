@@ -7,6 +7,9 @@ use super::*;
 use crate::jobs::maintenance::MaintenanceStore;
 use crate::jobs::maintenance_sweep::SweepStore;
 use crate::jobs::sync::{IndexedFile, SyncStore};
+use gobby_code::test_env::{
+    reset_graph_sync_for_project, reset_pin_graph_projection, reset_vectors_sync_for_project,
+};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
@@ -20,22 +23,35 @@ const PROJECT: &str = "5c4b3a29-1807-4f6e-8d5c-4b3a29180716";
 const ORPHAN: &str = "5c4b3a29-1807-4f6e-8d5c-4b3a29180717";
 const GRAPH: &str = "5c4b3a29-1807-4f6e-8d5c-4b3a29180718";
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Authority {
+    Live,
+    Superseded,
+    Revoked,
+    Rebound,
+}
+
 #[test]
 fn superseded_hub_refuses_every_store_mutation() {
-    exercise_stores(Some(false));
+    exercise_stores(Authority::Superseded);
 }
 
 #[test]
 fn revoked_hub_refuses_every_store_mutation() {
-    exercise_stores(Some(true));
+    exercise_stores(Authority::Revoked);
+}
+
+#[test]
+fn old_stores_refuse_every_mutation_after_pool_rebind() {
+    exercise_stores(Authority::Rebound);
 }
 
 #[test]
 fn live_hub_commits_every_store_mutation() {
-    exercise_stores(None);
+    exercise_stores(Authority::Live);
 }
 
-fn exercise_stores(loss: Option<bool>) {
+fn exercise_stores(authority: Authority) {
     let base = database_url_for_tests().expect("isolated test hub");
     let guard = check_test_hub(Some(&base), &|name| std::env::var(name).ok(), None)
         .expect("guarded test hub");
@@ -181,14 +197,18 @@ fn exercise_stores(loss: Option<bool>) {
         }),
     );
     let enrichment = hub.sync_hub();
-    match loss {
-        Some(true) => pool.revoke_fence(),
-        Some(false) => {
+    let live = authority == Authority::Live;
+    match authority {
+        Authority::Revoked => pool.revoke_fence(),
+        Authority::Superseded | Authority::Rebound => {
             observer
                 .execute("UPDATE deployment_runtime SET fencing_epoch = 2", &[])
                 .expect("advance epoch");
+            if authority == Authority::Rebound {
+                pool.rebind_fence(WriteFence::new(&token, 2));
+            }
         }
-        None => {}
+        Authority::Live => {}
     }
     let mut failures = Vec::new();
     macro_rules! mutation {
@@ -196,10 +216,7 @@ fn exercise_stores(loss: Option<bool>) {
             let before: String = observer.query_one($sql, &[]).expect("before").get(0);
             let result = $call;
             let after: String = observer.query_one($sql, &[]).expect("after").get(0);
-            if loss.is_some() && (before != after || result.is_ok()) {
-                failures.push($name);
-            }
-            if loss.is_none() && (before == after || result.is_err()) {
+            if (before != after) != live || result.is_ok() != live {
                 failures.push($name);
             }
         }};
@@ -229,6 +246,42 @@ fn exercise_stores(loss: Option<bool>) {
         "SELECT to_jsonb(f)::text FROM code_indexed_files f",
         sync.mark_graph_synced(&file)
     );
+    observer
+        .batch_execute(
+            "UPDATE code_indexed_files SET graph_synced = true, vectors_synced = true,
+            graph_sync_attempted_at = now(), vector_sync_attempted_at = now()",
+        )
+        .expect("seed completed projections");
+    mutation!(
+        "graph reset",
+        "SELECT to_jsonb(f)::text FROM code_indexed_files f",
+        hub.sync_hub()
+            .with(|conn, _| reset_graph_sync_for_project(conn, PROJECT))
+    );
+    mutation!(
+        "vector reset",
+        "SELECT to_jsonb(f)::text FROM code_indexed_files f",
+        hub.sync_hub()
+            .with(|conn, _| reset_vectors_sync_for_project(conn, PROJECT))
+    );
+    observer
+        .execute(
+            "INSERT INTO code_overlay_pins (machine_id, overlay_project_id, file_path,
+            source_project_id, content_hash, graph_projected, graph_attempted_at)
+         SELECT $1::text::uuid, $2::text::uuid, file_path, project_id, content_hash, true, now()
+           FROM code_indexed_files",
+            &[&MACHINE, &GRAPH],
+        )
+        .expect("seed a projected overlay pin");
+    mutation!(
+        "graph pin reset",
+        "SELECT to_jsonb(p)::text FROM code_overlay_pins p",
+        hub.sync_hub()
+            .with(|conn, machine| reset_pin_graph_projection(conn, machine, GRAPH))
+    );
+    observer
+        .batch_execute("DELETE FROM code_overlay_pins")
+        .expect("release fixture pins");
     for failed in [false, true] {
         observer
             .batch_execute("UPDATE code_symbols SET summary = NULL, summary_attempted_at = NULL")
@@ -299,7 +352,7 @@ fn exercise_stores(loss: Option<bool>) {
         "SELECT count(*)::text FROM code_index_projection_cleanup_pending",
         maintenance.reconcile_stale_selector(PROJECT, "missing")
     );
-    if cleared.load(Ordering::Relaxed) != loss.is_none() {
+    if cleared.load(Ordering::Relaxed) != live {
         failures.push("projection admission");
     }
     let clear = HubMaintenanceStore::new(hub.sync_hub(), None, Arc::new(|_| Ok(())));
@@ -330,6 +383,6 @@ fn exercise_stores(loss: Option<bool>) {
     );
     assert!(
         failures.is_empty(),
-        "unexpected mutation results: {failures:?}"
+        "unexpected mutation results for {authority:?}: {failures:?}"
     );
 }
