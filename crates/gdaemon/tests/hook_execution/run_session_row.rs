@@ -11,6 +11,7 @@ use gobby_core::write_fence::WriteFence;
 use gobby_ingress::adapter_execution::AdapterExecutionError;
 use serde_json::{Value, json};
 
+use super::lanes::session_start::admission::{Cli, Seat, cleared_thread};
 use super::{
     Delivery, HUB, Hub, NODE, NODE_PROJECT, PROJECT, Parts, Recorder, allow, binding, run,
     session_codex_observations,
@@ -536,6 +537,269 @@ fn a_first_hook_fills_in_no_row_that_is_not_its_live_runs() -> Result<()> {
                     wrong.push(format!("{cli} {} {case}: {after:?}", named.1));
                 }
             }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    Ok(())
+}
+
+/// A run with a recorded child gets no second row, whatever keeps its hook off that child's row
+/// (the cases of `a_first_hook_fills_in_no_row_that_is_not_its_live_runs`). For a startup over an
+/// ended row Python's answer stands: allowed, and nothing is stored
+/// (src/gobby/hooks/event_handlers/_session_start/flow.py:150-162). RED: a row is created.
+#[test]
+fn a_first_hook_off_its_runs_row_creates_no_second_row() -> Result<()> {
+    let run = |change: &str| format!("UPDATE agent_runs SET {change} WHERE id = '{RUN}'");
+    let session = |change: &str| format!("UPDATE sessions SET {change} WHERE id = '{OWN}'");
+    let ended = ["row expired", "row deleted"];
+    let cases = [
+        ("run ended", run("status = 'success'")),
+        (
+            "run names another child",
+            run(&format!("child_session_id = '{SEAT}'")),
+        ),
+        ("row names no run", session("agent_run_id = NULL")),
+        (
+            "run of another machine",
+            run(&format!("machine_id = '{NODE}'")),
+        ),
+        (
+            "row of another machine",
+            session(&format!("machine_id = '{NODE}'")),
+        ),
+        ("row of another CLI", session("source = 'claude'")),
+        (ended[0], session("status = 'expired'")),
+        (ended[1], session("status = 'deleted'")),
+    ];
+    let mut wrong = Vec::new();
+    for named in choosers() {
+        for (case, change) in &cases {
+            let hub = spawned(named.2)?;
+            let seat = (SEAT, SEAT_CONVERSATION);
+            stores(&hub, named.2, seat, PROJECT, "active")?;
+            sql(&hub, change)?;
+            let answer = deliver(&hub, &first_hook(&hub, named))?;
+            let created = stored(&hub, NEW)?;
+            let allowed = named.1 == "SessionStart" && ended.contains(case);
+            if created != 0 || (allowed && answer.is_err()) {
+                wrong.push(format!(
+                    "{} {} {case}: {created} created, {answer:?}",
+                    named.2, named.1
+                ));
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    Ok(())
+}
+
+/// Puts the run's own seat in the process `cli`.
+fn seat(hub: &Hub, cli: Cli, status: &str) -> Result<()> {
+    sql(
+        hub,
+        &format!(
+            "UPDATE sessions SET status = '{status}', terminal_context = '{}' WHERE id = '{OWN}'",
+            cli.context()
+        ),
+    )
+}
+
+/// `source`'s hook of `event`.
+fn named(source: &str, event: &str) -> Result<Named> {
+    HOOKS
+        .into_iter()
+        .find(|named| named.2 == source && named.1 == event)
+        .context("the CLI's hook")
+}
+
+/// `input` as the hook `named` with the run's token, from the process `cli`.
+fn from_process(named: Named, mut input: Value, cli: Cli) -> Delivery {
+    input["terminal_context"] = cli.context();
+    from_run(named, input).peer(Some(cli.peer()))
+}
+
+/// A start of `conversation` in `mode` with the run's token, from the process `cli`.
+fn start(hub: &Hub, source: &str, cli: Cli, mode: &str, conversation: &str) -> Result<Delivery> {
+    let named = named(source, "SessionStart")?;
+    let mut input = hook(hub, named, conversation);
+    input["source"] = json!(mode);
+    Ok(from_process(named, input, cli))
+}
+
+/// A hook's answer, the conversation of the run's row after it, and the rows stored for `NEW`.
+type After = (Result<(), String>, String, i64);
+
+/// A run's seat that waits for its handoff starts again under a new conversation, naming
+/// `previous`, and then runs a tool.
+fn compacted(source: &str, previous: Option<&str>) -> Result<[After; 2]> {
+    let cli = Cli::own()?;
+    let hub = hub(source)?;
+    seat(&hub, cli, "awaiting_handoff")?;
+    let mut compact = start(&hub, source, cli, "compact", NEW)?;
+    if let Some(previous) = previous {
+        compact.input["previous_session_id"] = json!(previous);
+    }
+    let started = (deliver(&hub, &compact)?, own(&hub)?.0, stored(&hub, NEW)?);
+    let tool = named(source, "PreToolUse")?;
+    let next = from_process(tool, hook(&hub, tool, NEW), cli);
+    let next = (deliver(&hub, &next)?, own(&hub)?.0, stored(&hub, NEW)?);
+    Ok([started, next])
+}
+
+/// Control, passes on RED: Droid compacts into a new conversation and names the old one. The
+/// run's row moves to the new conversation, and the seat's next hook uses it.
+#[test]
+fn a_droid_compact_moves_the_runs_row_to_its_new_conversation() -> Result<()> {
+    let moved = (Ok(()), NEW.to_owned(), 1);
+    let found = compacted("droid", Some(OWN_CONVERSATION))?;
+    assert_eq!(found, [moved.clone(), moved]);
+    Ok(())
+}
+
+/// Control, passes on RED: another CLI's compact start that reports a new conversation is
+/// answered, the run's row keeps its own, and the start stores no second row. What the seat's next
+/// hook under the new conversation may do is not decided here: today it is answered, and for every
+/// CLI but Claude it stores a second row.
+#[test]
+fn a_compact_that_names_no_previous_conversation_keeps_the_runs_row() -> Result<()> {
+    for source in CLIS.into_iter().filter(|cli| *cli != "droid") {
+        let [started, _] = compacted(source, None)?;
+        assert_eq!(
+            started,
+            (Ok(()), OWN_CONVERSATION.to_owned(), 0),
+            "{source}"
+        );
+    }
+    Ok(())
+}
+
+/// The word "compact" proves nothing: while the run's row waits for no handoff and has no compact
+/// marker, a second conversation that says it is refused, even from the seat's own process. RED:
+/// the start is answered.
+#[test]
+fn a_false_compact_of_a_run_is_refused() -> Result<()> {
+    let cli = Cli::own()?;
+    let mut wrong = Vec::new();
+    for source in CLIS {
+        let hub = hub(source)?;
+        seat(&hub, cli, "active")?;
+        let compact = start(&hub, source, cli, "compact", SECOND)?;
+        let named = named(source, "SessionStart")?;
+        wrong.extend(unrefused(&hub, named, "compact", &compact)?);
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    Ok(())
+}
+
+/// Gives the hub's pool the write fence serve's holds. A cancel is recorded only under it.
+fn fence(hub: &Hub) -> Result<()> {
+    sql(
+        hub,
+        &format!(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ('{DEPLOYMENT}', 1, 'fixture')"
+        ),
+    )?;
+    hub.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+    Ok(())
+}
+
+/// The end the run's record asks for, and its reason.
+fn cancel(hub: &Hub) -> Result<Option<(String, String)>> {
+    Ok(connect_readwrite_without_grant(hub.database.url())?
+        .query_opt(
+            "SELECT pending_terminal_action, pending_terminal_reason FROM agent_runs
+              WHERE id = $1::text::uuid AND pending_terminal_action IS NOT NULL",
+            &[&RUN],
+        )?
+        .map(|row| (row.get(0), row.get(1))))
+}
+
+fn cancelled() -> Option<(String, String)> {
+    Some(("cancel".to_owned(), "user_cancelled".to_owned()))
+}
+
+/// The end hook of each CLI that has one.
+const ENDS: [Named; 4] = [
+    ("session-end", "SessionEnd", "claude"),
+    ("SessionEnd", "SessionEnd", "codex"),
+    ("session_end", "SessionEnd", "grok"),
+    ("SessionEnd", "SessionEnd", "droid"),
+];
+
+/// A run's own `/clear` ends the run (docs/contracts/session-boundary.md, "Fresh Sessions"): the
+/// end of the old conversation records the cancel, and the start of the new one is refused and
+/// writes nothing. RED: the start is answered, and the native door does not handle a session end
+/// yet (#27246), so no cancel is recorded.
+#[test]
+fn a_runs_own_clear_cancels_it_and_its_new_conversation_is_refused() -> Result<()> {
+    let cli = Cli::own()?;
+    let mut wrong = Vec::new();
+    for named in ENDS {
+        let hub = hub(named.2)?;
+        fence(&hub)?;
+        seat(&hub, cli, "active")?;
+        let mut input = hook(&hub, named, OWN_CONVERSATION);
+        input["reason"] = json!("clear");
+        accepted(&hub, &from_process(named, input, cli))?;
+        if cancel(&hub)? != cancelled() {
+            wrong.push(format!("{} end: {:?}", named.2, cancel(&hub)?));
+        }
+        let clear = start(&hub, named.2, cli, "clear", NEW)?;
+        wrong.extend(unrefused(&hub, named, "start", &clear)?);
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    Ok(())
+}
+
+/// The start of a `/clear` in the process `cli`, with the run's token, and the conversation it
+/// names. The rollout is one Codex writes for that conversation.
+fn cleared(hub: &Hub, source: &str, cli: Cli) -> Result<(Delivery, String)> {
+    let (thread, rollout) = cleared_thread(hub)?;
+    let mut clear = start(hub, source, cli, "clear", &thread)?;
+    clear.input["transcript_path"] = json!(rollout);
+    Ok((clear, thread))
+}
+
+/// A hub with the run of `source`, whose seat is a live process.
+fn live(source: &str) -> Result<(Hub, Seat)> {
+    let mut hub = hub(source)?;
+    // A rollout is never read through a symlink.
+    hub.home = hub.home.canonicalize()?;
+    fence(&hub)?;
+    let process = Seat::launch(&hub)?;
+    seat(&hub, process.cli, "active")?;
+    Ok((hub, process))
+}
+
+/// Control, passes on RED: the end hook is lost, and the start comes from the process the daemon
+/// proves to be the run's seat. That start alone records the cancel. It creates no row and
+/// changes no conversation. Only Codex has that proof (start_authority.rs `enrich_terminal`).
+#[test]
+fn a_proven_seats_clear_cancels_its_run_without_the_end_hook() -> Result<()> {
+    let (hub, process) = live("codex")?;
+    let (clear, thread) = cleared(&hub, "codex", process.cli)?;
+    let before = row(&hub, OWN)?;
+    let answer = deliver(&hub, &clear)?;
+    let found = (cancel(&hub)?, stored(&hub, &thread)?);
+    assert_eq!(found, (cancelled(), 0), "{answer:?}");
+    assert!(row(&hub, OWN)? == before, "the run's row changed");
+    Ok(())
+}
+
+/// The run's token and the word "clear" cancel nothing. A second CLI started from the seat's shell
+/// inherits the token, but it is not the seat's process. Its start is refused and writes nothing,
+/// the cancel included. RED: the start is answered.
+#[test]
+fn a_clear_from_another_process_with_the_runs_token_cancels_nothing() -> Result<()> {
+    let mut wrong = Vec::new();
+    for source in CLIS {
+        let (hub, _process) = live(source)?;
+        let (clear, _) = cleared(&hub, source, Cli::own()?)?;
+        let named = named(source, "SessionStart")?;
+        wrong.extend(unrefused(&hub, named, "clear", &clear)?);
+        if let Some(cancel) = cancel(&hub)? {
+            wrong.push(format!("{source}: {cancel:?}"));
         }
     }
     assert_eq!(wrong, Vec::<String>::new());

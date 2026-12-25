@@ -32,7 +32,7 @@ use crate::hook_execution::{
     SESSION, binding, claude_render_for, decided, hub_tool_call, no_receipt, prepared, run,
 };
 
-mod admission;
+pub(crate) mod admission;
 
 const DEFERRED: &str = "_help_deferred_activation";
 /// The prompt's own deadline: far enough that the blocking budget of 20 seconds, extended

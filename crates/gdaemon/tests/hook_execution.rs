@@ -126,7 +126,7 @@ mod lanes {
     mod preparation;
     mod prompt;
     mod session_end;
-    mod session_start;
+    pub(super) mod session_start;
     mod session_start_response;
     mod stop;
     mod tool;

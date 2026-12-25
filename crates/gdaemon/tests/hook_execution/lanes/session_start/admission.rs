@@ -123,7 +123,7 @@ fn variables(hub: &Hub, id: &str) -> Result<Value> {
 
 /// A process standing as the CLI behind a hook.
 #[derive(Clone, Copy)]
-struct Cli {
+pub(crate) struct Cli {
     pid: u32,
     born: f64,
 }
@@ -140,7 +140,7 @@ impl Cli {
     /// A live CLI that stays this test process's own. The door runs in this process, so its pid
     /// is the daemon's, and the claim gate never proves a daemon (session_claim.rs `claimant`).
     /// One `/bin/cat` per process stands in, alive while its held stdin stays open.
-    fn own() -> Result<Self> {
+    pub(crate) fn own() -> Result<Self> {
         static OWN: OnceLock<Child> = OnceLock::new();
         let child = match OWN.get() {
             Some(child) => child,
@@ -161,7 +161,7 @@ impl Cli {
         cli
     }
 
-    fn peer(self) -> VerifiedSocketPeer {
+    pub(crate) fn peer(self) -> VerifiedSocketPeer {
         let start = ProcessStart::from_unix_micros((self.born * 1e6).round() as i64);
         let claimant = PeerClaimant::Cli {
             parent_pid: self.pid,
@@ -172,7 +172,7 @@ impl Cli {
     }
 
     /// The terminal context of a session this CLI owns.
-    fn context(self) -> Value {
+    pub(crate) fn context(self) -> Value {
         json!({"parent_pid": self.pid, "parent_create_time": self.born})
     }
 
@@ -1825,14 +1825,14 @@ fn a_work_prompt_runs_the_deferred_start() -> Result<()> {
 }
 
 /// A live process named `codex`, waiting in the project like a seat TUI.
-struct Seat {
+pub(crate) struct Seat {
     child: Child,
-    cli: Cli,
+    pub(crate) cli: Cli,
     _dir: LaunchDir,
 }
 
 impl Seat {
-    fn launch(hub: &Hub) -> Result<Self> {
+    pub(crate) fn launch(hub: &Hub) -> Result<Self> {
         let dir = launch_dir()?;
         let codex = dir.path().join("codex");
         link_signed_bash(&codex)?;
@@ -1859,7 +1859,7 @@ impl Drop for Seat {
 }
 
 /// A thread id minted now, and the rollout a terminal TUI writes for it.
-fn cleared_thread(hub: &Hub) -> Result<(String, PathBuf)> {
+pub(crate) fn cleared_thread(hub: &Hub) -> Result<(String, PathBuf)> {
     let minted = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let id = Uuid::from_u128((minted << 80) | (0x7 << 76) | (0x2 << 62) | 0x26898).to_string();
     let folder = hub.home.join(".codex/sessions/2026/12/19");
