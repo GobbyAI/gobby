@@ -278,7 +278,8 @@ fn session_start_resolves_the_reported_model_in_its_provider_catalog() -> Result
                 r#"UPDATE sessions SET model = 'original-model' WHERE id = '{CANONICAL}';
                    INSERT INTO provider_model_capabilities
                      (provider, canonical_model, display_name, aliases, generation, provenance)
-                   VALUES ('claude', 'fixture-model-1', 'Fixture', '["fixturealias"]', 1, '{{}}')"#
+                   VALUES ('codex', 'other-model-1', 'Other', '["fixturealias","unknown"]', 1, '{{}}'),
+                          ('claude', 'fixture-model-1', 'Fixture', '["fixturealias"]', 1, '{{}}')"#
             ),
         )?;
         answer(
