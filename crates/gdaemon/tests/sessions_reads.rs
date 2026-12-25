@@ -438,18 +438,6 @@ fn native_read_mount_serves_detail_and_tracks_live_chat_inputs() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["sessions"][0]["id"], json!(CHILD));
         assert_eq!(body["sessions"][0]["acp"]["capabilities"]["resume"], false);
-        chat.register_conversation(
-            "fixture-chat".into(),
-            LiveConversation {
-                project_id: PROJECT.to_string(),
-                session_id: CHILD.to_string(),
-                last_activity: chrono::DateTime::UNIX_EPOCH,
-            },
-        );
-        let (status, body) = get(&router, uri).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["sessions"], json!([]));
-
         let values = json!({
             "web_chat_sandbox.allow_network": true,
             "web_chat_sandbox.extra_read_paths": ["/fixture/雪"],
@@ -464,6 +452,40 @@ fn native_read_mount_serves_detail_and_tracks_live_chat_inputs() {
             .await
             .expect("publish the new sandbox policy");
         assert_eq!(policy().as_ref(), RELOADED);
+        let (status, body) = get(&router, uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["sessions"], json!([]), "the stored policy is stale");
+
+        fixture
+            .pool
+            .transaction(None, async |tx| {
+                tx.execute(
+                    "UPDATE sessions SET sandbox_policy_hash = $1 WHERE id = $2",
+                    &[&RELOADED, &CHILD],
+                )
+                .await?;
+                Ok::<_, gobby_core::postgres_pool::TransactionError>(())
+            })
+            .await
+            .expect("match the active policy");
+        let (status, body) = get(&router, uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["sessions"][0]["id"], json!(CHILD));
+        chat.register_conversation(
+            "fixture-chat".into(),
+            LiveConversation {
+                project_id: PROJECT.to_string(),
+                session_id: CHILD.to_string(),
+                last_activity: chrono::DateTime::UNIX_EPOCH,
+            },
+        );
+        let (status, body) = get(&router, uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["sessions"],
+            json!([]),
+            "the shared runtime holds the chat"
+        );
     });
 }
 
