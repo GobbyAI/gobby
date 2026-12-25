@@ -3,7 +3,10 @@
 //! A hook of an agent run uses the row of its own run's session and no other. A first hook fills
 //! in the row the daemon stored for the run. Only a run with no recorded child creates one.
 
+use std::path::PathBuf;
+
 use anyhow::{Context as _, Result, anyhow};
+use chrono::Utc;
 use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -13,8 +16,8 @@ use serde_json::{Value, json};
 
 use super::lanes::session_start::admission::{Cli, Seat, cleared_thread};
 use super::{
-    Delivery, HUB, Hub, NODE, NODE_PROJECT, PROJECT, Parts, Recorder, allow, binding, run,
-    session_codex_observations,
+    Delivery, HUB, HookExecution, Hub, NODE, NODE_PROJECT, PROJECT, Parts, Recorder, allow,
+    binding, run, session_codex_observations,
 };
 
 const RUN: &str = "27277000-0000-4000-8000-0000000000a1";
@@ -187,12 +190,21 @@ fn from_run(named: Named, input: Value) -> Delivery {
 /// Runs `delivery` through the composed door. Whether the door answers or refuses it is the
 /// caller's to judge.
 fn deliver(hub: &Hub, delivery: &Delivery) -> Result<Result<(), String>> {
+    through(&door(hub), delivery)
+}
+
+/// The composed door over `hub`. It keeps a held compact start in memory.
+fn door(hub: &Hub) -> HookExecution {
     // Serve binds the Codex observations over the user's home; a Codex hook is refused without.
     let parts = Parts {
         codex: Some(session_codex_observations(Some(hub.home.as_path()))),
         ..Parts::with(&Recorder::new(allow))
     };
-    Ok(run(&binding(hub, parts), delivery)?
+    binding(hub, parts)
+}
+
+fn through(door: &HookExecution, delivery: &Delivery) -> Result<Result<(), String>> {
+    Ok(run(door, delivery)?
         .map(drop)
         .map_err(|error| format!("{error:?}")))
 }
@@ -629,20 +641,52 @@ fn start(hub: &Hub, source: &str, cli: Cli, mode: &str, conversation: &str) -> R
 /// A hook's answer, the conversation of the run's row after it, and the rows stored for `NEW`.
 type After = (Result<(), String>, String, i64);
 
+/// The transcript Claude writes for `NEW` in the project, holding one empty record.
+fn new_transcript(hub: &Hub) -> Result<PathBuf> {
+    let project = hub
+        .project_dir
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let folder = hub.home.join(".claude/projects").join(project);
+    std::fs::create_dir_all(&folder)?;
+    let transcript = folder.join(format!("{NEW}.jsonl"));
+    std::fs::write(&transcript, "{}\n")?;
+    Ok(transcript)
+}
+
 /// A run's seat that waits for its handoff starts again under a new conversation, naming
-/// `previous`, and then runs a tool.
+/// `previous`, and then runs a tool. Both hooks go through one door: it holds Claude's start until
+/// a later hook, and Claude's transcript has its compact boundary by then
+/// (gingress pipeline/compaction.rs `route_in_project`).
 fn compacted(source: &str, previous: Option<&str>) -> Result<[After; 2]> {
     let cli = Cli::own()?;
-    let hub = hub(source)?;
+    let mut hub = hub(source)?;
+    hub.home = hub.home.canonicalize()?;
     seat(&hub, cli, "awaiting_handoff")?;
+    let transcript = (source == "claude")
+        .then(|| new_transcript(&hub))
+        .transpose()?;
     let mut compact = start(&hub, source, cli, "compact", NEW)?;
     if let Some(previous) = previous {
         compact.input["previous_session_id"] = json!(previous);
     }
-    let started = (deliver(&hub, &compact)?, own(&hub)?.0, stored(&hub, NEW)?);
     let tool = named(source, "PreToolUse")?;
-    let next = from_process(tool, hook(&hub, tool, NEW), cli);
-    let next = (deliver(&hub, &next)?, own(&hub)?.0, stored(&hub, NEW)?);
+    let mut next = from_process(tool, hook(&hub, tool, NEW), cli);
+    if let Some(transcript) = &transcript {
+        compact.input["transcript_path"] = json!(transcript);
+        next.input["transcript_path"] = json!(transcript);
+    }
+    let door = door(&hub);
+    let started = (through(&door, &compact)?, own(&hub)?.0, stored(&hub, NEW)?);
+    if let Some(transcript) = &transcript {
+        let boundary = json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": "b1",
+            "timestamp": Utc::now().to_rfc3339(),
+        });
+        std::fs::write(transcript, format!("{{}}\n{boundary}\n"))?;
+    }
+    let next = (through(&door, &next)?, own(&hub)?.0, stored(&hub, NEW)?);
     Ok([started, next])
 }
 
@@ -656,20 +700,102 @@ fn a_droid_compact_moves_the_runs_row_to_its_new_conversation() -> Result<()> {
     Ok(())
 }
 
-/// Control, passes on RED: another CLI's compact start that reports a new conversation is
-/// answered, the run's row keeps its own, and the start stores no second row. What the seat's next
-/// hook under the new conversation may do is not decided here: today it is answered, and for every
-/// CLI but Claude it stores a second row.
+/// The process proves the seat, so a compact start that names no previous conversation moves the
+/// run's row as well, for every CLI. The seat's next hook uses that row, and there is no second
+/// one. Claude's start is held, so its row is judged after the next hook only. RED: the row keeps
+/// its old conversation, for every CLI but Droid.
 #[test]
-fn a_compact_that_names_no_previous_conversation_keeps_the_runs_row() -> Result<()> {
-    for source in CLIS.into_iter().filter(|cli| *cli != "droid") {
-        let [started, _] = compacted(source, None)?;
-        assert_eq!(
-            started,
-            (Ok(()), OWN_CONVERSATION.to_owned(), 0),
-            "{source}"
-        );
+fn a_compact_moves_the_runs_row_without_a_previous_conversation() -> Result<()> {
+    let moved = (Ok(()), NEW.to_owned(), 1);
+    let mut wrong = Vec::new();
+    for source in CLIS {
+        let [started, next] = compacted(source, None)?;
+        if source != "claude" && started != moved {
+            wrong.push(format!("{source} start: {started:?}"));
+        }
+        if next != moved {
+            wrong.push(format!("{source} next: {next:?}"));
+        }
     }
+    assert_eq!(wrong, Vec::<String>::new());
+    Ok(())
+}
+
+/// The run's row waits for its handoff, and another process with the run's token says "compact".
+/// It is not the seat, so its start is refused and writes nothing. RED: the start is answered.
+#[test]
+fn a_compact_from_another_process_with_the_runs_token_is_refused() -> Result<()> {
+    let mut wrong = Vec::new();
+    for source in CLIS {
+        let hub = hub(source)?;
+        let process = Seat::launch(&hub)?;
+        seat(&hub, process.cli, "awaiting_handoff")?;
+        let compact = start(&hub, source, Cli::own()?, "compact", NEW)?;
+        let named = named(source, "SessionStart")?;
+        wrong.extend(unrefused(&hub, named, "compact", &compact)?);
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    Ok(())
+}
+
+/// The proven seat's compact start reports a conversation that another row has, live in the run's
+/// project or ended in another. It is refused, and both rows stay as they were. RED: the start is
+/// answered.
+#[test]
+fn a_compact_takes_no_conversation_of_another_session() -> Result<()> {
+    let cli = Cli::own()?;
+    let mut wrong = Vec::new();
+    for source in CLIS {
+        for (project, status) in [(PROJECT, "active"), (NODE_PROJECT, "expired")] {
+            let hub = hub(source)?;
+            seat(&hub, cli, "awaiting_handoff")?;
+            stores(&hub, source, (SEAT, SEAT_CONVERSATION), project, status)?;
+            let compact = start(&hub, source, cli, "compact", SEAT_CONVERSATION)?;
+            let named = named(source, "SessionStart")?;
+            wrong.extend(unrefused(&hub, named, status, &compact)?);
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    Ok(())
+}
+
+/// A Droid session of no run keeps its conversation when its compact start names no previous one,
+/// or another than the row's. Naming the row's moves it, as in Python
+/// (src/gobby/hooks/event_handlers/_session_start/flow.py:315-318). RED: the row moves each time.
+#[test]
+fn a_droid_compact_of_no_run_moves_only_the_conversation_it_names() -> Result<()> {
+    let cli = Cli::own()?;
+    let mut wrong = Vec::new();
+    for (previous, expected) in [
+        (None, SEAT_CONVERSATION),
+        (Some(SECOND), SEAT_CONVERSATION),
+        (Some(SEAT_CONVERSATION), NEW),
+    ] {
+        let hub = Hub::new(Some(HUB))?;
+        let seat = (SEAT, SEAT_CONVERSATION);
+        stores(&hub, "droid", seat, PROJECT, "awaiting_handoff")?;
+        sql(
+            &hub,
+            &format!(
+                "UPDATE sessions SET terminal_context = '{}' WHERE id = '{SEAT}'",
+                cli.context()
+            ),
+        )?;
+        let named = named("droid", "SessionStart")?;
+        let mut input = hook(&hub, named, NEW);
+        input["source"] = json!("compact");
+        input["terminal_context"] = cli.context();
+        if let Some(previous) = previous {
+            input["previous_session_id"] = json!(previous);
+        }
+        accepted(&hub, &sent(named, input).hub_key().peer(Some(cli.peer())))?;
+        let (stored, _) = row(&hub, SEAT)?.context("the session's row")?;
+        let stored: Value = serde_json::from_str(&stored)?;
+        if stored["external_id"] != expected {
+            wrong.push(format!("{previous:?}: {}", stored["external_id"]));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
     Ok(())
 }
 
@@ -772,18 +898,25 @@ fn live(source: &str) -> Result<(Hub, Seat)> {
     Ok((hub, process))
 }
 
-/// Control, passes on RED: the end hook is lost, and the start comes from the process the daemon
-/// proves to be the run's seat. That start alone records the cancel. It creates no row and
-/// changes no conversation. Only Codex has that proof (start_authority.rs `enrich_terminal`).
+/// The end hook is lost, and the start comes from the process stored on the run's recorded child.
+/// That start alone records the cancel. It creates no row and leaves the run's row as it was. RED
+/// for every CLI but Codex: no cancel is recorded, and the start creates a row.
 #[test]
 fn a_proven_seats_clear_cancels_its_run_without_the_end_hook() -> Result<()> {
-    let (hub, process) = live("codex")?;
-    let (clear, thread) = cleared(&hub, "codex", process.cli)?;
-    let before = row(&hub, OWN)?;
-    let answer = deliver(&hub, &clear)?;
-    let found = (cancel(&hub)?, stored(&hub, &thread)?);
-    assert_eq!(found, (cancelled(), 0), "{answer:?}");
-    assert!(row(&hub, OWN)? == before, "the run's row changed");
+    let mut wrong = Vec::new();
+    for source in CLIS {
+        let (hub, process) = live(source)?;
+        let (clear, thread) = cleared(&hub, source, process.cli)?;
+        let before = row(&hub, OWN)?;
+        // Codex answers its refusal with a block and not with an error, so the rows decide.
+        let answer = deliver(&hub, &clear)?;
+        let kept = row(&hub, OWN)? == before;
+        let found = (cancel(&hub)?, stored(&hub, &thread)?, kept);
+        if found != (cancelled(), 0, true) {
+            wrong.push(format!("{source}: {found:?}, {answer:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
     Ok(())
 }
 
