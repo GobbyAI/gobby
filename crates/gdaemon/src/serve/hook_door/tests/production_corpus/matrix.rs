@@ -8,6 +8,7 @@ use regex::Regex;
 use serde_json::Map;
 
 use super::*;
+use crate::front_door::hook_execution::lanes::replay_observation::tool_starts;
 
 pub(super) fn node_checkout(row: &Value) -> Result<Option<(Uuid, &str)>> {
     let Some(node) = row.get("node_checkout") else {
@@ -452,6 +453,34 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
 
     let machine = node_checkout(row)?.map_or(hub, |(machine, _)| machine);
     let before = session_evidence(&pool, machine).await?;
+    let progress = if row["id"] == "failing-session-manager" {
+        let external = row["payload"]["session_id"]
+            .as_str()
+            .context("external session")?;
+        let tool = row["payload"]["tool_name"]
+            .as_str()
+            .context("recorded tool")?;
+        let session: Uuid = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT id FROM sessions WHERE machine_id = $1 AND project_id = $2 AND external_id = $3",
+                &[&machine, &PROJECT, &external],
+            )
+            .await?
+            .try_get(0)?;
+        ensure!(
+            tool_starts(&pool, session, tool).await? == 0,
+            "setup already recorded a tool start"
+        );
+        Some(
+            replay
+                .observation
+                .observe_tool_start(Arc::clone(&pool), session, tool.to_owned()),
+        )
+    } else {
+        None
+    };
     fault.arm(&pool).await?;
     if let Some(webhook) = &webhook {
         ensure!(!webhook.server.is_finished(), "webhook fixture stopped");
@@ -461,6 +490,18 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
         );
     }
     let (status, mut body) = replay.deliver(row, machine).await?;
+    let effect = if let Some(mut progress) = progress {
+        let count = progress
+            .try_recv()
+            .context("missing pre-broadcast capture")??;
+        ensure!(
+            count == 1,
+            "expected one committed tool start before broadcast, got {count}"
+        );
+        " | committed tool start before broadcast"
+    } else {
+        ""
+    };
     let after = session_evidence(&pool, machine).await?;
     let captured = replay.observation.take();
     shutdown(Some(replay.served)).await;
@@ -577,7 +618,7 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
     };
     Ok((
         format!(
-            "{verdict} | {} | {} | {} | sessions (status, saved CLI owner): {before:?} -> {after:?}{evidence}",
+            "{verdict} | {} | {} | {} | sessions (status, saved CLI owner): {before:?} -> {after:?}{evidence}{effect}",
             fault.owner(row),
             differences.join(", "),
             unwitnessed.join(", ")
