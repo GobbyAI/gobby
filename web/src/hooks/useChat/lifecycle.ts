@@ -167,10 +167,11 @@ export function useChatLifecycle(params: UseChatLifecycleParams) {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       clearInterval(heartbeatInterval);
       backoff.reset();
-      if (streamExpiryRef.current !== null) {
-        window.clearTimeout(streamExpiryRef.current);
-        streamExpiryRef.current = null;
+      const expiry = streamExpiryRef.current;
+      if (expiry !== null && expiry !== "expired") {
+        window.clearTimeout(expiry);
       }
+      streamExpiryRef.current = null;
       const ws = wsRef.current;
       if (ws) {
         ws.onopen = null;

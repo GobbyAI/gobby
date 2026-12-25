@@ -45,12 +45,15 @@ export function connectChatTransport(
 
   ws.onopen = () => {
     if (ctx.wsRef.current !== ws) return;
-    if (ctx.streamExpiryRef.current !== null) {
-      window.clearTimeout(ctx.streamExpiryRef.current);
-      ctx.streamExpiryRef.current = null;
-    }
     ctx.backoff.opened(
       () => ctx.wsRef.current === ws && ws.readyState === WebSocket.OPEN,
+      () => {
+        const expiry = ctx.streamExpiryRef.current;
+        if (expiry !== null && expiry !== "expired") {
+          window.clearTimeout(expiry);
+        }
+        ctx.streamExpiryRef.current = null;
+      },
     );
     if (import.meta.env.DEV) {
       console.debug("WebSocket connected");
@@ -145,14 +148,23 @@ export function connectChatTransport(
     ctx.setIsReconnecting(true);
     // The backend may still be working. Keep one deadline for the entire
     // outage so failed attempts don't extend it or invalidate a later request.
-    if (ctx.streamExpiryRef.current === null) {
+    const expireStream = () => {
+      ctx.streamExpiryRef.current = null;
+      ctx.setIsStreaming(false);
+      ctx.setIsThinking(false);
+      ctx.activeRequestIdRef.current = null;
+    };
+    if (ctx.streamExpiryRef.current === "expired") {
+      expireStream();
+    } else if (ctx.streamExpiryRef.current === null) {
       const timer = window.setTimeout(() => {
         if (ctx.streamExpiryRef.current !== timer) return;
-        ctx.streamExpiryRef.current = null;
-        if (ctx.wsRef.current?.readyState === WebSocket.OPEN) return;
-        ctx.setIsStreaming(false);
-        ctx.setIsThinking(false);
-        ctx.activeRequestIdRef.current = null;
+        // A provisional open can still recover. Apply expiry if it closes early.
+        if (ctx.wsRef.current?.readyState === WebSocket.OPEN) {
+          ctx.streamExpiryRef.current = "expired";
+          return;
+        }
+        expireStream();
       }, 30_000);
       ctx.streamExpiryRef.current = timer;
     }

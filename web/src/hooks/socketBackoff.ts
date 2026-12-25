@@ -18,14 +18,16 @@ export function createSocketBackoff(baseMs: number, jitter = 0) {
   }
 
   return {
-    opened(isCurrent: () => boolean) {
+    opened(isCurrent: () => boolean, onStable?: () => void) {
       cancelReconnect();
       cancelStableOpen();
       // An accept followed by an immediate close must not reset the delay.
       const timer = window.setTimeout(() => {
         if (stableTimer !== timer) return;
         stableTimer = null;
-        if (isCurrent()) attempts = 0;
+        if (!isCurrent()) return;
+        attempts = 0;
+        onStable?.();
       }, SOCKET_STABLE_OPEN_MS);
       stableTimer = timer;
     },

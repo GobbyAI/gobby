@@ -69,7 +69,7 @@ export function useChat({ connectionEnabled = true }: UseChatOptions = {}) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const [backoff] = useState(() => createSocketBackoff(2_000));
-  const streamExpiryRef = useRef<number | null>(null);
+  const streamExpiryRef = useRef<number | "expired" | null>(null);
   const lastServerModeTimestampRef = useRef<number>(0);
   const transportErrorSeqRef = useRef(0);
   const transportErrorTimerRef = useRef<number | null>(null);
