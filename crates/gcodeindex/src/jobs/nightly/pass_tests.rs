@@ -12,6 +12,7 @@ use super::*;
 #[derive(Default)]
 struct Store {
     projects: Vec<IndexedProject>,
+    unregistered: Option<String>,
     receipts: Mutex<Vec<NightlyReconcileReceipt>>,
 }
 
@@ -20,8 +21,8 @@ impl NightlyStore for Store {
         Ok(self.projects.clone())
     }
 
-    fn registry_state(&self, _: &str) -> Result<(bool, bool), StoreError> {
-        Ok((true, false))
+    fn registry_state(&self, id: &str) -> Result<(bool, bool), StoreError> {
+        Ok((self.unregistered.as_deref() != Some(id), false))
     }
 
     fn record_receipt(&self, receipt: &NightlyReconcileReceipt) -> Result<(), StoreError> {
@@ -44,6 +45,9 @@ impl MaintenanceLaunch for Launch {
             .lock()
             .expect("events")
             .push(format!("open:{project_id}"));
+        if project_id == "no-grant" {
+            return Err("fixture refused grant".to_owned());
+        }
         let mut env = ProviderEnvironment::from([(
             OsString::from("NIGHTLY_TEST_PROJECT"),
             OsString::from(project_id),
@@ -113,19 +117,22 @@ async fn nightly_pass_skips_ineligible_projects_and_only_reconciles_successful_r
     let fixture = tempfile::tempdir().expect("temporary fixture");
     let overlay = fixture.path().join("overlay");
     fs::create_dir(&overlay).expect("overlay checkout");
+    let overlay_id = code_index_id_for_root(&overlay);
     let store = Arc::new(Store {
         projects: vec![
-            project(fixture.path(), "good"),
             project(fixture.path(), "bad"),
+            project(fixture.path(), "no-grant"),
+            project(fixture.path(), "good"),
             IndexedProject {
                 id: "missing".to_owned(),
                 root: None,
             },
             IndexedProject {
-                id: code_index_id_for_root(&overlay),
+                id: overlay_id.clone(),
                 root: Some(overlay),
             },
         ],
+        unregistered: Some(overlay_id),
         ..Store::default()
     });
     let binary = fake_gcode(
@@ -159,7 +166,7 @@ fi
         outcome,
         JobOutcome::Completed(NightlyReport {
             completed: 1,
-            failed: 1,
+            failed: 2,
             skipped: 2
         })
     );
@@ -171,21 +178,46 @@ fi
     assert_eq!(receipts[0].digest.as_deref(), Some("first"));
     assert_eq!(
         *events.lock().expect("events"),
-        ["open:good", "release:good", "open:bad", "release:bad"]
+        [
+            "open:bad",
+            "release:bad",
+            "open:no-grant",
+            "open:good",
+            "release:good"
+        ]
     );
 }
 
 #[tokio::test]
 async fn nightly_pass_stays_single_flight_and_reaps_before_revocation() {
+    stopped_pass_reaps_child(false).await;
+}
+
+#[tokio::test]
+async fn nightly_pass_stops_during_reconcile_without_opening_the_next_project() {
+    stopped_pass_reaps_child(true).await;
+}
+
+async fn stopped_pass_reaps_child(during_reconcile: bool) {
     let fixture = tempfile::tempdir().expect("temporary fixture");
     let pid = fixture.path().join("pid");
     let store = Arc::new(Store {
-        projects: vec![project(fixture.path(), "first")],
+        projects: vec![
+            project(fixture.path(), "first"),
+            project(fixture.path(), "next"),
+        ],
         ..Store::default()
     });
+    let repair_success = if during_reconcile {
+        "if [ \"$1\" = repair ]; then printf '%s\\n' '{}'; exit 0; fi\n"
+    } else {
+        ""
+    };
     let binary = fake_gcode(
         fixture.path(),
-        "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$NIGHTLY_TEST_PID\"\nexec /bin/sleep 30\n",
+        &format!(
+            "#!/bin/sh\n{repair_success}printf '%s\\n' \"$$\" > \"$NIGHTLY_TEST_PID\"\nexec /bin/sleep 30\n"
+        ),
     );
     let events = Arc::new(Mutex::new(Vec::new()));
     let job = NightlyJob {
@@ -226,7 +258,13 @@ async fn nightly_pass_stays_single_flight_and_reaps_before_revocation() {
         *events.lock().expect("events"),
         ["open:first", "release:first"]
     );
-    assert!(store.receipts.lock().expect("receipts").is_empty());
+    let receipts = store.receipts.lock().expect("receipts");
+    if during_reconcile {
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].outcome, "failed");
+    } else {
+        assert!(receipts.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -293,4 +331,135 @@ fi
         *events.lock().expect("events"),
         ["open:retry", "release:retry"]
     );
+}
+
+#[tokio::test]
+async fn nightly_pass_records_failed_reconcile_without_failing_the_repair() {
+    let fixture = tempfile::tempdir().expect("temporary fixture");
+    let item = project(fixture.path(), "repair-only");
+    let attempts = item.root.as_ref().expect("root").join("attempts");
+    let store = Arc::new(Store {
+        projects: vec![item],
+        ..Store::default()
+    });
+    let binary = fake_gcode(
+        fixture.path(),
+        r#"#!/bin/sh
+if [ "$1" = repair ]; then printf '%s\n' '{}'; exit 0; fi
+printf '%s\n' attempted >> "$4/attempts"
+exit 7
+"#,
+    );
+    let job = NightlyJob {
+        binary,
+        launch: Arc::new(Launch {
+            events: Arc::default(),
+            pid: None,
+        }),
+        store: store.clone(),
+        slot: JobSlot::default(),
+    };
+    let (_sender, stop) = watch::channel(false);
+
+    let outcome = job
+        .run("failed-reconcile", settings(fixture.path(), false), stop)
+        .await;
+
+    assert_eq!(
+        outcome,
+        JobOutcome::Completed(NightlyReport {
+            completed: 1,
+            failed: 0,
+            skipped: 0
+        })
+    );
+    let receipts = store.receipts.lock().expect("receipts");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome, "failed");
+    assert_eq!(receipts[0].retries, 2);
+    assert_eq!(
+        fs::read_to_string(attempts)
+            .expect("reconcile attempts")
+            .lines()
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn nightly_pass_admits_two_parallel_projects_at_a_time() {
+    let fixture = tempfile::tempdir().expect("temporary fixture");
+    let store = Arc::new(Store {
+        projects: ["one", "two", "three"]
+            .map(|id| project(fixture.path(), id))
+            .into(),
+        ..Store::default()
+    });
+    let binary = fake_gcode(
+        fixture.path(),
+        r#"#!/bin/sh
+if [ "$1" = repair ]; then
+    base="${3%/*}"
+    printf '%s\n' "start:$NIGHTLY_TEST_PROJECT" >> "$base/order"
+    while [ ! -f "$base/release" ]; do /bin/sleep 0.01; done
+    printf '%s\n' "end:$NIGHTLY_TEST_PROJECT" >> "$base/order"
+    printf '%s\n' '{}'
+else
+    printf '%s\n' '{"success":true,"inventory_digest":"dry","points_scanned":2,"pg_symbols":1}'
+fi
+"#,
+    );
+    let job = NightlyJob {
+        binary,
+        launch: Arc::new(Launch {
+            events: Arc::default(),
+            pid: None,
+        }),
+        store,
+        slot: JobSlot::default(),
+    };
+    let (sender, stop) = watch::channel(false);
+    let mut config = settings(fixture.path(), false);
+    config.concurrency = 2;
+    let order = fixture.path().join("order");
+    let pass = job.run("parallel", config, stop);
+    tokio::pin!(pass);
+
+    let started = tokio::select! {
+        result = &mut pass => panic!("pass finished before parallel dispatch: {result:?}"),
+        started = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = fs::read_to_string(&order).unwrap_or_default();
+                if rows.lines().count() >= 2 {
+                    // Keep both admitted children blocked while an over-admitted third could start.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    break fs::read_to_string(&order).expect("dispatch while children are blocked");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }) => started,
+    };
+    fs::write(fixture.path().join("release"), "").expect("release fixture children");
+    if started.is_err() {
+        sender.send(true).expect("stop watched by pass");
+    }
+    let outcome = pass.await;
+
+    assert_eq!(started.expect("two projects overlap").lines().count(), 2);
+    assert_eq!(
+        outcome,
+        JobOutcome::Completed(NightlyReport {
+            completed: 3,
+            failed: 0,
+            skipped: 0
+        })
+    );
+    let rows = fs::read_to_string(order).expect("recorded dispatch order");
+    assert!(
+        rows.lines()
+            .nth(2)
+            .is_some_and(|row| row.starts_with("end:")),
+        "a third project started before either active repair finished: {rows}"
+    );
+    assert_eq!(rows.lines().count(), 6);
 }
