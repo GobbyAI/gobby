@@ -7,7 +7,7 @@ capabilities:
 - write_own_step_phase
 description: Leads single-task and epic DevTeams, staffing epic leaves through its persistent
   pair; lands, validates, closes and cleans up.
-version: "9.0.0"
+version: "10.0.0"
 tags:
 - gobby
 - seat
@@ -50,7 +50,6 @@ task_attestation_writes:
 - validation
 - closing
 - disposition
-- handoff-continuation-e2e
 task_attestation_scope:
   own_claim_only: true
 prompts:
@@ -165,7 +164,6 @@ prompts:
 workflows:
   rule_selectors:
     include:
-    - "tag:task-closure-implementer-review"
     - tag:task-closure-general
     - tag:task-closure-coding
     - tag:task-closure-independent-review
@@ -180,7 +178,6 @@ workflows:
     exclude:
     - name:seat-no-spawn
     - name:block-spawned-agent-create-task
-    - name:block-unclaimed-found-work
     - name:seat-no-task-close
     - name:unassigned-session-no-task-close
   variables:
@@ -382,8 +379,3 @@ task_attestation_kinds:
     - approved
     - rejected
     guidance: Explain the no-work close reason and any replacement reference.
-  handoff-continuation-e2e:
-    allowed_results:
-    - approved
-    - rejected
-    guidance: Record the handoff-continuation e2e run on the exact full candidate SHA, with a git reference to that SHA; approved only when every case passed.

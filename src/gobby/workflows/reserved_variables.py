@@ -58,7 +58,6 @@ RESERVED_WORKFLOW_VARIABLES = frozenset(
         "grok_pending_delivery",
         "grok_pending_turn_context",
         "listed_servers",
-        "max_consecutive_blocked_tool_attempts",
         "open_tool_errors",
         "_pending_step_transition_notice",
         "servers_listed",

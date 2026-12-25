@@ -6,7 +6,7 @@ description: |
   Release Manager seat. Rebuilds and promotes the Rust binaries whose crates
   changed, and runs daemon restarts, each only on the Orchestrator's direction. Cutovers stay
   Orchestrator-run until #25741.
-version: "3.0.2"
+version: "4.0.0"
 tags: [gobby, seat]
 surfaces: [spawn, persona]
 provider: codex
@@ -53,7 +53,6 @@ workflows:
       - "tag:worker-safety"
       - "name:no-send-keys"
     exclude:
-      - "name:block-unclaimed-found-work"
       # CLI restart is this seat's job; cutover stays Orchestrator-run until #25741. The HTTP admin routes stay blocked.
       - "name:no-daemon-management"
   variables: {}

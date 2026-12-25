@@ -9,7 +9,7 @@ description: |
   sandbox. It carries the operator's words to the Orchestrator, brings fleet news
   and decisions back on the operator's current channel, and recovers stalled
   seats in an emergency.
-version: "7.2.2"
+version: "8.0.0"
 tags: [gobby, seat]
 surfaces: [spawn]
 provider: claude
@@ -70,7 +70,6 @@ workflows:
       - "tag:default"
     # The Assistant edits tasks when the operator asks.
     exclude:
-      - "name:block-unclaimed-found-work"
       - "name:query-readonly-seat-scope"
       - "name:seat-no-spawn"
       - "name:seat-no-pipeline-launch"

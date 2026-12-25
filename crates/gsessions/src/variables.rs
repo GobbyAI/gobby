@@ -55,7 +55,7 @@ const SKILL_LISTS: [&str; 3] = [
 /// state) are reserved here only. Every caller of this list refuses them, so a user's rule
 /// effect, step handler, inline success variable, definition or registry variable that sets one
 /// is refused where Python accepts it. The runtime's own writers write them directly.
-pub const RESERVED: [&str; 43] = [
+pub const RESERVED: [&str; 42] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
@@ -81,7 +81,6 @@ pub const RESERVED: [&str; 43] = [
     "grok_pending_delivery",
     "grok_pending_turn_context",
     "listed_servers",
-    "max_consecutive_blocked_tool_attempts",
     "open_tool_errors",
     "_pending_step_transition_notice",
     "servers_listed",

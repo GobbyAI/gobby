@@ -7,7 +7,7 @@ description: |
   Orchestrator seat. Sets priority and owners, rules on contracts, launches the
   Support and DevTeam runbooks, and directs restarts and cutovers through the
   Release Manager.
-version: "9.1.0"
+version: "10.0.0"
 tags: [gobby, seat]
 # Root pane only: spawned agents are always sandboxed, and this seat must not be.
 surfaces: [persona]
@@ -119,7 +119,6 @@ prompts:
 workflows:
   rule_selectors:
     include:
-      - "tag:task-closure-implementer-review"
       - "tag:task-closure-general"
       - "tag:task-closure-coding"
       - "tag:task-security"
@@ -130,7 +129,6 @@ workflows:
     # It also approves seats' lost dirty-path ownership itself (operator ruling), and may run
     # shell writes whose target scope the classifier can't resolve (operator ruling, 2026-11-06).
     exclude:
-      - "name:block-unclaimed-found-work"
       - "name:query-readonly-seat-scope"
       - "name:seat-no-spawn"
       - "name:seat-no-pipeline-launch"
