@@ -216,28 +216,54 @@ describe("useChat connection lifecycle", () => {
     }
   });
 
-  it("clears streaming state after 30 seconds of failed reconnects", async () => {
+  it.each(["failed handshake", "immediate close"])(
+    "clears streaming state after 30 seconds of retries with %s",
+    async (failure) => {
+      vi.useFakeTimers();
+      try {
+        await loadModule();
+        const { result } = renderHook(() => useChat());
+
+        act(() => mockWs.instances[0].simulateOpen());
+        act(() => result.current.sendMessage("Hello"));
+        act(() => mockWs.instances[0].simulateClose());
+
+        for (const delay of [2_000, 4_000, 8_000]) {
+          act(() => vi.advanceTimersByTime(delay));
+          const retry = mockWs.instances[mockWs.instances.length - 1];
+          if (failure === "immediate close") act(() => retry.simulateOpen());
+          act(() => retry.simulateClose());
+        }
+
+        act(() => vi.advanceTimersByTime(15_999));
+        expect(result.current.isStreaming).toBe(true);
+        expect(result.current.isThinking).toBe(true);
+
+        act(() => vi.advanceTimersByTime(1));
+
+        expect(result.current.isStreaming).toBe(false);
+        expect(result.current.isThinking).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("honors an expired outage if a provisional open closes before stabilizing", async () => {
     vi.useFakeTimers();
     try {
       await loadModule();
       const { result } = renderHook(() => useChat());
-
-      act(() => mockWs.instances[0].simulateOpen());
+      const first = mockWs.instances[0];
+      act(() => first.simulateOpen());
       act(() => result.current.sendMessage("Hello"));
-      act(() => mockWs.instances[0].simulateClose());
-
-      for (const delay of [2_000, 4_000, 8_000]) {
-        act(() => vi.advanceTimersByTime(delay));
-        const retry = mockWs.instances[mockWs.instances.length - 1];
-        act(() => retry.simulateClose());
-      }
-
-      act(() => vi.advanceTimersByTime(15_999));
-      expect(result.current.isStreaming).toBe(true);
-      expect(result.current.isThinking).toBe(true);
-
+      act(() => first.simulateClose());
+      act(() => vi.advanceTimersByTime(29_999));
+      const retry = mockWs.instances[1];
+      act(() => retry.simulateOpen());
       act(() => vi.advanceTimersByTime(1));
-
+      expect(result.current.isStreaming).toBe(true);
+      act(() => retry.simulateClose());
       expect(result.current.isStreaming).toBe(false);
       expect(result.current.isThinking).toBe(false);
     } finally {
