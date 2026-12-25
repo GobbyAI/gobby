@@ -6,7 +6,10 @@ import asyncio
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from gobby.storage.hub.postgres import PostgresHubDatabase
 
 
 class ProjectWriteRejected(RuntimeError):
@@ -20,7 +23,12 @@ class ProjectWriteDrainTimeout(TimeoutError):
 class ProjectWriteFence:
     """Coordinate ordinary writers with exclusive project purge barriers."""
 
-    def __init__(self, project_lookup: Callable[[str], Any | None]) -> None:
+    def __init__(
+        self,
+        project_lookup: Callable[[str], Any | None],
+        *,
+        database: PostgresHubDatabase | None = None,
+    ) -> None:
         self._project_lookup = project_lookup
         self._condition = asyncio.Condition()
         self._writers: Counter[str] = Counter()
