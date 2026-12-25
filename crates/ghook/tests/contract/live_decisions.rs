@@ -125,7 +125,9 @@ fn non_utf8_spawn_marker_denies_tool() -> TestResult {
 #[test]
 fn connection_refusal_uses_a_native_deny_or_warns_by_spawn_marker() -> TestResult {
     for (cli, hook) in PROVIDER_TOOL_HOOKS {
-        assert_native_denial(&stalled_tool(cli, hook, None, Some("1"))?, cli)?;
+        for marker in ["1", "invalid"] {
+            assert_native_denial(&stalled_tool(cli, hook, None, Some(marker))?, cli)?;
+        }
         let output = stalled_tool(cli, hook, None, None)?;
         assert_eq!(output.status.code(), Some(0), "{cli}");
         let body: Value = serde_json::from_slice(&output.stdout)?;
