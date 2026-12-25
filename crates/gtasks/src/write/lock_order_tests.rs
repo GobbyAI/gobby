@@ -262,6 +262,15 @@ fn close_races_ancestor_claim(
     assert_sqlstates: impl FnOnce([Option<SqlState>; 2]),
 ) -> Result<()> {
     with_lock_fixture(async |mut client, pool| {
+        // Replay takes a shared lock on this existing row. A claim updates it after
+        // taking the ancestor task row and its session variable key.
+        client
+            .execute(
+                "INSERT INTO session_variables (session_id, variables)
+                 VALUES ($1::text::uuid, '{}'::jsonb)",
+                &[&HOLDER],
+            )
+            .await?;
         let evaluator = GatedEvaluator::new(pause_on);
         let request = close_child_as_holder();
         let claim = Claim {
