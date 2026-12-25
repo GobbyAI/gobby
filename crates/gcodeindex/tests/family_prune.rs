@@ -14,7 +14,7 @@ use gobby_codeindex::jobs::prune::prune_step;
 use gobby_core::family::{
     ConfigEpoch, ContextParts, Extensions, FamilyContext, LeaseState, config_channel,
 };
-use gobby_core::periodic::{NativeContext, NativeStep, NativeStop};
+use gobby_core::periodic::{NativeContext, NativeOutcome, NativeStep, NativeStop};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
@@ -319,6 +319,53 @@ fn native_prune_refuses_a_stopped_or_lost_lease_before_work() {
 #[test]
 fn native_prune_has_one_flight_and_shares_the_operator_lock() {
     let scheduled = ScheduledFixture::new();
+    let result = with_held_project_lock(&scheduled, |step| {
+        runtime().block_on(async {
+            let second = tokio::time::timeout(Duration::from_secs(1), step.run(scheduled.stop()))
+                .await
+                .expect("overlap skips immediately");
+            assert!(second.ok && second.count.is_none());
+            let other = scheduled.step().run(scheduled.stop()).await;
+            assert!(other.ok && other.count.is_none());
+        });
+    });
+    assert_eq!(result.count, Some(1));
+    assert_eq!(content_hashes(&scheduled.fixture, PROJECT), ["retained"]);
+}
+
+#[test]
+fn native_prune_joins_the_blocked_pass_on_shutdown() {
+    let scheduled = ScheduledFixture::new();
+    let result = with_held_project_lock(&scheduled, |_| {
+        scheduled.stop.send_replace(true);
+    });
+    assert!(!result.ok);
+    assert_eq!(
+        content_hashes(&scheduled.fixture, PROJECT),
+        ["old", "retained"]
+    );
+    scheduled.stop.send_replace(false);
+    let retry = runtime().block_on(scheduled.step().run(scheduled.stop()));
+    assert_eq!(retry.count, Some(1));
+}
+
+#[test]
+fn native_prune_checks_lease_after_the_project_lock() {
+    let scheduled = ScheduledFixture::new();
+    let result = with_held_project_lock(&scheduled, |_| {
+        scheduled.lease.send_replace(LeaseState::Lost);
+    });
+    assert!(!result.ok);
+    assert_eq!(
+        content_hashes(&scheduled.fixture, PROJECT),
+        ["old", "retained"]
+    );
+}
+
+fn with_held_project_lock(
+    scheduled: &ScheduledFixture,
+    on_lock: impl FnOnce(&dyn NativeStep),
+) -> NativeOutcome {
     let step = scheduled.step();
     let mut client = connect_readwrite_without_grant(scheduled.fixture.database().url())
         .expect("fixture database");
@@ -357,18 +404,10 @@ fn native_prune_has_one_flight_and_shares_the_operator_lock() {
             );
             std::thread::yield_now();
         }
-        runtime().block_on(async {
-            let second = tokio::time::timeout(Duration::from_secs(1), step.run(scheduled.stop()))
-                .await
-                .expect("overlap skips immediately");
-            assert!(second.ok && second.count.is_none());
-            let other = scheduled.step().run(scheduled.stop()).await;
-            assert!(other.ok && other.count.is_none());
-        });
+        on_lock(step.as_ref());
         lock.rollback().expect("release project lock");
-        assert_eq!(first.join().expect("first scheduled pass").count, Some(1));
-    });
-    assert_eq!(content_hashes(&scheduled.fixture, PROJECT), ["retained"]);
+        first.join().expect("first scheduled pass")
+    })
 }
 
 #[test]
