@@ -25,7 +25,7 @@ from gobby.storage.agents import LocalAgentRunManager
 pytestmark = pytest.mark.unit
 
 #: ``grok --single`` and ``droid exec`` exit when the turn yields.
-HEADLESS_PROVIDERS = ("grok", "droid")
+HEADLESS_PROVIDERS = ("agy", "grok", "droid")
 #: These keep reading their terminal across a yielded turn, so a wake reaches them.
 TERMINAL_PROVIDERS = ("claude", "codex")
 WAITER = "waiter-session"
@@ -155,11 +155,12 @@ async def test_terminal_run_still_registers_a_coordination_wait(provider: str) -
     manager.return_value.register.assert_called_once()
 
 
+@pytest.mark.parametrize("provider", ["agy", "grok"])
 @pytest.mark.asyncio
-async def test_interactive_grok_seat_registers_a_coordination_wait() -> None:
+async def test_interactive_seat_registers_a_coordination_wait(provider: str) -> None:
     registry, _ctx = _registry_for_run(
         SimpleNamespace(
-            provider="grok",
+            provider=provider,
             agent_name="fixture-definition-fc0c281e",
             resume_metadata_json={"execution_mode": "interactive", "provider_cli_mode": "terminal"},
         )
