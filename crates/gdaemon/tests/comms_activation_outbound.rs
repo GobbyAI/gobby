@@ -735,12 +735,14 @@ async fn a_lease_lost_during_the_wait_sends_nothing() -> Result<()> {
             let before = rig.peer.count();
             let destination = json!({"platform_destination": "A8-LEASE-CHAT"});
             let logs = Logs::capture();
-            let start = async { rig.start(kind, &name, None, destination) };
-            let send = if captured {
-                rig.pool.capture_fence().scope(start).await
+            let mut send = None;
+            let start = async { send = Some(rig.start(kind, &name, None, destination)) };
+            if captured {
+                rig.pool.capture_fence().scope(start).await;
             } else {
-                start.await
-            };
+                start.await;
+            }
+            let send = send.context("the send started")?;
             if let Err(error) = rig.until(&channel, "pending", Some(&send)).await {
                 wrong.push(format!("{case}: {error}"));
                 continue;
