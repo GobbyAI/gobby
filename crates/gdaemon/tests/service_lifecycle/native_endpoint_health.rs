@@ -291,10 +291,10 @@ fn native_ai_owns_endpoint_health_from_start_through_stop() {
         "the held probe ended with its owner"
     );
     let after = (first.reads(), second.reads());
-    thread::sleep(Duration::from_secs(2));
-    assert_eq!(
-        (first.reads(), second.reads()),
-        after,
+    assert!(
+        !wait_until(Duration::from_secs(2), || {
+            (first.reads(), second.reads()) != after
+        }),
         "nothing probes after the daemon exits"
     );
 }
