@@ -461,6 +461,7 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
     let progress = match row["id"].as_str() {
         Some("failing-session-manager") => Some(("tool_started", "tool start")),
         Some("failing-agent-run-manager") => Some(("tool_call", "tool call")),
+        Some("failing-code-index-trigger") => Some(("file_modified", "file modification")),
         _ => None,
     };
     let compact = row["id"] == "failing-memory-manager";
