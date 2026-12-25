@@ -95,7 +95,11 @@ fn takes_answers(terminal: &Terminal, owner: AttentionSubject) -> bool {
 }
 
 fn unavailable(error: &RepositoryError) -> ResponseTargetError {
-    tracing::warn!(target: TARGET, %error, "attention terminal read failed");
+    let error_class = match error {
+        RepositoryError::Database(error) => error.log_class(),
+        RepositoryError::Encoding(_) => "encoding",
+    };
+    tracing::warn!(target: TARGET, error_class, "attention terminal read failed");
     ResponseTargetError::Unavailable
 }
 

@@ -1246,3 +1246,24 @@ async fn no_log_or_error_quotes_the_pane_or_the_answer() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_failed_terminal_read_logs_a_class_without_the_error_text() -> Result<()> {
+    use gobby_core::postgres_pool::{PoolError, TransactionError};
+
+    const MARKER: &str = "synthetic-private-error-text";
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("attention.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(StdMutex::new(std::fs::File::create_new(&path)?))
+        .finish();
+    let error = TransactionError::from(PoolError::InvalidApplicationName(MARKER.to_owned()));
+    tracing::subscriber::with_default(subscriber, || super::unavailable(&error.into()));
+
+    let log = std::fs::read_to_string(&path)?;
+    assert!(log.contains("attention terminal read failed"), "{log}");
+    assert!(log.contains("error_class=\"pool\""), "{log}");
+    assert!(!log.contains(MARKER), "{log}");
+    Ok(())
+}

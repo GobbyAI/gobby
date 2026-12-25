@@ -120,7 +120,7 @@ impl StartupRepair {
                         .indexes
                         .iter()
                         .filter(|i| i.state != "healthy")
-                        .map(|i| format!("{}: {}", i.name, i.error.as_deref().unwrap_or(&i.state)))
+                        .map(|i| format!("{}: {}", i.name, i.state))
                         .collect();
                     tracing::error!(target: TARGET, detail = %failures.join("; "), "Code-index BM25 recovery failed. Run `gobby postgres repair-code-index`, then restart Gobby.");
                     false

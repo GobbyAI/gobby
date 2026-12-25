@@ -317,3 +317,54 @@ fn hub_repair_uses_admitted_fence_identity_and_timeout() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// A loopback server that refuses every startup with PostgreSQL detail and hint text.
+fn refusing_server(marker: &str) -> anyhow::Result<std::net::SocketAddr> {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let address = listener.local_addr()?;
+    let fields = format!("SFATAL\0C53300\0M{marker}\0D{marker}\0H{marker}\0\0");
+    let mut reply = vec![b'E'];
+    reply.extend(u32::try_from(fields.len() + 4)?.to_be_bytes());
+    reply.extend(fields.as_bytes());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(&reply);
+        }
+    });
+    Ok(address)
+}
+
+#[tokio::test]
+async fn a_failed_repair_logs_index_states_without_database_text() -> anyhow::Result<()> {
+    const MARKER: &str = "synthetic-private-database-text";
+    let address = refusing_server(MARKER)?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bm25.log");
+    let _capture = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Mutex::new(std::fs::File::create_new(&path)?))
+            .finish(),
+    );
+    let context = FamilyContext::unconfigured();
+
+    Arc::new(StartupRepair::default())
+        .launch(
+            &context,
+            format!("postgresql://fixture@{address}/fixture?sslmode=disable"),
+            Duration::from_secs(1),
+            WriteFence::new(DEPLOYMENT, 1),
+        )
+        .await?;
+
+    let log = std::fs::read_to_string(&path)?;
+    assert!(log.contains("Code-index BM25 recovery failed"), "{log}");
+    assert!(log.contains("code_symbols_search_bm25: error"), "{log}");
+    assert!(!log.contains(MARKER), "{log}");
+    assert!(context.degraded().contains(SERVICE));
+    Ok(())
+}
