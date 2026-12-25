@@ -231,6 +231,44 @@ fn project_read_defers_scan_only_repair_in_large_warm_overlay() {
     });
 }
 
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn project_read_starts_a_large_unserved_primary_index() {
+    use crate::freshness::{
+        FOREGROUND_STALE_BUDGET, FreshnessScope, ensure_fresh, stale_served_paths,
+    };
+
+    with_incomplete_pin_inventory(false, |conn, ctx| {
+        let primary = ctx.rebased(
+            ctx.project_root.clone(),
+            ctx.project_id.clone(),
+            ProjectIndexScope::Single,
+        );
+        seed_primary_checkout(conn, &primary.project_id, &primary.project_root)
+            .expect("register an unserved primary checkout");
+        for file in 0..FOREGROUND_STALE_BUDGET {
+            write_file(
+                &primary.project_root,
+                &format!("src/primary_{file}.rs"),
+                b"pub fn primary() {}\n",
+            );
+        }
+        let stale = stale_served_paths(conn, &primary, None).expect("scan primary checkout");
+        assert!(stale.len() > FOREGROUND_STALE_BUDGET);
+        let status = ensure_fresh(&primary, FreshnessScope::ProjectRead).expect("check primary");
+        assert!(
+            !visibility::visible_tree(conn, &primary)
+                .expect("read primary tree")
+                .is_empty(),
+            "an unserved primary checkout starts its first build: {status:?}"
+        );
+    });
+}
+
 fn overlay_read_watermark(conn: &mut postgres::Client, ctx: &Context) -> Option<String> {
     conn.query_opt(
         "SELECT last_indexed_at::text FROM code_indexed_project_states
