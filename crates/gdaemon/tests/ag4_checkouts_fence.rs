@@ -28,3 +28,20 @@ pub(crate) async fn rotate(owner: &Client) -> Result<()> {
     assert_eq!(changed, 1);
     Ok(())
 }
+
+pub(crate) async fn rebind(owner: &Client, pool: &Pool) -> Result<()> {
+    rotate(owner).await?;
+    pool.rebind_fence(WriteFence::new(TOKEN, 2));
+    Ok(())
+}
+
+/// Unblock a held Git command on early return or panic.
+#[cfg(unix)]
+pub(crate) struct Release(pub std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for Release {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, b"");
+    }
+}

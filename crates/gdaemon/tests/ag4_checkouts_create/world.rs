@@ -132,10 +132,15 @@ pub(super) enum Call {
 
 /// A `CreateEffects` that records each call and answers as configured.
 pub(super) struct Recorder {
-    rotate_at_marker: Mutex<Option<tokio_postgres::Client>>,
+    at_marker: Mutex<Option<MarkerChange>>,
     calls: Mutex<Vec<Call>>,
     marker: Effect,
     pin: Effect,
+}
+
+pub(super) enum MarkerChange {
+    Rotate(tokio_postgres::Client),
+    Replace(Arc<Pool>),
 }
 
 impl CreateEffects for Recorder {
@@ -156,12 +161,24 @@ impl CreateEffects for Recorder {
                 base_commit: base_commit.to_owned(),
             });
         let result = self.marker.apply(checkout);
-        let owner = self.rotate_at_marker.lock().unwrap().take();
+        let change = self.at_marker.lock().unwrap().take();
         Box::pin(async move {
-            if let Some(owner) = owner {
-                crate::ag4_checkouts_fence::rotate(&owner)
+            match change {
+                Some(MarkerChange::Rotate(owner)) => crate::ag4_checkouts_fence::rotate(&owner)
                     .await
-                    .expect("rotate after insert");
+                    .expect("rotate after insert"),
+                Some(MarkerChange::Replace(pool)) => {
+                    let conn = pool.get().await.unwrap();
+                    let changed = conn
+                        .execute(
+                            "UPDATE worktrees SET status='abandoned' WHERE branch_name='seat'",
+                            &[],
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(changed, 1);
+                }
+                None => {}
             }
             result
         })
@@ -377,7 +394,7 @@ impl Fixture {
         }
         let recorder = (setup.effects && !setup.native).then(|| {
             Arc::new(Recorder {
-                rotate_at_marker: Mutex::new(None),
+                at_marker: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
                 marker: setup.marker,
                 pin: setup.pin,
@@ -428,14 +445,8 @@ impl Fixture {
         Self::open(Setup::default()).await
     }
 
-    pub fn rotate_at_marker(&self, owner: tokio_postgres::Client) {
-        *self
-            .recorder
-            .as_ref()
-            .unwrap()
-            .rotate_at_marker
-            .lock()
-            .unwrap() = Some(owner);
+    pub fn change_at_marker(&self, change: MarkerChange) {
+        *self.recorder.as_ref().unwrap().at_marker.lock().unwrap() = Some(change);
     }
 
     /// The managed root, `<home>/worktrees`.

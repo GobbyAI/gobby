@@ -789,6 +789,35 @@ async fn stale_lease_refuses_worktree_activity() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_lease_refuses_rebound_clone_sync() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rebind};
+    let fixture = Fixture::open(Base::Advanced).await?;
+    let before = fixture.rows().await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    let capture = fixture.pool.capture_fence();
+    rebind(&owner, &fixture.pool).await?;
+    let reply = capture.clone().scope(sync_clone(&fixture)).await;
+    assert_eq!(fixture.rows().await?, before, "{reply}");
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(capture.refused());
+    assert_eq!(sync_clone(&fixture).await, synced());
+    assert_eq!(fixture.rows().await?.1["clone"]["last_sync_at"], true);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_lease_refuses_revoked_clone_sync() -> Result<()> {
+    let fixture = Fixture::open(Base::Advanced).await?;
+    let before = fixture.rows().await?;
+    let _owner = crate::ag4_checkouts_fence::arm(&fixture._database, &fixture.pool).await?;
+    fixture.pool.revoke_fence();
+    let reply = sync_clone(&fixture).await;
+    assert_eq!(fixture.rows().await?, before, "{reply}");
+    assert_eq!(reply["result"]["isError"], true);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_lease_refuses_clone_reservation() -> Result<()> {
     use crate::ag4_checkouts_fence::{arm, rotate};
     let fixture = Fixture::open(Base::Advanced).await?;
@@ -803,7 +832,7 @@ async fn stale_lease_refuses_clone_reservation() -> Result<()> {
 
 #[cfg(unix)]
 async fn rotate_during_fetch(fail: bool) -> Result<()> {
-    use crate::ag4_checkouts_fence::{arm, rotate};
+    use crate::ag4_checkouts_fence::{Release, arm, rotate};
     let fixture = Arc::new(Fixture::open(Base::Advanced).await?);
     hold_clone_fetch(&fixture)?;
     if fail {
@@ -812,6 +841,7 @@ async fn rotate_during_fetch(fail: bool) -> Result<()> {
         std::fs::write(&script, content.replace("exec git upload-pack", "exit 1 #"))?;
     }
     let owner = arm(&fixture._database, &fixture.pool).await?;
+    let _release = Release(fixture.root.join("release"));
     let first = spawn_sync(&fixture);
     wait_for_fetch(&fixture).await?;
     assert_eq!(clone_status(&fixture).await?, "syncing");
@@ -821,6 +851,23 @@ async fn rotate_during_fetch(fail: bool) -> Result<()> {
     assert_eq!(clone_status(&fixture).await?, "syncing", "{reply}");
     assert_eq!(fixture.rows().await?.1["clone"]["last_sync_at"], false);
     assert_eq!(reply["result"]["isError"], true, "{reply}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_lease_refuses_replaced_syncing_reservation() -> Result<()> {
+    let fixture = Arc::new(Fixture::open(Base::Advanced).await?);
+    hold_clone_fetch(&fixture)?;
+    let _release = crate::ag4_checkouts_fence::Release(fixture.root.join("release"));
+    let first = spawn_sync(&fixture);
+    wait_for_fetch(&fixture).await?;
+    set_clone_status(&fixture, "syncing").await?;
+    release_fetch(&fixture)?;
+    let reply = first.await?;
+    assert_eq!(clone_status(&fixture).await?, "syncing", "{reply}");
+    assert_eq!(fixture.rows().await?.1["clone"]["last_sync_at"], false);
+    assert_eq!(reply["result"]["error_code"], "clone_sync_unsettled");
     Ok(())
 }
 

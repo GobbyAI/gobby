@@ -329,6 +329,34 @@ async fn recorded_http_cleanup_previews_for_admitted_callers() -> Result<()> {
 }
 
 #[tokio::test]
+async fn stale_lease_refuses_rebound_mcp_cleanup() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rebind};
+    let fixture = Fixture::open().await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    let before = fixture.rows().await?;
+    let capture = fixture.pool.capture_fence();
+    rebind(&owner, &fixture.pool).await?;
+    let caller = fixture.caller("api_key")?;
+    let args = json!({"dry_run": false});
+    let cleanup = || {
+        gobby_agents::mcp::call(
+            &fixture.context,
+            fixture.project,
+            &caller,
+            "gobby-worktrees",
+            "cleanup_stale_worktrees",
+            &args,
+        )
+    };
+    let reply = capture.clone().scope(cleanup()).await;
+    assert_eq!(fixture.rows().await?, before, "{reply:?}");
+    assert!(reply.is_err() && capture.refused());
+    assert_eq!(cleanup().await?["success"], true);
+    assert_eq!(fixture.rows().await?[0]["status"], "abandoned");
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_lease_refuses_cleanup_but_allows_preview() -> Result<()> {
     use crate::ag4_checkouts_fence::{arm, rotate};
     let fixture = Fixture::open().await?;
