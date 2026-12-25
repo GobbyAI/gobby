@@ -19,6 +19,7 @@ use super::{LaneEnd, WakeBinding};
 use crate::agent_workspaces::AgentWorkspaceBinding;
 
 const BUDGET: Duration = Duration::from_secs(15);
+const NEXT_AGENT: &str = "fixture-step-lock";
 
 fn owner(session: Uuid, scope: HookMutationScope) -> WakeBinding<'static> {
     WakeBinding {
@@ -83,11 +84,10 @@ async fn step_count(pool: &Pool, session: Uuid) -> Result<i64> {
 }
 
 // Use the native activation transaction with a synthetic definition and no workspace binding.
-async fn activate(pool: &Pool, session: Uuid) -> Result<()> {
-    let name = "fixture-step-lock";
+async fn activate(pool: &Pool, session: Uuid, prior: Option<&str>, name: &str) -> Result<()> {
     let definition = AgentDefinitionPin {
         identity: AgentDefinitionIdentity {
-            id: "synthetic-step-lock".into(),
+            id: format!("synthetic-id:{name}"),
             name: name.into(),
             project_id: None,
             step_workflow_id: None,
@@ -96,9 +96,15 @@ async fn activate(pool: &Pool, session: Uuid) -> Result<()> {
             agents: 1,
             agent_step_workflows: 1,
         },
-        definition_hash: "fixture-step-lock-digest".into(),
+        definition_hash: format!("synthetic-digest:{name}"),
     };
-    let changes = Map::from_iter([("_agent_type".into(), Value::String(name.into()))]);
+    let changes = Map::from_iter([
+        ("_agent_type".into(), Value::String(name.into())),
+        (
+            "_agent_definition_hash".into(),
+            Value::String(definition.definition_hash.clone()),
+        ),
+    ]);
     let outcome = commit_activation(
         pool,
         ActivationCommit::<AgentWorkspaceBinding> {
@@ -107,7 +113,7 @@ async fn activate(pool: &Pool, session: Uuid) -> Result<()> {
             changes: &changes,
             definition_variable_names: &BTreeSet::new(),
             overlays: &Map::new(),
-            expected_agent_type: None,
+            expected_agent_type: prior,
             policy: ActivationPolicy {
                 configured_base: None,
                 relaunch: true,
@@ -177,7 +183,7 @@ async fn activation_first(pool: &Pool, lane: &LaneEnd, owner: WakeBinding<'_>) -
     };
     let activation = async {
         ready_rx.await?;
-        activate(pool, session).await
+        activate(pool, session, None, NEXT_AGENT).await
     };
     let (gate, activation, cleanup) = tokio::time::timeout(BUDGET * 2, async {
         tokio::join!(gate, activation, cleanup)
@@ -221,7 +227,7 @@ async fn cleanup_first(pool: &Pool, lane: &LaneEnd, owner: WakeBinding<'_>) -> R
     };
     let activation = async {
         activation_rx.await?;
-        activate(pool, session).await
+        activate(pool, session, None, NEXT_AGENT).await
     };
     let (gate, cleanup, activation) = tokio::time::timeout(BUDGET * 2, async {
         tokio::join!(gate, cleanup, activation)
@@ -255,8 +261,10 @@ fn session_end_and_activation_finish_when_cleanup_starts_first() -> Result<()> {
 #[test]
 fn activation_and_session_end_each_clear_steps_in_the_same_scope() -> Result<()> {
     with_step_lock_lanes(async |pool, lane, session, scope| {
+        let prior = "fixture-prior-agent";
+        activate(&pool, session, None, prior).await?;
         seed_step(&pool, session).await?;
-        activate(&pool, session).await?;
+        activate(&pool, session, Some(prior), NEXT_AGENT).await?;
         assert_eq!(step_count(&pool, session).await?, 0);
         seed_step(&pool, session).await?;
         lane.delete_step_instances(owner(session, scope)).await?;

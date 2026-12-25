@@ -62,7 +62,7 @@ fn with_lock_fixture(test: impl AsyncFnOnce(Client, Pool) -> Result<()>) -> Resu
             &url,
             PoolSettings {
                 max_size: 2,
-                application_name: "gobby-task-lock-order-test".into(),
+                application_name: "gobby-gdaemon-task-lock-order-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
         )?
