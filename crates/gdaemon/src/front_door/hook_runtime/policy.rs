@@ -293,15 +293,19 @@ pub(super) fn rule_pass_with_commands(
     let driver = driver.with_inline_mcp({
         let pool = Arc::clone(&pool);
         let scope = Arc::clone(&scope);
+        let config = config.clone();
         let results = Arc::default();
         move |delivery| {
-            Some(Box::new(InlineMcpPort::new(
-                Arc::clone(&pool),
-                inline_tools.clone(),
-                Arc::clone(&scope),
-                Arc::clone(&results),
-                &delivery,
-            )))
+            Some(Box::new(
+                InlineMcpPort::new(
+                    Arc::clone(&pool),
+                    inline_tools.clone(),
+                    Arc::clone(&scope),
+                    Arc::clone(&results),
+                    &delivery,
+                )
+                .with_config(&config.borrow().active_values),
+            ))
         }
     });
     let driver = match commands {

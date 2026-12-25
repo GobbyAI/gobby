@@ -7,6 +7,8 @@ use gobby_core::route_family::BoxFut;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::ordering::Webhooks;
 use gobby_sessions::hook_rows::HookRows;
+
+use super::inline_mcp::VERIFIED_INLINE_AGENT;
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::TaskQueries;
 use gobby_workflows::engine::driver::{
@@ -182,28 +184,30 @@ impl RuleDriver for DoorRuleDriver<'_> {
                     None => None,
                 };
                 let caller = session_binding.clone();
-                let evaluated = self
-                    .inner
-                    .evaluate_within(
-                        DriverInput {
-                            event: &mut *event,
-                            supports_model_context,
-                            session_id,
-                            session_binding,
-                            project,
-                            checkout_origin,
-                            tool_classes,
-                            deadline,
-                            // The seat's slot outlives the rule pass: this seat's next hook
-                            // waits for this one's handler too.
-                            admission: &mut Held,
-                            ownership,
-                            session_queries: session_queries
-                                .map(|queries| queries as &mut (dyn HelperQueries + Send)),
-                            task_queries: task_queries
-                                .map(|queries| queries as &mut (dyn TaskQueries + Send)),
-                        },
-                        Some(&self.budget),
+                let evaluated = VERIFIED_INLINE_AGENT
+                    .scope(
+                        self.agent.cloned(),
+                        self.inner.evaluate_within(
+                            DriverInput {
+                                event: &mut *event,
+                                supports_model_context,
+                                session_id,
+                                session_binding,
+                                project,
+                                checkout_origin,
+                                tool_classes,
+                                deadline,
+                                // The seat's slot outlives the rule pass: this seat's next hook
+                                // waits for this one's handler too.
+                                admission: &mut Held,
+                                ownership,
+                                session_queries: session_queries
+                                    .map(|queries| queries as &mut (dyn HelperQueries + Send)),
+                                task_queries: task_queries
+                                    .map(|queries| queries as &mut (dyn TaskQueries + Send)),
+                            },
+                            Some(&self.budget),
+                        ),
                     )
                     .await;
                 // A pass that failed dispatches nothing; one that ran dispatches its own queue.

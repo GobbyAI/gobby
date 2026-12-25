@@ -40,6 +40,8 @@ use crate::front_door::internal_call::VerifiedCredential;
 pub mod config;
 mod decisions;
 pub use decisions::DecisionsFamily;
+mod hook_compat;
+pub(crate) use hook_compat::{DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall};
 pub mod memory;
 pub mod review_learning;
 
@@ -384,16 +386,48 @@ pub(crate) fn bind_daemon_owned(
 ///
 /// A memory write the table serves Native is classified here by `installed`, as the bound
 /// session, on its final arguments and by `deadline`, and its handler gets that classification.
-/// Every other call, a Proxy- or Compare-selected memory write included, dispatches unchanged.
+/// An inline hook pass may also carry the verified owner for the authenticated compatibility leg.
 pub(crate) async fn call_for_hook_session(
     db: &Pool,
     slot: &NativeToolsSlot,
     session: &SessionBinding,
     (server, tool): (&str, &str),
     mut args: Map<String, Value>,
-    (installed, deadline): (&InstalledScope, tokio::time::Instant),
+    (installed, deadline, proxy): (
+        &InstalledScope,
+        tokio::time::Instant,
+        Option<HookProxyCall<'_>>,
+    ),
 ) -> Result<Value, InProcessDispatchError> {
     let tools = slot.get().ok_or(InProcessDispatchError::SeamUnavailable)?;
+    let routed = super::resolve::routed(tools.table(), server, tool);
+    let registered = tools.registry().tool(&routed, tool);
+    if let Some(registered) = registered {
+        let declared = registered
+            .input_schema()
+            .get("properties")
+            .and_then(Value::as_object);
+        args.retain(|name, _| declared.is_some_and(|declared| declared.contains_key(name)));
+    }
+    if let Some(proxy) = proxy
+        && matches!(
+            tools.table().resolved_dispatch(&routed, tool),
+            Dispatch::Proxy
+        )
+    {
+        let backend = tools
+            .proxy()
+            .ok_or(InProcessDispatchError::SeamUnavailable)?;
+        // Without a schema, pass only what the rule wrote. Ambient fields could be invalid
+        // for a tool registered solely by the worker.
+        if registered.is_none()
+            && let Some(rule_arguments) = proxy.rule_arguments
+        {
+            args = rule_arguments.clone();
+        }
+        return hook_compat::call(backend.client(), db, session, (&routed, tool), args, proxy)
+            .await;
+    }
     let authority = EffectAuthority::hook_session(db, session)
         .await
         .ok_or(InProcessDispatchError::SeamUnavailable)?;
@@ -408,15 +442,6 @@ pub(crate) async fn call_for_hook_session(
         Some(project_id.clone()),
     );
     let mut bound = BoundDispatch::mint(&scope, Outbound::NativeOnly);
-    let routed = super::resolve::routed(tools.table(), server, tool);
-    let registered = tools.registry().tool(&routed, tool);
-    if let Some(registered) = registered {
-        let declared = registered
-            .input_schema()
-            .get("properties")
-            .and_then(Value::as_object);
-        args.retain(|name, _| declared.is_some_and(|declared| declared.contains_key(name)));
-    }
     let native_write = requires_memory_write_scope(&routed, tool)
         && matches!(
             tools.table().resolved_dispatch(&routed, tool),

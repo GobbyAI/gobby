@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use axum::{Json, Router, routing::post};
+use axum::{Json, Router, http::HeaderMap, routing::post};
 use gobby_core::admission::AgentClaims;
+use gobby_core::capability_signing_key::ensure_capability_signing_key;
+use gobby_core::capability_token::{AGENT_TOKEN_VERSION, SESSION_TOKEN_KIND, classify_agent_token};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::mcp::{
     ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
@@ -77,13 +79,17 @@ impl ToolFamily for RecordedTools {
     fn server(&self) -> ToolServer {
         let tool = |name: &'static str| {
             let log = Arc::clone(&self.0);
+            let mut schema = json!({"type": "object", "properties": {
+                "note": {"type": "string"},
+                "session_id": {"type": "string"},
+            }});
+            if name == PYTHON_TOOL {
+                schema["properties"]["project_id"] = json!({"type": "string"});
+            }
             ToolDefinition::from_input_schema(
                 name,
                 "Synthetic recorded tool",
-                json!({"type": "object", "properties": {
-                    "note": {"type": "string"},
-                    "session_id": {"type": "string"},
-                }}),
+                schema,
                 move |context: ToolContext, arguments: Value| {
                     if let Ok(mut log) = log.lock() {
                         log.push(Seen {
@@ -410,6 +416,66 @@ fn i1_a_hook_with_no_session_makes_no_inline_call() -> Result<()> {
 #[test]
 fn a_turn_start_inline_call_injects_a_proxied_tool_result() -> Result<()> {
     const INJECTED: &str = "synthetic worker answer";
+    let (call, response, _) = turn_start_proxy_call(
+        PYTHON_TOOL,
+        json!({"note": "kept", "session_id": OTHER, "project_id": NODE_PROJECT, "undeclared": "dropped"}),
+        json!({"message": INJECTED}),
+    )?;
+    let injected = response["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        injected.contains(INJECTED),
+        "inline tool result did not reach the hook response"
+    );
+    assert_eq!(
+        call["arguments"],
+        json!({"note": "kept", "session_id": OTHER, "project_id": NODE_PROJECT})
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unregistered_inline_tool_gets_only_rule_arguments_and_logs_refusal() -> Result<()> {
+    const MARKER: &str = "synthetic-worker-error-detail";
+    let arguments = json!({"note": "explicit"});
+    let (call, response, logged) = turn_start_proxy_call(
+        "fixture-unregistered-tool",
+        arguments.clone(),
+        json!({"success": false, "error": MARKER}),
+    )?;
+    assert_eq!(call["arguments"], arguments);
+    assert!(
+        logged
+            .lines()
+            .any(|line| line.contains("inline tool call failed")
+                && line.contains("Reported")
+                && line.contains("the tool reported a failure"))
+    );
+    assert!(!logged.contains(MARKER));
+    assert!(!serde_json::to_string(&response)?.contains(MARKER));
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct TraceOutput(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for TraceOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("trace log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn turn_start_proxy_call(
+    tool: &'static str,
+    arguments: Value,
+    result: Value,
+) -> Result<(Value, Value, String)> {
     let hub = claude_hub()?;
     seed_rule(
         &hub,
@@ -418,8 +484,8 @@ fn a_turn_start_inline_call_injects_a_proxied_tool_result() -> Result<()> {
         json!({"event": "turn_start", "effects": [{
             "type": "mcp_call",
             "server": MCP_SERVER,
-            "tool": PYTHON_TOOL,
-            "arguments": {"note": "kept", "session_id": OTHER, "undeclared": "dropped"},
+            "tool": tool,
+            "arguments": arguments,
             "inject_result": true,
         }]}),
     )?;
@@ -435,19 +501,60 @@ fn a_turn_start_inline_call_injects_a_proxied_tool_result() -> Result<()> {
         .worker_threads(1)
         .enable_all()
         .build()?;
+    let signing_key = Arc::new(ensure_capability_signing_key(&hub.home)?);
     let (calls, mut received) = tokio::sync::mpsc::unbounded_channel();
     let router = Router::new().route(
         COMPAT_CALL_PATH,
-        post(move |Json(call): Json<Value>| {
+        post(move |headers: HeaderMap, Json(call): Json<Value>| {
             let calls = calls.clone();
+            let signing_key = Arc::clone(&signing_key);
+            let result = result.clone();
             async move {
+                let claims = headers
+                    .get("authorization")
+                    .and_then(|header| header.to_str().ok())
+                    .and_then(|header| header.strip_prefix("Bearer "))
+                    .and_then(|token| {
+                        classify_agent_token(
+                            token,
+                            Some(&signing_key),
+                            chrono::Utc::now().timestamp(),
+                        )
+                        .ok()
+                    });
+                let identity_ok = claims.is_some_and(|claims| {
+                    claims.session_id == SESSION
+                        && claims.project_id == PROJECT
+                        && claims.machine_id == HUB
+                        && claims.kind.as_deref() == Some(SESSION_TOKEN_KIND)
+                        && claims.agent_run_id.is_none()
+                        && claims.managed_execution_id.is_none()
+                        && claims.exp - claims.iat == 30
+                });
+                let mut scope_headers: Vec<_> = headers
+                    .keys()
+                    .map(|name| name.as_str())
+                    .filter(|name| {
+                        name.starts_with("x-gobby-") || matches!(*name, "authorization" | "cookie")
+                    })
+                    .collect();
+                scope_headers.sort_unstable();
+                let headers_ok = scope_headers
+                    == [
+                        "authorization",
+                        "x-gobby-caller-project-id",
+                        "x-gobby-internal-call",
+                        "x-gobby-session-id",
+                    ]
+                    && headers["x-gobby-caller-project-id"] == PROJECT
+                    && headers["x-gobby-session-id"] == SESSION;
                 let arguments = call["arguments"].clone();
-                let _ = calls.send(call);
+                let _ = calls.send((call, identity_ok, headers_ok));
                 Json(
                     json!({"compat": 1, "dispatched": true, "outcome_class": "executed",
-                    "server_name": MCP_SERVER, "tool_name": PYTHON_TOOL, "arguments": arguments,
+                    "server_name": MCP_SERVER, "tool_name": tool, "arguments": arguments,
                     "effective_session_id": SESSION, "project_id": PROJECT,
-                    "result_type": "dict", "result": {"message": INJECTED}}),
+                    "result_type": "dict", "result": result}),
                 )
             }
         }),
@@ -455,7 +562,11 @@ fn a_turn_start_inline_call_injects_a_proxied_tool_result() -> Result<()> {
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address = listener.local_addr()?;
     runtime.spawn(async move { axum::serve(listener, router).await });
-    let auth = AuthState::new(uuid::Uuid::new_v4().to_string(), None, Default::default())?;
+    let auth = AuthState::new(
+        uuid::Uuid::new_v4().to_string(),
+        None,
+        hub.home.join("bootstrap.yaml"),
+    )?;
     let client = CompatClient::new(
         InternalCaller::new(FrontDoorState::new(
             address,
@@ -476,24 +587,35 @@ fn a_turn_start_inline_call_injects_a_proxied_tool_result() -> Result<()> {
         &Arc::default(),
         passes.hook,
     )?);
-    let outcome = run(&port, &delivery)?.map_err(|error| anyhow!("door refused: {error:?}"))?;
-    let injected = outcome.response["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap_or_default();
+    let logs = TraceOutput::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer({
+            let logs = logs.clone();
+            move || logs.clone()
+        })
+        .finish();
+    let outcome = tracing::subscriber::with_default(subscriber, || run(&port, &delivery))?
+        .map_err(|error| anyhow!("door refused: {error:?}"))?;
+    let response = Value::Object(outcome.response);
+    assert!(!serde_json::to_string(&response)?.contains(AGENT_TOKEN_VERSION));
+    let (call, identity_ok, headers_ok) = received.try_recv()?;
+    assert!(identity_ok, "verified hook session claims");
     assert!(
-        injected.contains(INJECTED),
-        "inline tool result did not reach the hook response"
+        headers_ok,
+        "only expected caller selectors and internal proof were sent"
     );
-    let call = received.try_recv()?;
     assert_eq!(call["session_id"], SESSION);
     assert_eq!(call["project_id"], PROJECT);
     assert_eq!(
-        call["arguments"],
-        json!({"note": "kept", "session_id": OTHER})
+        call["decided"],
+        json!({"session_id": SESSION, "project_id": PROJECT})
     );
     assert!(received.try_recv().is_err(), "one proxied call");
     assert!(native_calls.lock().expect("call log").is_empty());
-    Ok(())
+    let logged = String::from_utf8(logs.0.lock().expect("trace log").clone())?;
+    Ok((call, response, logged))
 }
 
 /// I1 g (PASS at RED, as I1 d: a guard for GREEN). The gateway shares the hook door's driver, and a

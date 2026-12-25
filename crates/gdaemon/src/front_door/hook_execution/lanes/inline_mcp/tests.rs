@@ -418,11 +418,60 @@ async fn an_inline_failure_logs_its_variant_and_safe_reason() {
         port.dispatch(&call).await,
         InlineMcpOutcome::Failed(reason.into())
     );
+    port.shared(&call).await;
+    warn_failed(&call, &BoundCallError::Reported(json!({"error": PAYLOAD})));
     let logged = String::from_utf8(output.0.lock().expect("log").clone()).expect("utf-8");
-    assert!(logged.contains("inline tool call failed"), "{logged}");
-    assert!(logged.contains("NoResult"), "{logged}");
-    assert!(logged.contains(reason), "{logged}");
+    assert_eq!(
+        logged
+            .lines()
+            .filter(|line| {
+                line.contains("inline tool call failed")
+                    && line.contains("NoResult")
+                    && line.contains(reason)
+            })
+            .count(),
+        2,
+        "{logged}"
+    );
+    assert!(logged.contains("Reported") && logged.contains("the tool reported a failure"));
     assert!(!logged.contains(PAYLOAD), "{logged}");
+}
+
+#[test]
+fn inline_call_config_rejects_out_of_range_values() {
+    let defaults = InlineLimits::read(&Map::new()).expect("default inline limits");
+    assert_eq!(defaults.wait, Duration::from_secs(10));
+    assert_eq!(defaults.shared, Duration::from_secs(30));
+    assert_eq!(defaults.credential_ttl, 30);
+    for (key, min, max, below, above) in [
+        (
+            "hooks.inline_mcp_wait_seconds",
+            json!(0.1),
+            json!(30),
+            json!(0),
+            json!(30.1),
+        ),
+        (
+            "hooks.inline_mcp_shared_timeout_seconds",
+            json!(0.1),
+            json!(120),
+            json!(0),
+            json!(120.1),
+        ),
+        (
+            "hooks.inline_mcp_credential_ttl_seconds",
+            json!(1),
+            json!(60),
+            json!(0),
+            json!(61),
+        ),
+    ] {
+        let read = |value| InlineLimits::read(&Map::from_iter([(key.to_owned(), value)]));
+        assert!(read(min).is_ok(), "{key} minimum");
+        assert!(read(max).is_ok(), "{key} maximum");
+        assert_eq!(read(below).err(), Some(key));
+        assert_eq!(read(above).err(), Some(key));
+    }
 }
 
 /// RED 5160 row 2 at the port (FAIL at RED: no error). A malformed result is an error that names

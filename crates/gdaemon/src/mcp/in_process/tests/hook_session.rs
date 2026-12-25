@@ -4,7 +4,7 @@ use gobby_workflows::engine::driver::SessionBinding;
 
 use super::*;
 use crate::mcp::dispatch::InstalledScope;
-use crate::mcp::in_process::call_for_hook_session;
+use crate::mcp::in_process::{HOOK_NO_CALLER, HookProxyCall, call_for_hook_session};
 use crate::mcp::registry_hook::NativeToolsSlot;
 
 /// An installed-scope evaluator these calls never ask: none of them is a memory write.
@@ -13,8 +13,18 @@ fn unasked(url: &str) -> InstalledScope {
 }
 
 /// `scope` with an ordinary policy deadline.
-fn by_deadline(scope: &InstalledScope) -> (&InstalledScope, tokio::time::Instant) {
-    (scope, tokio::time::Instant::now() + Duration::from_secs(10))
+fn by_deadline(
+    scope: &InstalledScope,
+) -> (
+    &InstalledScope,
+    tokio::time::Instant,
+    Option<HookProxyCall<'_>>,
+) {
+    (
+        scope,
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        None,
+    )
 }
 
 /// The seeded rows: two sessions of one machine and project, the second owned by a run.
@@ -222,7 +232,8 @@ async fn a_bound_hook_calls_the_python_backend_as_its_session() {
     };
     let rows = rows(&hub).await;
     let db = hub_pool(hub.url());
-    let fixture = Fixture::new().await;
+    let (_home, fixture) = hook_proxy_fixture().await;
+    let scope = unasked(hub.url());
 
     let answer = call_for_hook_session(
         &db,
@@ -230,7 +241,11 @@ async fn a_bound_hook_calls_the_python_backend_as_its_session() {
         &rows.plain,
         (REMOTE, "remote"),
         Map::new(),
-        by_deadline(&unasked(hub.url())),
+        (
+            &scope,
+            by_deadline(&scope).1,
+            Some(HookProxyCall::default()),
+        ),
     )
     .await;
     assert_eq!(answer, Ok(remote_result()));
@@ -247,6 +262,86 @@ async fn a_bound_hook_calls_the_python_backend_as_its_session() {
         rows.plain.project_id.to_string()
     );
     fixture.assert_bypassed("a hook's proxy call");
+}
+
+async fn hook_proxy_fixture() -> (tempfile::TempDir, Fixture) {
+    let home = tempfile::tempdir().expect("isolated credential home");
+    gobby_core::capability_signing_key::ensure_capability_signing_key(home.path())
+        .expect("isolated signing key");
+    let auth = AuthState::new(
+        Uuid::new_v4().to_string(),
+        None,
+        home.path().join("bootstrap.yaml"),
+    )
+    .expect("fixture auth");
+    let (address, inbox) = worker(Some(REMOTE_REPLY)).await;
+    let fixture = Fixture::over_with_auth(address, inbox, Arc::new(auth)).await;
+    (home, fixture)
+}
+
+#[tokio::test]
+async fn a_stale_or_mismatched_hook_has_no_proxy_caller() {
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let rows = rows(&hub).await;
+    let pool = hub_pool(hub.url());
+    let (_home, fixture) = hook_proxy_fixture().await;
+    let scope = unasked(hub.url());
+    let slot = slot(&fixture);
+    hub.client
+        .execute(
+            "UPDATE sessions SET status = 'completed' WHERE id = $1",
+            &[&rows.plain.session_id],
+        )
+        .await
+        .expect("end fixture session");
+    hub.client
+        .execute(
+            "UPDATE agent_runs SET status = 'completed' WHERE id = $1",
+            &[&rows.run],
+        )
+        .await
+        .expect("end fixture run");
+    let cases = [
+        rows.plain,
+        SessionBinding {
+            session_id: Uuid::new_v4(),
+            ..rows.owned.clone()
+        },
+        SessionBinding {
+            project_id: Uuid::new_v4(),
+            ..rows.owned.clone()
+        },
+        SessionBinding {
+            machine_id: rows.other_machine,
+            ..rows.owned.clone()
+        },
+        rows.owned,
+    ];
+    for binding in cases {
+        let answer = call_for_hook_session(
+            &pool,
+            &slot,
+            &binding,
+            (REMOTE, "remote"),
+            Map::new(),
+            (
+                &scope,
+                by_deadline(&scope).1,
+                Some(HookProxyCall::default()),
+            ),
+        )
+        .await;
+        assert!(matches!(
+            answer,
+            Err(InProcessDispatchError::Refused {
+                code: HOOK_NO_CALLER,
+                ..
+            })
+        ));
+    }
+    assert!(received(&fixture.inbox).is_empty());
 }
 
 #[tokio::test]
