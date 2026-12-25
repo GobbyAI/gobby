@@ -1,5 +1,7 @@
 #[path = "driver_hub/base_merge_authority.rs"]
 mod base_merge_authority;
+#[path = "driver_hub/block_metrics.rs"]
+mod block_metrics;
 #[path = "driver_hub/bundled_bindings.rs"]
 mod bundled_bindings;
 #[path = "driver_hub/checkout_roots.rs"]

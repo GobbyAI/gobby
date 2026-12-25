@@ -304,23 +304,44 @@ impl DreamStore {
 
     /// Remove aged terminal rows and their dependent evidence by cascade.
     pub async fn prune_runs(&self, older_than_days: i32) -> Result<u64, DreamStoreError> {
+        self.prune_run_history(older_than_days, None).await
+    }
+
+    /// Prune terminal history using the admitted native attempt's clock and write fence.
+    pub async fn prune_runs_at(
+        &self,
+        older_than_days: i32,
+        anchor: SystemTime,
+    ) -> Result<u64, DreamStoreError> {
+        self.prune_run_history(older_than_days, Some(anchor)).await
+    }
+
+    async fn prune_run_history(
+        &self,
+        older_than_days: i32,
+        anchor: Option<SystemTime>,
+    ) -> Result<u64, DreamStoreError> {
         if older_than_days <= 0 {
             return Err(DreamStoreError::InvalidRetention);
         }
         let days = f64::from(older_than_days);
-        self.pool
-            .transaction(None, async |tx| {
-                Ok(tx
-                    .execute(
-                        "DELETE FROM memory_dream_runs WHERE status IN (
-                             'completed', 'failed', 'interrupted', 'partial',
-                             'reverted', 'revert_failed', 'revert_forfeited'
-                         ) AND created_at < now() - ($1::double precision * interval '1 day')",
-                        &[&days],
-                    )
-                    .await?)
-            })
-            .await
+        let prune = async |tx: &Transaction<'_>| {
+            Ok(tx
+                .execute(
+                    "DELETE FROM memory_dream_runs WHERE status IN (
+                         'completed', 'failed', 'interrupted', 'partial',
+                         'reverted', 'revert_failed', 'revert_forfeited'
+                     ) AND created_at < COALESCE($2::timestamptz, now())
+                         - ($1::double precision * interval '1 day')",
+                    &[&days, &anchor],
+                )
+                .await?)
+        };
+        if anchor.is_some() {
+            self.pool.fenced_transaction(None, prune).await
+        } else {
+            self.pool.transaction(None, prune).await
+        }
     }
 
     async fn active_run(&self) -> Result<Option<DreamRun>, DreamStoreError> {

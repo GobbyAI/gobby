@@ -25,10 +25,11 @@ pub mod graph_views;
     not(test),
     expect(
         dead_code,
-        reason = "Dormant until the community label job is activated"
+        reason = "Decision state is used when community label policy is wired"
     )
 )]
 pub(crate) mod job_labels;
+pub use job_labels::{LabelReport, label_project};
 pub mod job_maintenance;
 pub mod job_prune;
 pub mod job_reconcile;

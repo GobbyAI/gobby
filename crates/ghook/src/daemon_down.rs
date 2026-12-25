@@ -40,7 +40,7 @@ const HOLD_CALLS: [(&str, &str); 5] = [
     ("gobby-agents", "wait_for_coordination"),
 ];
 
-const CALL_TOOL_NAMES: [&str; 3] = ["call_tool", "mcp__gobby__call_tool", "mcp_gobby_call_tool"];
+const CALL_TOOL_NAMES: [&str; 2] = ["mcp__gobby__call_tool", "mcp_gobby_call_tool"];
 
 /// Like [`action`], but lets a spawned seat's own re-check through: the prompt a
 /// scheduled wakeup delivers, `ScheduleWakeup` itself, and the hold calls. Any
@@ -58,7 +58,7 @@ pub(crate) fn action_for(
     Some(paused)
 }
 
-fn admitted_during_outage(hook_type: &str, input: &serde_json::Value) -> bool {
+pub(crate) fn admitted_during_outage(hook_type: &str, input: &serde_json::Value) -> bool {
     let hook: String = hook_type
         .chars()
         .filter(|c| *c != '-' && *c != '_')
