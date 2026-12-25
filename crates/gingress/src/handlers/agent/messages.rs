@@ -46,6 +46,14 @@ pub struct PendingMessageReservations {
 }
 
 impl PendingMessageReservations {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn poison_for_test(&self) {
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = self.state.lock().expect("reservation book starts healthy");
+            panic!("poison reservation book for test");
+        });
+    }
+
     pub fn reserve(
         &self,
         session_id: &str,

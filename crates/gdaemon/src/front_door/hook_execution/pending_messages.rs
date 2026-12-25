@@ -29,6 +29,9 @@ use crate::hook_handlers::agent::is_help_prompt;
 
 const PART: &str = "pending_messages";
 
+#[cfg(test)]
+mod tests;
+
 struct Limits {
     aggregate: usize,
     inline: usize,
