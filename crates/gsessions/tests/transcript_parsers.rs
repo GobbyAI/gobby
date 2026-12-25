@@ -491,15 +491,15 @@ fn assert_diagnostics(capture: &Diagnostics, provider: &str, expected: &[(Level,
 
 #[test]
 fn a_claude_api_request_record_leaves_no_trace() {
-    assert_claude_record_leaves_no_trace("api-request");
+    assert_eq!(claude_record_diagnostics("api-request"), []);
 }
 
 #[test]
 fn a_claude_call_started_record_leaves_no_trace() {
-    assert_claude_record_leaves_no_trace("call-started");
+    assert_eq!(claude_record_diagnostics("call-started"), []);
 }
 
-fn assert_claude_record_leaves_no_trace(kind: &str) {
+fn claude_record_diagnostics(kind: &str) -> Vec<Diagnostic> {
     let input = json_lines(&[
         json!({"type": kind, "note": "made-up content"}),
         json!({"type": "user", "message": {"role": "user", "content": "made-up prompt"}}),
@@ -516,7 +516,7 @@ fn assert_claude_record_leaves_no_trace(kind: &str) {
         })
         .collect();
     assert_eq!(contents, [Some("made-up prompt")]);
-    assert_eq!(*capture.0.lock().unwrap(), []);
+    std::mem::take(&mut *capture.0.lock().unwrap())
 }
 
 #[test]
