@@ -389,6 +389,130 @@ fn scheduled_prune_preserves_selectors_and_cleanup_ledger_on_stale_lease() {
 }
 
 #[test]
+fn scheduled_prune_stops_after_vector_count_and_retries() {
+    check_vector_interruption(false);
+}
+
+#[test]
+fn scheduled_prune_rejects_lease_rotation_after_vector_count_and_retries() {
+    check_vector_interruption(true);
+}
+
+fn check_vector_interruption(revoke: bool) {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::projection::sync::tests::serial_db::respond;
+    use crate::vector::code_symbols::tests::{accept_with_timeout, read_http_request};
+
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    seed_checkout(&mut conn, root.path());
+    seed_lease(&mut conn);
+    let orphan = Uuid::new_v4();
+    let machine = db::id_param(MACHINE).expect("hub machine");
+    conn.execute(
+        "WITH orphan AS (INSERT INTO code_indexed_projects (id) VALUES ($1) RETURNING id)
+         INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+         SELECT $2, id, $3 FROM orphan",
+        &[
+            &orphan,
+            &machine,
+            &root.path().join("missing").to_str().expect("missing root"),
+        ],
+    )
+    .expect("unregistered project with a missing checkout");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback vector service");
+    listener.set_nonblocking(true).expect("bounded accepts");
+    let mut hub = hub();
+    hub.qdrant = Some(QdrantConfig {
+        url: Some(format!(
+            "http://{}",
+            listener.local_addr().expect("service address")
+        )),
+        api_key: None,
+    });
+    let counted = AtomicBool::new(false);
+    let deleted = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let service = scope.spawn(|| {
+            let mut lease = connect_readwrite_without_grant(run.url()).expect("lease writer");
+            let mut requests = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+                let Ok(mut stream) = accept_with_timeout(&listener, Duration::from_millis(100)) else {
+                    continue;
+                };
+                let request = read_http_request(&mut stream);
+                assert!(request.contains(&orphan.to_string()));
+                if request.contains("/points/count ") {
+                    requests.push("count");
+                    if !counted.swap(true, Ordering::AcqRel) && revoke {
+                        lease.execute(
+                            "UPDATE deployment_runtime SET fencing_epoch = 3 WHERE deployment_token = $1",
+                            &[&DEPLOYMENT],
+                        ).expect("rotate the epoch while the count is in flight");
+                    }
+                    respond(&mut stream, json!({"result": {"count": 1}}));
+                } else {
+                    assert!(request.contains("/points/delete?wait=true "));
+                    requests.push("delete");
+                    deleted.store(true, Ordering::Release);
+                    respond(&mut stream, json!({"status": "ok"}));
+                }
+            }
+            requests
+        });
+        let first = prune_scheduled(run.url(), &hub, 2, &WriteFence::new(DEPLOYMENT, 2), || {
+            !revoke && counted.load(Ordering::Acquire)
+        });
+        let premature_delete = deleted.load(Ordering::Acquire);
+        let retained: bool = conn
+            .query_one(
+                "SELECT EXISTS (SELECT FROM code_indexed_project_states WHERE project_id = $1)",
+                &[&orphan],
+            )
+            .expect("read interrupted selector")
+            .get(0);
+        let epoch = if revoke { 3 } else { 2 };
+        let retry = prune_scheduled(
+            run.url(),
+            &hub,
+            2,
+            &WriteFence::new(DEPLOYMENT, epoch),
+            || false,
+        );
+        done.store(true, Ordering::Release);
+        let requests = service.join().expect("vector service");
+        assert!(!premature_delete, "interrupted pass sent a vector delete");
+        assert!(retained);
+        if revoke {
+            assert!(matches!(
+                first
+                    .expect_err("stale pass")
+                    .downcast_ref::<sync::GuardedError>(),
+                Some(sync::GuardedError::Stale(_))
+            ));
+        } else {
+            assert!(first.expect("stopped pass").is_none());
+        }
+        assert_eq!(requests, ["count", "count", "delete"]);
+        let outcome = retry.expect("retry").expect("retry ran");
+        assert!(outcome.completed.contains(&orphan.to_string()));
+        let remaining: bool = conn
+            .query_one(
+                "SELECT EXISTS (SELECT FROM code_indexed_project_states WHERE project_id = $1)",
+                &[&orphan],
+            )
+            .expect("read completed selector")
+            .get(0);
+        assert!(!remaining);
+    });
+}
+
+#[test]
 fn scheduled_graph_reset_checks_the_lease_inside_the_write() {
     let run = run_database();
     let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
