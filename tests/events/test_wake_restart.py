@@ -11,9 +11,8 @@ from uuid import uuid4
 
 import pytest
 
-from gobby.agents.idle_detector import ComposerRead
 from gobby.events.live_wake import TerminalActivity
-from gobby.events.wake import WakeDispatcher
+from gobby.events.wake import CONTINUE_WAKE_MESSAGE, WakeDispatcher
 from gobby.events.wake_batch import notice_dispatch
 from gobby.events.wake_recovery import WakeReplayCoordinator
 from gobby.runner_init import orchestration
@@ -32,7 +31,8 @@ from gobby.terminals.composer_lock import bind_composer_coordinator
 from gobby.terminals.host_client import HostClient, decode_control_line, encode_control_line
 from gobby.terminals.leases import TerminalLeaseRegistry
 from gobby.terminals.native_runtime import NativeTerminalRuntime
-from gobby.terminals.write_coordinator import WriteCoordinator
+from gobby.terminals.runtime import Delivered
+from gobby.terminals.write_coordinator import WriteCoordinator, WriteRequest
 from tests.terminals.fakes import runtime_registry
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
@@ -122,8 +122,8 @@ class Restart:
             external_id=name, source="codex", project_id=self.project, machine_id=None
         ).id
 
-    async def probe(self, session: object, terminal: object | None) -> TerminalActivity:
-        return TerminalActivity(ComposerRead("empty", ""))
+    async def probe(self, session: object, terminal: Any) -> TerminalActivity:
+        return TerminalActivity(self.ledger.read_for_delivery(terminal.id))
 
     def start(
         self,
@@ -132,6 +132,11 @@ class Restart:
         ledger: ComposerLedger | None = None,
     ) -> None:
         self.terminals = TerminalManager(self.db)
+        if ledger is None:
+            ledger = ComposerLedger()
+            for terminal in self.seats.values():
+                ledger.record_spawn(terminal, "epoch")
+        self.ledger = ledger
         runtime = NativeTerminalRuntime(client, composer_ledger=ledger)
         self.coordinator = WriteCoordinator(
             self.terminals,
@@ -352,10 +357,6 @@ async def test_lost_text_ack_withholds_the_next_wake_even_on_a_fresh_connection(
     for terminal in restart.seats.values():
         ledger.record_spawn(terminal, "epoch")
 
-    async def probe(session: object, terminal: Any) -> TerminalActivity:
-        return TerminalActivity(ledger.read_for_delivery(terminal.id))
-
-    monkeypatch.setattr(restart, "probe", probe)
     seat = next(iter(restart.seats))
     lost = Peer(disconnect=True)
     async with lost.connect() as client:
@@ -404,6 +405,7 @@ async def test_refused_before_dispatch_does_not_mark_a_composer_gap(
     async with peer.connect() as client:
         restart.start(client, monkeypatch, ledger)
         seat = next(iter(restart.seats))
+        before = ledger.to_state()
         monkeypatch.setattr(client, "write_ack_timeout_seconds", 0.1, raising=False)
         async with client._operation_lock:
             async with asyncio.timeout(2):
@@ -416,9 +418,61 @@ async def test_refused_before_dispatch_does_not_mark_a_composer_gap(
         assert not peer.operations
         assert not client.closed
         assert not restart.latched()
+        assert ledger.to_state() == before
         for terminal in restart.seats.values():
             assert ledger.read_for_delivery(terminal).reason != "gap"
         restart.assert_unlocked()
+        assert (await restart.dispatcher.dispatch_live_wake(seat))["delivered"] is True
+        assert peer.operations == ["paste", "key"]
+
+
+async def test_stranded_text_submits_only_enter_after_admission(
+    restart: Restart, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peer = Peer()
+    async with peer.connect() as client:
+        restart.start(client, monkeypatch)
+        seat = next(iter(restart.seats))
+        restart.ledger.observe_write(
+            restart.seats[seat], origin="daemon", kind="text", payload=CONTINUE_WAKE_MESSAGE
+        )
+        result = await restart.direct(seat, wake=True)
+        assert result.wake_results[0]["delivered"] is True
+        assert peer.operations == ["key"]
+        restart.assert_unlocked()
+
+
+async def test_late_receipt_cannot_clear_newer_operator_text(
+    restart: Restart, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peer = Peer("single")
+    async with peer.connect() as client:
+        restart.start(client, monkeypatch)
+        terminal = next(iter(restart.seats.values()))
+        ledger = restart.ledger
+        ledger.observe_write(terminal, origin="operator", kind="text", payload="a")
+        task = asyncio.create_task(
+            restart.coordinator.write(
+                WriteRequest(
+                    terminal_id=terminal,
+                    action_key="erase",
+                    origin="attention",
+                    kind="input",
+                    payload="\x7f",
+                )
+            )
+        )
+        try:
+            await asyncio.wait_for(peer.received.wait(), 5)
+            ledger.observe_write(terminal, origin="operator", kind="text", payload="b")
+            peer.release.set()
+            assert isinstance(await task, Delivered)
+            assert ledger.read_for_delivery(terminal).state == "draft"
+            assert peer.operations == ["input"]
+            restart.assert_unlocked()
+        finally:
+            peer.release.set()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_cancelled_text_fences_a_concurrent_wake_before_lock_release(
@@ -429,13 +483,19 @@ async def test_cancelled_text_fences_a_concurrent_wake_before_lock_release(
     ledger = ComposerLedger()
     ledger.record_spawn(terminal, "epoch")
 
-    async def probe(session: object, target: Any) -> TerminalActivity:
-        return TerminalActivity(ledger.read_for_delivery(target.id))
-
-    monkeypatch.setattr(restart, "probe", probe)
     peer = Peer("single")
     async with peer.connect() as client:
         restart.start(client, monkeypatch, ledger)
+        writer = client._writer
+        assert isinstance(writer, asyncio.StreamWriter)
+        abort = writer.transport.abort
+        recorded = []
+
+        def observe_abort() -> None:
+            recorded.append((client.closed, client._operation_lock.locked(), len(client._pending)))
+            abort()
+
+        monkeypatch.setattr(writer.transport, "abort", observe_abort)
         first = asyncio.create_task(restart.direct(seat, wake=True))
         second: asyncio.Task[MailboxSendResult] | None = None
         try:
@@ -443,9 +503,12 @@ async def test_cancelled_text_fences_a_concurrent_wake_before_lock_release(
             second = asyncio.create_task(restart.direct(seat, wake=True))
             await asyncio.sleep(0)
             assert not second.done()
-            first.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await first
+            with monkeypatch.context() as patch:
+                patch.setattr(writer, "wait_closed", asyncio.Event().wait)
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(first, 2)
+            assert recorded == [(True, True, 0)]
             result = await asyncio.wait_for(second, 3)
             assert result.success
             assert not any(outcome["delivered"] for outcome in result.wake_results)
