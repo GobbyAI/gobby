@@ -216,6 +216,36 @@ fn rejected_reasons_match_python() {
 }
 
 #[test]
+fn comment_words_reach_the_safety_check_like_python() {
+    let checkout = Checkout::new();
+    let proposals = json!({
+        "commands": {
+            "build": {"command": "cargo build # --fix", "confidence": 0.9},
+            "lint": {"command": "cd crates # lint && cargo clippy", "confidence": 0.9},
+            "unit_tests": {"command": "cargo test 'unclosed", "confidence": 0.9},
+            "doc_tests": {"command": "cd 'crates && cargo test --doc", "confidence": 0.9},
+            "format": {"command": "cargo fmt --check # note", "confidence": 0.9},
+        },
+    });
+    let refresh = checkout.prepare(Synthesis::Auto {
+        response: Some(&proposals),
+        confidence_threshold: CONFIDENCE_THRESHOLD,
+    });
+
+    assert_eq!(
+        refresh.rejected(),
+        [
+            json!({"name": "build", "command": "cargo build # --fix", "reason": "mutating validation command"}),
+            json!({"name": "lint", "command": "cd crates # lint && cargo clippy", "reason": "mutating validation command"}),
+            json!({"name": "unit_tests", "command": "cargo test 'unclosed", "reason": "mutating validation command"}),
+            json!({"name": "doc_tests", "command": "cd 'crates && cargo test --doc", "reason": "mutating validation command"}),
+            json!({"name": "format", "command": "cargo fmt --check # note", "reason": "command lacks deterministic evidence"}),
+        ]
+        .as_slice()
+    );
+}
+
+#[test]
 fn synthesis_request_matches_python() {
     let checkout = Checkout::new();
     let refresh = checkout.prepare(Synthesis::Off);
