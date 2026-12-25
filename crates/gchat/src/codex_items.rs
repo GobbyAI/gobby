@@ -25,8 +25,8 @@ pub fn codex_command_input(_payload: &Map<String, Value>) -> Map<String, Value> 
 }
 
 /// `parse_mcp_arguments` (:427).
-pub fn parse_mcp_arguments(_raw: &Value) -> Map<String, Value> {
-    Map::new()
+pub fn parse_mcp_arguments(_raw: &Value) -> Option<Map<String, Value>> {
+    Some(Map::new())
 }
 
 /// `build_tool_event_data` (:270). `normalize_display` is the caller's display normalizer.

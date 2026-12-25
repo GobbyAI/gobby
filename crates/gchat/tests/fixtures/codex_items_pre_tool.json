@@ -1,0 +1,275 @@
+[
+  {
+    "name": "mcp_arguments_invalid_text",
+    "input": {
+      "item": {
+        "type": "mcpToolCall",
+        "server": "fixture",
+        "tool": "list_rows",
+        "arguments": "nope"
+      }
+    },
+    "output": [
+      "mcp__fixture__list_rows",
+      "nope"
+    ]
+  },
+  {
+    "name": "mcp_arguments_json_array",
+    "input": {
+      "item": {
+        "type": "mcpToolCall",
+        "server": "fixture",
+        "tool": "list_rows",
+        "arguments": "[1]"
+      }
+    },
+    "output": [
+      "mcp__fixture__list_rows",
+      "[1]"
+    ]
+  },
+  {
+    "name": "mcp_arguments_scalar",
+    "input": {
+      "item": {
+        "type": "mcpToolCall",
+        "server": "fixture",
+        "tool": "list_rows",
+        "arguments": 5
+      }
+    },
+    "output": [
+      "mcp__fixture__list_rows",
+      5
+    ]
+  },
+  {
+    "name": "mcp_arguments_object",
+    "input": {
+      "item": {
+        "type": "mcpToolCall",
+        "server": "fixture",
+        "tool": "list_rows",
+        "arguments": {
+          "limit": 2
+        }
+      }
+    },
+    "output": [
+      "mcp__fixture__list_rows",
+      {
+        "limit": 2
+      }
+    ]
+  },
+  {
+    "name": "mcp_arguments_json_object",
+    "input": {
+      "item": {
+        "type": "mcpToolCall",
+        "server": "fixture",
+        "tool": "list_rows",
+        "arguments": "{\"limit\":2}"
+      }
+    },
+    "output": [
+      "mcp__fixture__list_rows",
+      {
+        "limit": 2
+      }
+    ]
+  },
+  {
+    "name": "direct_exec_json_object",
+    "input": {
+      "item": {
+        "type": "dynamicToolCall",
+        "tool": "exec_command",
+        "arguments": "{\"cmd\":\"ls\",\"workdir\":\"/fixture\"}"
+      }
+    },
+    "output": [
+      "Bash",
+      {
+        "command": "ls",
+        "workdir": "/fixture"
+      }
+    ]
+  },
+  {
+    "name": "direct_exec_object",
+    "input": {
+      "item": {
+        "type": "dynamicToolCall",
+        "tool": "exec_command",
+        "arguments": {
+          "cmd": "ls",
+          "workdir": "/fixture"
+        }
+      }
+    },
+    "output": [
+      "Bash",
+      {
+        "command": "ls",
+        "workdir": "/fixture"
+      }
+    ]
+  },
+  {
+    "name": "direct_exec_invalid_json",
+    "input": {
+      "item": {
+        "type": "dynamicToolCall",
+        "tool": "exec_command",
+        "arguments": "nope"
+      }
+    },
+    "output": [
+      "Bash",
+      "nope"
+    ]
+  },
+  {
+    "name": "direct_exec_json_list",
+    "input": {
+      "item": {
+        "type": "dynamicToolCall",
+        "tool": "exec_command",
+        "arguments": "[1]"
+      }
+    },
+    "output": [
+      "Bash",
+      "[1]"
+    ]
+  },
+  {
+    "name": "direct_exec_non_string_cmd",
+    "input": {
+      "item": {
+        "type": "dynamicToolCall",
+        "tool": "exec_command",
+        "arguments": {
+          "cmd": 5
+        }
+      }
+    },
+    "output": [
+      "Bash",
+      {
+        "cmd": 5,
+        "command": 5
+      }
+    ]
+  },
+  {
+    "name": "direct_exec_non_string_workdir",
+    "input": {
+      "item": {
+        "type": "dynamicToolCall",
+        "tool": "exec_command",
+        "arguments": {
+          "cmd": "ls",
+          "workdir": 5
+        }
+      }
+    },
+    "output": [
+      "Bash",
+      {
+        "command": "ls"
+      }
+    ]
+  },
+  {
+    "name": "functions_exec_literal_workdir",
+    "input": {
+      "item": {
+        "type": "dynamicToolCall",
+        "tool": "functions.exec",
+        "arguments": "print(await tools.exec_command({cmd: \"ls\", workdir: \"/fixture\"}));"
+      }
+    },
+    "output": [
+      "Bash",
+      {
+        "command": "ls",
+        "workdir": "/fixture"
+      }
+    ]
+  },
+  {
+    "name": "explicit_tool_name_wins",
+    "input": {
+      "item": {
+        "type": "dynamicToolCall",
+        "tool_name": "Read",
+        "toolName": "Write",
+        "name": "Edit"
+      }
+    },
+    "output": [
+      "Read",
+      {}
+    ]
+  },
+  {
+    "name": "outer_tool_name_wins",
+    "input": {
+      "item": {
+        "type": "dynamicToolCall",
+        "dynamicToolCall": {
+          "name": "WriteFile"
+        },
+        "name": "ReadFile"
+      }
+    },
+    "output": [
+      "Read",
+      {}
+    ]
+  },
+  {
+    "name": "valid_direct_exec_overrides_read_alias",
+    "input": {
+      "item": {
+        "type": "dynamicToolCall",
+        "tool_name": "Read",
+        "tool": "exec_command",
+        "arguments": {
+          "cmd": "ls"
+        }
+      }
+    },
+    "output": [
+      "Bash",
+      {
+        "command": "ls"
+      }
+    ]
+  },
+  {
+    "name": "numeric_command_tool_name",
+    "input": {
+      "item": {
+        "type": "commandExecution",
+        "tool_name": 5,
+        "command": "ls"
+      }
+    },
+    "output": null
+  },
+  {
+    "name": "mcp_missing_server",
+    "input": {
+      "item": {
+        "type": "mcpToolCall",
+        "tool": "list_rows",
+        "arguments": {}
+      }
+    },
+    "output": null
+  }
+]

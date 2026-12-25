@@ -333,21 +333,31 @@
   {
    "name": "json_array_string",
    "input": "[1]",
-   "output": {}
+   "output": null
   },
   {
    "name": "invalid_json",
    "input": "nope",
-   "output": {}
+   "output": null
   },
   {
    "name": "empty_string",
    "input": "",
-   "output": {}
+   "output": null
   },
   {
    "name": "number",
    "input": 5,
+   "output": null
+  },
+  {
+   "name": "json_null_string",
+   "input": "null",
+   "output": null
+  },
+  {
+   "name": "empty_object",
+   "input": {},
    "output": {}
   },
   {
@@ -1360,7 +1370,7 @@
    },
    "output": [
     "x",
-    {}
+    "s"
    ]
   },
   {

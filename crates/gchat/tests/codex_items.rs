@@ -4,6 +4,13 @@
 //! `uv run --no-sync python -I`, with Python's display normalizer replaced by a stub that
 //! sets `_display_normalized`, the same as the synthetic normalizer below. Python's own
 //! `tool_input_error` ran unchanged; `tool_input_error` below reads the same marker.
+//! `fixtures/codex_items_pre_tool.json` uses the real Python display normalizer.
+//! The caller's normalizer renames malformed direct exec items to `Bash`.
+//! `non_dict_tool_input_gives_empty` preserves the sender's raw input, as the real
+//! normalizer does. `json_array_string`, `invalid_json`, `empty_string`, `number`,
+//! and `json_null_string` reject malformed MCP arguments instead of treating them
+//! as valid empty objects. `numeric_command_tool_name` returns None where Python
+//! raises AttributeError, so the consumer can refuse the unidentified tool.
 
 use std::convert::Infallible;
 use std::sync::LazyLock;
@@ -60,6 +67,44 @@ fn tool_map() -> Vec<(&'static str, &'static str)> {
 
 fn display_stub(data: &mut Map<String, Value>) -> Result<(), Infallible> {
     data.insert("_display_normalized".to_owned(), Value::Bool(true));
+    Ok(())
+}
+
+// Model the display normalizer's changes for the captured pre-tool inputs.
+fn display_pre_tool_arguments(data: &mut Map<String, Value>) -> Result<(), Infallible> {
+    let direct_exec = data.get("tool_name").and_then(Value::as_str) == Some("exec_command");
+    if direct_exec {
+        data.insert("tool_name".into(), "Bash".into());
+    }
+    if data.contains_key("tool_input") {
+        return Ok(());
+    }
+    let Some(raw) = data.get("toolArgs") else {
+        return Ok(());
+    };
+    let arguments = match raw {
+        Value::Object(object) => Ok(object.clone()),
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(object)) => Ok(object),
+            Ok(_) => Err("non_object_json"),
+            Err(_) => Err("invalid_json"),
+        },
+        _ => Err("non_object"),
+    };
+    match arguments {
+        Ok(mut object) => {
+            if direct_exec && let Some(command) = object.get("cmd").cloned() {
+                object.entry("command").or_insert(command);
+            }
+            data.insert("tool_input".into(), Value::Object(object));
+        }
+        Err(code) => {
+            data.insert(
+                "tool_input_error".into(),
+                json!({"field": "toolArgs", "code": code}),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -140,12 +185,7 @@ fn parse_mcp_arguments_matches_python() {
     let cases = &ORACLE.parse_mcp_arguments;
     let actual: Vec<_> = cases
         .iter()
-        .map(|case| {
-            (
-                case.name.as_str(),
-                Value::Object(parse_mcp_arguments(&case.input)),
-            )
-        })
+        .map(|case| (case.name.as_str(), json!(parse_mcp_arguments(&case.input))))
         .collect();
     let expected: Vec<_> = cases.iter().map(Case::expected).collect();
     assert_eq!(actual, expected);
@@ -183,22 +223,36 @@ fn build_tool_event_data_without_map_matches_python() {
 #[test]
 fn build_pre_tool_lifecycle_payload_matches_python() {
     let map = tool_map();
-    let cases = &ORACLE.build_pre_tool_lifecycle_payload;
-    let actual: Vec<_> = cases
+    let captured: Vec<Case> =
+        serde_json::from_str(include_str!("fixtures/codex_items_pre_tool.json"))
+            .expect("Python pre-tool oracle");
+    let cases = ORACLE
+        .build_pre_tool_lifecycle_payload
         .iter()
         .map(|case| {
+            (
+                case,
+                display_stub as fn(&mut Map<String, Value>) -> Result<(), Infallible>,
+            )
+        })
+        .chain(
+            captured
+                .iter()
+                .map(|case| (case, display_pre_tool_arguments as _)),
+        );
+    let (actual, expected): (Vec<_>, Vec<_>) = cases
+        .map(|(case, normalize_display)| {
             let payload = build_pre_tool_lifecycle_payload(
                 case.object(),
                 &map,
-                display_stub,
+                normalize_display,
                 tool_input_error,
             )
             .expect("infallible");
             let payload = payload.map_or(Value::Null, |(name, input)| json!([name, input]));
-            (case.name.as_str(), payload)
+            ((case.name.as_str(), payload), case.expected())
         })
-        .collect();
-    let expected: Vec<_> = cases.iter().map(Case::expected).collect();
+        .unzip();
     assert_eq!(actual, expected);
 }
 
