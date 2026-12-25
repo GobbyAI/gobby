@@ -254,8 +254,9 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         if !config.related_evidence_enabled {
             return None;
         }
-        dream_vectors(context, config.evidence_channel_timeout).unwrap_or_else(|error| {
-            log::warn!(target: "gobby.memory", "Memory dream vector store unavailable: {error}");
+        // Store errors can name the database endpoint, so the log keeps only the class.
+        dream_vectors(context, config.evidence_channel_timeout).unwrap_or_else(|_| {
+            log::warn!(target: "gobby.memory", "Memory dream vector store unavailable");
             None
         })
     }
@@ -376,8 +377,8 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         {
             match GraphQueue::reconcile_applied(context).await {
                 Ok(report) => result["reconcile"] = report,
-                Err(error) => {
-                    log::warn!(target: "gobby.memory", "Memory dream revert reconcile failed: {error}");
+                Err(_) => {
+                    log::warn!(target: "gobby.memory", "Memory dream revert reconcile failed");
                     result["reconcile_error"] = json!("Memory reconciliation failed");
                 }
             }
