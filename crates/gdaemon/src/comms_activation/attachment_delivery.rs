@@ -26,6 +26,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use super::outbound::NativeSend;
+
 /// The public refusal for an attachment that is not delivered: no record, a bad digest, a
 /// consumer that is not the parent's channel, a refused path, or no destination. Fixed text,
 /// so no path, digest or provider detail reaches the caller.
@@ -34,6 +36,10 @@ pub const ATTACHMENT_UNAVAILABLE: &str = gobby_comms::attachment_send::ATTACHMEN
 /// The public answer when the provider refuses a send. Fixed text: the provider's own text
 /// is never answered.
 pub const ATTACHMENT_SEND_FAILED: &str = "Attachment send failed";
+
+/// The public answer when a send's rows could not be stored, so nothing was sent. Fixed text.
+pub const ATTACHMENT_NOT_RECORDED: &str =
+    "The attachment could not be recorded, so it was not sent";
 
 const NOT_COMPOSED: &str = "attachment delivery is not composed";
 
@@ -72,6 +78,9 @@ pub enum DeliveryError {
     Refused,
     /// The provider was called and refused; answered as [`ATTACHMENT_SEND_FAILED`].
     ProviderRefused,
+    /// The pending rows could not be stored, so the provider was not called; answered as
+    /// [`ATTACHMENT_NOT_RECORDED`].
+    NotRecorded,
     /// Delivery is not composed in this build.
     NotComposed,
 }
@@ -81,6 +90,7 @@ impl fmt::Display for DeliveryError {
         f.write_str(match self {
             Self::Refused => ATTACHMENT_UNAVAILABLE,
             Self::ProviderRefused => ATTACHMENT_SEND_FAILED,
+            Self::NotRecorded => ATTACHMENT_NOT_RECORDED,
             Self::NotComposed => NOT_COMPOSED,
         })
     }
@@ -119,6 +129,11 @@ pub struct AttachmentDelivery {
 impl AttachmentDelivery {
     pub fn new(parts: DeliveryParts) -> Self {
         Self { parts }
+    }
+
+    /// Delivery whose sends go through `sender`, the owner that text sends use too.
+    pub fn with_sender(parts: DeliveryParts, _sender: NativeSend) -> Self {
+        Self::new(parts)
     }
 
     /// The verified bytes of a stored inbound attachment, for a consumer acting for

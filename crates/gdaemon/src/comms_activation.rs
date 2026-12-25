@@ -4,6 +4,7 @@ pub mod attachment_delivery;
 mod inbound_store;
 pub mod ingress;
 mod operator_io;
+pub mod outbound;
 pub mod providers;
 pub mod telegram;
 
