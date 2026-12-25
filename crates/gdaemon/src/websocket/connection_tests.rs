@@ -735,6 +735,7 @@ mod leg_free {
                         key_id: "fixture-key".into(),
                     },
                     EntryMode::Browser,
+                    None,
                 )
                 .await;
         })

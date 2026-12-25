@@ -34,6 +34,7 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 use super::{BoundDispatch, NativeDispatch, bind_daemon_owned, bind_verified_dispatch};
+use crate::front_door::admission::agent::AuthorityUnavailable;
 use crate::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -1132,8 +1133,11 @@ async fn dispatch_matches_all_five_callers_and_refuses_absence() {
 struct AlwaysLive;
 
 impl CapabilityLiveness for AlwaysLive {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

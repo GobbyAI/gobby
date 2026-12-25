@@ -13,6 +13,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_cron::admission::ManualAdmission;
 use gobby_cron::protection::ProtectedService;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -48,8 +49,11 @@ const JOBS: &str = "/api/cron/jobs";
 struct Liveness(AtomicBool);
 
 impl CapabilityLiveness for Liveness {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { self.0.load(Ordering::SeqCst) })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(self.0.load(Ordering::SeqCst)) })
     }
 }
 

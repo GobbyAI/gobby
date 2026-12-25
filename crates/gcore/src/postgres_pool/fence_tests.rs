@@ -766,6 +766,67 @@ async fn fenced_transaction_commits_when_armed_and_reports_revoked_authority() -
     Ok(())
 }
 
+#[tokio::test]
+async fn external_authority_checks_the_held_transaction_without_a_checkout_or_lock() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?;
+    let mut client = pool.get().await?;
+    let other = pool.get().await?;
+    let tx = client.transaction().await?;
+    assert!(matches!(
+        pool.check_external_authority(&tx).await,
+        Err(TransactionError::Unfenced)
+    ));
+    pool.rebind_fence(scratch.fence(1));
+    let first = pool.capture_fence();
+    first
+        .clone()
+        .scope(pool.check_external_authority(&tx))
+        .await?;
+    assert!(scratch.fence_holders().await?.is_empty());
+    scratch
+        .admin
+        .execute(
+            &format!(
+                "UPDATE {}.deployment_runtime SET fencing_epoch = 2",
+                scratch.schema
+            ),
+            &[],
+        )
+        .await?;
+    pool.rebind_fence(scratch.fence(2));
+    assert!(matches!(
+        first
+            .clone()
+            .scope(pool.check_external_authority(&tx))
+            .await,
+        Err(TransactionError::Stale(_))
+    ));
+    assert!(first.refused());
+    let second = pool.capture_fence();
+    second
+        .clone()
+        .scope(pool.check_external_authority(&tx))
+        .await?;
+    pool.revoke_fence();
+    assert!(matches!(
+        second
+            .clone()
+            .scope(pool.check_external_authority(&tx))
+            .await,
+        Err(TransactionError::Stale(_))
+    ));
+    assert!(second.refused());
+    assert!(scratch.fence_holders().await?.is_empty());
+    tx.rollback().await?;
+    drop(other);
+    drop(client);
+    scratch.close().await
+}
+
 /// A session of `pool` holding the session-level lock on the scratch token.
 async fn held_session(scratch: &Scratch, pool: &Pool) -> Result<DedicatedSession> {
     pool.try_locked_dedicated_session(&scratch.token)
@@ -1073,14 +1134,9 @@ async fn fenced_transaction_until_rechecks_its_deadline_after_a_slow_checkout() 
     let barrier = held_fence(&scratch).await?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    // Both connections come back only after the deadline, so the checkout spends it.
-    let (outcome, ()) = tokio::join!(
-        tokio::time::timeout(BOUNDED, insert_until(&pool, deadline, "late")),
-        async {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            drop(taken);
-        },
-    );
+    // Keep both connections until the checkout itself reports the deadline.
+    let outcome = tokio::time::timeout(BOUNDED, insert_until(&pool, deadline, "late")).await;
+    drop(taken);
     let left_waiting = fence_waits(&scratch.admin, name).await?;
     barrier.batch_execute("COMMIT").await?;
     let written = scratch.written().await?;
@@ -1129,10 +1185,10 @@ async fn fenced_transaction_until_charges_its_lock_target_to_the_same_deadline()
         .await?;
     let barrier = held_fence(&scratch).await?;
 
-    // The fence is released at 600 ms, so a shared deadline leaves the key 400 ms; a fresh
-    // allowance per wait would give it the whole second again.
-    let started = Instant::now();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
+    // Charge 600 ms to the observed fence wait on the client's clock. The target
+    // gets at most 400 ms on the server, rather than a fresh second.
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(1);
     let (outcome, released) = tokio::join!(
         tokio::time::timeout(
             BOUNDED,
@@ -1142,8 +1198,12 @@ async fn fenced_transaction_until_charges_its_lock_target_to_the_same_deadline()
             }),
         ),
         async {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            barrier.batch_execute("COMMIT").await
+            wait_for_lock_wait(&scratch.admin, name).await?;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(600)).await;
+            tokio::time::resume();
+            barrier.batch_execute("COMMIT").await?;
+            Ok::<_, anyhow::Error>(())
         },
     );
     let elapsed = started.elapsed();
@@ -1237,18 +1297,11 @@ async fn transaction_until_ends_its_checkout_wait_at_the_deadline() -> Result<()
 
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    // Both connections come back at 1.5 s, well after the deadline.
-    let ((outcome, elapsed), ()) = tokio::join!(
-        async {
-            let outcome =
-                tokio::time::timeout(BOUNDED, insert_until_dormant(&pool, deadline, "late")).await;
-            (outcome, started.elapsed())
-        },
-        async {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            drop(taken);
-        },
-    );
+    // The checkout must return while both connections are still held.
+    let outcome =
+        tokio::time::timeout(BOUNDED, insert_until_dormant(&pool, deadline, "late")).await;
+    let elapsed = started.elapsed();
+    drop(taken);
     // A dormant pool is not refused as unfenced.
     let later = tokio::time::Instant::now() + Duration::from_secs(5);
     let after = insert_until_dormant(&pool, later, "after").await;
