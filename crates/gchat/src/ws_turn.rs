@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::lifecycle::LifecycleEvent;
 use crate::speech::ChatSpeech;
+use crate::turn_hooks::{TurnHooks, TurnPolicy};
 use crate::ws_config::{ConfigTarget, LiveConfig, PendingChatConfig};
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, LiveConversation, caller_permits};
 use crate::ws_lifecycle::{LifecycleCall, blocked_reason};
@@ -45,6 +46,8 @@ pub struct TurnRequest {
     pub content_blocks: Vec<Value>,
     pub pending: Option<PendingChatConfig>,
     pub live_config: Option<LiveConfig>,
+    /// Hook context the host sends with the prompt. The stored user message does not hold it.
+    pub injected_context: Option<String>,
 }
 
 pub struct TurnSession {
@@ -106,6 +109,12 @@ pub trait TurnHost: Send + Sync {
     fn live_model(&self, _target: &TurnIdentity) -> Option<String> {
         None
     }
+
+    /// The target's tool policy now. The gate asks for every call, because an approval can add
+    /// a rule during a turn.
+    fn tool_policy(&self, _target: &TurnIdentity) -> TurnPolicy {
+        TurnPolicy::default()
+    }
 }
 
 pub struct TurnOutput<'a> {
@@ -116,6 +125,11 @@ pub struct TurnOutput<'a> {
 }
 
 impl TurnOutput<'_> {
+    /// The turn's hooks, which a client callback can own.
+    pub fn hooks(&self) -> TurnHooks {
+        TurnHooks::default()
+    }
+
     pub async fn chunk(&mut self, chunk: TurnChunk) -> Result<(), WsHandlerError> {
         self.text.push_str(&chunk.content);
         let mut frame = self.stream_frame(false, &chunk.content);
@@ -283,6 +297,7 @@ impl ChatRuntime {
             content_blocks: blocks.cloned().unwrap_or_default(),
             pending: self.pending_configuration(&id),
             live_config: self.live_configuration(&id),
+            injected_context: None,
         };
         self.start_authorized_turn(connection, host, id, request)
             .await

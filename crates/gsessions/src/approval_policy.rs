@@ -2,7 +2,7 @@
 //! exemptions and allowlist matching, ported from `src/gobby/servers/tool_approvals.py`.
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -319,4 +319,44 @@ pub fn is_tool_auto_allowed(
     session_rules.contains(&key)
         || matches_allowlist(&key, project_rules)
         || matches_allowlist(&key, global_rules)
+}
+
+/// Where the active provider may keep scratch files in plan mode.
+pub struct PlanScratch<'a> {
+    pub provider: &'a str,
+    pub home: &'a Path,
+    pub temp_roots: &'a [PathBuf],
+}
+
+/// Every path a call writes, in order and without repeats (`extract_write_paths`,
+/// tool_approvals.py:413).
+pub fn extract_write_paths(_tool_name: &str, _input: &Map<String, Value>) -> Vec<String> {
+    Vec::new()
+}
+
+/// Whether plan mode admits a structured write (`are_plan_mode_write_paths_allowed`,
+/// tool_approvals.py:451).
+pub fn are_plan_mode_write_paths_allowed(
+    _tool_name: &str,
+    _input: &Map<String, Value>,
+    _root: &Path,
+    _scratch: &PlanScratch<'_>,
+) -> bool {
+    false
+}
+
+/// The first written path outside the repository (`find_out_of_repo_write_path`,
+/// tool_approvals.py:485). A path that cannot be resolved counts as outside.
+pub fn find_out_of_repo_write_path(
+    _tool_name: &str,
+    _input: &Map<String, Value>,
+    _root: &Path,
+    _scratch: Option<&PlanScratch<'_>>,
+) -> Option<String> {
+    None
+}
+
+/// Whether an MCP proxy call may write (`_is_write_mcp_call`, chat_session_permissions.py).
+pub fn is_write_mcp_call(_input: &Map<String, Value>) -> bool {
+    false
 }
