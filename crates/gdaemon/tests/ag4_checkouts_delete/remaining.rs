@@ -328,8 +328,11 @@ async fn recovery_refuses_unmerged_branch_and_finishes_later_landed_row() -> Res
     Ok(())
 }
 
+#[derive(Default)]
 struct RecoveryEffects {
     removals: std::sync::Mutex<Vec<LocalWorkspaceRemove>>,
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 
 impl MachineEffects for RecoveryEffects {
@@ -366,6 +369,15 @@ impl MachineEffects for RecoveryEffects {
         request: LocalWorkspaceRemove,
     ) -> gobby_core::route_family::BoxFut<'_, LocalRemoveOutcome> {
         Box::pin(async move {
+            if request.surface == gobby_agents::effects::LocalRemovalSurface::Mcp {
+                self.removals
+                    .lock()
+                    .expect("recorded removals")
+                    .push(request);
+                self.started.notify_one();
+                self.resume.notified().await;
+                return LocalRemoveOutcome::Removed;
+            }
             let mut calls = self.removals.lock().expect("recovery fixture effects");
             calls.push(request);
             if calls.len() == 1 {
@@ -383,9 +395,7 @@ impl MachineEffects for RecoveryEffects {
 
 #[tokio::test]
 async fn recovery_keeps_failed_row_and_attempts_the_next_row() -> Result<()> {
-    let effects = Arc::new(RecoveryEffects {
-        removals: std::sync::Mutex::new(Vec::new()),
-    });
+    let effects = Arc::new(RecoveryEffects::default());
     let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
     let (landed_id, landed_path) = add_recovery_row(&fixture).await?;
     let report = gobby_agents::recovery::recover_deleting(&fixture.context).await;
@@ -440,9 +450,7 @@ async fn generated_cleanup_removes_only_checkout_entries() -> Result<()> {
 
 #[tokio::test]
 async fn recovery_is_scheduled_after_readiness_returns() -> Result<()> {
-    let effects = Arc::new(RecoveryEffects {
-        removals: std::sync::Mutex::new(Vec::new()),
-    });
+    let effects = Arc::new(RecoveryEffects::default());
     let fixture = {
         let effects: Arc<dyn MachineEffects> = effects.clone();
         tokio::task::spawn_blocking(move || Fixture::prepare(Kind::Worktree, Some(effects)))
@@ -473,6 +481,105 @@ async fn recovery_is_scheduled_after_readiness_returns() -> Result<()> {
         "the delayed startup recovery must attempt both rows"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_recovery_leaves_a_live_deletion_alone() -> Result<()> {
+    let effects = Arc::new(RecoveryEffects::default());
+    let fixture = {
+        let effects: Arc<dyn MachineEffects> = effects.clone();
+        tokio::task::spawn_blocking(move || Fixture::prepare(Kind::Worktree, Some(effects)))
+            .await??
+    };
+    let (older, older_path) = add_recovery_row(&fixture).await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET status='active' WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    <CheckoutsFamily as RouteFamily<()>>::start(&fixture.family, &fixture.context)
+        .await
+        .map_err(|error| anyhow::anyhow!("checkout family start: {error:?}"))?;
+
+    let arguments = json!({"worktree_id": fixture.id, "force": true});
+    let removal = fixture.mcp_delete(&arguments);
+    tokio::pin!(removal);
+    tokio::select! {
+        started = tokio::time::timeout(Duration::from_secs(10), effects.started.notified()) =>
+            started.context("live deletion did not reach the paused effect")?,
+        _ = &mut removal => anyhow::bail!("live deletion finished before its effect paused"),
+    }
+    let reservation = async || -> Result<Option<String>> {
+        Ok(fixture
+            .pool
+            .get()
+            .await?
+            .query_opt(
+                "SELECT xmin::text FROM worktrees WHERE id=$1 AND status='deleting'",
+                &[&fixture.id],
+            )
+            .await?
+            .map(|row| row.get(0)))
+    };
+    let original = reservation()
+        .await?
+        .context("live deletion must reserve its row")?;
+    assert_eq!(
+        other_worktree_status(&fixture, older).await?.as_deref(),
+        Some("deleting")
+    );
+    // The older row is last in the sweep. Its disappearance proves recovery ran
+    // while the newer request still owned its effect.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while other_worktree_status(&fixture, older).await?.is_some() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("startup recovery did not finish the older deletion")??;
+    let retained = reservation().await?;
+    let source = fixture.source.clone();
+    let checkout = fixture.checkout.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        git(
+            &source,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                checkout.to_str().context("checkout")?,
+            ],
+        )?;
+        git(&source, &["branch", "-D", Kind::Worktree.branch()])?;
+        Ok(())
+    })
+    .await??;
+    effects.resume.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(10), removal).await?;
+    assert_eq!(
+        result["event"]["event_type"], "worktree_deleted",
+        "{result}"
+    );
+    assert_eq!(retained.as_deref(), Some(original.as_str()));
+    fixture.assert_deleted().await?;
+    let calls = effects.removals.lock().expect("recorded removals");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].path, fixture.checkout);
+    assert_eq!(
+        calls[0].surface,
+        gobby_agents::effects::LocalRemovalSurface::Mcp
+    );
+    assert_eq!(calls[1].path, older_path);
+    assert_eq!(
+        calls[1].surface,
+        gobby_agents::effects::LocalRemovalSurface::Recovery
+    );
     Ok(())
 }
 
