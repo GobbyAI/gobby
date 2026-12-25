@@ -27,6 +27,9 @@ use super::{
     binding, run, session_codex_observations,
 };
 
+#[path = "run_session_row/late_hook.rs"]
+mod late_hook;
+
 const RUN: &str = "27277000-0000-4000-8000-0000000000a1";
 /// The run's own session, which its token names.
 const OWN: &str = "27277000-0000-4000-8000-000000000001";
