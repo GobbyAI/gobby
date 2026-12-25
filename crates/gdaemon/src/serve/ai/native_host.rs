@@ -535,7 +535,7 @@ mod tests {
         let installed = root.join("versions/agy-1");
         script(
             &installed,
-            "test -z \"${DATABASE_URL-}\"\nprintf '%s|' \"$PWD\" \"$@\"",
+            "test -z \"${DATABASE_URL-}\"\nprintf '%s|' \"$PWD\" \"${GOBBY_HOOKS_DISABLED-}\" \"$@\"",
         );
         let link = root.join("bin/agy");
         symlink(&installed, &link).unwrap();
@@ -549,10 +549,10 @@ mod tests {
         let [agy, link, decoy] = [&installed, &link, &decoy].map(|path| path.to_str().unwrap());
         let limit = Duration::from_secs(5);
         for (args, stdout) in [
-            (&[agy, "--version"][..], "/|--version|"),
+            (&[agy, "--version"][..], "/|1|--version|"),
             (
                 &[agy, "-p", "/usage", "--output-format", "json"][..],
-                "/|-p|/usage|--output-format|json|",
+                "/|1|-p|/usage|--output-format|json|",
             ),
         ] {
             assert_eq!(
