@@ -1,5 +1,7 @@
 #[path = "support/handoff_python.rs"]
 mod handoff_python;
+#[path = "handoff_interop/receipt_locks.rs"]
+mod receipt_locks;
 mod support;
 
 use anyhow::Result;
