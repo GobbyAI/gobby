@@ -157,6 +157,7 @@ pub(crate) fn validate_transition(current: Option<&str>, status: &str) -> Result
 ///
 /// The variable lock comes before the session row lock, the order Python's variable
 /// writers use. A caller that also holds an `attention_states` row takes it first.
+/// The row lock admits foreign key checks, like the update that follows it.
 pub async fn update_status_in(
     transaction: &Transaction<'_>,
     session_id: Uuid,
@@ -171,7 +172,7 @@ pub async fn update_status_in(
         .map_err(DomainError::internal)?;
     let previous = transaction
         .query_opt(
-            "SELECT status FROM sessions WHERE id = $1 FOR UPDATE",
+            "SELECT status FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
             &[&session_id],
         )
         .await
