@@ -21,6 +21,7 @@ use crate::llm::generate::generation_router;
 use crate::llm::generation::GenerationError;
 use crate::llm::status::{VoiceStatusSource, llm_status};
 use crate::providers::endpoint_composition::ComposedHealth;
+use crate::providers::endpoint_rows::EndpointRows;
 
 const LLM_STATUS: &str = "/api/llm/status";
 static GRANT_ROWS: [GrantRequirement; 6] = [
@@ -84,6 +85,8 @@ pub struct AiFamily {
     /// activation or deactivation retires the previous owner, installs its successor and
     /// stores `native` before the next transition, in lock order, begins.
     health: tokio::sync::Mutex<Health>,
+    /// The running owner's rows, read outside the lifecycle lock.
+    rows: EndpointRows,
     /// The lifecycle transitions begun so far, recorded at entry before the transition lock.
     transitions: Mutex<Transitions>,
 }
@@ -115,6 +118,7 @@ impl AiFamily {
             voice: None,
             native: AtomicBool::new(false),
             health: tokio::sync::Mutex::new(Health::Idle),
+            rows: EndpointRows::default(),
             transitions: Mutex::new(Transitions::default()),
         }
     }
@@ -129,6 +133,11 @@ impl AiFamily {
     pub fn with_voice_source(mut self, voice: Arc<dyn VoiceStatusSource>) -> Self {
         self.voice = Some(voice);
         self
+    }
+
+    /// A read handle on the endpoint health rows, which follows every later lifecycle change.
+    pub fn endpoint_rows(&self) -> EndpointRows {
+        self.rows.clone()
     }
 
     /// Record a lifecycle transition at its entry and return its ticket.
