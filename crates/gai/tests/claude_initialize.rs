@@ -91,6 +91,51 @@ async fn claude_adapter_fails_without_initialize_reply() {
 // (src/gobby/llm/claude_runtime.py:143-165); is_transient_error (:39-53) stops on permanent text.
 const INITIALIZED: &str = "reply-json {\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$request_id\",\"response\":{}}}";
 
+#[tokio::test]
+async fn claude_json_checks_streaming_text_against_the_caller_schema() {
+    let reply = json!({"type": "result", "subtype": "success", "result": "{\"block\":true}"});
+    let fixture = Fixture::new(
+        "claude",
+        &format!("launch *\n{INITIALIZED}\nstdout {reply}\nread-stdin\nexit 0\n"),
+    );
+    let request = TextGenerationRequest {
+        provider: Some("claude".into()),
+        model: Some("claude-sonnet-4-6".into()),
+        prompt: PROMPT.into(),
+        ..Default::default()
+    };
+    let object = fixture
+        .service
+        .generate_json_checked(request.clone(), |object| {
+            object
+                .get("block")
+                .and_then(Value::as_bool)
+                .map(|_| ())
+                .ok_or_else(|| "expected boolean block field".into())
+        })
+        .await
+        .expect("object extracted from Claude result frame");
+    assert_eq!(object.get("block"), Some(&Value::Bool(true)));
+    let record = fixture.record();
+    assert!(
+        record
+            .argv
+            .windows(2)
+            .any(|args| args[0] == "--system-prompt"
+                && args[1] == "Respond with a single valid JSON object. Do not include markdown.")
+    );
+    let rejected = fixture
+        .service
+        .generate_json_checked(request, |_| Err("fixture rejects this object".into()))
+        .await;
+    assert!(
+        rejected
+            .expect_err("local schema refusal")
+            .to_string()
+            .contains("fixture rejects this object")
+    );
+}
+
 fn failing_launch(stderr: &str) -> String {
     format!("{INITIALIZED}\nstderr {stderr}\nexit 1\n")
 }

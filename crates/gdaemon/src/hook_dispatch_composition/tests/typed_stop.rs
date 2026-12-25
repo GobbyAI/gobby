@@ -38,6 +38,7 @@ const INSTRUCTION: &str = "Check the build.";
 struct StopTransport {
     replies: Mutex<VecDeque<&'static str>>,
     requests: Mutex<Vec<HostRequest>>,
+    fake_agy: Option<PathBuf>,
 }
 
 impl AiHost for StopTransport {
@@ -64,8 +65,8 @@ impl AiHost for StopTransport {
         panic!("the fixture uses a configured HTTP endpoint")
     }
 
-    fn which(&self, _: &str) -> Option<PathBuf> {
-        None
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        self.fake_agy.clone().filter(|_| name == "agy")
     }
 
     fn jitter(&self, low: f64, _: f64) -> f64 {
@@ -209,6 +210,7 @@ fn dormant_stop_dispatch_reads_typed_ai_confirmation() -> anyhow::Result<()> {
             r#"{"block":"true"}"#,
         ])),
         requests: Mutex::new(Vec::new()),
+        fake_agy: None,
     });
     let service = generation(&host)?;
     tokio::runtime::Builder::new_current_thread()
@@ -298,4 +300,58 @@ fn dormant_stop_dispatch_reads_typed_ai_confirmation() -> anyhow::Result<()> {
             }
             Ok(())
         })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_confirmation_cleans_up_a_slow_cli_before_returning() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir()?;
+    let executable = dir.path().join("agy");
+    let pid_file = dir.path().join("started.pid");
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"${0%/*}/started.pid\"\nexec /bin/sleep 30\n",
+    )?;
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+    let generation = generation(&Arc::new(StopTransport {
+        replies: Mutex::new(VecDeque::new()),
+        requests: Mutex::new(Vec::new()),
+        fake_agy: Some(executable),
+    }))?;
+    let pool = Arc::new(Pool::build(
+        "postgresql://test@127.0.0.1:1/test",
+        PoolSettings {
+            max_size: 1,
+            application_name: "gobby-typed-stop-cli-test".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )?);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let reads = HookFactReads::new(
+        pool,
+        EpochScope::Local,
+        PROJECT,
+        LOCAL_SESSION,
+        Some(HUB),
+        deadline,
+        || NoNode,
+    )
+    .with_stop_confirmation(generation, "agy".into(), "gemini-3.7-flash".into());
+    assert_eq!(
+        reads.confirm_found_work_shirk(MESSAGE, INSTRUCTION).await,
+        Read::Unavailable
+    );
+    assert!(Instant::now() < deadline + Duration::from_millis(100));
+    let pid: u32 = std::fs::read_to_string(pid_file)?.trim().parse()?;
+    let live = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "pid="])
+        .output()?;
+    assert!(
+        live.stdout.is_empty(),
+        "slow synthetic provider still exists"
+    );
+    Ok(())
 }
