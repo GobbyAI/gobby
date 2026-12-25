@@ -24,6 +24,8 @@ MAX_WRITE_BATCH_PAYLOAD_BYTES = 1024 * 1024
 MAX_WRITE_BATCH_OPERATIONS_PER_TARGET = 128
 MAX_WRITE_BATCH_DELAY_MS = 1_000
 MAX_WRITE_BATCH_TOTAL_DELAY_MS = 5_000
+# gterminal/src/host/native_ops.rs gives a killed process group this long to reap.
+KILL_REAP_TIMEOUT_SECONDS = 2.0
 # Host returns these before recording operation_seq in the per-connection ledger.
 _UNCONSUMED_SEQ_ERRORS = frozenset({"operation_gap", "operation_seq_required", "host_draining"})
 
@@ -430,19 +432,29 @@ class HostClient:
             async with self._write_lock:
                 if self.closed or generation != self._generation:
                     raise HostConnectionLost("control closed")
+                if isinstance(self._writer, asyncio.StreamWriter) and self._writer.is_closing():
+                    self._abort_generation(generation)
+                    raise HostConnectionLost("control closed")
                 if mutation is not None and mutation.on_dispatch is not None:
                     mutation.on_dispatch()
-                self._writer.write(encoded)
+                # After entering write, even a synchronous exception cannot prove zero bytes.
                 if mutation is not None:
                     mutation.generation = generation
+                try:
+                    self._writer.write(encoded)
+                except Exception as exc:
+                    self._abort_generation(generation)
+                    raise HostConnectionLost("control write failed") from exc
+                task = asyncio.current_task()
+                if task is not None and task in self._commit_write_states:
+                    # The host deduplicates spawn_commit by terminal ID and spawn key.
+                    self._commit_write_states[task] = True
+                if mutation is not None:
                     mutation.deadline.reschedule(
                         asyncio.get_running_loop().time()
                         + self.write_ack_timeout_seconds
                         + mutation.delay_seconds
                     )
-                task = asyncio.current_task()
-                if task is not None and task in self._commit_write_states:
-                    self._commit_write_states[task] = True
                 try:
                     async with asyncio.timeout(self.write_ack_timeout_seconds):
                         await self._writer.drain()
@@ -765,7 +777,8 @@ class HostClient:
                 "method": "kill",
                 "host_terminal_id": host_terminal_id,
                 "grace_ms": grace_ms,
-            }
+            },
+            delay_seconds=max(0, grace_ms) / 1000 + KILL_REAP_TIMEOUT_SECONDS,
         )
 
     async def resize(self, host_terminal_id: str, rows: int, cols: int) -> None:
@@ -869,40 +882,50 @@ class HostClient:
         # The operation lock is taken first, in the same order _mutating_roundtrip
         # takes it, so no request can hold a sequence allocated against the old
         # connection while this resets the sequence space for the new one.
-        async with self._operation_lock, self._lifecycle_lock:
-            await self._close_generation("control connection replaced")
-            self.connection_id = None
-            try:
-                reader, writer = await asyncio.open_unix_connection(
-                    path=str(socket_path), limit=MAX_CONTROL_LINE + 1
-                )
-            except (OSError, ConnectionError) as exc:
-                raise HostUnavailableError("gterm host unavailable") from exc
-            self._reader = reader
-            self._writer = writer
-            self.closed = False
-            self.next_seq = 1
-            generation = self._generation
-            self._reader_task = asyncio.create_task(self._reader_loop(generation))
-            if self._control_token is not None:
-                hello_future = await self._begin_request(
-                    {
-                        "method": "hello",
-                        "protocol_version": self._protocol_version,
-                        "control_token": self._control_token,
-                    }
-                )
-                hello = await hello_future
-                self.raise_for_payload(hello)
-                self._bind_connection(hello)
-            ping_future = await self._begin_request({"method": "ping"})
-            ping = self.require_ping(await ping_future)
-            epoch = str(ping["host_epoch"])
-            if expected_epoch is not None and epoch != expected_epoch:
-                await self._close_generation("host epoch changed")
-                raise HostEpochChangedError("host epoch changed")
-            self.host_epoch = epoch
-            return epoch
+        try:
+            async with (
+                asyncio.timeout(self.write_ack_timeout_seconds),
+                self._operation_lock,
+                self._lifecycle_lock,
+            ):
+                self._abort_generation(self._generation)
+                self.connection_id = None
+                try:
+                    reader, writer = await asyncio.open_unix_connection(
+                        path=str(socket_path), limit=MAX_CONTROL_LINE + 1
+                    )
+                except OSError as exc:
+                    raise HostUnavailableError("gterm host unavailable") from exc
+                self._reader = reader
+                self._writer = writer
+                self.closed = False
+                self.next_seq = 1
+                generation = self._generation
+                self._reader_task = asyncio.create_task(self._reader_loop(generation))
+                try:
+                    if self._control_token is not None:
+                        hello_future = await self._begin_request(
+                            {
+                                "method": "hello",
+                                "protocol_version": self._protocol_version,
+                                "control_token": self._control_token,
+                            }
+                        )
+                        hello = await hello_future
+                        self.raise_for_payload(hello)
+                        self._bind_connection(hello)
+                    ping_future = await self._begin_request({"method": "ping"})
+                    ping = self.require_ping(await ping_future)
+                    epoch = str(ping["host_epoch"])
+                    if expected_epoch is not None and epoch != expected_epoch:
+                        raise HostEpochChangedError("host epoch changed")
+                    self.host_epoch = epoch
+                    return epoch
+                except BaseException:
+                    self._abort_generation(generation)
+                    raise
+        except TimeoutError as exc:
+            raise HostUnavailableError("control reconnect timed out") from exc
 
 
 __all__ = [

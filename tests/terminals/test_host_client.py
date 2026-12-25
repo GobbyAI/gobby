@@ -237,7 +237,8 @@ async def test_earlier_host_operation_cannot_hold_a_write_forever(
 
 
 @pytest.mark.asyncio
-async def test_kill_ack_budget_includes_grace_and_reaping() -> None:
+@pytest.mark.parametrize("respond", [True, False], ids=["reaped", "unanswered"])
+async def test_kill_ack_budget_includes_grace_and_reaping(respond: bool) -> None:
     reader = asyncio.StreamReader()
     writer = _Writer()
     client = HostClient(reader, writer, write_ack_timeout_seconds=0.05)
@@ -248,9 +249,36 @@ async def test_kill_ack_budget_includes_grace_and_reaping() -> None:
         assert request["method"] == "kill" and request["grace_ms"] == 100
         done, _ = await asyncio.wait({kill}, timeout=0.2)
         assert not done, "the host still has time to reap after the grace period"
+        if respond:
+            reader.feed_data(host_client.encode_control_line({"id": request["id"], "ok": True}))
+            await kill
+            assert not client.closed and client._generation == generation and client.next_seq == 2
+        else:
+            with pytest.raises(HostUnavailableError):
+                await asyncio.wait_for(kill, 3)
+            assert client.closed and writer.closed and client._generation != generation
+            assert not client._pending and not client._operation_lock.locked()
+    finally:
+        await client.close()
+        await asyncio.gather(kill, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_admission_timeout_keeps_running_kill_active(tmp_path: Path) -> None:
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    client = HostClient(reader, writer, write_ack_timeout_seconds=0.05)
+    generation = client._generation
+    kill = asyncio.create_task(client.kill("one", grace_ms=100))
+    try:
+        request = await writer.next_write()
+        with pytest.raises(HostUnavailableError):
+            await asyncio.wait_for(client.reconnect(tmp_path / "control.sock"), 1)
+        assert not client.closed and client._generation == generation
+        assert not writer.closed and not kill.done()
         reader.feed_data(host_client.encode_control_line({"id": request["id"], "ok": True}))
         await kill
-        assert not client.closed and client._generation == generation and client.next_seq == 2
+        assert client.next_seq == 2
     finally:
         await client.close()
         await asyncio.gather(kill, return_exceptions=True)
