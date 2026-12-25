@@ -1,9 +1,80 @@
 use super::*;
 use crate::front_door::hook_execution::UnboundCheckoutBackend;
+use crate::hook_definition_reads::hook_definition_reads;
+use crate::hook_dispatch_composition::tests::{Release, native_receipt_lifecycle};
 use crate::hook_edit_owners::{HookEditOwner, HookEditScope};
+use crate::hook_fact_reads::HookFactReads;
+use gobby_workflows::{
+    engine::{
+        compiled::HubRuleSource,
+        driver::{DeliveryOwnership, DriverInput, PassProject, RuleDriver, SessionBinding},
+        native_driver::{NativeRuleDriver, OwnedHubDriverStore},
+        tool_class::ToolClassPolicy,
+    },
+    event::{HookDecision, HookResponse},
+};
 
-#[tokio::test]
-async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> anyhow::Result<()> {
+async fn next_edit(fixture: &Fixture, path: &str) -> anyhow::Result<HookResponse> {
+    let root = fixture.root()?;
+    let mut edit = event(
+        fixture,
+        SessionSource::Claude,
+        json!({
+            "tool_name": "Edit", "canonical_tool_kind": "write",
+            "canonical_file_paths": [path], "canonical_edit_file_paths": [path],
+            "tool_input": {"file_path": path}
+        }),
+    )?;
+    edit.event_type = HookEventType::BeforeTool;
+    edit.data
+        .insert("verification_execution_id".into(), json!("next-edit"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let reads = HookFactReads::new(
+        Arc::clone(&fixture.pool),
+        EpochScope::Local,
+        PROJECT,
+        OWNER,
+        Some(MACHINE),
+        deadline,
+        || UnboundCheckoutBackend,
+    );
+    let driver = NativeRuleDriver::new(
+        HubRuleSource::new(Arc::clone(&fixture.pool)),
+        OwnedHubDriverStore::new(Arc::clone(&fixture.pool), MACHINE),
+        hook_definition_reads(Arc::clone(&fixture.pool)),
+        native_receipt_lifecycle(),
+    );
+    let outcome = driver
+        .evaluate(DriverInput {
+            event: &mut edit,
+            supports_model_context: false,
+            session_id: Some(OWNER),
+            session_binding: Some(SessionBinding {
+                session_id: OWNER,
+                machine_id: MACHINE,
+                project_id: PROJECT,
+                source: "claude".into(),
+                external_id: "attribution-owner".into(),
+                agent_matches: false,
+            }),
+            project: PassProject::Project(PROJECT),
+            checkout_origin: EpochScope::Local,
+            tool_classes: &ToolClassPolicy::default(),
+            deadline,
+            admission: &mut Release,
+            ownership: Some(DeliveryOwnership {
+                reads: &reads,
+                project_path: root.to_owned(),
+            }),
+            session_queries: None,
+            task_queries: None,
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("next Edit of {path} failed: {error:?}"))?;
+    Ok(outcome.response)
+}
+
+async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>> {
     let fixture = Fixture::new().await?;
     let main_dir = tempfile::tempdir()?;
     let main = main_dir.path().canonicalize()?;
@@ -50,6 +121,13 @@ async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> an
     let root = fixture.root()?;
     git(&["worktree", "add", "-q", "-b", "topic", root])?;
     let client = fixture.pool.get().await?;
+    let rule = json!({"event": "before_tool", "when": "foreign_dirty_edit_conflict",
+        "effects": [{"type": "block", "reason": "{{ foreign_dirty_edit_conflict }}"}]});
+    client.execute(
+        "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags, project_id)
+         VALUES (gen_random_uuid(), 'fixture-edit-ownership', 100, $1, true, '[\"default\"]'::jsonb, $2)",
+        &[&rule, &PROJECT],
+    ).await?;
     client
         .execute(
             "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
@@ -64,7 +142,10 @@ async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> an
         )
         .await?;
     client
-        .execute("UPDATE sessions SET workspace_path = $2 WHERE id = $1", &[&OWNER, &root])
+        .execute(
+            "UPDATE sessions SET workspace_path = $2 WHERE id = $1",
+            &[&OWNER, &root],
+        )
         .await?;
     drop(client);
     fixture.seed(OWNER, &bound_call(root)).await?;
@@ -103,67 +184,111 @@ async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> an
             "tool_input": {"file_path": "owned.rs"}
         }),
     )?;
-    let mut lost = Vec::new();
-    let mut granted = Vec::new();
+    let mut failures = Vec::new();
+    fixture.write("owned.rs", "mod untouched;\nfn edited(  ){}\n")?;
+    edits.record_file_mutation(scope, &edit, true).await?;
+    assert!(
+        fixture.claimed().await?.contains_key("owned.rs"),
+        "{case} edit"
+    );
+    let command = if case == "formatter" {
+        "cargo fmt -p probe".to_owned()
+    } else {
+        format!("cd {root} && cargo fmt -p probe{suffix}")
+    };
+    let mut shell = event(&fixture, SessionSource::Claude, bash(&command))?;
+    if case != "formatter" {
+        shell.cwd = Some(main.to_str().context("main checkout")?.to_owned());
+        shell.data.insert("cwd".into(), json!(shell.cwd));
+    }
+    shell.event_type = HookEventType::BeforeTool;
+    lanes
+        .tool_attribution(LOCAL)
+        .services
+        .normalize(EpochScope::Local, &mut shell)
+        .await
+        .map_err(|_| anyhow::anyhow!("normalization failed for {case}"))?;
+    receipts.begin(&shell, &OWNER).await?;
+    let begun = fixture.variables(OWNER).await?;
+    let registered = begun["worktree_shell_calls"][CALL]["root"] == root;
+    fixture.write("new.rs", "new during call")?;
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args(["fmt", "-p", "probe"])
+        .output()?;
+    anyhow::ensure!(status.status.success(), "fixture formatter failed");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("owned.rs"))?,
+        "mod untouched;\nfn edited() {}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("untouched.rs"))?,
+        "fn untouched() {}\n"
+    );
+    shell.event_type = HookEventType::AfterTool;
+    receipts
+        .record_worktree_shell_writes(&shell, &OWNER, None)
+        .await?;
+    receipts.adopt_shell_writes(&shell, &OWNER, None).await?;
+    let settled = fixture.variables(OWNER).await?;
+    if !settled["worktree_shell_calls"][CALL].is_null()
+        || !settled["claimed_shell_snapshots"][CALL].is_null()
+    {
+        failures.push(format!("{case} receipt did not settle"));
+    }
+    let claimed = fixture.claimed().await?;
+    let expected = blob("mod untouched;\nfn edited() {}\n");
+    if claimed
+        .get("owned.rs")
+        .is_none_or(|entry| entry.digest.as_ref() != Some(&expected))
+    {
+        failures.push(format!("{case} lost owned.rs (registered={registered})"));
+    }
+    for (path, expected) in [
+        ("owned.rs", HookDecision::Allow),
+        ("untouched.rs", HookDecision::Block),
+        ("new.rs", HookDecision::Block),
+        ("peer.rs", HookDecision::Block),
+        ("unknown.rs", HookDecision::Block),
+    ] {
+        if path != "owned.rs" && claimed.contains_key(path) {
+            failures.push(format!("{case} unexpected claim of {path}"));
+        }
+        let response = next_edit(&fixture, path).await?;
+        if response.decision != expected
+            || (expected == HookDecision::Block
+                && !response
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains(path)))
+        {
+            failures.push(format!(
+                "{case} Edit {path}: {:?} {:?}",
+                response.decision, response.reason
+            ));
+        }
+    }
+    Ok(failures)
+}
+
+#[tokio::test]
+async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> anyhow::Result<()> {
+    let mut failures = Vec::new();
     for (case, suffix) in [
         ("formatter", ""),
         ("cd", ""),
         ("status", " && git status --short"),
-        ("redirect", " && git status --short && cargo clippy > check.log 2>&1"),
-        ("pipe", " && git status --short && cargo clippy > check.log 2>&1; echo ok; grep warning check.log | head"),
+        (
+            "redirect",
+            " && git status --short && cargo clippy > check.log 2>&1",
+        ),
+        (
+            "pipe",
+            " && git status --short && cargo clippy > check.log 2>&1; echo ok; grep warning check.log | head",
+        ),
     ] {
-        fixture.write("owned.rs", "mod untouched;\nfn edited(  ){}\n")?;
-        fixture.write("untouched.rs", "fn untouched(  ){}\n")?;
-        edits.record_file_mutation(scope, &edit, true).await?;
-        assert!(fixture.claimed().await?.contains_key("owned.rs"), "{case} edit");
-        let command = if case == "formatter" {
-            "cargo fmt -p probe".to_owned()
-        } else {
-            format!("cd {root} && cargo fmt -p probe{suffix}")
-        };
-        let mut shell = event(&fixture, SessionSource::Claude, bash(&command))?;
-        if case != "formatter" {
-            shell.cwd = Some(main.to_str().context("main checkout")?.to_owned());
-            shell.data.insert("cwd".into(), json!(shell.cwd));
-        }
-        shell.event_type = HookEventType::BeforeTool;
-        lanes
-            .tool_attribution(LOCAL)
-            .services
-            .normalize(EpochScope::Local, &mut shell)
-            .await
-            .map_err(|_| anyhow::anyhow!("normalization failed for {case}"))?;
-        receipts.begin(&shell, &OWNER).await?;
-        let begun = fixture.variables(OWNER).await?;
-        let registered = begun["worktree_shell_calls"][CALL]["root"] == root;
-        let status = Command::new("cargo")
-            .current_dir(root)
-            .args(["fmt", "-p", "probe"])
-            .output()?;
-        anyhow::ensure!(status.status.success(), "fixture formatter failed");
-        assert_eq!(
-            fs::read_to_string(fixture.root.join("owned.rs"))?,
-            "mod untouched;\nfn edited() {}\n"
-        );
-        assert_eq!(
-            fs::read_to_string(fixture.root.join("untouched.rs"))?,
-            "fn untouched() {}\n"
-        );
-        shell.event_type = HookEventType::AfterTool;
-        receipts.record_worktree_shell_writes(&shell, &OWNER, None).await?;
-        let claimed = fixture.claimed().await?;
-        if !claimed.contains_key("owned.rs") {
-            lost.push((case, registered));
-        }
-        for path in ["peer.rs", "unknown.rs", "untouched.rs"] {
-            if claimed.contains_key(path) {
-                granted.push((case, path));
-            }
-        }
+        failures.extend(formatter_case(case, suffix).await?);
     }
-    assert!(
-        lost.is_empty() && granted.is_empty(),
-        "lost ownership (case, registered): {lost:?}, unexpected grants: {granted:?}"
-    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }

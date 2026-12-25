@@ -567,7 +567,7 @@ impl HookDispatchComposition<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod recorded_corpus;
