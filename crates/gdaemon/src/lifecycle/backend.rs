@@ -389,7 +389,7 @@ impl BackendSupervisor {
 
     /// The installed recovery driver, in Rust mode only. Every supervisor use of the driver goes
     /// through here, so a Python-mode supervisor never reaches it.
-    fn recovery_driver(&self) -> Option<&RecoveryDriver> {
+    pub(crate) fn recovery_driver(&self) -> Option<&RecoveryDriver> {
         self.recovery
             .as_deref()
             .filter(|_| self.mode == RunnerMode::Rust)

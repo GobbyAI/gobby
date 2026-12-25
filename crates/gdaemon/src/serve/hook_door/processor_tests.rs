@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
@@ -8,7 +9,7 @@ use gobby_core::domain_error::DomainError;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::recovery_step::RecoveryProgress;
+use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::family::HooksFamily;
 use gobby_sessions::processor::{
@@ -22,13 +23,13 @@ use super::*;
 use crate::front_door::FrontDoorState;
 use crate::front_door::hook_execution::lanes::{LaneOverrides, Lanes, fixture_handles};
 use crate::lifecycle::backend::{BackendConfig, BackendSupervisor};
-use crate::lifecycle::ownership::OwnerKey;
+use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
+use crate::lifecycle::recovery::{RECOVERY_ORDER, SlotSpec};
 use crate::lifecycle::services::StartEntry;
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::{RunnerMode, WorkerSession};
-use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
 use crate::startup::progress::StartupProgress;
 
 static HOOKS: HooksFamily<FrontDoorState> = HooksFamily::new(|state| state.context.as_ref());
@@ -240,11 +241,34 @@ fn supervisor(
     }];
     let supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust)
         .with_service_list(START)
-        .with_native_families(ctx, &activation)
-        .with_worker_owners(ctx, &activation)?;
+        .with_native_families(ctx, &activation);
     if recovery {
+        // Exercise the production start cut with scripted inbox replies. The native
+        // inbox owner has its own database and registration requirements.
+        let owners = OWNER_TABLE
+            .iter()
+            .find(|row| {
+                row.keys
+                    .contains(&OwnerKey::Start(StartEntry::MessageProcessor))
+            })
+            .map_or(&[][..], std::slice::from_ref);
+        static ORDER: LazyLock<Vec<SlotSpec>> = LazyLock::new(|| {
+            RECOVERY_ORDER
+                .iter()
+                .copied()
+                .filter(|spec| {
+                    matches!(
+                        spec.slot,
+                        RecoverySlot::HookInboxDrain
+                            | RecoverySlot::HookBarrierClassification
+                            | RecoverySlot::RecoveryReady
+                    )
+                })
+                .collect()
+        });
+        let supervisor = supervisor.with_owner_table(owners, &activation, ctx)?;
         Ok(supervisor.with_recovery(Arc::new(RecoveryDriver::new(
-            &[],
+            &ORDER,
             Vec::new(),
             activation.to_vec(),
             ctx.clone(),
@@ -253,7 +277,7 @@ fn supervisor(
             0,
         ))))
     } else {
-        Ok(supervisor)
+        Ok(supervisor.with_worker_owners(ctx, &activation)?)
     }
 }
 
@@ -264,23 +288,52 @@ async fn attach(
     recovery: bool,
 ) -> Result<()> {
     let mut session = WorkerSession::new(generation).expect("nonzero worker generation");
-    let replies = START
+    let progress = StartupProgress::new();
+    let driver = supervisor.recovery_driver();
+    if let Some(driver) = driver {
+        driver.begin_round(&progress);
+        driver.note_spawned();
+    }
+    let mut results: Vec<_> = START
         .iter()
         .filter(|entry| !native || **entry != StartEntry::MessageProcessor)
-        .enumerate()
-        .map(|(index, entry)| {
-            Ok(json!({
-                "protocol_version": 1,
-                "generation": generation,
-                "operation_id": format!("{generation}:{}", index + 1),
-                "result": {"entry": entry.name(), "ran": true, "result": {"bound": true}},
-            })
-            .to_string()
-            .into_bytes())
-        });
+        .map(|entry| json!({"entry": entry.name(), "ran": true, "result": {"bound": true}}))
+        .collect();
+    if recovery {
+        results.extend([
+            json!({
+                "_type": "HookInboxBarrierResult",
+                "replayed": 0,
+                "timed_out": false,
+                "unresolved_run_ids": [],
+                "unresolved_session_ids": [],
+                "residue_hook_count": 0,
+                "live_hook_count": 0,
+                "receipt_count": 0,
+            }),
+            json!({
+                "settled": true,
+                "session_recovery_safe": true,
+                "excluded_session_ids": [],
+                "queued_run_ids": [],
+                "queued_session_ids": [],
+            }),
+            json!(true),
+        ]);
+    }
+    let replies = results.into_iter().enumerate().map(|(index, result)| {
+        Ok(json!({
+            "protocol_version": 1,
+            "generation": generation,
+            "operation_id": format!("{generation}:{}", index + 1),
+            "result": result,
+        })
+        .to_string()
+        .into_bytes())
+    });
     let mut channel = ScriptedChannel::replying(replies);
     let outcome = supervisor
-        .start_services(&mut channel, &mut session, &StartupProgress::new(), &|| {})
+        .start_services(&mut channel, &mut session, &progress, &|| {})
         .await;
     let requests = channel
         .requests
@@ -291,34 +344,29 @@ async fn attach(
         .iter()
         .map(|request| request["body"]["op"].as_str().expect("service operation"))
         .collect();
-    if native {
-        assert_eq!(
-            operations,
-            ["services.start.http_serve", "services.start.startup_ready"]
-        );
-    } else {
-        assert_eq!(
-            operations,
-            [
-                "services.start.message_processor",
-                "services.start.http_serve",
-                "services.start.startup_ready",
-            ]
-        );
+    let mut expected = vec!["services.start.http_serve", "services.start.startup_ready"];
+    if !native {
+        expected.insert(0, "services.start.message_processor");
     }
     if recovery {
-        // This fixture stops at the empty recovery order, after the startup proof.
-        assert!(matches!(
-            outcome,
-            Err(WorkerStartError::Recovery {
-                cause: RecoveryFailure::BarrierIncomplete,
-                ..
-            })
-        ));
+        expected.extend([
+            "recovery.hook_inbox_drain",
+            "recovery.hook_barrier_classification",
+            "recovery.restart_recovery_ready",
+        ]);
+    }
+    assert_eq!(operations, expected);
+    if let Some(driver) = driver {
+        assert!(matches!(outcome, Ok(Some(_))), "{outcome:?}");
+        let report: Value = serde_json::from_slice(&progress.body())?;
+        assert_eq!(report["restart_recovery_pending"], false);
+        assert_eq!(driver.startup_entries(&session).len(), 1);
         assert_eq!(
             session.proved_owner_skip(OwnerKey::Start(StartEntry::MessageProcessor)),
             native
         );
+        driver.note_child_exited(&progress);
+        driver.note_worker_reaped();
     } else {
         assert!(matches!(outcome, Ok(None)));
     }
