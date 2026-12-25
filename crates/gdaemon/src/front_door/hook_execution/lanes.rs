@@ -102,6 +102,8 @@ pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) use session_end::complete_dead_run;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use session_start::LiveWindows;
 pub(super) use session_start::{ClearRollout, ClearScan, StartLane, ThreadHook};
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;

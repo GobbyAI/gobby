@@ -12,10 +12,12 @@ use gobby_core::process_identity::table::{
     self, ProcessFacts, is_alive, process_facts, process_ids,
 };
 use gobby_core::process_identity::{ProcessBirthIdentity, process_birth_identity};
+use gobby_core::route_family::BoxFut;
 use gobby_ingress::sessions::seat_search::{Seat, SeatProcess};
 use tokio::sync::OnceCell;
 
-use crate::codex_thread_seat;
+use crate::codex_thread_seat::{self, host_windows};
+use crate::codex_window_code::HostWindows;
 use crate::front_door::peer_identity::{ProcessTable, SystemTable};
 
 const CODEX: &str = "codex";
@@ -47,7 +49,8 @@ pub struct ClearRollout<'a> {
 pub struct ClearScan(Arc<OnceCell<Option<SeatCapture>>>);
 
 impl ClearScan {
-    /// Whoever asks first takes the capture. `None` means it is void and proves nothing.
+    /// Whoever asks first takes the capture. `None` means it is void and proves nothing. Both
+    /// must pass the hook's own `cwd`: the first one fixes the directory for the other.
     pub(super) async fn capture(&self, cwd: &Path) -> Option<&SeatCapture> {
         let capture = self.0.get_or_init(|| SeatCapture::take(cwd));
         capture.await.as_ref()
@@ -234,6 +237,15 @@ pub(super) async fn live_thread_processes() -> Option<Vec<codex_thread_seat::Cod
     .await
     .ok()
     .flatten()
+}
+
+/// The windows of a shared host, read from the kernel's process table.
+pub struct LiveWindows;
+
+impl HostWindows for LiveWindows {
+    fn windows(&self, host_pid: u32) -> BoxFut<'_, Option<Vec<Seat>>> {
+        Box::pin(async move { host_windows(&live_thread_processes().await?, host_pid) })
+    }
 }
 
 #[cfg(test)]

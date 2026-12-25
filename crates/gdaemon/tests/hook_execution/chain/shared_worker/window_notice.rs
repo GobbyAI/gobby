@@ -26,8 +26,8 @@ use uuid::Uuid;
 
 use super::super::super::lanes::webhooks::Observer;
 use super::super::super::{
-    Built, Delivery, EXTERNAL, HUB, Hub, PROJECT, Parts, Recorder, SESSION, allow, binding,
-    codex_port, run, uuid,
+    Built, Delivery, ENVELOPE, EXTERNAL, HUB, Hub, PROJECT, Parts, Receipts, Recorder, SESSION,
+    allow, binding, codex_port, prepared, run, uuid, with_receipts,
 };
 use super::{CodexDir, FIRST, SECOND, Thread, pane_holder, seed_thread, stored, thread_hook};
 
@@ -129,7 +129,7 @@ fn sql(hub: &Hub, statement: &str) -> Result<()> {
 
 /// P1, P5 and the answer half of K1 (FAIL at RED: no line). The first prompt of a thread that no
 /// window names brings one line. It holds a code and nothing else about the thread or a pane.
-/// Neither the stored answer nor the hook's own event frame holds it.
+/// Neither the stored answer, the prepared receipt nor the hook's own event frame holds it.
 #[test]
 fn the_first_prompt_of_an_unlinked_thread_brings_a_code() -> Result<()> {
     let codex = CodexDir::new()?;
@@ -138,6 +138,7 @@ fn the_first_prompt_of_an_unlinked_thread_brings_a_code() -> Result<()> {
     seed_thread(&hub, &FIRST, host.cli, &other, &json!({}))?;
     let broker = BroadcastBroker::default();
     let built: Built = Arc::default();
+    let receipts = Receipts::new(prepared);
     let parts = Parts {
         codex: Some(codex_port(&built)),
         windows: Some(linker(&hub)?),
@@ -146,10 +147,11 @@ fn the_first_prompt_of_an_unlinked_thread_brings_a_code() -> Result<()> {
             revision: 1,
             active_values: Arc::default(),
         },
-        ..Parts::with(&Recorder::new(allow))
+        ..with_receipts(&Recorder::new(allow), &receipts)
     };
     let door = binding(&hub, parts);
     let prompt = thread_hook(&hub, &FIRST, "UserPromptSubmit", host.cli, &json!({}));
+    let prompt = prompt.envelope(ENVELOPE);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -172,6 +174,9 @@ fn the_first_prompt_of_an_unlinked_thread_brings_a_code() -> Result<()> {
             let frames = observer.received(&broker).await?;
             assert_eq!(frames.len(), 1, "one hook, one frame");
             assert!(!frames[0].to_string().contains(code));
+            let kept = receipts.seen();
+            assert!(!kept.is_empty(), "the prompt prepares a receipt");
+            assert!(!format!("{kept:?}").contains(code), "no receipt holds it");
             Ok(())
         })
 }

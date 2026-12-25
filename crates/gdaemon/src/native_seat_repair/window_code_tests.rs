@@ -174,13 +174,19 @@ impl HostWindows for Windows {
     }
 }
 
-/// Whether OLD's turn is open. No other thread's turn matters.
+/// Whether OLD's turn is open. SESSION is never in one. It is asked about only when OLD proves
+/// itself on a pane that SESSION holds.
 struct OldTurn(Mutex<Option<bool>>);
 
 impl TurnProbe for OldTurn {
     fn turn_open(&self, session: Uuid) -> BoxFut<'_, Option<bool>> {
-        assert_eq!(session, OLD);
-        Box::pin(async { *self.0.lock().expect("turn") })
+        Box::pin(async move {
+            if session == OLD {
+                *self.0.lock().expect("turn")
+            } else {
+                Some(false)
+            }
+        })
     }
 }
 

@@ -62,6 +62,7 @@ mod replay_evidence;
 mod run_session;
 mod session_claim;
 mod steps;
+mod window_notice;
 
 use crate::hook_inbox_drain::ReplayBinding;
 use answer::{LaneHold, broadcast};
@@ -228,6 +229,10 @@ impl HookExecution {
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
         let rows = HookRows::new(&pool, &sink, None, hub)
             .with_ghost_wait(&self.context.config_epoch().active_values);
+        let live = mode == SweepMode::Live && !replayed && scope == EpochScope::Local;
+        if live {
+            self.note_codex_hook(&rows, hub, &envelope).await;
+        }
         let caller = HookCaller {
             scope,
             key_machine: key_machine.as_deref(),
@@ -460,10 +465,7 @@ impl HookExecution {
         let carrier =
             receipt_owner.filter(|_| !skipped_begin && delivery_id.is_some() && store.is_some());
         let recipient = carrier.zip(row.as_ref()).filter(|(session, row)| {
-            !replayed
-                && mode == SweepMode::Live
-                && scope == EpochScope::Local
-                && *session == row.id
+            live && *session == row.id
                 && (verified_agent.as_ref().is_some_and(|agent| {
                     Uuid::parse_str(&agent.machine_id).ok() == Some(row.machine_id)
                         && Uuid::parse_str(&agent.project_id).ok() == Some(row.project_id)
@@ -586,6 +588,11 @@ impl HookExecution {
                 }),
             );
         }
+        let notice = if live {
+            self.window_notice(&pool, &adapter, row.as_ref()).await
+        } else {
+            None
+        };
         let hold = self
             .hold(
                 scope,
@@ -602,7 +609,7 @@ impl HookExecution {
             evaluated: tool_decision && verdict.is_some(),
             credential: None,
             hold,
-            notice: None,
+            notice,
         })
     }
 

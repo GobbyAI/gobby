@@ -127,7 +127,10 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
             ..handles
         });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        crate::unhealthy_ports::install(&mut parts.extensions);
+        {
+            crate::unhealthy_ports::install(&mut parts.extensions);
+            crate::codex_window_code::install::install(&mut parts.extensions);
+        }
     }
     if let Some(door) = &served.door {
         lifecycle_feeds(ctx, parts, door);

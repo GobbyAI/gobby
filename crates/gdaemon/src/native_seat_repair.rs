@@ -29,6 +29,7 @@ mod system_probe;
 mod window_code;
 
 pub use system_probe::SystemProbe;
+pub(crate) use window_code::WindowClaim;
 
 /// How a repair reached its binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,17 +319,19 @@ impl NativeSeatRepair {
         if owner_status(holder.status.as_deref())
             && let Some((pid, recorded_start)) = recorded
         {
-            match self.probe.start_time(pid) {
-                Ok(start) if (start - recorded_start).abs() < 1.0 => {
-                    return Err(Abort::Refused(Refusal::LiveHolder));
-                }
-                Err(ProbeError::Unreadable) => {
-                    return Err(Abort::Refused(Refusal::HolderUnverifiable));
-                }
-                Ok(_) | Err(ProbeError::Gone) => {}
-            }
+            self.process_gone(pid, recorded_start)
+                .map_err(Abort::Refused)?;
         }
         Ok(Some(holder.session_id))
+    }
+
+    /// Refuses while a holder's recorded process runs, or may run.
+    fn process_gone(&self, pid: u32, recorded_start: f64) -> Result<(), Refusal> {
+        match self.probe.start_time(pid) {
+            Ok(start) if (start - recorded_start).abs() < 1.0 => Err(Refusal::LiveHolder),
+            Err(ProbeError::Unreadable) => Err(Refusal::HolderUnverifiable),
+            Ok(_) | Err(ProbeError::Gone) => Ok(()),
+        }
     }
 
     /// Refuse when another live terminal session on this machine, in any project, records

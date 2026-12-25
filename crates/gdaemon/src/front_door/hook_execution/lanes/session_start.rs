@@ -48,7 +48,7 @@ use crate::hook_startup_registration::HookStartupRegistration;
 mod seat_processes;
 mod thread_seat;
 
-pub use seat_processes::{ClearRollout, ClearScan};
+pub use seat_processes::{ClearRollout, ClearScan, LiveWindows};
 pub(in crate::front_door::hook_execution) use thread_seat::ThreadHook;
 
 /// The start lane's owned parts, built once from the shared handles.

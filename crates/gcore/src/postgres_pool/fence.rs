@@ -68,6 +68,16 @@ impl FenceCapture {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
     }
 
+    /// Whether both captures took the same armed binding of the same pool. A lease that was lost
+    /// and won again in between is another binding, whatever its epoch.
+    pub fn same_lease(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+            && matches!(
+                (&self.binding, &other.binding),
+                (Binding::Armed(mine), Binding::Armed(theirs)) if Arc::ptr_eq(mine, theirs)
+            )
+    }
+
     /// Runs `work` with this capture in force: the captured pool's transactions inside it use
     /// the captured binding, not the pool's current one.
     pub async fn scope<F: Future>(self, work: F) -> F::Output {
