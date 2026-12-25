@@ -243,11 +243,11 @@ async fn gate_rows(pool: Arc<Pool>, machine: Uuid) -> Result<()> {
     let marker_dir = std::env::current_dir()?;
 
     let owner = Arc::clone(&general);
-    let error = tokio::spawn(async move { owner.generate_result(&cli_request("error")).await });
+    let error = tokio::spawn(async move { owner.generate_result(cli_request("error")).await });
     wait_for_start(&marker_dir.join("error-started")).await?;
     let mut queued = cli_request("queued");
     queued.total_timeout_seconds = Some(0.3);
-    let waiting_result = second.generate_result(&queued).await;
+    let waiting_result = second.generate_result(queued).await;
     fs::write(marker_dir.join("fail-now"), [])?;
     assert!(
         error.await?.is_err(),
@@ -265,12 +265,11 @@ async fn gate_rows(pool: Arc<Pool>, machine: Uuid) -> Result<()> {
 
     let mut timeout = cli_request("timeout");
     timeout.cli_candidate_timeout_seconds = Some(1.0);
-    assert!(general.generate_result(&timeout).await.is_err());
+    assert!(general.generate_result(timeout).await.is_err());
     assert!(marker_dir.join("timeout-started").exists());
     assert_cli_success(&second, "after-timeout").await?;
 
-    let drop_call =
-        tokio::spawn(async move { general.generate_result(&cli_request("drop")).await });
+    let drop_call = tokio::spawn(async move { general.generate_result(cli_request("drop")).await });
     wait_for_start(&marker_dir.join("drop-started")).await?;
     drop_call.abort();
     assert!(drop_call.await.unwrap_err().is_cancelled());
@@ -280,7 +279,7 @@ async fn gate_rows(pool: Arc<Pool>, machine: Uuid) -> Result<()> {
 
 async fn assert_cli_success(service: &TextGenerationService, fixture: &str) -> Result<()> {
     let result = service
-        .generate_result(&cli_request(fixture))
+        .generate_result(cli_request(fixture))
         .await
         .map_err(|error| anyhow::anyhow!("generation {fixture} failed: {error:?}"))?;
     assert_eq!(result.text.trim(), MARKDOWN.trim());

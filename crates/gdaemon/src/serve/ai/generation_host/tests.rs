@@ -46,7 +46,7 @@ fn served_summary_uses_an_isolated_codex_cli_after_refused_candidates() -> anyho
                     .extension::<TextGenerationService>()
                     .expect("general proxy service installed");
                 let general = service
-                    .generate_result(&TextGenerationRequest {
+                    .generate_result(TextGenerationRequest {
                         prompt: "The general proxy service cannot start a CLI.".into(),
                         candidates: vec![json!("codex/fixture-model")],
                         ..Default::default()
