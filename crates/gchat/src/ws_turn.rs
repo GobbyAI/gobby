@@ -29,7 +29,7 @@ pub(crate) const fn turn_claim(message_type: &'static str) -> WsClaim {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TurnIdentity {
     pub conversation_id: String,
     pub project_id: String,
