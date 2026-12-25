@@ -10,7 +10,7 @@ use crate::ws_reconnect::ReconnectPlan;
 pub const APPROVAL_LIMIT: Duration = Duration::from_secs(300);
 pub const PLAN_LIMIT: Duration = Duration::from_secs(600);
 pub const QUESTION_LIMIT: Duration = Duration::from_secs(600);
-pub const PERSIST_LIMIT: Duration = Duration::from_secs(10);
+pub const PERSIST_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlanOutcome {

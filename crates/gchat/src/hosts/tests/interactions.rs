@@ -467,5 +467,5 @@ fn deadlines_match_the_contract() {
     assert_eq!(APPROVAL_LIMIT, Duration::from_secs(300));
     assert_eq!(QUESTION_LIMIT, Duration::from_secs(600));
     assert_eq!(PLAN_LIMIT, Duration::from_secs(600));
-    assert_eq!(PERSIST_LIMIT, Duration::from_secs(10));
+    assert_eq!(PERSIST_LIMIT, Duration::from_secs(5));
 }
