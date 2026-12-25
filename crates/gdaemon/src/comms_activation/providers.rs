@@ -100,15 +100,15 @@ impl ProviderAdapters {
         }
     }
 
-    /// Adapters whose every fixed origin is a loopback fake, over default settings. Email
-    /// has no fixed origin: its hosts are the channel's own.
+    /// Adapters whose every fixed origin is a loopback fake, over default settings. Email's
+    /// hosts are the channel's own, except a token exchange sent to `email_token`.
     pub fn for_loopback(endpoints: LoopbackEndpoints) -> Result<Self, AdapterError> {
         let (_, config) = watch::channel(ConfigEpoch::unpublished());
         let adapters = Self {
             loopback: Some(endpoints),
             ..Self::new(config)
         };
-        for kind in ["slack", "teams", "sms", "discord"] {
+        for kind in ["slack", "teams", "sms", "discord", "email"] {
             adapters.provider(kind)?;
         }
         Ok(adapters)

@@ -47,6 +47,8 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Email over SMTP and IMAP. Each operation establishes an authenticated session.
 pub struct EmailAdapter {
     config: watch::Receiver<ConfigEpoch>,
+    /// Checked by [`Self::for_loopback`]; `None` in production.
+    token_loopback: Option<SocketAddr>,
     state: Arc<Mutex<State>>,
 }
 
@@ -243,6 +245,7 @@ impl EmailAdapter {
     pub fn new(config: watch::Receiver<ConfigEpoch>) -> Self {
         Self {
             config,
+            token_loopback: None,
             state: Arc::new(Mutex::new(State::default())),
         }
     }
@@ -253,10 +256,15 @@ impl EmailAdapter {
         config: watch::Receiver<ConfigEpoch>,
         token: SocketAddr,
     ) -> Result<Self, AdapterError> {
-        let _ = (config, token);
-        Err(AdapterError::Config(
-            "email loopback token exchange is not implemented".into(),
-        ))
+        if !token.ip().is_loopback() {
+            return Err(AdapterError::Config(
+                "email token exchange address is not loopback".into(),
+            ));
+        }
+        Ok(Self {
+            token_loopback: Some(token),
+            ..Self::new(config)
+        })
     }
 
     fn invalidate(&self) -> u64 {
@@ -491,13 +499,16 @@ impl ChannelAdapter for EmailAdapter {
         channel: &'a ChannelConfig,
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()> {
-        Box::pin(self.connect_with(
-            channel,
-            secrets,
-            EndpointPolicy::Https,
-            #[cfg(test)]
-            None,
-        ))
+        Box::pin(
+            self.connect_with(
+                channel,
+                secrets,
+                self.token_loopback
+                    .map_or(EndpointPolicy::Https, EndpointPolicy::HttpsAtLoopback),
+                #[cfg(test)]
+                None,
+            ),
+        )
     }
 
     fn disconnect(&self) -> AdapterCall<'_, ()> {
