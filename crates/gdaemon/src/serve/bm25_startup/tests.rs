@@ -119,6 +119,24 @@ fn wait_for_disconnect(client: &mut postgres::Client) -> anyhow::Result<()> {
     Ok(())
 }
 
+// The synchronous PostgreSQL client probes outside the runtime. Drive the spawned
+// repair between probes, and proceed only when the database confirms the state.
+fn wait_for_repair(
+    runtime: &tokio::runtime::Runtime,
+    mut ready: impl FnMut() -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut poll = runtime.block_on(async { tokio::time::interval(Duration::from_millis(20)) });
+    while !ready()? {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "repair did not reach the expected state"
+        );
+        runtime.block_on(poll.tick());
+    }
+    Ok(())
+}
+
 fn cancel_at_write_fence(
     runtime: &tokio::runtime::Runtime,
     context: &FamilyContext,
@@ -130,8 +148,7 @@ fn cancel_at_write_fence(
     transaction.execute("SELECT pg_advisory_xact_lock($1)", &[&fence.key()])?;
     let pending = runtime
         .block_on(async { start(context, Some(url), Some(&fence)).expect("native hub repair") });
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
+    wait_for_repair(runtime, || {
         // The transaction holds the fence across polls. Refresh its activity snapshot.
         transaction.execute("SELECT pg_stat_clear_snapshot()", &[])?;
         let waiting: bool = transaction
@@ -142,15 +159,8 @@ fn cancel_at_write_fence(
                 &[&APPLICATION],
             )?
             .try_get(0)?;
-        if waiting {
-            break;
-        }
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "repair never reached the fence"
-        );
-        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
-    }
+        Ok(waiting)
+    })?;
     pending.abort();
     assert!(
         runtime
@@ -287,14 +297,7 @@ fn hub_repair_uses_admitted_fence_identity_and_timeout() -> anyhow::Result<()> {
                 WriteFence::new(DEPLOYMENT, 1),
             )
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !connected(&mut client)? {
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "repair never connected"
-        );
-        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
-    }
+    wait_for_repair(&runtime, || connected(&mut client))?;
     pending.abort();
     assert!(
         runtime
