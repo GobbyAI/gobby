@@ -1,4 +1,4 @@
-//! Dormant provider-capability maintenance. Construction performs no I/O and
+//! Provider-capability maintenance. Construction performs no I/O and
 //! does not schedule refreshes.
 
 mod catalog;
@@ -26,7 +26,9 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use tokio::sync::Mutex;
 
-use collectors::{CollectorFailure, CollectorRegistry, failed_sources, valid_models};
+use collectors::{
+    CapabilityCollector, CollectorFailure, CollectorRegistry, failed_sources, valid_models,
+};
 use coverage::CoverageAudit;
 
 const COOLDOWN: Duration = Duration::from_secs(60);
@@ -126,6 +128,20 @@ impl CapabilityCoordinator {
             return false;
         }
         *last = Some(now);
+        self.collect(provider, collector.as_ref()).await;
+        true
+    }
+
+    /// Run the scheduled pass independently of the on-demand cooldown. Share
+    /// the provider lock so an on-demand miss cannot collect concurrently.
+    pub async fn refresh_all(&self) {
+        for (provider, collector) in &self.collectors {
+            let _provider = self.recollected[provider].lock().await;
+            self.collect(provider, collector.as_ref()).await;
+        }
+    }
+
+    async fn collect(&self, provider: &str, collector: &dyn CapabilityCollector) {
         let sources = collector.sources();
         let result = tokio::time::timeout(SOURCE_TIMEOUT, collector.collect_with_status()).await;
         let failure = match result {
@@ -150,7 +166,7 @@ impl CapabilityCoordinator {
                             "Provider model metadata coverage audit failed after {provider} refresh"
                         );
                     }
-                    return true;
+                    return;
                 }
                 CollectorFailure { source_key: None }
             }
@@ -162,6 +178,5 @@ impl CapabilityCoordinator {
         tracing::warn!(
             "Provider capability refresh failed for {provider}: Provider capability refresh failed"
         );
-        true
     }
 }
