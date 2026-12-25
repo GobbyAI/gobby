@@ -307,3 +307,26 @@ fn spawned_outage_denies_other_tool_calls() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn spawned_grok_outage_admits_exact_proxy_hold_call() -> TestResult {
+    let output = run_grok_proxy_outage(SET_HANDOFF)?;
+    assert_continues(output, "Grok proxy hold call")
+}
+
+#[test]
+fn spawned_grok_outage_denies_exact_proxy_non_hold_call() -> TestResult {
+    let output = run_grok_proxy_outage(TASK_WORK)?;
+    assert_native_denial(&output, "grok")
+}
+
+fn run_grok_proxy_outage(stdin: &str) -> Result<Output, Box<dyn std::error::Error>> {
+    let stdin = stdin.replace("mcp__gobby__call_tool", "mcp_gobby_call_tool");
+    run_temp_ghook(
+        "grok",
+        "pre_tool_use",
+        &closed_local_url()?,
+        &stdin,
+        &[("GOBBY_IS_SPAWNED_AGENT", "1")],
+    )
+}

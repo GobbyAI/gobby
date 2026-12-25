@@ -79,6 +79,50 @@ fn adapter_timeout_uses_a_native_deny_or_warns_by_spawn_marker() -> TestResult {
 }
 
 #[test]
+fn empty_spawn_marker_denies_tool() -> TestResult {
+    let reply = http_json_status(503, "Service Unavailable", ADAPTER_TIMEOUT);
+    for (cli, hook) in PROVIDER_TOOL_HOOKS {
+        let output = stalled_tool(cli, hook, Some(reply.clone()), Some(""))?;
+        assert_native_denial(&output, cli)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_spawn_marker_denies_tool() -> TestResult {
+    use std::os::unix::ffi::OsStrExt;
+
+    let home = tempfile::tempdir()?;
+    let gobby_home = tempfile::tempdir()?;
+    let (url, server) = start_daemon(http_json_status(
+        503,
+        "Service Unavailable",
+        ADAPTER_TIMEOUT,
+    ))?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ghook"))
+        .args(["--gobby-owned", "--cli=codex", "--type=PreToolUse"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("GOBBY_HOME", gobby_home.path())
+        .env("GOBBY_DAEMON_URL", url)
+        .env(
+            "GOBBY_IS_SPAWNED_AGENT",
+            std::ffi::OsStr::from_bytes(b"\xff"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("missing hook stdin")?;
+    write_stdin_allow_broken_pipe(&mut stdin, VALID_STDIN.as_bytes())?;
+    drop(stdin);
+    let output = child.wait_with_output()?;
+    join_daemon(server)?;
+    assert_native_denial(&output, "codex")
+}
+
+#[test]
 fn connection_refusal_uses_a_native_deny_or_warns_by_spawn_marker() -> TestResult {
     for (cli, hook) in PROVIDER_TOOL_HOOKS {
         assert_native_denial(&stalled_tool(cli, hook, None, Some("1"))?, cli)?;
