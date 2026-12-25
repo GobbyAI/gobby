@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use gobby_core::process_identity::current_cli_pid;
+use gobby_core::process_identity::{ProcessInfo, current_cli_pid};
 use gobby_core::session_credential::{
     self, SESSION_SELECTOR_HEADERS, SessionCredential, cli_pid_key,
 };
@@ -50,6 +50,13 @@ pub fn is_session_selector(name: &str) -> bool {
 /// names. The session the body names never selects a record; it is only checked against
 /// the one this CLI holds.
 pub fn caller_for(envelope: &Envelope) -> Caller {
+    caller_for_with_parent(envelope, || None)
+}
+
+fn caller_for_with_parent(
+    envelope: &Envelope,
+    _parent: impl FnOnce() -> Option<ProcessInfo>,
+) -> Caller {
     if session_credential::is_managed_environment() {
         return Caller::Managed;
     }
@@ -77,6 +84,14 @@ pub fn caller_for(envelope: &Envelope) -> Caller {
 /// this hook, which the MCP client derives from its own parent, and names the provider
 /// session it is for. A failed write is reported without the token.
 pub fn remember_response_credential<'a>(envelope: &Envelope, body: &'a str) -> Cow<'a, str> {
+    remember_response_credential_with_parent(envelope, body, || None)
+}
+
+fn remember_response_credential_with_parent<'a>(
+    envelope: &Envelope,
+    body: &'a str,
+    _parent: impl FnOnce() -> Option<ProcessInfo>,
+) -> Cow<'a, str> {
     let (stripped, credential) = session_credential::extract(body);
     let Some(mut credential) = credential else {
         return stripped;
