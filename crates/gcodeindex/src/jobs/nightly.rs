@@ -1,21 +1,68 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use gobby_core::child::ProviderEnvironment;
+use gobby_code::node::hub::job_reconcile::NightlyReconcileReceipt;
+use gobby_core::child::{CancelSignal, ProviderEnvironment};
+use tokio::sync::watch;
 
-use super::sync::{FailureKind, ProjectionFailure};
+use super::maintenance::MaintenanceLaunch;
+use super::run::{JobOutcome, JobSlot};
+use super::sync::{FailureKind, IndexedProject, ProjectionFailure, StoreError};
 
-fn repair_project(
+trait NightlyStore: Send + Sync {
+    fn list_projects(&self) -> Result<Vec<IndexedProject>, StoreError>;
+    fn registry_state(&self, project_id: &str) -> Result<(bool, bool), StoreError>;
+    fn record_receipt(&self, receipt: &NightlyReconcileReceipt) -> Result<(), StoreError>;
+}
+
+struct NightlyJob {
+    binary: PathBuf,
+    launch: Arc<dyn MaintenanceLaunch>,
+    store: Arc<dyn NightlyStore>,
+    slot: JobSlot,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NightlyReport {
+    completed: usize,
+    failed: usize,
+    skipped: usize,
+}
+
+struct NightlySettings {
+    timeout: Duration,
+    concurrency: usize,
+    apply: bool,
+    receipt_dir: PathBuf,
+}
+
+impl NightlyJob {
+    async fn run(
+        &self,
+        _run_id: &str,
+        _settings: NightlySettings,
+        _stop: watch::Receiver<bool>,
+    ) -> JobOutcome<NightlyReport> {
+        JobOutcome::Failed("nightly pass is not wired".to_owned())
+    }
+}
+
+async fn repair_project(
     _binary: &Path,
     _root: &Path,
     _environment: &ProviderEnvironment,
     _timeout: Duration,
+    _cancel: CancelSignal,
 ) -> Result<(), ProjectionFailure> {
     Err(ProjectionFailure::new(
         FailureKind::Unavailable,
         "nightly repair is not wired",
     ))
 }
+
+#[cfg(test)]
+mod pass_tests;
 
 #[cfg(test)]
 mod tests {
@@ -25,19 +72,23 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn nightly_repair_passes_the_project_and_scoped_environment_to_gcode() {
+    pub(super) fn fake_gcode(root: &Path, body: &str) -> std::path::PathBuf {
+        let binary = root.join("gcode");
+        fs::write(&binary, body).expect("fake gcode");
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).expect("executable");
+        binary
+    }
+
+    #[tokio::test]
+    async fn nightly_repair_passes_the_project_and_scoped_environment_to_gcode() {
         let temp = tempfile::tempdir().expect("temporary fixture");
         let root = temp.path().join("project root");
         fs::create_dir(&root).expect("project root");
-        let binary = temp.path().join("gcode");
         let record = temp.path().join("record");
-        fs::write(
-            &binary,
+        let binary = fake_gcode(
+            temp.path(),
             "#!/bin/sh\nprintf '%s\\n' \"$@\" \"$NIGHTLY_TEST_SCOPE\" > \"$NIGHTLY_TEST_RECORD\"\nprintf '%s\\n' '{}'\n",
-        )
-        .expect("fake gcode");
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).expect("executable");
+        );
         let environment = ProviderEnvironment::from([
             (
                 OsString::from("NIGHTLY_TEST_RECORD"),
@@ -49,7 +100,14 @@ mod tests {
             ),
         ]);
 
-        let result = repair_project(&binary, &root, &environment, Duration::from_secs(5));
+        let result = repair_project(
+            &binary,
+            &root,
+            &environment,
+            Duration::from_secs(5),
+            CancelSignal::new(),
+        )
+        .await;
 
         assert!(
             result.is_ok(),
@@ -61,6 +119,99 @@ mod tests {
                 "repair\n--project\n{}\n--format\njson\nfixture-project\n",
                 root.display()
             ),
+        );
+    }
+
+    #[tokio::test]
+    async fn nightly_repair_reports_nonzero_exit() {
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        let binary = fake_gcode(
+            fixture.path(),
+            "#!/bin/sh\nprintf '%s\\n' 'repair fixture failed' >&2\nexit 7\n",
+        );
+
+        let error = repair_project(
+            &binary,
+            fixture.path(),
+            &ProviderEnvironment::new(),
+            Duration::from_secs(5),
+            CancelSignal::new(),
+        )
+        .await
+        .expect_err("nonzero exit fails repair");
+
+        assert_eq!(error.kind, FailureKind::Command);
+        assert!(error.detail.contains("repair fixture failed"));
+    }
+
+    #[tokio::test]
+    async fn nightly_repair_enforces_the_project_timeout() {
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        let binary = fake_gcode(fixture.path(), "#!/bin/sh\nexec /bin/sleep 30\n");
+
+        let error = repair_project(
+            &binary,
+            fixture.path(),
+            &ProviderEnvironment::new(),
+            Duration::from_millis(100),
+            CancelSignal::new(),
+        )
+        .await
+        .expect_err("timeout fails repair");
+
+        assert_eq!(error.kind, FailureKind::Timeout);
+    }
+
+    #[tokio::test]
+    async fn nightly_repair_stops_and_reaps_a_running_child() {
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        let record = fixture.path().join("pid");
+        let binary = fake_gcode(
+            fixture.path(),
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$NIGHTLY_TEST_RECORD\"\nexec /bin/sleep 30\n",
+        );
+        let environment = ProviderEnvironment::from([(
+            OsString::from("NIGHTLY_TEST_RECORD"),
+            record.clone().into_os_string(),
+        )]);
+        let cancel = CancelSignal::new();
+        let repair = repair_project(
+            &binary,
+            fixture.path(),
+            &environment,
+            Duration::from_secs(10),
+            cancel.clone(),
+        );
+        tokio::pin!(repair);
+
+        let pid = tokio::select! {
+            result = &mut repair => panic!("repair finished before child startup: {result:?}"),
+            pid = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(pid) = fs::read_to_string(&record)
+                        && let Ok(pid) = pid.trim().parse::<u32>()
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => pid.expect("child records its PID"),
+        };
+        cancel.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(5), repair)
+            .await
+            .expect("cancel settles repair before its deadline")
+            .expect_err("cancelled child fails repair");
+
+        assert!(error.detail.contains("stopped"));
+        assert!(
+            !std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .expect("check child PID")
+                .status
+                .success(),
+            "repair returned before child {pid} was reaped"
         );
     }
 }
