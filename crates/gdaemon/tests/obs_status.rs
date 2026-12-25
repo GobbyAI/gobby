@@ -803,6 +803,7 @@ async fn status_takes_bound_ports_as_given() -> Result<()> {
         "an unhealthy verification"
     );
     assert_eq!(body["status"], json!("degraded"));
+    assert_eq!(body["degraded_services"], json!(["code_index_bm25"]));
     assert_eq!(body["generation_endpoints"], json!(rows), "the bound rows");
 
     // A bound port's None is null, with no fallback to the reply.
@@ -810,6 +811,7 @@ async fn status_takes_bound_ports_as_given() -> Result<()> {
     let body = door.status().await?;
     let expected = native_postgres(&db, &json!("fixture-host"), &Value::Null).await?;
     assert_eq!(body["postgres"], expected, "bound None is null");
+    assert_eq!(body["degraded_services"], json!([]));
 
     // With the backend down the bound ports still answer.
     door.python

@@ -339,6 +339,7 @@ where
         }
         extensions.insert(gobby_terminals::ws::TerminalHandle::default());
         extensions.insert_shared(Arc::clone(&state.terminal_route));
+        super::bm25_startup::install(&mut extensions, &bootstrap);
         extensions.insert(broker.clone());
         crate::workspace_effects::composition::WorkspaceRoutes::default().install_reads(
             &mut extensions,

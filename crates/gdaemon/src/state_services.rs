@@ -32,6 +32,7 @@ use tokio::{sync::watch, task::JoinHandle, time::Instant};
 pub(crate) struct ActiveServices {
     retention_stop: watch::Sender<bool>,
     retention: Option<JoinHandle<()>>,
+    bm25_repair: Option<JoinHandle<()>>,
     terminals: Option<gobby_terminals::family::TerminalFamily>,
     terminal_ws: Option<Arc<TerminalHandle>>,
     /// The families this lease activated, deactivated at stop.
@@ -64,6 +65,7 @@ impl ActiveServices {
         let mut services = Self {
             retention_stop,
             retention: None,
+            bm25_repair: None,
             terminals: None,
             terminal_ws: None,
             activated: Vec::new(),
@@ -129,6 +131,11 @@ impl ActiveServices {
         if terminal_ws {
             services.terminal_ws = bind_terminal_ws(families, host);
         }
+        services.bm25_repair = crate::serve::bm25_startup::start(
+            &families.ctx,
+            bootstrap.database_url.as_deref(),
+            fence.as_ref(),
+        );
         run_after_admission(&families.ctx, fence).await;
         Ok(services)
     }
@@ -156,6 +163,10 @@ impl ActiveServices {
         };
         let deadline = Instant::now() + FAMILY_STOP_BUDGET;
         let deadline = end.map_or(deadline, |end| deadline.min(end));
+        if let Some(task) = self.bm25_repair {
+            task.abort();
+            let _ = task.await;
+        }
         if let Some(lease) = self.terminal_ws.as_ref().and_then(|handle| handle.retire())
             && by_end(Some(deadline), lease.settle()).await.is_none()
         {
@@ -525,6 +536,7 @@ pub(crate) mod tests {
         ActiveServices {
             retention_stop: watch::channel(false).0,
             retention,
+            bm25_repair: None,
             terminals,
             terminal_ws: None,
             activated: Vec::new(),
