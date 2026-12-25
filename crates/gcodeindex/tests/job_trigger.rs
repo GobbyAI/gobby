@@ -254,14 +254,17 @@ fn wait_for_barrier(
     run: &mut gobby_core::periodic::NativeFuture,
     timeout: Duration,
     mut blocked: impl FnMut() -> bool,
+    diagnostic: impl FnOnce(bool) -> String,
 ) -> bool {
     let mut returned = false;
     let until = Instant::now() + timeout;
     while !blocked() {
-        assert!(
-            Instant::now() < until,
-            "worker did not reach the database barrier"
-        );
+        if Instant::now() >= until {
+            panic!(
+                "worker did not reach the database barrier: {}",
+                diagnostic(returned)
+            );
+        }
         if returned {
             std::thread::sleep(Duration::from_millis(5));
         } else {
@@ -754,17 +757,23 @@ fn revoked_during_prior_community_read_cannot_commit_community_changes() {
             let rt = runtime();
             let (_stopper, stop) = tokio::sync::watch::channel(false);
             let mut run = step.run(NativeStop(stop));
-            let returned = wait_for_barrier(&rt, &mut run, Duration::from_secs(10), || {
-                lock.query_one(
-                    "SELECT EXISTS (
+            let returned = wait_for_barrier(
+                &rt,
+                &mut run,
+                Duration::from_secs(10),
+                || {
+                    lock.query_one(
+                        "SELECT EXISTS (
                    SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON l.pid = a.pid
                    WHERE l.relation = 'code_communities'::regclass AND NOT l.granted
                      AND l.mode = 'RowShareLock' AND a.query LIKE '%FROM code_communities%')",
-                    &[],
-                )
-                .expect("observe the prior community read")
-                .get(0)
-            });
+                        &[],
+                    )
+                    .expect("observe the prior community read")
+                    .get(0)
+                },
+                |returned| format!("prior community read; driver returned={returned}"),
+            );
             assert_eq!(
                 hub.selected(),
                 ["src/edited.rs"],
@@ -941,6 +950,39 @@ fn overlay(hub: &Hub, root: &Path, file: &Path) -> String {
     gobby_code::node::hub::job_trigger::overlay_project_id(root).expect("overlay id")
 }
 
+fn edit_barrier_locks(hub: &Hub, first_project: i64, first_file: i64) -> String {
+    let Ok(mut connection) = connect_readwrite_without_grant(hub.run.url()) else {
+        return "observer connection unavailable".to_owned();
+    };
+    let snapshot = connection.query_one(
+        "SELECT coalesce(jsonb_agg(to_jsonb(observed))::text, '[]')
+         FROM (
+           SELECT a.pid, a.state, a.wait_event_type, a.wait_event,
+                  pg_blocking_pids(a.pid) AS blockers,
+                  l.locktype, l.mode, l.granted,
+                  CASE WHEN l.locktype = 'advisory' AND l.objsubid = 1 THEN
+                    CASE (l.classid::bigint << 32) | l.objid::bigint
+                      WHEN $1 THEN 'first project'
+                      WHEN $2 THEN 'first file'
+                      WHEN ('x' || left(encode(sha256(convert_to(
+                        'gcode:index:' || $3::text, 'UTF8')), 'hex'), 16))::bit(64)::bigint
+                        THEN 'second project'
+                    END
+                  END AS fixture_lock
+           FROM pg_stat_activity a LEFT JOIN pg_locks l
+             ON l.pid = a.pid AND (NOT l.granted OR l.locktype = 'advisory')
+           WHERE a.datname = current_database() AND a.pid <> pg_backend_pid()
+           ORDER BY l.granted NULLS LAST, a.pid, l.locktype, l.mode
+           LIMIT 48
+         ) observed",
+        &[&first_project, &first_file, &OTHER],
+    );
+    snapshot.map_or_else(
+        |_| "observer snapshot unavailable".to_owned(),
+        |row| row.get(0),
+    )
+}
+
 fn interrupt_edit(home: &Path, interruption: EditInterruption) {
     let hub = Hub::new();
     hub.publish(home, &json!({}));
@@ -976,6 +1018,14 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
     };
     let key = lock_key(&format!("gcode:index-file:{project}:src/edited.rs"));
     let project_key = lock_key(&format!("gcode:index:{project}"));
+    let barrier_diagnostic = |phase: &str, returned: bool| {
+        let trigger_ready = trigger.is_ready(Instant::now());
+        let locks = edit_barrier_locks(&hub, project_key, key);
+        format!(
+            "{phase}; interruption={interruption:?}; driver returned={returned}; \
+             trigger ready={trigger_ready}; PostgreSQL activity and locks={locks}"
+        )
+    };
     let snapshot = || -> String {
         let mut conn = connect_readwrite_without_grant(hub.run.url()).expect("selector observer");
         conn.query_one(
@@ -999,10 +1049,14 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
     let rt = runtime();
     let (stopper, stop) = tokio::sync::watch::channel(false);
     let mut run = step.run(NativeStop(stop));
-    let returned = wait_for_barrier(&rt, &mut run, Duration::from_secs(3), || {
-        // The only path in the batch is the held file. The indexer polls
-        // its exclusive key on the same connection holding the project key.
-        conn
+    let returned = wait_for_barrier(
+        &rt,
+        &mut run,
+        Duration::from_secs(3),
+        || {
+            // The only path in the batch is the held file. The indexer polls
+            // its exclusive key on the same connection holding the project key.
+            conn
             .query_one(
                 "SELECT EXISTS (
                    SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
@@ -1016,7 +1070,9 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
             )
             .expect("observe the worker polling the file under its project lock")
             .get(0)
-    });
+        },
+        |returned| barrier_diagnostic("first root polling its held file lock", returned),
+    );
     let mut lease = conn.transaction().expect("successor transaction");
     let until = Instant::now() + Duration::from_secs(1);
     loop {
@@ -1073,11 +1129,21 @@ fn interrupt_edit(home: &Path, interruption: EditInterruption) {
     let mut early = returned;
     if !returned {
         if interruption == EditInterruption::IndependentRoot {
-            early = wait_for_barrier(&rt, &mut run, Duration::from_secs(3), &mut indexed_other);
+            early = wait_for_barrier(
+                &rt,
+                &mut run,
+                Duration::from_secs(3),
+                &mut indexed_other,
+                |returned| barrier_diagnostic("second root publishing its selector", returned),
+            );
         } else if interruption == EditInterruption::Disabled {
-            early = wait_for_barrier(&rt, &mut run, Duration::from_secs(3), || {
-                !trigger.is_ready(Instant::now())
-            });
+            early = wait_for_barrier(
+                &rt,
+                &mut run,
+                Duration::from_secs(3),
+                || !trigger.is_ready(Instant::now()),
+                |returned| barrier_diagnostic("disabled trigger clearing pending edits", returned),
+            );
         } else {
             early = rt.block_on(async {
                 tokio::select! {
