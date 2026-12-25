@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use gobby_core::postgres_pool::TransactionError;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::conversation::conversation_key;
@@ -10,6 +10,7 @@ use super::files::{ATTACHMENT_SHA256_KEY, AttachmentError, CapturedAttachments};
 use super::{HubInboundSink, InboundComms, STORAGE_UNAVAILABLE};
 use crate::adapter::InboundMessage;
 use crate::attachment_send::ATTACHMENT_CAP_KEY;
+use crate::email::take_receipt;
 use crate::inbound_access::is_operator_dm;
 use crate::model::{ChannelConfig, CommsMessage, Direction, strip_sink_metadata};
 use crate::polling::SinkError;
@@ -60,15 +61,20 @@ impl HubInboundSink {
             rows: Vec::new(),
         };
         for mut message in messages {
+            // Restored only once the row is stored, so refused mail is never marked read.
+            let mut receipt = take_receipt(&mut message.metadata);
+            if channel.channel_type != "email" {
+                receipt.clear();
+            }
             match self
                 .process(&mut channel, &mut message, &mut settled.rows)
                 .await
             {
                 Ok(Outcome::Stored(row)) => {
-                    apply_stored(&mut message, &row);
+                    apply_stored(&mut message, &row, receipt);
                     stored.push(row);
                 }
-                Ok(Outcome::Duplicate(row)) => apply_stored(&mut message, &row),
+                Ok(Outcome::Duplicate(row)) => apply_stored(&mut message, &row, receipt),
                 Ok(Outcome::Refused) => {
                     tracing::warn!(channel_id = %channel.id, delivery = ?message.platform_message_id, "communications inbound refused");
                 }
@@ -348,7 +354,8 @@ fn canonicalize(channel: &ChannelConfig, message: &mut InboundMessage) {
     }
 }
 
-fn apply_stored(message: &mut InboundMessage, row: &CommsMessage) {
+/// Projects the stored row onto the message, with `receipt` in place of any the row holds.
+fn apply_stored(message: &mut InboundMessage, row: &CommsMessage, receipt: Map<String, Value>) {
     // The source update id belongs to this delivery, including collisions with a prior row.
     let update_id = message.metadata.remove("telegram_update_id");
     message.content.clone_from(&row.content);
@@ -358,6 +365,8 @@ fn apply_stored(message: &mut InboundMessage, row: &CommsMessage) {
         .clone_from(&row.platform_thread_id);
     message.metadata = row.metadata_json.as_object().cloned().unwrap_or_default();
     strip_sink_metadata(&mut message.metadata);
+    take_receipt(&mut message.metadata);
+    message.metadata.extend(receipt);
     if let Some(update_id) = update_id {
         message
             .metadata
