@@ -420,6 +420,19 @@ impl Fault {
     }
 }
 
+async fn deliver_setups(replay: &mut RouteReplay, row: &Value) -> Result<usize> {
+    let setup = row["setup"].as_array().context("ordered setup")?;
+    for (index, delivery) in setup.iter().enumerate() {
+        let (status, _) = replay.deliver(delivery, replay.hub).await?;
+        ensure!(
+            status == StatusCode::OK,
+            "setup delivery {index} returned {status}"
+        );
+        replay.observation.take();
+    }
+    Ok(setup.len())
+}
+
 async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, usize)> {
     let outage = json!({
         "endpoint": {
@@ -435,15 +448,7 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
     let (epoch, webhook) = webhook_epoch(endpoint).await?;
     let mut replay = RouteReplay::for_case(Arc::clone(&pool), row, epoch).await?;
     let hub = replay.hub;
-    let setup = row["setup"].as_array().context("ordered setup")?;
-    for (index, delivery) in setup.iter().enumerate() {
-        let (status, _) = replay.deliver(delivery, hub).await?;
-        ensure!(
-            status == StatusCode::OK,
-            "setup delivery {index} returned {status}"
-        );
-        replay.observation.take();
-    }
+    let setups = deliver_setups(&mut replay, row).await?;
 
     let machine = node_checkout(row)?.map_or(hub, |(machine, _)| machine);
     let before = session_evidence(&pool, machine).await?;
@@ -577,7 +582,7 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
             differences.join(", "),
             unwitnessed.join(", ")
         ),
-        setup.len(),
+        setups,
     ))
 }
 
@@ -610,7 +615,7 @@ fn production_hook_corpus_requires_fault_evidence() -> Result<()> {
         cases += 1;
         setups += row["setup"].as_array().context("ordered setup")?.len();
     }
-    assert_eq!((cases, setups), (22, 41));
+    assert_eq!((cases, setups), (22, 39));
     Ok(())
 }
 
@@ -636,8 +641,32 @@ fn production_hook_corpus_ordinary_matrix() -> Result<()> {
 
 #[test]
 fn production_hook_corpus_failure_matrix() -> Result<()> {
-    assert_eq!(run_matrix(CaseKind::Failure)?, (22, 41));
+    assert_eq!(run_matrix(CaseKind::Failure)?, (22, 39));
     Ok(())
+}
+
+#[test]
+fn production_hook_corpus_direct_setup() -> Result<()> {
+    let rows = corpus()?;
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == "direct-before-tool-selection")
+        .context("recorded direct event")?;
+    assert_eq!(case_kind(row)?, CaseKind::Direct);
+    assert!(row.get("hook_type").is_none());
+    with_hook_database(async |pool| {
+        let mut replay =
+            RouteReplay::for_case(Arc::clone(&pool), row, ConfigEpoch::unpublished()).await?;
+        let setups = deliver_setups(&mut replay, row).await?;
+        let sessions = session_evidence(&pool, replay.hub).await?;
+        shutdown(Some(replay.served)).await;
+        assert_eq!(setups, 2);
+        assert_eq!(sessions, [("active".to_owned(), true)]);
+        println!(
+            "direct-before-tool-selection | direct only | {setups} ordered setups | no adapter route"
+        );
+        Ok(())
+    })
 }
 
 fn run_matrix(kind: CaseKind) -> Result<(usize, usize)> {
