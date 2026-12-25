@@ -21,6 +21,18 @@ use crate::model::ChannelConfig;
 use crate::polling::{InboundSink, PollingManager, SinkError};
 use crate::runtime::RetryPolicy;
 
+#[expect(
+    dead_code,
+    reason = "the shared sink fixture also serves other providers and routes"
+)]
+mod hub_fixture {
+    use crate as gobby_comms;
+
+    include!("../../tests/common/inbound_sink.rs");
+}
+
+use hub_fixture::{CHANNEL, Effect, Fixture, Insert};
+
 const PASSWORD: &str = "fixture-imap-password";
 const ACCOUNT: &str = "bot@example.test";
 const FIRST: &[u8] = b"From: Alice <alice@example.test>\r\nSubject: First\r\nMessage-ID: <first@example.test>\r\n\r\nHello from Alice.\r\n";
@@ -54,6 +66,10 @@ fn adapter(cap: u64) -> Arc<EmailAdapter> {
 }
 
 fn channel(peer: &Peer) -> ChannelConfig {
+    channel_on_port(peer.port)
+}
+
+fn channel_on_port(port: u16) -> ChannelConfig {
     ChannelConfig {
         id: Uuid::nil(),
         channel_type: "email".into(),
@@ -61,7 +77,7 @@ fn channel(peer: &Peer) -> ChannelConfig {
         enabled: true,
         config_json: json!({
             "imap_host": "127.0.0.1",
-            "imap_port": peer.port,
+            "imap_port": port,
             "from_address": ACCOUNT,
         })
         .as_object()
@@ -324,6 +340,230 @@ async fn imap_untrusted_certificate_sends_no_auth() {
     assert!(peer.commands().is_empty());
     assert!(!error.to_string().contains(PASSWORD));
     assert!(matches!(error, AdapterError::Config(_)));
+}
+
+#[tokio::test]
+async fn imap_wrong_hostname_sends_no_auth() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    use tokio::net::TcpListener;
+    use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{ServerConfig, crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer},
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = ca.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec!["other.example.test".into()])
+        .unwrap()
+        .signed_by(&key, &ca, &ca_key)
+        .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.der().clone()).unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let error = TlsAcceptor::from(Arc::new(config))
+            .accept(stream)
+            .await
+            .err();
+        assert!(
+            error.is_some(),
+            "wrong name must close during TLS, before IMAP commands"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let email = adapter(1024);
+    let error = email
+        .connect_imap_test(
+            &channel_on_port(port),
+            &Secrets::default(),
+            TestTransport::Verified(roots),
+            false,
+        )
+        .await
+        .expect_err("trusted CA cannot authenticate a different hostname");
+    tokio::time::timeout(Duration::from_secs(5), peer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!error.to_string().contains(PASSWORD));
+    assert!(matches!(error, AdapterError::Config(_)));
+}
+
+fn imap_receipt(message: &InboundMessage) -> [Option<serde_json::Value>; 3] {
+    ["imap_batch_id", "imap_uidvalidity", "imap_uid"].map(|key| message.metadata.get(key).cloned())
+}
+
+fn wire_stores(peer: &Peer) -> Vec<String> {
+    peer.commands()
+        .into_iter()
+        .filter(|command| command.starts_with("UID STORE "))
+        .collect()
+}
+
+#[tokio::test]
+async fn mail_retry_acknowledges_current_receipt_not_refusal() {
+    let peer = Peer::start(false, &[(7, FIRST)]).await;
+    let email = adapter(1024);
+    connect(&email, &peer).await;
+    let fixture = Fixture::new("email", json!({}), false);
+
+    let first = poll(&email).await;
+    let first_receipt = imap_receipt(&first[0]);
+    let message_id = message_ids(&first)[0].to_owned();
+    let handled = fixture.sink.handle_inbound(CHANNEL, first).await.unwrap();
+    peer.store_reply(StoreReply::Refuse);
+    assert!(matches!(
+        email.acknowledge(&handled).await,
+        Err(AdapterError::Platform(_))
+    ));
+    let first_stores = wire_stores(&peer);
+    assert_eq!(first_stores.len(), 1);
+    assert!(first_stores[0].starts_with("UID STORE 7 "));
+    assert!(peer.seen().is_empty());
+
+    peer.store_reply(StoreReply::Accept);
+    let retry = poll(&email).await;
+    let retry_receipt = imap_receipt(&retry[0]);
+    assert_ne!(first_receipt[0], retry_receipt[0], "new poll batch");
+    assert_eq!(first_receipt[1..], retry_receipt[1..]);
+    let handled = fixture.sink.handle_inbound(CHANNEL, retry).await.unwrap();
+    assert_eq!(message_ids(&handled), [message_id.as_str()]);
+    email.acknowledge(&handled).await.unwrap();
+    let stores = wire_stores(&peer);
+    assert_eq!(
+        stores.len(),
+        2,
+        "retry must send STORE for the current batch"
+    );
+    assert!(stores[1].starts_with("UID STORE 7 "));
+    assert_eq!(peer.seen(), [7]);
+    assert_eq!(imap_receipt(&handled[0]), retry_receipt);
+
+    let state = fixture.state.lock().unwrap();
+    assert_eq!(state.rows.len(), 1);
+    for key in ["imap_batch_id", "imap_uidvalidity", "imap_uid"] {
+        assert!(state.rows[0].metadata_json.get(key).is_none());
+    }
+    assert_eq!(
+        state
+            .effects
+            .iter()
+            .filter(|effect| **effect == Effect::Event(message_id.clone()))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn mail_sink_refusal_remains_handled_without_store() {
+    let peer = Peer::start(false, &[(7, FIRST), (8, SECOND)]).await;
+    let email = adapter(1024);
+    connect(&email, &peer).await;
+    let fixture = Fixture::new("email", json!({}), false);
+    let batch = poll(&email).await;
+    let ids = message_ids(&batch);
+    let refused_id = ids[1].to_owned();
+    let refused_content = batch[1].content.clone();
+    // An existing outbound message with this key makes the real sink refuse the delivery.
+    fixture
+        .sink
+        .handle_inbound(CHANNEL, vec![batch[1].clone()])
+        .await
+        .unwrap();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.rows[0].direction = crate::model::Direction::Outbound;
+        state.effects.clear();
+    }
+    let handled = fixture.sink.handle_inbound(CHANNEL, batch).await.unwrap();
+    assert_eq!(handled.len(), 2, "refused mail is still returned handled");
+    assert_eq!(
+        handled[1].platform_message_id.as_deref(),
+        Some(refused_id.as_str())
+    );
+    assert_eq!(handled[1].content, refused_content);
+    email.acknowledge(&handled).await.unwrap();
+    let stores = wire_stores(&peer);
+    assert_eq!(stores.len(), 1, "refusal must not send STORE");
+    assert_eq!(
+        stores[0].split_ascii_whitespace().nth(2),
+        Some("7"),
+        "exact STORE UID set"
+    );
+    assert_eq!(peer.seen(), [7]);
+    assert_eq!(imap_receipt(&handled[1]), [None, None, None]);
+    assert_eq!(fixture.state.lock().unwrap().rows.len(), 2);
+}
+
+struct HubBatchResult {
+    sink: Arc<crate::inbound::HubInboundSink>,
+    finished: Notify,
+    result: Mutex<Option<bool>>,
+}
+
+impl InboundSink for HubBatchResult {
+    fn handle_inbound<'a>(
+        &'a self,
+        channel: &'a str,
+        messages: Vec<InboundMessage>,
+    ) -> AdapterCallForSink<'a, Vec<InboundMessage>> {
+        Box::pin(async move {
+            let result = self.sink.handle_inbound(channel, messages).await;
+            *self.result.lock().unwrap() = Some(result.is_err());
+            self.finished.notify_one();
+            result
+        })
+    }
+
+    fn idle<'a>(&'a self, channel: &'a str) -> AdapterCallForSink<'a, ()> {
+        self.sink.idle(channel)
+    }
+}
+
+#[tokio::test]
+async fn mail_storage_failure_withholds_all_store_commands() {
+    let peer = Peer::start(false, &[(7, FIRST), (8, SECOND)]).await;
+    let email = adapter(1024);
+    connect(&email, &peer).await;
+    let fixture = Fixture::new("email", json!({}), false);
+    let batch = poll(&email).await;
+    let ids = message_ids(&batch);
+    fixture.state.lock().unwrap().insert = Some(Insert::Fail(ids[1].into()));
+    let sink = Arc::new(HubBatchResult {
+        sink: fixture.sink.clone(),
+        finished: Notify::new(),
+        result: Mutex::new(None),
+    });
+    let manager = PollingManager::new(
+        sink.clone(),
+        Duration::from_secs(60),
+        RetryPolicy::default(),
+    );
+    assert!(manager.start_polling(CHANNEL, email, None));
+    notified(&sink.finished).await;
+    manager.stop_polling(CHANNEL).await;
+    assert_eq!(*sink.result.lock().unwrap(), Some(true));
+    assert_eq!(fixture.state.lock().unwrap().rows.len(), 1);
+    assert!(wire_stores(&peer).is_empty());
+    assert!(peer.seen().is_empty());
 }
 
 #[tokio::test]

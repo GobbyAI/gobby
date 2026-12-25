@@ -117,6 +117,8 @@ impl DreamServiceConfig {
         config.enabled = settings.flag("enabled", config.enabled);
         config.include_global_memories =
             settings.flag("include_global_memories", config.include_global_memories);
+        config.reconcile_after_revert =
+            settings.flag("reconcile_after_revert", config.reconcile_after_revert);
 
         let sweep = &mut config.sweep;
         if let Some(hours) = settings
@@ -130,6 +132,7 @@ impl DreamServiceConfig {
         sweep.batch_max_chars = settings.positive("planner_batch_max_chars", sweep.batch_max_chars);
         sweep.dry_run_max_candidates = settings
             .count("dry_run_max_candidates")
+            .filter(|limit| *limit > 0)
             .or(sweep.dry_run_max_candidates);
         if let Some(path) = settings.text("prompt_path") {
             sweep.prompt_path = path.to_owned();
@@ -137,6 +140,7 @@ impl DreamServiceConfig {
         sweep.max_tokens = settings
             .count("max_tokens")
             .and_then(|tokens| u32::try_from(tokens).ok())
+            .filter(|tokens| *tokens > 0)
             .or(sweep.max_tokens);
         sweep.min_action_confidence =
             settings.ratio("min_action_confidence", sweep.min_action_confidence);
