@@ -1070,13 +1070,6 @@ impl Loss {
     }
 }
 
-fn answer(gateway: &Gateway, tool: &str, args: &Value) -> Result<Value> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    Ok(runtime.block_on(gateway.call(tool, args)))
-}
-
 fn wait_for_blocked(db: &mut postgres::Client, table: &str, count: i64) -> Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -1098,23 +1091,51 @@ fn wait_for_blocked(db: &mut postgres::Client, table: &str, count: i64) -> Resul
     }
 }
 
-/// Calls `tool` and commits `loss` after the changing transaction has read the binding once and
-/// before it starts Git.
+/// Opens the write end once a Git child waits to read the pipe.
+fn open_when_read(pipe: &std::path::Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(pipe)
+        {
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENXIO)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            opened => return Ok(opened?),
+        }
+    }
+}
+
+/// Calls `tool` and commits `loss` while the changing transaction is in the Git reads that stand
+/// between its check of the binding and its first changing command.
 ///
 /// The SHARE lock stops the call at the write of its intent. The EXCLUSIVE lock queues behind it,
-/// so it is granted when the intent commits and stops the next transaction at the resolution row,
-/// which that transaction reads after the worktree row. An epoch rotation is no case here: it
-/// waits on the shared fence lock until that transaction ends.
-fn lose_before_git(gateway: &Gateway, loss: Loss, tool: &str, args: &Value) -> Result<Value> {
+/// so it is granted when the intent commits and stops the next transaction at the resolution row.
+/// Git's own attributes file is then a pipe, so the first attribute read waits for this test. An
+/// epoch rotation is no case here: it waits on the shared fence lock until that transaction ends.
+fn lose_before_git(
+    gateway: &Gateway,
+    runtime: &tokio::runtime::Runtime,
+    loss: Loss,
+    tool: &str,
+    args: &Value,
+) -> Result<Value> {
     const TABLE: &str = "merge_resolutions";
     let url = gateway._database.url();
+    let pipe = gateway.root.join(".git/info/attributes");
     let mut intent = connect_readwrite_without_grant(url)?;
     let mut probe = connect_readwrite_without_grant(url)?;
     std::thread::scope(|threads| {
         // Locks taken in here end before the scope joins its threads, on an error too.
         let mut before_intent = intent.transaction()?;
         before_intent.batch_execute("LOCK TABLE merge_resolutions IN SHARE MODE")?;
-        let caller = threads.spawn(|| answer(gateway, tool, args));
+        let caller = threads.spawn(|| runtime.block_on(gateway.call(tool, args)));
         wait_for_blocked(&mut probe, TABLE, 1)?;
         let change = threads.spawn(|| -> Result<()> {
             let mut after_intent = connect_readwrite_without_grant(url)?;
@@ -1122,12 +1143,20 @@ fn lose_before_git(gateway: &Gateway, loss: Loss, tool: &str, args: &Value) -> R
             let mut tx = after_intent.transaction()?;
             tx.batch_execute("LOCK TABLE merge_resolutions IN EXCLUSIVE MODE")?;
             wait_for_blocked(&mut probe, TABLE, 1)?;
-            loss.commit_in(gateway, tx)
+            fs::create_dir_all(pipe.parent().expect("attributes folder"))?;
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status()?;
+            anyhow::ensure!(made.success(), "mkfifo: {made}");
+            tx.commit()?;
+            let reader = open_when_read(&pipe);
+            // Later Git children find no file, and this one reads an empty one.
+            fs::remove_file(&pipe)?;
+            let _reader = reader?;
+            loss.commit_in(gateway, after_intent.transaction()?)
         });
         wait_for_blocked(&mut probe, TABLE, 2)?;
         before_intent.commit()?;
         let changed = change.join().expect("binding change");
-        let reply = caller.join().expect("merge caller")?;
+        let reply = caller.join().expect("merge caller");
         changed?;
         Ok(reply)
     })
@@ -1143,10 +1172,13 @@ fn start_with_git_effect(
     let mut gate = connect_readwrite_without_grant(url)?;
     let mut db = connect_readwrite_without_grant(url)?;
     let args = start_args()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     std::thread::scope(|threads| {
         let mut settlement = gate.transaction()?;
         settlement.batch_execute("LOCK TABLE merge_conflicts IN SHARE MODE")?;
-        let caller = threads.spawn(|| answer(gateway, "merge_start", &args));
+        let caller = threads.spawn(|| runtime.block_on(gateway.call("merge_start", &args)));
         wait_for_blocked(&mut db, "merge_conflicts", 1)?;
         anyhow::ensure!(
             gateway.root.join(".git/MERGE_HEAD").exists(),
@@ -1154,7 +1186,7 @@ fn start_with_git_effect(
         );
         let done = during(&mut db);
         settlement.commit()?;
-        let reply = caller.join().expect("merge caller")?;
+        let reply = caller.join().expect("merge caller");
         done?;
         Ok(reply)
     })
@@ -1176,7 +1208,10 @@ fn assert_start_refused_before_git(loss: Loss) -> Result<()> {
     incoming(&gateway, true)?;
     let head = git(root, &["rev-parse", "HEAD"])?;
     let index = fs::read(root.join(".git/index"))?;
-    let refused = lose_before_git(&gateway, loss, "merge_start", &start_args()?)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let refused = lose_before_git(&gateway, &runtime, loss, "merge_start", &start_args()?)?;
     assert!(!root.join(".git/MERGE_HEAD").exists(), "{loss:?} {refused}");
     assert_eq!(refused["error_code"], "checkout_refused", "{refused}");
     assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
@@ -1208,21 +1243,23 @@ fn assert_continuation_refused_before_git(tool: &str, phase: &str) -> Result<()>
     let gateway = Gateway::open()?;
     let root = &gateway.root;
     let target = incoming(&gateway, true)?;
-    let started = answer(&gateway, "merge_start", &start_args()?)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
     let id = json!({"resolution_id":started["resolution_id"]});
     if tool == "merge_apply" {
-        let status = answer(&gateway, "merge_status", &id)?;
-        let resolved = answer(
-            &gateway,
+        let status = runtime.block_on(gateway.call("merge_status", &id));
+        let resolved = runtime.block_on(gateway.call(
             "merge_resolve",
             &json!({"conflict_id":status["conflicts"][0]["id"],"resolved_content":"both\n"}),
-        )?;
+        ));
         assert_eq!(resolved["success"], true, "{resolved}");
     }
     let head = git(root, &["rev-parse", "HEAD"])?;
     let index = fs::read(root.join(".git/index"))?;
     let file = fs::read(root.join("README.md"))?;
-    let refused = lose_before_git(&gateway, Loss::SessionEnd, tool, &id)?;
+    let refused = lose_before_git(&gateway, &runtime, Loss::SessionEnd, tool, &id)?;
     assert_eq!(fs::read(root.join("README.md"))?, file, "{refused}");
     assert_eq!(fs::read(root.join(".git/index"))?, index, "{refused}");
     assert_eq!(refused["error_code"], "checkout_refused", "{refused}");
