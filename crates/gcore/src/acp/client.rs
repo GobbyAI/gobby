@@ -16,7 +16,9 @@ use super::launch::PROVIDER_GRACE;
 use super::launch::{env_get, plan_launch, provider_cwd};
 use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_idle_timeout};
 use super::session::accepted_directories;
-use super::transport::{LineReader, SHUTDOWN_STEPS, ShutdownStep, StderrDrain, Writer};
+use super::transport::{
+    LineReader, SHUTDOWN_STEPS, ShutdownStep, StderrDrain, Writer, next_shutdown_step,
+};
 use super::{
     AcpCallbacks, AcpClient, AcpLaunchOptions, AcpPrompt, ClientError, PreToolCallback,
     PromptInput, SessionId,
@@ -454,8 +456,10 @@ impl AcpClient {
             if matches!(process.try_wait(), Ok(None)) {
                 // Each stop step settles the whole tree before the next wait observes the
                 // provider's exit; a cancelled stop resumes its own exchange.
-                for step in SHUTDOWN_STEPS {
-                    let finished = match step {
+                let mut steps = SHUTDOWN_STEPS.into_iter();
+                let mut exited = false;
+                while let Some(step) = next_shutdown_step(&mut steps, exited) {
+                    exited = match step {
                         ShutdownStep::CloseStdin => {
                             conn.writer.close().await;
                             false
@@ -480,9 +484,6 @@ impl AcpClient {
                             false
                         }
                     };
-                    if finished {
-                        break;
-                    }
                 }
             }
         }

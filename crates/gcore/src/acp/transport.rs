@@ -247,3 +247,11 @@ pub(crate) const SHUTDOWN_STEPS: [ShutdownStep; 6] = [
     ShutdownStep::Kill,
     ShutdownStep::Wait(None),
 ];
+
+/// The ladder's next step, or `None` once the process has exited or the steps are spent.
+pub(crate) fn next_shutdown_step(
+    steps: &mut impl Iterator<Item = ShutdownStep>,
+    exited: bool,
+) -> Option<ShutdownStep> {
+    if exited { None } else { steps.next() }
+}

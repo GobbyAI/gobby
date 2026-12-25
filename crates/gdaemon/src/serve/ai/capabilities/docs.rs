@@ -16,7 +16,7 @@ const DOCUMENTS: &[&str] = &[
     "https://platform.claude.com/docs/en/build-with-claude/effort.md",
     "https://docs.factory.ai/models.md",
 ];
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 4;
 

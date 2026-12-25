@@ -57,7 +57,7 @@ impl AiHost for CatalogHost {
                         env,
                         EnvPolicy::Clear {
                             allow: ENV,
-                            overlay: Default::default(),
+                            overlay: [("GOBBY_HOOKS_DISABLED".into(), "1".into())].into(),
                         },
                     ),
                 stdin: None,

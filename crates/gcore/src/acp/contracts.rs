@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::diagnostics::initialize_diagnostic;
 use super::filesystem::{commit_atomic_write, resolve_contained as resolve_without_roots};
 use super::protocol::{cancel_preserving_interruption, prompt_idle_timeout};
-use super::transport::{SHUTDOWN_STEPS, ShutdownStep, write_rpc_result};
+use super::transport::{SHUTDOWN_STEPS, ShutdownStep, next_shutdown_step, write_rpc_result};
 
 #[test]
 fn acp_stop_uses_eof_terminate_kill_ladder() {
@@ -21,7 +21,15 @@ fn acp_stop_uses_eof_terminate_kill_ladder() {
         Kill,
         Wait(None),
     ];
-    assert_eq!(SHUTDOWN_STEPS, full);
+    // The process exits during the first wait, the second, or the final reap.
+    for expected in [&full[..2], &full[..4], &full[..]] {
+        let mut steps = SHUTDOWN_STEPS.into_iter();
+        let mut observed = Vec::new();
+        while let Some(step) = next_shutdown_step(&mut steps, observed.len() == expected.len()) {
+            observed.push(step);
+        }
+        assert_eq!(observed, expected);
+    }
 }
 
 #[tokio::test]
