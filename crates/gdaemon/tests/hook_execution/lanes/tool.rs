@@ -7,17 +7,19 @@
 //! and its shell receipt (`worktree_shell_calls`). A settled edit lands in `task_edited_files`.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
+use gobby_codeindex::jobs::trigger::{Batch, EditTrigger};
 use gobby_core::git_child::{GitExit, run_git};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::process_identity::process_birth_identity;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{HookBroadcast, LaneOverrides, WebhookPorts};
+use gobby_ingress::adapter_execution::AdapterExecution;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::ordering::Webhooks;
 use gobby_ingress::sessions::lookup::BoundSession;
@@ -238,6 +240,143 @@ fn an_allowed_edit_is_recorded_under_the_claimed_task() -> Result<()> {
     claimed.answer_with(allow, "post-tool-use", post)?;
 
     assert_eq!(claimed.edited()?, json!(["notes.rs"]));
+    Ok(())
+}
+
+fn take_index_batches(trigger: &EditTrigger) -> Vec<Batch> {
+    let mut batches = Vec::new();
+    trigger.tick_at(Instant::now(), true, |batch| batches.push(batch));
+    batches
+}
+
+#[test]
+fn a_local_edit_notifies_the_index_worker_only_on_first_delivery() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let trigger = Arc::new(EditTrigger::new());
+    let input = edit(&claimed, "notes.rs");
+    let pre = claimed.claude("PreToolUse", "Edit", input.clone(), Some(CALL));
+    let post = claimed.claude("PostToolUse", "Edit", input, Some(CALL));
+    let post = Delivery::claude("post-tool-use", EpochScope::Local, post)
+        .header(SESSION)
+        .envelope(ENVELOPE);
+
+    claimed.answer_with(allow, "pre-tool-use", pre)?;
+    claimed.write("notes.rs")?;
+    let door = binding(
+        &claimed.hub,
+        Parts {
+            edit_trigger: Some(Arc::clone(&trigger)),
+            ..Parts::with(&Recorder::new(allow))
+        },
+    );
+    let outcome = run(&door, &post)?.map_err(|error| anyhow!("door refused: {error:?}"))?;
+    assert!(!denied(&outcome.response));
+    assert_eq!(claimed.edited()?, json!(["notes.rs"]));
+    let batches = take_index_batches(&trigger);
+    assert_eq!(
+        batches,
+        [Batch {
+            root: PathBuf::from(&claimed.root),
+            files: vec![PathBuf::from("notes.rs")],
+        }],
+        "the worker queue must receive the admitted edit"
+    );
+    for batch in batches {
+        trigger.finish_at(Instant::now(), batch, Ok(Vec::new()));
+    }
+
+    let mut duplicate = post.admitted();
+    duplicate.replayed = true;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let outcome = runtime
+        .block_on(door.execute(duplicate))
+        .map_err(|error| anyhow!("duplicate door delivery refused: {error:?}"))?;
+    drop(runtime);
+    assert!(!denied(&outcome.response));
+    assert!(take_index_batches(&trigger).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failed_local_edit_leaves_the_index_worker_queue_empty() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let trigger = Arc::new(EditTrigger::new());
+    let input = edit(&claimed, "notes.rs");
+    let pre = claimed.claude("PreToolUse", "Edit", input.clone(), Some(CALL));
+    let failed = claimed.claude("PostToolUseFailure", "Edit", input, Some(CALL));
+    claimed.answer_with(allow, "pre-tool-use", pre)?;
+    claimed.write("notes.rs")?;
+    let response = claimed.answer(
+        Parts {
+            edit_trigger: Some(Arc::clone(&trigger)),
+            ..Parts::with(&Recorder::new(allow))
+        },
+        "post-tool-use-failure",
+        failed,
+    )?;
+    assert!(!denied(&response));
+    assert_eq!(claimed.edited()?, Value::Null);
+    assert!(take_index_batches(&trigger).is_empty());
+    Ok(())
+}
+
+#[test]
+fn local_edit_response_does_not_wait_for_an_in_flight_index_batch() -> Result<()> {
+    let mut absent = None;
+    for busy in [false, true] {
+        let claimed = Claimed::new("claude")?;
+        let trigger = Arc::new(EditTrigger::new());
+        let in_flight = if busy {
+            claimed.write("other.rs")?;
+            trigger.notify_file_changed(Path::new(&claimed.root), Path::new("other.rs"));
+            let mut batches = take_index_batches(&trigger);
+            assert_eq!(batches.len(), 1);
+            batches.pop()
+        } else {
+            None
+        };
+        let input = edit(&claimed, "notes.rs");
+        let pre = claimed.claude("PreToolUse", "Edit", input.clone(), Some(CALL));
+        let post = claimed.claude("PostToolUse", "Edit", input, Some(CALL));
+        claimed.answer_with(allow, "pre-tool-use", pre)?;
+        claimed.write("notes.rs")?;
+        let door = binding(
+            &claimed.hub,
+            Parts {
+                edit_trigger: busy.then(|| Arc::clone(&trigger)),
+                ..Parts::with(&Recorder::new(allow))
+            },
+        );
+        let post = Delivery::claude("post-tool-use", EpochScope::Local, post).header(SESSION);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let outcome = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), door.execute(post.admitted())).await
+        })?;
+        let response = outcome
+            .map_err(|error| anyhow!("door refused: {error:?}"))?
+            .response;
+        assert_eq!(claimed.edited()?, json!(["notes.rs"]));
+        drop(runtime);
+        if let Some(batch) = in_flight {
+            assert_eq!(absent.as_ref(), Some(&response));
+            trigger.finish_at(Instant::now(), batch, Ok(Vec::new()));
+            assert_eq!(
+                take_index_batches(&trigger),
+                [Batch {
+                    root: PathBuf::from(&claimed.root),
+                    files: vec![PathBuf::from("notes.rs")],
+                }],
+                "the edit must remain queued behind the in-flight batch"
+            );
+        } else {
+            assert!(!denied(&response));
+            absent = Some(response);
+        }
+    }
     Ok(())
 }
 

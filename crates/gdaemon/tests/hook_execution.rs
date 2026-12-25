@@ -559,6 +559,7 @@ struct Parts<D = Recorder> {
     activation: bool,
     /// The workspace reader serve inserts, which pane label announcements publish through.
     workspaces: Option<WorkspaceRead>,
+    edit_trigger: Option<Arc<gobby_codeindex::jobs::trigger::EditTrigger>>,
 }
 
 impl<D> Parts<D> {
@@ -582,6 +583,7 @@ impl<D> Parts<D> {
             status: None,
             activation: false,
             workspaces: None,
+            edit_trigger: None,
         }
     }
 }
@@ -595,6 +597,9 @@ fn with_receipts(pass: &Arc<Recorder>, receipts: &Arc<Receipts>) -> Parts {
 
 fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution {
     let mut extensions = ContextExtensions::new();
+    if let Some(trigger) = parts.edit_trigger {
+        extensions.insert_shared(trigger);
+    }
     let (config_publisher, config) = config_channel(parts.config);
     // Serve hands the door its lane handles only over the hub pool and the transcript host.
     let handles = (parts.pool && parts.transcripts)
@@ -4751,6 +4756,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         status: None,
         activation: false,
         workspaces: None,
+        edit_trigger: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",
