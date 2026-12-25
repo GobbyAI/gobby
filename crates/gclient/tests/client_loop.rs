@@ -2827,8 +2827,9 @@ async fn select_spawn_attach_terminate_loop() {
         let mock = MockDaemon::start("local-token").await;
         mock.queue_owned_terminal_id("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
         mock.use_unique_attachment_ids();
-        // The startup roster lands only after the spawn, so the client discards
-        // it as outdated and asks again.
+        // The startup roster lands while the spawn is out, which outdates the
+        // roster the spawn reads. The one asked for in its place is outdated in
+        // turn by the spawned pane, so the client reads the roster a fourth time.
         let startup_roster = mock.enqueue_held(
             "GET",
             "/api/terminals?",
@@ -2839,20 +2840,16 @@ async fn select_spawn_attach_terminate_loop() {
                 "snapshot": {"daemon_epoch": "epoch-early", "seq": 1}
             }),
         );
-        for _ in 0..2 {
-            mock.enqueue(
-                "GET",
-                "/api/terminals?",
-                200,
-                json!({
-                    "items": [
-                        {"terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "backend": "native", "state": "live"}
-                    ],
-                    "next_cursor": null,
-                    "snapshot": {"daemon_epoch": "epoch-early", "seq": 2}
-                }),
-            );
-        }
+        let spawn_reply = mock.hold_ws("workspace_op", |request| request["op"] == "tab.create");
+        let spawned_roster = json!({
+            "items": [
+                {"terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "backend": "native", "state": "live"}
+            ],
+            "next_cursor": null,
+            "snapshot": {"daemon_epoch": "epoch-early", "seq": 2}
+        });
+        mock.enqueue("GET", "/api/terminals?", 200, spawned_roster.clone());
+        let third_roster = mock.enqueue_held("GET", "/api/terminals?", 200, spawned_roster);
         let daemon = LiveDaemon::connect(mock.url(), "local-token")
             .await
             .expect("connect live daemon");
@@ -2877,8 +2874,14 @@ async fn select_spawn_attach_terminate_loop() {
             wait_for_http_requests(&mock, "GET", "/api/terminals?", 1).await;
             send_key(&input_tx, KeyCode::Char('b'), KeyModifiers::CONTROL).await;
             send_key(&input_tx, KeyCode::Char('i'), KeyModifiers::NONE).await;
-            wait_for_http_requests(&mock, "GET", "/api/terminals/", 1).await;
+            wait_until(|| workspace_ops(&mock, "tab.create").len() == 1).await;
             startup_roster.notify_one();
+            settle_live_event().await;
+            spawn_reply.notify_one();
+            wait_for_http_requests(&mock, "GET", "/api/terminals/", 1).await;
+            wait_for_http_requests(&mock, "GET", "/api/terminals?", 3).await;
+            settle_live_event().await;
+            third_roster.notify_one();
             wait_for_websocket_requests(&mock, "terminal_set_viewport", 1).await;
             assert_eq!(
                 websocket_requests(&mock, "terminal_attach")
