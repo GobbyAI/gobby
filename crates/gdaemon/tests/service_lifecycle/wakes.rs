@@ -371,6 +371,23 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
     assert!(wait_open(&daemon));
     let credentials = super::auth::credentials_for(&daemon, "grok", "0");
     let session = &credentials.session_id;
+    let settle_preparatory_receipt = |stage: &str, id: &str, response: &Value| {
+        let Some(receipt) = response
+            .get(RECEIPT_FIELD)
+            .filter(|receipt| !receipt.is_null())
+        else {
+            println!("Grok fixture {stage}: no preparatory receipt");
+            return;
+        };
+        acknowledge(&home, id, receipt);
+        assert!(
+            wait_until(WAIT, || {
+                seed_command(&daemon, &["receipt-state", session, id])["state"] == "acknowledged"
+            }),
+            "Grok fixture {stage}: expected the preparatory receipt to be acknowledged"
+        );
+        println!("Grok fixture {stage}: preparatory receipt acknowledged");
+    };
     let messages = (0..3)
         .map(|_| {
             seed_command(&daemon, &["message", session])["message_id"]
@@ -398,6 +415,7 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
     for message in &messages {
         assert!(delivered_at(&daemon, message).is_null());
     }
+    settle_preparatory_receipt("Stop", &id, &response);
     let mut prompt = tool.clone();
     prompt["hook_type"] = json!("UserPromptSubmit");
     prompt["input_data"]["hook_event_name"] = json!("UserPromptSubmit");
@@ -406,7 +424,7 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
         format!("p2p:{}", messages[0]),
         format!("p2p:{}", messages[1]),
     ];
-    for prompt_number in 0..2 {
+    for (prompt_number, stage) in ["first prompt", "second prompt"].into_iter().enumerate() {
         let id = envelope_id(now_ms());
         let (status, response) = post_hook_for_session(&daemon, &id, &prompt, Some(&credentials))
             .expect("Grok's prompt hook answered");
@@ -428,6 +446,7 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
             .filter(|id| id.starts_with("p2p:"))
             .collect::<Vec<_>>();
         assert_eq!(mailbox, expected_mailbox);
+        settle_preparatory_receipt(stage, &id, &response);
     }
     let id = envelope_id(now_ms());
     enqueue(&home, &id, &tool);
