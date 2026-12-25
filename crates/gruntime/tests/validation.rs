@@ -294,6 +294,31 @@ fn timezone_accepts_exactly_tzdata_zones() -> Result<()> {
 const FIELD_LIMIT_WAIVER: &str = "a1-config.per-key.field-limits";
 
 #[test]
+fn native_pool_share_config_validation_is_strict_and_bounded() -> Result<()> {
+    let key = "database_concurrency.native_pool_share";
+    assert_eq!(activation_of(key), Some(Activation::RestartRequired));
+    for value in ["2", "3", "4294967295"] {
+        assert_eq!(json::dumps(&validate_value(key, &parse(value)?)?), value);
+    }
+    for (value, reason) in [
+        ("1", "Input should be greater than or equal to 2"),
+        (
+            "4294967296",
+            "Input should be less than or equal to 4294967295",
+        ),
+        ("\"3\"", "Input should be a valid integer"),
+        ("3.0", "Input should be a valid integer"),
+    ] {
+        let error = validate_value(key, &parse(value)?).expect_err("invalid share must be refused");
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid value for configuration key '{key}': {reason}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn per_key_core_cases_match_python() -> Result<()> {
     let corpus = corpus()?;
     let mut failures = Vec::new();

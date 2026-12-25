@@ -2316,6 +2316,16 @@
           "default": "auto",
           "description": "Blocking database worker count, or 'auto' for CPU sizing."
         },
+        "database_concurrency.native_pool_share": {
+          "type": "integer",
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 2,
+          "description": "Maximum connections in each native PostgreSQL pool."
+        },
         "database_concurrency.pool_max_size": {
           "type": [
             "string",

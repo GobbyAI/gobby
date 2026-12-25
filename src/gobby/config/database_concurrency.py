@@ -27,6 +27,12 @@ class DatabaseConcurrencyConfig(BaseModel):
         ge=1,
         description="Milliseconds a returned pool connection may spend resetting before discard.",
     )
+    native_pool_share: StrictInt = Field(
+        default=2,
+        ge=2,
+        le=4294967295,
+        description="Maximum connections in each native PostgreSQL pool.",
+    )
 
     @field_validator(
         "pool_max_size",

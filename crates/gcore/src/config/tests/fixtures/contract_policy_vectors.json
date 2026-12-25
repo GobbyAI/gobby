@@ -1788,6 +1788,14 @@
       "activation": "restart_required",
       "export": "plain",
       "identityField": null,
+      "key": "database_concurrency.native_pool_share",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
       "key": "database_concurrency.pool_max_size",
       "public": "plain",
       "removed": false

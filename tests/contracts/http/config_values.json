@@ -335,6 +335,7 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_share": 2,
           "pool_max_size": "auto",
           "pool_recycle_timeout_ms": 1000
         },
@@ -1522,6 +1523,7 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_share": 2,
           "pool_max_size": "auto",
           "pool_recycle_timeout_ms": 1000
         },

@@ -18,6 +18,7 @@ fn keys(pool: Option<&str>, workers: Option<&str>, coverage: Option<&str>) -> St
         pool_max_size: pool.map(str::to_owned),
         executor_max_workers: workers.map(str::to_owned),
         coverage_max_concurrency: coverage.map(str::to_owned),
+        ..StoredKeys::default()
     }
 }
 
@@ -122,16 +123,29 @@ fn stored_values_are_strict_json() {
 fn four_pools_share_the_native_budget() {
     let full = resolve(StoredKeys::default(), 100).expect("a full native budget resolves");
     assert_eq!(full.native_budget, 8);
-    assert_eq!(full.share, POOL_SHARE);
+    assert_eq!(full.share, DEFAULT_POOL_SHARE);
     assert_eq!(4 * full.share, full.native_budget);
     assert_eq!(full.degraded, None);
 
     let short = resolve(keys(Some("66"), None, None), 100).expect("a short native budget resolves");
     assert_eq!(short.native_budget, 6);
-    assert_eq!(short.share, POOL_SHARE);
+    assert_eq!(short.share, DEFAULT_POOL_SHARE);
     assert_eq!(short.degraded, Some("database_pool"));
 
     let empty = resolve(StoredKeys::default(), 50).expect("an empty native budget resolves");
     assert_eq!(empty.native_budget, 0);
     assert_eq!(empty.degraded, Some("database_pool"));
+}
+
+#[test]
+fn largest_share_degrades_without_overflowing_the_budget() {
+    let stored = StoredKeys {
+        native_pool_share: Some(u32::MAX.to_string()),
+        ..StoredKeys::default()
+    };
+    let budget = resolve(stored, 123).expect("the largest share is valid");
+    assert_eq!(budget.share, u32::MAX);
+    assert_eq!(budget.native_budget, 24);
+    assert_eq!(budget.resolution.native_pool_max_size, 8);
+    assert_eq!(budget.degraded, Some("database_pool"));
 }
