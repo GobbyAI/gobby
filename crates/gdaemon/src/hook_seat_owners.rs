@@ -17,6 +17,16 @@ impl<'a> HubSeatOwners<'a> {
     pub fn new(pool: &'a Pool, hub_machine: Uuid) -> Self {
         Self { pool, hub_machine }
     }
+
+    /// Who records this TUI besides `session_id`, the thread's own row as the daemon resolved it.
+    pub async fn other_owner(
+        &self,
+        _session_id: Uuid,
+        _pid: u32,
+        _create_time: f64,
+    ) -> Result<SeatOwner, DispatchError> {
+        Ok(SeatOwner::Possible)
+    }
 }
 
 impl SeatOwners for HubSeatOwners<'_> {

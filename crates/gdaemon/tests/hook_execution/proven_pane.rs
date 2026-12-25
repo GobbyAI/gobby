@@ -35,9 +35,9 @@ const HOOK_PID: u32 = 918_273_645;
 
 /// A live process as the kernel names it.
 #[derive(Clone, Copy)]
-struct Cli {
-    pid: u32,
-    birth: f64,
+pub(super) struct Cli {
+    pub(super) pid: u32,
+    pub(super) birth: f64,
 }
 
 impl Cli {
@@ -48,7 +48,7 @@ impl Cli {
         Ok(Self { pid, birth })
     }
 
-    fn start(self) -> ProcessStart {
+    pub(super) fn start(self) -> ProcessStart {
         ProcessStart::from_unix_micros((self.birth * 1_000_000.0).round() as i64)
     }
 
@@ -74,11 +74,11 @@ impl Cli {
 }
 
 /// A shell that leads its own session, with two CLIs on the shell's controlling terminal.
-struct Shell {
+pub(super) struct Shell {
     group: Group,
     _controller: Option<OwnedFd>,
     stamp: f64,
-    cli: Cli,
+    pub(super) cli: Cli,
     nested: Cli,
 }
 
@@ -86,13 +86,16 @@ impl Shell {
     /// `with_tty` gives the session a controlling terminal of its own.
     fn spawn(with_tty: bool) -> Result<Self> {
         let mut command = Command::new("/bin/sh");
-        command
-            .args([
-                "-c",
-                "/bin/sleep 120 & echo $!; /bin/sleep 120 & echo $!; wait",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        command.args([
+            "-c",
+            "/bin/sleep 120 & echo $!; /bin/sleep 120 & echo $!; wait",
+        ]);
+        Self::launch(command, with_tty)
+    }
+
+    /// Starts the shell `command`, which prints the pid of its CLI, then that of a second process.
+    pub(super) fn launch(mut command: Command, with_tty: bool) -> Result<Self> {
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
         let controller = if with_tty {
             let (master, slave) = open_pty()?;
             command.stdin(Stdio::from(slave));
@@ -183,17 +186,23 @@ fn pane_hub(
     if holder == Some(OTHER_SESSION) {
         other_row(&hub, shell.nested)?;
     }
+    live_pane(&hub, PANE, shell, holder)?;
+    Ok(hub)
+}
+
+/// A live native terminal `id` that runs `shell` and is bound to `holder`.
+pub(super) fn live_pane(hub: &Hub, id: &str, shell: &Shell, holder: Option<&str>) -> Result<()> {
     let process = json!({"pgid": shell.group.0.id(), "start_time": shell.stamp}).to_string();
     connect_readwrite_without_grant(hub.database.url())?.execute(
         "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id,
                                 session_id, last_bound_session_id, locator, locator_key,
                                 host_epoch, process)
-         VALUES ($1::text::uuid, 'native', 'gobby', 'live', 'proven-pane', $2::text::uuid,
-                 $3::text::uuid, $4::text::uuid, $4::text::uuid, '{}', 'proven-pane',
+         VALUES ($1::text::uuid, 'native', 'gobby', 'live', $1::text, $2::text::uuid,
+                 $3::text::uuid, $4::text::uuid, $4::text::uuid, '{}', $1::text,
                  'fixture-epoch', $5::text::jsonb)",
-        &[&PANE, &HUB, &PROJECT, &holder, &process],
+        &[&id, &HUB, &PROJECT, &holder, &process],
     )?;
-    Ok(hub)
+    Ok(())
 }
 
 fn seat(
@@ -366,26 +375,28 @@ fn p4_the_next_live_hook_binds_a_row_the_processor_revived() -> Result<()> {
 /// revived it.
 #[test]
 fn p5_a_live_hook_binds_an_active_row_without_a_pane() -> Result<()> {
-    binds_from("active")
+    assert_eq!(bound_from("active")?.as_deref(), Some(SESSION));
+    Ok(())
 }
 
 /// P5, paused (FAIL at RED: the pane stays unbound). Every status that may own a terminal counts.
 #[test]
 fn p5_a_live_hook_binds_a_paused_row_without_a_pane() -> Result<()> {
-    binds_from("paused")
+    assert_eq!(bound_from("paused")?.as_deref(), Some(SESSION));
+    Ok(())
 }
 
-fn binds_from(status: &str) -> Result<()> {
+/// The session the pane is bound to after a live hook of a `status` row without a pane.
+fn bound_from(status: &str) -> Result<Option<String>> {
     let shell = Shell::spawn(true)?;
     let hub = pane_hub("claude", status, &shell.cli.context(), &shell, None)?;
 
     deliver(&hub, &token_hook(&hub, Some(shell.cli.peer())))?;
 
-    assert_eq!(pane(&hub)?.0.as_deref(), Some(SESSION));
-    Ok(())
+    Ok(pane(&hub)?.0)
 }
 
-/// L1 (FAIL at RED: the pane keeps its session). A revived row releases a pane its CLI is proven
+/// L1(FAIL at RED: the pane keeps its session). A revived row releases a pane its CLI is proven
 /// not to be in: both terminals are readable and differ.
 #[test]
 fn l1_a_revived_row_releases_a_pane_its_cli_is_not_in() -> Result<()> {

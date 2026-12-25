@@ -145,6 +145,38 @@ fn uninspectable_local_codex_hook_drops_unverified_pane_hints() {
     );
 }
 
+/// Q2 of plan 27203 (FAIL at RED on the first refusal). A proven seat is recorded only when the
+/// process ingress reads still has the proven birth. If it differs, or the process is gone, no
+/// process identity is recorded. A birth the sender supplies changes nothing.
+#[test]
+fn a_proven_seat_is_recorded_only_with_its_proven_birth() {
+    for supplied in [42.5, 9.0] {
+        let context = json!({
+            "parent_pid": 51, "parent_create_time": supplied, "tty": "seat-tty",
+            "gobby_terminal_id": "seat-terminal", "terminal_label": "kept",
+        });
+        let enrich = |proven_birth, running: bool| {
+            let context = context.as_object().cloned();
+            let scope = Some(EpochScope::Local);
+            enrich_owned_terminal_context(context, None, scope, proven_birth, |_| {
+                running.then(fixture_facts)
+            })
+            .map(Value::Object)
+        };
+        let recorded = json!({
+            "parent_pid": 51, "parent_create_time": 42.5, "parent_name": "fixture-seat",
+            "tty": "seat-tty", "gobby_terminal_id": "seat-terminal", "terminal_label": "kept",
+        });
+        for proven_birth in [None, Some(42.5)] {
+            let output = enrich(proven_birth, true);
+            assert_eq!(output, Some(recorded.clone()), "{proven_birth:?}");
+        }
+        let refused = Some(json!({"terminal_label": "kept"}));
+        assert_eq!(enrich(Some(40.5), true), refused, "another birth");
+        assert_eq!(enrich(Some(42.5), false), refused, "a process that is gone");
+    }
+}
+
 /// T1 (RED 5376, PASS guard). A local parent that is Codex's shared app-server worker names no
 /// single session, so the whole process identity is cleared and nothing else is
 /// (`record_local_parent`). No other test reached this branch.

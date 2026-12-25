@@ -5,6 +5,7 @@
 //! The worker is the kernel-verified peer's parent, never anything the payload names.
 
 use std::collections::HashSet;
+use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -14,13 +15,15 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::process_identity::process_birth_identity;
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
-use serde_json::json;
+use gobby_test_support::signed_bash::{LaunchDir, launch_dir, link_signed_bash};
+use serde_json::{Value, json};
 
+use super::super::proven_pane::{Cli, Shell, live_pane};
 use super::super::{
     Built, Delivery, EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder, RuleDriver, SESSION,
     allow, binding, codex_port, node, run,
 };
-use super::{CLI_START, OTHER_PID, OWNER_PID, OwnerSeen};
+use super::{CLI_START, OTHER_PID, OWNER_PID, Owner, OwnerSeen};
 
 /// A hook process whose parent is the shared worker `pid`, started at `start` seconds.
 fn worker(pid: u32, start: i64) -> VerifiedSocketPeer {
@@ -301,5 +304,253 @@ fn t6_a_nodes_shared_worker_is_refused() -> Result<()> {
     let outcome = through_door(&hub, &start)?;
     assert_eq!(claim_refusal(&outcome), Some("claimant_unverified"));
     assert_eq!(registered(&hub)?, None, "nothing is registered");
+    Ok(())
+}
+
+/// A thread of the shared host, its session row, and the pane its TUI runs in.
+struct Thread {
+    id: &'static str,
+    session: &'static str,
+    pane: &'static str,
+}
+
+const FIRST: Thread = Thread {
+    id: "019b5000-0000-7000-8000-00000000000a",
+    session: "81818181-2222-4333-8444-555555555551",
+    pane: "82828282-2222-4333-8444-555555555551",
+};
+const SECOND: Thread = Thread {
+    id: "019b5000-0000-7000-8000-00000000000b",
+    session: "81818181-2222-4333-8444-555555555552",
+    pane: "82828282-2222-4333-8444-555555555552",
+};
+
+/// A directory whose `codex` is bash, which runs the file its first argument names. The kernel
+/// then names each process `codex`, with a real Codex command line. No row starts Codex.
+struct CodexDir(LaunchDir);
+
+impl CodexDir {
+    fn new() -> Result<Self> {
+        let dir = launch_dir()?;
+        link_signed_bash(&dir.path().join("codex"))?;
+        for subcommand in ["app-server", "resume"] {
+            let script = "echo $$\n/bin/sleep 120 &\necho $!\nwait\n";
+            std::fs::write(dir.path().join(subcommand), script)?;
+        }
+        Ok(Self(dir))
+    }
+
+    fn socket(&self) -> String {
+        format!("unix://{}/host.sock", self.0.path().display())
+    }
+
+    /// `codex` with `arguments`, in `pane` on a terminal of its own when it has one.
+    fn launch(&self, arguments: &[&str], pane: Option<&str>) -> Result<Shell> {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#""$0" "$@" & wait"#])
+            .arg(self.0.path().join("codex"))
+            .args(arguments)
+            .current_dir(self.0.path())
+            .env_remove("GOBBY_TERMINAL_ID");
+        if let Some(pane) = pane {
+            command.env("GOBBY_TERMINAL_ID", pane);
+        }
+        Shell::launch(command, pane.is_some())
+    }
+
+    fn host(&self) -> Result<Shell> {
+        self.launch(&["app-server", "--listen", &self.socket()], None)
+    }
+
+    /// The TUI that resumes `thread` on this directory's host, in the thread's pane.
+    fn tui(&self, thread: &Thread) -> Result<Shell> {
+        let arguments = ["resume", "--remote", &self.socket(), thread.id];
+        self.launch(&arguments, Some(thread.pane))
+    }
+}
+
+/// Stores `thread` as a live terminal row older than any TUI here, registered to `host`, with
+/// `context` and its pane running `tui`.
+fn seed_thread(hub: &Hub, thread: &Thread, host: Cli, tui: &Shell, context: &Value) -> Result<()> {
+    hub.session(thread.session, thread.id, HUB, "codex", PROJECT)?;
+    let mut client = connect_readwrite_without_grant(hub.database.url())?;
+    client.execute(
+        "UPDATE sessions SET session_type = 'terminal', status = 'active',
+             created_at = now() - interval '1 hour', terminal_context = $1::text::jsonb
+         WHERE id = $2::text::uuid",
+        &[&context.to_string(), &thread.session],
+    )?;
+    client.execute(
+        "INSERT INTO codex_thread_hosts (machine_id, external_id, host_pid, host_create_time)
+         VALUES ($1, $2, $3, $4)",
+        &[&HUB, &thread.id, &i32::try_from(host.pid)?, &host.birth],
+    )?;
+    live_pane(hub, thread.pane, tui, None)
+}
+
+/// A hook of `thread` from a child of the shared host, whose body carries `context`.
+fn thread_hook(
+    hub: &Hub,
+    thread: &Thread,
+    hook_type: &'static str,
+    host: Cli,
+    context: &Value,
+) -> Delivery {
+    let input = json!({
+        "session_id": thread.id,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": hook_type,
+        "source": "resume",
+        "prompt": "go on",
+        "reason": "other",
+        "terminal_context": context,
+    });
+    let claimant = PeerClaimant::SharedHost {
+        parent_pid: host.pid,
+        start: host.start(),
+    };
+    let peer = VerifiedSocketPeer::new(super::HOOK_PID, host.start(), Some(claimant));
+    Delivery::claude(hook_type, EpochScope::Local, input)
+        .source("codex")
+        .header(thread.session)
+        .hub_key()
+        .peer(Some(peer))
+}
+
+/// Sends `thread`'s resume and then its first prompt, both of which the door admits.
+fn resume_and_prompt(hub: &Hub, thread: &Thread, host: Cli, context: &Value) -> Result<()> {
+    for hook_type in ["SessionStart", "UserPromptSubmit"] {
+        through_door(hub, &thread_hook(hub, thread, hook_type, host, context))?
+            .map_err(|error| anyhow::anyhow!("{hook_type} refused: {error:?}"))?;
+    }
+    Ok(())
+}
+
+/// The status and terminal context stored for `thread`.
+fn stored(hub: &Hub, thread: &Thread) -> Result<(String, Value)> {
+    let row = connect_readwrite_without_grant(hub.database.url())?.query_one(
+        "SELECT status, terminal_context FROM sessions WHERE id = $1::text::uuid",
+        &[&thread.session],
+    )?;
+    Ok((row.get(0), row.get(1)))
+}
+
+/// The session `thread`'s pane is bound to.
+fn pane_holder(hub: &Hub, thread: &Thread) -> Result<Option<String>> {
+    let row = connect_readwrite_without_grant(hub.database.url())?.query_one(
+        "SELECT session_id::text FROM terminals WHERE id = $1::text::uuid",
+        &[&thread.pane],
+    )?;
+    Ok(row.get(0))
+}
+
+/// R1 of plan 27203 (FAIL at RED on the first recorded pid). Two threads on one host, each
+/// resumed by its own TUI, record that TUI and bind its pane. The second thread's hooks change
+/// neither the first thread's row nor its pane.
+#[test]
+fn two_threads_on_one_host_bind_their_own_panes() -> Result<()> {
+    let codex = CodexDir::new()?;
+    let host = codex.host()?;
+    let hub = Hub::new(Some(HUB))?;
+    ensure_capability_signing_key(&hub.home)?;
+    let seats = [(FIRST, codex.tui(&FIRST)?), (SECOND, codex.tui(&SECOND)?)];
+    for (thread, tui) in &seats {
+        seed_thread(&hub, thread, host.cli, tui, &json!({}))?;
+    }
+
+    for (thread, tui) in &seats {
+        resume_and_prompt(&hub, thread, host.cli, &json!({}))?;
+        let recorded = stored(&hub, thread)?.1;
+        assert_eq!(recorded["parent_pid"], json!(tui.cli.pid), "{}", thread.id);
+        let holder = pane_holder(&hub, thread)?;
+        assert_eq!(holder.as_deref(), Some(thread.session), "{}", thread.id);
+    }
+    let first = stored(&hub, &FIRST)?.1;
+    assert_eq!(first["parent_pid"], json!(seats[0].1.cli.pid));
+    assert_eq!(pane_holder(&hub, &FIRST)?.as_deref(), Some(FIRST.session));
+    Ok(())
+}
+
+/// R5 of plan 27203 (FAIL at RED on the stored pid). A proven seat replaces every process key
+/// the worker's hook carries, the terminal id inherited from its environment included. The
+/// stored birth is the one the kernel gives the TUI, whatever birth the body names.
+#[test]
+fn a_proven_seat_replaces_the_workers_identity() -> Result<()> {
+    let codex = CodexDir::new()?;
+    let (host, tui) = (codex.host()?, codex.tui(&FIRST)?);
+    for birth in [host.cli.birth, tui.cli.birth] {
+        let hub = Hub::new(Some(HUB))?;
+        ensure_capability_signing_key(&hub.home)?;
+        seed_thread(&hub, &FIRST, host.cli, &tui, &json!({}))?;
+        let inherited = json!({
+            "parent_create_time": birth,
+            "parent_name": "worker",
+            "tty": "worker-tty",
+            "term_program": "worker-term",
+            "gobby_terminal_id": SECOND.pane,
+            "gobby_pane_ref": "worker-pane",
+        });
+        resume_and_prompt(&hub, &FIRST, host.cli, &inherited)?;
+
+        let recorded = stored(&hub, &FIRST)?.1;
+        assert_eq!(recorded["parent_pid"], json!(tui.cli.pid));
+        assert_eq!(recorded["parent_create_time"], json!(tui.cli.birth));
+        for key in [
+            "parent_name",
+            "tty",
+            "term_program",
+            "gobby_terminal_id",
+            "gobby_pane_ref",
+        ] {
+            assert_ne!(recorded.get(key), inherited.get(key), "{key}");
+        }
+    }
+    Ok(())
+}
+
+/// R6 of plan 27203 (PASS at RED, guard). An end from the worker names no TUI. It stays an
+/// outsider to a thread whose recorded TUI still runs, so no rule pass runs and the row stands.
+#[test]
+fn an_end_from_the_worker_names_no_tui() -> Result<()> {
+    let codex = CodexDir::new()?;
+    let (host, tui) = (codex.host()?, codex.tui(&FIRST)?);
+    let hub = Hub::new(Some(HUB))?;
+    let seat = json!({"parent_pid": tui.cli.pid, "parent_create_time": tui.cli.birth});
+    seed_thread(&hub, &FIRST, host.cli, &tui, &seat)?;
+    let before = stored(&hub, &FIRST)?;
+
+    let seen = Arc::new(OwnerSeen::default());
+    let end = thread_hook(&hub, &FIRST, "SessionEnd", host.cli, &json!({}));
+    let outcome = through_door_to(&hub, &seen, &end)?;
+
+    assert!(outcome.is_ok(), "the end is answered: {outcome:?}");
+    assert_eq!(seen.owners()?, Vec::<Owner>::new(), "no rule pass runs");
+    assert_eq!(stored(&hub, &FIRST)?, before, "the row is unchanged");
+    Ok(())
+}
+
+/// J3 of #27262 (PASS at RED, guard). An ended thread's row records the TUI that now names this
+/// thread. A body that names that row as its own session does not hide it, so nothing is bound.
+#[test]
+fn a_body_that_names_another_owner_hides_no_owner() -> Result<()> {
+    let codex = CodexDir::new()?;
+    let (host, tui) = (codex.host()?, codex.tui(&FIRST)?);
+    let hub = Hub::new(Some(HUB))?;
+    ensure_capability_signing_key(&hub.home)?;
+    seed_thread(&hub, &FIRST, host.cli, &tui, &json!({}))?;
+    let seat = json!({"parent_pid": tui.cli.pid, "parent_create_time": tui.cli.birth});
+    seed_thread(&hub, &SECOND, host.cli, &tui, &seat)?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "UPDATE sessions SET status = 'expired' WHERE id = $1::text::uuid",
+        &[&SECOND.session],
+    )?;
+
+    let named = json!({"gobby_session_id": SECOND.session});
+    resume_and_prompt(&hub, &FIRST, host.cli, &named)?;
+
+    assert_eq!(stored(&hub, &FIRST)?.1.get("parent_pid"), None);
+    assert_eq!(pane_holder(&hub, &FIRST)?, None);
     Ok(())
 }

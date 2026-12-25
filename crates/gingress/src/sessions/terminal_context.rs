@@ -53,7 +53,8 @@ pub(super) async fn enrich_admitted_context(event: &mut HookEvent, scope: EpochS
         let cwd = cwd.map(str::to_owned);
         enriched = runtime
             .spawn_blocking(move || {
-                enrich_owned_terminal_context(context, cwd.as_deref(), Some(scope), process_facts)
+                let cwd = cwd.as_deref();
+                enrich_owned_terminal_context(context, cwd, Some(scope), None, process_facts)
             })
             .await
             .ok()
@@ -81,13 +82,15 @@ fn enrich_terminal_context(
     scope: Option<EpochScope>,
     inspect: impl FnMut(u32) -> Option<ProcessFacts>,
 ) -> Option<Map<String, Value>> {
-    enrich_owned_terminal_context(context.cloned(), cwd, scope, inspect)
+    enrich_owned_terminal_context(context.cloned(), cwd, scope, None, inspect)
 }
 
+/// `_proven_birth` is the birth of the seat the daemon proved for `parent_pid`, if it proved one.
 fn enrich_owned_terminal_context(
     context: Option<Map<String, Value>>,
     cwd: Option<&str>,
     scope: Option<EpochScope>,
+    _proven_birth: Option<f64>,
     mut inspect: impl FnMut(u32) -> Option<ProcessFacts>,
 ) -> Option<Map<String, Value>> {
     let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty());
