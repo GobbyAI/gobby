@@ -226,8 +226,8 @@ fn compose(
             let pool = Arc::clone(&event_pool);
             let publisher = Arc::clone(&publisher);
             async move {
-                if let Err(error) = publish(&pool, &*publisher, id).await {
-                    tracing::warn!(target: "gobby.lifecycle", %id, %error, "cron event unavailable");
+                if publish(&pool, &*publisher, id).await.is_err() {
+                    tracing::warn!(target: "gobby.lifecycle", %id, "cron event unavailable");
                 }
             }
         },
