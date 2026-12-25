@@ -909,6 +909,61 @@ pub(crate) fn delivery(source: &str, hook_type: &str, input_data: Value) -> Valu
     })
 }
 
+pub(crate) async fn run_block_and_replay(url: &str) {
+    let seed_url = url.to_owned();
+    tokio::task::spawn_blocking(move || seed_rule_hub(&seed_url))
+        .await
+        .expect("seed the ingress rules");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let (_checkout, project) = checkout();
+    let (door, _hook_door, _context) =
+        composed_door(&home.path, unkeyed_resolver(), run_pool(url)).await;
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let start = delivery(
+        "claude",
+        "session-start",
+        claude_payload(&project, "SessionStart", json!({"source": "startup"})),
+    );
+    let start = door
+        .handle(
+            hook_post("n-1767225600000-fixture-stats-start", &start, None),
+            peer,
+            false,
+        )
+        .await;
+    let start = observe(start).await;
+    assert_eq!(start["status"], 200, "fixture session start: {start}");
+
+    let body = delivery(
+        "claude",
+        "pre-tool-use",
+        claude_payload(
+            &project,
+            "PreToolUse",
+            json!({
+                "tool_name": "Bash",
+                "tool_input": {"command": "rm -rf build"},
+                "tool_use_id": "toolu_fixture_stats_denial",
+            }),
+        ),
+    );
+    let envelope_id = "n-1767225600000-fixture-stats-denial";
+    let blocked = door
+        .handle(hook_post(envelope_id, &body, None), peer, false)
+        .await;
+    let blocked = observe(blocked).await;
+    let denial = expected(&corpus_rows("rule_outcomes")["denial"]);
+    assert_eq!(blocked["status"], denial["status"]);
+    assert_eq!(
+        blocked["body"]["hookSpecificOutput"],
+        denial["body"]["hookSpecificOutput"]
+    );
+    let replay = door
+        .handle(hook_post(envelope_id, &body, None), peer, false)
+        .await;
+    assert_eq!(replay.status().as_u16(), 200);
+}
+
 /// The platform session id is minted per run; the recorder scrubs it to `<session>`.
 fn scrub_session(value: Value) -> Value {
     match value {

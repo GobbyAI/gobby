@@ -4,6 +4,7 @@ use thiserror::Error;
 pub mod pool_budget;
 
 pub const BOOTSTRAP_POOL_SIZE: u32 = 2;
+pub(crate) const MINIMUM_SHARE: u32 = 2;
 pub const MIN_POOL_SIZE: u32 = 32;
 pub const NATIVE_POOL_MAX_SIZE: u32 = 8;
 pub const MIN_EXECUTOR_WORKERS: u32 = 8;

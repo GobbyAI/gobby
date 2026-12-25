@@ -17,6 +17,7 @@
 
 mod acks;
 mod barrier;
+mod classification;
 pub(crate) mod periodic;
 mod registration;
 mod replay_binding;

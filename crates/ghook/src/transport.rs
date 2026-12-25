@@ -84,6 +84,20 @@ impl DeliveryReport {
         self.retry_kind().as_deref() == Some("adapter_timeout")
     }
 
+    pub(crate) fn is_stall(&self) -> bool {
+        matches!(
+            self.failure_kind,
+            Some(DeliveryFailureKind::Connect | DeliveryFailureKind::Timeout)
+        ) || self.is_adapter_timeout()
+            || self.is_retry_backpressure()
+            || (self.status_code == Some(503)
+                && self
+                    .response_body
+                    .as_deref()
+                    .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                    .is_some_and(|body| body["code"] == "shutdown_in_progress"))
+    }
+
     fn retry_payload(&self) -> Option<serde_json::Value> {
         if self.status_code != Some(503) {
             return None;

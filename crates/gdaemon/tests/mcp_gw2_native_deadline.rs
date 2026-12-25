@@ -93,7 +93,15 @@ fn versioned_failure_call(
     agent: &AgentSession,
     deadline: Instant,
 ) -> (u16, String) {
-    let headers = with(agent.headers(), "x-gobby-mcp-wrapper-protocol-version", "1");
+    versioned_failure_call_as(harness, agent.headers(), deadline)
+}
+
+fn versioned_failure_call_as(
+    harness: &GatewayHarness,
+    headers: Vec<(&'static str, String)>,
+    deadline: Instant,
+) -> (u16, String) {
+    let headers = with(headers, "x-gobby-mcp-wrapper-protocol-version", "1");
     let call_id = uuid::Uuid::new_v4().to_string();
     let headers = with(headers, "x-gobby-call-id", &call_id);
     harness.post_with_deadline(
@@ -694,4 +702,101 @@ fn missing_failure_record_keeps_a_synthetic_block_eligible() {
         [run(GET_TASK, &recorded.session_id)]
     );
     harness.teardown();
+}
+
+/// The lineage a cleared pane's call is made under: its run's recorded successor, or that
+/// lineage with one term broken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lineage {
+    Live,
+    ForeignPair,
+    OtherMachine,
+    FinishedRun,
+    Unlinked,
+}
+
+/// How many sessions hold a recorded tool error.
+fn sessions_with_open_errors(harness: &GatewayHarness) -> i64 {
+    harness.query(
+        "SELECT count(*) FROM session_variables WHERE variables ? $1",
+        &[&OPEN_ERRORS],
+    )[0]
+    .get(0)
+}
+
+/// #27171 gate 3, the R3-3 fence row (FAIL at RED for the live successor). A cleared pane's
+/// Native call that fails before dispatch is recorded inside the rule failure fence, on its
+/// run's recorded successor, as the original session's would be. Each broken lineage term (a
+/// foreign pair, the successor on another machine, a finished run, a successor that does not
+/// name the run) records nothing. `ordinary_native_failure_records_the_error_before_returning_its_original_answer`
+/// is the control for the row's own token.
+#[test]
+fn a_run_successors_pre_dispatch_failure_is_recorded_only_for_the_live_runs_recorded_successor() {
+    let mut recorded = Vec::new();
+    // The live case runs last so that every broken term is checked before its detail fails.
+    for lineage in [
+        Lineage::ForeignPair,
+        Lineage::OtherMachine,
+        Lineage::FinishedRun,
+        Lineage::Unlinked,
+        Lineage::Live,
+    ] {
+        let harness = native_harness();
+        seed_tasks(&harness);
+        create_counting_rule(&harness);
+        let agent = harness.agent_session(SEED_PROJECT_ID);
+        assert_files(&post(
+            &harness,
+            CALL_PATH,
+            &agent.headers(),
+            &call_body(OPS, GET_FILES, TASK),
+        ));
+        let mut headers = agent.headers();
+        let successor = match lineage {
+            Lineage::OtherMachine => clear_onto_another_machine(&harness, &agent),
+            _ => harness.clear(&agent),
+        };
+        match lineage {
+            Lineage::ForeignPair => {
+                let other = harness.agent_session(SEED_PROJECT_ID);
+                headers = with(headers, "x-gobby-session-id", &other.session_id);
+            }
+            Lineage::FinishedRun => {
+                harness.execute(
+                    "UPDATE agent_runs SET status = 'completed'
+                     WHERE child_session_id = $1::text::uuid",
+                    &[&successor],
+                );
+            }
+            Lineage::Unlinked => {
+                harness.execute(
+                    "UPDATE sessions SET agent_run_id = NULL WHERE id = $1::text::uuid",
+                    &[&successor],
+                );
+            }
+            Lineage::Live | Lineage::OtherMachine => {}
+        }
+        let before = sessions_with_open_errors(&harness);
+
+        refuse_policy_merge(&harness, Duration::ZERO);
+        let answer = versioned_failure_call_as(&harness, headers, Instant::now() + CLIENT_BOUND);
+        if sessions_with_open_errors(&harness) > before {
+            recorded.push(lineage);
+        }
+        if lineage == Lineage::Live {
+            assert_eq!(answer, ordinary_failure_wire(), "the successor's answer");
+            let errors = session_variables(&harness, &successor)[OPEN_ERRORS].clone();
+            let errors = errors.as_array().map_or(&[][..], Vec::as_slice);
+            assert_eq!(errors.len(), 1, "one error on the successor: {errors:?}");
+            assert_eq!(errors[0]["count"], json!(1));
+            assert_eq!(errors[0]["tool"], json!(format!("{TASKS}/{GET_TASK}")));
+            assert_eq!(errors[0]["target_key"], json!(target_key()));
+        }
+        harness.teardown();
+    }
+    assert_eq!(
+        recorded,
+        [Lineage::Live],
+        "only the live run's recorded successor records the failure"
+    );
 }

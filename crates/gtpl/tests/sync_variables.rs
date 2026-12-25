@@ -534,3 +534,47 @@ fn variable_sync_keeps_large_float_idempotent() {
         assert!(fixture.notifications().is_empty());
     }
 }
+
+/// Bundled defaults may name an edit ledger: the sync loads them, though no one may author them.
+#[test]
+fn variable_sync_loads_defaults_for_the_edit_ledgers() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let mut names = [
+        "task_edited_checkout_hashes",
+        "task_edited_checkout_times",
+        "task_live_edit_starts",
+        "task_edited_file_times",
+        "task_edited_file_checkouts_history",
+        "task_edited_file_checkouts_history_started_at",
+        "session_edited_files",
+        "task_edited_files",
+    ];
+    names.sort_unstable();
+    let contents = names.iter().fold("variables:\n".to_owned(), |yaml, name| {
+        yaml + &format!("  {name}:\n    value: {{}}\n")
+    });
+    let files = BTreeMap::from([(
+        "shared/workflows/variables/fixture.yaml".to_owned(),
+        contents,
+    )]);
+    assert_eq!(
+        fixture.sync(&files),
+        json!({
+            "success": true, "synced": 8, "updated": 0, "skipped": 0, "orphaned": 0,
+            "errors": [],
+        })
+    );
+    let rows = fixture.rows();
+    let mut loaded: Vec<_> = rows
+        .iter()
+        .map(|row| (text(&row["name"]), &row["default_value"], &row["enabled"]))
+        .collect();
+    // The database's collation orders these names differently.
+    loaded.sort_unstable_by_key(|(name, ..)| *name);
+    let (empty, enabled) = (json!({}), json!(true));
+    let expected: Vec<_> = names.iter().map(|name| (*name, &empty, &enabled)).collect();
+    assert_eq!(loaded, expected);
+}

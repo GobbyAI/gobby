@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use gobby_core::git_child::GitExit;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::{BoundedScope, LockTarget, Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{BoundedScope, Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{SessionVariableMutation, SessionVariableTransfer, mutate_in};
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::variables::full_layered_variables;
 use gobby_workflows::engine::FactReads;
 use gobby_workflows::engine::observers::Read;
@@ -22,6 +23,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::hook_fact_reads::HookFactReads;
+use crate::hook_handlers::shell_receipts::{lock_checkout, overlaps};
 use ledger::{CALLS, EDIT_KEYS};
 
 pub(crate) use claim::ClaimSpent;
@@ -229,11 +231,14 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             return Ok(());
         }
         let now = ledger::epoch(OffsetDateTime::now_utc());
-        let lock = EditCallsLock(scope);
         let refusal = self
             .pool
-            .transaction(Some(&lock), async |tx| -> anyhow::Result<_> {
-                let members = lock_call_members(tx, scope).await?;
+            .transaction(None, async |tx| -> anyhow::Result<_> {
+                let roots = match id {
+                    Some(_) => registered_roots(tx, scope, reservation_targets).await?,
+                    None => BTreeSet::new(),
+                };
+                let peers = lock_calls(tx, scope, &roots, now).await?;
                 admitted_workspace(tx, scope, event, true).await?;
                 let variables = full_layered_variables(tx, scope.session).await?;
                 let event_time = ledger::epoch(event.timestamp);
@@ -244,9 +249,8 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     }
                 }
                 let Some(id) = id else { return Ok(None) };
-                let roots = registered_roots(tx, scope, reservation_targets).await?;
                 if !roots.is_empty() {
-                    let overlaps = mark_other_calls(tx, scope, &members, &roots, now).await?;
+                    let overlaps = mark_other_calls(tx, scope, &peers, &roots, now).await?;
                     mutate_in(tx, scope.session, &[CALLS], false, |variables| {
                         ledger::register_calls(variables, id, &roots, &overlaps, now);
                         ((), true)
@@ -278,22 +282,17 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         let Some(id) = ledger::execution_id(event) else {
             return Ok(());
         };
-        let lock = EditCallsLock(scope);
+        let now = ledger::epoch(OffsetDateTime::now_utc());
         self.pool
-            .transaction(Some(&lock), async |tx| {
-                let members = lock_call_members(tx, scope).await?;
+            .transaction(None, async |tx| {
+                // This read only names the checkouts to lock. The one under the locks decides.
+                let locked = release_roots(tx, scope, id).await?;
+                let peers = lock_calls(tx, scope, &locked, now).await?;
                 admitted_workspace(tx, scope, event, true).await?;
-                let variables = full_layered_variables(tx, scope.session).await?;
-                let roots = ledger::release_roots(&variables, id);
+                let mut roots = release_roots(tx, scope, id).await?;
+                roots.retain(|root| locked.contains(root));
                 if !roots.is_empty() {
-                    mark_other_calls(
-                        tx,
-                        scope,
-                        &members,
-                        &roots,
-                        ledger::epoch(OffsetDateTime::now_utc()),
-                    )
-                    .await?;
+                    mark_other_calls(tx, scope, &peers, &roots, now).await?;
                     mutate_in(tx, scope.session, &[CALLS], false, |variables| {
                         ((), ledger::remove_calls(variables, id, &roots))
                     })
@@ -539,21 +538,6 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
     }
 }
 
-struct EditCallsLock(HookEditScope);
-
-impl LockTarget for EditCallsLock {
-    fn priority(&self) -> i32 {
-        940
-    }
-
-    fn keys(&self) -> Vec<String> {
-        vec![format!(
-            "hook_edit_calls:{}:{}",
-            self.0.project, self.0.machine
-        )]
-    }
-}
-
 fn sequencer_refusal() -> EditReservationError {
     EditReservationError::Refused(SEQUENCER_REFUSAL.into())
 }
@@ -573,7 +557,7 @@ async fn admitted_workspace(
         "edit admission machine disagrees with checkout epoch"
     );
     let query = if lock {
-        "SELECT workspace_path FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 AND source = $4 FOR UPDATE"
+        "SELECT workspace_path FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 AND source = $4 FOR NO KEY UPDATE"
     } else {
         "SELECT workspace_path FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 AND source = $4"
     };
@@ -605,34 +589,56 @@ async fn resolve_target(
         .flatten()
 }
 
-async fn lock_call_members(
+/// Locks the checkouts in path order, then this session's variables with those of each other
+/// session that has a current call there. Returns those other sessions.
+async fn lock_calls(
     tx: &Transaction<'_>,
     scope: HookEditScope,
-) -> anyhow::Result<Vec<Uuid>> {
-    let rows = tx
-        .query(
-            "SELECT s.id FROM sessions s JOIN session_variables v ON v.session_id = s.id
-         WHERE s.project_id = $1 AND s.machine_id = $2 AND v.variables ? 'worktree_shell_calls'",
-            &[&scope.project, &scope.machine],
-        )
+    roots: &BTreeSet<String>,
+    now: f64,
+) -> anyhow::Result<BTreeSet<Uuid>> {
+    let calls = HookMutationScope {
+        machine_id: scope.machine,
+        project_id: scope.project,
+    };
+    for root in roots {
+        lock_checkout(tx, calls, root).await?;
+    }
+    let mut peers = BTreeSet::new();
+    for root in roots {
+        peers.extend(
+            overlaps(tx, calls, scope.session, root, now)
+                .await?
+                .into_keys(),
+        );
+    }
+    let sessions = peers.iter().copied().chain([scope.session]);
+    tx.acquire_lock(&SessionVariableTransfer::new(sessions))
         .await?;
-    let members =
-        SessionVariableTransfer::new(rows.iter().map(|row| row.get(0)).chain([scope.session]));
-    tx.acquire_lock(&members).await?;
-    Ok(members.session_ids().to_vec())
+    Ok(peers)
+}
+
+/// The checkouts where this session has an edit call named `id`.
+async fn release_roots(
+    tx: &Transaction<'_>,
+    scope: HookEditScope,
+    id: &str,
+) -> anyhow::Result<BTreeSet<String>> {
+    let variables = full_layered_variables(tx, scope.session).await?;
+    Ok(ledger::release_roots(&variables, id))
 }
 
 async fn mark_other_calls(
     tx: &Transaction<'_>,
     scope: HookEditScope,
-    members: &[Uuid],
+    peers: &BTreeSet<Uuid>,
     roots: &BTreeSet<String>,
     now: f64,
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut overlaps = BTreeSet::new();
-    for &session in members.iter().filter(|&&session| session != scope.session) {
+    for &session in peers {
         let scoped = tx.query_opt(
-            "SELECT id FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 FOR UPDATE",
+            "SELECT id FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 FOR NO KEY UPDATE",
             &[&session, &scope.project, &scope.machine],
         ).await?.is_some();
         if scoped {

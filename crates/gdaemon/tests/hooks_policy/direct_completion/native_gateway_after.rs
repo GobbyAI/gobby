@@ -27,6 +27,7 @@ use gobby_workflows::event::SessionSource;
 use gobby_workflows::evidence::tool_errors::extract_target_key;
 
 use super::*;
+use crate::hooks_policy::run_successor::{self, Break, run_claims};
 use crate::hooks_policy::stored_step;
 
 const READY: &str = "fixture_ready";
@@ -749,5 +750,53 @@ fn native_after_accepts_the_same_session_after_terminalization() -> Result<()> {
         Some(&json!(true))
     );
     assert_eq!(stored_step(&harness.hub)?.as_deref(), Some("ready"));
+    Ok(())
+}
+
+/// The admitted request of a verified run token naming `run`, minted for the session the
+/// fixture session succeeded.
+fn run_bearer(run: &str) -> axum::http::request::Parts {
+    let (mut inbound, ()) = Request::new(()).into_parts();
+    inbound
+        .extensions
+        .insert(Admission::Admitted(Caller::Agent(run_claims(run))));
+    inbound.extensions.insert(VerifiedCredential::Bearer {
+        authorization: HeaderValue::from_static("Bearer fixture-run-token"),
+        bound: HeaderMap::new(),
+    });
+    inbound
+}
+
+/// #27171 gate 2 (FAIL at RED for the live successor). A cleared pane's run token speaks for
+/// its run's recorded successor, so the gateway step is completed directly and leaves one
+/// consumable mark. Each broken lineage term (a foreign pair, the run on another machine, a
+/// finished run, a run the row does not name back) leaves none.
+/// `native_after_completes_step_once` is the control: the row's own bearer marks it with the
+/// same lineage recorded.
+#[test]
+fn a_run_successors_native_call_is_completed_directly_only_for_the_live_runs_recorded_successor()
+-> Result<()> {
+    let mut marked = Vec::new();
+    for lineage in Break::ALL {
+        let harness = Harness::new()?;
+        harness.seed_step()?;
+        let run = run_successor::seed(&harness.hub)?;
+        let token = lineage.apply(&harness.hub, &run)?;
+        harness.call_as(
+            &run_bearer(&token),
+            "after",
+            false,
+            Arc::clone(&harness.gateway),
+            None,
+        )?;
+        if harness.mark_count()? == 1 {
+            marked.push(lineage);
+        }
+    }
+    assert_eq!(
+        marked,
+        [Break::None],
+        "only the live run's recorded successor is completed directly"
+    );
     Ok(())
 }

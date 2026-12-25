@@ -33,7 +33,7 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 /// The bound on every wait in this suite.
-pub(super) const WAIT: Duration = Duration::from_secs(10);
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
 /// The injected ingress clock, in whole seconds since the epoch; zero reads wall time.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
@@ -57,15 +57,15 @@ pub(super) fn clock() -> SystemTime {
 /// What a composed rig needs beyond the hub: the provider fakes, the trusted webhook base
 /// and, for Telegram rows, the operator's adapter builder.
 #[derive(Default)]
-pub(super) struct RigOptions {
+pub(crate) struct RigOptions {
     pub(super) endpoints: LoopbackEndpoints,
     pub(super) base_url: Option<String>,
     pub(super) operator: Option<OperatorIoInputs>,
 }
 
 /// One native composition over the isolated hub with `ProviderAdapters::for_loopback`.
-pub(super) struct Rig {
-    pub(super) activation: CommsActivation,
+pub(crate) struct Rig {
+    pub(crate) activation: CommsActivation,
     pub(super) providers: Arc<ProviderAdapters>,
     pub(super) pool: Arc<Pool>,
     pub(super) secrets: Arc<SecretStore>,
@@ -75,7 +75,7 @@ pub(super) struct Rig {
 }
 
 impl Rig {
-    pub(super) fn compose(options: RigOptions) -> Result<Self> {
+    pub(crate) fn compose(options: RigOptions) -> Result<Self> {
         let database = crate::fixture_database::ready_database().context("isolated A6 hub")?;
         let pool = Arc::new(Pool::build(
             database.url(),
@@ -126,7 +126,7 @@ impl Rig {
     }
 
     /// Stores (or rotates) a synthetic credential under `name`.
-    pub(super) async fn seed_secret(&self, name: &str, value: &str) -> Result<()> {
+    pub(crate) async fn seed_secret(&self, name: &str, value: &str) -> Result<()> {
         self.secrets
             .set_in(name, value, "integration", None, None)
             .await
@@ -231,7 +231,7 @@ fn private_dir(path: &Path) -> Result<()> {
 }
 
 /// A channel row with `config_json` taken from `config`, which must be an object.
-pub(super) fn channel(name: &str, channel_type: &str, config: Value) -> ChannelConfig {
+pub(crate) fn channel(name: &str, channel_type: &str, config: Value) -> ChannelConfig {
     let Value::Object(config_json) = config else {
         panic!("channel config must be a JSON object");
     };

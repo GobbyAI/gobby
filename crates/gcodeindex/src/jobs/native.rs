@@ -19,15 +19,20 @@
 //!   generation's groups only after that worker's start list, which ends with
 //!   `startup_ready`, and its recovery order (docs/contracts/worker-protocol.md).
 
+use std::future::Future;
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use gobby_ai::llm::generation::{TextGenerationRequest, TextGenerationService};
 use gobby_code::node::hub::job_maintenance::{
     ProjectionTargets, clear_project_projections, graph_namespaces,
 };
+use gobby_code::node::hub::job_summaries::summarize_project;
 use gobby_code::node::hub::job_sync::SyncHub;
 use gobby_code::node::hub::job_trigger::index_files;
+use gobby_code::node::hub::label_project;
 use gobby_core::child::ProviderEnvironment;
 use gobby_core::config::{
     FalkorConfig, INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY, IndexingConfig,
@@ -43,6 +48,7 @@ use gobby_runtime::config::{ActiveState, active_state};
 use gobby_runtime::maintenance_grant::MaintenanceGrantIssuer;
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
+use tokio::task::JoinSet;
 
 use super::breaker::{BreakerLimits, SyncCircuitBreaker};
 use super::child::redact;
@@ -59,9 +65,9 @@ use super::maintenance_sweep::{
 use super::sync::{
     Projector, SharedBreaker, SyncSettings, SyncWorker, ThreadSleeper, vector_breaker,
 };
-use super::sync_hub::{GcodeCliProjector, HubSyncStore, expand_root};
+use super::sync_hub::{GcodeCliProjector, HubSyncStore, expand_root, store_error};
 use super::trigger::{Batch, EditTrigger};
-use super::{JobOutcome, JobSlot, JobSpec, run_blocking};
+use super::{JobCtx, JobOutcome, JobSlot, JobSpec, run_blocking};
 use crate::family::{active_flag, falkor_config, qdrant_config};
 
 /// The family whose Native backend gates both steps (`CodeIndexFamily::name`).
@@ -236,6 +242,7 @@ struct Hub {
 }
 
 /// Why an attempt has no configuration to run under. The text names no value.
+#[derive(Debug)]
 enum Unread {
     HubUnavailable,
     Refused(String),
@@ -414,7 +421,7 @@ impl NativeStep for Maintenance {
             if *stop.0.borrow() {
                 return skipped(None);
             }
-            let (settings, job) = match state.prepare().await {
+            let (settings, job) = match state.prepare(stop.clone()).await {
                 Ok((settings, Some(job))) => (settings, job),
                 Ok((settings, None)) => return skipped(Some(settings.interval)),
                 Err(unread) => return failed(unread.text()),
@@ -433,7 +440,10 @@ impl NativeStep for Maintenance {
 
 impl MaintenanceState {
     /// This attempt's settings and its pass, `None` while code indexing is disabled.
-    async fn prepare(&self) -> Result<(MaintenanceSettings, Option<MaintenanceJob>), Unread> {
+    async fn prepare(
+        &self,
+        stop: NativeStop,
+    ) -> Result<(MaintenanceSettings, Option<MaintenanceJob>), Unread> {
         let active = self.hub.published().await?;
         let values = &active.document.active_values;
         let settings = MaintenanceSettings {
@@ -507,6 +517,12 @@ impl MaintenanceState {
             Arc::clone(&self.gateway),
         )
         .with_sweep(sweep);
+        let job = match Enrichment::new(hub, values, stop)? {
+            Some(enrichment) => job.with_enrichment(move |ctx, project_id, root| {
+                enrichment.run(ctx, project_id, root);
+            }),
+            None => job,
+        };
         Ok((settings, Some(job)))
     }
 }
@@ -563,5 +579,332 @@ impl SyncState {
         };
         apply_limits(&self.gateway, breaker);
         Ok((settings, active_flag(values, "code_index.enabled")?))
+    }
+}
+
+struct GenerationSettings {
+    batch_size: i64,
+    max_concurrency: usize,
+    request: TextGenerationRequest,
+}
+
+impl GenerationSettings {
+    fn read(
+        values: &Map<String, Value>,
+        caller: &'static str,
+        batch_default: u32,
+        token_default: u32,
+    ) -> Result<Option<Self>, Unread> {
+        if !active_flag(values, &format!("{caller}.enabled"))? {
+            return Ok(None);
+        }
+        let batch_key = format!("{caller}.batch_size");
+        let batch_size = count(values, &batch_key, batch_default)?;
+        if caller == "code_index.community_label" && batch_size > 20 {
+            return Err(invalid(&batch_key));
+        }
+        let profile_key = format!("{caller}.profile");
+        let profile = match values.get(&profile_key) {
+            Some(value) => value.as_str().ok_or_else(|| invalid(&profile_key))?,
+            None => "low",
+        };
+        let candidates_key = format!("{caller}.candidates");
+        let candidates = match values.get(&candidates_key) {
+            Some(value) => value
+                .as_array()
+                .cloned()
+                .ok_or_else(|| invalid(&candidates_key))?,
+            None => Vec::new(),
+        };
+        Ok(Some(Self {
+            batch_size: i64::from(batch_size),
+            max_concurrency: count(values, &format!("{caller}.max_concurrency"), 2)? as usize,
+            request: TextGenerationRequest {
+                profile: Some(profile.to_owned()),
+                candidates,
+                max_tokens: Some(u64::from(count(
+                    values,
+                    &format!("{caller}.max_tokens"),
+                    token_default,
+                )?)),
+                caller: Some(caller.to_owned()),
+                ..TextGenerationRequest::default()
+            },
+        }))
+    }
+}
+
+struct Enrichment {
+    service: Arc<TextGenerationService>,
+    summaries: Option<GenerationSettings>,
+    labels: Option<GenerationSettings>,
+    hub: SyncHub,
+    runtime: Handle,
+    stop: NativeStop,
+}
+
+impl Enrichment {
+    fn new(
+        hub: &Hub,
+        values: &Map<String, Value>,
+        stop: NativeStop,
+    ) -> Result<Option<Self>, Unread> {
+        let summaries = GenerationSettings::read(values, "code_index.symbol_summary", 20, 100)?;
+        let labels = GenerationSettings::read(values, "code_index.community_label", 10, 120)?;
+        if summaries.is_none() && labels.is_none() {
+            return Ok(None);
+        }
+        let Some(service) = hub.family.extension::<TextGenerationService>() else {
+            log::warn!("Code index enrichment skipped: text generation is unavailable");
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            service,
+            summaries,
+            labels,
+            hub: hub.sync_hub(),
+            runtime: Handle::current(),
+            stop,
+        }))
+    }
+
+    fn run(&self, ctx: &JobCtx, project_id: &str, root: &Path) {
+        let active = || {
+            ctx.checkpoint().is_ok() && !*self.stop.0.borrow() && self.stop.0.has_changed().is_ok()
+        };
+        if let Some(settings) = &self.summaries
+            && active()
+        {
+            let outcome = summarize_project(
+                &self.hub,
+                project_id,
+                root,
+                settings.batch_size,
+                active,
+                |prompts| {
+                    self.generate(ctx, settings, prompts, |service, request| async move {
+                        service
+                            .generate_result(request)
+                            .await
+                            .ok()
+                            .map(|result| result.text)
+                    })
+                },
+            );
+            match outcome {
+                Ok(report) => log::info!("Symbol summary batch for {project_id}: {report:?}"),
+                Err(error) => log::warn!(
+                    "Symbol summary batch for {project_id}: {}",
+                    store_error(error)
+                ),
+            }
+        }
+        if let Some(settings) = &self.labels
+            && active()
+        {
+            let profile = settings.request.profile.as_deref().unwrap_or("low");
+            let outcome = label_project(
+                &self.hub,
+                project_id,
+                settings.batch_size,
+                profile,
+                active,
+                |prompts| {
+                    self.generate(ctx, settings, prompts, |service, request| async move {
+                        service.generate_json(request).await.ok()
+                    })
+                },
+            );
+            match outcome {
+                Ok(report) => log::info!("Community label batch for {project_id}: {report:?}"),
+                Err(error) => log::warn!(
+                    "Community label batch for {project_id}: {}",
+                    store_error(error)
+                ),
+            }
+        }
+    }
+
+    fn generate<T: Send + 'static, F: Future<Output = Option<T>> + Send + 'static>(
+        &self,
+        ctx: &JobCtx,
+        settings: &GenerationSettings,
+        prompts: Vec<String>,
+        generate: impl Fn(Arc<TextGenerationService>, TextGenerationRequest) -> F,
+    ) -> Option<Vec<Option<T>>> {
+        self.runtime.block_on(generate_batch(
+            ctx.clone(),
+            self.stop.clone(),
+            prompts,
+            settings.max_concurrency,
+            |prompt| {
+                let request = TextGenerationRequest {
+                    prompt,
+                    ..settings.request.clone()
+                };
+                generate(Arc::clone(&self.service), request)
+            },
+        ))
+    }
+}
+
+async fn generate_batch<T: Send + 'static, F: Future<Output = Option<T>> + Send + 'static>(
+    ctx: JobCtx,
+    mut stop: NativeStop,
+    prompts: Vec<String>,
+    max_concurrency: usize,
+    generate: impl Fn(String) -> F,
+) -> Option<Vec<Option<T>>> {
+    let mut results: Vec<_> = (0..prompts.len()).map(|_| None).collect();
+    let mut pending = prompts.into_iter().enumerate();
+    let mut running = JoinSet::new();
+    let deadline = tokio::time::sleep(ctx.remaining());
+    tokio::pin!(deadline);
+    loop {
+        if ctx.checkpoint().is_err() || *stop.0.borrow() {
+            running.shutdown().await;
+            return None;
+        }
+        while running.len() < max_concurrency {
+            let Some((index, prompt)) = pending.next() else {
+                break;
+            };
+            let future = generate(prompt);
+            running.spawn(async move { (index, future.await) });
+        }
+        tokio::select! {
+            biased;
+            _ = stop.stopped() => break,
+            _ = &mut deadline => break,
+            next = running.join_next() => match next {
+                Some(Ok((index, result))) => results[index] = result,
+                Some(Err(_)) => log::warn!("Code index enrichment generation task failed"),
+                None => return Some(results),
+            },
+        }
+    }
+    running.shutdown().await;
+    None
+}
+
+#[cfg(test)]
+mod enrichment_tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::sync::watch;
+
+    #[test]
+    fn enrichment_reads_independent_flags_and_routes_active_generation_settings() {
+        let values = Map::from_iter([
+            ("code_index.symbol_summary.enabled".to_owned(), json!(false)),
+            ("code_index.community_label.batch_size".to_owned(), json!(3)),
+            (
+                "code_index.community_label.max_concurrency".to_owned(),
+                json!(4),
+            ),
+            (
+                "code_index.community_label.max_tokens".to_owned(),
+                json!(70),
+            ),
+            (
+                "code_index.community_label.profile".to_owned(),
+                json!("medium"),
+            ),
+            (
+                "code_index.community_label.candidates".to_owned(),
+                json!([{"candidate":"fixture/model","reasoning_effort":"low"}]),
+            ),
+        ]);
+        assert!(
+            GenerationSettings::read(&values, "code_index.symbol_summary", 20, 100)
+                .unwrap()
+                .is_none()
+        );
+        let label = GenerationSettings::read(&values, "code_index.community_label", 10, 120)
+            .unwrap()
+            .unwrap();
+        assert_eq!(label.batch_size, 3);
+        assert_eq!(label.max_concurrency, 4);
+        assert_eq!(label.request.max_tokens, Some(70));
+        assert_eq!(label.request.profile.as_deref(), Some("medium"));
+        assert_eq!(
+            label.request.caller.as_deref(),
+            Some("code_index.community_label")
+        );
+        assert_eq!(
+            label.request.candidates,
+            [json!({"candidate":"fixture/model","reasoning_effort":"low"})]
+        );
+    }
+
+    #[tokio::test]
+    async fn enrichment_batches_bound_concurrency_and_keep_request_order() {
+        let (_sender, receiver) = watch::channel(false);
+        let mut fleet = JoinSet::new();
+        let (events, mut started) = tokio::sync::mpsc::unbounded_channel();
+        fleet.spawn(generate_batch(
+            JobCtx::new(Duration::from_secs(5)),
+            NativeStop(receiver),
+            vec!["a".into(), "b".into(), "c".into()],
+            2,
+            move |prompt| {
+                let (done, wait) = tokio::sync::oneshot::channel();
+                events.send((prompt, done)).unwrap();
+                async move { wait.await.unwrap() }
+            },
+        ));
+        let (first, done_a) = started.recv().await.unwrap();
+        let (second, done_b) = started.recv().await.unwrap();
+        assert_eq!((first.as_str(), second.as_str()), ("a", "b"));
+        assert!(started.try_recv().is_err());
+        done_b.send(Some("second")).unwrap();
+        let (third, done_c) = started.recv().await.unwrap();
+        assert_eq!(third, "c");
+        done_c.send(None).unwrap();
+        done_a.send(Some("first")).unwrap();
+        assert_eq!(
+            fleet.join_next().await.unwrap().unwrap(),
+            Some(vec![Some("first"), Some("second"), None])
+        );
+    }
+
+    #[tokio::test]
+    async fn enrichment_deadline_aborts_generation_without_a_daemon_stop() {
+        let (_sender, receiver) = watch::channel(false);
+        let batch = generate_batch(
+            JobCtx::new(Duration::from_millis(25)),
+            NativeStop(receiver),
+            vec!["a".into()],
+            1,
+            |_| std::future::pending::<Option<String>>(),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), batch)
+            .await
+            .unwrap();
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn enrichment_drain_aborts_requests_and_discards_the_batch() {
+        let (sender, receiver) = watch::channel(false);
+        let (events, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let batch = tokio::spawn(generate_batch(
+            JobCtx::new(Duration::from_secs(5)),
+            NativeStop(receiver),
+            vec!["a".into()],
+            1,
+            move |_| {
+                let events = events.clone();
+                async move {
+                    let (done, wait) = tokio::sync::oneshot::channel::<Option<String>>();
+                    events.send(done).unwrap();
+                    wait.await.unwrap()
+                }
+            },
+        ));
+        let done = started.recv().await.unwrap();
+        sender.send(true).unwrap();
+        assert_eq!(batch.await.unwrap(), None);
+        assert!(done.is_closed());
     }
 }
