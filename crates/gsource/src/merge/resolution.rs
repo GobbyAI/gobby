@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::operation::{Checkout, Error, Owner, Result, for_resolution, string};
+use super::repository::stdout;
 use super::tools::{MergeResolver, text};
 
 fn markers(content: &str) -> bool {
@@ -161,6 +162,7 @@ pub(super) async fn resolve(
                 return Err(Error::Refused);
             }
             checkout.check(tx, &op, "active").await?;
+            checkout.lock(tx).await?;
             let row = tx.query_one(
             "UPDATE merge_conflicts c SET status='resolved',resolved_content=$3,updated_at=now()
              WHERE id=$1 AND resolution_id=$2 AND file_path=$4 AND status='pending' RETURNING to_jsonb(c)",
@@ -233,11 +235,13 @@ pub(super) async fn apply(pool: &Pool, root: &Path, owner: &Owner, raw: &str) ->
                 checkout.check(tx, &op, "applying").await?;
                 let content = content.as_str().ok_or(Error::Refused)?;
                 let original = op["files"][&path].as_str().ok_or(Error::Refused)?;
-                repo.replace_conflict(&path, original, content).await?;
+                checkout
+                    .replace_conflict(tx, &path, original, content)
+                    .await?;
                 op["files"][&path] = json!(content);
                 op["status"] = json!(repo.status().await?);
                 checkout.check(tx, &op, "applying").await?;
-                repo.text(&["add", "--", &path]).await?;
+                stdout(checkout.change(tx, &["add", "--", &path]).await?)?;
                 let staged = repo
                     .text(&["rev-parse", "--verify", &format!(":{path}")])
                     .await?;
@@ -259,14 +263,14 @@ pub(super) async fn apply(pool: &Pool, root: &Path, owner: &Owner, raw: &str) ->
             {
                 return Err(Error::Refused);
             }
-            repo.text(&[
+            let commit = [
                 "commit",
                 "--no-edit",
                 "--no-verify",
                 "--no-gpg-sign",
                 "--cleanup=verbatim",
-            ])
-            .await?;
+            ];
+            stdout(checkout.change(tx, &commit).await?)?;
             let commit = repo.oid("HEAD").await?;
             let parents = repo.text(&["rev-list", "--parents", "-1", &commit]).await?;
             if parents

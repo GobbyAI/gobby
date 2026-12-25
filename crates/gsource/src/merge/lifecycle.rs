@@ -96,8 +96,8 @@ async fn hydrate(
                  status = CASE WHEN resolved_content IS NULL THEN 'pending' ELSE status END,\n\
                  updated_at = now()\n\
              WHERE resolution_id = $1 AND file_path = $2 AND (
-                 (ours_content IS NULL AND $3 IS NOT NULL) OR
-                 (theirs_content IS NULL AND $4 IS NOT NULL) OR
+                 (ours_content IS NULL AND $3::text IS NOT NULL) OR
+                 (theirs_content IS NULL AND $4::text IS NOT NULL) OR
                  (resolved_content IS NULL AND status <> 'pending')
              )",
                 &[&id, &conflict.path, &conflict.ours, &conflict.theirs],

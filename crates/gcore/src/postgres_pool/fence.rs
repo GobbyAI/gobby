@@ -68,6 +68,16 @@ impl FenceCapture {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
     }
 
+    /// Whether the pool still hands out the fence this capture holds: armed, and neither revoked
+    /// nor rebound to another lease since.
+    pub fn is_current_for(&self, pool: &Pool) -> bool {
+        Arc::ptr_eq(&self.slot, &pool.fence)
+            && matches!(
+                (&self.binding, pool.fence.current()),
+                (Binding::Armed(captured), Binding::Armed(live)) if *captured == live
+            )
+    }
+
     /// Runs `work` with this capture in force: the captured pool's transactions inside it use
     /// the captured binding, not the pool's current one.
     pub async fn scope<F: Future>(self, work: F) -> F::Output {

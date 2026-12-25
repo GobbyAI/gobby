@@ -270,12 +270,7 @@ impl Repository {
     }
 
     pub(super) async fn text(&self, args: &[&str]) -> Result<String, Error> {
-        let output = self.run(args).await?;
-        if output.status != GitExit::Code(0) {
-            return Err(Error::ExecutionUnavailable);
-        }
-        let text = String::from_utf8(output.stdout).map_err(|_| Error::ExecutionUnavailable)?;
-        Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
+        stdout(self.run(args).await?)
     }
 
     pub(super) async fn config(&self) -> Result<(), Error> {
@@ -401,7 +396,9 @@ impl Repository {
             let fields = attrs.split_terminator('\0').collect::<Vec<_>>();
             if fields.len() != batch.len() * 12
                 || fields
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .any(|a| !matches!(a[2], "unspecified" | "set" | "unset"))
             {
                 return Err(Error::ExecutionUnavailable);
@@ -637,6 +634,15 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+/// The output of a command that must have succeeded, without its last line ending.
+pub(super) fn stdout(output: GitOutput) -> Result<String, Error> {
+    if output.status != GitExit::Code(0) {
+        return Err(Error::ExecutionUnavailable);
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| Error::ExecutionUnavailable)?;
+    Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
 }
 
 pub(super) fn safe_path(name: &str) -> bool {

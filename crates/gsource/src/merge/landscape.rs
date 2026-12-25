@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::operation::{Checkout, Error, Owner, Result};
-use super::repository::{Repository, TIMEOUT, safe_path};
+use super::repository::{Repository, TIMEOUT, safe_path, stdout};
 use super::tools::text;
 
 pub(super) async fn survey(pool: &Pool, owner: &Owner, tool: &str, args: &Value) -> Result<Value> {
@@ -238,10 +238,9 @@ pub(super) async fn run(
                     let mut stdout = Vec::new();
                     for oid in targets {
                         repo.preflight(oid).await?;
-                        checkout.lock(tx).await?;
                         repo.idle().await?;
                         if repo.oid("HEAD").await? != expected || repo.branch().await? != branch || repo.index().await? != expected_index { return Err(Error::Refused); }
-                        let output = repo.run(&["cherry-pick","--no-gpg-sign","--",oid]).await?;
+                        let output = checkout.change(tx,&["cherry-pick","--no-gpg-sign","--",oid]).await?;
                         if output.status != GitExit::Code(0) {
                             if !repo.marker("CHERRY_PICK_HEAD").await? || repo.oid("CHERRY_PICK_HEAD").await? != oid {
                                 return Err(Error::Refused);
@@ -275,18 +274,16 @@ pub(super) async fn run(
                     }
                     let mut command = vec!["checkout",&target,"--"];
                     command.extend_from_slice(&paths);
-                    checkout.lock(tx).await?;
                     repo.idle().await?;
                     if repo.oid("HEAD").await? != head || repo.branch().await? != branch || repo.target(source).await? != target || repo.index().await? != index { return Err(Error::Refused); }
-                    repo.text(&command).await?;
+                    stdout(checkout.change(tx,&command).await?)?;
                     let staged = repo.text(&["diff","--cached","--name-only","-z"]).await?;
                     if staged != expected || !repo.text(&["diff","--name-only","--no-ext-diff","--no-textconv"]).await?.is_empty() { return Err(Error::Refused); }
                     let after = repo.index().await?;
                     let message = args["commit_message"].as_str().map(str::to_owned).unwrap_or_else(||format!("merge subset from {source}: {}",paths.join(", ")));
                     repo.preflight(&target).await?;
-                    checkout.lock(tx).await?;
                     if repo.oid("HEAD").await? != head || repo.branch().await? != branch || repo.target(source).await? != target || repo.index().await? != after || repo.status().await?.iter().any(|s|!s.starts_with("A ") && !s.starts_with("M ")) { return Err(Error::Refused); }
-                    repo.text(&["commit","--no-verify","--no-gpg-sign","-m",&message]).await?;
+                    stdout(checkout.change(tx,&["commit","--no-verify","--no-gpg-sign","-m",&message]).await?)?;
                     if repo.oid("HEAD^1").await? != head || repo.branch().await? != branch || repo.target(source).await? != target { return Err(Error::Refused); }
                     repo.idle().await?;
                     checkout.lock(tx).await?;

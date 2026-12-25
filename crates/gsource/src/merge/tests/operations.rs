@@ -319,7 +319,7 @@ async fn start_refuses_mutation_and_status_omits_operation_metadata() -> Result<
             "UPDATE merge_resolutions SET git_operation = $2 WHERE id = $1",
             &[
                 &fixture.id,
-                &json!({"attempt_id": Uuid::new_v4().to_string(), "phase": "active"}),
+                &json!({"attempt_id": Uuid::new_v4().to_string(), "phase": "complete"}),
             ],
         )
         .await?;

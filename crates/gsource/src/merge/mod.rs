@@ -126,7 +126,7 @@ pub fn verify_git(
             .build()
             .map_err(|_| GitVerificationError::ExecutionUnavailable)?;
         let argv: Vec<_> = args.iter().filter_map(|s| s.to_str()).collect();
-        return runtime.block_on(async {
+        runtime.block_on(async {
             let root = root
                 .canonicalize()
                 .map_err(|_| GitVerificationError::RefusedCheckout)?;
@@ -134,7 +134,7 @@ pub fn verify_git(
                 .await?
                 .run(&argv)
                 .await
-        });
+        })
     }
     #[cfg(not(unix))]
     Err(GitVerificationError::ExecutionUnavailable)

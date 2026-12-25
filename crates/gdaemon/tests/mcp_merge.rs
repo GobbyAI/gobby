@@ -195,7 +195,7 @@ impl Gateway {
     }
 
     async fn call(&self, tool: &str, args: &Value) -> Value {
-        self.call_as(tool, args, SESSION, SESSION, PROJECT, MACHINE, true)
+        self.call_as(tool, args, [SESSION, SESSION, PROJECT, MACHINE], true)
             .await
     }
 
@@ -203,10 +203,7 @@ impl Gateway {
         &self,
         tool: &str,
         args: &Value,
-        dispatch_session: &str,
-        session: &str,
-        project: &str,
-        machine: &str,
+        [dispatch_session, session, project, machine]: [&str; 4],
         verified: bool,
     ) -> Value {
         let (mut inbound, ()) = Request::new(()).into_parts();
@@ -397,10 +394,7 @@ fn gateway_checks_the_registered_session_before_starting_a_merge() -> Result<()>
         let refused = runtime.block_on(gateway.call_as(
             "merge_start",
             &args,
-            dispatch,
-            session,
-            project,
-            machine,
+            [dispatch, session, project, machine],
             verified,
         ));
         assert_eq!(refused["success"], false, "{refused}");
@@ -1250,11 +1244,12 @@ fn assert_continuation_refused_before_git(tool: &str, phase: &str) -> Result<()>
     let id = json!({"resolution_id":started["resolution_id"]});
     if tool == "merge_apply" {
         let status = runtime.block_on(gateway.call("merge_status", &id));
+        assert_eq!(status["pending_count"], 1, "{status}");
         let resolved = runtime.block_on(gateway.call(
             "merge_resolve",
             &json!({"conflict_id":status["conflicts"][0]["id"],"resolved_content":"both\n"}),
         ));
-        assert_eq!(resolved["success"], true, "{resolved}");
+        assert_eq!(resolved["conflict"]["status"], "resolved", "{resolved}");
     }
     let head = git(root, &["rev-parse", "HEAD"])?;
     let index = fs::read(root.join(".git/index"))?;

@@ -2,13 +2,14 @@
 //! visible and blocks automatic adoption of the interrupted checkout.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use gobby_core::git_child::GitExit;
+use gobby_core::git_child::{GitExit, GitOutput};
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::repository::{Repository, TIMEOUT};
+use super::repository::{Repository, TIMEOUT, stdout};
 use super::{GitVerificationError, mutation_unavailable};
 
 pub(super) struct Owner {
@@ -24,6 +25,8 @@ pub(super) enum Error {
     Store,
     Refused,
     Denied,
+    /// The binding was lost after a command that may have changed the checkout.
+    Unsettled,
     Missing,
     Ambiguous(String, Vec<String>),
     Busy,
@@ -60,6 +63,9 @@ impl Error {
             Self::Denied | Self::Ambiguous(..) => {
                 json!({"success": false, "error": "Checkout authority refused", "error_code": "checkout_refused"})
             }
+            Self::Unsettled => {
+                json!({"success": false, "error": "Checkout authority was lost during the operation. No result was recorded, and the checkout may hold an unfinished merge", "error_code": "merge_unsettled"})
+            }
             Self::Missing => {
                 json!({"success": false, "error": "Worktree not found or checkout refused", "error_code": "checkout_refused"})
             }
@@ -80,6 +86,8 @@ pub(super) struct Checkout<'a> {
     pub owner: Option<&'a Owner>,
     pub id: Uuid,
     pub project: Uuid,
+    /// Set before the first command that may change the checkout.
+    changed: AtomicBool,
 }
 
 impl<'a> Checkout<'a> {
@@ -134,6 +142,7 @@ impl<'a> Checkout<'a> {
             owner,
             id,
             project,
+            changed: AtomicBool::new(false),
         };
         checkout.repo.git_dir = if owner.is_some() {
             checkout
@@ -159,7 +168,44 @@ impl<'a> Checkout<'a> {
         }
     }
 
+    /// Reads the caller's binding under the worktree row lock and the shared fence lock, and
+    /// returns the bound branch.
+    ///
+    /// Sessions and machines are read without a lock. Their writers (activation, expiry, wake,
+    /// handoff, terminal registration, scheduled maintenance and the Python lifecycle) never
+    /// take the worktree row, so a lock here would add an order they do not follow. They can
+    /// therefore change the binding while a Git command runs. That command finishes, and this
+    /// read refuses what would follow it.
     pub async fn lock(&self, tx: &Transaction<'_>) -> Result<String> {
+        self.bound_branch(tx).await.map_err(|error| match error {
+            Error::Denied | Error::Missing if self.changed.load(Ordering::Relaxed) => {
+                Error::Unsettled
+            }
+            error => error,
+        })
+    }
+
+    /// Runs one Git command that changes the checkout, directly after a read of the binding.
+    /// Every such command goes through here or through [`Self::replace_conflict`].
+    pub async fn change(&self, tx: &Transaction<'_>, args: &[&str]) -> Result<GitOutput> {
+        self.lock(tx).await?;
+        self.changed.store(true, Ordering::Relaxed);
+        Ok(self.repo.run(args).await?)
+    }
+
+    pub async fn replace_conflict(
+        &self,
+        tx: &Transaction<'_>,
+        path: &str,
+        original: &str,
+        contents: &str,
+    ) -> Result<()> {
+        self.lock(tx).await?;
+        self.changed.store(true, Ordering::Relaxed);
+        Ok(self.repo.replace_conflict(path, original, contents).await?)
+    }
+
+    async fn bound_branch(&self, tx: &Transaction<'_>) -> Result<String> {
         let path = self.repo.root().to_str().ok_or(Error::Refused)?;
         let row = tx
             .query_opt(
@@ -198,6 +244,11 @@ impl<'a> Checkout<'a> {
             return Err(Error::Denied);
         }
         self.repo.current()?;
+        if self.owner.is_some()
+            && !FenceCapture::current_for(self.pool).is_some_and(|f| f.is_current_for(self.pool))
+        {
+            return Err(Error::Denied);
+        }
         row.get::<_, Option<String>>("branch_name")
             .ok_or(Error::Refused)
     }
@@ -273,6 +324,7 @@ pub(super) fn string<'a>(op: &'a Value, key: &str) -> Result<&'a str> {
     op[key].as_str().ok_or(Error::Refused)
 }
 
+#[allow(clippy::too_many_arguments, reason = "one merge start's whole input")]
 pub(super) async fn start(
     pool: &Pool,
     root: &Path,
@@ -385,7 +437,7 @@ pub(super) async fn start(
             checkout.check(tx, &op, "starting").await?;
             let target_oid = string(&op, "target")?;
             let message = format!("Merge branch '{target}' into {source}");
-            let output = repo.run(&["merge", "--no-commit", "--no-ff", "--no-edit", "--no-verify", "-m", &message, "--", target_oid]).await?;
+            let output = checkout.change(tx, &["merge", "--no-commit", "--no-ff", "--no-edit", "--no-verify", "-m", &message, "--", target_oid]).await?;
             let paths = repo.conflict_paths().await?;
             let success = output.status == GitExit::Code(0) && paths.is_empty();
             if !success && (output.status != GitExit::Code(1) || paths.is_empty()) {
@@ -425,6 +477,7 @@ pub(super) async fn start(
             let state = if success { "resolved" } else { "pending" };
             let stored_tier = success.then_some(tier);
             checkout.binding(tx, &op, if already {"complete"} else {"active"}).await?;
+            checkout.lock(tx).await?;
             tx.execute(
                 "UPDATE merge_resolutions SET status=$2,tier_used=$3,git_operation=$4,updated_at=now() WHERE id=$1",
                 &[&resolution,&state,&stored_tier,&op],
@@ -476,7 +529,7 @@ pub(super) async fn abort(
                 return Err(Error::Refused);
             }
             checkout.check(tx,&op,"aborting").await?;
-            checkout.repo.text(&["merge","--abort"]).await?;
+            stdout(checkout.change(tx,&["merge","--abort"]).await?)?;
             checkout.repo.idle().await?;
             if checkout.repo.oid("HEAD").await? != string(&op,"head")? ||
                 checkout.repo.branch().await? != string(&op,"branch")? {
