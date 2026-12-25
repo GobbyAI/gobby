@@ -188,6 +188,17 @@ fn terminal_redaction_scrubs_a_jwt_that_holds_another_key_form() {
     assert_redacts(&format!("id {token} rejected"), "id eyJ<redacted> rejected");
 }
 
+/// After `Bearer` both forms keep their prefix, where Python prints only `<redacted>`.
+#[test]
+fn terminal_redaction_names_the_token_form_after_bearer() {
+    let jwt = synthetic_jwt("SYNTHETIC_-PAYLOAD00");
+    let google = synthetic_google_token("a0SYNTHETIC_-TOKEN00");
+    assert_redacts(
+        &format!("Authorization: Bearer {jwt} and Bearer {google} sent"),
+        "Authorization: Bearer eyJ<redacted> and Bearer ya29.<redacted> sent",
+    );
+}
+
 /// Under a secret-bearing key the whole value is still replaced, as for any other token.
 #[test]
 fn terminal_redaction_keeps_whole_value_redaction_for_keyed_tokens() {
