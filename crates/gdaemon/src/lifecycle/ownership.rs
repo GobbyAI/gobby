@@ -53,6 +53,17 @@ const PENDING_INTERACTION: &[OwnerKey] = &[
 
 /// Production claims are contributed by the cuts that transfer ownership.
 pub const OWNER_TABLE: &[OwnerRow] = &[
+    // The family's backend is the activation gate. Reserve the whole cohort
+    // even on a degraded start so the worker cannot take over part of it.
+    OwnerRow {
+        keys: &[
+            OwnerKey::Recovery(RecoverySlot::CronScheduler),
+            OwnerKey::PeriodicStep("check-due-jobs"),
+            OwnerKey::PeriodicStep("run-history-cleanup"),
+        ],
+        family: "cron",
+        cut: |_| true,
+    },
     OwnerRow {
         keys: &[
             OwnerKey::PeriodicStep(crate::periodic::natives::dream_retention::PURGE),
@@ -242,7 +253,7 @@ impl OwnerSnapshot {
     }
 
     #[cfg(unix)]
-    pub(super) fn native_cron_handlers(&self) -> Vec<&'static str> {
+    pub(crate) fn native_cron_handlers(&self) -> Vec<&'static str> {
         let mut handlers: Vec<_> = self
             .owners
             .iter()

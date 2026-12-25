@@ -478,6 +478,13 @@ where
             &bootstrap,
             mount,
         )?;
+        #[cfg(unix)]
+        if recovery.is_some() {
+            let activation = crate::front_door::registry::activation_plan(
+                &families, &bootstrap.front_door.routes,
+            );
+            crate::cron_runtime::install_output_files(&mut extensions, home, &activation);
+        }
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -585,6 +592,12 @@ where
         if let Ok(started) = started.as_ref() {
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
             supervisor = supervisor.with_worker_owners(&started.ctx, &started.activation)?;
+            #[cfg(unix)]
+            if recovery.is_some() {
+                supervisor = crate::cron_runtime::bind_production(
+                    supervisor, &started.ctx, &started.activation, machine_id.as_deref().ok(),
+                );
+            }
             if let Some(consumer) = started.ctx.extension::<ServingConsumer>() {
                 let daemon_id = machine_id
                     .as_deref()
