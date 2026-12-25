@@ -51,7 +51,7 @@ pub(super) async fn assert_metrics(pool: &Pool, session: Option<Uuid>, expected:
             row.get::<_, Option<String>>("mode").as_deref(),
             lookahead.then_some("lookahead")
         );
-        let latency = row.get::<_, f64>("latency_ms");
+        let latency = row.get::<_, f32>("latency_ms");
         assert!(latency.is_finite() && latency >= 0.0, "measured latency");
     }
 }
