@@ -38,7 +38,9 @@ async fn capability_refresh_runs_immediately_and_daily_without_worker_calls() {
     let admitted_at = Instant::now();
     attach(&handle, GENERATION, &worker);
     let first = tokio::time::timeout(SECOND, times.recv()).await.unwrap();
-    let second = tokio::time::timeout(day + SECOND, times.recv()).await.unwrap();
+    let second = tokio::time::timeout(day + SECOND, times.recv())
+        .await
+        .unwrap();
     handle.drain().await;
     assert_eq!(first, Some(admitted_at));
     assert_eq!(second, Some(admitted_at + day));
