@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::endpoint_health::{
-    EndpointHealth, HealthTarget, ProbeOutcome, ProbeRefusal, ProbeSuccess,
+    EndpointHealth, HealthRow, HealthTarget, ProbeOutcome, ProbeRefusal, ProbeSuccess,
 };
 use super::list::local_provider_label;
 use crate::AiState;
@@ -90,6 +90,11 @@ impl ComposedHealth {
             forwarder: Forwarder(forwarder),
             owner,
         }
+    }
+
+    /// The owner's cached rows.
+    pub(crate) fn rows(&self) -> watch::Receiver<Vec<HealthRow>> {
+        self.owner.rows()
     }
 
     /// Stop the forwarder, then return once the owner and every in-flight probe are gone.

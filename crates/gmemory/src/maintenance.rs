@@ -6,6 +6,8 @@ mod graph_jobs;
 mod http;
 #[path = "jobs.rs"]
 mod jobs;
+#[path = "maintenance/orphans.rs"]
+mod orphans;
 #[path = "maintenance/qdrant.rs"]
 mod qdrant;
 #[path = "graph/rebuild.rs"]
@@ -16,7 +18,7 @@ mod reindex;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use axum::Router;
-use gobby_core::family::FamilyContext;
+use gobby_core::{family::FamilyContext, postgres_pool::FenceCapture};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -26,8 +28,13 @@ use crate::{
     dream::DreamStoredVectors,
     graph::prompts::PromptError,
     store::{ListFilter, MemoryStore, RECORD, Result, StoreError, Visibility, decode},
-    write::projection::{VectorRepairError, rebuild_links, reconcile_vector, repair_vector},
+    write::projection::{
+        VectorRepairError, mark_recreated, rebuild_links, reconcile_vector, repair_vector,
+    },
 };
+
+/// Points deleted under one confirmation. A lease lost after it costs at most this many.
+const DELETE_BATCH: usize = 500;
 
 #[derive(Debug, thiserror::Error)]
 enum InvalidateError {
@@ -72,7 +79,23 @@ impl Maintenance {
         }))
     }
 
+    /// Ends with an error, and writes nothing more, once the pass no longer holds the write fence
+    /// it started with. A dry run writes nothing and needs no fence.
     async fn reconcile(self: &Arc<Self>, dry_run: bool) -> Result<Value> {
+        if dry_run {
+            return self.reconcile_pass(true).await;
+        }
+        let pool = self.store.pool();
+        FenceCapture::current_for(pool)
+            .unwrap_or_else(|| pool.capture_fence())
+            .scope(async {
+                orphans::ensure_authority(pool).await?;
+                self.reconcile_pass(false).await
+            })
+            .await
+    }
+
+    async fn reconcile_pass(self: &Arc<Self>, dry_run: bool) -> Result<Value> {
         let rows = self.rows(None).await?;
         let ids = row_ids(&rows);
         let intent_ids: BTreeSet<_> = rows
@@ -99,22 +122,19 @@ impl Maintenance {
         match Vectors::capture(&self.store) {
             Ok(Some(vectors)) => {
                 self.reconcile_vectors(&vectors, &rows, &ids, &intent_ids, dry_run, &mut report)
-                    .await;
+                    .await?;
             }
             Ok(None) => {}
-            Err(error) => vector_error(
-                &mut report["qdrant"],
-                "Vector reconciliation failed",
-                &error,
-            ),
+            Err(_) => vector_error(&mut report["qdrant"], "Vector reconciliation failed"),
         }
         self.reconcile_graph(&ids, dry_run, &mut report["falkordb"])
-            .await;
+            .await?;
         if !dry_run && self.store.settings().graph_store().is_some() {
             match self.reembed_entities().await {
                 Ok(count) => report["falkordb"]["entity_vectors_reembedded"] = json!(count),
-                Err(error) => {
-                    log::warn!("Graph entity vector repair failed: {error}");
+                Err(error @ StoreError::Transaction(_)) => return Err(error),
+                Err(_) => {
+                    log::warn!("Graph entity vector repair failed");
                     report["falkordb"]["error"] = json!("Entity vector re-embedding failed");
                 }
             }
@@ -130,7 +150,8 @@ impl Maintenance {
         intent_ids: &BTreeSet<String>,
         dry_run: bool,
         report: &mut Value,
-    ) {
+    ) -> Result<()> {
+        let pool = self.store.pool();
         let mut repaired = BTreeSet::new();
         if !dry_run {
             let mut errors = 0;
@@ -138,6 +159,7 @@ impl Maintenance {
                 .iter()
                 .filter(|row| row["vector_needs_reindex"] == true)
             {
+                orphans::ensure_authority(pool).await?;
                 match reconcile_vector(&self.store, row).await {
                     Ok(true) => {
                         if let Some(id) = row["id"].as_str() {
@@ -145,8 +167,8 @@ impl Maintenance {
                         }
                     }
                     Ok(false) => {}
-                    Err(error) => {
-                        log::warn!("Memory projection-intent repair failed: {error}");
+                    Err(_) => {
+                        log::warn!("Memory projection-intent repair failed");
                         errors += 1;
                     }
                 }
@@ -159,32 +181,42 @@ impl Maintenance {
         let qdrant = &mut report["qdrant"];
         let points = match vectors.ids(None).await {
             Ok(points) => points,
-            Err(error) => {
-                vector_error(qdrant, "Vector reconciliation failed", &error);
-                return;
+            Err(_) => {
+                vector_error(qdrant, "Vector reconciliation failed");
+                return Ok(());
             }
         };
-        let orphaned: Vec<_> = points.difference(ids).cloned().collect();
+        let candidates: Vec<_> = points.difference(ids).cloned().collect();
         let missing: BTreeSet<_> = ids.difference(&points).map(String::as_str).collect();
         qdrant["total"] = json!(points.len());
-        qdrant["orphans_found"] = json!(orphaned.len());
+        qdrant["orphans_found"] = json!(candidates.len());
         qdrant["missing_found"] = json!(missing.len());
         qdrant["stale_found"] = json!(intent_ids.len());
         qdrant["stale_reindexed"] = json!(repaired.len());
         if dry_run {
-            return;
+            return Ok(());
         }
-        let mut errors = 0;
-        if !orphaned.is_empty() {
-            let count = orphaned.len();
-            match vectors.delete_ids(&self.store, None, orphaned).await {
-                Ok(()) => qdrant["orphans_deleted"] = json!(count),
-                Err(error) => {
-                    log::warn!("Memory vector orphan cleanup failed: {error}");
-                    errors += count;
-                }
+        let mut found = candidates.len();
+        let mut deleted = 0;
+        for batch in candidates.chunks(DELETE_BATCH) {
+            let orphaned = orphans::confirm(pool, batch).await?;
+            found -= batch.len() - orphaned.len();
+            if orphaned.is_empty() {
+                continue;
             }
+            let (count, removed) = (orphaned.len(), orphans::uuids(&orphaned));
+            let result = vectors.delete_ids(&self.store, None, orphaned).await;
+            // A failed delete may still have removed points, so mark in both cases.
+            mark_recreated(pool, &removed).await?;
+            if result.is_err() {
+                log::warn!("Memory vector orphan cleanup failed");
+                break;
+            }
+            deleted += count;
         }
+        qdrant["orphans_found"] = json!(found);
+        qdrant["orphans_deleted"] = json!(deleted);
+        let errors = found - deleted;
         let mut missing_embedded = 0;
         let mut failures = Vec::new();
         for row in rows {
@@ -194,6 +226,7 @@ impl Maintenance {
             if !missing.contains(id) {
                 continue;
             }
+            orphans::ensure_authority(pool).await?;
             let reason = match repair_vector(&self.store, row).await {
                 Ok(true) => {
                     missing_embedded += 1;
@@ -203,12 +236,12 @@ impl Maintenance {
                 Err(VectorRepairError::Upsert) => {
                     "vector upsert failed: vector store operation failed"
                 }
-                Err(VectorRepairError::Load(error)) => {
-                    log::warn!("Memory vector refill failed: {error}");
+                Err(VectorRepairError::Load(_)) => {
+                    log::warn!("Memory vector refill failed");
                     "memory load failed: database operation failed"
                 }
-                Err(VectorRepairError::Store(error)) => {
-                    log::warn!("Memory vector refill failed: {error}");
+                Err(VectorRepairError::Store(_)) => {
+                    log::warn!("Memory vector refill failed");
                     "Memory vector backfill failed"
                 }
             };
@@ -219,6 +252,7 @@ impl Maintenance {
         if !failures.is_empty() {
             qdrant["reindex_failures"] = json!(failures);
         }
+        Ok(())
     }
 
     async fn rows(&self, project: Option<Uuid>) -> Result<Vec<Value>> {
@@ -261,8 +295,8 @@ impl Maintenance {
                 processed += 1;
                 match rebuild_links(&self.store, row).await {
                     Ok(count) => created += count,
-                    Err(error) => {
-                        log::warn!("Memory cross-reference rebuild failed: {error}");
+                    Err(_) => {
+                        log::warn!("Memory cross-reference rebuild failed");
                         failed += 1;
                     }
                 }
@@ -320,10 +354,10 @@ impl Maintenance {
                     self.reindex.invalidate();
                     report["vectors_cleared"] = json!(true);
                 }
-                Err(error) => vector_error_into_clear(&mut report, &error),
+                Err(_) => vector_error_into_clear(&mut report),
             },
             Ok(None) => {}
-            Err(error) => vector_error_into_clear(&mut report, &error),
+            Err(_) => vector_error_into_clear(&mut report),
         }
         let deleted = async {
             let connection = self.store.pool().get().await?;
@@ -342,8 +376,8 @@ impl Maintenance {
         .await;
         match deleted {
             Ok(count) => report["crossrefs_cleared"] = json!(count),
-            Err(error) => {
-                log::warn!("Memory cross-reference clear failed: {error}");
+            Err(_) => {
+                log::warn!("Memory cross-reference clear failed");
                 report["crossrefs_cleared"] = json!(0);
                 report["crossrefs_error"] = json!("Cross-reference clear failed");
             }
@@ -367,14 +401,14 @@ impl Maintenance {
                         Some(json!({"embeddings": embeddings, "crossrefs": links, "graph": graph}))
                     }
                     Ok(None) => Some(json!({"embeddings": embeddings, "crossrefs": links})),
-                    Err(error) => {
-                        log::warn!("Invalidated graph rebuild failed: {error}");
+                    Err(_) => {
+                        log::warn!("Invalidated graph rebuild failed");
                         None
                     }
                 },
                 Ok(_) => None,
-                Err(error) => {
-                    log::warn!("Background memory rebuild failed: {error}");
+                Err(_) => {
+                    log::warn!("Background memory rebuild failed");
                     None
                 }
             };
@@ -392,14 +426,14 @@ fn row_ids(rows: &[Value]) -> BTreeSet<String> {
         .collect()
 }
 
-fn vector_error(report: &mut Value, public: &str, error: &StoreError) {
-    log::warn!("{public}: {error}");
+fn vector_error(report: &mut Value, public: &str) {
+    log::warn!("{public}");
     report["error"] = json!(public);
     report["errors"] = json!(1);
 }
 
-fn vector_error_into_clear(report: &mut Value, error: &StoreError) {
-    log::warn!("Memory vector clear failed: {error}");
+fn vector_error_into_clear(report: &mut Value) {
+    log::warn!("Memory vector clear failed");
     report["vectors_cleared"] = json!(false);
     report["vectors_error"] = json!("Vector clear failed");
 }
@@ -439,8 +473,8 @@ impl GraphQueue {
 
     /// Run one graph queue pass. A clear or rebuild takes priority over the next item.
     pub async fn run_once(&self) -> std::result::Result<usize, &'static str> {
-        self.0.run_queue().await.map_err(|error| {
-            log::warn!("Graph queue pass failed: {error}");
+        self.0.run_queue().await.map_err(|_| {
+            log::warn!("Graph queue pass failed");
             "Graph queue pass failed"
         })
     }
@@ -462,8 +496,8 @@ pub(super) async fn fixture_tool(
                     report["success"] = json!(true);
                     report
                 }
-                Err(error) => {
-                    log::warn!("Memory cross-reference rebuild failed: {error}");
+                Err(_) => {
+                    log::warn!("Memory cross-reference rebuild failed");
                     json!({"success": false, "error": "Cross-reference rebuild failed"})
                 }
             })

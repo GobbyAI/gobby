@@ -23,6 +23,7 @@ mod census;
 mod cron_gate;
 mod listener;
 mod native_drain;
+mod native_endpoint_health;
 mod native_ws;
 mod serving;
 mod wakes;
