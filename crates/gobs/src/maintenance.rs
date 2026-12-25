@@ -3,8 +3,10 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::Value;
+
+use crate::authority::admit;
 
 pub const TOOL_CLEANUP_INTERVAL: Duration = Duration::from_secs(86_400);
 pub const TOOL_ARCHIVE_INTERVAL: Duration = Duration::from_secs(86_400);
@@ -58,6 +60,7 @@ pub async fn cleanup_tool_metrics(
         return Err(IterationError::InvalidToolRetention);
     }
     let cutoff = retention_cutoff(now, chrono::TimeDelta::days(i64::from(retention_days)))?;
+    admit(pool)?;
     pool.fenced_transaction(None, async |tx| {
         let row = tx
             .query_one(
@@ -106,6 +109,7 @@ pub async fn archive_tool_events(
     retention_days: i32,
 ) -> Result<u64, IterationError> {
     let cutoff = retention_cutoff(now, chrono::TimeDelta::days(i64::from(retention_days)))?;
+    admit(pool)?;
     pool.fenced_transaction(None, async |tx| {
         let row = tx
             .query_one(
@@ -155,6 +159,7 @@ pub async fn cleanup_spans(
     retention_days: i32,
 ) -> Result<u64, IterationError> {
     let cutoff = retention_cutoff(now, chrono::TimeDelta::days(i64::from(retention_days)))?;
+    admit(pool)?;
     pool.fenced_transaction(None, async |tx| {
         Ok(tx
             .execute("DELETE FROM spans WHERE created_at < $1", &[&cutoff])
@@ -172,6 +177,7 @@ pub async fn cleanup_observations(
     let retention =
         chrono::TimeDelta::days(i64::from(retention_days.max(1))) + chrono::TimeDelta::hours(1);
     let cutoff = retention_cutoff(now, retention)?;
+    admit(pool)?;
     pool.fenced_transaction(None, async |transaction| {
         let affected = transaction
             .query(
@@ -237,15 +243,22 @@ pub async fn cleanup_observations(
 }
 
 /// Both effects run under one capture of the lease: the caller's, or else the one current at
-/// the start. A trim never runs under an owner that took over after the save.
+/// the start. A trim never runs under an owner that took over after the save. Another pool's
+/// capture refuses both.
 pub async fn snapshot_metrics(
     pool: &Pool,
     now: DateTime<Utc>,
     retention_hours: i32,
     payload: &Value,
 ) -> SnapshotOutcome {
-    FenceCapture::current_for(pool)
-        .unwrap_or_else(|| pool.capture_fence())
+    // `admit` refuses only as unfenced, so both effects can report it.
+    let Ok(capture) = admit(pool) else {
+        return SnapshotOutcome {
+            save: Err(TransactionError::Unfenced),
+            trim: Err(TransactionError::Unfenced.into()),
+        };
+    };
+    capture
         .scope(async {
             SnapshotOutcome {
                 save: save_snapshot(pool, now, payload).await,

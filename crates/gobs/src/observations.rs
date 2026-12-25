@@ -9,6 +9,8 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
+use crate::authority::admit;
+
 pub use sample::RedactedSample;
 
 pub const COUNT_SEMANTICS: &str = "retention-window distinct transcript occurrences; hourly last-seen display/sort precision with matching pruning grace";
@@ -73,6 +75,7 @@ pub async fn record(
     let keys = Value::from(observation.sample.keys().to_vec());
     let hash = observation.sample.hash();
     let session_id = observation.session_id.as_deref();
+    admit(pool)?;
     pool.fenced_transaction(None, async |transaction| {
         let inserted = transaction
             .query_opt(
@@ -278,6 +281,7 @@ pub async fn record_many(
     ordered.sort_by(|left, right| left.0.cmp(&right.0));
     let payload = Value::Array(ordered.iter().map(|(_, event)| event.payload()).collect());
 
+    admit(pool)?;
     pool.fenced_transaction(None, async |transaction| {
         let inserted = transaction
             .query(
