@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gobby_obs::maintenance::{self, IterationError};
+use gobby_obs::observations::{self, ObservationInput, RedactedSample};
 #[cfg(unix)]
 use gobby_obs::resources::ProcessUsage;
 use gobby_obs::resources::{self, ResourcePolicy, RuntimeOutput};
@@ -12,6 +13,108 @@ use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
 use crate::fixture_database::ready_database;
+
+#[tokio::test]
+async fn obs_writes_refuse_stale_epoch() {
+    let database = ready_database().expect("isolated OBS fence fixture");
+    let (mut client, connection) = tokio_postgres::connect(database.url(), NoTls)
+        .await
+        .expect("connect fixture");
+    let connection = tokio::spawn(connection);
+    let now = DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
+        .expect("fixed clock")
+        .with_timezone(&Utc);
+    execute(&client, r#"
+        INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+        VALUES ('obs-fence', 1, 'fixture');
+        INSERT INTO projects (id, name) VALUES ('00000000-0000-4000-8000-000000000101', 'obs');
+        INSERT INTO tool_metrics (id, project_id, server_name, tool_name, call_count,
+                                  success_count, failure_count, total_latency_ms, last_called_at)
+        VALUES ('00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000101',
+                'fixture', 'expired', 1, 1, 0, 1, '2026-01-01');
+        INSERT INTO metrics_events (event_type, name, created_at)
+        VALUES ('rule', 'expired', '2026-01-01');
+        INSERT INTO spans (span_id, trace_id, name, start_time_ns, created_at)
+        VALUES ('expired', 'fixture', 'first', 1, '2026-01-01');
+        INSERT INTO metric_snapshots (timestamp, metrics_json) VALUES ('2026-01-01', '{}');
+        INSERT INTO unmodeled_observation_events
+            (id, source, kind, name, source_ref, first_seen_at, last_seen_at, sample_keys, sample_hash)
+        VALUES ('00000000-0000-4000-8000-000000000201', 'fixture', 'tool', 'expired', '1',
+                '2026-01-01', '2026-01-01', '[]', 'old');
+        INSERT INTO unmodeled_observations (source, kind, name, count, sample_hash)
+        VALUES ('fixture', 'tool', 'expired', 1, 'old');
+    "#).await;
+    let input = ObservationInput {
+        session_id: None,
+        source: "fixture".into(),
+        kind: "tool".into(),
+        name: "new".into(),
+        server_name: String::new(),
+        tool_type: String::new(),
+        source_ref: "single".into(),
+        source_line: None,
+        sample: RedactedSample::from_json(&Default::default()),
+    };
+    execute(
+        &client,
+        "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = 'obs-fence'",
+    )
+    .await;
+    let cleanup = maintenance::cleanup_tool_metrics(&client, now, 7).await;
+    let archive = maintenance::archive_tool_events(&client, now, 30).await;
+    let spans = maintenance::cleanup_spans(&client, now, 7).await;
+    let prune = maintenance::cleanup_observations(&mut client, now, 30).await;
+    let snapshot = maintenance::snapshot_metrics(&client, now, 24, &json!({"new": true})).await;
+    let single = observations::record(&mut client, now, &input).await;
+    let batch = observations::record_many(
+        &mut client,
+        now,
+        &[ObservationInput {
+            source_ref: "batch".into(),
+            ..input
+        }],
+    )
+    .await;
+    let effects = client
+        .query_one(
+            "SELECT (SELECT count(*) FROM tool_metrics WHERE tool_name = 'expired'),
+                (SELECT count(*) FROM tool_metrics_daily WHERE tool_name = 'expired'),
+                (SELECT count(*) FROM metrics_events WHERE name = 'expired'),
+                (SELECT count(*) FROM metrics_events_archive WHERE name = 'expired'),
+                (SELECT count(*) FROM spans WHERE span_id = 'expired'),
+                (SELECT count(*) FROM metric_snapshots WHERE timestamp = '2026-01-01'),
+                (SELECT count(*) FROM metric_snapshots WHERE metrics_json ? 'new'),
+                (SELECT count(*) FROM unmodeled_observation_events WHERE name = 'expired'),
+                (SELECT count(*) FROM unmodeled_observations WHERE name = 'expired'),
+                (SELECT count(*) FROM unmodeled_observation_events WHERE name = 'new'),
+                (SELECT count(*) FROM unmodeled_observations WHERE name = 'new')",
+            &[],
+        )
+        .await
+        .expect("read effects");
+    drop(client);
+    connection
+        .await
+        .expect("connection task")
+        .expect("connection");
+    database.teardown().expect("drop OBS run database");
+    let results = format!(
+        "cleanup={cleanup:?}, archive={archive:?}, spans={spans:?}, prune={prune:?}, snapshot={snapshot:?}, single={single:?}, batch={batch:?}"
+    );
+    assert!(
+        cleanup.is_err()
+            && archive.is_err()
+            && spans.is_err()
+            && prune.is_err()
+            && snapshot.save.is_err()
+            && snapshot.trim.is_err()
+            && single.is_err()
+            && batch.is_err(),
+        "{results}"
+    );
+    let counts: Vec<i64> = (0..effects.len()).map(|i| effects.get(i)).collect();
+    assert_eq!(counts, [1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0]);
+}
 
 #[test]
 fn obs_periodic_iterations_preserve_effects() {
