@@ -239,7 +239,7 @@ fn merge_family(deps: &ServeDeps<'_>) -> Box<dyn ToolFamily> {
     let resolver = deps
         .services
         .get::<Arc<dyn gobby_source::merge::MergeResolver>>()
-        .cloned()
+        .map(|resolver| Arc::clone(resolver.as_ref()))
         .or_else(|| {
             deps.services.get::<Arc<gobby_ai::AiState>>().map(|state| {
                 Arc::new(MergeModel(gobby_ai::llm::TextGenerationService::new(
