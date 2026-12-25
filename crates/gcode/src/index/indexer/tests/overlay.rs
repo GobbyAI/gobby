@@ -75,6 +75,191 @@ fn index_parent_version(
     ignore = "requires a PostgreSQL test database URL"
 )]
 #[serial_test::serial(serial_db)]
+fn project_read_indexes_unchanged_paths_missing_from_pins() {
+    use crate::freshness::FreshnessStatus;
+
+    let marker_only = search_after_incomplete_pin_inventory(false);
+    let retired_pin = search_after_incomplete_pin_inventory(true);
+    assert_eq!(
+        (marker_only, retired_pin),
+        (
+            (FreshnessStatus::Checked, true),
+            (FreshnessStatus::Checked, true)
+        ),
+        "marker-only and partial pin inventories must both serve the unchanged symbol"
+    );
+}
+
+fn search_after_incomplete_pin_inventory(
+    retire_pin: bool,
+) -> (crate::freshness::FreshnessStatus, bool) {
+    use crate::freshness::{FreshnessScope, ensure_fresh};
+    use crate::search::fts::search_symbols_exact_first_visible;
+
+    let (mut conn, database_url) = connect_summary_preservation_test_db();
+    let workspace = tempfile::tempdir().expect("create temporary workspace");
+    let root = workspace
+        .path()
+        .canonicalize()
+        .expect("canonical workspace");
+    let hooks = root.join("hooks");
+    let parent_root = root.join("parent");
+    let overlay_root = root.join("overlay");
+    std::fs::create_dir(&hooks).expect("create hooks directory");
+    std::fs::create_dir(&parent_root).expect("create parent directory");
+    let parent_id = unique_test_uuid("gcode-unpinned-read-root");
+    let overlay_id = unique_test_uuid("gcode-unpinned-read-overlay");
+    clean_overlay_projects(&database_url, &overlay_id, &parent_id).expect("pre-clean fixture");
+    let _cleanup = OverlayRowsCleanup {
+        database_url: database_url.clone(),
+        overlay: overlay_id.clone(),
+        parent: parent_id.clone(),
+    };
+    seed_primary_checkout(&mut conn, &parent_id, &parent_root).expect("seed parent checkout");
+    let symbol = "present_before_pin";
+    let rel = "src/lib.rs";
+    let hash = index_parent_version(
+        &mut conn,
+        &parent_id,
+        &parent_root,
+        rel,
+        b"pub fn present_before_pin() {}\n",
+        symbol,
+    );
+    let retained = "src/retained.rs";
+    let retained_hash = index_parent_version(
+        &mut conn,
+        &parent_id,
+        &parent_root,
+        retained,
+        b"pub fn retained_pin() {}\n",
+        "retained_pin",
+    );
+    write_file(&parent_root, ".gitignore", b".gobby/\n");
+    git(&parent_root, &hooks, &["init", "-q"]);
+    git(&parent_root, &hooks, &["add", "."]);
+    git(&parent_root, &hooks, &["commit", "-q", "-m", "seed"]);
+    git(
+        &parent_root,
+        &hooks,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            overlay_root.to_str().expect("UTF-8 overlay path"),
+        ],
+    );
+    let base = git_output(&overlay_root, &hooks, &["rev-parse", "HEAD"]);
+    write_isolation_marker(&overlay_root, &parent_root, &parent_id, &base);
+    let machine_id = gobby_core::machine::read_local_machine_id().expect("read machine id");
+    let mut ctx = machine_context(&database_url, &overlay_id, &overlay_root, &machine_id);
+    ctx.index_scope = ProjectIndexScope::Overlay {
+        overlay_project_id: overlay_id.clone(),
+        overlay_root: overlay_root.clone(),
+        parent_project_id: parent_id.clone(),
+        parent_root: parent_root.clone(),
+    };
+    let parent = machine_context(&database_url, &parent_id, &parent_root, &machine_id);
+    let parent_hits =
+        search_symbols_exact_first_visible(&mut conn, symbol, &parent, None, None, &[], 10)
+            .expect("find the symbol in the parent index");
+    assert!(parent_hits.iter().any(|hit| hit.name == symbol));
+    if retire_pin {
+        for (path, content_hash) in [(rel, hash), (retained, retained_hash)] {
+            let blob = git_output(
+                &parent_root,
+                &hooks,
+                &["rev-parse", &format!("HEAD:{path}")],
+            );
+            crate::index::api::file_state::set_selector_git_blob(
+                &mut conn,
+                &machine_id,
+                &parent_id,
+                path,
+                &content_hash,
+                Some(&blob),
+            )
+            .expect("set committed parent selector");
+        }
+        let pins = apply_pin(
+            &mut conn,
+            &machine_id,
+            &overlay_id,
+            Some(PinSource {
+                project_id: &parent_id,
+                root: &parent_root,
+                base_commit: &base,
+            }),
+        )
+        .expect("pin the overlay");
+        assert!(pins.pinned.iter().any(|path| path == rel));
+        assert!(pins.pinned.iter().any(|path| path == retained));
+        assert!(pins.gaps.iter().all(|path| path != rel));
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM code_overlay_pins
+                 WHERE machine_id = $1 AND overlay_project_id = $2 AND file_path = $3",
+                &[
+                    &test_uuid_param(&machine_id),
+                    &test_uuid_param(&overlay_id),
+                    &rel
+                ],
+            )
+            .expect("retire the missing pin without adding a gap"),
+            1
+        );
+        let retained_hits = search_symbols_exact_first_visible(
+            &mut conn,
+            "retained_pin",
+            &ctx,
+            None,
+            None,
+            &[],
+            10,
+        )
+        .expect("search the retained pin");
+        assert!(retained_hits.iter().any(|hit| hit.file_path == retained));
+    } else {
+        assert!(
+            visibility::visible_tree(&mut conn, &ctx)
+                .expect("initial overlay tree")
+                .is_empty()
+        );
+    }
+    let initial_hits =
+        search_symbols_exact_first_visible(&mut conn, symbol, &ctx, None, None, &[], 10)
+            .expect("search the overlay before refresh");
+    assert!(initial_hits.is_empty());
+
+    let status =
+        ensure_fresh(&ctx, FreshnessScope::ProjectRead).expect("refresh for symbol search");
+    let hits = search_symbols_exact_first_visible(&mut conn, symbol, &ctx, None, None, &[], 10)
+        .expect("search the refreshed overlay");
+    let found = hits
+        .iter()
+        .any(|hit| hit.file_path == rel && hit.name == symbol);
+
+    let absent = search_symbols_exact_first_visible(
+        &mut conn,
+        "xyzzy_no_such_symbol",
+        &ctx,
+        None,
+        None,
+        &[],
+        10,
+    )
+    .expect("search a complete overlay for an unknown name");
+    assert!(absent.is_empty());
+    (status, found)
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
 fn owned_rows_leave_divergence_without_discovery() {
     let (mut conn, database_url) = connect_summary_preservation_test_db();
     let base = tempfile::tempdir().expect("create temp base");
