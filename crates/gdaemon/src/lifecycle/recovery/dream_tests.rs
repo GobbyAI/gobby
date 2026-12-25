@@ -1,5 +1,5 @@
 //! The real recovery driver runs the memory family's dream reconcile once per process, and the
-//! family's dream claims follow each spawn's recorded result.
+//! family's dream claims follow each spawn's recorded results.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::{RecoveryProgress, RecoveryRegistry, RecoverySlot};
 use gobby_core::route_family::RouteFamily;
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::WriteFence;
 use gobby_memory::MemoryFamily;
 use gobby_memory::dream::{
     Admission, DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig,
@@ -35,24 +36,37 @@ use crate::lifecycle::worker_handshake::WorkerSession;
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
 use crate::startup::progress::StartupProgress;
 
-const SLOT: RecoverySlot = RecoverySlot::MemoryDreamReconcile;
-/// The slot alone, without its worker op, so only a native registration can serve it.
-const ORDER: &[SlotSpec] = &[SlotSpec {
-    slot: SLOT,
-    python_op: None,
-    owner: SlotOwner::R3,
-    census: &[],
-    hub_only: false,
-    node_only: false,
-}];
+/// The two slots dream claims wait for, without a worker op, so only the native registrations
+/// can serve them.
+const ORDER: &[SlotSpec] = &[
+    native_slot(RecoverySlot::MemoryDreamReconcile, SlotOwner::R3),
+    native_slot(
+        RecoverySlot::MemoryProjectionRepair,
+        SlotOwner::Reserved("R2"),
+    ),
+];
+const DEPLOYMENT: &str = "dream-driver-fixture";
 const PROJECT: Uuid = Uuid::from_u128(0x7be1a2c4_0d55_4b8e_9a20_000000000001);
 const ORPHAN: Uuid = Uuid::from_u128(0x7be1a2c4_0d55_4b8e_9a20_0000000000a1);
 const FIXTURE: &str = "
+INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) VALUES
+  ('dream-driver-fixture', 1, 'fixture');
 INSERT INTO projects (id, name) VALUES
   ('7be1a2c4-0d55-4b8e-9a20-000000000001', 'dream recovery driver');
 INSERT INTO memory_dream_runs (id, project_id, status) VALUES
   ('7be1a2c4-0d55-4b8e-9a20-0000000000a1', '7be1a2c4-0d55-4b8e-9a20-000000000001', 'running');
 ";
+
+const fn native_slot(slot: RecoverySlot, owner: SlotOwner) -> SlotSpec {
+    SlotSpec {
+        slot,
+        python_op: None,
+        owner,
+        census: &[],
+        hub_only: false,
+        node_only: false,
+    }
+}
 
 struct NoPublisher;
 
@@ -91,7 +105,8 @@ impl Process {
                     acquire_timeout: Duration::from_secs(5),
                 },
             )
-            .expect("build private pool"),
+            .expect("build private pool")
+            .with_fence(WriteFence::new(DEPLOYMENT, 1)),
         );
         let registry = RecoveryRegistry::default();
         let progress = RecoveryProgress::new();
@@ -145,7 +160,7 @@ impl Process {
         }
     }
 
-    /// One worker spawn through the recovery order, claims held until the order reaches the slot.
+    /// One worker spawn through the recovery order, claims held until the order reaches its slots.
     async fn spawn(&self) {
         let round = self.driver.begin_round(&self.row);
         self.driver.note_spawned();
@@ -161,7 +176,7 @@ impl Process {
                 &self.row,
             )
             .await;
-        // The fixture order ends after its one slot, before the hook barrier.
+        // The fixture order ends after its slots, before the hook barrier.
         assert!(
             matches!(
                 outcome,
@@ -241,6 +256,44 @@ async fn database() -> RunDatabase {
     })
     .await
     .expect("prepare the driver database")
+}
+
+/// Change a table as its owner; the daemon's own pool may not.
+async fn alter(db: &RunDatabase, sql: &'static str) {
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(&url)
+            .expect("open private database as its owner")
+            .batch_execute(sql)
+            .expect("alter the dream run table");
+    })
+    .await
+    .expect("join the table change");
+}
+
+/// Only a success is remembered for the process, so the next spawn retries a failed reconcile.
+#[tokio::test]
+async fn a_failed_reconcile_runs_again_in_the_next_spawn() {
+    let db = database().await;
+    let process = Process::start(&db).await;
+    alter(
+        &db,
+        "ALTER TABLE memory_dream_runs RENAME TO moved_dream_runs",
+    )
+    .await;
+    process.spawn().await;
+    assert!(!process.claims_dreams(), "the failed reconcile");
+
+    alter(
+        &db,
+        "ALTER TABLE moved_dream_runs RENAME TO memory_dream_runs",
+    )
+    .await;
+    assert_eq!(process.status(ORPHAN).await, "running");
+    process.worker_exits();
+    process.spawn().await;
+    assert_eq!(process.status(ORPHAN).await, "interrupted");
+    assert!(process.claims_dreams(), "the retried reconcile");
 }
 
 /// A worker respawn does not end this process's dream run, so only the next process may

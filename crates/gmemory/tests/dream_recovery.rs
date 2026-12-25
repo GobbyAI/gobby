@@ -19,6 +19,7 @@ use gobby_core::{
     },
     route_family::RouteFamily,
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_memory::{
     MEMORY, MemoryFamily,
@@ -36,6 +37,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 const SLOT: RecoverySlot = RecoverySlot::MemoryDreamReconcile;
+const SCOPE_REPAIR: RecoverySlot = RecoverySlot::MemoryProjectionRepair;
+const DEPLOYMENT: &str = "dream-recovery-fixture";
 const PROJECT: Uuid = Uuid::from_u128(0x7be1a2c4_0d55_4b8e_9a10_000000000001);
 const RUNNING: Uuid = Uuid::from_u128(0x7be1a2c4_0d55_4b8e_9a10_0000000000a1);
 const STARTED: Uuid = Uuid::from_u128(0x7be1a2c4_0d55_4b8e_9a10_0000000000a2);
@@ -43,6 +46,8 @@ const COMPLETED: Uuid = Uuid::from_u128(0x7be1a2c4_0d55_4b8e_9a10_0000000000a3);
 
 /// What a dead daemon leaves: an aggregate that was running, its started child and a finished run.
 const FIXTURE: &str = r#"
+INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) VALUES
+  ('dream-recovery-fixture', 1, 'fixture');
 INSERT INTO projects (id, name) VALUES
   ('7be1a2c4-0d55-4b8e-9a10-000000000001', 'dream recovery');
 INSERT INTO memory_dream_runs (id, project_id, status, options) VALUES
@@ -78,6 +83,14 @@ struct Daemon {
     service: Arc<MemoryDreamService<Planner>>,
 }
 
+/// How a pool comes to hold no current write authority.
+#[derive(Clone, Copy, Debug)]
+enum LostAuthority {
+    Superseded,
+    Revoked,
+    NeverArmed,
+}
+
 /// Which recovery handles the family's context carries.
 #[derive(Clone, Copy)]
 enum Handles {
@@ -88,24 +101,22 @@ enum Handles {
 
 impl Daemon {
     async fn start(db: &RunDatabase) -> Self {
-        let daemon = Self::build(db, Handles::Both);
+        Self::start_over(armed_pool(db)).await
+    }
+
+    async fn start_over(pool: Pool) -> Self {
+        let daemon = Self::over(pool, Handles::Both);
         daemon.start_family().await;
         assert!(daemon.family.bind_dream_http(Arc::clone(&daemon.service)));
         daemon
     }
 
     fn build(db: &RunDatabase, handles: Handles) -> Self {
-        let pool = Arc::new(
-            Pool::build(
-                db.url(),
-                PoolSettings {
-                    max_size: 3,
-                    application_name: "gobby-gdaemon-memory-dream-recovery-test".into(),
-                    acquire_timeout: Duration::from_secs(5),
-                },
-            )
-            .expect("build private pool"),
-        );
+        Self::over(armed_pool(db), handles)
+    }
+
+    fn over(pool: Pool, handles: Handles) -> Self {
+        let pool = Arc::new(pool);
         let registry = RecoveryRegistry::default();
         let progress = RecoveryProgress::new();
         let mut extensions = Extensions::new();
@@ -220,6 +231,21 @@ impl Daemon {
         (row.get(0), row.get(1))
     }
 
+    /// Every column of every run, to prove that none changed.
+    async fn snapshot(&self) -> Value {
+        self.pool
+            .get()
+            .await
+            .expect("open a reader")
+            .query_one(
+                "SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM memory_dream_runs r",
+                &[],
+            )
+            .await
+            .expect("read every dream run")
+            .get(0)
+    }
+
     async fn run_count(&self) -> i64 {
         self.pool
             .get()
@@ -230,6 +256,23 @@ impl Daemon {
             .expect("count dream runs")
             .get(0)
     }
+}
+
+fn unarmed_pool(db: &RunDatabase) -> Pool {
+    Pool::build(
+        db.url(),
+        PoolSettings {
+            max_size: 3,
+            application_name: "gobby-gdaemon-memory-dream-recovery-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("build private pool")
+}
+
+/// The pool serve hands a lease lifetime: armed with that lifetime's write fence.
+fn armed_pool(db: &RunDatabase) -> Pool {
+    unarmed_pool(db).with_fence(WriteFence::new(DEPLOYMENT, 1))
 }
 
 /// One request for each dream route: trigger, status and revert.
@@ -291,17 +334,17 @@ async fn database() -> RunDatabase {
     .expect("prepare dream recovery database")
 }
 
-/// Change a table as its owner; the daemon's own pool may not.
+/// Change the database as its owner; the daemon's own pool may not.
 async fn alter(db: &RunDatabase, sql: &'static str) {
     let url = db.url().to_owned();
     tokio::task::spawn_blocking(move || {
         connect_readwrite_without_grant(&url)
             .expect("open private database as its owner")
             .batch_execute(sql)
-            .expect("alter the dream run table");
+            .expect("change the private database");
     })
     .await
-    .expect("join the table change");
+    .expect("join the database change");
 }
 
 /// A run in this process outlives its worker, so a respawn must not repeat the step.
@@ -319,6 +362,7 @@ async fn orphaned_runs_are_interrupted_before_the_first_claim() {
     let db = database().await;
     let daemon = Daemon::start(&db).await;
     daemon.progress.begin_attempt(1);
+    daemon.progress.succeed(1, SCOPE_REPAIR);
     daemon.assert_closed("before the reconcile").await;
 
     let output = daemon
@@ -360,6 +404,7 @@ async fn a_failed_reconcile_keeps_claims_closed_and_hides_the_store_error() {
     let db = database().await;
     let daemon = Daemon::start(&db).await;
     daemon.progress.begin_attempt(1);
+    daemon.progress.succeed(1, SCOPE_REPAIR);
     alter(
         &db,
         "ALTER TABLE memory_dream_runs RENAME TO moved_dream_runs",
@@ -384,22 +429,62 @@ async fn a_failed_reconcile_keeps_claims_closed_and_hides_the_store_error() {
     daemon.assert_closed("a failed reconcile").await;
 }
 
+/// A daemon that lost its lease must not end the run its successor owns.
+#[tokio::test]
+async fn a_reconcile_without_write_authority_changes_no_run() {
+    for lost in [
+        LostAuthority::Superseded,
+        LostAuthority::Revoked,
+        LostAuthority::NeverArmed,
+    ] {
+        let db = database().await;
+        let pool = match lost {
+            LostAuthority::NeverArmed => unarmed_pool(&db),
+            LostAuthority::Superseded | LostAuthority::Revoked => armed_pool(&db),
+        };
+        let daemon = Daemon::start_over(pool).await;
+        daemon.progress.begin_attempt(1);
+        daemon.progress.succeed(1, SCOPE_REPAIR);
+        let before = daemon.snapshot().await;
+        match lost {
+            LostAuthority::Superseded => {
+                alter(&db, "UPDATE deployment_runtime SET fencing_epoch = 2").await;
+            }
+            LostAuthority::Revoked => daemon.pool.revoke_fence(),
+            LostAuthority::NeverArmed => {}
+        }
+
+        let error = daemon
+            .reconcile(SpawnKind::FirstStart)
+            .await
+            .expect_err("a reconcile without authority fails");
+        let HookError::Ordinary { message } = error else {
+            panic!("{lost:?}: lost authority is an ordinary step failure");
+        };
+        assert_eq!(message, "memory dream reconcile failed", "{lost:?}");
+        assert_eq!(daemon.snapshot().await, before, "{lost:?}");
+        daemon.progress.fail(1, SLOT);
+        daemon.assert_closed("a reconcile without authority").await;
+    }
+}
+
 #[tokio::test]
 async fn claims_follow_the_current_spawn_and_the_lease() {
     let db = database().await;
     let daemon = Daemon::start(&db).await;
     daemon.progress.begin_attempt(1);
-    daemon
-        .progress
-        .succeed(1, RecoverySlot::MemoryProjectionRepair);
-    daemon.assert_closed("another slot's success").await;
+    daemon.progress.succeed(1, SCOPE_REPAIR);
+    daemon.assert_closed("the scope repair alone").await;
     daemon.progress.succeed(1, SLOT);
-    daemon.assert_open("this spawn's reconcile").await;
+    daemon.assert_open("both steps of this spawn").await;
 
     daemon.progress.begin_attempt(2);
     daemon.progress.succeed(1, SLOT);
-    daemon.assert_closed("an earlier spawn's success").await;
+    daemon.progress.succeed(1, SCOPE_REPAIR);
+    daemon.assert_closed("an earlier spawn's successes").await;
     daemon.progress.succeed(2, SLOT);
+    daemon.assert_closed("the reconcile alone").await;
+    daemon.progress.succeed(2, SCOPE_REPAIR);
     daemon.assert_open("the respawn").await;
 
     daemon.lease.send_replace(LeaseState::Lost);
@@ -414,6 +499,7 @@ async fn a_family_without_a_bound_service_leaves_dreams_with_python() {
     daemon.start_family().await;
     daemon.progress.begin_attempt(1);
     daemon.progress.succeed(1, SLOT);
+    daemon.progress.succeed(1, SCOPE_REPAIR);
     daemon.assert_closed("no bound service").await;
     assert!(daemon.family.bind_dream_http(Arc::clone(&daemon.service)));
     daemon.assert_open("the bound service").await;
@@ -435,6 +521,7 @@ async fn claims_need_a_started_family_with_whole_recovery_handles() {
     assert!(partial.family.bind_dream_http(Arc::clone(&partial.service)));
     partial.progress.begin_attempt(1);
     partial.progress.succeed(1, SLOT);
+    partial.progress.succeed(1, SCOPE_REPAIR);
     partial.assert_closed("one recovery handle").await;
 
     // An isolated fixture has no recovery to wait for.
@@ -461,6 +548,7 @@ async fn the_production_family_stays_dormant() {
     assert!(daemon.registry.freeze().is_empty());
     daemon.progress.begin_attempt(1);
     daemon.progress.succeed(1, SLOT);
+    daemon.progress.succeed(1, SCOPE_REPAIR);
     for parts in dream_requests() {
         assert!(!family.claims(&parts), "{} {}", parts.method, parts.uri);
     }
