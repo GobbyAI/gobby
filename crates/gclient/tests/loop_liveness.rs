@@ -18,6 +18,9 @@ use super::mock_daemon;
 #[path = "loop_liveness/lifecycle.rs"]
 mod lifecycle;
 
+#[path = "loop_liveness/refused_answers.rs"]
+mod refused_answers;
+
 #[cfg(unix)]
 #[path = "loop_liveness/projects.rs"]
 mod projects;
@@ -2861,7 +2864,7 @@ async fn a_held_attention_response_never_stalls_frames_or_applies_twice() {
 }
 
 #[tokio::test]
-async fn a_stale_attention_response_is_never_retried_and_leaves_the_prompt_answerable() {
+async fn a_stale_attention_response_is_never_retried_and_the_prompt_can_be_opened_again() {
     let mock = MockDaemon::start("local-token").await;
     for _ in 0..4 {
         mock.enqueue("GET", "/api/attention/roster", 200, attention_roster());
@@ -2894,10 +2897,22 @@ async fn a_stale_attention_response_is_never_retried_and_leaves_the_prompt_answe
         probe.shows("Ship this change?").await;
         probe.shows("Approve").await;
         probe.key(KeyCode::Enter, KeyModifiers::NONE).await;
-        probe.shows("stale").await;
+        probe.shows("Prompt changed.").await;
         assert_eq!(posted(&mock), 1, "a stale response is not retried");
 
-        // The refusal left the prompt open and answerable by hand.
+        // The refusal closed the dialog. The roster still has the prompt, so
+        // it can be opened and answered by hand.
+        probe.key(KeyCode::Char('b'), KeyModifiers::CONTROL).await;
+        probe.key(KeyCode::Char('a'), KeyModifiers::NONE).await;
+        wait_until("the prompt to be read again", || {
+            mock.requests()
+                .iter()
+                .filter(|request| request.target == "/api/attention/roster")
+                .count()
+                == 4
+        })
+        .await;
+        probe.shows("Ship this change?").await;
         probe.key(KeyCode::Enter, KeyModifiers::NONE).await;
         probe.shows("Response sent.").await;
         drop(input_tx);
@@ -2920,8 +2935,8 @@ async fn a_stale_attention_response_is_never_retried_and_leaves_the_prompt_answe
         chrome
             .alert_log
             .iter()
-            .any(|alert| alert.title.contains("stale_episode")),
-        "the stale episode stays visible in the alert log"
+            .any(|alert| alert.title.contains("Prompt changed.")),
+        "the refusal stays visible in the alert log"
     );
     assert!(
         chrome.dialog.is_none(),
