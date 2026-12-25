@@ -356,6 +356,53 @@ async fn measure(row: &Value, pool: Arc<Pool>) -> Result<(String, usize)> {
 }
 
 #[test]
+fn production_hook_corpus_requires_fault_evidence() -> Result<()> {
+    let mut cases = 0;
+    let mut setups = 0;
+    for row in corpus()? {
+        if case_kind(&row)? != CaseKind::Failure {
+            continue;
+        }
+        let id = row["id"].as_str().context("fault case ID")?;
+        let collaborator = row["failing_collaborator"]
+            .as_str()
+            .context("collaborator")?;
+        let method = row["failure"]["method"].as_str().context("fault method")?;
+        let calls = row["expect"]["collaborator_calls"]
+            .as_array()
+            .context("call trace")?;
+        let failed = calls.iter().filter(|call| call["outcome"] == "failed");
+        let mut count = 0;
+        for call in failed {
+            assert_eq!(call["collaborator"], collaborator, "{id}");
+            assert_eq!(call["method"], method, "{id}");
+            count += 1;
+        }
+        if count == 0 {
+            assert_eq!(id, "failing-call-tool", "missing recorded fault");
+        }
+        cases += 1;
+        setups += row["setup"].as_array().context("ordered setup")?.len();
+    }
+    assert_eq!((cases, setups), (22, 41));
+    Ok(())
+}
+
+#[test]
+fn production_hook_corpus_clean_delivery_cannot_prove_a_fault() -> Result<()> {
+    let row = corpus()?
+        .into_iter()
+        .find(|row| row["id"] == "failing-webhook-dispatcher")
+        .context("recorded dispatcher failure")?;
+    with_hook_database(async |pool| {
+        let (verdict, setups) = measure(&row, pool).await?;
+        assert_eq!(setups, 2);
+        assert!(verdict.starts_with("unmeasured | "), "{verdict}");
+        Ok(())
+    })
+}
+
+#[test]
 fn production_hook_corpus_ordinary_matrix() -> Result<()> {
     let mut measured = 0;
     let mut setups = 0;
