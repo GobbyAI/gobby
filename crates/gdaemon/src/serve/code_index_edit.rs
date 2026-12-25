@@ -1,21 +1,29 @@
 //! The serve-owned edit trigger for the native code-index family.
 
+use std::collections::BTreeMap;
+
+use gobby_codeindex::jobs::native::FAMILY;
 use gobby_codeindex::jobs::trigger::EditTrigger;
+use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::Extensions;
+use gobby_core::route_family::RouteFamily;
 
-/// The native tick and the future hub-local edit notifier read this same allocation.
-pub(super) fn install(extensions: &mut Extensions) {
-    extensions.insert(EditTrigger::new());
-}
+use crate::front_door::{FrontDoorState, registry::activation_plan};
 
-#[cfg(test)]
-fn install_for_native(
+/// Share one trigger with the notifier only where the native periodic tick can consume it.
+pub(super) fn install_for_native(
     extensions: &mut Extensions,
-    _mode: gobby_core::bootstrap::RunMode,
-    _families: &[&'static dyn gobby_core::route_family::RouteFamily<crate::front_door::FrontDoorState>],
-    _routes: &std::collections::BTreeMap<String, gobby_core::bootstrap::RouteBackend>,
+    mode: RunMode,
+    families: &[&'static dyn RouteFamily<FrontDoorState>],
+    routes: &BTreeMap<String, RouteBackend>,
 ) {
-    install(extensions);
+    if mode != RunMode::Node
+        && activation_plan(families, routes)
+            .iter()
+            .any(|entry| entry.family.name() == FAMILY && entry.backend == RouteBackend::Native)
+    {
+        extensions.insert(EditTrigger::new());
+    }
 }
 
 #[cfg(test)]
