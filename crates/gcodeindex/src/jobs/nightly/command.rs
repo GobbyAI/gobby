@@ -41,29 +41,30 @@ impl<'a> ScopedGcode<'a> {
         }
     }
 
-    pub(super) fn repair(&self) -> Result<(), ProjectionFailure> {
-        self.runtime.block_on(repair_project(
+    pub(super) fn repair(&mut self) -> Result<(), ProjectionFailure> {
+        self.execute(project_args(&["repair"], self.root, Vec::new()))
+            .map(drop)
+    }
+
+    fn execute(&mut self, args: Vec<OsString>) -> Result<Vec<u8>, ProjectionFailure> {
+        let outcome = self.runtime.block_on(run_command(
             self.binary,
             self.root,
             self.env,
             self.timeout,
             self.cancel.clone(),
-        ))
+            args,
+        ));
+        self.result(outcome)
     }
 
-    fn projection(&self, command: &[&str], flags: Vec<OsString>) -> Result<Value, String> {
+    fn result(&mut self, outcome: RunOutcome) -> Result<Vec<u8>, ProjectionFailure> {
+        command_result(outcome, self.timeout)
+    }
+
+    fn projection(&mut self, command: &[&str], flags: Vec<OsString>) -> Result<Value, String> {
         let args = project_args(command, self.root, flags);
-        let stdout = self
-            .runtime
-            .block_on(run_command(
-                self.binary,
-                self.root,
-                self.env,
-                self.timeout,
-                self.cancel.clone(),
-                args,
-            ))
-            .map_err(|error| error.to_string())?;
+        let stdout = self.execute(args).map_err(|error| error.to_string())?;
         serde_json::from_slice(&stdout)
             .map_err(|error| format!("invalid gcode JSON response: {error}"))
     }
@@ -102,6 +103,7 @@ impl ReconcileGateway for ScopedGcode<'_> {
     }
 }
 
+#[cfg(all(test, unix))]
 pub(super) async fn repair_project(
     binary: &Path,
     root: &Path,
@@ -109,7 +111,7 @@ pub(super) async fn repair_project(
     timeout: Duration,
     cancel: CancelSignal,
 ) -> Result<(), ProjectionFailure> {
-    run_command(
+    let outcome = run_command(
         binary,
         root,
         environment,
@@ -117,8 +119,8 @@ pub(super) async fn repair_project(
         cancel,
         project_args(&["repair"], root, Vec::new()),
     )
-    .await
-    .map(drop)
+    .await;
+    command_result(outcome, timeout).map(drop)
 }
 
 fn project_args(command: &[&str], root: &Path, flags: Vec<OsString>) -> Vec<OsString> {
@@ -143,7 +145,7 @@ async fn run_command(
     timeout: Duration,
     cancel: CancelSignal,
     args: Vec<OsString>,
-) -> Result<Vec<u8>, ProjectionFailure> {
+) -> RunOutcome {
     let child = ChildSpec::new(binary.as_os_str(), root).args(args).env(
         std::env::vars_os().collect(),
         EnvPolicy::Clear {
@@ -158,7 +160,11 @@ async fn run_command(
         stderr: Capture::Tail(STDERR_CAP),
         leader_exit: LeaderExit::AwaitEof,
     };
-    let (code, capture, cleanup) = match run(spec, deadline(timeout), cancel).await {
+    run(spec, deadline(timeout), cancel).await
+}
+
+fn command_result(outcome: RunOutcome, timeout: Duration) -> Result<Vec<u8>, ProjectionFailure> {
+    let (code, capture, cleanup) = match outcome {
         RunOutcome::Exited {
             code,
             capture,
@@ -218,4 +224,82 @@ async fn run_command(
         ));
     }
     Ok(capture.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use gobby_core::child::Captured;
+
+    use super::*;
+
+    #[test]
+    fn unconfirmed_exit_disables_further_commands_for_the_project() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let root = tempfile::tempdir().expect("root");
+        let missing_binary = root.path().join("never-start-this-child");
+        let env = ProviderEnvironment::new();
+        let cancel = CancelSignal::new();
+        let cases = [
+            (
+                RunOutcome::Exited {
+                    code: 0,
+                    capture: Captured::default(),
+                    cleanup: Cleanup::Unconfirmed,
+                },
+                FailureKind::Command,
+            ),
+            (
+                RunOutcome::TimedOut {
+                    capture: Captured::default(),
+                    cleanup: Cleanup::Unconfirmed,
+                },
+                FailureKind::Timeout,
+            ),
+            (
+                RunOutcome::Cancelled {
+                    capture: Captured::default(),
+                    cleanup: Cleanup::Unconfirmed,
+                },
+                FailureKind::Command,
+            ),
+            (
+                RunOutcome::Signaled {
+                    signal: 9,
+                    capture: Captured::default(),
+                    cleanup: Cleanup::Unconfirmed,
+                },
+                FailureKind::Command,
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (outcome, kind) in cases {
+            let label = format!("{outcome:?}");
+            let mut gcode = ScopedGcode::new(
+                runtime.handle(),
+                &missing_binary,
+                root.path(),
+                &env,
+                Duration::from_secs(1),
+                &cancel,
+            );
+            let first = gcode
+                .result(outcome)
+                .expect_err("unconfirmed child exit fails");
+            let retry = gcode.dry_run().expect_err("reconcile must refuse to spawn");
+            if first.kind != kind
+                || !first.detail.contains("could not be confirmed")
+                || !retry.contains("could not be confirmed")
+            {
+                mismatches.push(format!("{label}: {first}; retry: {retry}"));
+            }
+        }
+
+        assert!(
+            mismatches.is_empty(),
+            "unconfirmed child results: {mismatches:?}"
+        );
+    }
 }
