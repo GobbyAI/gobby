@@ -21,7 +21,7 @@ use super::db::{
     seed_panes, stored_variables, with_db,
 };
 use super::definition_binding::{BindingCall, FixtureDefinitionWorkspaceBinding};
-use super::{EDIT_LEDGERS, ledgers, object, stored_ledgers};
+use super::{PROTECTED, ledgers, object, stored_ledgers};
 
 const AGENT: &str = "fixture-apply-agent";
 const FIRST_STEP: &str = "fixture-begin";
@@ -929,7 +929,7 @@ fn definition_that_declares_the_edit_ledgers_leaves_the_stored_ones() -> Result<
         bail!("expected one line for the skipped names, got {logged:?}");
     };
     assert!(line.contains(AGENT), "{line}");
-    for name in EDIT_LEDGERS {
+    for name in PROTECTED {
         assert!(line.contains(name), "{name}: {line}");
     }
     for line in &logged {
@@ -953,7 +953,7 @@ fn identity_change_keeps_the_edit_ledgers_the_old_definition_owned() -> Result<(
         seed_definition(&pool, AGENT, true, &body()).await?;
         let kept = ledgers("kept");
         let mut before = kept.clone();
-        let mut owned = EDIT_LEDGERS.to_vec();
+        let mut owned = PROTECTED.to_vec();
         owned.push("fixture_withdrawn");
         before.insert("fixture_withdrawn".into(), json!("old"));
         before.insert("_agent_type".into(), json!("fixture-previous-agent"));

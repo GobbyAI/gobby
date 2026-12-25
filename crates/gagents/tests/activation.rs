@@ -52,8 +52,12 @@ use db::{
 };
 use definition_binding::{BindingCall, FixtureDefinitionWorkspaceBinding};
 
-/// The runtime's records of who edited what. No definition may write or withdraw them.
-const EDIT_LEDGERS: [&str; 12] = [
+/// The records of operator authority, then the runtime's edit ledgers. No definition may write
+/// or withdraw them.
+const PROTECTED: [&str; 15] = [
+    "operator_dirty_path_approvals",
+    "operator_claim_hold",
+    "project_policy",
     "session_dirty_file_checkouts",
     "session_dirty_files",
     "session_unclaimed_edits",
@@ -68,17 +72,17 @@ const EDIT_LEDGERS: [&str; 12] = [
     "task_edited_files",
 ];
 
-/// Every edit ledger holding `value`.
+/// Every protected record holding `value`.
 fn ledgers(value: &str) -> Map<String, Value> {
-    EDIT_LEDGERS
+    PROTECTED
         .iter()
         .map(|name| ((*name).to_owned(), json!({"fixture": value})))
         .collect()
 }
 
-/// The edit ledgers among `variables`.
+/// The protected records among `variables`.
 fn stored_ledgers(variables: &Value) -> Map<String, Value> {
-    EDIT_LEDGERS
+    PROTECTED
         .iter()
         .filter_map(|name| Some(((*name).to_owned(), variables.get(name)?.clone())))
         .collect()

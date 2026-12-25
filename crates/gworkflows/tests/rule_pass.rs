@@ -998,6 +998,33 @@ async fn an_ordinary_rule_cannot_write_turn_end_state() {
     );
 }
 
+/// Only a rule from an installed source may write the project policy.
+#[tokio::test]
+async fn only_an_installed_rule_writes_the_project_policy() {
+    for (source, written) in [
+        ("installed", json!({"project_policy": {"fixture": true}})),
+        ("fixture-other", json!({})),
+    ] {
+        let mut rule = row(
+            1,
+            "fixture-policy",
+            10,
+            None,
+            json!({"event": "before_tool", "effects": [
+                {"type": "set_variable", "variable": "project_policy", "value": {"fixture": true}}
+            ]}),
+        );
+        rule.source = source.to_owned();
+
+        let result = subject()
+            .evaluate(&mut Repository::new(vec![rule]), &PassInput::default())
+            .await
+            .unwrap();
+
+        assert_eq!(Value::Object(result.eager_changes), written, "{source}");
+    }
+}
+
 /// An ordinary rule may not write the ledgers that decide who owns an edit.
 #[tokio::test]
 async fn an_ordinary_rule_cannot_write_the_edit_ledgers() {
