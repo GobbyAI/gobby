@@ -61,7 +61,8 @@ use doors::{shutdown_signal, signal_stop};
 pub use entry::run;
 #[cfg(unix)]
 pub use entry::{
-    run_form, run_form_with_runner, run_form_with_runner_and_mount, run_template_fixture,
+    run_form, run_form_with_runner, run_form_with_runner_and_mount, run_memory_recovery_fixture,
+    run_template_fixture,
 };
 #[cfg(all(test, unix))]
 use owned::{Doors, Owner, serve_owned};

@@ -87,6 +87,11 @@ pub(super) fn raise_nofile_limit(
     Ok((before, raised))
 }
 
+pub(super) enum ServeFixture {
+    PublishTemplates(fn() -> Result<()>),
+    MemoryRecords,
+}
+
 /// The serve body. `inherited` is the handoff tuple `main` captured; it is adopted before any
 /// startup effect, and a refusal ends the start before anything is written. `native_tools`
 /// are compiled Native.
@@ -97,7 +102,7 @@ pub(super) fn run_adopting<P, F>(
     native_tools: &[ToolKey],
     probes: F,
     inherited: Option<InheritedClaimInput>,
-    template_fixture: Option<fn() -> Result<()>>,
+    fixture: Option<ServeFixture>,
 ) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
@@ -419,6 +424,10 @@ where
             &pool,
         );
         supervisor = wired;
+        let template_fixture = match fixture {
+            Some(ServeFixture::PublishTemplates(published)) => Some(published),
+            _ => None,
+        };
         if (NATIVE_BUNDLED_CONTENT || template_fixture.is_some()) && runner == RunnerMode::Rust {
             match form {
                 StartForm::Worker => {
@@ -478,6 +487,17 @@ where
             &bootstrap,
             mount,
         )?;
+        let families = if matches!(fixture, Some(ServeFixture::MemoryRecords)) {
+            let mut families = families.to_vec();
+            let memory = families
+                .iter_mut()
+                .find(|family| family.name() == "memory")
+                .context("memory fixture requires a memory family slot")?;
+            *memory = Box::leak(Box::new(gobby_memory::MemoryFamily::record_fixture()));
+            Box::leak(families.into_boxed_slice())
+        } else {
+            families
+        };
         super::code_index_edit::install_for_native(
             &mut extensions,
             bootstrap.mode,

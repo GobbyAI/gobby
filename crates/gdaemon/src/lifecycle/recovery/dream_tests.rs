@@ -623,3 +623,6 @@ async fn a_respawn_keeps_a_live_dream_run_and_a_new_process_interrupts_it() {
     assert_eq!(second.status(live).await, "interrupted");
     assert!(second.claims_dreams(), "the new process reconciled");
 }
+
+#[path = "no_worker_memory_tests.rs"]
+mod no_worker_memory_tests;

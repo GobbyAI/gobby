@@ -1,0 +1,434 @@
+use super::*;
+
+use std::future::Future;
+use std::sync::Mutex;
+
+use axum::Router;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::lifecycle::{ActivationEntry, HookError};
+use gobby_core::recovery_step::{
+    BarrierOutcome, DrainFields, NativeRecoveryStep, Registration, StepInput, StepOutput,
+    StepTiming,
+};
+use gobby_core::route_family::BoxFut;
+use tokio::sync::Notify;
+
+use crate::front_door::FrontDoorState;
+use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot};
+use crate::lifecycle::recovery::RECOVERY_ORDER;
+use crate::lifecycle::recovery::driver::{OrderReport, RecoveryRow};
+
+const CRON_OWNER_KEYS: &[OwnerKey] = &[
+    OwnerKey::PeriodicStep("check-due-jobs"),
+    OwnerKey::PeriodicStep("run-history-cleanup"),
+    OwnerKey::Recovery(RecoverySlot::CronScheduler),
+];
+
+impl RecoveryDriver {
+    fn run_without_worker(&self, _row: &dyn RecoveryRow) -> impl Future<Output = OrderReport> {
+        std::future::ready(OrderReport { failed: Vec::new() })
+    }
+}
+
+fn recovery_pending(row: &StartupProgress) -> bool {
+    serde_json::from_slice::<Value>(&row.body()).expect("read startup progress")
+        ["restart_recovery_pending"]
+        .as_bool()
+        .expect("recovery readiness flag")
+}
+
+#[tokio::test]
+async fn no_worker_memory_recovers_again_under_a_fresh_lease() {
+    let db = database().await;
+    let mut process = Process::prepare(&db).await;
+    let lifetime = process.acquire(None).await;
+    process.rebind();
+    let closed = (false, false, false);
+    let open = (true, true, true);
+    assert_eq!(process.admissions().await, closed);
+
+    let result = process.driver.run_without_worker(&process.row).await;
+    assert!(result.failed.is_empty(), "{result:?}");
+    assert_eq!(process.status(ORPHAN).await, "interrupted");
+    assert_eq!(process.admissions().await, open);
+    assert!(!recovery_pending(&process.row));
+
+    lifetime.lose();
+    process
+        .driver
+        .after_lifetime(&Ok(SupervisorExit::LeaseLost), &process.row);
+    process.pool.revoke_fence();
+    let next = process.acquire(Some(lifetime)).await;
+    process.rebind();
+    assert_eq!(process.admissions().await, closed);
+    assert!(recovery_pending(&process.row));
+
+    alter(&db, "ALTER TABLE memories RENAME TO hidden_memories").await;
+    let result = process.driver.run_without_worker(&process.row).await;
+    assert_eq!(result.failed, [RecoverySlot::MemoryProjectionRepair]);
+    assert_eq!(process.admissions().await, closed);
+    assert!(recovery_pending(&process.row));
+
+    alter(&db, "ALTER TABLE hidden_memories RENAME TO memories").await;
+    next.lose();
+    process
+        .driver
+        .after_lifetime(&Ok(SupervisorExit::LeaseLost), &process.row);
+    process.pool.revoke_fence();
+    let _last = process.acquire(Some(next)).await;
+    process.rebind();
+    assert_eq!(process.admissions().await, closed);
+    let result = process.driver.run_without_worker(&process.row).await;
+    assert!(result.failed.is_empty(), "{result:?}");
+    assert_eq!(process.admissions().await, open);
+    assert!(!recovery_pending(&process.row));
+}
+
+struct CompletionProbe(AtomicUsize);
+
+impl RouteFamily<FrontDoorState> for CompletionProbe {
+    fn name(&self) -> &'static str {
+        "recovery-probe"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn recovery_complete<'a>(&'a self, _: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(Default)]
+struct ParkedStep {
+    calls: AtomicUsize,
+    entered: [Notify; 2],
+    release: [Notify; 2],
+}
+
+impl NativeRecoveryStep for ParkedStep {
+    fn run<'a>(
+        &'a self,
+        _: &'a FamilyContext,
+        _: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered[call].notify_one();
+            self.release[call].notified().await;
+            Ok(StepOutput::Done)
+        })
+    }
+}
+
+#[tokio::test]
+async fn no_worker_stale_completion_cannot_affect_the_regained_lease() {
+    const SLOT: RecoverySlot = RecoverySlot::MemoryProjectionRepair;
+    const PROBE_ORDER: &[SlotSpec] = &[native_slot(SLOT, SlotOwner::Reserved("R2"))];
+
+    let db = database().await;
+    let mut process = Process::prepare(&db).await;
+    let progress = process
+        .context
+        .extension::<RecoveryProgress>()
+        .expect("progress");
+    let step = Arc::new(ParkedStep::default());
+    let callback = Box::leak(Box::new(CompletionProbe(AtomicUsize::new(0))));
+    let driver = Arc::new(RecoveryDriver::new(
+        PROBE_ORDER,
+        vec![Registration {
+            family: callback.name(),
+            slot: SLOT,
+            timing: StepTiming::OncePerProcess,
+            step: step.clone(),
+        }],
+        vec![ActivationEntry {
+            family: callback,
+            backend: RouteBackend::Native,
+        }],
+        process.context.clone(),
+        (*progress).clone(),
+        RunMode::Standalone,
+        0,
+    ));
+    driver.install_epoch_retirement(&mut process.lease);
+    let lifetime = process.acquire(None).await;
+    process.rebind();
+    let mut old = std::pin::pin!(driver.run_without_worker(&process.row));
+    tokio::select! {
+        _ = &mut old => panic!("the first no-worker pass never reached the registered step"),
+        _ = step.entered[0].notified() => {}
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("the first pass stalled"),
+    }
+    let old_round = progress.current().spawn;
+    lifetime.lose();
+    driver.after_lifetime(&Ok(SupervisorExit::LeaseLost), &process.row);
+    process.pool.revoke_fence();
+    let _next = process
+        .lease
+        .begin_lifetime(Some(lifetime))
+        .await
+        .expect("begin the next lifetime")
+        .expect("the next lease is available");
+    assert_eq!(process.context.lease_state(), Some(LeaseState::Active));
+    process.rebind();
+
+    let mut fresh = std::pin::pin!(driver.run_without_worker(&process.row));
+    tokio::select! {
+        _ = &mut fresh => panic!("the regained lease never reached the registered step"),
+        _ = step.entered[1].notified() => {}
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("the fresh pass stalled"),
+    }
+    let before = progress.current();
+    assert_ne!(old_round, before.spawn);
+    assert!(recovery_pending(&process.row));
+    step.release[0].notify_one();
+    old.await;
+    assert_eq!(progress.current(), before);
+    assert!(recovery_pending(&process.row));
+    assert_eq!(callback.0.load(Ordering::SeqCst), 0);
+
+    step.release[1].notify_one();
+    assert!(fresh.await.failed.is_empty());
+    assert!(progress.current().succeeded.contains(&SLOT));
+    assert!(!recovery_pending(&process.row));
+    assert_eq!(callback.0.load(Ordering::SeqCst), 1);
+}
+
+struct OrderProbe {
+    slot: RecoverySlot,
+    calls: Arc<Mutex<Vec<RecoverySlot>>>,
+}
+
+fn probe_registration(
+    family: &'static str,
+    slot: RecoverySlot,
+    calls: &Arc<Mutex<Vec<RecoverySlot>>>,
+) -> Registration {
+    Registration {
+        family,
+        slot,
+        timing: StepTiming::EveryStart,
+        step: Arc::new(OrderProbe {
+            slot,
+            calls: Arc::clone(calls),
+        }),
+    }
+}
+
+impl NativeRecoveryStep for OrderProbe {
+    fn run<'a>(
+        &'a self,
+        _: &'a FamilyContext,
+        input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async move {
+            use RecoverySlot::*;
+            self.calls.lock().expect("step calls").push(self.slot);
+            let output = match self.slot {
+                HookInboxDrain => StepOutput::Drain(DrainFields {
+                    replayed: 3,
+                    timed_out: false,
+                    unresolved_run_ids: Vec::new(),
+                    unresolved_session_ids: Vec::new(),
+                    residue_hook_count: 3,
+                    live_hook_count: 0,
+                    receipt_count: 0,
+                }),
+                HookBarrierClassification => {
+                    assert_eq!(input.drain.expect("carried drain").replayed, 3);
+                    StepOutput::Outcome(BarrierOutcome {
+                        settled: true,
+                        session_recovery_safe: true,
+                        excluded_session_ids: Vec::new(),
+                        queued_run_ids: Vec::new(),
+                        queued_session_ids: Vec::new(),
+                    })
+                }
+                WakeReplayOpen => {
+                    assert_eq!(input.barrier_complete, Some(true));
+                    StepOutput::Done
+                }
+                CronScheduler => panic!("cron ran without both prerequisites"),
+                _ => StepOutput::Done,
+            };
+            Ok(output)
+        })
+    }
+}
+
+#[tokio::test]
+async fn no_worker_visits_applicable_registrations_and_omits_worker_steps() {
+    use RecoverySlot::*;
+
+    let db = database().await;
+    for mode in [RunMode::Standalone, RunMode::Node] {
+        let process = Process::start(&db).await;
+        let progress = process
+            .context
+            .extension::<RecoveryProgress>()
+            .expect("progress");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let callback = Box::leak(Box::new(CompletionProbe(AtomicUsize::new(0))));
+        let entries = vec![ActivationEntry {
+            family: callback,
+            backend: RouteBackend::Native,
+        }];
+        let native = [
+            PendingInteractionExpire,
+            MemoryDreamReconcile,
+            CommunicationsStart,
+            HookInboxDrain,
+            HookBarrierClassification,
+            WakeReplayOpen,
+            NodeMachineLocalLifecycle,
+            CronScheduler,
+            MemoryProjectionRepair,
+        ]
+        .into_iter()
+        .map(|slot| probe_registration(callback.name(), slot, &calls))
+        .collect();
+        let selected = [OwnerRow {
+            keys: CRON_OWNER_KEYS,
+            family: callback.name(),
+            cut: |_| true,
+        }];
+        let owners = OwnerSnapshot::resolve(&selected, &entries, &process.context)
+            .expect("choose the native cron owner");
+        let driver = RecoveryDriver::new(
+            RECOVERY_ORDER,
+            native,
+            entries,
+            process.context.clone(),
+            (*progress).clone(),
+            mode,
+            0,
+        );
+        driver.install_owners(Arc::new(owners));
+        let result = driver.run_without_worker(&process.row).await;
+        let expected = [
+            (PendingInteractionExpire, true, "registered pre-spawn step"),
+            (FeedbackOrphanMark, false, "worker RPC"),
+            (MemoryDreamReconcile, true, "registered memory step"),
+            (WorktreeDeleteRecovery, false, "worker RPC"),
+            (
+                CommunicationsStart,
+                mode != RunMode::Node,
+                "registered hub step",
+            ),
+            (HookInboxDrain, true, "registered drain"),
+            (
+                HookBarrierClassification,
+                true,
+                "registered classification with the drain",
+            ),
+            (RestartSessionReconciliation, false, "worker RPC"),
+            (DeadHandoffResume, false, "worker RPC"),
+            (
+                WakeReplayOpen,
+                true,
+                "registered wake step with completed hook barrier",
+            ),
+            (AgentRunReconciliation, false, "worker RPC"),
+            (SandboxReaping, false, "worker RPC"),
+            (CompletionSubscriberRecovery, false, "worker RPC"),
+            (CoreServices, false, "no native recovery work"),
+            (
+                NodeMachineLocalLifecycle,
+                mode == RunMode::Node,
+                "registered node step",
+            ),
+            (AgentLifecycleMonitor, false, "worker RPC"),
+            (
+                CronScheduler,
+                false,
+                "requires successful agent reconciliation",
+            ),
+            (PipelineRecovery, false, "worker RPC"),
+            (SystemAutomationStart, false, "no native recovery work"),
+            (MemoryProjectionRepair, true, "registered memory step"),
+            (RecoveryReady, false, "worker readiness RPC"),
+        ];
+        assert_eq!(RECOVERY_ORDER.len(), expected.len());
+        let reached = progress.current();
+        for (spec, (slot, ran, reason)) in RECOVERY_ORDER.iter().zip(expected) {
+            assert_eq!(spec.slot, slot);
+            assert_eq!(reached.succeeded.contains(&slot), ran, "{slot:?}: {reason}");
+        }
+        let ran: Vec<_> = expected
+            .into_iter()
+            .filter_map(|(slot, ran, _)| ran.then_some(slot))
+            .collect();
+        assert_eq!(*calls.lock().expect("step calls"), ran);
+        assert!(result.failed.is_empty(), "{result:?}");
+        assert!(reached.complete);
+        assert!(!recovery_pending(&process.row));
+        assert_eq!(callback.0.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn no_worker_missing_selected_drain_withholds_barrier_dependents() {
+    use RecoverySlot::*;
+
+    let db = database().await;
+    let process = Process::start(&db).await;
+    let progress = process
+        .context
+        .extension::<RecoveryProgress>()
+        .expect("progress");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let callback = Box::leak(Box::new(CompletionProbe(AtomicUsize::new(0))));
+    let entries = vec![ActivationEntry {
+        family: callback,
+        backend: RouteBackend::Native,
+    }];
+    let selected = [
+        OwnerRow {
+            keys: &[
+                OwnerKey::Recovery(HookInboxDrain),
+                OwnerKey::Recovery(HookBarrierClassification),
+            ],
+            family: callback.name(),
+            cut: |_| true,
+        },
+        OwnerRow {
+            keys: CRON_OWNER_KEYS,
+            family: callback.name(),
+            cut: |_| true,
+        },
+    ];
+    let owners = OwnerSnapshot::resolve(&selected, &entries, &process.context)
+        .expect("choose the native barrier and cron owners");
+    let driver = RecoveryDriver::new(
+        RECOVERY_ORDER,
+        [
+            HookBarrierClassification,
+            WakeReplayOpen,
+            AgentRunReconciliation,
+            CronScheduler,
+        ]
+        .into_iter()
+        .map(|slot| probe_registration(callback.name(), slot, &calls))
+        .collect(),
+        entries,
+        process.context.clone(),
+        (*progress).clone(),
+        RunMode::Standalone,
+        0,
+    );
+    driver.install_owners(Arc::new(owners));
+    let result = driver.run_without_worker(&process.row).await;
+
+    assert_eq!(result.failed, [HookInboxDrain]);
+    assert_eq!(progress.current().succeeded, [AgentRunReconciliation]);
+    assert_eq!(*calls.lock().expect("step calls"), [AgentRunReconciliation]);
+    assert!(recovery_pending(&process.row));
+    assert_eq!(callback.0.load(Ordering::SeqCst), 0);
+}

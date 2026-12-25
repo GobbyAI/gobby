@@ -403,12 +403,16 @@ fn wait_accept(boot: &mut Boot, port: u16) -> Watched {
 
 /// An unauthenticated GET over a fresh connection: the status and JSON body, if any answered.
 fn get(port: u16, path: &str) -> Option<(u16, Value)> {
+    get_with_headers(port, path, "")
+}
+
+fn get_with_headers(port: u16, path: &str, headers: &str) -> Option<(u16, Value)> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\r\n"
     )
     .ok()?;
     let mut raw = Vec::new();
@@ -914,6 +918,83 @@ fn a_relative_home_gets_a_signing_key_unless_it_names_a_parent() -> Result<()> {
         );
     }
     assert!(read_capability_signing_key(root.path()).is_ok());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let project = Uuid::new_v4();
+    let orphan = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'memory recovery fixture')",
+        &[&project],
+    )?;
+    database.execute(
+        "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
+        &[&orphan, &project],
+    )?;
+    let root = FixtureRoot::new(run.url());
+    let bootstrap_file = root.bootstrap_path();
+    let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&bootstrap_file)?)?;
+    bootstrap["front_door"]["routes"]["memory"] = "native".into();
+    std::fs::write(bootstrap_file, serde_json::to_vec(&bootstrap)?)?;
+    let port = root.ports.http;
+    let mut lock_client = client(run.url())?;
+    let mut reconcile_lock = lock_client.transaction()?;
+    reconcile_lock.query_one(
+        "SELECT id FROM memory_dream_runs WHERE id = $1 FOR UPDATE",
+        &[&orphan],
+    )?;
+
+    let mut boot = boot_with(&root, "recovery", &fixture_path(), |command| {
+        command.arg("--memory-recovery");
+    });
+    assert!(wait_accept(&mut boot, port).accepted, "{}", boot.stderr());
+    let row = wait_for_row(&mut boot, port, BOOT_WAIT).map_err(anyhow::Error::msg)?;
+    assert_eq!(row["restart_recovery_pending"], true);
+    let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
+    let headers = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
+    let memory_status = || {
+        // The invalid query distinguishes native admission from the no-worker fallback.
+        get_with_headers(port, "/api/memories?limit=invalid", &headers).map(|answer| answer.0)
+    };
+    let orphan_status = |database: &mut postgres::Client| -> Result<String> {
+        Ok(database
+            .query_one(
+                "SELECT status FROM memory_dream_runs WHERE id = $1",
+                &[&orphan],
+            )?
+            .get(0))
+    };
+    assert_eq!(
+        memory_status(),
+        Some(404),
+        "memory claims requests before projection repair; orphan status is {}",
+        orphan_status(&mut database)?,
+    );
+    reconcile_lock.commit()?;
+
+    let deadline = Instant::now() + BOOT_WAIT;
+    loop {
+        let row = wait_for_row(&mut boot, port, BOOT_WAIT).map_err(anyhow::Error::msg)?;
+        if row["restart_recovery_pending"] == false {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native recovery stayed pending: {row}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(orphan_status(&mut database)?, "interrupted");
+    assert_eq!(memory_status(), Some(422));
+    assert!(!root.path().join("backend-started").exists());
     Ok(())
 }
 
