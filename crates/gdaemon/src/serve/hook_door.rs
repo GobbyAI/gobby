@@ -91,6 +91,10 @@ struct HookDoorHandoff(Mutex<Option<ServedDoor>>);
 /// Without the hub pool, a UUID machine id, the user's home, the transcript host or the native
 /// tools slot nothing is inserted, and the door answers unbound.
 pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
+    install_with_processor(ctx, parts, NATIVE_PROCESSOR_CUT).await;
+}
+
+async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, requested: bool) {
     let Some(inputs) = inputs(ctx, parts) else {
         return;
     };
@@ -122,7 +126,7 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
         parts.extensions.insert(feed);
     }
     let mut lane_drain = None;
-    let mut served = bind_drain_consumers(ctx, parts, door, |_, _, drain| {
+    let served = bind_drain_consumers(ctx, parts, door, |_, _, drain| {
         lane_drain = drain;
     });
     let hold_open_interactions = interactions(ctx, parts).await;
@@ -138,8 +142,16 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
     if let Some(door) = &served.door {
         lifecycle_feeds(ctx, parts, door);
     }
-    if let Err(reason) = install_processor(&mut served, parts, backend, NATIVE_PROCESSOR_CUT).await
-    {
+    publish_door(served, parts, backend, requested).await;
+}
+
+async fn publish_door(
+    mut served: ServedDoor,
+    parts: &mut ContextParts,
+    backend: RouteBackend,
+    requested: bool,
+) {
+    if let Err(reason) = install_processor(&mut served, parts, backend, requested).await {
         parts.extensions.insert(ProcessorOwner::Unavailable(reason));
         shutdown(Some(served)).await;
         return;

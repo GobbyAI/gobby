@@ -468,6 +468,54 @@ async fn native_processor_owns_cold_start_and_worker_respawn() -> Result<()> {
 }
 
 #[tokio::test]
+async fn missing_door_inputs_refuse_native_worker_startup() -> Result<()> {
+    let backend = RouteBackend::Native;
+    for missing in ["pool", "transcripts", "tools", "machine"] {
+        for requested in [false, true] {
+            let mut fixture = Fixture::new(backend).await?;
+            let parts = &mut fixture.parts;
+            let pool = parts.serve_pool.clone().context("fixture pool")?;
+            let mut extensions = Extensions::default();
+            extensions.insert(gateway_slot::GatewaySlot::default());
+            if missing != "transcripts" {
+                extensions.insert(TranscriptHost::new(pool, parts.home.clone()));
+            }
+            if missing != "tools" {
+                extensions.insert(NativeToolsSlot::default());
+            }
+            if missing != "machine" {
+                std::fs::write(parts.home.join("machine_id"), MACHINE.to_string())?;
+            }
+            if missing == "pool" {
+                parts.serve_pool = None;
+            }
+            parts.extensions = extensions;
+            let ctx = FamilyContext::new(ContextParts {
+                publisher: Arc::clone(&parts.publisher),
+                backend: None,
+                lease: None,
+                budget: None,
+                serve_pool: parts.serve_pool.clone(),
+                config: parts.config.clone(),
+                home: parts.home.clone(),
+                degraded: Default::default(),
+                config_publisher: Arc::clone(&parts.config_publisher),
+                startup: None,
+                extensions: parts.extensions.clone(),
+            });
+            install_with_processor(&ctx, parts, requested).await;
+            let ctx = FamilyContext::new(fixture.parts);
+            assert!(bind(&ctx).is_none());
+            assert!(!fixture.processor.is_running());
+            let owner = supervisor(fixture.home.path(), &ctx, backend, false);
+            assert_eq!(owner.is_err(), requested, "missing {missing}");
+            shutdown(Some(fixture.served)).await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn processor_joins_before_serve_pool_release() -> Result<()> {
     let backend = RouteBackend::Native;
     let mut missing = Fixture::new(backend).await?;
@@ -505,11 +553,12 @@ async fn processor_joins_before_serve_pool_release() -> Result<()> {
 
     let mut fixture = Fixture::new(backend).await?;
     fixture.register().await?;
-    install_processor(&mut fixture.served, &mut fixture.parts, backend, true)
-        .await
-        .expect("native processor startup");
+    publish_door(fixture.served, &mut fixture.parts, backend, true).await;
+    let ctx = FamilyContext::new(fixture.parts);
+    let served = bind(&ctx).context("published processor door")?;
+    assert!(bind(&ctx).is_none(), "only one handoff per generation");
     tokio::time::timeout(Duration::from_secs(5), fixture.host.entered.notified()).await?;
-    let stop = shutdown(Some(fixture.served));
+    let stop = shutdown(Some(served));
     tokio::pin!(stop);
     assert!(
         futures_util::poll!(&mut stop).is_pending(),
@@ -525,5 +574,8 @@ async fn processor_joins_before_serve_pool_release() -> Result<()> {
         .await
         .expect("flush result");
     assert!(!flush.flushed);
+    assert_eq!(fixture.host.completed.load(Ordering::SeqCst), 1);
+    let pool = ctx.serve_pool().context("pool retained through shutdown")?;
+    assert!(pool.capture_fence().is_armed_for(&pool));
     Ok(())
 }
