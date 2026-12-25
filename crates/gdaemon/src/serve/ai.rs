@@ -32,6 +32,7 @@ use crate::front_door::sessions::summary_model::summary_model_port;
 use gobby_core::route_family::RouteFamily;
 
 mod capabilities;
+mod endpoint_health;
 mod generation_host;
 mod native_host;
 mod providers;
@@ -89,6 +90,7 @@ pub(super) fn bind_routes(
             .iter_mut()
             .find(|family| family.name() == "ai")
             .ok_or_else(|| anyhow::anyhow!("AI route installation requires the AI family slot"))?;
+        endpoint_health::install(extensions, ai.endpoint_rows());
         *ai_slot = Box::leak(Box::new(ai));
     }
     providers::select(&mut families, extensions, &config.routes);

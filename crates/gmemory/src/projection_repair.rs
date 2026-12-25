@@ -8,7 +8,8 @@
 //! conditional, so a concurrent repair of the same node is a no-op.
 //!
 //! In the recovery mode, native admission opens only when this spawn's recovery has published
-//! the repair slot as succeeded and the lease is active.
+//! the repair slot as succeeded and the lease is active. Dream runs also wait for the dream
+//! reconcile of the same spawn, because they write memories and read the repaired vectors.
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -27,6 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     config::GraphRead,
+    dream::recovery as dream_recovery,
     search::{open_graph, run_cypher},
     store::{MemoryStore, RECORD, Result, StoreError, decode},
     write::projection::reconcile_vector,
@@ -72,7 +74,8 @@ pub(crate) enum Gate {
 }
 
 impl Gate {
-    /// Registers the repair step when the context carries both recovery handles.
+    /// Registers the repair and the dream reconcile when the context carries both recovery
+    /// handles.
     pub(crate) fn start(
         family: &'static str,
         context: &FamilyContext,
@@ -87,6 +90,16 @@ impl Gate {
                     .map_err(|refused| HookError::Ordinary {
                         message: format!("memory scope repair not registered: {refused:?}"),
                     })?;
+                registry
+                    .register(
+                        family,
+                        dream_recovery::SLOT,
+                        StepTiming::OncePerProcess,
+                        Arc::new(dream_recovery::Reconcile),
+                    )
+                    .map_err(|refused| HookError::Ordinary {
+                        message: format!("memory dream reconcile not registered: {refused:?}"),
+                    })?;
                 Ok(Self::Recovery {
                     progress: (*progress).clone(),
                     context: context.clone(),
@@ -97,10 +110,20 @@ impl Gate {
     }
 
     pub(crate) fn admits(&self) -> bool {
+        self.admits_after(&[SLOT])
+    }
+
+    /// Whether dream routes and tools may run: records admission plus the dream reconcile.
+    pub(crate) fn admits_dreams(&self) -> bool {
+        self.admits_after(&[SLOT, dream_recovery::SLOT])
+    }
+
+    fn admits_after(&self, slots: &[RecoverySlot]) -> bool {
         match self {
             Self::Ungated => true,
             Self::Recovery { progress, context } => {
-                progress.current().succeeded.contains(&SLOT)
+                let reached = progress.current();
+                slots.iter().all(|slot| reached.succeeded.contains(slot))
                     && context.lease_state() == Some(LeaseState::Active)
             }
             Self::Closed => false,

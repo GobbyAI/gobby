@@ -80,7 +80,7 @@ pub trait StatusPort: Sync {
     ) -> impl Future<Output = Option<RemoteGitStatus>> + Send;
 }
 
-/// Dispatch dormant source-control status requests using the supplied port.
+/// Dispatch source-control status requests using the supplied port.
 #[derive(Default)]
 pub struct StatusDispatcher {
     cache: Mutex<StatusCache>,

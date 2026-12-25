@@ -257,16 +257,30 @@ pub(crate) async fn purge_deleted(store: &MemoryStore, id: Uuid, scope: &Scope) 
             .await;
         let session = projector.pool.dedicated_session().await?;
         begin(&session, SQL_BUDGET).await?;
-        session.query(MARK_RECREATED_PENDING, &[&id]).await?;
+        session
+            .query(MARK_RECREATED_PENDING, &[&[id].as_slice()])
+            .await?;
         commit(&session).await
     })
     .await;
 }
 
+/// Queue again each memory in `ids` that came back while its projections were being removed.
+pub(crate) async fn mark_recreated(
+    pool: &Pool,
+    ids: &[Uuid],
+) -> std::result::Result<(), TransactionError> {
+    pool.fenced_transaction_until(tokio::time::Instant::now() + SQL_BUDGET, None, async |tx| {
+        tx.execute(MARK_RECREATED_PENDING, &[&ids]).await?;
+        Ok(())
+    })
+    .await
+}
+
 const MARK_RECREATED_PENDING: &str = "UPDATE memories
     SET vector_needs_reindex = TRUE, graph_processed = FALSE, graph_attempts = 0,
         graph_status = 'pending'
-    WHERE id = $1 AND deleted_at IS NULL";
+    WHERE id = ANY($1) AND deleted_at IS NULL";
 
 pub(crate) async fn purge_deleted_batch(
     store: &MemoryStore,
@@ -280,14 +294,7 @@ pub(crate) async fn purge_deleted_batch(
             .await;
         // A concurrent writer can recreate a committed ID while projection I/O runs.
         // The repaired row, if present, must remain eligible for projection repair.
-        let result = projector
-            .pool
-            .fenced_transaction_until(tokio::time::Instant::now() + SQL_BUDGET, None, async |tx| {
-                tx.execute(MARK_RECREATED_PENDING, &[&id]).await?;
-                Ok::<_, TransactionError>(())
-            })
-            .await;
-        if result.is_err() {
+        if mark_recreated(&projector.pool, &[id]).await.is_err() {
             log::warn!("Dream purge projection repair failed");
         }
     }

@@ -13,8 +13,9 @@ use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const WAITER: Uuid = Uuid::from_u128(1);
-const OWNER: Uuid = Uuid::from_u128(2);
+/// Sorts before [`WAITER`], so a refresh locks the owner's session first.
+const OWNER: Uuid = Uuid::from_u128(1);
+const WAITER: Uuid = Uuid::from_u128(2);
 const MACHINE: Uuid = Uuid::from_u128(3);
 const USER: Uuid = Uuid::from_u128(4);
 const PROJECT: Uuid = Uuid::from_u128(5);
@@ -441,13 +442,6 @@ fn refresh_rechecks_machine_after_waiting_on_the_owner() -> Result<()> {
             .execute(
                 "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
                 &[&FOREIGN, &USER],
-            )
-            .await?;
-        // Establish the owner as the first row in the existing session lock order.
-        owner
-            .execute(
-                "UPDATE sessions SET created_at = '2000-01-01T00:00:00Z' WHERE id = $1",
-                &[&OWNER],
             )
             .await?;
         owner

@@ -453,7 +453,7 @@ impl TranscriptParser {
         let (partial, detail) = match serde_json::from_str::<Value>(line) {
             Ok(Value::Object(record)) => return Some(record),
             Ok(_) => (false, "Line is not a JSON object".to_owned()),
-            Err(error) => {
+            Err(_) => {
                 let (position, reason) = json_decode_error(line).unwrap_or((0, "Expecting value"));
                 let prefix: String = line.chars().take(position).collect();
                 let line_no = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
@@ -475,14 +475,14 @@ impl TranscriptParser {
                                     && prefix
                                         .trim_end_matches(is_py_space)
                                         .ends_with(['{', '[', ':', ','])))));
-                let detail = if error.is_syntax() || error.is_eof() {
-                    format!("{reason}: line {line_no} column {column} (char {position})")
-                } else {
-                    error.to_string()
-                };
-                (partial, detail)
+                (
+                    partial,
+                    format!("{reason}: line {line_no} column {column} (char {position})"),
+                )
             }
         };
+        // The line can hold anything a user typed: log its position and size only.
+        let size = line.len();
         let session = self
             .context
             .session_id
@@ -492,7 +492,7 @@ impl TranscriptParser {
         let kind = if partial { "truncated" } else { "non_json" };
         let timestamp = self.context.timestamp(None);
         let diagnostic = format!(
-            "[{timestamp}] line:{index} session:{session} — Malformed line ({kind}): {detail}\n{line}"
+            "[{timestamp}] line:{index} session:{session} — Malformed line ({kind}): {detail} ({size} bytes)"
         );
         macro_rules! emit {
             ($target:literal) => {

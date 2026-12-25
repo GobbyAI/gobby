@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
+use gobby_runtime::classifier::shlex::split as split_keeping_comments;
 use serde_json::{Map, Value, json};
 
 use super::evidence::{Evidence, FRONTEND_SUBDIRS, MARKER, Package, Python, Source, package_path};
@@ -536,7 +537,7 @@ fn invocation(command: &str) -> Option<Vec<String>> {
         None => (command, None),
     };
     if let Some(directory) = subdir {
-        let parts = shlex::split(directory)?;
+        let parts = split_keeping_comments(directory).ok()?;
         let [directory] = parts.as_slice() else {
             return None;
         };
@@ -553,7 +554,7 @@ fn invocation(command: &str) -> Option<Vec<String>> {
     if command.contains([';', '&', '|', '<', '>']) {
         return None;
     }
-    let mut tokens = shlex::split(command)?.into_iter().peekable();
+    let mut tokens = split_keeping_comments(command).ok()?.into_iter().peekable();
     while tokens
         .peek()
         .is_some_and(|token| environment_assignment(token))
@@ -578,6 +579,16 @@ fn environment_assignment(token: &str) -> bool {
             .next()
             .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
             && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+/// Whether the shell would pass `--check`. The `shlex` crate drops comments as the shell
+/// does, so a commented flag never makes a formatter safe.
+fn has_check_flag(command: &str) -> bool {
+    shlex::split(command).is_some_and(|words| {
+        words
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case("--check"))
     })
 }
 
@@ -608,5 +619,5 @@ pub(super) fn safe(command: &str, slot: Option<&str>) -> bool {
         && !lower_tokens
             .windows(2)
             .any(|tokens| tokens == ["yarn", "format"])
-        && (!format_requires_check || lower_tokens.iter().any(|part| part == "--check"))
+        && (!format_requires_check || has_check_flag(command))
 }
