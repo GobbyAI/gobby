@@ -771,6 +771,57 @@ async fn scope_repair_checks_authority_at_each_entity_boundary() {
 }
 
 #[tokio::test]
+async fn scope_repair_rechecks_authority_after_a_row_wait() {
+    let (mut stage, step) = repair_stage(None).await;
+    let before = unrepaired(&mut stage);
+    let mut blocker = stage.script.pool.get().await.expect("open row blocker");
+    let tx = blocker.transaction().await.expect("begin row blocker");
+    let blocker_pid: i32 = tx
+        .query_one(
+            "SELECT pg_backend_pid() FROM memories WHERE content = 'Kept' FOR UPDATE",
+            &[],
+        )
+        .await
+        .expect("lock the first memory")
+        .get(0);
+    let observer = stage.script.pool.get().await.expect("open wait observer");
+    let lose_while_blocked = async {
+        timeout(BUDGET / 2, async {
+            loop {
+                let waiting: bool = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&blocker_pid],
+                    )
+                    .await
+                    .expect("observe the repair row wait")
+                    .get(0);
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the repair waited for the locked row");
+        stage.script.apply(Change::Regain).await;
+        tx.commit().await.expect("release the locked row");
+    };
+    let (succeeded, ()) = tokio::join!(repair_scope(&stage, &step), lose_while_blocked);
+    assert_eq!(
+        unrepaired(&mut stage),
+        before,
+        "the stale first page must not reach the graph"
+    );
+    assert!(!succeeded, "a blocked writer lost its lease");
+    drop(observer);
+    drop(blocker);
+    assert!(repair_scope(&stage, &step).await);
+    assert_eq!(unrepaired(&mut stage), (BTreeSet::new(), BTreeSet::new()));
+}
+
+#[tokio::test]
 async fn scope_repair_with_authority_repairs_every_page() {
     let (mut stage, step) = repair_stage(None).await;
     assert!(repair_scope(&stage, &step).await);

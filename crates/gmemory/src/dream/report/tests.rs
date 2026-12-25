@@ -34,27 +34,31 @@ INSERT INTO memory_dream_runs (id, project_id, status, summary, created_at) VALU
   ('451f0000-0000-4000-8000-000000000002', '451f0000-0000-4000-8000-000000000000',
    'completed', '{\"narrative\":\"successor publication\"}', '2026-01-01 12:00:01+00');";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Point {
+    Staged,
+    Renaming,
+}
+
 struct Pause {
     root: PathBuf,
+    point: Point,
     reached: oneshot::Sender<PathBuf>,
     release: mpsc::Receiver<()>,
     finished: oneshot::Sender<()>,
 }
 
-static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+static PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
 
 /// Only the first writer for the private root waits. The worker owns the completion
 /// signal until cleanup, even when its caller is cancelled.
-pub(super) fn pause_before_rename(target: &Path) -> Option<oneshot::Sender<()>> {
+pub(super) fn pause(target: &Path, point: Point) -> Option<oneshot::Sender<()>> {
     let pause = {
-        let mut slot = PAUSE.lock().expect("pause slot");
-        if !slot
-            .as_ref()
-            .is_some_and(|pause| target.starts_with(&pause.root))
-        {
-            return None;
-        }
-        slot.take().expect("installed pause")
+        let mut slots = PAUSES.lock().expect("pause slots");
+        let index = slots
+            .iter()
+            .position(|pause| pause.point == point && target.starts_with(&pause.root))?;
+        slots.swap_remove(index)
     };
     pause
         .reached
@@ -141,8 +145,9 @@ async fn late_report_writer_cannot_overwrite_successor() {
         let (reached, staged) = oneshot::channel();
         let (release, resume) = mpsc::channel();
         let (finished, done) = oneshot::channel();
-        *PAUSE.lock().expect("pause slot") = Some(Pause {
+        PAUSES.lock().expect("pause slots").push(Pause {
             root: root.0.clone(),
+            point: Point::Staged,
             reached,
             release: resume,
             finished,
@@ -232,6 +237,125 @@ async fn late_report_writer_cannot_overwrite_successor() {
                 .is_none()
         );
     }
+}
+
+#[tokio::test]
+async fn report_refuses_a_capture_from_another_pool() {
+    let (_db, pool, root) = fixture().await;
+    let (_other_db, other, _other_root) = fixture().await;
+    let store = DreamStore::new(pool);
+    let mut first = store.get(FIRST).await.unwrap().unwrap();
+    let result = other
+        .capture_fence()
+        .scope(publish_to_root(&store, &mut first, &root.0))
+        .await;
+    assert!(
+        result.is_err(),
+        "the other pool's capture cannot authorize publication"
+    );
+    assert!(!root.0.join(".gobby/reports/dream").exists());
+}
+
+#[tokio::test]
+async fn rebind_waits_for_the_rename_only() {
+    let (_db, pool, root) = fixture().await;
+    let store = DreamStore::new(Arc::clone(&pool));
+    let mut first = store.get(FIRST).await.unwrap().unwrap();
+    let (reached, renaming) = oneshot::channel();
+    let (release, resume) = mpsc::channel();
+    let (finished, done) = oneshot::channel();
+    PAUSES.lock().expect("pause slots").push(Pause {
+        root: root.0.clone(),
+        point: Point::Renaming,
+        reached,
+        release: resume,
+        finished,
+    });
+    let path = root.0.clone();
+    let publish = tokio::spawn(
+        pool.capture_fence()
+            .scope(async move { publish_to_root(&store, &mut first, &path).await }),
+    );
+    let target = timeout(LIMIT, renaming)
+        .await
+        .expect("rename reached")
+        .expect("rename signal");
+    let (started, entered) = oneshot::channel();
+    let mut rebind = tokio::task::spawn_blocking(move || {
+        started.send(()).expect("start rebind");
+        pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+        target.exists()
+    });
+    timeout(LIMIT, entered)
+        .await
+        .expect("rebind started")
+        .expect("rebind signal");
+    let blocked = timeout(Duration::from_millis(100), &mut rebind)
+        .await
+        .is_err();
+    release.send(()).expect("release rename");
+    assert!(
+        timeout(LIMIT, done)
+            .await
+            .expect("rename finished")
+            .is_err()
+    );
+    assert!(blocked, "rebind returned before the rename");
+    assert!(
+        timeout(LIMIT, rebind)
+            .await
+            .expect("rebind finished")
+            .expect("join rebind")
+    );
+    publish
+        .await
+        .expect("join publisher")
+        .expect("publish report");
+}
+
+#[tokio::test]
+async fn metadata_commit_failure_keeps_the_published_file() {
+    let (db, pool, root) = fixture().await;
+    let store = DreamStore::new(pool);
+    let mut first = store.get(FIRST).await.unwrap().unwrap();
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(&url)
+            .expect("open the fixture as its owner")
+            .batch_execute(
+                "CREATE FUNCTION reject_report_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture rejects report metadata'; END; $$;
+         CREATE CONSTRAINT TRIGGER reject_report_commit AFTER UPDATE ON memory_dream_runs
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_report_commit()",
+            )
+            .expect("reject the metadata transaction at commit");
+    })
+    .await
+    .expect("install the fixture trigger");
+    let result = publish_to_root(&store, &mut first, &root.0).await;
+    assert!(result.is_err(), "the metadata commit must fail");
+    let directory = root.0.join(".gobby/reports/dream");
+    let files: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert!(
+        fs::read_to_string(&files[0])
+            .unwrap()
+            .contains("old publication")
+    );
+    assert!(
+        store
+            .get(FIRST)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .unwrap()
+            .get("report_path")
+            .is_none()
+    );
 }
 
 #[tokio::test]

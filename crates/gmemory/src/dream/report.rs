@@ -101,8 +101,10 @@ fn write_report(root: &Path, dry_run: bool, day: &str, content: &str) -> io::Res
         verify_report_directory(&directory)?;
         #[cfg(test)]
         {
-            _finished = tests::pause_before_rename(&target);
+            _finished = tests::pause(&target, tests::Point::Staged);
         }
+        #[cfg(test)]
+        let _renaming = tests::pause(&target, tests::Point::Renaming);
         fs::rename(&temporary, &target)
     })();
     if written.is_err() {
