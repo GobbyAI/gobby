@@ -21,7 +21,7 @@ use gobby_daemon::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
 use gobby_daemon::lifecycle::backend::{BackendConfig, BackendSupervisor};
 use gobby_daemon::lifecycle::pid_file::{Role, claim_pid_file};
 use gobby_daemon::lifecycle::shutdown_intent::MarkerIntent;
-use gobby_daemon::lifecycle::stop::budget::{TEARDOWN, TEARDOWN_END};
+use gobby_daemon::lifecycle::stop::budget::{T4_SERVICES, TEARDOWN, TEARDOWN_END};
 use gobby_daemon::lifecycle::stop::control::{MarkerSpec, StopControl, StopIntent, StopRequest};
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::state::RuntimeState;
@@ -520,7 +520,7 @@ impl Daemon {
         self.commit(t0, request)
     }
 
-    /// Commits the restart that replaces the worker and keeps this process.
+    /// Commits a restart. It replaces the worker and keeps this process, or ends it with none.
     fn restart(&self) -> Result<()> {
         let request = StopRequest {
             intent: StopIntent::Restart,
@@ -542,9 +542,9 @@ impl Daemon {
         Ok(())
     }
 
-    /// The stop has not reached its services after [`WAITS`].
-    async fn assert_waits(&self) {
-        let reached = timeout(WAITS, self.service.stopping.notified()).await;
+    /// The stop has not reached its services after `waits`.
+    async fn assert_waits(&self, waits: Duration) {
+        let reached = timeout(waits, self.service.stopping.notified()).await;
         assert!(reached.is_err(), "the stop went past a held end");
     }
 
@@ -577,26 +577,48 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-/// Row a.
-#[test]
-fn a_stop_waits_for_a_held_end_before_it_revokes_the_fence() -> Result<()> {
+/// Holds an end, commits a stop, or a restart with no worker, and releases the end after `waits`.
+/// Returns what the end had left when the services stopped, before the fence is revoked.
+fn left_by_a_held_end(restart: bool, waits: Duration) -> Result<Option<(Settled, usize)>> {
     let hub = managed_hub()?;
     runtime()?.block_on(async {
         let mut daemon = Daemon::start(&hub, HeldEnd::new(&hub, true, false)?, false).await?;
         let ending = daemon.hold_an_end(&hub).await?;
-        daemon.stop(Instant::now())?;
-        daemon.assert_waits().await;
+        if restart {
+            daemon.restart()?;
+        } else {
+            daemon.stop(Instant::now())?;
+        }
+        daemon.assert_waits(waits).await;
         daemon.end.resume.notify_one();
         assert!(timeout(PROMPT, ending).await??, "the held end is answered");
         daemon.ended(PROMPT).await?;
-        assert_eq!(
-            daemon.at_stop(),
-            Some((whole(), 1)),
-            "the run, its releases and its hand-off precede the services' stop"
-        );
         assert!(!fence_open(&hub.pool).await?, "the stop revoked the fence");
-        Ok(())
+        Ok(daemon.at_stop())
     })
+}
+
+/// Row a.
+#[test]
+fn a_stop_waits_for_a_held_end_before_it_revokes_the_fence() -> Result<()> {
+    assert_eq!(
+        left_by_a_held_end(false, WAITS)?,
+        Some((whole(), 1)),
+        "the run, its releases and its hand-off precede the services' stop"
+    );
+    Ok(())
+}
+
+/// r9: with no worker a restart ends this process to run it again. It has a committed budget, so
+/// it waits past the bound of an exit that has none.
+#[test]
+fn a_restart_without_a_worker_waits_for_a_held_end_before_it_revokes_the_fence() -> Result<()> {
+    assert_eq!(
+        left_by_a_held_end(true, TEARDOWN - T4_SERVICES + WAITS)?,
+        Some((whole(), 1)),
+        "the run, its releases and its hand-off precede the services' stop"
+    );
+    Ok(())
 }
 
 /// Row b.
@@ -669,7 +691,7 @@ fn an_end_that_never_finishes_leaves_the_stop_inside_its_bound() -> Result<()> {
         // Three seconds of the stop's own bound are left.
         let t0 = Instant::now() - (TEARDOWN_END - Duration::from_secs(3));
         daemon.stop(t0)?;
-        daemon.assert_waits().await;
+        daemon.assert_waits(WAITS).await;
         daemon.ended(PROMPT).await?;
         let late = Instant::now().saturating_duration_since(t0 + TEARDOWN_END);
         assert!(late.is_zero(), "the stop ended {late:?} after its bound");
@@ -693,7 +715,7 @@ fn stops_once_the_end_leaves(panics: bool) -> Result<bool> {
         let mut daemon = Daemon::start(&hub, HeldEnd::new(&hub, true, panics)?, false).await?;
         let ending = daemon.hold_an_end(&hub).await?;
         daemon.stop(Instant::now())?;
-        daemon.assert_waits().await;
+        daemon.assert_waits(WAITS).await;
         if panics {
             daemon.end.resume.notify_one();
         } else {
@@ -785,7 +807,7 @@ fn an_end_cut_without_a_committed_stop_writes_nothing_more_and_replays_once() ->
 
         let ending_at = Instant::now();
         daemon.shutdown.send_replace(true);
-        daemon.assert_waits().await;
+        daemon.assert_waits(WAITS).await;
         daemon.ended(PROMPT).await?;
         let took = ending_at.elapsed();
         assert!(took < TEARDOWN, "the process took {took:?} to end");
