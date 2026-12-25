@@ -157,14 +157,35 @@ impl<'a> Checkout<'a> {
         Ok(checkout)
     }
 
+    /// Runs `f` in one transaction. A failure after a changing command reads the binding once
+    /// more, before the rollback: a loss answers [`Error::Unsettled`], and anything else, a
+    /// failed read included, keeps the original failure.
     pub async fn transaction<T>(
         &self,
         f: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        if self.owner.is_some() {
-            self.pool.fenced_transaction(None, f).await
+        let checked = async |tx: &Transaction<'_>| match f(tx).await {
+            Err(error) if self.changed.load(Ordering::Relaxed) => Err(match self.lock(tx).await {
+                Err(Error::Unsettled) => Error::Unsettled,
+                _ => error,
+            }),
+            done => done,
+        };
+        let done = if self.owner.is_some() {
+            self.pool.fenced_transaction(None, checked).await
         } else {
-            self.pool.transaction(None, f).await
+            self.pool.transaction(None, checked).await
+        };
+        // The pool refuses a stale fence itself, outside `f`.
+        done.map_err(|error| self.after_change(error))
+    }
+
+    fn after_change(&self, error: Error) -> Error {
+        match error {
+            Error::Denied | Error::Missing if self.changed.load(Ordering::Relaxed) => {
+                Error::Unsettled
+            }
+            error => error,
         }
     }
 
@@ -177,12 +198,9 @@ impl<'a> Checkout<'a> {
     /// therefore change the binding while a Git command runs. That command finishes, and this
     /// read refuses what would follow it.
     pub async fn lock(&self, tx: &Transaction<'_>) -> Result<String> {
-        self.bound_branch(tx).await.map_err(|error| match error {
-            Error::Denied | Error::Missing if self.changed.load(Ordering::Relaxed) => {
-                Error::Unsettled
-            }
-            error => error,
-        })
+        self.bound_branch(tx)
+            .await
+            .map_err(|error| self.after_change(error))
     }
 
     /// Runs one Git command that changes the checkout, directly after a read of the binding.
@@ -243,12 +261,14 @@ impl<'a> Checkout<'a> {
         ).await?.is_some() {
             return Err(Error::Denied);
         }
-        self.repo.current()?;
+        let current = self.repo.current();
+        // Read last, and answered first: a lost fence outranks a checkout that cannot be read.
         if self.owner.is_some()
             && !FenceCapture::current_for(self.pool).is_some_and(|f| f.is_current_for(self.pool))
         {
             return Err(Error::Denied);
         }
+        current?;
         row.get::<_, Option<String>>("branch_name")
             .ok_or(Error::Refused)
     }

@@ -1356,7 +1356,7 @@ fn start_with_failing_git(gateway: &Gateway, loss: Option<Loss>) -> Result<Value
             std::thread::sleep(Duration::from_millis(5));
         }
         let lost = loss.map_or(Ok(()), |loss| loss.commit_in(gateway, db.transaction()?));
-        let closed = fs::set_permissions(&pipe, fs::Permissions::from_mode(0));
+        let closed = fs::set_permissions(&pipe, fs::Permissions::from_mode(0o000));
         drop(held);
         let reply = caller.join().expect("merge caller");
         lost?;
