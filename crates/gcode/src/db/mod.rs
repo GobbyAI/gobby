@@ -64,14 +64,20 @@ pub(crate) fn transaction<'a>(
     conn: &'a mut Client,
     lease: Option<&IndexLease>,
 ) -> anyhow::Result<postgres::Transaction<'a>> {
-    let mut tx = conn
-        .build_transaction()
-        .isolation_level(postgres::IsolationLevel::ReadCommitted)
-        .start()?;
-    if let Some(lease) = lease {
-        lease.guard(&mut tx)?;
-    }
+    let Some(lease) = lease else {
+        return Ok(conn.transaction()?);
+    };
+    let mut tx = read_committed_transaction(conn)?;
+    lease.guard(&mut tx)?;
     Ok(tx)
+}
+
+fn read_committed_transaction(
+    conn: &mut Client,
+) -> Result<postgres::Transaction<'_>, postgres::Error> {
+    conn.build_transaction()
+        .isolation_level(postgres::IsolationLevel::ReadCommitted)
+        .start()
 }
 
 pub(crate) fn bound_index_lock_wait(

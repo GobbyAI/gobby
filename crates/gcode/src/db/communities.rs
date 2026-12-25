@@ -222,11 +222,14 @@ pub(crate) fn begin_bounded_community_refresh<'a>(
     project_id: &str,
     lease: Option<&'a super::IndexLease>,
 ) -> anyhow::Result<ReplaceTxn<'a>> {
-    let mut tx = super::transaction(conn, lease)?;
-    if lease.is_none() {
+    let tx = if lease.is_some() {
+        super::transaction(conn, lease)?
+    } else {
         // The preliminary read holds no fence, but a blocked worker must still stop promptly.
+        let mut tx = super::read_committed_transaction(conn)?;
         super::bound_index_lock_wait(&mut tx)?;
-    }
+        tx
+    };
     lock_refresh_state(tx, machine_id, project_id, lease)
 }
 
