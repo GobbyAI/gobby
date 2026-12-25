@@ -29,7 +29,14 @@ from gobby.terminals.composer_ledger import (
     release_composer,
 )
 from gobby.terminals.composer_lock import bind_composer_coordinator
-from gobby.terminals.host_client import HostClient, decode_control_line, encode_control_line
+from gobby.terminals.host_client import (
+    HostBatchOperation,
+    HostBatchTarget,
+    HostClient,
+    HostUnavailableError,
+    decode_control_line,
+    encode_control_line,
+)
 from gobby.terminals.leases import TerminalLeaseRegistry
 from gobby.terminals.native_runtime import NativeTerminalRuntime
 from gobby.terminals.runtime import Delivered, TerminalWriteError
@@ -56,6 +63,7 @@ class Peer:
             kinds = [op["kind"] for target in targets for op in target.get("operations", [target])]
             self.operations.extend(kinds)
             if self.disconnect:
+                self.received.set()
                 writer.close()
                 return
             phase = "single" if request["method"] == "write" else kinds[0]
@@ -351,8 +359,14 @@ async def test_restart_bounds_unanswered_host_write(
 
 
 @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+@pytest.mark.parametrize(
+    "write_error", [None, ConnectionResetError, RuntimeError], ids=["eof", "socket", "runtime"]
+)
 async def test_lost_text_ack_withholds_the_next_wake_even_on_a_fresh_connection(
-    restart: Restart, monkeypatch: pytest.MonkeyPatch, batch: bool
+    restart: Restart,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: bool,
+    write_error: type[Exception] | None,
 ) -> None:
     ledger = ComposerLedger()
     for terminal in restart.seats.values():
@@ -362,13 +376,23 @@ async def test_lost_text_ack_withholds_the_next_wake_even_on_a_fresh_connection(
     lost = Peer(disconnect=True)
     async with lost.connect() as client:
         restart.start(client, monkeypatch, ledger)
+        if write_error is not None:
+            write = client._writer.write
+
+            def fail_after_write(data: bytes) -> None:
+                write(data)
+                raise write_error("synthetic synchronous write failure")
+
+            monkeypatch.setattr(client._writer, "write", fail_after_write)
         outcomes = (
             await restart.dispatch(restart.notice("hold"))
             if batch
             else (await restart.direct(seat, wake=True)).wake_results
         )
-        assert lost.operations == (["text", "text"] if batch else ["paste"])
         assert all(outcome.get("indeterminate") for outcome in outcomes)
+        await asyncio.wait_for(lost.received.wait(), 2)
+        assert lost.operations == (["text", "text"] if batch else ["paste"])
+        assert client.closed and not client._pending and client.next_seq == 1
         assert restart.latched() == (set(restart.seats) if batch else {seat})
         restart.assert_unlocked()
 
@@ -393,6 +417,37 @@ async def test_lost_text_ack_withholds_the_next_wake_even_on_a_fresh_connection(
         assert fresh.operations == ["paste", "key"]
         assert seat not in restart.latched()
         restart.assert_unlocked()
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_closed_transport_refuses_before_receipt(batch: bool) -> None:
+    peer = Peer()
+    async with peer.connect() as client:
+        writer = client._writer
+        assert isinstance(writer, asyncio.StreamWriter)
+        wrote_receipt = False
+
+        def record_dispatch() -> None:
+            nonlocal wrote_receipt
+            wrote_receipt = True
+
+        writer.close()
+        with pytest.raises(HostUnavailableError):
+            if batch:
+                await client.write_batch(
+                    [
+                        HostBatchTarget(
+                            "seat", "host", (HostBatchOperation(kind="key", data=b"enter"),)
+                        )
+                    ],
+                    on_dispatch=record_dispatch,
+                )
+            else:
+                await client.write(
+                    host_terminal_id="host", kind="key", data=b"enter", on_dispatch=record_dispatch
+                )
+        assert not wrote_receipt
+        assert not peer.operations and not client._pending and client.next_seq == 1
 
 
 @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
