@@ -20,6 +20,8 @@ mod ledger_reconcile;
 pub mod lifecycle_fixtures;
 #[path = "support/lifecycle_rewrite.rs"]
 pub mod lifecycle_rewrite;
+#[path = "driver_hub/native_gate.rs"]
+mod native_gate;
 #[path = "driver_hub/observer_projections.rs"]
 mod observer_projections;
 #[path = "driver_hub/observer_variables.rs"]
