@@ -243,12 +243,25 @@ fn native_get_task_returns_a_large_record_inline_and_offloaded() {
         &[&EPIC, &SEED_PROJECT_ID, &description, &commits.to_string()],
     );
 
+    let call = |body: &Value| {
+        let headers = with(agent.headers(), "x-gobby-mcp-wrapper-protocol-version", "1");
+        let call_id = uuid::Uuid::new_v4().to_string();
+        let headers = with(headers, "x-gobby-call-id", &call_id);
+        let (status, text) = harness.post_with_deadline(
+            CALL_PATH,
+            &headers,
+            body,
+            Some(Instant::now() + Duration::from_secs(30)),
+        );
+        let answer: Value = serde_json::from_str(&text).expect("the wrapper reply is JSON");
+        (status, answer)
+    };
     let read = |reference, brief, offload| {
         let body = json!({
             "server_name": TASKS, "tool_name": GET_TASK, "offload": offload,
             "arguments": {"task_id": reference, "brief": brief},
         });
-        let (status, answer) = post(&harness, CALL_PATH, &agent.headers(), &body);
+        let (status, answer) = call(&body);
         assert_eq!(status, 200, "brief={brief} offload={offload}");
         assert_eq!(
             answer["success"], true,
@@ -261,7 +274,10 @@ fn native_get_task_returns_a_large_record_inline_and_offloaded() {
     let full = read(EPIC, false, false);
     assert_eq!(full["id"], EPIC);
     assert!(full["description"].as_str() == Some(description.as_str()));
-    assert_eq!(full["commits"], commits);
+    assert!(
+        full["commits"] == commits,
+        "full record lost linked commits"
+    );
 
     for brief in [true, false] {
         let envelope = read("#1", brief, true);
@@ -282,9 +298,13 @@ fn native_get_task_returns_a_large_record_inline_and_offloaded() {
             "server_name": "gobby-results", "tool_name": "get_tool_result",
             "arguments": {"result_id": id, "offset": 700_000, "limit": 256},
         });
-        let (status, page) = post(&harness, CALL_PATH, &agent.headers(), &page_request);
+        let (status, page) = call(&page_request);
         assert_eq!((status, &page["success"]), (200, &json!(true)));
-        assert_eq!(page["result"]["content"], &content[700_000..700_256]);
+        let expected_page = content.get(700_000..700_256).expect("ASCII fixture page");
+        assert!(
+            page["result"]["content"].as_str() == Some(expected_page),
+            "the retrieved page differs from the stored result"
+        );
         let task: Value = serde_json::from_str(&content).expect("complete JSON task");
         assert_eq!(task["id"], EPIC);
         assert!(task["description"].as_str() == Some(description.as_str()));
