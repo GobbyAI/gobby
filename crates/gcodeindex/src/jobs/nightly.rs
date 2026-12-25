@@ -1,22 +1,35 @@
+//! Nightly repair of registered projects through scoped, managed gcode children.
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gobby_code::node::hub::job_reconcile::NightlyReconcileReceipt;
-use gobby_core::child::{CancelSignal, ProviderEnvironment};
+use gobby_code::node::hub::job_reconcile::{
+    NightlyReconcileReceipt, reconcile_project_with_gateway,
+};
+use gobby_core::child::CancelSignal;
+use gobby_core::project::code_index_id_for_root;
+use tokio::runtime::Handle;
 use tokio::sync::watch;
+use tokio::task::{JoinSet, spawn_blocking};
 
-use super::maintenance::MaintenanceLaunch;
+use super::child::redact;
+use super::maintenance::{Eligibility, MaintenanceLaunch, resolve_indexed_project};
 use super::run::{JobOutcome, JobSlot};
-use super::sync::{FailureKind, IndexedProject, ProjectionFailure, StoreError};
+use super::sync::{IndexedProject, StoreError};
+use command::ScopedGcode;
 
-trait NightlyStore: Send + Sync {
+mod command;
+
+/// Inventory and receipt storage for a nightly run.
+pub trait NightlyStore: Send + Sync {
     fn list_projects(&self) -> Result<Vec<IndexedProject>, StoreError>;
     fn registry_state(&self, project_id: &str) -> Result<(bool, bool), StoreError>;
     fn record_receipt(&self, receipt: &NightlyReconcileReceipt) -> Result<(), StoreError>;
 }
 
-struct NightlyJob {
+/// Runs at most one nightly pass on this scheduler's project inventory.
+pub struct NightlyJob {
     binary: PathBuf,
     launch: Arc<dyn MaintenanceLaunch>,
     store: Arc<dyn NightlyStore>,
@@ -24,52 +37,217 @@ struct NightlyJob {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct NightlyReport {
-    completed: usize,
-    failed: usize,
-    skipped: usize,
+pub struct NightlyReport {
+    pub completed: usize,
+    pub failed: usize,
+    pub skipped: usize,
 }
 
-struct NightlySettings {
-    timeout: Duration,
-    concurrency: usize,
-    apply: bool,
-    receipt_dir: PathBuf,
+/// A run-wide snapshot of settings.
+pub struct NightlySettings {
+    pub timeout: Duration,
+    pub concurrency: usize,
+    pub apply: bool,
+    pub receipt_dir: PathBuf,
 }
 
 impl NightlyJob {
-    async fn run(
+    pub fn new(
+        installed_gcode: PathBuf,
+        launch: Arc<dyn MaintenanceLaunch>,
+        store: Arc<dyn NightlyStore>,
+    ) -> Self {
+        Self {
+            binary: installed_gcode,
+            launch,
+            store,
+            slot: JobSlot::default(),
+        }
+    }
+
+    /// Stop starts no further work and waits for admitted projects to settle.
+    pub async fn run(
         &self,
-        _run_id: &str,
-        _settings: NightlySettings,
-        _stop: watch::Receiver<bool>,
+        run_id: &str,
+        settings: NightlySettings,
+        mut stop: watch::Receiver<bool>,
     ) -> JobOutcome<NightlyReport> {
-        JobOutcome::Failed("nightly pass is not wired".to_owned())
+        let Some(_guard) = self.slot.try_begin() else {
+            return JobOutcome::AlreadyRunning;
+        };
+        if *stop.borrow() {
+            return JobOutcome::Stopped;
+        }
+        let store = Arc::clone(&self.store);
+        let mut projects = match spawn_blocking(move || store.list_projects()).await {
+            Ok(Ok(projects)) => projects.into_iter(),
+            Ok(Err(error)) => return JobOutcome::Failed(redact(&error.to_string())),
+            Err(_) => return JobOutcome::Panicked,
+        };
+        let pass = Arc::new(Pass {
+            run_id: run_id.to_owned(),
+            binary: self.binary.clone(),
+            launch: Arc::clone(&self.launch),
+            store: Arc::clone(&self.store),
+            settings,
+            runtime: Handle::current(),
+            cancel: CancelSignal::new(),
+            stop: stop.clone(),
+        });
+        let mut running = JoinSet::new();
+        let mut report = NightlyReport::default();
+        loop {
+            while running.len() < pass.settings.concurrency.max(1) && !*stop.borrow() {
+                let Some(project) = projects.next() else {
+                    break;
+                };
+                let pass = Arc::clone(&pass);
+                running.spawn_blocking(move || pass.repair(project));
+            }
+            tokio::select! {
+                biased;
+                () = wait_for_stop(&mut stop) => {
+                    pass.cancel.cancel();
+                    while running.join_next().await.is_some() {}
+                    return JobOutcome::Stopped;
+                }
+                outcome = running.join_next() => match outcome {
+                    Some(Ok(ProjectOutcome::Completed)) => report.completed += 1,
+                    Some(Ok(ProjectOutcome::Skipped)) => report.skipped += 1,
+                    Some(Ok(ProjectOutcome::Failed) | Err(_)) => report.failed += 1,
+                    None => return JobOutcome::Completed(report),
+                },
+            }
+        }
     }
 }
 
-async fn repair_project(
-    _binary: &Path,
-    _root: &Path,
-    _environment: &ProviderEnvironment,
-    _timeout: Duration,
-    _cancel: CancelSignal,
-) -> Result<(), ProjectionFailure> {
-    Err(ProjectionFailure::new(
-        FailureKind::Unavailable,
-        "nightly repair is not wired",
-    ))
+async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopped| *stopped).await;
 }
 
-#[cfg(test)]
+enum ProjectOutcome {
+    Completed,
+    Failed,
+    Skipped,
+}
+
+struct Pass {
+    run_id: String,
+    binary: PathBuf,
+    launch: Arc<dyn MaintenanceLaunch>,
+    store: Arc<dyn NightlyStore>,
+    settings: NightlySettings,
+    runtime: Handle,
+    cancel: CancelSignal,
+    stop: watch::Receiver<bool>,
+}
+
+impl Pass {
+    fn repair(&self, project: IndexedProject) -> ProjectOutcome {
+        match self.repair_inner(&project) {
+            Ok(Some(())) => ProjectOutcome::Completed,
+            Ok(None) => ProjectOutcome::Skipped,
+            Err(error) => {
+                log::warn!(
+                    "Nightly repair {} for {}: {}",
+                    self.run_id,
+                    project.id,
+                    redact(&error)
+                );
+                ProjectOutcome::Failed
+            }
+        }
+    }
+
+    fn repair_inner(&self, project: &IndexedProject) -> Result<Option<()>, String> {
+        let Some(root) = &project.root else {
+            return Ok(None);
+        };
+        self.check_stop()?;
+        if code_index_id_for_root(root) == project.id {
+            return Ok(None);
+        }
+        let (exists, deleted) = self
+            .store
+            .registry_state(&project.id)
+            .map_err(|error| error.to_string())?;
+        let Eligibility::Active(root) =
+            resolve_indexed_project(&project.id, Some(root), exists, deleted)
+        else {
+            return Ok(None);
+        };
+        self.check_stop()?;
+        let lease = self.launch.open(&project.id, self.settings.timeout)?;
+        let result = self.repair_with_lease(&project.id, &root, lease.env());
+        if let Err(error) = lease.release() {
+            log::warn!(
+                "Nightly repair {} grant for {}: {}",
+                self.run_id,
+                project.id,
+                redact(&error)
+            );
+        }
+        result.map(Some)
+    }
+
+    fn repair_with_lease(
+        &self,
+        project_id: &str,
+        root: &Path,
+        environment: &gobby_core::child::ProviderEnvironment,
+    ) -> Result<(), String> {
+        self.check_stop()?;
+        let mut gcode = ScopedGcode::new(
+            &self.runtime,
+            &self.binary,
+            root,
+            environment,
+            self.settings.timeout,
+            &self.cancel,
+        );
+        gcode.repair().map_err(|error| error.to_string())?;
+        let receipt = reconcile_project_with_gateway(
+            &mut gcode,
+            &self.run_id,
+            project_id,
+            self.settings.apply,
+            &self.settings.receipt_dir,
+            &mut || self.check_stop(),
+        );
+        if let Err(error) = self.store.record_receipt(&receipt) {
+            log::warn!(
+                "Nightly repair {} could not record the receipt for {}: {}",
+                self.run_id,
+                project_id,
+                redact(&error.to_string())
+            );
+        }
+        Ok(())
+    }
+
+    fn check_stop(&self) -> Result<(), String> {
+        if self.cancel.is_cancelled() || *self.stop.borrow() {
+            Err("nightly repair stopped".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 mod pass_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    use gobby_core::child::ProviderEnvironment;
+
+    use super::super::sync::FailureKind;
+    use super::command::repair_project;
     use super::*;
 
     pub(super) fn fake_gcode(root: &Path, body: &str) -> std::path::PathBuf {

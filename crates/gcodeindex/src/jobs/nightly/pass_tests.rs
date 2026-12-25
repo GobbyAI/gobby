@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::sync::Mutex;
 
+use gobby_core::child::ProviderEnvironment;
 use gobby_core::project::code_index_id_for_root;
 use serde_json::json;
 

@@ -9,8 +9,7 @@ pub mod maintenance_launch;
 pub mod maintenance_log;
 pub mod maintenance_sweep;
 pub mod native;
-#[cfg(all(test, unix))]
-mod nightly;
+pub mod nightly;
 mod run;
 pub mod sync;
 pub mod sync_hub;

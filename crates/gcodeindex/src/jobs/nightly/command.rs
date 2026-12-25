@@ -1,0 +1,221 @@
+use std::ffi::OsString;
+use std::path::Path;
+use std::time::Duration;
+
+use gobby_code::node::hub::job_reconcile::ReconcileGateway;
+use gobby_core::child::{
+    BASE_ENV_ALLOW, CancelSignal, Capture, ChildSpec, Cleanup, EnvPolicy, LeaderExit,
+    ProviderEnvironment, RunOutcome, RunSpec, run,
+};
+use serde_json::Value;
+use tokio::runtime::Handle;
+
+use super::super::child::{STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact};
+use super::super::sync::{FailureKind, ProjectionFailure};
+
+pub(super) struct ScopedGcode<'a> {
+    runtime: &'a Handle,
+    binary: &'a Path,
+    root: &'a Path,
+    env: &'a ProviderEnvironment,
+    timeout: Duration,
+    cancel: &'a CancelSignal,
+}
+
+impl<'a> ScopedGcode<'a> {
+    pub(super) fn new(
+        runtime: &'a Handle,
+        binary: &'a Path,
+        root: &'a Path,
+        env: &'a ProviderEnvironment,
+        timeout: Duration,
+        cancel: &'a CancelSignal,
+    ) -> Self {
+        Self {
+            runtime,
+            binary,
+            root,
+            env,
+            timeout,
+            cancel,
+        }
+    }
+
+    pub(super) fn repair(&self) -> Result<(), ProjectionFailure> {
+        self.runtime.block_on(repair_project(
+            self.binary,
+            self.root,
+            self.env,
+            self.timeout,
+            self.cancel.clone(),
+        ))
+    }
+
+    fn projection(&self, command: &[&str], flags: Vec<OsString>) -> Result<Value, String> {
+        let args = project_args(command, self.root, flags);
+        let stdout = self
+            .runtime
+            .block_on(run_command(
+                self.binary,
+                self.root,
+                self.env,
+                self.timeout,
+                self.cancel.clone(),
+                args,
+            ))
+            .map_err(|error| error.to_string())?;
+        serde_json::from_slice(&stdout)
+            .map_err(|error| format!("invalid gcode JSON response: {error}"))
+    }
+}
+
+impl ReconcileGateway for ScopedGcode<'_> {
+    fn dry_run(&mut self) -> Result<Value, String> {
+        self.projection(&["vector", "reconcile"], Vec::new())
+    }
+
+    fn full_index(&mut self) -> Result<(), String> {
+        self.projection(&["index"], vec!["--skip-if-locked".into(), "--full".into()])
+            .map(drop)
+    }
+
+    fn rebuild(&mut self) -> Result<(), String> {
+        let output = self.projection(&["vector", "rebuild"], Vec::new())?;
+        if output.get("success") == Some(&Value::Bool(true)) {
+            Ok(())
+        } else {
+            Err("gcode vector rebuild did not report success".to_owned())
+        }
+    }
+
+    fn apply(&mut self, expect_digest: &str, receipt_path: &Path) -> Result<Value, String> {
+        self.projection(
+            &["vector", "reconcile"],
+            vec![
+                "--apply".into(),
+                "--expect-digest".into(),
+                expect_digest.into(),
+                "--receipt".into(),
+                receipt_path.as_os_str().to_owned(),
+            ],
+        )
+    }
+}
+
+pub(super) async fn repair_project(
+    binary: &Path,
+    root: &Path,
+    environment: &ProviderEnvironment,
+    timeout: Duration,
+    cancel: CancelSignal,
+) -> Result<(), ProjectionFailure> {
+    run_command(
+        binary,
+        root,
+        environment,
+        timeout,
+        cancel,
+        project_args(&["repair"], root, Vec::new()),
+    )
+    .await
+    .map(drop)
+}
+
+fn project_args(command: &[&str], root: &Path, flags: Vec<OsString>) -> Vec<OsString> {
+    command
+        .iter()
+        .copied()
+        .map(OsString::from)
+        .chain([
+            "--project".into(),
+            root.as_os_str().to_owned(),
+            "--format".into(),
+            "json".into(),
+        ])
+        .chain(flags)
+        .collect()
+}
+
+async fn run_command(
+    binary: &Path,
+    root: &Path,
+    env: &ProviderEnvironment,
+    timeout: Duration,
+    cancel: CancelSignal,
+    args: Vec<OsString>,
+) -> Result<Vec<u8>, ProjectionFailure> {
+    let child = ChildSpec::new(binary.as_os_str(), root).args(args).env(
+        std::env::vars_os().collect(),
+        EnvPolicy::Clear {
+            allow: BASE_ENV_ALLOW,
+            overlay: env.clone(),
+        },
+    );
+    let spec = RunSpec {
+        child,
+        stdin: None,
+        stdout: Capture::Head(STDOUT_CAP),
+        stderr: Capture::Tail(STDERR_CAP),
+        leader_exit: LeaderExit::AwaitEof,
+    };
+    let (code, capture, cleanup) = match run(spec, deadline(timeout), cancel).await {
+        RunOutcome::Exited {
+            code,
+            capture,
+            cleanup,
+        } => (code, capture, cleanup),
+        RunOutcome::Signaled {
+            signal,
+            capture,
+            cleanup,
+        } => (-signal, capture, cleanup),
+        RunOutcome::TimedOut { capture, .. } => {
+            let stderr = String::from_utf8_lossy(&capture.stderr);
+            let tail = final_error_block(stderr.trim());
+            return Err(ProjectionFailure::new(
+                FailureKind::Timeout,
+                redact(&format!(
+                    "gcode timed out after {timeout:?}; stderr tail: {tail}"
+                )),
+            ));
+        }
+        RunOutcome::SpawnFailed(error) => {
+            return Err(ProjectionFailure::new(
+                FailureKind::Unavailable,
+                redact(&format!("gcode could not run: {error}")),
+            ));
+        }
+        RunOutcome::Cancelled { .. } | RunOutcome::StageUnmet { .. } => {
+            return Err(ProjectionFailure::new(
+                FailureKind::Command,
+                "gcode was stopped before it finished",
+            ));
+        }
+    };
+    if cleanup == Cleanup::Unconfirmed {
+        return Err(ProjectionFailure::new(
+            FailureKind::Command,
+            "gcode child cleanup could not be confirmed",
+        ));
+    }
+    if code != 0 {
+        return Err(classify(
+            code,
+            &String::from_utf8_lossy(&capture.stdout),
+            &String::from_utf8_lossy(&capture.stderr),
+        ));
+    }
+    if let Some(error) = capture.io {
+        return Err(ProjectionFailure::new(
+            FailureKind::Command,
+            redact(&format!("gcode output was lost: {error}")),
+        ));
+    }
+    if capture.stdout_total > capture.stdout.len() as u64 {
+        return Err(ProjectionFailure::new(
+            FailureKind::Command,
+            "gcode output exceeded the capture limit",
+        ));
+    }
+    Ok(capture.stdout)
+}
