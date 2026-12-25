@@ -25,6 +25,11 @@ use state::Callbacks;
 
 const UNAVAILABLE: &str = "Chat provider unavailable";
 
+pub enum StopOutcome {
+    Stopped,
+    AlreadyGone,
+}
+
 pub trait ProviderHost: Send + Sync {
     fn start<'a>(&'a self, _request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async { Err(UNAVAILABLE.into()) })
@@ -51,7 +56,7 @@ pub trait ProviderHost: Send + Sync {
         Box::pin(async { Err(UNAVAILABLE.into()) })
     }
 
-    fn stop<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+    fn stop<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(async { Err(UNAVAILABLE.into()) })
     }
 }

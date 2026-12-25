@@ -381,41 +381,67 @@ async fn stop_refuses_pending_interactions_and_revokes_callbacks() {
     assert!(rig.pending().await.is_none());
 }
 
+async fn end_while_persisting(rig: &Rig, kind: &str) -> bool {
+    match kind {
+        "clear" => rig.send("clear_chat", TURN).await,
+        "delete" => rig.send("delete_chat", TURN).await,
+        "project" => super::lifecycle::switch(rig, true).await,
+        "reset" => return rig.hosts.end(&target(), TurnEnd::Reset).await.is_ok(),
+        _ => unreachable!(),
+    }
+    let frames = rig.frames();
+    assert!(!frames.is_empty());
+    !frames.iter().any(|frame| frame["type"] == "error")
+}
+
 #[tokio::test(start_paused = true)]
 async fn end_joins_approval_writes_or_fails_without_storing_effects() {
-    for reason in [TurnEnd::Clear, TurnEnd::Delete, TurnEnd::Reset] {
+    for kind in ["clear", "delete", "reset", "project"] {
         for timeout in [false, true] {
             let rig = Rig::new();
             let callbacks = rig.start().await;
+            *rig.fake.switch_hosts.lock().unwrap() = Arc::downgrade(&rig.hosts);
             rig.fake.hold_persist.store(true, Ordering::SeqCst);
             let approval = callbacks.approval(TURN, "a", "Write");
             let end = async {
                 wait_for_prompt(&rig).await;
+                rig.frames();
                 let identity = target();
-                let answer = rig.decide(&identity, tool("a", ToolDecision::ApproveAlways));
-                let finish = async {
-                    rig.fake.persisting.notified().await;
-                    let target = target();
-                    let mut ending = rig.hosts.end(&target, reason);
-                    tokio::select! {
-                        result = &mut ending => panic!("end raced a held write: {result:?}"),
-                        () = tokio::time::sleep(PERSIST_LIMIT - Duration::from_millis(1)) => {}
-                    }
-                    assert!(callbacks.approval(TURN, "b", "other").await.is_err());
-                    if timeout {
-                        assert!(ending.await.is_err());
-                        assert!(!rig.fake.calls().iter().any(|call| call == "stop"));
-                        rig.fake.resume_persist.notify_one();
-                    } else {
-                        rig.fake.resume_persist.notify_one();
-                        ending.await.unwrap();
-                        let calls = rig.fake.calls();
-                        let stored = calls.iter().position(|call| call == "persisted").unwrap();
-                        let stopped = calls.iter().position(|call| call == "stop").unwrap();
-                        assert!(stored < stopped);
-                    }
-                };
-                tokio::join!(answer, finish);
+                let mut answer =
+                    Box::pin(rig.decide(&identity, tool("a", ToolDecision::ApproveAlways)));
+                tokio::select! {
+                    _ = &mut answer => panic!("decision returned before persistence"),
+                    () = rig.fake.persisting.notified() => {}
+                }
+                drop(answer);
+                let mut ending = Box::pin(end_while_persisting(&rig, kind));
+                tokio::select! {
+                    result = &mut ending => panic!("end raced a held write: {result:?}"),
+                    () = tokio::time::sleep(PERSIST_LIMIT - Duration::from_millis(1)) => {}
+                }
+                assert!(callbacks.approval(TURN, "b", "other").await.is_err());
+                if timeout {
+                    assert!(!ending.await);
+                    assert!(!end_while_persisting(&rig, kind).await);
+                    assert!(
+                        !rig.fake
+                            .calls()
+                            .iter()
+                            .any(|call| call == "stop" || call == "store")
+                    );
+                    rig.fake.resume_persist.notify_one();
+                    assert!(end_while_persisting(&rig, kind).await);
+                } else {
+                    rig.fake.resume_persist.notify_one();
+                    assert!(ending.await);
+                }
+                let calls = rig.fake.calls();
+                let stored = calls.iter().position(|call| call == "persisted").unwrap();
+                let stopped = calls.iter().position(|call| call == "stop").unwrap();
+                assert!(stored < stopped);
+                if kind == "project" {
+                    assert!(stopped < calls.iter().position(|call| call == "store").unwrap());
+                }
             };
             let (result, ()) = tokio::join!(approval, end);
             assert!(result.is_err());
@@ -424,8 +450,13 @@ async fn end_joins_approval_writes_or_fails_without_storing_effects() {
                 ..target()
             };
             assert!(rig.hosts.tool_policy(&other).approved_tools.is_empty());
-            if !timeout {
-                assert!(rig.hosts.tool_policy(&target()).approved_tools.is_empty());
+            assert!(rig.hosts.tool_policy(&target()).approved_tools.is_empty());
+            if timeout && kind == "clear" {
+                rig.send("chat_message", "replacement").await;
+                tokio::time::timeout(WAIT, rig.fake.started.notified())
+                    .await
+                    .unwrap();
+                assert_eq!(rig.hosts.tool_policy(&target()).approved_tools, ["stored"]);
             }
         }
     }

@@ -260,11 +260,14 @@ async fn failed_stop_blocks_reuse_until_the_provider_is_gone() {
                 .any(|call| call.starts_with("stream "))
         );
         rig.fake.stop_failed.store(false, Ordering::SeqCst);
+        rig.fake.already_gone.store(true, Ordering::SeqCst);
         rig.send("chat_message", "recovered").await;
         tokio::time::timeout(WAIT, rig.fake.started.notified())
             .await
             .unwrap();
-        assert!(rig.fake.calls().ends_with(&["stream recovered".into()]));
+        let calls = rig.fake.calls();
+        assert!(calls[before..].iter().any(|call| call == "already gone"));
+        assert!(calls.ends_with(&["stream recovered".into()]));
     }
 }
 
@@ -376,6 +379,16 @@ impl crate::ws_config::ConfigHost for Fake {
                 ConfigEffect::PersistIdle { .. } => self.record("store"),
                 ConfigEffect::StopConversation { .. } => {
                     self.record("stop conversation");
+                    let hosts = self.switch_hosts.lock().unwrap().upgrade();
+                    if let Some(hosts) = hosts {
+                        hosts
+                            .end(&target(), TurnEnd::Reset)
+                            .await
+                            .map_err(|_| ConfigError {
+                                code: "ERROR",
+                                message: "stop failed".into(),
+                            })?;
+                    }
                     self.stopped.notify_one();
                     if self.hold_stop.load(Ordering::SeqCst) {
                         self.resume_stop.notified().await;
@@ -404,7 +417,7 @@ impl crate::ws_config::ConfigHost for Fake {
     }
 }
 
-async fn switch(rig: &Rig, project: bool) {
+pub(super) async fn switch(rig: &Rig, project: bool) {
     let (kind, frame) = if project {
         (
             "set_project",

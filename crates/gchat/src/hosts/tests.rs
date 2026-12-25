@@ -89,6 +89,8 @@ struct Fake {
     persist_failed: AtomicBool,
     interrupt_failed: AtomicBool,
     stop_failed: AtomicBool,
+    already_gone: AtomicBool,
+    switch_hosts: Mutex<std::sync::Weak<ChatHosts>>,
     switch_failed: AtomicBool,
     report_failed: AtomicBool,
     stream_failed: AtomicBool,
@@ -276,7 +278,7 @@ impl ProviderHost for Provider {
         })
     }
 
-    fn stop<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+    fn stop<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(async move {
             self.1.record("stop");
             self.1.stopped.notify_one();
@@ -286,7 +288,11 @@ impl ProviderHost for Provider {
             if self.1.stop_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
             }
-            Ok(())
+            if self.1.already_gone.load(Ordering::SeqCst) {
+                self.1.record("already gone");
+                return Ok(StopOutcome::AlreadyGone);
+            }
+            Ok(StopOutcome::Stopped)
         })
     }
 }
