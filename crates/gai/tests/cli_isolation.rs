@@ -235,7 +235,11 @@ async fn cli_argv_and_environment_match_python() {
     let record = fixture.record();
     let cwd = neutral_cwd(&record);
     let socket = format!("{cwd}/leader.sock");
-    // Python: _text_generation_adapters.py:317-356.
+    let prompt_file = record.argv.last().expect("Grok prompt file");
+    assert_eq!(
+        Path::new(prompt_file).file_name(),
+        Some(std::ffi::OsStr::new("prompt.txt"))
+    );
     assert_argv(
         &record,
         &[
@@ -256,22 +260,18 @@ async fn cli_argv_and_environment_match_python() {
             &socket,
             "--model",
             "grok-4",
-            "--single",
-            &directive,
+            "--prompt-file",
+            prompt_file.to_str().expect("temporary prompt file path"),
         ],
         "grok",
     );
     assert!(child_env(&record) == scoped(&[]), "grok environment");
 
-    let fixture = Fixture::new(
-        "agy",
-        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
-    );
+    let fixture = Fixture::new("agy", include_str!("cli_adapters/agy_success.txt"));
     fixture.generate("agy", "gemini-3.7-flash", None).await;
     let record = fixture.record();
     neutral_cwd(&record);
-    // Python: _text_generation_adapters.py:373-405, except that the model passes through
-    // unchanged where Python maps it to a display string (docs/port/record.md, debt:AI-1B).
+    // The model still passes through unchanged (docs/port/record.md, debt:AI-1B).
     assert_argv(
         &record,
         &[
@@ -280,22 +280,26 @@ async fn cli_argv_and_environment_match_python() {
             "1200s",
             "--model",
             "gemini-3.7-flash",
-            "--print",
-            &directive,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
         ],
         "agy",
     );
     assert!(child_env(&record) == scoped(&[]), "agy environment");
+    let message: Value = serde_json::from_slice(record.stdin.as_deref().expect("AGY stdin"))
+        .expect("AGY prompt message");
+    assert!(message["message"]["content"].as_str() == Some(directive.as_str()));
 
     let fixture = Fixture::new(
         "droid",
-        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+        "launch *\nread-stdin\nstdout The synthetic fixture is ready.\nexit 0\n",
     );
     fixture.generate("droid", "claude-sonnet-4-6", None).await;
     let record = fixture.record();
     let cwd = neutral_cwd(&record);
-    // Python: _text_generation_adapters.py:657-702, environment from `_droid_isolated_env`
-    // (:534-555) rooted at `<cwd>/home`.
+    // The isolation environment remains rooted at `<cwd>/home`.
     assert_argv(
         &record,
         &[
@@ -304,7 +308,6 @@ async fn cli_argv_and_environment_match_python() {
             "text",
             "--model",
             "claude-sonnet-4-6",
-            PROMPT,
         ],
         "droid",
     );

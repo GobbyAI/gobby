@@ -163,14 +163,7 @@ async fn grok_adapter_passes_prompt_file_path() {
 #[tokio::test]
 async fn agy_adapter_passes_prompt_through_ndjson_stdin() {
     let model = "gemini-3.7-flash";
-    let fixture = Fixture::new(
-        "agy",
-        concat!(
-            "launch *\nread-stdin\n",
-            "stdout {\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"The synthetic fixture is ready.\"}}\n",
-            "exit 0\n",
-        ),
-    );
+    let fixture = Fixture::new("agy", include_str!("cli_adapters/agy_success.txt"));
     fixture.generate("agy", model, None).await;
     let record = fixture.record();
     assert_ordinary_args(
@@ -226,7 +219,16 @@ fn assert_grok_file_receipt(fixture: &Fixture, expected: &str) {
         .windows(2)
         .find_map(|args| (args[0] == "--prompt-file").then(|| Path::new(&args[1])))
         .expect("Grok received a file path");
-    assert_eq!(path.parent(), Some(record.cwd.as_path()));
+    let without_private = |path: &Path| {
+        path.strip_prefix("/private")
+            .or_else(|_| path.strip_prefix("/"))
+            .unwrap_or(path)
+            .to_path_buf()
+    };
+    assert_eq!(
+        path.parent().map(without_private),
+        Some(without_private(&record.cwd))
+    );
     assert!(!path.exists(), "the prompt file was removed");
     assert_prompt_not_in_environment(&record);
     assert!(
@@ -272,17 +274,25 @@ async fn grok_private_prompt_file_is_removed_on_success() {
     let fixture = grok_file_fixture("launch *\nstdout The synthetic fixture is ready.\nexit 0\n");
     fixture.generate("grok", "grok-4", None).await;
     assert_grok_file_receipt(&fixture, &composed_prompt());
+    assert!(!fixture.record().cwd.exists(), "private directory removed");
 }
 
 #[tokio::test]
 async fn grok_private_prompt_file_is_removed_on_nonzero_exit() {
-    let fixture = grok_file_fixture("launch *\nstderr Describe the synthetic fixture.\nexit 3\n");
+    let fixture = grok_file_fixture(concat!(
+        "launch *\nstderr unknown argument --prompt-file: Describe the synthetic fixture.\n",
+        "exit 3\n",
+    ));
     let result = fixture
         .service
         .generate_result(adapter_request("grok", "grok-4"))
         .await;
     assert_private_failure(result);
     assert_grok_file_receipt(&fixture, &composed_prompt());
+    assert!(
+        Record::read(fixture.dir.path(), 2).is_none(),
+        "no argv fallback"
+    );
 }
 
 #[tokio::test]
@@ -293,6 +303,7 @@ async fn grok_private_prompt_file_is_removed_on_timeout() {
     let result = fixture.service.generate_result(request).await;
     assert_private_failure(result);
     assert_grok_file_receipt(&fixture, &composed_prompt());
+    assert!(!fixture.record().cwd.exists(), "private directory removed");
 }
 
 #[tokio::test]
@@ -303,6 +314,7 @@ async fn grok_private_prompt_file_is_removed_on_total_timeout() {
     let result = fixture.service.generate_result(request).await;
     assert_private_failure(result);
     assert_grok_file_receipt(&fixture, &composed_prompt());
+    assert!(!fixture.record().cwd.exists(), "private directory removed");
 }
 
 #[tokio::test]
@@ -314,11 +326,12 @@ async fn dropping_grok_generation_removes_the_prompt_and_stops_the_child() {
             .generate_result(adapter_request("grok", "grok-4"));
         tokio::pin!(generate);
         let launched = async {
+            let mut poll = tokio::time::interval(Duration::from_millis(10));
             loop {
+                poll.tick().await;
                 if let Some(record) = Record::read(fixture.dir.path(), 1) {
                     break record;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
         tokio::select! {
@@ -329,19 +342,20 @@ async fn dropping_grok_generation_removes_the_prompt_and_stops_the_child() {
     let pid =
         fs::read_to_string(fixture.dir.path().join("child.pid")).expect("fake CLI process id");
     tokio::time::timeout(Duration::from_secs(5), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
         loop {
+            poll.tick().await;
             let output = std::process::Command::new("/bin/ps")
                 .args(["-o", "stat=", "-p", pid.trim()])
                 .output()
                 .expect("check the fake CLI process");
-            if !output.status.success()
+            let stopped = !output.status.success()
                 || String::from_utf8_lossy(&output.stdout)
                     .trim_start()
-                    .starts_with('Z')
-            {
+                    .starts_with('Z');
+            if stopped && !record.cwd.exists() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -365,7 +379,10 @@ async fn agy_invalid_result_stream_fails_without_echoing_prompt() {
             .service
             .generate_result(adapter_request("agy", "gemini-3.7-flash"))
             .await;
-        assert_private_failure(result);
+        let Err(GenerationError::Failed(message)) = result else {
+            panic!("invalid NDJSON must return a generation failure");
+        };
+        assert!(!message.contains(PROMPT), "the failure omitted the prompt");
     }
 }
 
