@@ -174,7 +174,8 @@ pub async fn insert_outbound(
     .await
 }
 
-/// Stores how a pending message ended. False when no pending row has that id.
+/// Stores how a pending message ended. False when no pending row has that id. The row's own
+/// metadata wins: a button press or a keyboard edit may have written to it during the send.
 pub async fn finish_outbound(
     pool: &Pool,
     message: Uuid,
@@ -187,7 +188,8 @@ pub async fn finish_outbound(
         let updated = tx
             .execute(
                 "UPDATE comms_messages \
-                 SET status = $2, error = $3, platform_message_id = $4, metadata_json = $5 \
+                 SET status = $2, error = $3, platform_message_id = $4, \
+                     metadata_json = $5::jsonb || metadata_json \
                  WHERE id = $1 AND direction = 'outbound' AND status = 'pending'",
                 &[
                     &message,
