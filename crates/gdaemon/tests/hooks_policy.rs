@@ -1198,12 +1198,20 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
     let task = "27270000-0000-4000-8000-000000000001";
-    connect_readwrite_without_grant(hub.database.url())?.execute(
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
         "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
          VALUES ($1::text::uuid, $2::text::uuid, 1, 'Claimed', $3::text::uuid)",
         &[&task, &PROJECT, &SESSION],
     )?;
-    hub.variables(SESSION, &json!({"claimed_tasks": {task: "#1"}}))?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[
+            &SESSION,
+            &json!({"claimed_tasks": {task: "#1"}}).to_string(),
+        ],
+    )?;
     let reason = "fixture write has a protected or unresolved target";
     seed_rule(
         &hub,
@@ -1241,6 +1249,18 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
             "conflict",
             "write_file",
             json!({"Path": "Dockerfile", "TargetFile": "notes.rs"}),
+            true,
+        ),
+        (
+            "reverse-conflict",
+            "write_file",
+            json!({"Path": "notes.rs", "TargetFile": "Dockerfile"}),
+            true,
+        ),
+        (
+            "canonical-conflict",
+            "write_file",
+            json!({"Path": "Dockerfile", "file_path": "notes.rs"}),
             true,
         ),
         (
