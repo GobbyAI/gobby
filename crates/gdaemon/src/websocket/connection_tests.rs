@@ -1127,7 +1127,8 @@ mod leg_free {
                 Some(services(None, Some(task))),
                 &supervisor,
                 true,
-                Some(&native)
+                Some(&native),
+                None,
             ),
             async {
                 let early = timeout(worked, seen.recv()).await;
@@ -1188,6 +1189,7 @@ mod leg_free {
             &supervisor,
             true,
             Some(&native),
+            None,
         );
         timeout(LEFT + T4_SERVICES + Duration::from_secs(4), stop)
             .await
