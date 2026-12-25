@@ -21,7 +21,8 @@ use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
 use gobby_comms::send::{CommsSend, SendError, SendOutcome, SendRequest};
 use gobby_comms::threads::{MAX_THREADS, ThreadMap};
 use gobby_core::family::ConfigEpoch;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{FenceCapture, Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::comms_activation::attachment_delivery::{
     AttachmentDelivery, DeliveryParts, DeliverySend,
 };
@@ -37,6 +38,7 @@ use uuid::Uuid;
 pub(super) const WAIT: Duration = Duration::from_secs(5);
 pub(super) const BYTES: &[u8] = b"synthetic file";
 pub(super) const CONTENT: &str = "synthetic outbound content";
+const DEPLOYMENT: &str = "a8-lease-fixture";
 
 /// What the caller sends. Text and proactive sends answer through `CommsSend`, files through
 /// `AttachmentSend`.
@@ -288,7 +290,7 @@ pub(super) struct Rig {
     pub(super) events: Arc<Events>,
     pub(super) config: watch::Sender<ConfigEpoch>,
     pub(super) session: Uuid,
-    pool: Arc<Pool>,
+    pub(super) pool: Arc<Pool>,
     sender: NativeSend,
     files: Arc<DeliverySend>,
     _home: tempfile::TempDir,
@@ -439,7 +441,7 @@ impl Rig {
             .unwrap_or_default()
             .to_owned();
         let metadata = metadata.as_object().cloned();
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             let request = match kind {
                 Kind::File => {
                     let request = AttachmentSendRequest {
@@ -471,7 +473,30 @@ impl Rig {
                 outcome: sender.send(&request).await,
                 attachment: None,
             }
-        })
+        }))
+    }
+
+    /// Raises the stored epoch, which supersedes the lease the pool is armed for.
+    pub(super) async fn supersede(&self, epoch: i64) -> Result<()> {
+        self.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO deployment_runtime \
+                 (deployment_token, fencing_epoch, grant_signing_secret) \
+                 VALUES ($1, $2, 'synthetic') \
+                 ON CONFLICT (deployment_token) DO UPDATE SET fencing_epoch = $2",
+                &[&DEPLOYMENT, &epoch],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The daemon takes the lease at `epoch`: it is stored, and the pool is armed for it.
+    pub(super) async fn take_lease(&self, epoch: i64) -> Result<()> {
+        self.supersede(epoch).await?;
+        self.pool.rebind_fence(WriteFence::new(DEPLOYMENT, epoch));
+        Ok(())
     }
 
     pub(super) async fn send(&self, kind: Kind, channel: &str, metadata: Value) -> Result<Answer> {

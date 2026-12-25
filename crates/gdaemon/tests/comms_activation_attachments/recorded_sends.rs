@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::{DEST_B, Rig, channel, to};
 
-/// Row 27.
+/// Row 27. The keys the daemon owns are dropped here too, as in row 26.
 #[tokio::test(flavor = "current_thread")]
 async fn a_resend_leaves_a_message_and_an_attachment_row() -> Result<()> {
     let rig = Rig::open().await?;
@@ -22,11 +22,38 @@ async fn a_resend_leaves_a_message_and_an_attachment_row() -> Result<()> {
         (&with_default.name, None, "a8-default"),
     ] {
         let before = rig.rows().await?;
+        let mut target = to(name, given);
+        for key in [
+            "callback_action",
+            "callback_status",
+            "callback_state",
+            "callback_a8_invented",
+            "callback_ttl_seconds",
+            "transcript_message_id",
+            "transcript_a8_invented",
+            "agent_channel_id",
+            "operator_pending",
+            "attachment_sha256",
+            "pending_question_id",
+            "inline_keyboard",
+            "fixture_note",
+        ] {
+            target.metadata.insert(key.into(), json!("x"));
+        }
+        let kept = json!({
+            "callback_ttl_seconds": "x",
+            "fixture_note": "x",
+            "platform_destination": destination,
+        });
         let answer = rig
             .delivery
-            .resend(rig.a.id, stored.attachment, &to(name, given))
+            .resend(rig.a.id, stored.attachment, &target)
             .await;
         assert_eq!(answer, Ok(Some("a4-sent".into())), "{name}");
+        let sent = Value::Object(rig.adapter.shared.metadata.lock().unwrap().clone());
+        if sent != kept {
+            wrong.push(format!("{name}: sent {sent}"));
+        }
         let after = rig.rows().await?;
         if after != (before.0 + 1, before.1 + 1) {
             wrong.push(format!("{name}: rows {before:?}, then {after:?}"));
@@ -41,11 +68,7 @@ async fn a_resend_leaves_a_message_and_an_attachment_row() -> Result<()> {
                 json!("a4-sent"),
             ),
             ("session", &message["session_id"], Value::Null),
-            (
-                "destination",
-                &message["metadata_json"]["platform_destination"],
-                json!(destination),
-            ),
+            ("metadata", &message["metadata_json"], kept),
             ("local path", &attachment["local_path"], Value::Null),
             ("file name", &attachment["filename"], json!("inbound.bin")),
         ] {

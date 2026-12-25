@@ -103,6 +103,8 @@ struct TestAdapter {
 #[derive(Default)]
 struct Shared {
     sent: Mutex<Vec<(String, String, Vec<u8>)>>,
+    /// The metadata of the latest attachment send.
+    metadata: Mutex<Map<String, Value>>,
     refuse: Mutex<Option<String>>,
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     fetches: Mutex<VecDeque<Vec<u8>>>,
@@ -252,6 +254,7 @@ impl ChannelAdapter for TestAdapter {
         let channel = self.channel.clone();
         let record = (channel, destination, received);
         self.shared.sent.lock().unwrap().push(record);
+        *self.shared.metadata.lock().unwrap() = message.metadata.clone();
         if let Some((inner, source)) = &self.wrapped {
             std::fs::remove_file(source).expect("the shim removes the admitted source name");
             assert!(

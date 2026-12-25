@@ -9,7 +9,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use gobby_comms::adapter::AdapterError;
 use gobby_comms::send::{SendError, SendOutcome};
-use gobby_daemon::comms_activation::attachment_delivery::ATTACHMENT_NOT_RECORDED;
+use gobby_daemon::comms_activation::attachment_delivery::{
+    ATTACHMENT_NOT_RECORDED, ATTACHMENT_UNAVAILABLE,
+};
 use gobby_daemon::comms_activation::outbound::NOT_RECORDED;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -319,6 +321,82 @@ async fn session_facts_reach_the_adapter_only_with_a_session() -> Result<()> {
     Ok(())
 }
 
+/// Rows 5 and 7, the owner's own reads: the reference of the session's identity on the channel
+/// and the daemon's Telegram label. The resolved metadata itself is a gobby-comms row.
+#[tokio::test]
+async fn the_identity_reference_and_the_daemon_label_reach_the_adapter() -> Result<()> {
+    let rig = Rig::open(WAIT).await?;
+    let session = rig.session;
+    let reference = json!({
+        "conversation_id": "reference-chat",
+        "service_url": "https://service.invalid/a8/",
+    });
+    let channel = rig.channel("a8-reference", "slack", json!({})).await?;
+    rig.execute(&format!(
+        "INSERT INTO comms_identities \
+         (id, channel_id, external_user_id, session_id, metadata_json) \
+         VALUES ('{}', '{}', 'a8-user', '{session}', '{}')",
+        Uuid::new_v4(),
+        channel.id,
+        json!({"conversation_reference": reference}),
+    ))
+    .await?;
+    rig.channel("a8-label", "telegram", json!({})).await?;
+    let spoofed = json!({"platform_destination": "4212", "telegram_sender_label": "caller"});
+    let labeled =
+        |label: String| json!({"platform_destination": "4212", "telegram_sender_label": label});
+    let mut wrong = Vec::new();
+    for kind in [Kind::Text, Kind::File] {
+        for (name, session, given, destination, want) in [
+            (
+                "a8-reference",
+                Some(session),
+                json!({}),
+                "reference-chat",
+                json!({
+                    "platform_destination": "reference-chat",
+                    "service_url": "https://service.invalid/a8/",
+                    "conversation_reference": reference,
+                }),
+            ),
+            ("a8-reference", None, json!({}), "", json!({})),
+            (
+                "a8-label",
+                Some(session),
+                spoofed.clone(),
+                "4212",
+                labeled(format!("Responder ({session})")),
+            ),
+            (
+                "a8-label",
+                None,
+                spoofed.clone(),
+                "4212",
+                labeled("System (gobby)".into()),
+            ),
+        ] {
+            let case = format!("{kind:?} {name}, session {}", session.is_some());
+            let before = rig.peer.count();
+            rig.start(kind, name, session.map(|id| id.to_string()), given)
+                .await?;
+            if rig.peer.count() == before {
+                wrong.push(format!("{case}: the adapter was not called"));
+                continue;
+            }
+            let sent = rig.peer.last()?;
+            let metadata = Value::Object(sent.metadata);
+            if sent.platform_destination != destination || metadata != want {
+                wrong.push(format!(
+                    "{case}: {:?} {metadata}",
+                    sent.platform_destination
+                ));
+            }
+        }
+    }
+    report(&wrong);
+    Ok(())
+}
+
 async fn dropped_caller(rig: &Rig, kind: Kind, in_adapter: bool) -> Result<()> {
     let name = format!("a8-dropped-{kind:?}-{in_adapter}");
     let channel = rig.channel(&name, "slack", json!({})).await?;
@@ -502,14 +580,22 @@ async fn a_send_that_cannot_be_recorded_is_not_sent() -> Result<()> {
         (Kind::Text, NOT_RECORDED),
         (Kind::File, ATTACHMENT_NOT_RECORDED),
     ] {
+        let destination = json!({"platform_destination": "A8-REFUSED-CHAT"});
         let logs = Logs::capture();
-        let answer = rig.send(kind, "a8-refused-insert", chat()).await?;
+        let answer = rig.send(kind, "a8-refused-insert", destination).await?;
         let logs = logs.finish()?;
         if answer.outcome != Err(SendError::Raised(text.into())) {
             wrong.push(format!("{kind:?}: answer {:?}", answer.outcome));
         }
-        if logs.contains("a8_refuse_outbound") {
-            wrong.push(format!("{kind:?}: the log carries the store's text"));
+        for private in [
+            "a8_refuse_outbound",
+            "Failing row",
+            "A8-REFUSED-CHAT",
+            CONTENT,
+        ] {
+            if logs.contains(private) {
+                wrong.push(format!("{kind:?}: the log carries {private}"));
+            }
         }
     }
     if rig.peer.count() != 0 {
@@ -615,6 +701,111 @@ async fn a_channel_replaced_during_the_wait_gets_no_call() -> Result<()> {
     Ok(())
 }
 
+/// How the lease a send started under ends.
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    Superseded,
+    Revoked,
+    /// The pool is already armed for the daemon's next lease.
+    Next,
+}
+
+/// The row stays pending, because a daemon without the lease may not change it.
+#[tokio::test]
+async fn a_lease_lost_during_the_wait_sends_nothing() -> Result<()> {
+    let rig = Rig::open(WAIT).await?;
+    let mut wrong = Vec::new();
+    let mut epoch = 0;
+    for (loss, captured) in [
+        (Loss::Superseded, false),
+        (Loss::Revoked, false),
+        (Loss::Next, false),
+        (Loss::Next, true),
+    ] {
+        for (kind, refused) in [
+            (Kind::Text, SendError::Unavailable),
+            (Kind::File, SendError::Raised(ATTACHMENT_UNAVAILABLE.into())),
+        ] {
+            let case = format!("{loss:?} {kind:?}, caller capture {captured}");
+            let name = format!("a8-lease-{loss:?}-{kind:?}-{captured}");
+            let channel = rig.channel(&name, "slack", json!({})).await?;
+            epoch += 1;
+            rig.take_lease(epoch).await?;
+            rig.limiter.set_backoff(channel.id, BACKOFF);
+            let before = rig.peer.count();
+            let destination = json!({"platform_destination": "A8-LEASE-CHAT"});
+            let logs = Logs::capture();
+            let start = async { rig.start(kind, &name, None, destination) };
+            let send = if captured {
+                rig.pool.capture_fence().scope(start).await
+            } else {
+                start.await
+            };
+            if let Err(error) = rig.until(&channel, "pending", Some(&send)).await {
+                wrong.push(format!("{case}: {error}"));
+                continue;
+            }
+            epoch += 1;
+            match loss {
+                Loss::Superseded => rig.supersede(epoch).await?,
+                Loss::Revoked => rig.pool.revoke_fence(),
+                Loss::Next => rig.take_lease(epoch).await?,
+            }
+            let answer = send.await?;
+            let logs = logs.finish()?;
+            if answer.outcome != Err(refused) {
+                wrong.push(format!("{case}: answer {:?}", answer.outcome));
+            }
+            let row = rig.message(&channel).await?;
+            if row["status"] != "pending" {
+                wrong.push(format!("{case}: row {row}"));
+            }
+            let named = lines(&logs, &row);
+            if named.len() != 1 {
+                wrong.push(format!("{case}: lines that name the row: {named:?}"));
+            }
+            if logs.contains("A8-LEASE-CHAT") || logs.contains(CONTENT) {
+                wrong.push(format!("{case}: the log carries the message"));
+            }
+            if rig.peer.count() != before {
+                wrong.push(format!("{case}: the adapter was called"));
+            }
+            let heard = rig.events.drain();
+            if !heard.is_empty() {
+                wrong.push(format!("{case}: {heard:?}"));
+            }
+        }
+    }
+    report(&wrong);
+    Ok(())
+}
+
+/// The message is out, so the answer says so, although this daemon may no longer store it.
+#[tokio::test]
+async fn a_lease_lost_during_the_adapter_call_still_answers_sent() -> Result<()> {
+    let rig = Rig::open(WAIT).await?;
+    let channel = rig.channel("a8-lease-call", "slack", json!({})).await?;
+    rig.take_lease(1).await?;
+    let (entered, resume) = rig.peer.hold();
+    let logs = Logs::capture();
+    let destination = json!({"platform_destination": "A8-LEASE-CHAT"});
+    let mut send = rig.start(Kind::Text, "a8-lease-call", None, destination);
+    reached(&mut send, &entered).await?;
+    rig.supersede(2).await?;
+    resume.notify_one();
+    let answer = send.await?;
+    let logs = logs.finish()?;
+    assert!(answer.is_sent(), "{answer:?}");
+    let row = rig.message(&channel).await?;
+    assert_eq!(row["status"], "pending");
+    let named = lines(&logs, &row);
+    assert_eq!(named.len(), 1, "one line names the row: {named:?}");
+    for private in ["A8-LEASE-CHAT", CONTENT, "peer-1"] {
+        assert!(!logs.contains(private), "the log carries {private}");
+    }
+    Ok(())
+}
+
 /// Row 25. No wait here fits the limiter's longest one, so the sends that pass count the burst.
 /// At one token a minute none comes back during the test. The rate values are a `gobby-comms`
 /// row.
@@ -667,8 +858,11 @@ async fn daemon_owned_metadata_from_a_caller_is_dropped() -> Result<()> {
     let given = json!({
         "callback_action": "ask_user_question",
         "callback_status": "ok",
+        "callback_state": "x",
+        "callback_a8_invented": "x",
         "callback_ttl_seconds": 60,
         "transcript_message_id": "x",
+        "transcript_a8_invented": "x",
         "agent_channel_id": "x",
         "operator_pending": true,
         "attachment_sha256": "x",

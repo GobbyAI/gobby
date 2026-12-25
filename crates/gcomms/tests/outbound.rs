@@ -16,14 +16,17 @@ use gobby_comms::outbound::{
     OutboundFile, OutboundResult, SessionFacts, agent_metadata, effective_metadata,
     finish_outbound, identity_reference, insert_outbound, rate_limits, session_exists, thread_id,
 };
-use gobby_comms::store;
+use gobby_comms::store::{self, StoreError};
 use gobby_core::family::ConfigEpoch;
+use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::write_fence::WriteFence;
 use hub::{Fixture, PROJECT};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 const MACHINE: Uuid = Uuid::from_u128(0x7c1d2e3f_0000_4000_8000_0000000000c2);
+const DEPLOYMENT: &str = "outbound-lease-fixture";
 
 #[derive(Deserialize)]
 struct Case {
@@ -98,8 +101,11 @@ fn agent_metadata_drops_every_daemon_owned_key() {
     let given = json!({
         "callback_action": "agent_target",
         "callback_status": "ok",
+        "callback_state": "x",
+        "callback_a8_invented": "x",
         "callback_ttl_seconds": 60,
         "transcript_message_id": "x",
+        "transcript_a8_invented": "x",
         "agent_channel_id": "x",
         "operator_pending": true,
         "attachment_sha256": "x",
@@ -310,4 +316,91 @@ async fn sessions_and_identity_references_are_read_by_exact_id() -> Result<()> {
         "another channel's identity is not used"
     );
     Ok(())
+}
+
+/// Every outbound row, whole.
+async fn stored_rows(db: &Fixture) -> Result<Vec<String>> {
+    Ok(db
+        .client
+        .query(
+            "SELECT 'message ' || to_jsonb(m)::text FROM comms_messages m \
+             UNION ALL SELECT 'file ' || to_jsonb(a)::text FROM comms_attachments a ORDER BY 1",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+/// `write` is refused and changes no row once a successor raised the epoch, and once the pool's
+/// own authority was revoked. Under the current epoch it changes one.
+async fn writes_only_under_the_lease(
+    db: &Fixture,
+    write: impl AsyncFn(&Pool) -> Result<(), StoreError>,
+) -> Result<()> {
+    let is_stale = |result: &Result<(), StoreError>| {
+        matches!(
+            result,
+            Err(StoreError::Transaction(TransactionError::Stale(_)))
+        )
+    };
+    let before = stored_rows(db).await?;
+    db.client
+        .execute(
+            "INSERT INTO deployment_runtime \
+             (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 2, 'synthetic')",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    db.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+    let superseded = write(&db.pool).await;
+    assert!(is_stale(&superseded), "superseded: {superseded:?}");
+    assert_eq!(stored_rows(db).await?, before, "superseded");
+
+    db.pool.revoke_fence();
+    let revoked = write(&db.pool).await;
+    assert!(is_stale(&revoked), "revoked: {revoked:?}");
+    assert_eq!(stored_rows(db).await?, before, "revoked");
+
+    db.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    write(&db.pool).await?;
+    assert_ne!(
+        stored_rows(db).await?,
+        before,
+        "the current lease writes its row"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_message_is_stored_only_under_the_lease() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let (message, file) = (pending(&seed_channel(&db).await?), file());
+    writes_only_under_the_lease(&db, async |pool| {
+        insert_outbound(pool, &message, Some(&file)).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_send_is_finished_only_under_the_lease() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let channel = seed_channel(&db).await?;
+    let message = Uuid::new_v4();
+    db.client
+        .execute(
+            "INSERT INTO comms_messages (id, channel_id, direction, content, status) \
+             VALUES ($1, $2, 'outbound', 'synthetic send', 'pending')",
+            &[&message, &channel.id],
+        )
+        .await?;
+    writes_only_under_the_lease(&db, async |pool| {
+        finish_outbound(pool, message, &sent()).await.map(drop)
+    })
+    .await
 }
