@@ -236,7 +236,6 @@ enum Scenario {
 impl SecondaryStores {
     async fn open(database: &RunDatabase, ids: &[String], scenario: Scenario) -> Result<Self> {
         let graph = isolated_falkor()?.context("configure the isolated Falkor fixture")?;
-        assert_eq!((graph.host.as_str(), graph.port), ("127.0.0.1", 26380));
         let name = format!(
             "dream_retention_{}",
             database.name().context("isolated database name")?

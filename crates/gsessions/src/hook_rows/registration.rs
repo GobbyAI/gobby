@@ -80,6 +80,7 @@ impl HookRows<'_> {
             terminal_context: hook.terminal_context.filter(|context| !context.is_empty()),
             workflow_name: hook.workflow_name,
             workspace_path: hook.project_path,
+            run: self.run.run(),
         };
         let result = retry_disappeared(|| async {
             self.pool
@@ -109,6 +110,10 @@ impl HookRows<'_> {
         let row = match result {
             Ok(row) => row,
             Err(RegisterError::BindingChanged) => return Ok(None),
+            Err(error @ RegisterError::RunRefused) => {
+                self.run.refuse();
+                return Err(error.into());
+            }
             Err(error) if bound_session.is_some() => return Err(error.into()),
             Err(error @ RegisterError::MachineOwnership { .. }) => return Err(error.into()),
             Err(error) => {

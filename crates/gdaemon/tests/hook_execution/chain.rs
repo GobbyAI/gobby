@@ -461,10 +461,12 @@ fn r5_a_late_or_unverified_hook_keeps_the_header_session() -> Result<()> {
         Some(uuid(SESSION)?),
         "a late hook"
     );
-    assert_ne!(
-        attributed(&hub, Some(SUCCESSOR_EXTERNAL), false)?,
-        Some(uuid(SUCCESSOR)?),
-        "an unverified delivery"
+    let unverified = attributed(&hub, Some(SUCCESSOR_EXTERNAL), false);
+    assert!(
+        unverified
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("session_claimant_mismatch")),
+        "an unverified delivery may not use another session: {unverified:?}"
     );
     Ok(())
 }

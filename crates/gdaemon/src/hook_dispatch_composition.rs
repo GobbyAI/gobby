@@ -49,6 +49,7 @@ use gobby_workflows::{
 use uuid::Uuid;
 
 use crate::{
+    codex_thread_seat::ThreadSeat,
     front_door::hook_runtime::policy::{SessionActivation, reconcile_ahead},
     hook_activation_reconcile::{
         ActivationReconcile, AgentRunRecovery, DefaultAgentActivation, TerminalPickupBackfill,
@@ -108,6 +109,8 @@ pub struct LaneHookOwners<'a> {
     pub automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
     /// The pane a local terminal hook binds once its peer is proven to sit in it.
     pub proven_pane: Option<&'a ProvenPane>,
+    /// What the claim decided about the TUI of a thread on a shared Codex host.
+    pub thread_seat: Option<ThreadSeat>,
 }
 
 /// Everything a dispatch attaches to its preparation owner.
@@ -133,6 +136,7 @@ impl HookDispatchComposition<'_> {
                 transcript_folders: owners.transcript_folders,
                 automatic_terminal_repair: None,
                 proven_pane: None,
+                thread_seat: None,
             },
             native_bindings: Some(owners.native_bindings),
             #[cfg(test)]
@@ -235,7 +239,8 @@ impl HookDispatchComposition<'_> {
             if let Some(attached) = attached {
                 owner = owner
                     .with_activity_pulse(attached.owners.activity_pulse)
-                    .with_machine_ingress();
+                    .with_machine_ingress()
+                    .with_thread_seat(attached.owners.thread_seat);
                 if let Some(processor) = attached.owners.processor {
                     owner = owner.with_processor(processor);
                 }

@@ -6,6 +6,7 @@ mod launch_binding;
 mod preparation_reads;
 mod registration;
 pub mod resume;
+pub mod run_hook;
 pub mod start_refresh;
 mod terminal_backfill;
 mod transcript;
@@ -169,6 +170,7 @@ pub struct HookRows<'a> {
     terminal: Option<&'a dyn TerminalBinding>,
     local_machine: Uuid,
     mappings: Mutex<HashMap<MappingKey, (Uuid, Instant)>>,
+    run: run_hook::RunGuard,
 }
 
 type Row = Result<Option<SessionRow>, DomainError>;
@@ -193,6 +195,7 @@ impl<'a> HookRows<'a> {
             terminal,
             local_machine,
             mappings: Mutex::default(),
+            run: run_hook::RunGuard::default(),
         }
     }
 
@@ -844,13 +847,14 @@ impl<'a> HookRows<'a> {
         clause: &str,
         parameters: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<SessionRow>, DomainError> {
-        self.pool
-            .transaction(None, async |tx| {
-                tx.query_as(&format!("{SELECT_SESSIONS} {clause}"), parameters)
-                    .await
-            })
-            .await
-            .map_err(DomainError::internal)
+        let query = format!("{SELECT_SESSIONS} {clause}");
+        let rows = self
+            .pool
+            .transaction(None, async |tx| tx.query_as(&query, parameters).await)
+            .await;
+        let mut rows: Vec<SessionRow> = rows.map_err(DomainError::internal)?;
+        rows.retain(|row| self.run.shows(row));
+        Ok(rows)
     }
 
     async fn updated_status_row(

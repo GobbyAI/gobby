@@ -42,8 +42,8 @@ pub async fn run_reconcile_fixture(
         Ok(report) => report["qdrant"]["error"]
             .as_str()
             .is_some_and(|error| !error.is_empty()),
-        Err(error) => {
-            log::warn!("Memory reconciliation pass failed: {error}");
+        Err(_) => {
+            log::warn!("Memory reconciliation pass failed");
             true
         }
     };

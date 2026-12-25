@@ -45,6 +45,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use super::hook_runtime::policy::status_sink;
+use crate::lifecycle::stop::control::EndHold;
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
 use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 
@@ -58,6 +59,7 @@ mod pending_messages;
 mod ports;
 pub(crate) mod replay;
 mod replay_evidence;
+mod run_session;
 mod session_claim;
 mod steps;
 
@@ -148,12 +150,42 @@ impl HookExecution {
         }))
     }
 
+    /// Runs one delivery. A session end that a stop still waits for at its bound is dropped
+    /// there and answers `Unavailable`, so it settles nothing and is replayed.
     async fn adapt(
         &self,
         delivery: AdmittedDelivery,
         mode: SweepMode,
         proven: &mut Option<ProvenClaim>,
         replay: Option<ReplayBinding>,
+    ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        let stop = self.door().map(|door| &door.lanes.handles().stop);
+        // Outlives the delivery's future, so the stop waits until all of it is gone.
+        let end = OnceLock::new();
+        let cut = async {
+            match stop {
+                Some(stop) => stop.ends_cut().await,
+                None => std::future::pending().await,
+            }
+            // Any other delivery runs on.
+            if end.get().is_none() {
+                std::future::pending().await
+            }
+        };
+        tokio::select! { biased;
+            () = cut => Err(unavailable("the daemon stopped before the session end finished")),
+            outcome = self.adapt_admitted(delivery, mode, proven, replay, &end) => outcome,
+        }
+    }
+
+    /// `end` holds the stop from before a session end's first rule until the delivery is over.
+    async fn adapt_admitted(
+        &self,
+        delivery: AdmittedDelivery,
+        mode: SweepMode,
+        proven: &mut Option<ProvenClaim>,
+        replay: Option<ReplayBinding>,
+        end: &OnceLock<EndHold>,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
         let (hub, admitted_machine) = origin::bind(delivery.hub, delivery.scope)?;
         let AdmittedDelivery {
@@ -207,6 +239,7 @@ impl HookExecution {
         };
         // Python lets a replayed hook's rules call (recorded difference).
         let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
+        let mut seat = None;
         let Attribution {
             session: platform_session_id,
             proven: proven_session_id,
@@ -216,7 +249,19 @@ impl HookExecution {
                 proven: false,
             }
         } else {
-            *proven = claim(&pool, &rows, &caller, &mut envelope).await?;
+            let agent = verified_agent.as_ref();
+            let header = platform_session_id.as_deref();
+            let moved = run_session::admit(&pool, &rows, &caller, agent, header, &envelope).await?;
+            // Only Claude's compact start is held, under its conversation.
+            if let Some(moved) = moved
+                && kind == AdapterKind::ClaudeCode
+                && let Some(door) = self.door()
+            {
+                door.manager
+                    .carry_compaction(&moved.from, &moved.to, moved.project);
+            }
+            let lane = self.door().map(|door| door.lanes.session_start());
+            (*proven, seat) = claim(&pool, &rows, lane, &caller, &mut envelope).await?;
             attributed_session(
                 &pool,
                 &rows,
@@ -325,7 +370,7 @@ impl HookExecution {
             codex,
             hub,
             row: codex_row,
-            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref()),
+            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat),
             telemetry: Telemetry::global(),
         });
         let empty = AdapterOutcome {
@@ -345,6 +390,15 @@ impl HookExecution {
             AgyDispatches::One(event) => (None, event),
             AgyDispatches::Pair { start, original } => (Some(start), original),
         };
+        if event.event_type == HookEventType::SessionEnd
+            && let Some(door) = self.door()
+        {
+            let stop = &door.lanes.handles().stop;
+            let held = stop
+                .hold_end()
+                .ok_or_else(|| unavailable("the daemon is stopping"))?;
+            end.get_or_init(|| held);
+        }
         let (mut delivery, delivery_id) =
             replay_evidence::AdmittedHookDelivery::project(&adapter, replayed);
         delivery.mutation_scope = mutation_scope;

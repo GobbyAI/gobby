@@ -3,6 +3,7 @@
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
+mod model_metadata;
 mod provider_capabilities;
 mod skills_retention;
 mod workflow_audit_retention;
@@ -15,12 +16,13 @@ use chrono::{TimeDelta, Utc};
 use gobby_chat::sweep::StaleUploads;
 use gobby_core::family::{ConfigEpoch, FamilyContext};
 pub use gobby_core::periodic::NativeContext;
-use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::postgres_pool::Pool;
 
 #[cfg(not(windows))]
 use crate::hook_inbox_drain::periodic as hook_inbox;
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+use crate::periodic::run_lease::RunLease;
 use crate::periodic::run_recovery;
 use gobby_codeindex::jobs::native as code_index;
 
@@ -238,42 +240,42 @@ fn definition_purge_cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
 }
 
 fn definition_purge(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
-    if context.fence.is_none() {
-        return Err(io::Error::other(
-            "Templates retention requires a lease fence",
-        ));
-    }
+    let fence = context
+        .fence
+        .ok_or_else(|| io::Error::other("Templates retention requires a lease fence"))?;
     let pool = context
         .family
         .and_then(|family| family.serve_pool())
         .ok_or_else(|| io::Error::other("Templates retention requires the shared serve pool"))?;
-    let capture = pool.capture_fence();
-    Ok(Arc::new(DefinitionPurge { pool, capture }))
+    let lease = RunLease::new(pool, fence).ok_or_else(|| {
+        io::Error::other("Templates retention pool does not match the lease fence")
+    })?;
+    Ok(Arc::new(DefinitionPurge(lease)))
 }
 
-struct DefinitionPurge {
-    pool: Arc<Pool>,
-    capture: FenceCapture,
-}
+struct DefinitionPurge(RunLease);
 
 impl NativeStep for DefinitionPurge {
     fn run(&self, _stop: NativeStop) -> NativeFuture {
-        let pool = Arc::clone(&self.pool);
-        let capture = self.capture.clone();
-        Box::pin(async move {
-            capture
-                .scope(gobby_templates::retention::purge_expired(&pool, |kind, error| {
-                    let error = anyhow::Error::from(error);
-                    tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
-                }))
-                .await;
+        let lease = self.0.clone();
+        Box::pin(self.0.clone().run(async move {
+            let mut failures = Vec::new();
+            gobby_templates::retention::purge_expired(lease.pool(), |kind, error| {
+                let error = anyhow::Error::from(error);
+                tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
+                failures.push(format!("{kind}: {error}"));
+            })
+            .await;
+            let error = (!failures.is_empty()).then(|| {
+                format!("soft-deleted definition purge failed: {}", failures.join("; "))
+            });
             NativeOutcome {
-                ok: true,
-                error: None,
+                ok: error.is_none(),
+                error,
                 next_delay: None,
                 count: None,
             }
-        })
+        }))
     }
 }
 
@@ -387,33 +389,31 @@ fn compact_workflow_prune(context: &NativeContext<'_>) -> io::Result<Arc<dyn Nat
         .family
         .and_then(|family| family.serve_pool())
         .ok_or_else(|| io::Error::other("Compact workflow prune requires the shared serve pool"))?;
-    let capture = pool.capture_fence_for(fence).ok_or_else(|| {
+    let lease = RunLease::new(pool, fence).ok_or_else(|| {
         io::Error::other("Compact workflow prune pool does not match the lease fence")
     })?;
-    Ok(Arc::new(CompactWorkflowPrune { pool, capture }))
+    Ok(Arc::new(CompactWorkflowPrune(lease)))
 }
 
-struct CompactWorkflowPrune {
-    pool: Arc<Pool>,
-    capture: FenceCapture,
-}
+struct CompactWorkflowPrune(RunLease);
 
 impl NativeStep for CompactWorkflowPrune {
     fn run(&self, _stop: NativeStop) -> NativeFuture {
-        let pool = Arc::clone(&self.pool);
-        let capture = self.capture.clone();
-        Box::pin(async move {
-            let result = capture
-                .scope(
-                    gobby_pipelines::maintenance::prune_stale_compact_workflow_instances(
-                        &pool, None,
-                    ),
-                )
-                .await;
+        let lease = self.0.clone();
+        Box::pin(self.0.clone().run(async move {
+            let result = gobby_pipelines::maintenance::prune_stale_compact_workflow_instances(
+                lease.pool(),
+                None,
+            )
+            .await;
             let error = match result {
                 Ok(count) => {
                     if count > 0 {
-                        tracing::info!(count, "pruned stale compact workflow instances");
+                        tracing::info!(
+                            target: "gobby.workflows",
+                            count,
+                            "pruned stale compact workflow instances"
+                        );
                     }
                     None
                 }
@@ -425,7 +425,7 @@ impl NativeStep for CompactWorkflowPrune {
                 next_delay: None,
                 count: None,
             }
-        })
+        }))
     }
 }
 
@@ -617,6 +617,33 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cohort(comms_retention::COHORT)
     .cut(comms_retention::CUT, comms_retention::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::FETCH,
+        Some("ai"),
+        true,
+        model_metadata::refresh,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::REPLACE,
+        Some("ai"),
+        true,
+        model_metadata::completion,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::AUDIT,
+        Some("ai"),
+        true,
+        model_metadata::completion,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
     NativeEntry::existing(
         provider_capabilities::STEP,
         provider_capabilities::STEP,

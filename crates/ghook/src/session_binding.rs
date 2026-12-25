@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use gobby_core::process_identity::{ProcessInfo, current_cli_pid, is_codex_shared_host};
+use gobby_core::process_identity::{ProcessInfo, current_cli_pid, is_single_session_cli};
 use gobby_core::session_credential::{
     self, SESSION_SELECTOR_HEADERS, SessionCredential, cli_pid_key,
 };
@@ -114,11 +114,7 @@ fn remember_response_credential_with_parent<'a>(
 fn parent_can_hold_credential(parent: Option<ProcessInfo>) -> bool {
     // A shared host's PID belongs to every thread. A failed lookup or Codex
     // without readable arguments cannot prove the parent is a dedicated CLI.
-    parent.is_some_and(|process| {
-        let unprovable_codex =
-            process.name == "codex" && process.argv.as_ref().is_none_or(Vec::is_empty);
-        !unprovable_codex && !is_codex_shared_host(&process)
-    })
+    parent.is_some_and(|process| is_single_session_cli(&process))
 }
 
 #[cfg(unix)]

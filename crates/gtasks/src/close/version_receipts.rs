@@ -51,12 +51,21 @@ async fn verify(repo: &Git<'_>, sha: &str, facts: &serde_json::Map<String, Value
     let base = field("integration_base")?;
     let source = field("version_source_commit")?;
     let bump = field("version_bump_commit")?;
-    if field("branch") != Some("0.5.0")
-        || reviewed != sha
-        || field("landed_tip") != Some(bump)
-        || [reviewed, base, source, bump]
-            .iter()
-            .any(|sha| sha.len() != 40 || !full_sha(sha))
+    if field("branch") != Some("0.5.0") || reviewed != sha || field("landed_tip") != Some(bump) {
+        return None;
+    }
+    transform(repo, [reviewed, base, source, bump]).await
+}
+
+/// Whether the reviewed commit is itself the version source, once the bump is proven to be the
+/// generated transform of that source (`verify_landing_transform`).
+pub(super) async fn transform(
+    repo: &Git<'_>,
+    [reviewed, base, source, bump]: [&str; 4],
+) -> Option<bool> {
+    if [reviewed, base, source, bump]
+        .iter()
+        .any(|sha| sha.len() != 40 || !full_sha(sha))
     {
         return None;
     }

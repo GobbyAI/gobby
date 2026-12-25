@@ -34,6 +34,7 @@ use crate::periodic::registry::{BoundStep, Registry};
 
 mod classification;
 mod replay;
+mod run_first_hook;
 
 async fn inbox_registration_fixture(
     inputs: HookExtensionInputs,
@@ -1034,6 +1035,10 @@ fn inbox_family_with_lanes(
         .serve_pool
         .clone()
         .context("fixture has a serve pool")?;
+    // Serve binds both; a Codex hook is refused without the first.
+    parts
+        .extensions
+        .insert(TranscriptHost::new(Arc::clone(&pool), parts.home.clone()));
     parts.extensions.insert(LaneHandles {
         transcripts: Arc::new(TranscriptHost::new(Arc::clone(&pool), parts.home.clone())),
         home: parts.home.clone(),
