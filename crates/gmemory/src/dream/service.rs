@@ -17,7 +17,7 @@ use super::{
     DreamStoreError, DreamStoredVectors, DreamSweep, DreamSweepConfig, DreamSweepError,
     DreamSweepMode, DreamSweepOptions, DreamSweepResult, RunEnding, aggregate, report,
 };
-use crate::maintenance::{GraphQueue, dream_vectors};
+use crate::graph::{GraphQueue, dream_vectors};
 
 pub(crate) const UNAVAILABLE: &str = "memory dream coordinator is unavailable";
 

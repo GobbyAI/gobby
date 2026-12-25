@@ -104,13 +104,16 @@ impl LeaseLoss {
     }
 }
 
+/// A lease loss with the pool and private database it applies to.
+type Strike = (LeaseLoss, Arc<Pool>, String);
+
 /// Proposes `action` for the older memory and keeps the newer one.
 #[derive(Clone)]
 struct Planner {
     action: &'static str,
     prompts: Arc<Mutex<Vec<Value>>>,
     /// Takes the lease away while the planner is answering.
-    loss: Arc<Mutex<Option<(LeaseLoss, Arc<Pool>, String)>>>,
+    loss: Arc<Mutex<Option<Strike>>>,
 }
 
 impl DreamPlanner for Planner {
