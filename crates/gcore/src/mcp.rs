@@ -28,6 +28,7 @@ pub struct ToolContext {
     /// The verified caller. A handler that decides by caller refuses a call without one.
     pub caller: Option<ToolCaller>,
     pub agent_run_id: Option<String>,
+    /// The machine of the daemon that dispatches the call, not the one a caller's token names.
     pub machine_id: Option<String>,
     pub intent: Option<String>,
     pub origin: Option<String>,
