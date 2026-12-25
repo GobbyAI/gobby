@@ -68,7 +68,7 @@
       "fences": {}
     },
     {
-      "name": "run_lookup_error_disables_queue_carry",
+      "name": "malformed_run_is_missing_and_keeps_known_queue",
       "drain": {"timed_out": true, "unresolved_run_ids": ["queued", "malformed", "active"], "unresolved_session_ids": ["ordinary"], "replayed": 0, "residue_hook_count": 2, "live_hook_count": 0, "receipt_count": 0},
       "expected": {"settled": false, "session_recovery_safe": true, "excluded_session_ids": ["ordinary", "active_child", "queued_child"], "queued_run_ids": ["queued"], "queued_session_ids": ["queued_child"]},
       "python_expected": {"settled": false, "session_recovery_safe": false, "excluded_session_ids": ["ordinary", "active_child", "queued_child"], "queued_run_ids": [], "queued_session_ids": []},
