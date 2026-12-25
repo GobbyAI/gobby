@@ -596,6 +596,7 @@ where
             if recovery.is_some() {
                 supervisor = crate::cron_runtime::bind_production(
                     supervisor, &started.ctx, &started.activation, machine_id.as_deref().ok(),
+                    state.lease_state.clone(),
                 );
             }
             if let Some(consumer) = started.ctx.extension::<ServingConsumer>() {

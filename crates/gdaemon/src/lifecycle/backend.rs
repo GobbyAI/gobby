@@ -387,6 +387,12 @@ impl BackendSupervisor {
         self.mode
     }
 
+    pub(crate) fn native_cron_handlers(&self) -> Vec<&'static str> {
+        self.owners
+            .as_ref()
+            .map_or_else(Vec::new, |owners| owners.native_cron_handlers())
+    }
+
     /// The installed recovery driver, in Rust mode only. Every supervisor use of the driver goes
     /// through here, so a Python-mode supervisor never reaches it.
     fn recovery_driver(&self) -> Option<&RecoveryDriver> {

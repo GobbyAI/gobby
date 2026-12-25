@@ -167,7 +167,8 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
     let timed = Uuid::new_v4();
     crate::cron_runtime::test_support::seed_job(db, timed, project, "timeout", false, Utc::now())
         .await?;
-    let command = json!({"command": "/bin/sh", "args": ["-c", "trap '' TERM; /bin/sleep 30 & wait"], "timeout_seconds": 1});
+    let command = json!({"command": "/bin/sh", "args": ["-c",
+        "trap '' TERM; /bin/sleep 30 & printf '%s' \"$!\" > timed-child; wait"], "timeout_seconds": 1});
     db.execute(
         "UPDATE cron_jobs SET action_config = $2 WHERE id = $1",
         &[&timed, &command],
@@ -191,12 +192,14 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         failed.error.as_deref(),
         Some("Shell command timed out after 1s")
     );
+    let child = std::fs::read_to_string(checkout.join("timed-child"))?.parse::<u32>()?;
+    assert_exited(child).await?;
 
     let running = Uuid::new_v4();
     crate::cron_runtime::test_support::seed_job(db, running, project, "running", false, Utc::now())
         .await?;
     let command = json!({"command": "/bin/sh", "args": ["-c",
-        "trap '' TERM; /bin/sleep 30 & printf '%s' \"$$\" > started; wait"]});
+        "trap '' TERM; /bin/sleep 30 & printf '%s' \"$!\" > live-child; printf '%s' \"$$\" > started; wait"]});
     db.execute(
         "UPDATE cron_jobs SET action_config = $2 WHERE id = $1",
         &[&running, &command],
@@ -218,22 +221,13 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         }
     })
     .await?;
+    let child = std::fs::read_to_string(checkout.join("live-child"))?.parse::<u32>()?;
     let stale = Uuid::new_v4();
     crate::cron_runtime::test_support::seed_job(db, stale, project, "stale", false, Utc::now())
         .await?;
     authority.send_replace(LeaseState::Lost);
-    timeout(Duration::from_secs(5), async {
-        while std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()?
-            .success()
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    assert_exited(pid).await?;
+    assert_exited(child).await?;
     assert!(
         lease
             .complete(running_id, RunOutcome::Completed)
@@ -271,6 +265,22 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
     lease.stop(Duration::from_secs(5)).await;
     assert_eq!(publisher.0.lock().unwrap().len(), 3);
     Ok(())
+}
+
+async fn assert_exited(pid: u32) -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        while tokio::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await?
+            .success()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
 }
 
 #[test]

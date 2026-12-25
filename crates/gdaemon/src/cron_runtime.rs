@@ -1,5 +1,8 @@
 mod actions;
 mod binding;
+mod production;
+pub use production::NativeCronHandlers;
+pub(crate) use production::{bind_production, install_output_files};
 
 #[cfg(test)]
 #[allow(dead_code)]
