@@ -483,6 +483,67 @@ fn assert_diagnostics(capture: &Diagnostics, provider: &str, expected: &[(Level,
     }
 }
 
+#[test]
+fn claude_bookkeeping_records_leave_no_trace() {
+    for kind in ["api-request", "call-started"] {
+        let input = json_lines(&[
+            json!({"type": kind, "note": "made-up content"}),
+            json!({"type": "user", "message": {"role": "user", "content": "made-up prompt"}}),
+        ]);
+        let capture = Diagnostics::default();
+        let records = tracing::subscriber::with_default(capture.clone(), || {
+            parser(CliFormat::Claude, None).parse_lines(&input, 0)
+        });
+        let contents: Vec<_> = records
+            .iter()
+            .map(|record| match record {
+                TranscriptRecord::Message(message) => message.content.as_str(),
+                TranscriptRecord::ToolEvent(_) => None,
+            })
+            .collect();
+        assert_eq!(contents, [Some("made-up prompt")], "{kind}");
+        assert_eq!(*capture.0.lock().unwrap(), [], "{kind}");
+    }
+}
+
+/// An unknown record can hold anything a user typed, so the log gets its type name and size only.
+#[test]
+fn unknown_records_are_logged_without_their_contents() {
+    for (provider, record, expected) in [
+        (
+            "claude",
+            json!({"type": "synthetic-record", "note": "made-up content"}),
+            "synthetic-record (55 bytes)",
+        ),
+        (
+            "claude",
+            json!({"type": {"note": "made-up content"}}),
+            "<missing> (37 bytes)",
+        ),
+        (
+            "agy",
+            json!({"source": "SYNTHETIC", "type": "RECORD", "note": "made-up content"}),
+            "SYNTHETIC/RECORD (68 bytes)",
+        ),
+    ] {
+        let capture = Diagnostics::default();
+        let records = tracing::subscriber::with_default(capture.clone(), || {
+            parser(format_for(provider), None).parse_lines(&json_lines(&[record]), 0)
+        });
+        assert_eq!(records.len(), 1, "{expected}");
+        let diagnostics = capture.0.lock().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{expected}: {diagnostics:?}");
+        let (_, message) = diagnostics[0]
+            .message
+            .split_once("] ")
+            .expect("diagnostic timestamp");
+        assert_eq!(
+            message,
+            format!("line:0 session:{SESSION} — Unknown block type: {expected}")
+        );
+    }
+}
+
 fn codex_item(payload: Value) -> Value {
     // tests/sessions/test_codex_nested_exec_outcomes.py:22-29
     json!({"timestamp": "2026-07-18T21:00:00Z", "type": "response_item", "payload": payload})
