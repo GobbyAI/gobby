@@ -38,6 +38,10 @@ pub const SEED_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000e2e";
 pub const SEED_MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
 /// The variable the launcher sets to serve `/mcp` through the native gateway mount.
 const MOUNT_VARIABLE: &str = "GOBBY_FIXTURE_NATIVE_MOUNT";
+
+/// An HTTP answer: its status, headers and body.
+pub type HttpAnswer = (u16, Vec<(String, String)>, String);
+
 /// The variable the launcher sets to the `server:tool` keys to compile Native, comma-separated.
 /// Only this test binary reads it; the serve entry takes the keys as an argument.
 const NATIVE_TOOLS_VARIABLE: &str = "GOBBY_FIXTURE_NATIVE_TOOLS";
@@ -411,7 +415,7 @@ impl GatewayHarness {
         headers: &[(&'static str, String)],
         body: Option<&Value>,
         wait: Duration,
-    ) -> Option<(u16, Vec<(String, String)>, String)> {
+    ) -> Option<HttpAnswer> {
         self.exchange(method, "/mcp", headers, body, wait)
     }
 
@@ -425,7 +429,7 @@ impl GatewayHarness {
         headers: &[(&'static str, String)],
         body: Option<&Value>,
         wait: Duration,
-    ) -> Option<(u16, Vec<(String, String)>, String)> {
+    ) -> Option<HttpAnswer> {
         let deadline = Instant::now() + wait;
         let front_door = self.daemon.front_door();
         let authority = front_door
