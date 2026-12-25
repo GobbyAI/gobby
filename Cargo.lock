@@ -3824,6 +3824,7 @@ dependencies = [
  "axum",
  "gobby-core",
  "gobby-test-support",
+ "percent-encoding",
  "serde_json",
  "tempfile",
  "tokio",

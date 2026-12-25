@@ -20,6 +20,10 @@ use gobby_core::admission::{
     ADMISSION_UNAVAILABLE, Admission, AgentClaims, BrowserScope, Caller, ObjectScope,
 };
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
+    config_channel,
+};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, Credential, Gate, PathMatch, RouteClaim, RouteFamily};
 use gobby_daemon::front_door::admission::browser::{
@@ -33,6 +37,7 @@ use gobby_daemon::front_door::registry::FAMILIES;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::startup::StartForm;
+use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_source::SourceControlFamily;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, Receiver, Sender};
@@ -124,14 +129,22 @@ fn browser_state(addr: SocketAddr) -> Result<(FrontDoorState, String)> {
 
 /// A front door whose class B cookie confines its caller to `project`.
 fn browser_state_for(addr: SocketAddr, project: &str) -> Result<(FrontDoorState, String)> {
+    browser_state_for_user(addr, project, IDENTITY)
+}
+
+fn browser_state_for_user(
+    addr: SocketAddr,
+    project: &str,
+    user: &'static str,
+) -> Result<(FrontDoorState, String)> {
     let registry = Arc::new(BrowserTestingRegistry::with_clock(Arc::new(|| NOW as f64)));
     let cookie = format!(
         "gobby_session={}",
-        registry.mint(IDENTITY, &agent_claims_for(project))
+        registry.mint(user, &agent_claims_for(project))
     );
     let auth = AuthState::new(
         "source-fixture-auth".into(),
-        Some(Arc::new(FixtureKey(IDENTITY))),
+        Some(Arc::new(FixtureKey(user))),
         Default::default(),
     )?;
     let state = FrontDoorState::new(addr, BackendState::Down, Arc::new(auth)).with_browser_testing(
@@ -616,6 +629,29 @@ fn resolving_family(pool: Arc<Pool>) -> &'static dyn RouteFamily<FrontDoorState>
     )))
 }
 
+async fn started_family(pool: Arc<Pool>) -> Result<&'static dyn RouteFamily<FrontDoorState>> {
+    let home = tempfile::tempdir()?;
+    std::fs::write(home.path().join("machine_id"), LOCAL_MACHINE)?;
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let ctx = FamilyContext::new(ContextParts {
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(pool),
+        config,
+        home: home.path().to_path_buf(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions: ContextExtensions::new(),
+    });
+    let family: &'static dyn RouteFamily<FrontDoorState> =
+        Box::leak(Box::new(SourceControlFamily::default()));
+    family.start(&ctx).await?;
+    Ok(family)
+}
+
 fn source_state(addr: SocketAddr, user: &'static str) -> Result<FrontDoorState> {
     let auth = AuthState::new(
         "source-fixture-auth".into(),
@@ -678,7 +714,10 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
             )
             .await?;
         let (addr, mut rx) = stub_backend().await?;
-        let door = native_door(resolving_family(pool), source_state(addr, OWNER)?);
+        let family = started_family(pool).await?;
+        let state = source_state(addr, OWNER)?;
+        assert!(family.claim_enabled(&state));
+        let door = native_door(family, state);
         for path in GET_ROUTES {
             let request = source_request(Method::GET, &format!("{path}?project_id={PROJECT}"), "")?;
             let response = door.handle(request, PEER, false).await;
@@ -693,6 +732,42 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
                 _ => unreachable!(),
             }
         }
+        let encoded = format!("{BRANCHES}/topic%2Ffixture/commits?project_id={PROJECT}&limit=1");
+        let response = door
+            .handle(source_request(Method::GET, &encoded, "")?, PEER, false)
+            .await;
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(body["commits"].as_array().map(Vec::len), Some(1));
+        for target in [
+            format!("{BRANCHES}/%2Dhelp/commits?project_id={PROJECT}"),
+            format!("{DIFF}?project_id={PROJECT}&base=.."),
+        ] {
+            let response = door
+                .handle(source_request(Method::GET, &target, "")?, PEER, false)
+                .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let (state, cookie) = browser_state_for_user(addr, PROJECT, OWNER)?;
+        let browser = native_door(family, state);
+        for path in GET_ROUTES {
+            let request = browser_request(Method::GET, path, &cookie, "")?;
+            let response = browser.handle(request, PEER, false).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+        let target = format!("{STATUS}?project_id={PROJECT}&project_id={OTHER}");
+        let request = browser_request(Method::GET, &target, &cookie, "")?;
+        assert_eq!(
+            browser.handle(request, PEER, false).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let request = browser_request(Method::POST, CHECKOUT, &cookie, REQUEST_BODY)?;
+        assert_refusal(
+            browser.handle(request, PEER, false).await,
+            StatusCode::FORBIDDEN,
+            "browser_authority_refused",
+        )
+        .await?;
         let request = source_request(
             Method::POST,
             &format!("{CHECKOUT}?project_id={PROJECT}"),
@@ -700,6 +775,9 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
         )?;
         let response = door.handle(request, PEER, false).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body["error_code"], "git_execution_unavailable");
         assert!(
             rx.try_recv().is_err(),
             "checkout must not fall through to a worker"
@@ -731,7 +809,7 @@ fn native_status_binds_node_commands_to_the_admitted_checkout() -> Result<()> {
         let (addr, mut rx) = stub_backend().await?;
         let mut state = source_state(addr, OWNER)?;
         state.native = NativeRoutes::Hub(Arc::clone(&nodes));
-        let family = resolving_family(pool);
+        let family = started_family(Arc::clone(&pool)).await?;
         let door = native_door(family, state.clone());
         let remote = format!("{STATUS}?machine_id={REMOTE_MACHINE}");
         let target = format!("{remote}&project_id={PROJECT}");
@@ -783,6 +861,31 @@ fn native_status_binds_node_commands_to_the_admitted_checkout() -> Result<()> {
         assert_eq!(body["current_branch"], "node-main");
         assert_eq!(body["worktree_count"], 0);
         assert_eq!(body["clone_count"], 0);
+        pool.get().await?.batch_execute(&format!(
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path)
+             VALUES ('{ZETA}', '{PROJECT}', '{REMOTE_MACHINE}', 'remote', '/remote/worktree'),
+                    ('{YEW}', '{PROJECT}', '{LOCAL_MACHINE}', 'local', '/local/worktree');
+             INSERT INTO clones (id, project_id, machine_id, clone_path, status)
+             VALUES ('{DELETED}', '{PROJECT}', '{REMOTE_MACHINE}', '/remote/clone', 'active'),
+                    ('{REMOTE_ONLY}', '{PROJECT}', '{REMOTE_MACHINE}', '/remote/removed', 'cleanup'),
+                    ('{OTHER}', '{OTHER}', '{REMOTE_MACHINE}', '/other/clone', 'active');"
+        )).await?;
+        let response = door
+            .handle(source_request(Method::GET, &target, "")?, PEER, false)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cached: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(cached["current_branch"], "node-main");
+        assert_eq!(cached["worktree_count"], 1);
+        assert_eq!(cached["clone_count"], 1);
+        let response = denied
+            .handle(source_request(Method::GET, &target, "")?, PEER, false)
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let refusal: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(refusal["error_code"], "machine_not_owned");
         nodes.registry.remove(machine, connection);
         let response = door
             .handle(source_request(Method::GET, &target, "")?, PEER, false)

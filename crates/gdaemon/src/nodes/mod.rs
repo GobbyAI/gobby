@@ -19,6 +19,7 @@ pub mod report_inbox;
 pub mod reported_panes;
 #[cfg(any(unix, windows))]
 pub mod skills;
+mod source_control;
 pub mod terminate_run;
 pub mod terminate_verdict;
 
