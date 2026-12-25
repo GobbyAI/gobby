@@ -4,15 +4,19 @@
 //! `src/gobby/terminals/native_runtime.py`.
 
 #[cfg(unix)]
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[cfg(unix)]
 use serde_json::Value;
+#[cfg(unix)]
+use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 #[cfg(unix)]
 use tokio::sync::Mutex;
 
+#[cfg(unix)]
+use crate::composer_ledger::{BlockReason, ComposerLedger};
 #[cfg(unix)]
 use crate::control::{
     ControlClient, ControlError, WriteBatchOp, WriteBatchTarget, WriteKind, WriteRequest,
@@ -31,6 +35,9 @@ use crate::write::{
 /// pause between submitted text and its Enter.
 #[cfg(unix)]
 const ENTER_DELAY: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+const COMPOSER_RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Ledger refusals after which `ControlClient` must be discarded.
 #[cfg(unix)]
@@ -122,6 +129,19 @@ impl NativeWrite {
 
 impl Runtime for NativeWrite {
     #[cfg(unix)]
+    fn write_with_composer<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        composer: Option<Arc<Mutex<ComposerLedger>>>,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        let Some(composer) = composer else {
+            return self.write(terminal, step);
+        };
+        Box::pin(async move { self.write_receipted(terminal, step, &composer).await })
+    }
+
+    #[cfg(unix)]
     fn write<'a>(
         &'a self,
         terminal: &'a Terminal,
@@ -171,6 +191,111 @@ impl Runtime for NativeWrite {
         Some(self)
     }
 }
+
+#[cfg(unix)]
+impl NativeWrite {
+    async fn write_receipted(
+        &self,
+        terminal: &Terminal,
+        step: &Step,
+        composer: &Mutex<ComposerLedger>,
+    ) -> Result<Delivery, WriteFailure> {
+        let slot = host_terminal_id(terminal).ok_or_else(|| {
+            refused(
+                Stage::None,
+                "host_terminal_id_missing",
+                "row has no host terminal id",
+            )
+        })?;
+        if step.submit {
+            return Err(refused(
+                Stage::None,
+                "composer_unconfirmed",
+                "expected one write",
+            ));
+        }
+        let request = WriteRequest {
+            host_terminal_id: slot.into(),
+            kind: write_kind(step.kind),
+            data: step_bytes(step.kind, &step.payload)?,
+            submit: (step.kind == Kind::Text).then_some(false),
+        };
+        // One operation per authenticated connection keeps its event unambiguous even on
+        // cancellation. Ordinary and batch writes use separate connections and are never owned.
+        let (mut client, info) = open_control(&self.options)
+            .await
+            .map_err(|error| refused(Stage::None, "host_unavailable", error))?;
+        if terminal.host_epoch.as_deref() != Some(&info.epoch) {
+            return Err(refused(
+                Stage::None,
+                "host_epoch_changed",
+                "host epoch changed",
+            ));
+        }
+        Self::exchange_receipted(
+            &mut client,
+            &info.epoch,
+            terminal.id.to_string(),
+            step,
+            request,
+            composer,
+        )
+        .await
+    }
+
+    async fn exchange_receipted<S: AsyncRead + AsyncWrite + Unpin>(
+        client: &mut ControlClient<S>,
+        epoch: &str,
+        key: String,
+        step: &Step,
+        request: WriteRequest,
+        composer: &Mutex<ComposerLedger>,
+    ) -> Result<Delivery, WriteFailure> {
+        let writer = client
+            .connection_id()
+            .ok_or_else(|| {
+                refused(
+                    Stage::None,
+                    "composer_unconfirmed",
+                    "host supplied no writer identity",
+                )
+            })?
+            .to_owned();
+        let (receipt, applied) = composer
+            .lock()
+            .await
+            .expect_verified_write(epoch, &key, &writer)
+            .ok_or_else(|| {
+                refused(
+                    Stage::None,
+                    "composer_unconfirmed",
+                    "composer stream unavailable",
+                )
+            })?;
+
+        let outcome = tokio::time::timeout(COMPOSER_RECEIPT_TIMEOUT, async {
+            let reply = client.write(&request).await?;
+            if reply["written"].as_bool() != Some(true) || receipt.send(step.clone()).is_err() {
+                return Ok(false);
+            }
+            Ok::<_, ControlError>(matches!(applied.await, Ok(true)))
+        })
+        .await;
+        if matches!(outcome, Ok(Ok(true))) {
+            return Ok(Delivery::Delivered);
+        }
+        let mut ledger = composer.lock().await;
+        ledger.forget_verified_write(&writer);
+        ledger.block(&key, BlockReason::Gap);
+        Ok(Delivery::Uncertain {
+            detail: "composer write receipt was not reconciled".into(),
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "native_write/composer_tests.rs"]
+mod composer_tests;
 
 impl BatchRuntime for NativeWrite {
     #[cfg(unix)]

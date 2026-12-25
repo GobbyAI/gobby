@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use serde_json::{Map, Value as Json};
 use uuid::Uuid;
 
-use super::projection::{CheckoutSources, projected_definition_pins as project_pins};
+use super::projection::{
+    CheckoutSources, is_shell_only, projected_definition_pins as project_pins,
+};
 use crate::condition::helpers::bind_with;
 use crate::condition::value::{Dict, Value, truthy};
 use crate::condition::{Args, HelperError};
@@ -32,9 +34,6 @@ pub(crate) fn projected_definition_pins<B: NodeCheckoutBackend>(
     let Some(project) = project else {
         return Ok(Value::List(Vec::new()));
     };
-    let root = checkout_root(reads, project)?;
-    let mut files = CheckoutSources(root.clone());
-    let root = root.to_str().ok_or(HelperError::UnavailableReader)?;
 
     let tool_input = if matches!(tool_input, Value::None) {
         let input = context_tool_input?
@@ -62,6 +61,13 @@ pub(crate) fn projected_definition_pins<B: NodeCheckoutBackend>(
                 .filter_map(|key| context_event_data.get(key).map(|value| (key, value))),
         )?
     };
+    // A shell call projects nothing, wherever it runs, so it needs no checkout.
+    if is_shell_only(&tool_input, &event_data) {
+        return Ok(Value::List(Vec::new()));
+    }
+    let root = checkout_root(reads, project)?;
+    let mut files = CheckoutSources(root.clone());
+    let root = root.to_str().ok_or(HelperError::UnavailableReader)?;
     let pins = project_pins(
         &mut files,
         Some(root),

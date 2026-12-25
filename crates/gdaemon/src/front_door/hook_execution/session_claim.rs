@@ -336,6 +336,12 @@ pub(super) fn settles(live: bool, evaluated: bool, response: &Map<String, Value>
 }
 
 impl ProvenClaim {
+    pub(super) fn matches_row(&self, row: &gobby_sessions::model::SessionRow) -> bool {
+        Uuid::parse_str(&self.machine) == Ok(row.machine_id)
+            && self.source == row.source
+            && self.external_id == row.external_id
+    }
+
     /// The CLI proven to own the hook's session. A shared worker's claim proves no CLI.
     pub(super) fn owner(&self) -> Option<ProvenCli> {
         match &self.owner {

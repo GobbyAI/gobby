@@ -38,6 +38,14 @@ pub(crate) fn with_hook_database_on<T>(
     runtime: &mut tokio::runtime::Builder,
     test: impl AsyncFnOnce(Arc<Pool>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    with_hook_database_on_prepared(runtime, |_| Ok(()), test)
+}
+
+pub(crate) fn with_hook_database_on_prepared<T>(
+    runtime: &mut tokio::runtime::Builder,
+    prepare: impl FnOnce(&str) -> anyhow::Result<()>,
+    test: impl AsyncFnOnce(Arc<Pool>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
     anyhow::ensure!(
@@ -55,6 +63,7 @@ pub(crate) fn with_hook_database_on<T>(
             Ok(())
         },
     )?;
+    prepare(database.url())?;
     runtime.enable_all().build()?.block_on(async {
         let pool = Pool::build(
             database.url(),

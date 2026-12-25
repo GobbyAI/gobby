@@ -10,16 +10,22 @@
 //! hook replay writes.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gobby_test_support::full_daemon::FullDaemon;
+use gobby_core::bootstrap::{RouteBackend, read_hub_database_bootstrap_file};
+use gobby_core::hook_ledger::Ledger;
+use gobby_daemon::front_door::registry::{FAMILIES, activation_plan};
+use gobby_ingress::family::HOOKS_FAMILY;
+use gobby_test_support::full_daemon::{FullDaemon, SeedContext};
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
-use super::wakes::{envelope_id, now_ms, pre_tool_use};
+use super::wakes::{enqueue, envelope_id, notification, now_ms, pre_tool_use};
 use super::{
     BOOTED, Case, GDAEMON, REPO_ROOT, WAIT, admission_state, boots, checkout_python, gated, held,
-    home_of, json_lines, release, run_wake_seed, rust_serve, seed, test_hub, wait_open, wait_until,
+    home_of, json_lines, read_json, release, run_wake_seed, rust_serve, seed, test_hub, wait_open,
+    wait_until,
 };
 
 /// The Rust leg's backend script: the lifecycle bootstrap plus an in-worker browser-session mint.
@@ -30,6 +36,7 @@ const MINT_FAILED: &str = "service-auth-mint-failed";
 const DISPATCHES: &str = "service-dispatches.jsonl";
 /// The recovery slot the pending generation is held at: the barrier drain.
 const DRAIN: &str = "hook_inbox_drain";
+const CLASSIFICATION: &str = "hook_barrier_classification";
 const HOOK_PATH: &str = "/api/hooks/execute";
 const CLAIM_PATH: &str = "/api/tasks/synthetic-task/claim";
 const MARKER: &str = "X-Gobby-Hook-Replay";
@@ -40,7 +47,7 @@ const BREAK_GLASS_HEADER: &str = "X-Gobby-Break-Glass";
 const SETTLE: Duration = Duration::from_secs(2);
 
 /// The credentials one leg's cases present, seeded after that leg's daemon started.
-struct Credentials {
+pub(super) struct Credentials {
     operator_key: String,
     user_id: String,
     bearer: String,
@@ -48,15 +55,15 @@ struct Credentials {
     inactive_bearer: String,
     inactive_run_id: String,
     /// The registered session's provider id, which every hook body names.
-    external_id: String,
-    session_id: String,
+    pub(super) external_id: String,
+    pub(super) session_id: String,
     project_id: String,
     session_cookie: String,
     break_glass: String,
     browser_cookie: String,
 }
 
-type Headers = Vec<(&'static str, String)>;
+pub(super) type Headers = Vec<(&'static str, String)>;
 
 /// One credential case: its path, its headers, whether it is sent while pending, and the answer
 /// every leg must give it.
@@ -94,7 +101,7 @@ fn agent_headers(credentials: &Credentials, bearer: &str, run_id: &str) -> Heade
     ]
 }
 
-fn live_agent(credentials: &Credentials) -> Headers {
+pub(super) fn live_agent(credentials: &Credentials) -> Headers {
     agent_headers(credentials, &credentials.bearer, &credentials.run_id)
 }
 
@@ -255,13 +262,13 @@ fn send_raw(
 }
 
 /// One send of `case`: a fresh envelope id and a PreToolUse body, marked or not. Returns the
-/// envelope id with the status and code.
+/// envelope id with the status and body.
 fn send(
     daemon: &FullDaemon,
     case: &AuthCase,
     credentials: &Credentials,
     marked: bool,
-) -> (String, u16, Option<String>) {
+) -> (String, u16, Value) {
     let id = envelope_id(now_ms());
     let mut headers = (case.headers)(credentials);
     headers.push((ENVELOPE_HEADER, id.clone()));
@@ -271,8 +278,7 @@ fn send(
     let envelope = pre_tool_use(daemon, &credentials.external_id);
     let (status, body) = send_raw(daemon, case.path, &headers, &envelope)
         .unwrap_or_else(|| panic!("the {} case's POST completed", case.name));
-    let code = body["code"].as_str().map(str::to_owned);
-    (id, status, code)
+    (id, status, body)
 }
 
 /// The hook route's executions of envelope `id`.
@@ -289,6 +295,7 @@ fn answers(
     cases: &[&AuthCase],
     credentials: &Credentials,
     marked: bool,
+    native: bool,
 ) -> Vec<Answer> {
     let sent: Vec<_> = cases
         .iter()
@@ -296,11 +303,28 @@ fn answers(
         .collect();
     std::thread::sleep(SETTLE);
     let home = home_of(daemon);
+    let ledger = Ledger::new(home.join("hooks/inbox"));
+    let runtime = tokio::runtime::Runtime::new().expect("read the terminal ledger");
     sent.into_iter()
-        .map(|(id, status, code)| Answer {
-            status,
-            code,
-            dispatches: dispatches_of(&home, &id),
+        .map(|(id, status, body)| {
+            let python = dispatches_of(&home, &id);
+            let dispatches = if native {
+                assert_eq!(python, 0, "the Native hook never dispatched in Python");
+                let settled = runtime
+                    .block_on(ledger.terminal_response(&id, None))
+                    .expect("read the terminal hook response");
+                if let Some(response) = &settled {
+                    assert_eq!(*response, body, "the terminal answer matches the POST");
+                }
+                usize::from(settled.is_some())
+            } else {
+                python
+            };
+            Answer {
+                status,
+                code: body["code"].as_str().map(str::to_owned),
+                dispatches,
+            }
         })
         .collect()
 }
@@ -313,9 +337,17 @@ fn text(value: &Value, field: &str) -> String {
 }
 
 /// Seeds the credentials against the running daemon's home; the browser cookie is minted later.
-fn credentials(daemon: &FullDaemon) -> Credentials {
-    let seeded = run_wake_seed(&checkout_python(), &home_of(daemon), &["credentials"])
-        .expect("the credentials seed runs");
+pub(super) fn credentials(daemon: &FullDaemon) -> Credentials {
+    credentials_for(daemon, "claude", "0")
+}
+
+pub(super) fn credentials_for(daemon: &FullDaemon, provider: &str, depth: &str) -> Credentials {
+    let seeded = run_wake_seed(
+        &checkout_python(),
+        &home_of(daemon),
+        &["credentials", provider, depth],
+    )
+    .expect("the credentials seed runs");
     Credentials {
         operator_key: daemon.operator_key().to_owned(),
         user_id: text(&seeded, "user_id"),
@@ -330,6 +362,15 @@ fn credentials(daemon: &FullDaemon) -> Credentials {
         break_glass: text(&seeded, "break_glass"),
         browser_cookie: String::new(),
     }
+}
+
+pub(super) fn native_hooks(home: &Path) -> bool {
+    let bootstrap = read_hub_database_bootstrap_file(&home.join("bootstrap.yaml"))
+        .expect("read the fixture's hook backend")
+        .expect("the fixture has a bootstrap file");
+    activation_plan(FAMILIES, &bootstrap.front_door.routes)
+        .iter()
+        .any(|entry| entry.family.name() == HOOKS_FAMILY && entry.backend == RouteBackend::Native)
 }
 
 fn run_status(daemon: &FullDaemon, run_id: &str) -> Value {
@@ -361,22 +402,257 @@ struct RustLeg {
     open: Vec<Answer>,
 }
 
+/// A dedicated fixture connection owns the row lock. Dropping it closes the transaction on
+/// any early return, including a panic before the observed wait can be released explicitly.
+pub(super) struct DrainLatch {
+    locker: postgres::Client,
+    witness: postgres::Client,
+    locker_pid: i32,
+    id: String,
+}
+
+impl DrainLatch {
+    pub(super) fn seed(context: &SeedContext<'_>) -> Result<Self, String> {
+        Self::arm(
+            context.python,
+            context.home,
+            context.database_url,
+            context.project_dir,
+        )
+    }
+
+    /// Arms the latch against a running daemon. The envelope's stamp is now, so only a
+    /// generation that binds after this call counts it as pre-bind residue.
+    pub(super) fn after_start(daemon: &FullDaemon) -> Self {
+        let home = home_of(daemon);
+        let database_url = std::fs::read_to_string(home.join(super::DATABASE_URL_FILE))
+            .expect("read the fixture's database URL");
+        Self::arm(
+            &checkout_python(),
+            &home,
+            database_url.trim(),
+            &daemon.home().join("project"),
+        )
+        .expect("arm the fixture drain latch")
+    }
+
+    fn arm(
+        python: &Path,
+        home: &Path,
+        database_url: &str,
+        project_dir: &Path,
+    ) -> Result<Self, String> {
+        let external = uuid::Uuid::new_v4().to_string();
+        let seeded = run_wake_seed(python, home, &["session", &external])?;
+        let session = text(&seeded, "session_id");
+        let connect = || {
+            gobby_core::postgres::connect_readwrite_without_grant(database_url)
+                .map_err(|_| "connect to the isolated fixture database".to_owned())
+        };
+        let mut locker = connect()?;
+        let witness = connect()?;
+        let locker_pid = locker
+            .query_one("SELECT pg_backend_pid()", &[])
+            .map_err(|_| "read the fixture lock owner's pid".to_owned())?
+            .get(0);
+        locker
+            .batch_execute("BEGIN")
+            .map_err(|_| "start the fixture lock transaction".to_owned())?;
+        locker
+            .query_one(
+                "SELECT 1 FROM sessions WHERE id::text = $1 FOR UPDATE",
+                &[&session],
+            )
+            .map_err(|_| "lock the fixture's session row".to_owned())?;
+        let id = envelope_id(now_ms());
+        let mut envelope = notification(home);
+        envelope["enqueued_at"] = json!(chrono::Utc::now().to_rfc3339());
+        envelope["input_data"]["session_id"] = json!(external);
+        envelope["input_data"]["cwd"] = json!(project_dir);
+        envelope["headers"]["X-Gobby-Session-Id"] = json!(session);
+        enqueue(home, &id, &envelope);
+        Ok(Self {
+            locker,
+            witness,
+            locker_pid,
+            id,
+        })
+    }
+
+    /// Whether a drain waited on the latched row while the latch's hook was still spooled.
+    pub(super) fn parked(&mut self, daemon: &FullDaemon) -> bool {
+        let waited = wait_until(WAIT, || {
+            self.witness
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity\n                     WHERE wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&self.locker_pid],
+                )
+                .expect("observe the isolated drain's row lock wait")
+                .get(0)
+        });
+        let spooled = home_of(daemon)
+            .join("hooks/inbox")
+            .join(format!("{}.json", self.id));
+        waited && spooled.exists()
+    }
+
+    /// Ends the lock transaction; the latched drain goes on.
+    pub(super) fn release(mut self) {
+        self.locker
+            .batch_execute("ROLLBACK")
+            .expect("release the fixture row");
+    }
+
+    fn wait_and_release(mut self, daemon: &FullDaemon) -> String {
+        let parked = self.parked(daemon);
+        let id = self.id.clone();
+        self.release();
+        let state = admission_state(daemon);
+        assert!(
+            parked,
+            "the Native barrier waited on the spooled hook's row"
+        );
+        assert_eq!(state.as_deref(), Some("pending"));
+        id
+    }
+}
+
+fn hook_headers_only(
+    daemon: &FullDaemon,
+    credentials: &Credentials,
+    id: &str,
+    body: &str,
+    marked: bool,
+) -> std::io::BufReader<std::net::TcpStream> {
+    use std::io::Write;
+
+    let endpoint = daemon.front_door();
+    let address = endpoint
+        .strip_prefix("http://")
+        .expect("loopback HTTP endpoint");
+    let mut stream = std::net::TcpStream::connect(address).expect("connect to fixture");
+    stream
+        .set_read_timeout(Some(WAIT))
+        .expect("bound fixture reads");
+    write!(
+        stream,
+        "POST {HOOK_PATH} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+         Expect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         {ENVELOPE_HEADER}: {id}\r\n",
+        body.len(),
+    )
+    .expect("send hook request headers");
+    for (name, value) in live_agent(credentials) {
+        write!(stream, "{name}: {value}\r\n").expect("send fixture credentials");
+    }
+    if marked {
+        write!(stream, "{MARKER}: 1\r\n").expect("send replay marker");
+    }
+    stream.write_all(b"\r\n").expect("finish hook headers");
+    std::io::BufReader::new(stream)
+}
+
+fn read_status(stream: &mut impl std::io::BufRead) -> u16 {
+    let mut line = String::new();
+    stream.read_line(&mut line).expect("fixture replied");
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .expect("HTTP status")
+        .parse()
+        .expect("status code");
+    loop {
+        line.clear();
+        assert_ne!(stream.read_line(&mut line).expect("HTTP headers"), 0);
+        if line == "\r\n" {
+            return status;
+        }
+    }
+}
+
+fn assert_open_mailbox_is_independent_of_replay_header(daemon: &FullDaemon) {
+    for marker in [None, Some("0"), Some("1")] {
+        let credentials = credentials(daemon);
+        let seed = super::wakes::seed_command(daemon, &["message", &credentials.session_id]);
+        let message = seed["message_id"].as_str().expect("fixture message id");
+        let envelope = pre_tool_use(daemon, &credentials.external_id);
+        let id = envelope_id(now_ms());
+        let mut headers = live_agent(&credentials);
+        headers.push((ENVELOPE_HEADER, id.clone()));
+        if let Some(value) = marker {
+            headers.push((MARKER, value.to_owned()));
+        }
+        let (status, response) =
+            send_raw(daemon, HOOK_PATH, &headers, &envelope).expect("the Open hook answered");
+        assert_eq!(status, 200);
+        assert!(
+            response["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .is_some_and(|text| text.contains(message)),
+            "Open carried mailbox text with replay header {marker:?}"
+        );
+        assert_eq!(
+            response["_gobby_delivery_receipt"]["original_envelope_id"],
+            id
+        );
+    }
+}
+
 fn rust_leg(cases: &[AuthCase]) -> RustLeg {
+    let latch = Arc::new(Mutex::new(None::<DrainLatch>));
+    let seeded_latch = Arc::clone(&latch);
     let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script(AUTH_BOOTSTRAP)
         .ready_on_file(BOOTED)
         .serve_binary(&rust_serve())
-        .seed(seed(Case {
-            directives: json!({"hold": {"step": DRAIN}}),
-            ..Case::default()
-        }))
+        .seed(move |context| {
+            let key = seed(Case {
+                directives: json!({"hold": {"step": DRAIN}}),
+                ..Case::default()
+            })(context)?;
+            let bootstrap = read_hub_database_bootstrap_file(&context.home.join("bootstrap.yaml"))
+                .map_err(|_| "read the fixture's hook backend".to_owned())?
+                .ok_or_else(|| "the fixture has no bootstrap file".to_owned())?;
+            let native = activation_plan(FAMILIES, &bootstrap.front_door.routes)
+                .iter()
+                .any(|entry| {
+                    entry.family.name() == HOOKS_FAMILY && entry.backend == RouteBackend::Native
+                });
+            if native {
+                std::fs::write(
+                    context.home.join(super::DIRECTIVES),
+                    json!({"hold": {"step": CLASSIFICATION}}).to_string(),
+                )
+                .map_err(|_| "arm the fixture classification hold".to_owned())?;
+                *seeded_latch.lock().expect("fixture latch") = Some(DrainLatch::seed(context)?);
+            }
+            Ok(key)
+        })
         .start()
         .expect("the Rust-mode daemon starts with the service auth bootstrap");
     let home = home_of(&daemon);
+    let latch = latch.lock().expect("fixture latch").take();
+    let native = latch.is_some();
+    let seed_id = latch.map(|latch| latch.wait_and_release(&daemon));
+    let step = if native { CLASSIFICATION } else { DRAIN };
     assert!(
-        wait_until(WAIT, || held(&home, 1, DRAIN).exists()),
-        "the generation reached its held barrier drain"
+        wait_until(WAIT, || held(&home, 1, step).exists()),
+        "the generation reached its held recovery step"
     );
+    if let Some(id) = seed_id {
+        let fields = read_json(&home.join("service-held-classification-input-1.json"));
+        assert_eq!(fields, json!({"timed_out": false, "replayed": 1}));
+        let ledger = Ledger::new(home.join("hooks/inbox"));
+        let settled = tokio::runtime::Runtime::new()
+            .expect("read the drain settlement")
+            .block_on(ledger.is_processed(&id))
+            .expect("read the seed's terminal record");
+        assert!(
+            settled,
+            "the Native drain settled the seed before classification"
+        );
+        assert_eq!(dispatches_of(&home, &id), 0);
+    }
     let mut credentials = credentials(&daemon);
     credentials.browser_cookie = mint_in_worker(&daemon, &credentials);
     let before = admission_state(&daemon);
@@ -390,10 +666,48 @@ fn rust_leg(cases: &[AuthCase]) -> RustLeg {
         &json!({}),
     );
     let pending_cases: Vec<&AuthCase> = cases.iter().filter(|case| case.pending).collect();
-    let pending = answers(&daemon, &pending_cases, &credentials, true);
+    let pending = answers(&daemon, &pending_cases, &credentials, true, native);
+    let slow = native.then(|| {
+        use std::io::Read;
+
+        let message = super::wakes::seed_command(&daemon, &["message", &credentials.session_id]);
+        let envelope = pre_tool_use(&daemon, &credentials.external_id).to_string();
+        let fresh = envelope_id(now_ms());
+        let mut refused = hook_headers_only(&daemon, &credentials, &fresh, &envelope, false);
+        assert_eq!(
+            read_status(&mut refused),
+            503,
+            "fresh Pending hook got no interim response"
+        );
+        let mut refusal = String::new();
+        refused
+            .read_to_string(&mut refusal)
+            .expect("read gate response");
+        assert!(!refusal.contains("_gobby_delivery_receipt"));
+        let ledger = Ledger::new(home.join("hooks/inbox"));
+        assert!(
+            !tokio::runtime::Runtime::new()
+                .expect("read fixture ledger")
+                .block_on(ledger.is_processed(&fresh))
+                .expect("read refused envelope state")
+        );
+        let mut delayed = hook_headers_only(
+            &daemon,
+            &credentials,
+            &envelope_id(now_ms()),
+            &envelope,
+            true,
+        );
+        assert_eq!(
+            read_status(&mut delayed),
+            100,
+            "the gate admitted the marked headers while Pending"
+        );
+        (delayed, envelope, message)
+    });
     let after = admission_state(&daemon);
     let boots_while_pending = boots(&home);
-    release(&home, 1, DRAIN);
+    release(&home, 1, step);
     assert_eq!(
         (before.as_deref(), after.as_deref(), boots_while_pending),
         (Some("pending"), Some("pending"), 1),
@@ -404,9 +718,47 @@ fn rust_leg(cases: &[AuthCase]) -> RustLeg {
         "an unmarked hook POST got the gate's 503 while pending: {unmarked_probe:?}"
     );
     assert!(wait_open(&daemon), "the generation opened");
+    if let Some((mut delayed, envelope, message)) = slow {
+        use std::io::{Read, Write};
+
+        delayed
+            .get_mut()
+            .write_all(envelope.as_bytes())
+            .expect("finish marked hook body after Open");
+        assert_eq!(read_status(&mut delayed), 200);
+        let mut response = String::new();
+        delayed
+            .read_to_string(&mut response)
+            .expect("read late hook result");
+        let id = message["message_id"].as_str().expect("fixture message id");
+        assert!(
+            !response.contains(id),
+            "Pending-admitted hook carried no mailbox text"
+        );
+        assert!(
+            !response.contains("_gobby_delivery_receipt"),
+            "Pending-admitted fixture hook prepared no receipt"
+        );
+        let (answer, receipt) = super::wakes::deliver_for_session(
+            &daemon,
+            &credentials.external_id,
+            Some(&credentials),
+        );
+        let (status, answer) = answer.expect("the Open hook answered");
+        assert_eq!(status, 200);
+        let context = answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .expect("Open rendered the pending message");
+        assert_eq!(context.matches(id).count(), 1);
+        assert!(
+            receipt.is_some(),
+            "the Pending admission left the message available to reserve"
+        );
+        assert_open_mailbox_is_independent_of_replay_header(&daemon);
+    }
     let run = run_status(&daemon, &credentials.run_id);
     let all: Vec<&AuthCase> = cases.iter().collect();
-    let open = answers(&daemon, &all, &credentials, false);
+    let open = answers(&daemon, &all, &credentials, false, native);
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
     println!("service auth: the seeded agent run's status once open: {run}");

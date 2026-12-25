@@ -215,6 +215,7 @@ impl DriverHandle {
         let _ = self.commands.send(Command::Attach(attachment, None));
     }
 
+    #[cfg(unix)]
     pub(crate) fn attach_after_open(
         &self,
         attachment: Attachment,

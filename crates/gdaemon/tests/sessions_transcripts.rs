@@ -1447,7 +1447,6 @@ async fn record_path(pool: &Pool, path: &Path) -> Result<()> {
 }
 
 /// Archive `text` as the fixture session's transcript.
-#[cfg(unix)]
 fn archive_text(home: &Path, text: &str) -> Result<()> {
     let archives = home.join("session_transcripts");
     fs::create_dir_all(&archives)?;

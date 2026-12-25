@@ -252,7 +252,7 @@ async fn schema_serves_the_public_contract_projection() -> Result<()> {
     assert_eq!(body.as_object().map(serde_json::Map::len), Some(4));
     assert_eq!(
         body["properties"].as_object().map(serde_json::Map::len),
-        Some(540)
+        Some(552)
     );
     Ok(())
 }

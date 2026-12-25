@@ -29,12 +29,12 @@ use tokio::sync::Notify;
 use crate::{
     front_door::hook_execution::replay::InboxReplay,
     hook_flip_lifecycle::AdmittedDispatch,
-    hook_handlers::test_support::{with_hook_database, with_hook_database_on},
-    hook_inbox_drain::{
-        BARRIER_BUDGET, CheckedSession, DispatchOutcome, ReplayBinding, ReplayDispatch,
-    },
+    hook_handlers::test_support::with_hook_database,
+    hook_inbox_drain::{CheckedSession, DispatchOutcome, ReplayBinding, ReplayDispatch},
     hook_receipt_ack::HubReceiptAck,
 };
+#[cfg(unix)]
+use crate::{hook_handlers::test_support::with_hook_database_on, hook_inbox_drain::BARRIER_BUDGET};
 
 const HUB: Uuid = Uuid::from_u128(1);
 // The baseline seeds projects 0, 1, 2 and 0x060887 into every migrated database.
@@ -206,7 +206,6 @@ fn foreground_command(
 #[cfg(unix)]
 #[test]
 fn native_worktree_replay_rechecks_scope_after_git_and_retries_the_same_checkout() -> Result<()> {
-    use crate::front_door::hook_execution::lanes::fixture_handles;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::process::Command;
@@ -215,39 +214,7 @@ fn native_worktree_replay_rechecks_scope_after_git_and_retries_the_same_checkout
     with_hook_database_on(
         tokio::runtime::Builder::new_multi_thread().worker_threads(2),
         async |pool| {
-            let fixture = Fixture::new(pool).await?;
-            let home = fixture.home.path().canonicalize()?;
-            let repository = home.join("repo");
-            fs::create_dir_all(repository.join(".gobby"))?;
-            fs::write(
-                repository.join(".gobby/project.json"),
-                json!({"id": PROJECT, "name": "original"}).to_string(),
-            )?;
-            let git = |args: &[&str]| -> Result<()> {
-                let output = Command::new("git")
-                    .current_dir(&repository)
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .args(args)
-                    .output()?;
-                anyhow::ensure!(
-                    output.status.success(),
-                    "git {args:?}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                Ok(())
-            };
-            git(&["init", "--quiet", "-b", "main"])?;
-            git(&[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.test",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "base",
-            ])?;
+            let (fixture, repository, door) = native_worktree_fixture(pool).await?;
             let hooks = repository.join(".git/hooks");
             let ready_path = repository.join(".git/replay-git-started");
             assert!(Command::new("mkfifo").arg(&ready_path).status()?.success());
@@ -258,11 +225,6 @@ fn native_worktree_replay_rechecks_scope_after_git_and_retries_the_same_checkout
                     .custom_flags(libc::O_NONBLOCK)
                     .open(ready_path)?,
             )?;
-            git(&[
-                "config",
-                "core.hooksPath",
-                hooks.to_str().context("fixture hooks path")?,
-            ])?;
             let post_checkout = hooks.join("post-checkout");
             fs::write(
                 &post_checkout,
@@ -277,100 +239,49 @@ exit 1
 "#,
             )?;
             fs::set_permissions(post_checkout, fs::Permissions::from_mode(0o700))?;
-            let root = repository.to_str().context("fixture repository path")?;
-            fixture.pool.transaction::<_, TransactionError, _>(None, async |tx| {
-            tx.execute("INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)", &[&HUB, &PROJECT, &root]).await?;
-            tx.execute("INSERT INTO config_store (key, value) VALUES ('code_index.enabled', 'false')", &[]).await?;
-            Ok(())
-        }).await?;
-
-            let ctx = FamilyContext::unconfigured();
-            let publisher = ctx.publisher();
-            let mut extensions = Extensions::default();
-            let door = hook_extensions_for_backend(
-                HookExtensionInputs {
-                    pool: Arc::clone(&fixture.pool),
-                    ..test_inputs(&home)
-                },
-                &mut extensions,
-                None,
-                RouteBackend::Native,
-            )
-            .await;
-            extensions.insert(LaneHandles {
-                comms_mirror_read: None,
-                home: home.clone(),
-                user_home: home.clone(),
-                hub: HUB,
-                ..fixture_handles(Arc::clone(&fixture.pool), Arc::clone(&publisher))
-            });
-            let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
-            let ctx = FamilyContext::new(ContextParts {
-                publisher,
-                backend: None,
-                lease: None,
-                budget: None,
-                serve_pool: Some(Arc::clone(&fixture.pool)),
-                config,
-                home: home.clone(),
-                degraded: Default::default(),
-                config_publisher,
-                startup: None,
-                extensions,
-            });
-            door.bind(&ctx);
             let drain = door.inbox_drain().context("Native inbox drain")?;
-            let mut body = envelope();
-            body["hook_type"] = json!("WorktreeCreate");
-            body["input_data"]["hook_event_name"] = json!("WorktreeCreate");
-            body["input_data"]["cwd"] = json!(repository);
-            body["input_data"]["name"] = json!("replay-branch");
-            let spool = fixture.spool(&body)?;
+            let spool = fixture.spool(&worktree_create(&repository))?;
             let ledger = Ledger::new(fixture.inbox.clone());
-            let pool = Arc::clone(&fixture.pool);
-            let update = tokio::spawn(async move {
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    ready
-                        .async_io(Interest::READABLE, |mut pipe| pipe.read_exact(&mut [0]))
-                        .await?;
-                    assert!(ledger.is_active(ENVELOPE, None).await?);
-                    move_session(&pool, OTHER_PROJECT).await?;
-                    fs::write(repository.join(".git/replay-update-done"), "")?;
-                    Ok::<(), anyhow::Error>(())
-                })
-                .await
-                .context("the live session update completed while Git was running")?
-            });
-            let first = drain
-                .drain_once(HORIZON)
-                .await
-                .expect("first Native drain pass");
+            // Git runs on a blocking worker, so this task polls the byte while the drain
+            // waits. The 3 s window starts only once the hook has written its byte, and
+            // `ready` stays open until the drain returns.
+            let first = drain.drain_once(HORIZON);
+            tokio::pin!(first);
+            let byte = ready.async_io(Interest::READABLE, |mut pipe| pipe.read_exact(&mut [0]));
+            tokio::pin!(byte);
+            let first = tokio::select! {
+                biased;
+                read = &mut byte => {
+                    read.context("read the post-checkout start signal")?;
+                    let update = tokio::time::timeout(Duration::from_secs(3), async {
+                        assert!(ledger.is_active(ENVELOPE, None).await?);
+                        move_session(&fixture.pool, OTHER_PROJECT).await?;
+                        fs::write(repository.join(".git/replay-update-done"), "")?;
+                        Ok::<(), anyhow::Error>(())
+                    });
+                    let (first, update) = tokio::join!(&mut first, update);
+                    update.context("the live session update completed while Git was running")??;
+                    first
+                }
+                early = &mut first => anyhow::bail!(
+                    "drain finished before the test observed the hook byte: {:?}",
+                    early.map(|fields| fields.replayed)
+                ),
+            };
+            let first = first.map_err(|err| anyhow::anyhow!("first Native drain pass: {err:?}"))?;
             assert_eq!(first.replayed, 0);
-            update.await??;
             let ledger = Ledger::new(fixture.inbox.clone());
             assert!(spool.exists());
             assert!(!ledger.is_active(ENVELOPE, None).await?);
             assert!(!ledger.is_processed(ENVELOPE).await?);
-            let checkout = home.join("worktrees/repo/replay-branch");
+            let checkout = fixture.home.path().join("worktrees/repo/replay-branch");
             let instance = fs::metadata(&checkout)?.ino();
-            let registered = || {
-                fixture
-                    .pool
-                    .transaction::<_, TransactionError, _>(None, async |tx| {
-                        Ok(tx
-                            .query("SELECT project_id FROM worktrees", &[])
-                            .await?
-                            .iter()
-                            .map(|row| row.get::<_, Uuid>(0))
-                            .collect::<Vec<_>>())
-                    })
-            };
-            assert!(registered().await?.is_empty());
+            assert!(registered_projects(&fixture.pool).await?.is_empty());
 
             move_session(&fixture.pool, PROJECT).await?;
             let retry = drain.drain_once(HORIZON).await.expect("Native drain retry");
             assert_eq!(retry.replayed, 1);
-            assert_eq!(registered().await?, vec![PROJECT]);
+            assert_eq!(registered_projects(&fixture.pool).await?, vec![PROJECT]);
             assert_eq!(fs::metadata(&checkout)?.ino(), instance);
             assert!(!spool.exists());
             assert!(ledger.is_processed(ENVELOPE).await?);
@@ -378,6 +289,256 @@ exit 1
             Ok(())
         },
     )
+}
+
+#[cfg(unix)]
+#[test]
+fn native_worktree_replay_times_out_while_git_is_stalled() -> Result<()> {
+    use crate::nodes::agents::removal_lock::RemovalLock;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::process::Command;
+    use tokio::io::{Interest, unix::AsyncFd};
+
+    struct ReleaseGit(PathBuf);
+
+    impl Drop for ReleaseGit {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, "");
+        }
+    }
+
+    with_hook_database_on(
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2),
+        async |pool| {
+            let (fixture, repository, door) = native_worktree_fixture(pool).await?;
+            let git_dir = repository.join(".git");
+            let release = ReleaseGit(git_dir.join("replay-release-git"));
+            let exited = git_dir.join("replay-git-exited");
+            let ready_path = git_dir.join("replay-git-started");
+            assert!(Command::new("mkfifo").arg(&ready_path).status()?.success());
+            let ready = AsyncFd::new(
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(ready_path)?,
+            )?;
+            let post_checkout = git_dir.join("hooks/post-checkout");
+            fs::write(
+                &post_checkout,
+                r#"#!/bin/sh
+[ "${1:-}" != "--warmup" ] || exit 0
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+stop_at=$(($(date +%s) + 20))
+printf 1 > "$common/replay-git-started" || exit 1
+while [ ! -f "$common/replay-release-git" ]; do
+    [ "$(date +%s)" -lt "$stop_at" ] || break
+    sleep 0.1
+done
+: > "$common/replay-git-exited"
+"#,
+            )?;
+            fs::set_permissions(&post_checkout, fs::Permissions::from_mode(0o700))?;
+            assert!(
+                Command::new(&post_checkout)
+                    .arg("--warmup")
+                    .status()?
+                    .success(),
+                "warm the fixture before the replay clock starts"
+            );
+
+            let checkout = fixture.home.path().join("worktrees/repo/replay-branch");
+            fs::create_dir_all(checkout.parent().context("checkout parent")?)?;
+            let drain = door.inbox_drain().context("Native inbox drain")?;
+            let spool = fixture.spool(&worktree_create(&repository))?;
+            let ledger = Ledger::new(fixture.inbox.clone());
+            let started = tokio::spawn(async move {
+                ready
+                    .async_io(Interest::READABLE, |mut pipe| pipe.read_exact(&mut [0]))
+                    .await?;
+                Ok::<_, std::io::Error>(Instant::now())
+            });
+            let first = drain.drain_once(HORIZON).await;
+            let drained_at = Instant::now();
+            let observed = tokio::time::timeout(BARRIER_BUDGET, started)
+                .await
+                .context("Git signalled post-checkout start")?
+                .context("Git start observer joined")?;
+            let git_started_at = observed.context("read post-checkout start signal")?;
+            assert!(
+                !exited.exists(),
+                "native replay returned only after the stalled Git hook exited"
+            );
+            let elapsed = drained_at
+                .checked_duration_since(git_started_at)
+                .context("replay returned after Git started")?;
+            assert!(
+                elapsed <= BARRIER_BUDGET + Duration::from_secs(2),
+                "native replay took {elapsed:?} from Git start"
+            );
+            let first = first
+                .map_err(|err| anyhow::anyhow!("Native drain while Git is stalled: {err:?}"))?;
+            assert_eq!(first.replayed, 0);
+            assert!(spool.exists());
+            assert!(!ledger.is_active(ENVELOPE, None).await?);
+            assert!(!ledger.is_processed(ENVELOPE).await?);
+
+            let while_held = drain.drain_once(HORIZON).await.map_err(|err| {
+                anyhow::anyhow!(
+                    "Native drain while the first Git worker owns the checkout: {err:?}"
+                )
+            })?;
+            assert_eq!(while_held.replayed, 0);
+            assert!(
+                !exited.exists(),
+                "the same-checkout retry must not release Git"
+            );
+            assert!(spool.exists());
+            assert!(!ledger.is_active(ENVELOPE, None).await?);
+            assert!(!ledger.is_processed(ENVELOPE).await?);
+
+            fs::write(&release.0, "")?;
+            tokio::time::timeout(BARRIER_BUDGET, async {
+                let mut probe = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    probe.tick().await;
+                    if exited.exists() && RemovalLock::acquire(&checkout)?.is_some() {
+                        break Ok::<(), anyhow::Error>(());
+                    }
+                }
+            })
+            .await
+            .context("the Git worker released the checkout")??;
+            assert!(registered_projects(&fixture.pool).await?.is_empty());
+            assert!(!ledger.is_processed(ENVELOPE).await?);
+            let instance = fs::metadata(&checkout)?.ino();
+
+            let retry = drain
+                .drain_once(HORIZON)
+                .await
+                .map_err(|err| anyhow::anyhow!("Native drain retry: {err:?}"))?;
+            assert_eq!(retry.replayed, 1);
+            assert_eq!(registered_projects(&fixture.pool).await?, vec![PROJECT]);
+            assert_eq!(fs::metadata(&checkout)?.ino(), instance);
+            assert!(!spool.exists());
+            assert!(ledger.is_processed(ENVELOPE).await?);
+            door.shutdown(Duration::from_secs(1)).await;
+            Ok(())
+        },
+    )
+}
+
+#[cfg(unix)]
+async fn native_worktree_fixture(pool: Arc<Pool>) -> Result<(Fixture, PathBuf, HookDoor)> {
+    use crate::front_door::hook_execution::lanes::fixture_handles;
+    use std::process::Command;
+
+    let fixture = Fixture::new(pool).await?;
+    let home = fixture.home.path().canonicalize()?;
+    let repository = home.join("repo");
+    fs::create_dir_all(repository.join(".gobby"))?;
+    fs::write(
+        repository.join(".gobby/project.json"),
+        json!({"id": PROJECT, "name": "original"}).to_string(),
+    )?;
+    let git = |args: &[&str]| -> Result<()> {
+        let output = Command::new("git")
+            .current_dir(&repository)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    git(&["init", "--quiet", "-b", "main"])?;
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "base",
+    ])?;
+    let hooks = repository.join(".git/hooks");
+    git(&[
+        "config",
+        "core.hooksPath",
+        hooks.to_str().context("fixture hooks path")?,
+    ])?;
+    let root = repository.to_str().context("fixture repository path")?;
+    fixture.pool.transaction::<_, TransactionError, _>(None, async |tx| {
+        tx.execute("INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)", &[&HUB, &PROJECT, &root]).await?;
+        tx.execute("INSERT INTO config_store (key, value) VALUES ('code_index.enabled', 'false')", &[]).await?;
+        Ok(())
+    }).await?;
+
+    let ctx = FamilyContext::unconfigured();
+    let publisher = ctx.publisher();
+    let mut extensions = Extensions::default();
+    let door = hook_extensions_for_backend(
+        HookExtensionInputs {
+            pool: Arc::clone(&fixture.pool),
+            ..test_inputs(&home)
+        },
+        &mut extensions,
+        None,
+        RouteBackend::Native,
+    )
+    .await;
+    extensions.insert(LaneHandles {
+        comms_mirror_read: None,
+        home: home.clone(),
+        user_home: home.clone(),
+        hub: HUB,
+        ..fixture_handles(Arc::clone(&fixture.pool), Arc::clone(&publisher))
+    });
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let ctx = FamilyContext::new(ContextParts {
+        publisher,
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&fixture.pool)),
+        config,
+        home,
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    door.bind(&ctx);
+    Ok((fixture, repository, door))
+}
+
+#[cfg(unix)]
+fn worktree_create(repository: &Path) -> Value {
+    let mut body = envelope();
+    body["hook_type"] = json!("WorktreeCreate");
+    body["input_data"]["hook_event_name"] = json!("WorktreeCreate");
+    body["input_data"]["cwd"] = json!(repository);
+    body["input_data"]["name"] = json!("replay-branch");
+    body
+}
+
+#[cfg(unix)]
+async fn registered_projects(pool: &Pool) -> Result<Vec<Uuid>, TransactionError> {
+    pool.transaction::<_, TransactionError, _>(None, async |tx| {
+        Ok(tx
+            .query("SELECT project_id FROM worktrees", &[])
+            .await?
+            .iter()
+            .map(|row| row.get::<_, Uuid>(0))
+            .collect())
+    })
+    .await
 }
 
 struct Fixture {
@@ -773,6 +934,7 @@ struct WaitingReplay {
     adapter: InboxReplay,
     entered: Arc<Notify>,
     dropped: Arc<AtomicBool>,
+    release: Option<Arc<Notify>>,
 }
 
 impl ReplayDispatch for WaitingReplay {
@@ -784,13 +946,24 @@ impl ReplayDispatch for WaitingReplay {
     ) -> BoxFut<'a, DispatchOutcome> {
         let entered = Arc::clone(&self.entered);
         let dropped = Arc::clone(&self.dropped);
+        let release = self.release.clone();
         Box::pin(
             self.adapter
                 .replay_with(id, envelope, binding, move |_, _| {
                     Box::pin(async move {
                         let _drop = CallbackDrop(dropped);
                         entered.notify_one();
-                        std::future::pending().await
+                        if let Some(release) = release {
+                            release.notified().await;
+                            Ok(AdapterOutcome {
+                                response: Map::new(),
+                                evaluated: false,
+                                credential: None,
+                                hold: None,
+                            })
+                        } else {
+                            std::future::pending().await
+                        }
                     })
                 }),
         )
@@ -808,6 +981,7 @@ fn native_drain_stops_before_serve_resources_close() -> Result<()> {
             adapter: fixture.adapter(),
             entered: Arc::clone(&entered),
             dropped: Arc::clone(&dropped),
+            release: None,
         })));
         let pass = Arc::clone(&drain);
         let pass = tokio::spawn(async move { pass.drain_once(HORIZON).await });
@@ -830,6 +1004,163 @@ fn native_drain_stops_before_serve_resources_close() -> Result<()> {
             })
             .await?;
         Ok(())
+    })
+}
+
+#[test]
+fn startup_progress_answers_while_the_native_drain_is_parked() -> Result<()> {
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+
+    use crate::front_door::{
+        FrontDoor, FrontDoorState, auth::AuthState, health::BackendState, routes::RouteTable,
+    };
+    use crate::lifecycle::{
+        recovery::{SlotOwner, SlotSpec, driver::RecoveryDriver},
+        test_channel::ScriptedChannel,
+        worker_handshake::{RunnerMode, WorkerSession},
+    };
+    use crate::startup::{family::StartupProgressFamily, progress::shared};
+    use axum::{Router, extract::ConnectInfo, routing::any};
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::recovery_step::{BarrierOutcome, RecoveryProgress};
+
+    const fn slot(slot: RecoverySlot, python_op: Option<&'static str>) -> SlotSpec {
+        SlotSpec {
+            slot,
+            python_op,
+            owner: SlotOwner::R3,
+            census: &[],
+            hub_only: false,
+            node_only: false,
+        }
+    }
+    const CLASSIFY: &str = "recovery.hook_barrier_classification";
+    const READY: &str = "recovery.restart_recovery_ready";
+    const ORDER: &[SlotSpec] = &[
+        slot(RecoverySlot::HookInboxDrain, None),
+        slot(RecoverySlot::HookBarrierClassification, Some(CLASSIFY)),
+        slot(RecoverySlot::RecoveryReady, Some(READY)),
+    ];
+    with_hook_database(async |pool| {
+        let fixture = Fixture::new(pool).await?;
+        let spool = fixture.spool(&envelope())?;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drain = fixture.drain(fixture.dispatch(Arc::new(WaitingReplay {
+            adapter: fixture.adapter(),
+            entered: Arc::clone(&entered),
+            dropped: Arc::clone(&dropped),
+            release: Some(Arc::clone(&release)),
+        })));
+        let driver = RecoveryDriver::new(
+            ORDER,
+            vec![Registration {
+                slot: RecoverySlot::HookInboxDrain,
+                family: "hooks",
+                timing: StepTiming::EveryStart,
+                step: drain,
+            }],
+            Vec::new(),
+            FamilyContext::unconfigured(),
+            RecoveryProgress::new(),
+            RunMode::Standalone,
+            HORIZON,
+        );
+        // This focused order has no periodic monitors. Its registered drain still runs natively.
+        driver.monitor_readiness.set_runner_mode(RunnerMode::Python);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let state = FrontDoorState::new(
+            address,
+            BackendState::Starting,
+            Arc::new(AuthState::new(
+                "test-secret".into(),
+                None,
+                Default::default(),
+            )?),
+        );
+        let table = RouteTable::new(
+            &[&StartupProgressFamily],
+            &BTreeMap::from([("startup_progress".into(), RouteBackend::Native)]),
+            &state,
+        );
+        let door = Arc::new(FrontDoor::new(state, table));
+        let app = Router::new().fallback(any(
+            move |ConnectInfo(peer): ConnectInfo<SocketAddr>, request| {
+                let door = Arc::clone(&door);
+                async move { door.handle(request, peer, false).await }
+            },
+        ));
+        let server = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        );
+
+        let row = shared();
+        let round = driver.begin_round(row.as_ref());
+        let mut session = WorkerSession::new(round.n).expect("nonzero fixture generation");
+        let classified = serde_json::to_value(BarrierOutcome {
+            settled: true,
+            session_recovery_safe: true,
+            excluded_session_ids: Vec::new(),
+            queued_run_ids: Vec::new(),
+            queued_session_ids: Vec::new(),
+        })?;
+        let mut channel =
+            ScriptedChannel::replying([classified, json!(true)].into_iter().enumerate().map(
+                |(index, result)| {
+                    Ok(json!({
+                        "protocol_version": 1,
+                        "generation": round.n,
+                        "operation_id": format!("{}:{}", round.n, index + 1),
+                        "result": result,
+                    })
+                    .to_string()
+                    .into_bytes())
+                },
+            ));
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let progress = || async {
+            let response = client
+                .get(format!("http://{address}/api/admin/startup-progress"))
+                .send()
+                .await?;
+            ensure!(response.status() == reqwest::StatusCode::OK);
+            let body: Value = serde_json::from_slice(&response.bytes().await?)?;
+            Ok::<_, anyhow::Error>(body["restart_recovery_pending"].clone())
+        };
+        let exercise = async {
+            let order = driver.run_order(&mut channel, &mut session, round, HORIZON, row.as_ref());
+            tokio::pin!(order);
+            tokio::select! {
+                () = entered.notified() => {}
+                result = &mut order => anyhow::bail!("the order ended before replay entered: {result:?}"),
+            }
+            let pending = tokio::select! {
+                result = progress() => result?,
+                result = &mut order => anyhow::bail!("the order ended during parked HTTP: {result:?}"),
+            };
+            assert_eq!(pending, json!(true));
+            assert!(
+                !dropped.load(Ordering::Acquire),
+                "the callback is still suspended"
+            );
+            assert!(spool.exists(), "the dispatched envelope is still held");
+            release.notify_one();
+            let report = order
+                .await
+                .map_err(|error| anyhow::anyhow!("recovery failed: {error:?}"))?;
+            assert!(report.failed.is_empty(), "{report:?}");
+            assert_eq!(progress().await?, json!(false));
+            assert!(!spool.exists(), "the envelope settled after release");
+            Ok(())
+        };
+        tokio::select! {
+            result = tokio::time::timeout(BARRIER_HARD_LIMIT, exercise) => result?,
+            result = server => anyhow::bail!("the startup-progress listener stopped: {result:?}"),
+        }
     })
 }
 

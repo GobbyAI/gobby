@@ -97,10 +97,9 @@ the table of paths, the cases each reaches and both outcomes.
   with none of these paths never carries the key.
 - `{python}` in a `run_command` command list is replaced by the running interpreter when the
   rule is seeded, so the recorded data names no interpreter path.
-- `engine_skip_group` names the group the engine skips for a CLI-internal request, and
-  `pairs_with` names the main case a partner belongs to. Each CLI-internal case has partners
-  with the request metadata absent and false, and the expected skipped groups are derived from
-  the case input.
+- `pairs_with` names the main case a partner belongs to. The CLI-internal tool cases declare
+  a rule condition that excludes boolean `true`. Partners exercise absent, false and string
+  metadata, and the recorded observations and audits show which rules applied.
 - `skipped_groups` is observed, not inferred: the recorder records which rules reached the
   engine's event-match check, and a group is skipped when it has a member and none reached
   it. A member whose condition was false still reached it, so its group is not skipped.

@@ -130,6 +130,7 @@ impl CronLease {
         })
     }
 
+    #[cfg(unix)]
     pub(crate) fn set_worker_proof(&self, client: Option<ExchangeClient>) {
         if let Some(proof) = &self.worker_proof {
             *proof.lock().unwrap_or_else(PoisonError::into_inner) = client;

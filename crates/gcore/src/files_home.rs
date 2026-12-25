@@ -32,6 +32,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod read_only;
 pub use read_only::ReadOnlyFilesHome;
+#[cfg(windows)]
+pub use windows::{WindowsCacheDir, WindowsCacheStage, cache_component};
 
 /// An object's (dev, ino), the identity every anchor and conditional unlink compares.
 #[cfg(not(windows))]

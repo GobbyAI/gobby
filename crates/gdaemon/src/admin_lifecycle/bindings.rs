@@ -365,7 +365,6 @@ pub use crate::agent_tools::daemon_notices::{
 };
 
 /// Bind both lifecycle notices to the daemon-owned native mailbox.
-#[cfg(unix)]
 pub fn mailbox_notices(
     pool: std::sync::Arc<gobby_core::postgres_pool::Pool>,
     machine_id: uuid::Uuid,

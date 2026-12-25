@@ -353,7 +353,9 @@ impl HubDeferredMaterialization {
                 deadline,
                 admission: &mut NoAdmission,
                 ownership: None,
+                // The door's driver lends the hub's session and task reads to this pass.
                 session_queries: None,
+                task_queries: None,
             })
             .await
             .map_err(|error| handler(format!("{error:?}")))?;

@@ -140,23 +140,43 @@ fn membership(pid: u32) -> io::Result<Option<(u32, u32)>> {
     if pid <= 0 {
         return Ok(None);
     }
-    let identifier = |value| {
-        if value > 0 {
-            return Ok(Some(value as u32));
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(None)
-        } else {
-            Err(error)
-        }
-    };
     // SAFETY: the positive pid is a kernel process identifier. Both probes are read-only.
-    let Some(group) = identifier(unsafe { libc::getpgid(pid) })? else {
+    let Some(group) = membership_id(unsafe { libc::getpgid(pid) })? else {
         return Ok(None);
     };
     // SAFETY: the same positive pid is used for the session probe.
-    Ok(identifier(unsafe { libc::getsid(pid) })?.map(|session| (group, session)))
+    Ok(membership_id(unsafe { libc::getsid(pid) })?.map(|session| (group, session)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn membership_id(value: libc::pid_t) -> io::Result<Option<u32>> {
+    // Linux kernel threads can have membership ID zero. Only a negative result sets errno.
+    if value >= 0 {
+        return Ok(Some(value as u32));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::membership_id;
+
+    #[test]
+    fn zero_membership_id_ignores_stale_errno() {
+        // SAFETY: -1 cannot name an open descriptor. The failed close sets errno to EBADF.
+        let result = unsafe { libc::close(-1) };
+        assert_eq!(result, -1);
+
+        assert_eq!(
+            membership_id(0).expect("a zero group or session ID is a successful syscall result"),
+            Some(0)
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -1,6 +1,8 @@
 //! The tool lane: before-tool and after-tool ownership. Unbound: nothing bound, as the door
 //! does today; the lane's slot arrives with the door's composition.
 
+use std::time::Instant;
+
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -105,6 +107,19 @@ impl ToolServices for LaneToolServices<'_> {
                 Ok(BindingStart::CheckoutSnapshotUnavailable) => Err(handler(SNAPSHOT_UNAVAILABLE)),
                 Err(error) => Err(store_unavailable(owner.session, error)),
             }
+        })
+    }
+
+    fn complete_shell_binding<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+        event: &'a HookEvent,
+        cutoff: Instant,
+    ) -> BoxFut<'a, Result<(), BeforeToolOwnershipError>> {
+        Box::pin(async move {
+            lifecycle::complete_until(self.pool, owner.session, event, cutoff)
+                .await
+                .map_err(|error| store_unavailable(owner.session, error))
         })
     }
 

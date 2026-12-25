@@ -792,6 +792,8 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
                 source: "claude",
                 payload: &payload,
                 result: &result,
+                authority: None,
+                write_timeout: std::time::Duration::from_secs(26),
                 translate: &translate,
             })
             .await?;

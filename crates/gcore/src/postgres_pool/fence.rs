@@ -64,7 +64,7 @@ pub struct FenceCapture {
 }
 
 impl FenceCapture {
-    pub(crate) fn is_armed_for(&self, pool: &Pool) -> bool {
+    pub fn is_armed_for(&self, pool: &Pool) -> bool {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
     }
 

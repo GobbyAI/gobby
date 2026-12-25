@@ -17,7 +17,12 @@ pub use fence::FenceCapture;
 pub use listen::{ListenError, NotificationListener};
 pub use row::{FromRow, RowError};
 pub use session::DedicatedSession;
-pub use transaction::{BoundedScope, LockTarget, Savepoint, Transaction, TransactionError};
+#[cfg(feature = "bounded-scope-park")]
+pub use transaction::park;
+pub use transaction::{
+    Armed, BoundedError, BoundedScope, LockTarget, Origin, Refusal, Savepoint, Stage, Transaction,
+    TransactionError,
+};
 
 use std::sync::Arc;
 #[cfg(test)]

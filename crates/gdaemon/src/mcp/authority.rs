@@ -243,6 +243,61 @@ impl EffectAuthority {
         is(session_id, session) && is(project_id, project) && is(machine_id, machine)
     }
 
+    /// Whether this agent bearer speaks for the stored `(session, project, machine)` row as
+    /// its run's recorded successor, after a `/clear` gave the run a new session while the
+    /// pane kept its token. Consulted only where [`EffectAuthority::binds`] fails.
+    ///
+    /// Python's rule (`clear_run_lineage.py:8-28`, applied by `mcp_policy.py:197-214`): the
+    /// run named by the verified claims is pending or running, its child is `session`, and
+    /// the child names the run back in the claims' project, which is also `dispatch_project`.
+    /// The run, the child and the claims share one machine, a check Python does not make. A
+    /// session token or claims without a run never take this path, and a failed read refuses.
+    pub(crate) async fn binds_run_successor(
+        &self,
+        db: &Pool,
+        (session, project, machine): (Uuid, Uuid, Uuid),
+        dispatch_project: Uuid,
+    ) -> bool {
+        let Kind::Agent {
+            agent_run_id: Some(run),
+            project_id,
+            machine_id,
+            session_token: false,
+            ..
+        } = &self.0
+        else {
+            return false;
+        };
+        let (Ok(run), Ok(claimed_project), Ok(claimed_machine)) = (
+            Uuid::parse_str(run),
+            Uuid::parse_str(project_id),
+            Uuid::parse_str(machine_id),
+        ) else {
+            return false;
+        };
+        if claimed_project != project
+            || claimed_project != dispatch_project
+            || claimed_machine != machine
+        {
+            return false;
+        }
+        let Ok(client) = db.get().await else {
+            return false;
+        };
+        client
+            .query_opt(
+                "SELECT 1 FROM agent_runs run
+                 JOIN sessions child ON child.id = run.child_session_id
+                 WHERE run.id = $1 AND run.status IN ('pending', 'running')
+                   AND run.child_session_id = $2 AND run.machine_id = $4
+                   AND child.agent_run_id = run.id AND child.project_id = $3
+                   AND child.machine_id = $4",
+                &[&run, &session, &project, &machine],
+            )
+            .await
+            .is_ok_and(|row| row.is_some())
+    }
+
     /// The daemon-owned authority this is, if it is one.
     pub fn daemon_owned_authority(&self) -> Option<&DaemonOwnedAuthority> {
         match &self.0 {

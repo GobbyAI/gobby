@@ -248,3 +248,128 @@ async fn native_after_deadline_or_error_keeps_the_result_without_a_worker_or_mar
         assert_eq!(store.direct_completion_count(scope), 0);
     }
 }
+
+/// A driver whose authorization refuses every scope as another caller's.
+struct RefusingNativeAfter;
+
+impl NativeAfter for RefusingNativeAfter {
+    fn authorize<'a>(
+        &'a self,
+        _scope: &'a AuthorizedScope,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<AfterOrigin, NativeAfterFailure>> {
+        Box::pin(async { Err(NativeAfterFailure::Authority) })
+    }
+
+    fn evaluate<'a>(
+        &'a self,
+        _origin: AfterOrigin,
+        _input: &'a CompletionInput<'_>,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<NativeAfterOutcome, NativeAfterFailure>> {
+        unreachable!("a refused arm evaluates nothing")
+    }
+}
+
+/// What arming the after phase answers for `call`, dispatched with `pair`, in a context that
+/// carries a scope for [`SESSION`] and [`PROJECT`] when `scoped` is set.
+async fn arm_refusal(scoped: bool, pair: DispatchedPair<'_>) -> Value {
+    let call = call();
+    let authority = EffectAuthority::daemon_owned(
+        DaemonOwnedAuthority::from_caller(&Caller::daemon_owned(None, None, None))
+            .expect("a daemon-owned caller has authority"),
+    );
+    let context =
+        CallContext::new(SESSION, Some(PROJECT.to_owned())).with_authority(authority.clone());
+    if scoped {
+        context
+            .authorize_native_rewrite(
+                &call,
+                AuthorizedScope::new(
+                    authority,
+                    Some(SESSION.into()),
+                    Some(PROJECT.into()),
+                    Some(PROJECT.into()),
+                ),
+            )
+            .expect("the fixture scope is installed once");
+    }
+    let finish = Finish {
+        served: Served::Mcp,
+        context: &context,
+        caller: &call,
+        fin: &call,
+        dispatched_pair: pair,
+        enforce: true,
+        offload: false,
+        cli_internal: false,
+        intent: None,
+        form: ResultForm::Plain,
+    };
+    let driver: Arc<dyn NativeAfter> = Arc::new(RefusingNativeAfter);
+    match ArmedNativeAfter::arm_with(Some(driver), &finish).await {
+        Ok(_) => panic!("the fixture arm is refused"),
+        Err(refusal) => refusal,
+    }
+}
+
+/// A refused caller authority answers as Python's refusal reaches the caller
+/// (mcp_policy.py:56, :204, :213; preflight.rs, intercept.rs), with no id in it.
+#[tokio::test]
+async fn an_arm_refused_for_its_authority_answers_the_policy_refusal() {
+    let pair = DispatchedPair {
+        session_id: Some(SESSION),
+        project_id: Some(PROJECT),
+    };
+
+    assert_eq!(
+        arm_refusal(true, pair).await,
+        json!({"success": false, "error": "policy evaluation refused"})
+    );
+}
+
+/// An arm refused before the handler never says the call ran.
+#[tokio::test]
+async fn an_arm_refused_before_dispatch_says_the_call_did_not_run() {
+    let not_run = json!({
+        "success": false,
+        "error": "the call did not run; dispatch scope mismatch",
+        "error_code": DISPATCH_SCOPE_MISMATCH,
+        "server_name": "fixture",
+        "tool_name": "note",
+    });
+    let other_session = "11111111-2222-4333-8444-555555555599";
+
+    let outcomes = vec![
+        (
+            "no scope",
+            arm_refusal(
+                false,
+                DispatchedPair {
+                    session_id: Some(SESSION),
+                    project_id: Some(PROJECT),
+                },
+            )
+            .await,
+        ),
+        (
+            "another dispatched session",
+            arm_refusal(
+                true,
+                DispatchedPair {
+                    session_id: Some(other_session),
+                    project_id: Some(PROJECT),
+                },
+            )
+            .await,
+        ),
+    ];
+
+    assert_eq!(
+        outcomes,
+        vec![
+            ("no scope", not_run.clone()),
+            ("another dispatched session", not_run)
+        ]
+    );
+}

@@ -210,6 +210,8 @@ pub struct BackendSupervisor {
     /// Holds the spawn await at its return point so a request can arrive while it is pending.
     #[cfg(all(test, unix))]
     spawn_hold: Option<ExitReadHold>,
+    #[cfg(test)]
+    shutdown_retirement_entered: Option<Arc<tokio::sync::Notify>>,
     /// The first handshake's injected deadline for deterministic boundary tests.
     #[cfg(all(test, unix))]
     test_readiness_deadline: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Instant>>>,
@@ -275,6 +277,8 @@ impl BackendSupervisor {
             last_drain: watch::channel(None).0,
             #[cfg(all(test, unix))]
             spawn_hold: None,
+            #[cfg(test)]
+            shutdown_retirement_entered: None,
             #[cfg(all(test, unix))]
             test_readiness_deadline: std::sync::Mutex::new(None),
         }
@@ -399,6 +403,15 @@ impl BackendSupervisor {
 
     pub fn subscribe(&self) -> watch::Receiver<BackendStatus> {
         self.state.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_shutdown_retirement_entered(
+        mut self,
+        entered: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.shutdown_retirement_entered = Some(entered);
+        self
     }
 
     /// Publishes a sticky refusal without running: a start failure no relaunch clears.

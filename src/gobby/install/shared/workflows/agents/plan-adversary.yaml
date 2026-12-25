@@ -5,7 +5,7 @@ description: |
   passes it, reaches consensus with the writer over send_message, and stamps
   the M1 task manifest on consensus. Never edits the plan narrative.
 
-version: "4.3.0"
+version: "5.0.0"
 enabled: true
 priority: 20
 surfaces: [spawn, persona]
@@ -122,7 +122,6 @@ workflows:
       - "tag:worker-safety"
       - "name:no-send-keys"
       - "name:guard-durable-memory-writes"
-      - "name:inject-plan-reviewer-lessons"
       - "name:reviewer-write-scope"
     exclude:
       - "tag:task-skill-gates"

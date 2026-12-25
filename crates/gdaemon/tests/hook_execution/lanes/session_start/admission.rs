@@ -3,9 +3,12 @@
 //! The CLI behind a delivery is a live process these rows own: this test process for Claude,
 //! and a signed shell named `codex` for a Codex seat.
 
+#[cfg(unix)]
 use std::io;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -26,7 +29,9 @@ use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::hook_execution::lanes::LaneOverrides;
 use gobby_daemon::front_door::hook_execution::session_codex_observations;
 use gobby_daemon::hook_deferred_activation::StartupClaimCommit;
-use gobby_ingress::adapter_execution::{AdapterExecution, AdapterOutcome};
+use gobby_ingress::adapter_execution::AdapterExecution;
+#[cfg(unix)]
+use gobby_ingress::adapter_execution::AdapterOutcome;
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::model::SessionRow;
@@ -35,16 +40,20 @@ use gobby_sessions::processor::{
     LiveLedger, Processor, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal,
 };
 use gobby_sessions::variables::StepInstanceMutation;
+#[cfg(unix)]
 use gobby_terminals::{
     WorkspaceEventScope, WorkspaceOpError, WorkspaceRead, WorkspaceReadPorts,
     WorkspaceReadSelection, WorkspaceReadSnapshot, WorkspaceReadStore,
 };
 use gobby_test_support::signed_bash::{LaunchDir, launch_dir, link_signed_bash};
 use serde_json::{Map, Value, json};
+#[cfg(unix)]
 use tokio::sync::mpsc;
+#[cfg(unix)]
 use tokio::time::timeout;
 use uuid::Uuid;
 
+#[cfg(unix)]
 use crate::hook_execution::chain::OwnerSeen;
 use crate::hook_execution::{
     Delivery, ENVELOPE, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT, Parts, Recorder, allow,
@@ -795,6 +804,7 @@ fn a_fresh_start_expires_the_session_its_cli_ran_before() -> Result<()> {
 }
 
 /// A live process with a controlling terminal of its own: the shell of a pane, and its CLI.
+#[cfg(unix)]
 struct Pane {
     child: Child,
     cli: Cli,
@@ -802,6 +812,7 @@ struct Pane {
     _controller: OwnedFd,
 }
 
+#[cfg(unix)]
 impl Pane {
     fn launch() -> Result<Self> {
         let (mut master, mut slave) = (-1, -1);
@@ -846,6 +857,7 @@ impl Pane {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Pane {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -855,6 +867,7 @@ impl Drop for Pane {
 
 /// R12 (SM1): a start binds the terminal its CLI runs in.
 #[test]
+#[cfg(unix)]
 fn a_start_binds_the_terminal_its_cli_runs_in() -> Result<()> {
     let hub = start_hub()?;
     let pane = Pane::launch()?;
@@ -931,6 +944,7 @@ fn a_start_forgets_a_terminal_it_cannot_bind() -> Result<()> {
 }
 
 /// The pane `SIBLING`, whose process is `pane`'s shell, bound to `holder` when one is named.
+#[cfg(unix)]
 fn pane_terminal(hub: &Hub, pane: &Pane, holder: Option<&str>) -> Result<()> {
     let process = json!({"pgid": pane.child.id(), "start_time": pane.started});
     let holder = holder.map_or("NULL".to_owned(), |id| format!("'{id}'"));
@@ -946,6 +960,7 @@ fn pane_terminal(hub: &Hub, pane: &Pane, holder: Option<&str>) -> Result<()> {
 }
 
 /// `cli`'s terminal context, naming the pane `SIBLING`.
+#[cfg(unix)]
 fn on_pane(cli: Cli) -> Value {
     let mut context = cli.context();
     context["gobby_terminal_id"] = json!(SIBLING);
@@ -953,6 +968,7 @@ fn on_pane(cli: Cli) -> Value {
 }
 
 /// Stores `id` as a terminal session of `cli`'s, with `context` as its terminal context.
+#[cfg(unix)]
 fn stored_on(
     hub: &Hub,
     cli: Cli,
@@ -969,6 +985,7 @@ fn stored_on(
 }
 
 /// The door's outcome for `delivery`, and the session its rule pass ran bound to, if one ran.
+#[cfg(unix)]
 fn ruled(hub: &Hub, delivery: &Delivery) -> Result<(AdapterOutcome, Option<String>)> {
     let pass = Recorder::new(allow);
     let parts = Parts {
@@ -985,6 +1002,7 @@ fn ruled(hub: &Hub, delivery: &Delivery) -> Result<(AdapterOutcome, Option<Strin
 }
 
 /// Asserts that the start over the row `CANONICAL` was not blocked and ran its rules bound to it.
+#[cfg(unix)]
 fn assert_ruled(outcome: &AdapterOutcome, bound: Option<&str>) {
     assert_eq!(
         bound,
@@ -1001,6 +1019,7 @@ fn assert_ruled(outcome: &AdapterOutcome, bound: Option<&str>) {
 /// mark is not asserted: the later reconcile refuses an expired row by design
 /// (hook_activation_reconcile.rs). Active control: `a_start_binds_the_terminal_its_cli_runs_in`.
 #[test]
+#[cfg(unix)]
 fn a_startup_over_its_own_expired_row_binds_activates_and_runs_its_rules() -> Result<()> {
     const AGENT: &str = "fixture-expired-start-agent";
     const DEFINITION: &str = "26898000-0000-4000-8000-0000000000d2";
@@ -1047,6 +1066,7 @@ fn a_startup_over_its_own_expired_row_binds_activates_and_runs_its_rules() -> Re
 /// live, though the pane also verifies for the starting CLI. The holder's context names the pane
 /// too, so no sibling expiry may reach it. The start is not blocked and its rules run.
 #[test]
+#[cfg(unix)]
 fn a_startup_over_its_own_expired_row_leaves_a_live_holders_pane() -> Result<()> {
     let hub = start_hub()?;
     let pane = Pane::launch()?;
@@ -1080,6 +1100,7 @@ fn a_startup_over_its_own_expired_row_leaves_a_live_holders_pane() -> Result<()>
 /// A startup from the CLI on its own pane over its expired row, whose stored terminal context is
 /// `stored`; the pane `SIBLING` runs another pane's shell, so its terminal proof is refused. The
 /// pane is bound to `holder`. Returns the hub, after the start, and the outcome.
+#[cfg(unix)]
 fn refused_pane_start(stored: Option<Cli>, holder: &str) -> Result<(Hub, AdapterOutcome)> {
     let hub = start_hub()?;
     let own = Pane::launch()?;
@@ -1109,6 +1130,7 @@ fn refused_pane_start(stored: Option<Cli>, holder: &str) -> Result<(Hub, Adapter
 /// and birth are its CLI's and whose pane is still bound to it, releases that pane when the
 /// terminal proof is refused, and the row forgets the pane. The row stays expired.
 #[test]
+#[cfg(unix)]
 fn a_refused_pane_bound_to_the_expired_row_is_released() -> Result<()> {
     let (hub, _) = refused_pane_start(None, CANONICAL)?;
     let terminal = row(&hub, "terminals", "id", SIBLING)?.context("the terminal exists")?;
@@ -1121,6 +1143,7 @@ fn a_refused_pane_bound_to_the_expired_row_is_released() -> Result<()> {
 /// R1b (RED 5376, FAIL at RED on the Block). As R1, but the refused pane is bound to another
 /// live session: that binding is unchanged.
 #[test]
+#[cfg(unix)]
 fn a_refused_pane_bound_to_another_session_is_kept() -> Result<()> {
     let (hub, _) = refused_pane_start(None, OTHER)?;
     let terminal = row(&hub, "terminals", "id", SIBLING)?.context("the terminal exists")?;
@@ -1135,6 +1158,7 @@ fn a_refused_pane_bound_to_another_session_is_kept() -> Result<()> {
 /// and birth: the pane binding and the stored terminal id are unchanged, because this start's CLI
 /// is not the one the row last stored.
 #[test]
+#[cfg(unix)]
 fn a_refused_pane_of_another_cli_process_is_kept() -> Result<()> {
     let (hub, _) = refused_pane_start(Some(Cli::ended()?), CANONICAL)?;
     let terminal = row(&hub, "terminals", "id", SIBLING)?.context("the terminal exists")?;
@@ -1148,6 +1172,7 @@ fn a_refused_pane_of_another_cli_process_is_kept() -> Result<()> {
 }
 
 /// The pid this rows' worker child hooks from; no process has it.
+#[cfg(unix)]
 const WORKER_HOOK_PID: u32 = 918_273_645;
 
 /// A3 (RED 5376, PASS guard). A Codex shared worker's start over the active row registered to
@@ -1158,6 +1183,7 @@ const WORKER_HOOK_PID: u32 = 918_273_645;
 /// directly, so this row asserts their effects. The worker is a pane's shell, so the pane would
 /// verify for it if a worker could bind.
 #[test]
+#[cfg(unix)]
 fn a_shared_workers_start_proves_no_owner_and_binds_no_pane() -> Result<()> {
     let hub = start_hub()?;
     let pane = Pane::launch()?;
@@ -1583,7 +1609,12 @@ fn a_grok_start_records_only_a_transcript_under_its_folder() -> Result<()> {
 /// place in AGY's folder. A path it reports elsewhere, and a link out of the folder, are refused.
 #[test]
 fn an_agy_start_records_only_its_own_transcript() -> Result<()> {
-    for (inside, linked) in [(true, false), (false, false), (true, true)] {
+    for (inside, linked) in [
+        (true, false),
+        (false, false),
+        #[cfg(unix)]
+        (true, true),
+    ] {
         let hub = start_hub()?;
         // The session stores no agent: without this its activation is held, and no mark is
         // written ([`no_default_agent`]).
@@ -1593,13 +1624,15 @@ fn an_agy_start_records_only_its_own_transcript() -> Result<()> {
         let logs = format!("{EXTERNAL}/.system_generated/logs/transcript_full.jsonl");
         let own = hub.home.join(".gemini/antigravity-cli/brain").join(logs);
         let outside = hub.home.join("elsewhere/transcript_full.jsonl");
-        let reported = if linked {
+        #[cfg(unix)]
+        if linked {
             std::fs::create_dir_all(own.parent().context("a logs folder")?)?;
-            std::os::unix::fs::symlink(written(outside)?, &own)?;
-            own
-        } else {
-            written(if inside { own } else { outside })?
-        };
+            std::os::unix::fs::symlink(written(outside.clone())?, &own)?;
+        }
+        let reported = if inside { own } else { outside };
+        if !linked {
+            written(reported.clone())?;
+        }
         let input = json!({
             "conversationId": EXTERNAL,
             "workspacePaths": [hub.project_dir],
@@ -1628,7 +1661,12 @@ fn an_agy_start_records_only_its_own_transcript() -> Result<()> {
 /// file in Droid's folder. One outside it, and a link that leads out of it, are refused.
 #[test]
 fn a_droid_start_records_only_its_own_transcript() -> Result<()> {
-    for (inside, linked) in [(true, false), (false, false), (true, true)] {
+    for (inside, linked) in [
+        (true, false),
+        (false, false),
+        #[cfg(unix)]
+        (true, true),
+    ] {
         let hub = start_hub()?;
         // The session stores no agent: without this its activation is held, and no mark is
         // written ([`no_default_agent`]).
@@ -1638,13 +1676,15 @@ fn a_droid_start_records_only_its_own_transcript() -> Result<()> {
         let name = format!("{EXTERNAL}.jsonl");
         let own = hub.home.join(".factory/sessions/fixture").join(&name);
         let outside = hub.home.join("elsewhere").join(&name);
-        let reported = if linked {
+        #[cfg(unix)]
+        if linked {
             std::fs::create_dir_all(own.parent().context("a project folder")?)?;
-            std::os::unix::fs::symlink(written(outside)?, &own)?;
-            own
-        } else {
-            written(if inside { own } else { outside })?
-        };
+            std::os::unix::fs::symlink(written(outside.clone())?, &own)?;
+        }
+        let reported = if inside { own } else { outside };
+        if !linked {
+            written(reported.clone())?;
+        }
         let payload = json!({"transcript_path": reported});
         let mut delivery = start(&hub, cli, "startup", payload).source("droid");
         delivery.hook_type = "SessionStart";
@@ -1947,16 +1987,21 @@ fn a_spawned_runs_clear_is_refused() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 const WORKSPACE: &str = "26898000-0000-4000-8000-0000000000b1";
+#[cfg(unix)]
 const TAB: &str = "26898000-0000-4000-8000-0000000000b2";
+#[cfg(unix)]
 const LABELED_PANE: &str = "26898000-0000-4000-8000-0000000000b3";
 
 /// The hub's pane rows behind a workspace reader whose published events the test reads.
+#[cfg(unix)]
 struct LabelPorts {
     store: WorkspaceReadStore,
     published: mpsc::UnboundedSender<Value>,
 }
 
+#[cfg(unix)]
 impl WorkspaceReadPorts for LabelPorts {
     fn publish(&self, _: &str, _: WorkspaceEventScope<'_>, event: Value) {
         let _ = self.published.send(event);
@@ -1980,6 +2025,7 @@ impl WorkspaceReadPorts for LabelPorts {
 /// the door's workspace reader once, after the bind commits (`storage/terminals.py:517-518`,
 /// `runner_broadcasting.py:148-163`).
 #[test]
+#[cfg(unix)]
 fn a_start_rebind_from_a_stale_holder_announces_the_cleared_label_once() -> Result<()> {
     let hub = start_hub()?;
     let pane = Pane::launch()?;

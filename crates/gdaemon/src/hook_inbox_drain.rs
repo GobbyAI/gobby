@@ -309,6 +309,7 @@ impl Core {
         window: DrainWindow<'_>,
         own: &AtomicU64,
     ) -> Result<(), HookError> {
+        hook_spool::require_drain_provider().map_err(ordinary)?;
         if self.stopping() {
             return Err(ordinary("the drain is stopping"));
         }
@@ -709,6 +710,7 @@ impl Core {
         else {
             return Ok(false);
         };
+        let mut refused = false;
         let marked = async {
             self.check_periodic(attempt)?;
             let carriers = match self.receipts.acknowledge(hub.id, receipt_id, generation, id).await {
@@ -717,9 +719,11 @@ impl Core {
                     tracing::info!(target: "gobby.hooks", "hub hook drain consumed stale receipt {id}");
                     Vec::new()
                 }
-                ReceiptAckOutcome::Unknown | ReceiptAckOutcome::Refused | ReceiptAckOutcome::Failed => {
+                ReceiptAckOutcome::Refused => {
+                    refused = true;
                     return Ok(false);
                 }
+                ReceiptAckOutcome::Unknown | ReceiptAckOutcome::Failed => return Ok(false),
             };
             self.check_periodic(attempt)?;
             self.mark_acknowledged(&carriers, id).await.fatal()?;
@@ -739,6 +743,18 @@ impl Core {
         })
         .await?
         .fatal()?;
+        if refused {
+            // Ruling 682211bb keeps a refused receipt unmarked. The refusal is final at this
+            // generation, so the file leaves the inbox rather than being retried every pass.
+            let quarantined = quarantine(path, "receipt_refused", identity).await?;
+            tracing::warn!(
+                target: "gobby.hooks",
+                event = "hook_receipt_refused",
+                envelope_id = id,
+                quarantined,
+                "hub hook drain refused receipt"
+            );
+        }
         marked
     }
 

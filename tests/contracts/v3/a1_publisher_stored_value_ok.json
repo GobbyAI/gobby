@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:4338d316d9543b6d6ff0cb472d561efe85f0f96d"
+    "head:d50e3111b4009669a508985a3ca120a74e727a8a"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -291,6 +291,9 @@
         },
         "codex_hook_observations": {
           "pending_bytes": 16777216,
+          "pending_record_retries": 2,
+          "pending_record_retry_interval_ms": 200,
+          "rollout_reader_max_entries": 64,
           "tail_bytes": 1048576
         },
         "communications": {
@@ -649,6 +652,15 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "grok_pending_message_selection": 16,
+          "inline_mcp_credential_ttl_seconds": 30,
+          "inline_mcp_shared_timeout_seconds": 30.0,
+          "inline_mcp_wait_seconds": 10.0,
+          "pending_message_context_budget": 6500,
+          "pending_message_inline_limit": 2000,
+          "pre_dispatch_error_deadline_ms": 5000,
+          "pre_dispatch_error_queue_capacity": 256,
+          "pre_dispatch_error_writers": 4,
           "provider_timeout": 120
         },
         "import_mcp_server": {
@@ -1466,6 +1478,9 @@
         },
         "codex_hook_observations": {
           "pending_bytes": 16777216,
+          "pending_record_retries": 2,
+          "pending_record_retry_interval_ms": 200,
+          "rollout_reader_max_entries": 64,
           "tail_bytes": 1048576
         },
         "communications": {
@@ -1824,6 +1839,15 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "grok_pending_message_selection": 16,
+          "inline_mcp_credential_ttl_seconds": 30,
+          "inline_mcp_shared_timeout_seconds": 30.0,
+          "inline_mcp_wait_seconds": 10.0,
+          "pending_message_context_budget": 6500,
+          "pending_message_inline_limit": 2000,
+          "pre_dispatch_error_deadline_ms": 5000,
+          "pre_dispatch_error_queue_capacity": 256,
+          "pre_dispatch_error_writers": 4,
           "provider_timeout": 120
         },
         "import_mcp_server": {

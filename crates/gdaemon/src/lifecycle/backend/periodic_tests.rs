@@ -17,6 +17,8 @@ mod cron_ownership;
 mod skills_retention;
 #[path = "periodic_tests/unhealthy_runs.rs"]
 mod unhealthy_runs;
+#[path = "periodic_tests/workflow_audit_retention.rs"]
+mod workflow_audit_retention;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1821,6 +1823,9 @@ mod stop_tests;
 
 #[path = "periodic_tests/construct.rs"]
 mod construct;
+
+#[path = "periodic_tests/prune_startup_marks.rs"]
+mod prune_startup_marks;
 
 // The daemon's own lease, read from the bootstrap file under its home.
 

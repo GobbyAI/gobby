@@ -33,7 +33,7 @@ impl HookFlipLifecycle {
         passes: RulePasses,
         drain: impl FnOnce() -> HubInboxDrain,
     ) -> Self {
-        let drain = (backend == RouteBackend::Native).then(|| Arc::new(drain()));
+        let drain = (backend == RouteBackend::Native && !cfg!(windows)).then(|| Arc::new(drain()));
         Self { passes, drain }
     }
 

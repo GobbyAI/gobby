@@ -83,7 +83,7 @@ fn first_worker_pid(home: &std::path::Path) -> serde_json::Value {
 #[test]
 fn a_lost_listener_replaces_the_worker_and_writes_resume_after_the_new_open() {
     let Some(_url) = test_hub() else { return };
-    let daemon = start(Case {
+    let mut daemon = start(Case {
         directives: json!({"drop_listener": true}),
         ..Case::default()
     });
@@ -91,6 +91,11 @@ fn a_lost_listener_replaces_the_worker_and_writes_resume_after_the_new_open() {
     assert!(wait_open(&daemon), "the first generation opened");
     let before = first_reload_status(&daemon);
     if before != Some(200) {
+        let retention = if daemon.retain_run_root() {
+            format!("retained artifacts {}", daemon.home().display())
+        } else {
+            "artifact retention unavailable".to_owned()
+        };
         let snapshot = admission(&daemon).unwrap_or(Value::Null);
         let state = match snapshot["state"].as_str() {
             Some("open") => "open",
@@ -104,14 +109,13 @@ fn a_lost_listener_replaces_the_worker_and_writes_resume_after_the_new_open() {
             .any(|record| record["pid"] == pid && record["result"]["result"]["bound"] == true);
         eprintln!(
             "listener reload fixture: admission {state}, generation {:?}, boots {}, first listener \
-             bound {bound}, first worker live {:?}, daemon live {}, artifacts {}",
+             bound {bound}, first worker live {:?}, daemon live {}, {retention}",
             snapshot["generation"].as_u64(),
             boots(&home),
             pid.as_u64()
                 .and_then(|pid| u32::try_from(pid).ok())
                 .map(pid_alive),
-            pid_alive(daemon.daemon_pid()),
-            daemon.home().display()
+            pid_alive(daemon.daemon_pid())
         );
     }
     assert_eq!(

@@ -56,6 +56,7 @@ use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::surface::{BODY_CAP, GatewayMount};
+#[cfg(unix)]
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
@@ -64,6 +65,7 @@ use hyper::body::Frame;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 
+#[cfg(unix)]
 use crate::mcp_intercept::{stub_backend, take};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
@@ -1089,15 +1091,19 @@ async fn a_call_entry_tool_requiring_session_and_project_arguments_receives_the_
 // The cancel route at the front door.
 
 /// The key the door's agent bearers are signed with.
+#[cfg(unix)]
 const DOOR_SIGNING_KEY: [u8; 32] = [11; 32];
 
 /// The project the door's agent bearers are bound to.
+#[cfg(unix)]
 const DOOR_PROJECT: &str = "4c000000-0000-4000-8000-0000000000cc";
 
 /// Hub state under which every agent capability is live and no session reference
 /// resolves.
+#[cfg(unix)]
 struct EveryAgentLive;
 
+#[cfg(unix)]
 impl AgentAuthority for EveryAgentLive {
     fn is_live<'a>(
         &'a self,
@@ -1116,6 +1122,7 @@ impl AgentAuthority for EveryAgentLive {
 }
 
 /// A live session bearer bound to `session_id`, signed with [`DOOR_SIGNING_KEY`].
+#[cfg(unix)]
 fn session_bearer(session_id: &str) -> String {
     let token = mint_agent_token(
         &DOOR_SIGNING_KEY,
@@ -1135,14 +1142,17 @@ fn session_bearer(session_id: &str) -> String {
 
 /// The status, content type and body bytes of one answer, and how many requests reached
 /// the backend for it.
+#[cfg(unix)]
 type DoorAnswer = (u16, Option<String>, String, usize);
 
 /// The requests that reached the stub backend.
+#[cfg(unix)]
 type Relays = crate::mcp_intercept::Shared<Vec<crate::mcp_intercept::Relayed>>;
 
 /// A front door on the native mount whose family context holds a native runtime, with that
 /// runtime's cancel registry and the stub backend's relays. The temporary gobby home holds
 /// the agent bearers' signing key while the door is in use.
+#[cfg(unix)]
 struct CancelDoor {
     _home: tempfile::TempDir,
     door: FrontDoor,
@@ -1150,6 +1160,7 @@ struct CancelDoor {
     relayed: Relays,
 }
 
+#[cfg(unix)]
 async fn cancel_door() -> CancelDoor {
     let home = tempfile::tempdir().expect("a temporary gobby home");
     write_capability_signing_key(home.path(), &DOOR_SIGNING_KEY).expect("write the signing key");
@@ -1193,6 +1204,7 @@ async fn cancel_door() -> CancelDoor {
 }
 
 /// The identity headers of an agent bearer bound to [`SESSION_A`].
+#[cfg(unix)]
 fn bound_session_a(bearer: &str) -> [(&str, &str); 3] {
     [
         ("authorization", bearer),
@@ -1201,6 +1213,7 @@ fn bound_session_a(bearer: &str) -> [(&str, &str); 3] {
     ]
 }
 
+#[cfg(unix)]
 async fn post_cancel(
     door: &FrontDoor,
     relayed: &Relays,
@@ -1214,6 +1227,7 @@ async fn post_cancel(
 
 /// Posts `body` to the cancel route with `pairs` as extra headers, declaring `length` as its
 /// `content-length` when one is given.
+#[cfg(unix)]
 async fn post_cancel_body(
     door: &FrontDoor,
     relayed: &Relays,
@@ -1268,6 +1282,7 @@ async fn post_cancel_body(
 /// session's, the front door refuses the bearer before the route with Python's identity
 /// refusal (auth_service.py:185-233, :654-674), and no tombstone is left.
 #[tokio::test]
+#[cfg(unix)]
 async fn an_agent_bearer_cancels_only_in_its_bound_sessions_namespace_at_the_door() {
     let CancelDoor {
         _home,
@@ -1327,6 +1342,7 @@ async fn an_agent_bearer_cancels_only_in_its_bound_sessions_namespace_at_the_doo
 }
 
 /// A cancel body that starts to arrive and then breaks before it ends, sent chunked.
+#[cfg(unix)]
 fn broken_cancel_body(call_id: &str) -> Body {
     let frames = [
         Ok(Frame::data(bytes::Bytes::from(format!(
@@ -1341,6 +1357,7 @@ fn broken_cancel_body(call_id: &str) -> Body {
 }
 
 /// A cancel body naming `call_id` and padded to one byte above [`BODY_CAP`].
+#[cfg(unix)]
 fn oversize_cancel_body(call_id: &str) -> Vec<u8> {
     let head = format!("{{\"call_id\":\"{call_id}\",\"pad\":\"");
     let tail = "\"}";
@@ -1356,6 +1373,7 @@ fn oversize_cancel_body(call_id: &str) -> Vec<u8> {
 /// (fastapi/routing.py:445-449), as a JSON answer. Nothing is cancelled: no tombstone is
 /// left, a later call with that id runs, and no request reaches the backend.
 #[tokio::test]
+#[cfg(unix)]
 async fn a_cancel_body_broken_in_transit_answers_400_and_cancels_nothing() {
     let CancelDoor {
         _home,
@@ -1399,6 +1417,7 @@ async fn a_cancel_body_broken_in_transit_answers_400_and_cancels_nothing() {
 /// declared or the body arrives chunked. Nothing is cancelled: no tombstone is left, a later
 /// call with that id runs, and no request reaches the backend.
 #[tokio::test]
+#[cfg(unix)]
 async fn a_cancel_body_above_the_cap_answers_the_sdks_413_and_cancels_nothing() {
     let CancelDoor {
         _home,

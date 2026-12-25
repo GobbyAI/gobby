@@ -308,6 +308,9 @@ where
             Arc::clone(&auth),
             form,
         );
+        if let Some(admission) = &admission {
+            extensions.insert(admission.clone());
+        }
         extensions.insert(gobby_sessions::activity_pulse::ActivityPulse::default());
         extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
             home.to_owned(),
@@ -348,6 +351,7 @@ where
             pool: Arc::clone(&pool),
             services: &mut extensions,
             composer_release,
+            #[cfg(unix)]
             worker_ops: supervisor.worker_ops(),
         };
         let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
@@ -359,6 +363,9 @@ where
             &bootstrap.front_door.routes,
             mcp::serve_policy(policy_worker()),
             &mut extensions,
+        );
+        let reader = reader.with_native_gateway(
+            extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
         );
         let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(

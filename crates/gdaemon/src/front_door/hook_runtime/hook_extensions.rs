@@ -29,6 +29,7 @@ use super::allow_audit::AllowAuditCounts;
 use super::command_effects::command_host;
 use super::gateway_slot::GatewaySlot;
 use super::observer_host::ObserverHost;
+use super::path_host::HubPathFacts;
 use super::policy::{
     PolicySeams, UnboundPendingContexts, UnboundRunTermination, rule_pass_with_commands,
 };
@@ -69,6 +70,7 @@ pub struct HookDoor {
     /// The bound execution. Dropping the `HookDoor` drops it, and the port answers 503 again.
     bound: OnceLock<Arc<HookExecution>>,
     lifecycle: HookFlipLifecycle,
+    failure_writer: Option<Arc<super::pre_dispatch_failure::FailureWriter>>,
 }
 
 impl HookDoor {
@@ -113,9 +115,12 @@ impl HookDoor {
 
     pub(crate) async fn shutdown_audit(&self, bound: Duration) -> AllowAuditCounts {
         let audit = &self.lifecycle.passes().allow_audit;
-        tokio::time::timeout(bound, audit.shutdown())
-            .await
-            .unwrap_or_else(|_| audit.counts())
+        let (counts, ()) = tokio::join!(tokio::time::timeout(bound, audit.shutdown()), async {
+            if let Some(writer) = &self.failure_writer {
+                writer.shutdown(tokio::time::Instant::now() + bound).await;
+            }
+        },);
+        counts.unwrap_or_else(|_| audit.counts())
     }
 }
 
@@ -223,11 +228,16 @@ pub(crate) async fn hook_extensions_for_backend(
             watchdog,
         )
     });
+    // Without the hub's path facts no path host is lent, and path helpers fail closed.
+    let hub_paths = HubPathFacts::from_process();
+    if hub_paths.is_none() {
+        tracing::error!("Hook door could not read the hub path facts; path helpers fail closed");
+    }
     let passes = rule_pass_with_commands(
         Arc::clone(&pool),
         hub,
         PolicySeams {
-            hub_paths: None,
+            hub_paths,
             // RTK resolves from the daemon's environment and the managed install under the
             // user's home.
             proxies: native_proxy_hooks(
@@ -248,9 +258,10 @@ pub(crate) async fn hook_extensions_for_backend(
     let admission = Arc::clone(&passes.admission);
     extensions.insert(Door::new(Arc::clone(&admission)));
     // Serve published the slot when hooks resolve Native; the gateway answers through it.
-    if let Some(gateway) = extensions.get::<GatewaySlot>() {
+    let failure_writer = extensions.get::<GatewaySlot>().and_then(|gateway| {
         passes.bind_gateway(&gateway);
-    }
+        gateway.failure_writer.get().cloned()
+    });
     extensions.insert(RulePass {
         driver: Arc::clone(&passes.hook.driver),
         tools: Arc::clone(&passes.hook.tools),
@@ -280,5 +291,6 @@ pub(crate) async fn hook_extensions_for_backend(
         slot,
         bound: OnceLock::new(),
         lifecycle,
+        failure_writer,
     }
 }

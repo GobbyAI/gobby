@@ -34,8 +34,8 @@ use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::native_seat_repair::SystemProbe;
 use crate::wake_host::{
-    LedgerProbe, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
-    TerminalHandles, TranscriptTurn, focus_observer, load_ledger,
+    ComposerFeed, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
+    TerminalHandles, TranscriptTurn, focus_observer,
 };
 use crate::websocket::broker::BroadcastBroker;
 
@@ -89,13 +89,11 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
         return;
     };
     let handles = lane_handles(ctx, parts, &inputs);
-    // Dormant until a lane dispatches through it; readers take it as a ctx extension. A local
-    // terminal wake resolves serve's published write route and reads the composer ledger
-    // snapshot, which nothing feeds until the ledger feeder lands, so it answers unconfirmed.
+    let mut composer_feed = None;
     let wake_host = Arc::new_cyclic(|host| {
         let terminal = handles
             .as_ref()
-            .and_then(|handles| terminal_handles(ctx, handles, host.clone()));
+            .and_then(|handles| terminal_handles(ctx, handles, host.clone(), &mut composer_feed));
         NativeAttentionHost::new(
             Arc::clone(&inputs.pool),
             inputs.hub,
@@ -114,6 +112,9 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
     };
     let door = hook_extensions_with_backend(inputs, &mut parts.extensions, backend).await;
     parts.extensions.insert_shared(wake_host);
+    if let Some(feed) = composer_feed {
+        parts.extensions.insert(feed);
+    }
     let mut lane_drain = None;
     let served = bind_drain_consumers(ctx, parts, door, |_, _, drain| {
         lane_drain = drain;
@@ -287,6 +288,7 @@ fn terminal_handles(
     ctx: &FamilyContext,
     handles: &LaneHandles,
     host: Weak<NativeAttentionHost>,
+    feed: &mut Option<ComposerFeed>,
 ) -> Option<TerminalHandles> {
     let slot = present(
         ctx.extension::<RwLock<Option<Arc<Route>>>>(),
@@ -294,11 +296,13 @@ fn terminal_handles(
         "TerminalRouteSlot",
     )?;
     let observer = focus_observer(host, Arc::clone(&handles.wake), Arc::new(NativeWebChatWake));
-    let ledger = Arc::new(tokio::sync::Mutex::new(load_ledger(&handles.home)));
+    let (receiver, ledger, probe) =
+        ComposerFeed::start(handles.home.clone(), Arc::clone(&handles.pool), handles.hub);
+    *feed = Some(receiver);
     Some(TerminalHandles {
         route: Arc::new(SlotRoute::new(slot, observer)),
-        ledger: Arc::clone(&ledger),
-        probe: Arc::new(LedgerProbe(ledger)),
+        ledger,
+        probe,
         turn: Arc::new(TranscriptTurn::new(
             Arc::clone(&handles.pool),
             handles.hub,

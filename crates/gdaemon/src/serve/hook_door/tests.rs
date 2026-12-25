@@ -116,6 +116,7 @@ async fn proxy_hook_door_leaves_recovery_inbox_unregistered() -> Result<()> {
 
 const DRAIN: &str = "hook-inbox-drain";
 const PRUNE: &str = "hook-inbox-prune";
+const QUARANTINE: &str = "hook-quarantine-retention";
 const DEPLOYMENT: &str = "hook-inbox-periodic-fixture";
 const HOUR: Duration = Duration::from_secs(3_600);
 const EXPIRED_MARKER: &str = "expired-inbox-fixture-marker";
@@ -131,6 +132,10 @@ struct PeriodicInboxFixture {
 
 impl PeriodicInboxFixture {
     async fn new(home: &Path, pool: Arc<Pool>) -> Result<Self> {
+        Self::new_for_group(home, pool, DRAIN).await
+    }
+
+    async fn new_for_group(home: &Path, pool: Arc<Pool>, group: &str) -> Result<Self> {
         let fence = WriteFence::new(DEPLOYMENT, 1);
         pool.transaction::<_, TransactionError, _>(None, async |tx| {
             tx.execute(
@@ -158,7 +163,7 @@ impl PeriodicInboxFixture {
             .bind(&family);
         let groups = crate::periodic::steps::groups()
             .into_iter()
-            .filter(|group| group.group == DRAIN)
+            .filter(|row| row.group == group)
             .collect();
         let registry = Registry::new(groups);
         let native_families = ["hooks"].into_iter().collect();
@@ -172,11 +177,15 @@ impl PeriodicInboxFixture {
         };
         let members = NATIVE_STEPS
             .iter()
-            .filter(|entry| entry.group == DRAIN)
+            .filter(|entry| entry.group == group)
             .map(|entry| (entry.construct)(&context).map(|bound| (entry.step, bound)))
             .collect::<std::io::Result<Vec<_>>>()?;
-        if members.len() == 2 {
-            ensure!(registry.bind_cohort(DRAIN, members));
+        if group == DRAIN {
+            if members.len() == 2 {
+                ensure!(registry.bind_cohort(DRAIN, members));
+            }
+        } else if let [(step, bound)] = members.as_slice() {
+            ensure!(registry.bind_native(step, Arc::clone(bound)).is_ok());
         }
         Ok(Self {
             served,
@@ -538,6 +547,12 @@ async fn read_inbox_fence(pool: &Pool) -> bool {
 }
 
 async fn fixture_epoch(pool: &Pool, epoch: i64) -> Result<()> {
+    update_fixture_epoch(pool, epoch).await?;
+    pool.rebind_fence(WriteFence::new(DEPLOYMENT, epoch));
+    Ok(())
+}
+
+async fn update_fixture_epoch(pool: &Pool, epoch: i64) -> Result<()> {
     pool.transaction::<_, TransactionError, _>(None, async |tx| {
         tx.execute(
             "UPDATE deployment_runtime SET fencing_epoch = $1 WHERE deployment_token = $2",
@@ -547,8 +562,170 @@ async fn fixture_epoch(pool: &Pool, epoch: i64) -> Result<()> {
         Ok(())
     })
     .await?;
-    pool.rebind_fence(WriteFence::new(DEPLOYMENT, epoch));
     Ok(())
+}
+
+fn quarantine_anchor() -> Result<SystemTime> {
+    Ok(chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")?.into())
+}
+
+fn write_quarantine_file(path: &Path, value: &Value, modified: SystemTime) -> Result<()> {
+    let file = fs::File::create_new(path)?;
+    serde_json::to_writer(&file, value)?;
+    file.set_times(FileTimes::new().set_modified(modified))?;
+    Ok(())
+}
+
+fn quarantine_pair(
+    dir: &Path,
+    name: &str,
+    timestamp: &str,
+    payload_mtime: SystemTime,
+    sidecar_mtime: SystemTime,
+) -> Result<[PathBuf; 2]> {
+    let payload = dir.join(format!("{name}.json"));
+    let sidecar = dir.join(format!("{name}.json.meta.json"));
+    write_quarantine_file(&payload, &json!({}), payload_mtime)?;
+    write_quarantine_file(
+        &sidecar,
+        &json!({"quarantined_at": timestamp}),
+        sidecar_mtime,
+    )?;
+    Ok([payload, sidecar])
+}
+
+fn expired_quarantine_pair(dir: &Path, name: &str, anchor: SystemTime) -> Result<[PathBuf; 2]> {
+    quarantine_pair(dir, name, "2026-01-30T23:59:59Z", anchor, anchor)
+}
+
+#[test]
+fn native_quarantine_prunes_only_expired_entries_in_its_spool() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture = PeriodicInboxFixture::new_for_group(home.path(), pool, QUARANTINE).await?;
+        let quarantine = fixture.inbox.join("quarantine");
+        fs::create_dir(&quarantine)?;
+        let anchor = quarantine_anchor()?;
+        let cutoff = anchor - Duration::from_secs(86_400);
+        let old = cutoff - Duration::from_secs(1);
+        let expired = expired_quarantine_pair(&quarantine, "expired-timestamp", anchor)?;
+        let boundary = quarantine_pair(&quarantine, "cutoff", "2026-01-31T00:00:00Z", old, old)?;
+        let fresh = quarantine_pair(&quarantine, "fresh", "2026-01-31T00:00:01Z", old, old)?;
+        let expired_payload = quarantine_pair(&quarantine, "expired-payload", "bad", old, anchor)?;
+        let fresh_payload = quarantine_pair(&quarantine, "fresh-payload", "bad", anchor, old)?;
+        let orphan_sidecar = quarantine.join("orphan-sidecar.json.meta.json");
+        let orphan_payload = quarantine.join("orphan-payload.json");
+        write_quarantine_file(&orphan_sidecar, &json!({"quarantined_at": "bad"}), old)?;
+        write_quarantine_file(&orphan_payload, &json!({}), old)?;
+        let outside = expired_quarantine_pair(&fixture.inbox, "outside", anchor)?;
+        let claimed = fixture
+            .inbox
+            .join("n-1800000000000-held.json.test.claimed.tmp");
+        put_temp(&claimed, old)?;
+
+        let step = fixture
+            .registry
+            .native(QUARANTINE)
+            .context("native hook quarantine retention must bind")?;
+        inbox_step_ok(run_inbox_step(&step, anchor, false).await)?;
+        for path in expired
+            .into_iter()
+            .chain(expired_payload)
+            .chain([orphan_sidecar, orphan_payload])
+        {
+            ensure!(
+                !path.exists(),
+                "expired quarantine entry survives: {}",
+                path.display()
+            );
+        }
+        for path in boundary
+            .into_iter()
+            .chain(fresh)
+            .chain(fresh_payload)
+            .chain(outside)
+            .chain([claimed])
+        {
+            ensure!(
+                path.is_file(),
+                "quarantine changed a retained entry: {}",
+                path.display()
+            );
+        }
+        fixture.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn revoked_quarantine_attempt_preserves_expired_pair() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture =
+            PeriodicInboxFixture::new_for_group(home.path(), Arc::clone(&pool), QUARANTINE).await?;
+        let quarantine = fixture.inbox.join("quarantine");
+        fs::create_dir(&quarantine)?;
+        let anchor = quarantine_anchor()?;
+        let live = expired_quarantine_pair(&quarantine, "live", anchor)?;
+        ensure!(
+            read_inbox_fence(&pool).await,
+            "the current DB fence permits the pass"
+        );
+        let step = fixture
+            .registry
+            .native(QUARANTINE)
+            .context("native hook quarantine retention must bind")?;
+        inbox_step_ok(run_inbox_step(&step, anchor, false).await)?;
+        ensure!(live.iter().all(|path| !path.exists()));
+
+        let stopped = expired_quarantine_pair(&quarantine, "stopped", anchor)?;
+        ensure!(
+            !run_inbox_step(&step, anchor, true).await.ok,
+            "stop must refuse the pass"
+        );
+        ensure!(stopped.iter().all(|path| path.is_file()));
+
+        let superseded = expired_quarantine_pair(&quarantine, "superseded", anchor)?;
+        update_fixture_epoch(&pool, 2).await?;
+        ensure!(
+            pool.capture_fence_for(&WriteFence::new(DEPLOYMENT, 1))
+                .is_some()
+        );
+        ensure!(
+            !read_inbox_fence(&pool).await,
+            "the old fence cannot read after DB supersession"
+        );
+        ensure!(
+            !run_inbox_step(&step, anchor, false).await.ok,
+            "DB supersession must refuse the pass"
+        );
+        ensure!(superseded.iter().chain(&stopped).all(|path| path.is_file()));
+        fixture.shutdown().await;
+        Ok(())
+    })?;
+
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let fixture =
+            PeriodicInboxFixture::new_for_group(home.path(), Arc::clone(&pool), QUARANTINE).await?;
+        let quarantine = fixture.inbox.join("quarantine");
+        fs::create_dir(&quarantine)?;
+        let anchor = quarantine_anchor()?;
+        let expired = expired_quarantine_pair(&quarantine, "locally-revoked", anchor)?;
+        let step = fixture
+            .registry
+            .native(QUARANTINE)
+            .context("native hook quarantine retention must bind")?;
+        ensure!(read_inbox_fence(&pool).await);
+        pool.revoke_fence();
+        ensure!(
+            !run_inbox_step(&step, anchor, false).await.ok,
+            "local revoke must refuse the pass"
+        );
+        ensure!(expired.iter().all(|path| path.is_file()));
+        fixture.shutdown().await;
+        Ok(())
+    })
 }
 
 async fn observe_replay_capture(

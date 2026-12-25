@@ -10,6 +10,7 @@
 //! share one `ActivityPulse` the row can read. The handles come from the shared `lane_handles`
 //! helper, updated in place, so no new `LaneHandles` literal is added.
 
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -38,7 +39,7 @@ use gobby_workflows::event::HookResponse;
 use postgres::types::ToSql;
 use serde_json::{Value, json};
 
-use crate::hook_execution::saved_results::claims;
+use crate::hook_execution::claims;
 use crate::hook_execution::{
     Checkouts, Delivery, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT, Recorder, SESSION,
     admitted, allow, claude_render_for, hub_tool_call, lane_handles, node, run, unverified, uuid,
@@ -497,7 +498,9 @@ fn a_claimed_task_session_event_reaches_rules_with_task_context() -> Result<()> 
 fn claude_root(hub: &Hub) -> Result<PathBuf> {
     let root = hub.home.join(".claude/projects");
     std::fs::create_dir_all(&root)?;
+    #[cfg(unix)]
     std::fs::set_permissions(hub.home.join(".claude"), PermissionsExt::from_mode(0o700))?;
+    #[cfg(unix)]
     std::fs::set_permissions(&root, PermissionsExt::from_mode(0o700))?;
     Ok(root)
 }
@@ -513,8 +516,10 @@ fn escaped(cwd: &str) -> String {
 fn write_transcript(path: &Path) -> Result<()> {
     let parent = path.parent().context("a transcript has a folder")?;
     std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
     std::fs::set_permissions(parent, PermissionsExt::from_mode(0o700))?;
     std::fs::write(path, "{\"type\":\"user\"}\n")?;
+    #[cfg(unix)]
     std::fs::set_permissions(path, PermissionsExt::from_mode(0o600))?;
     Ok(())
 }
@@ -612,6 +617,7 @@ fn a_local_tool_hook_records_the_moved_in_root_transcript() -> Result<()> {
     set_status(&hub, SESSION, "active")?;
     let brain = hub.home.join(".gemini/antigravity-cli/brain");
     std::fs::create_dir_all(&brain)?;
+    #[cfg(unix)]
     for folder in [
         ".gemini",
         ".gemini/antigravity-cli",
@@ -692,6 +698,7 @@ fn an_outside_root_transcript_leaves_the_stored_path_unchanged() -> Result<()> {
 /// refused before any read or row update: the stored path stays as seeded (Rust
 /// raw_read.rs:285-320 confines the resolved path; paths.rs:110-120 `confine`).
 #[test]
+#[cfg(unix)]
 fn a_path_resolving_outside_the_roots_leaves_the_stored_path_unchanged() -> Result<()> {
     let hub = active_hub()?;
     let root = claude_root(&hub)?;

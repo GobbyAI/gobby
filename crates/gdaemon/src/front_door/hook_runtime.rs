@@ -3,7 +3,7 @@
 
 pub mod allow_audit;
 mod command_effects;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use command_effects::command_host as test_command_host;
 mod gateway;
 pub mod gateway_slot;
@@ -14,6 +14,7 @@ pub mod hook_extensions;
 pub mod observer_host;
 pub mod path_host;
 pub mod policy;
+pub(crate) mod pre_dispatch_failure;
 pub mod proxy_hooks;
 
 #[cfg(test)]

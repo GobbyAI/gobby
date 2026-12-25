@@ -420,8 +420,10 @@ pub(super) fn facts(context: &LifecycleContext<'_>) -> Map<String, Value> {
             facts.insert(name.into(), json!(""));
         }
     }
-    // hooks.py:75-77 and :745-811.
-    if !matches!(event, HookEventType::AfterAgent | HookEventType::Stop) {
+    // hooks.py:75-77 and :745-811: a turn end with a session leaves these to its analyzers.
+    if !matches!(event, HookEventType::AfterAgent | HookEventType::Stop)
+        || context.session_id.is_none()
+    {
         for (name, value) in [
             ("found_work_shirk", json!(false)),
             ("found_work_shirk_confirmed", json!(false)),

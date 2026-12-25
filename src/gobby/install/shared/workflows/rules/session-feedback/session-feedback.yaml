@@ -1,4 +1,4 @@
-version: "1.1.0"
+version: "2.0.0"
 tags: [session-feedback, lifecycle, gobby, default]
 
 rules:
@@ -31,53 +31,3 @@ rules:
       - type: set_variable
         variable: _gobby_feedback_epoch_submitted
         value: true
-      # Context resets re-arm the epoch flag but keep this list, so answered
-      # closures are never surveyed again after a (handoff) compaction.
-      - type: set_variable
-        variable: _gobby_feedback_surveyed_closures
-        value: "[item.get('closure_id') for item in variables.get('_memory_pending_task_reviews') or [] if isinstance(item, dict)]"
-
-  review-gobby-session-feedback-on-stop:
-    description: "Request one bounded Gobby-experience survey after completed work"
-    event: turn_end
-    enabled: true
-    priority: 3
-    when: >
-      variables.get('_gobby_feedback_survey_active')
-      and not variables.get('_gobby_feedback_epoch_submitted')
-      and any(
-        isinstance(item, dict)
-        and item.get('closure_id') not in (variables.get('_gobby_feedback_surveyed_closures') or [])
-        for item in variables.get('_memory_pending_task_reviews') or []
-      )
-      and not has_durable_stop_wait()
-    effects:
-      - type: block
-        reason: |
-          Perform one bounded Gobby-experience survey using only first-hand
-          evidence from this session. Submit it through `gobby-sessions:feedback` with
-          at most 3 observations: source, kind (friction | bug | noise | surprise
-          | missing-affordance | useful | other; 'other' needs
-          kind_other_label), evidence, impact, frequency (once | repeated |
-          always); optional suggestion and disposition (worked-around |
-          filed-task | fixed | escalated | noted). Most sessions should send
-          `observations: []` through feedback; this is valid and writes no rows.
-          Submission alone satisfies this gate. It does not call for a handoff, so
-          do not call `set_handoff` for it; it does not mark feedback human-reviewed.
-
-          source must name a Gobby surface: gobby-<server>:<tool>;
-          <surface>:<name> where surface is rule, hook, skill, workflow, agent,
-          pipeline, prompt, cli, binary, daemon, ui, docs, or config; or a path
-          starting with src/gobby/, crates/, web/src/, or docs/.
-
-          This survey is about Gobby, not the current repository's product.
-          Concrete defects in the current repo remain Found Work, as does an
-          actionable Gobby defect you observed. 'fixed' means you created the task
-          claimed and closed it, or it remains claimed and in progress; put its
-          #N ref in evidence. 'escalated' means you handed it to its active owner
-          via send_message; put the owner session ref in evidence. 'filed-task'
-          is rung 3 only: the #N task carries needs-decision, needs-planning, or clean-window and
-          its description explains why rungs 1 and 2 do not apply. An unlabeled
-          or unclaimed filing is shirked found work: the stop gate blocks on it
-          and the nightly digest flags it. Every other disposition for a defect
-          is shirked. Omit secrets, private user content, and transcript dumps.

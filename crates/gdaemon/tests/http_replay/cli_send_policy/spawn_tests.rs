@@ -4,6 +4,8 @@
 //! expanded, the argv the Python recorder ran. Each probe is a POSIX `sh` script that uses only
 //! shell builtins, so it runs whatever `PATH` the observer gives it.
 
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 

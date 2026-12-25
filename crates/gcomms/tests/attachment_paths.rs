@@ -7,17 +7,22 @@
 //! `[Errno 62]`). The public OSError text is `[Errno N] <strerror>` and names no path at all
 //! (L11): not the caller's own text, nor a resolved, cwd-joined or symlink-target path.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::{Component, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
 use gobby_comms::attachment_send::{
     ATTACHMENT_CAP_KEY, PathRefusal, ResolveFailure, WORKSPACE_STORE_UNAVAILABLE, attachment_cap,
-    expand_requested, failure_text, guess_content_type, resolve_strict, within,
+    expand_requested, failure_text, guess_content_type,
 };
+#[cfg(unix)]
+use gobby_comms::attachment_send::{resolve_strict, within};
 use gobby_core::family::ConfigEpoch;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
 fn canonical(path: &Path) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(path)?)
 }
@@ -137,6 +142,7 @@ fn strict_resolution_follows_symlinks() -> Result<()> {
 }
 
 /// The number of `Normal` components of `path`.
+#[cfg(unix)]
 fn depth(path: &Path) -> usize {
     path.components()
         .filter(|component| matches!(component, Component::Normal(_)))

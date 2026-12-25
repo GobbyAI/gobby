@@ -473,6 +473,10 @@ impl Fixture {
     }
 
     async fn over(address: SocketAddr, inbox: Inbox) -> Self {
+        Self::over_with_auth(address, inbox, auth()).await
+    }
+
+    async fn over_with_auth(address: SocketAddr, inbox: Inbox, auth: Arc<AuthState>) -> Self {
         let seen: SeenLog = Arc::default();
         let bag = ScriptedDispatchBag::default();
         let registry = ToolRegistry::new(vec![
@@ -502,7 +506,8 @@ impl Fixture {
                 AliasTable::new([(INNER_ALIAS.into(), INNER.into())])
                     .expect("a single-hop alias table"),
             );
-        let client = CompatClient::new(InternalCaller::new(door_state(address)), 1024 * 1024, 2);
+        let state = FrontDoorState::new(address, BackendState::Down, auth);
+        let client = CompatClient::new(InternalCaller::new(state), 1024 * 1024, 2);
         let proxy = Arc::new(ProxyBackend::new(
             Arc::clone(&policy) as Arc<dyn PreDispatch>,
             client,
@@ -1850,6 +1855,7 @@ async fn only_the_trusted_pipeline_binding_carries_step_provenance() {
 mod hook_session;
 #[path = "tests/memory_scope.rs"]
 mod memory_scope;
+#[cfg(unix)]
 #[path = "tests/nested_capture_scope.rs"]
 mod nested_capture_scope;
 #[path = "tests/nested_read_only.rs"]

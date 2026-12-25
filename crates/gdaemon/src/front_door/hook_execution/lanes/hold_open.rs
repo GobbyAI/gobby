@@ -24,14 +24,16 @@ use gobby_sessions::model::SessionRow;
 use gobby_tasks::git::require_root;
 use gobby_workflows::definitions::PermissionDecision;
 use gobby_workflows::event::{HookDecision, HookResponse};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use super::{HoldInput, HoldOpen, Interactions, LaneHandles};
 use crate::front_door::hook_runtime::hold_open::{
     Delivery, Hook, Host, Interaction, Session, apply,
 };
+use crate::hold_open_interactions::HoldAuthorityUnavailable;
 
 /// `GLOBAL_APPROVAL_RULES_CONFIG_KEY` (tool_approvals.py:24).
 const GLOBAL_RULES_KEY: &str = "tool_approvals.global_rules";
@@ -82,7 +84,13 @@ impl HoldOpen for HoldOpenLane {
             if !self.can_hold(input.scope) {
                 return Ok(None);
             }
-            let host = SessionHost { lane: self, row };
+            let host = SessionHost {
+                lane: self,
+                row,
+                authority: input.authority,
+                deadline: Instant::now() + input.write_timeout,
+                write_timeout: input.write_timeout,
+            };
             let held = apply(
                 &host,
                 Delivery {
@@ -97,7 +105,13 @@ impl HoldOpen for HoldOpenLane {
                     adapter_denied: encodes_denial(input.result),
                 },
             )
-            .await?;
+            .await;
+            let held = match held {
+                Err(error) if error.is::<HoldAuthorityUnavailable>() => Some(json!({
+                    "decision": "deny", "reason": HoldAuthorityUnavailable.to_string()
+                })),
+                other => other?,
+            };
             held.map(|answer| live_interaction_response(&input, answer))
                 .transpose()
         })
@@ -149,6 +163,9 @@ fn live_interaction_response(
 struct SessionHost<'a> {
     lane: &'a HoldOpenLane,
     row: &'a SessionRow,
+    authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+    deadline: Instant,
+    write_timeout: std::time::Duration,
 }
 
 impl SessionHost<'_> {
@@ -196,7 +213,9 @@ impl Host for SessionHost<'_> {
     ) -> BoxFut<'a, anyhow::Result<bool>> {
         Box::pin(async move {
             let session = session_approval_rules(self.row.approved_tools_json.as_ref());
-            let project = self.project_rules().await?;
+            let project = timeout_at(self.deadline, self.project_rules())
+                .await
+                .map_err(|_| HoldAuthorityUnavailable)??;
             let global = global_approval_rules(
                 self.lane
                     .config
@@ -211,7 +230,11 @@ impl Host for SessionHost<'_> {
     }
 
     fn pending_count(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<usize>> {
-        Box::pin(async move { self.interactions()?.pending_count(session).await })
+        Box::pin(async move {
+            timeout_at(self.deadline, self.interactions()?.pending_count(session))
+                .await
+                .map_err(|_| HoldAuthorityUnavailable)?
+        })
     }
 
     fn resolve<'a>(
@@ -222,7 +245,14 @@ impl Host for SessionHost<'_> {
     ) -> BoxFut<'a, anyhow::Result<Value>> {
         Box::pin(async move {
             self.interactions()?
-                .resolve(session, source, interaction)
+                .resolve(
+                    session,
+                    source,
+                    interaction,
+                    self.authority,
+                    self.deadline,
+                    self.write_timeout,
+                )
                 .await
         })
     }

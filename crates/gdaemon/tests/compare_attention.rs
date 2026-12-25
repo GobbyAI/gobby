@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use super::{
     Body, FrontDoorState, JSON, Method, Request, RouteBackend, RouteFamily, RouteTable, StatusCode,
     TIMEOUT, WRITE_OK, compare_state, json, log_path, python, record, records, reply, report,

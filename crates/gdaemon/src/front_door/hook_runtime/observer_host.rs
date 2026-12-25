@@ -163,6 +163,7 @@ fn transcript_lines(mut file: File, tail: Option<u64>) -> io::Result<String> {
 }
 
 /// Use the shared read-only terminal resolver for the admitted session row.
+#[cfg(unix)]
 pub async fn terminal_live(pool: &Pool, row: &SessionRow) -> ObserverRead<bool> {
     let result = crate::terminal_tools::terminal_for_session(
         pool,
@@ -184,6 +185,11 @@ pub async fn terminal_live(pool: &Pool, row: &SessionRow) -> ObserverRead<bool> 
             _ => ObserverRead::Unavailable,
         },
     }
+}
+
+#[cfg(windows)]
+pub async fn terminal_live(_pool: &Pool, _row: &SessionRow) -> ObserverRead<bool> {
+    ObserverRead::Unavailable
 }
 
 pub async fn checkout_root(raw: &str) -> ObserverRead<String> {
