@@ -89,7 +89,9 @@ pub fn spoiled_fence_failures(
             let own = line.contains(CLASSIFICATION_FAILED) && line.contains(FENCE_UNRECORDED);
             let step = line.contains("recovery step ") && line.contains(" failed:");
             let routine = line.contains(" - INFO ") || line.contains(" - DEBUG ");
-            (!own && (step || line.contains(run_id) && !routine))
+            // A Python reader that takes the array for an object names its type, not the run.
+            let tripped = line.contains("'list' object");
+            (!own && (step || tripped || line.contains(run_id) && !routine))
                 .then(|| format!("{log} reports another failure: {line}"))
         }));
     }
