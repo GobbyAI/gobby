@@ -14,6 +14,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::analyzer::SHELL_TOOLS;
+use crate::http::resolve_path;
 
 /// `SAFE_MCP_PROXY_TOOLS` (tool_approvals.py:37-46).
 pub const SAFE_MCP_PROXY_TOOLS: &[&str] = &[
@@ -98,7 +99,7 @@ static BASH_WRITE_PATTERNS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// `canonicalize_shell_tool_name`: shell aliases become `Bash`.
-fn canonicalize_shell_tool_name(tool_name: &str) -> &str {
+pub fn canonicalize_shell_tool_name(tool_name: &str) -> &str {
     if SHELL_TOOLS.contains(&tool_name) {
         "Bash"
     } else {
@@ -328,35 +329,233 @@ pub struct PlanScratch<'a> {
     pub temp_roots: &'a [PathBuf],
 }
 
+/// Providers and their directory in the user's home (`provider_metadata`, providers/registry.py).
+const PROVIDER_DIRECTORIES: [(&str, &str); 5] = [
+    ("claude", ".claude"),
+    ("codex", ".codex"),
+    ("droid", ".factory"),
+    ("grok", ".grok"),
+    ("agy", ".gemini"),
+];
+
+impl PlanScratch<'_> {
+    /// `is_plan_scratch_path` (providers/path_policy.py:89) for a path that is already absolute
+    /// and resolved. A provider directory takes precedence over the temporary directories.
+    fn admits(&self, target: &Path) -> bool {
+        let Some(home) = resolve_path(self.home) else {
+            return false;
+        };
+        let mut roots = Vec::new();
+        for (provider, directory) in PROVIDER_DIRECTORIES {
+            let Some(root) = resolve_path(&home.join(directory)) else {
+                return false;
+            };
+            roots.push((provider == self.provider, root));
+        }
+        let Some((_, own)) = roots.iter().find(|(active, _)| *active) else {
+            return false;
+        };
+        if !own.starts_with(&home) {
+            return false;
+        }
+        if let Some((_, root)) = roots.iter().find(|(_, root)| target.starts_with(root)) {
+            return root == own;
+        }
+        self.temp_roots
+            .iter()
+            .filter_map(|root| resolve_path(root))
+            .any(|root| target.starts_with(root))
+    }
+}
+
+/// `_WRITE_PATH_KEYS` (tool_approvals.py:111-117).
+const WRITE_PATH_KEYS: [&str; 5] = [
+    "file_path",
+    "path",
+    "notebook_path",
+    "target_file",
+    "target_path",
+];
+
+/// Whether this tool writes files named by its input.
+pub fn is_structured_write(tool_name: &str) -> bool {
+    matches!(tool_name, "Write" | "Edit" | "NotebookEdit")
+}
+
+/// A usable path: text that is not blank.
+fn path_text(value: &Value) -> Option<&str> {
+    value.as_str().filter(|path| !strip(path).is_empty())
+}
+
+fn keyed_paths(input: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    WRITE_PATH_KEYS
+        .iter()
+        .filter_map(|key| input.get(*key).and_then(path_text))
+}
+
+fn items<'a>(input: &'a Map<String, Value>, key: &str) -> impl Iterator<Item = &'a Value> {
+    input
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// The new names a change gives its file, beside its path or inside its kind.
+fn move_paths(change: &Map<String, Value>) -> impl Iterator<Item = &Value> {
+    [
+        change.get("move_path"),
+        change.get("kind").and_then(|kind| kind.get("move_path")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|path| !path.is_null())
+}
+
 /// Every path a call writes, in order and without repeats (`extract_write_paths`,
 /// tool_approvals.py:413).
-pub fn extract_write_paths(_tool_name: &str, _input: &Map<String, Value>) -> Vec<String> {
-    Vec::new()
+pub fn extract_write_paths(tool_name: &str, input: &Map<String, Value>) -> Vec<String> {
+    let mut paths = Vec::new();
+    if is_structured_write(tool_name) {
+        paths.extend(keyed_paths(input));
+        paths.extend(items(input, "file_paths").filter_map(path_text));
+    }
+    for change in items(input, "changes").filter_map(Value::as_object) {
+        paths.extend(keyed_paths(change));
+    }
+    let mut seen = HashSet::new();
+    paths.retain(|path| seen.insert(*path));
+    paths.into_iter().map(str::to_owned).collect()
+}
+
+/// The paths the guards judge: the written paths and, unlike Python, the paths a change moves
+/// its file to.
+fn guarded_paths(tool_name: &str, input: &Map<String, Value>) -> Vec<String> {
+    let mut paths = extract_write_paths(tool_name, input);
+    paths.extend(
+        items(input, "changes")
+            .filter_map(Value::as_object)
+            .flat_map(move_paths)
+            .filter_map(path_text)
+            .map(str::to_owned),
+    );
+    paths
+}
+
+/// Whether a structured write names its targets in full: at least one, and no target field that
+/// the guards would have to skip.
+pub fn has_readable_write_targets(input: &Map<String, Value>) -> bool {
+    let keys_are_readable = |fields: &Map<String, Value>| {
+        WRITE_PATH_KEYS
+            .iter()
+            .filter_map(|key| fields.get(*key))
+            .all(|path| path_text(path).is_some())
+    };
+    let list_is_readable = input.get("file_paths").is_none_or(|paths| {
+        paths
+            .as_array()
+            .is_some_and(|paths| paths.iter().all(|path| path_text(path).is_some()))
+    });
+    let changes_are_readable = input.get("changes").is_none_or(|changes| {
+        changes.as_array().is_some_and(|changes| {
+            !changes.is_empty()
+                && changes.iter().all(|change| {
+                    change.as_object().is_some_and(|change| {
+                        keys_are_readable(change)
+                            && keyed_paths(change).next().is_some()
+                            && move_paths(change).all(|path| path_text(path).is_some())
+                    })
+                })
+        })
+    });
+    keys_are_readable(input)
+        && list_is_readable
+        && changes_are_readable
+        && (keyed_paths(input).next().is_some()
+            || items(input, "file_paths").next().is_some()
+            || items(input, "changes").next().is_some())
+}
+
+/// Where a write lands, with links followed. None when that is unknown, which includes a path
+/// that starts with `~`: whether it is expanded depends on the tool.
+fn resolve_target(path: &str, root: &Path) -> Option<PathBuf> {
+    if path.trim_start().starts_with('~') {
+        return None;
+    }
+    resolve_path(&root.join(path))
+}
+
+/// `is_project_plan_artifact_path` (providers/path_policy.py:182) for resolved paths.
+fn is_plan_artifact(target: &Path, root: &Path) -> bool {
+    target
+        .strip_prefix(root.join(".gobby/plans"))
+        .is_ok_and(|plan| plan.extension().is_some_and(|suffix| suffix == "md"))
 }
 
 /// Whether plan mode admits a structured write (`are_plan_mode_write_paths_allowed`,
 /// tool_approvals.py:451).
 pub fn are_plan_mode_write_paths_allowed(
-    _tool_name: &str,
-    _input: &Map<String, Value>,
-    _root: &Path,
-    _scratch: &PlanScratch<'_>,
+    tool_name: &str,
+    input: &Map<String, Value>,
+    root: &Path,
+    scratch: &PlanScratch<'_>,
 ) -> bool {
-    false
+    let paths = guarded_paths(tool_name, input);
+    let Some(root) = resolve_path(root) else {
+        return false;
+    };
+    is_structured_write(tool_name)
+        && !paths.is_empty()
+        && paths.iter().all(|path| {
+            resolve_target(path, &root).is_some_and(|target| {
+                is_plan_artifact(&target, &root)
+                    || (Path::new(path).is_absolute()
+                        && !target.starts_with(&root)
+                        && scratch.admits(&target))
+            })
+        })
 }
 
 /// The first written path outside the repository (`find_out_of_repo_write_path`,
 /// tool_approvals.py:485). A path that cannot be resolved counts as outside.
 pub fn find_out_of_repo_write_path(
-    _tool_name: &str,
-    _input: &Map<String, Value>,
-    _root: &Path,
-    _scratch: Option<&PlanScratch<'_>>,
+    tool_name: &str,
+    input: &Map<String, Value>,
+    root: &Path,
+    scratch: Option<&PlanScratch<'_>>,
 ) -> Option<String> {
-    None
+    let resolved_root = resolve_path(root);
+    guarded_paths(tool_name, input).into_iter().find(|path| {
+        let Some(root) = &resolved_root else {
+            return true;
+        };
+        !resolve_target(path, root).is_some_and(|target| {
+            target.starts_with(root)
+                || (Path::new(path).is_absolute()
+                    && scratch.is_some_and(|scratch| scratch.admits(&target)))
+        })
+    })
 }
 
-/// Whether an MCP proxy call may write (`_is_write_mcp_call`, chat_session_permissions.py).
-pub fn is_write_mcp_call(_input: &Map<String, Value>) -> bool {
-    false
+/// Whether an MCP proxy call may write (`_is_write_mcp_call`, chat_session_permissions.py). A
+/// missing or unreadable tool name may.
+pub fn is_write_mcp_call(input: &Map<String, Value>) -> bool {
+    const READ_ONLY_PREFIXES: [&str; 8] = [
+        "get_",
+        "list_",
+        "search_",
+        "find_",
+        "read_",
+        "recall_",
+        "blast_",
+        "recommend_",
+    ];
+    !input
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| {
+            READ_ONLY_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
 }
