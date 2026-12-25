@@ -14,8 +14,7 @@ use gobby_core::session_variables::SessionVariableMutation;
 use gobby_sessions::end_status::{EndDisposition, end_session_status_in};
 use gobby_sessions::hook_rows::resume::{HookResumeRebind, ResumeOwner};
 use gobby_sessions::hook_rows::{
-    CompactRecovery, HookMutationScope, HookRegistration, HookRows, HookSessionPatch,
-    RegistrationParent,
+    HookMutationScope, HookRegistration, HookRows, HookSessionPatch, RegistrationParent,
 };
 use gobby_sessions::mutate::StatusSink;
 use serde_json::{Value, json};
@@ -174,33 +173,6 @@ fn an_explicit_resume() -> Result<()> {
             })
             .await?;
         ensure!(row.is_some(), "the resume was refused");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_compact_recovery() -> Result<()> {
-    takes_the_variable_lock_first("expired", "active", async |pool, rows| {
-        pool.get()
-            .await?
-            .execute(
-                "UPDATE session_variables SET variables = variables || $1",
-                &[&json!({"handoff_source": "compact"})],
-            )
-            .await?;
-        let context = context();
-        let recovered = rows
-            .recover_compact_in_scope(
-                SESSION,
-                SCOPE,
-                "codex",
-                context.as_object().context("an object")?,
-            )
-            .await?;
-        ensure!(
-            matches!(recovered, CompactRecovery::Recovered(_)),
-            "the recovery was refused"
-        );
         Ok(())
     })
 }

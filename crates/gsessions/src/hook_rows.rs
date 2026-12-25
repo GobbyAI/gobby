@@ -25,7 +25,7 @@ use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::PERSONAL_PROJECT_ID;
-use gobby_core::session_variables::mutate_in;
+use gobby_core::session_variables::{SessionVariableMutation, mutate_in};
 use serde_json::{Map, Value, json};
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
@@ -443,6 +443,11 @@ impl<'a> HookRows<'a> {
         }
         self.pool
             .transaction(None, async |tx| -> Result<_, StatusMutationError> {
+                // A status can bring an ended session back, which takes this lock first.
+                if patch.status.is_some() {
+                    tx.acquire_lock(&SessionVariableMutation { session_id })
+                        .await?;
+                }
                 let current = locked_row(tx, session_id).await?;
                 if let Some(status) = patch.status {
                     validate_transition(

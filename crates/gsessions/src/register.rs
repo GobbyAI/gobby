@@ -300,18 +300,19 @@ pub(crate) async fn register_with_details(
 
     let mut existing = find(tx, registration, Some(registration.project_id)).await?;
     if existing.is_none() && details.reuse_any_project {
-        if let Some(elsewhere) = find(tx, registration, None).await? {
-            let statement = format!("{SELECT_SESSIONS} WHERE s.id = $1 FOR UPDATE OF s");
-            existing = tx.query_opt_as(&statement, &[&elsewhere.id]).await?;
-            if existing.is_none() {
-                return Err(RegisterError::Disappeared);
-            }
-        }
+        existing = find(tx, registration, None).await?;
     } else if existing.is_none() {
         tx.acquire_lock(&SessionLock::Recovery(registration.project_id))
             .await?;
-        if let Some(elsewhere) = find(tx, registration, None).await? {
-            existing = move_to_project(tx, elsewhere.id, registration.project_id).await?;
+        if let Some(elsewhere) = newest(tx, registration, None).await? {
+            // The move takes the sequence lock, which comes before the variable lock.
+            tx.acquire_lock(&SessionLock::Sequence(registration.project_id))
+                .await?;
+            tx.acquire_lock(&SessionVariableMutation {
+                session_id: elsewhere,
+            })
+            .await?;
+            existing = move_to_project(tx, elsewhere, registration.project_id).await?;
             if existing.is_none() {
                 return Err(RegisterError::Disappeared);
             }
@@ -434,32 +435,57 @@ async fn refuse_foreign_owner(
 /// The row holding this external identity in `project`, or the most recently updated one
 /// in any project.
 ///
-/// The row in `project` stays locked until the transaction ends, so `reuse` decides on a
-/// status that no other writer can change. A row from elsewhere is locked by its move.
+/// It stays locked until the transaction ends, so `reuse` decides on a status that no other
+/// writer can change. `reuse` can bring an ended session back, so the session's variable lock
+/// comes before its row.
 async fn find(
     tx: &Transaction<'_>,
     registration: &Registration<'_>,
     project: Option<Uuid>,
-) -> Result<Option<SessionRow>, TransactionError> {
-    let lock = if project.is_some() {
-        " FOR UPDATE OF s"
-    } else {
-        ""
+) -> Result<Option<SessionRow>, RegisterError> {
+    let Some(session_id) = newest(tx, registration, project).await? else {
+        return Ok(None);
     };
+    tx.acquire_lock(&SessionVariableMutation { session_id })
+        .await?;
     let statement = format!(
-        "{SELECT_SESSIONS} WHERE s.external_id = $1 AND s.source = $2 AND s.session_type = $3
-         AND ($4::uuid IS NULL OR s.project_id = $4) ORDER BY s.updated_at DESC LIMIT 1{lock}"
+        "{SELECT_SESSIONS} WHERE s.id = $1 AND s.external_id = $2 AND s.source = $3
+         AND s.session_type = $4 AND ($5::uuid IS NULL OR s.project_id = $5) FOR UPDATE OF s"
     );
-    tx.query_opt_as(
-        &statement,
-        &[
-            &registration.external_id,
-            &registration.source,
-            &TERMINAL,
-            &project,
-        ],
-    )
-    .await
+    let row = tx
+        .query_opt_as(
+            &statement,
+            &[
+                &session_id,
+                &registration.external_id,
+                &registration.source,
+                &TERMINAL,
+                &project,
+            ],
+        )
+        .await?;
+    row.map(Some).ok_or(RegisterError::Disappeared)
+}
+
+/// The ID of the row [`find`] locks, read without a lock.
+async fn newest(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+    project: Option<Uuid>,
+) -> Result<Option<Uuid>, TransactionError> {
+    let row = tx
+        .query_opt(
+            "SELECT id FROM sessions WHERE external_id = $1 AND source = $2 AND session_type = $3
+             AND ($4::uuid IS NULL OR project_id = $4) ORDER BY updated_at DESC LIMIT 1",
+            &[
+                &registration.external_id,
+                &registration.source,
+                &TERMINAL,
+                &project,
+            ],
+        )
+        .await?;
+    Ok(row.map(|row| row.try_get(0)).transpose()?)
 }
 
 /// Python's `update_existing_session`. An expired terminal session is returned untouched,
