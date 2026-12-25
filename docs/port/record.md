@@ -3612,6 +3612,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 
 <!-- gport:kept debt:AI-1B -->
 - Python's vision extraction feature (`GET /api/llm/vision/status`, `POST /api/llm/vision/extract`, the `vision_extract` capability and grant, the vision temp sweep and Telegram sticker vision descriptions) was removed rather than ported, on Josh's decision of 2026-11-30: "We can probably cut the vision code." and "Make it so". Chat image input stays in scope.
+- #27224. Python requires a schema for Claude JSON generation and passes it to the Agent SDK as an output constraint. Rust uses the existing Claude CLI text stream, asks for a JSON object, and checks the parsed reply locally when the caller supplies a validator. An invalid reply advances candidate selection. Revisit the schema constraint if local validation frequently rejects Claude replies in production.
 <!-- gport:end debt:AI-1B -->
 
 ### AI-1C: AI-1C: providers routes (health seam, provider list and model catalog, usage)

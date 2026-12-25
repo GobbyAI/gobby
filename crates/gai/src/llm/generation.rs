@@ -33,6 +33,8 @@ const BREAKER_MAX_KEYS: usize = 256;
 const PROMPT_ECHO_PREFIX_MIN_CHARS: usize = 200;
 /// `_OUTPUT_VALIDATION_ERROR_MAX_CHARS` (_text_generation_helpers.py:20).
 const OUTPUT_VALIDATION_ERROR_MAX_CHARS: usize = 500;
+const CLI_JSON_INSTRUCTION: &str =
+    "Respond with a single valid JSON object. Do not include markdown.";
 /// The `spawn_cold_max_concurrency` default when no configuration is published yet.
 const DEFAULT_SPAWN_COLD_CONCURRENCY: u64 = 3;
 
@@ -400,10 +402,13 @@ impl TextGenerationService {
             attempt.provider.as_deref(),
             attempt.model.as_deref(),
         )?;
-        if input.format == GenerationFormat::Json
-            && !(binding.adapter_style == AdapterStyle::OpenaiCompatible
-                && binding.metadata["protocol"] == "openai-compatible")
-        {
+        let chat_endpoint = is_chat_endpoint(binding);
+        let cli_json = input.format == GenerationFormat::Json
+            && !chat_endpoint
+            && (binding.provider.starts_with("endpoint:") || adapters::supports(&binding.provider));
+        let endpoint_json = binding.adapter_style == AdapterStyle::OpenaiCompatible
+            && binding.metadata["protocol"] == "openai-compatible";
+        if input.format == GenerationFormat::Json && !(cli_json || endpoint_json) {
             return Err(GenerationError::Unavailable(CapabilityUnavailable {
                 provider: Some(binding.provider.clone()),
                 model: attempt.model.clone(),
@@ -417,7 +422,6 @@ impl TextGenerationService {
             .clone()
             .filter(|model| !model.is_empty())
             .or_else(|| binding.models.first().cloned());
-        let chat_endpoint = is_chat_endpoint(binding);
         if chat_endpoint {
             endpoint::check_authority(&self.state, config, binding)?;
         }
@@ -440,6 +444,11 @@ impl TextGenerationService {
             adapter = native_adapter(&self.state, config, binding) => adapter?,
             _ = cancellation_requested(signal.clone()) => return Err(cancellation_error().into()),
         };
+        let cli_request = cli_json.then(|| cli_json_request(input.request));
+        let input = GenerationInput {
+            request: cli_request.as_ref().unwrap_or(input.request),
+            ..input
+        };
         let outcome = self
             .admitted(input, &attempt, binding, adapter, budgets, signal)
             .await;
@@ -456,8 +465,13 @@ impl TextGenerationService {
         };
         self.breaker().record_success(&key, Instant::now());
         validate_output(input.request, &result.text)?;
+        let text = if cli_json {
+            cli_json_text(result.text)
+        } else {
+            result.text
+        };
         Ok(TextGenerationResult {
-            text: result.text,
+            text,
             provider: binding.provider.clone(),
             model,
             usage: result.usage,
@@ -661,6 +675,39 @@ fn aggregate_failure(errors: Vec<(String, GenerationFailure)>) -> GenerationFail
         return GenerationFailure::classified(error, JsonExhaustionKind::Aggregate);
     }
     error.into()
+}
+
+fn cli_json_request(request: &TextGenerationRequest) -> TextGenerationRequest {
+    let system_prompt = match request.system_prompt.as_deref() {
+        Some(system) if !system.is_empty() => format!("{system}\n\n{CLI_JSON_INSTRUCTION}"),
+        _ => CLI_JSON_INSTRUCTION.to_owned(),
+    };
+    TextGenerationRequest {
+        system_prompt: Some(system_prompt),
+        ..request.clone()
+    }
+}
+
+fn cli_json_text(text: String) -> String {
+    let trimmed = text.trim();
+    if trimmed.starts_with("```")
+        && let Some((_, rest)) = trimmed.split_once('\n')
+    {
+        let body = match rest.rsplit_once('\n') {
+            Some((body, closing)) if closing.trim() == "```" => body,
+            _ => rest,
+        }
+        .trim();
+        // Only objects may use a fence. Bare non-objects keep their typed outcome.
+        if body.starts_with('{') {
+            return body.to_owned();
+        }
+    }
+    if trimmed.len() == text.len() {
+        text
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn invalid_json_object() -> GenerationError {
