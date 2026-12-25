@@ -1099,6 +1099,7 @@ async fn daemon_back_yields_to_hold_parked_after_its_foreign_keys() -> Result<()
         id: Uuid::new_v4(),
         content: "synthetic hold".into(),
         sent_at: back.sent_at + TimeDelta::seconds(1),
+        metadata: None,
         ..back.clone()
     };
     // This fixture trigger runs after the RI triggers and before the coordination trigger.
