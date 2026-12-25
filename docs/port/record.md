@@ -10299,6 +10299,7 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
   - **Exits without a committed stop.** After a supervisor error, a shutdown flag or a terminal stop, the wait for ends is bounded at the teardown budget less the services' second. The later service teardown has no bound on those exits, as before (#27281).
   - **Run without a sweep.** Spawning always stores the terminal together with the pid. Only a project purge can leave a running run with a pid but no terminal and no timeout, and neither sweep reaches such a run.
   - **Same-turn compact replay.** A compact SessionEnd that is queued and replayed in the same turn can set a working seat to `awaiting_handoff`, like the PreCompact above. Python does the same.
+  - **Shared-host Codex thread.** An end for a thread on a shared Codex host with no recorded process follows today's Python fences, so it can expire the session early. P3's binding of the thread to its pane (#27203) closes this gap, together with P4's SessionEnd (#27204).
 <!-- gport:end found:HOOK-3 -->
 
 ### PIPE-1
