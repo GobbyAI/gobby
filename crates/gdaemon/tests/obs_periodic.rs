@@ -55,10 +55,17 @@ async fn obs_writes_refuse_revoked_lease() {
     refused_writes(Loss::Revoked).await;
 }
 
+#[tokio::test]
+async fn obs_writes_refuse_another_pools_capture() {
+    refused_writes(Loss::Foreign).await;
+}
+
 enum Loss {
     Stale,
     Rebound,
     Revoked,
+    /// The pool stays the live owner, but the caller's capture belongs to another pool.
+    Foreign,
 }
 
 async fn refused_writes(loss: Loss) {
@@ -92,7 +99,9 @@ async fn refused_writes(loss: Loss) {
         VALUES ('fixture', 'tool', 'expired', 1, 'old');
     "#).await;
     let before = stored_rows(&client).await;
-    let original = if matches!(loss, Loss::Revoked) {
+    let original = if matches!(loss, Loss::Foreign) {
+        writer(database.url()).capture_fence()
+    } else if matches!(loss, Loss::Revoked) {
         pool.revoke_fence();
         pool.capture_fence()
     } else {
@@ -110,12 +119,17 @@ async fn refused_writes(loss: Loss) {
     let refused = original.scope(attempt_writes(&pool, now)).await;
     let refused_effects = write_effects(&client).await;
     let after = stored_rows(&client).await;
-    // The current owner's binding admits the same seven writes on the same rows.
-    pool.rebind_fence(WriteFence::new(
-        "obs-fence",
-        if matches!(loss, Loss::Revoked) { 1 } else { 2 },
-    ));
-    let owned = attempt_writes(&pool, now).await;
+    // The current owner's binding admits the same seven writes on the same rows, with its own
+    // capture in force or with none.
+    let owned = if matches!(loss, Loss::Foreign) {
+        pool.capture_fence().scope(attempt_writes(&pool, now)).await
+    } else {
+        pool.rebind_fence(WriteFence::new(
+            "obs-fence",
+            if matches!(loss, Loss::Revoked) { 1 } else { 2 },
+        ));
+        attempt_writes(&pool, now).await
+    };
     let owned_effects = write_effects(&client).await;
     drop(pool);
     drop(client);
@@ -124,24 +138,31 @@ async fn refused_writes(loss: Loss) {
         .expect("connection task")
         .expect("connection");
     database.teardown().expect("drop OBS run database");
-    assert!(
-        matches!(
-            refused,
-            Writes {
-                cleanup: Err(IterationError::Database(TransactionError::Stale(_))),
-                archive: Err(IterationError::Database(TransactionError::Stale(_))),
-                spans: Err(IterationError::Database(TransactionError::Stale(_))),
-                prune: Err(IterationError::Database(TransactionError::Stale(_))),
-                snapshot: SnapshotOutcome {
-                    save: Err(TransactionError::Stale(_)),
-                    trim: Err(IterationError::Database(TransactionError::Stale(_))),
-                },
-                single: Err(ObservationError::Database(TransactionError::Stale(_))),
-                batch: Err(ObservationError::Database(TransactionError::Stale(_))),
-            }
-        ),
-        "{refused:?}"
-    );
+    let Writes {
+        cleanup: Err(IterationError::Database(cleanup)),
+        archive: Err(IterationError::Database(archive)),
+        spans: Err(IterationError::Database(spans)),
+        prune: Err(IterationError::Database(prune)),
+        snapshot:
+            SnapshotOutcome {
+                save: Err(save),
+                trim: Err(IterationError::Database(trim)),
+            },
+        single: Err(ObservationError::Database(single)),
+        batch: Err(ObservationError::Database(batch)),
+    } = &refused
+    else {
+        panic!("every write is refused: {refused:?}");
+    };
+    for error in [cleanup, archive, spans, prune, save, trim, single, batch] {
+        assert!(
+            match loss {
+                Loss::Foreign => matches!(error, TransactionError::Unfenced),
+                _ => matches!(error, TransactionError::Stale(_)),
+            },
+            "{refused:?}"
+        );
+    }
     assert_eq!(refused_effects, [1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0]);
     assert_eq!(after, before, "a refused write changes no stored row");
     assert!(
