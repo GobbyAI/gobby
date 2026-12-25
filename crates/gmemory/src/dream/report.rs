@@ -7,6 +7,7 @@ use std::{
 };
 
 use chrono::{DateTime, Local};
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -32,8 +33,28 @@ async fn publish_to_root(
     run: &mut DreamRun,
     root: &Path,
 ) -> Result<(), DreamStoreError> {
+    let pool = &store.pool;
+    let capture = match FenceCapture::current_for(pool) {
+        Some(capture) => capture,
+        None if FenceCapture::current().is_some() => {
+            return Err(TransactionError::Unfenced.into());
+        }
+        None => pool.capture_fence(),
+    };
+    capture
+        .clone()
+        .scope(publish_captured(store, run, root, capture))
+        .await
+}
+
+async fn publish_captured(
+    store: &DreamStore,
+    run: &mut DreamRun,
+    root: &Path,
+    capture: FenceCapture,
+) -> Result<(), DreamStoreError> {
     let content = render(store, run).await?;
-    // File publication is outside PostgreSQL. Recheck authority before recording its result.
+    // Check before creating directories. Staging can outlive this caller and the lease.
     store
         .pool
         .fenced_transaction(None, async |_| Ok::<_, DreamStoreError>(()))
@@ -43,10 +64,15 @@ async fn publish_to_root(
     let day = DateTime::<Local>::from(run.created_at)
         .format("%Y%m%d")
         .to_string();
-    let publish = tokio::task::spawn_blocking(move || write_report(&root, dry_run, &day, &content))
-        .await
-        .map_err(io::Error::other)
-        .and_then(|result| result);
+    let pool = store.pool.clone();
+    let publish = match tokio::task::spawn_blocking(move || {
+        write_report(&pool, capture, &root, dry_run, &day, &content)
+    })
+    .await
+    {
+        Ok(result) => result?,
+        Err(error) => Err(io::Error::other(error)),
+    };
     let (key, remove, value) = match publish {
         Ok(path) => (
             "report_path",
@@ -81,7 +107,42 @@ async fn publish_to_root(
     Ok(())
 }
 
-fn write_report(root: &Path, dry_run: bool, day: &str, content: &str) -> io::Result<PathBuf> {
+fn write_report(
+    pool: &Pool,
+    capture: FenceCapture,
+    root: &Path,
+    dry_run: bool,
+    day: &str,
+    content: &str,
+) -> Result<io::Result<PathBuf>, TransactionError> {
+    let (temporary, target) = match stage_report(root, dry_run, day, content) {
+        Ok(paths) => paths,
+        Err(error) => return Ok(Err(error)),
+    };
+    #[cfg(test)]
+    let _finished = tests::pause(&target, tests::Point::Staged);
+    // The blocking worker owns the transaction and the rename even after cancellation.
+    let written = tokio::runtime::Handle::current().block_on(capture.clone().scope(
+        pool.fenced_transaction(None, async |_| {
+            capture.with_current_binding(pool, || {
+                #[cfg(test)]
+                let _renaming = tests::pause(&target, tests::Point::Renaming);
+                fs::rename(&temporary, &target)
+            })
+        }),
+    ));
+    if !matches!(written, Ok(Ok(()))) {
+        let _ = fs::remove_file(&temporary);
+    }
+    written.map(|result| result.map(|()| target))
+}
+
+fn stage_report(
+    root: &Path,
+    dry_run: bool,
+    day: &str,
+    content: &str,
+) -> io::Result<(PathBuf, PathBuf)> {
     let mut directory = fs::canonicalize(root)?;
     let parts = [".gobby", "reports", "dream"];
     for part in parts.into_iter().chain(dry_run.then_some("dry-run")) {
@@ -104,25 +165,16 @@ fn write_report(root: &Path, dry_run: bool, day: &str, content: &str) -> io::Res
         .write(true)
         .create_new(true)
         .open(&temporary)?;
-    #[cfg(test)]
-    let mut _finished = None;
     let written = (|| {
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        verify_report_directory(&directory)?;
-        #[cfg(test)]
-        {
-            _finished = tests::pause(&target, tests::Point::Staged);
-        }
-        #[cfg(test)]
-        let _renaming = tests::pause(&target, tests::Point::Renaming);
-        fs::rename(&temporary, &target)
+        verify_report_directory(&directory)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    written.map(|()| target)
+    written.map(|()| (temporary, target))
 }
 
 fn verify_report_directory(directory: &Path) -> io::Result<()> {

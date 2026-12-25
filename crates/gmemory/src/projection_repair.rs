@@ -15,6 +15,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use gobby_core::{
     family::{FamilyContext, LeaseState, lifecycle::HookError},
+    postgres_pool::{FenceCapture, Pool, TransactionError},
     project::GLOBAL_PROJECT_ID,
     project_fence::ProjectWriteFence,
     recovery_step::{
@@ -144,7 +145,9 @@ impl NativeRecoveryStep for Repair {
             let pool = ctx.serve_pool().ok_or_else(|| HookError::Ordinary {
                 message: "memory scope repair has no database".to_owned(),
             })?;
-            repair(&MemoryStore::new(pool, ctx.clone()), ctx)
+            let capture = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+            capture
+                .scope(repair(&MemoryStore::new(pool, ctx.clone()), ctx))
                 .await
                 .map_err(|error| HookError::Ordinary {
                     message: format!("memory scope repair failed: {error}"),
@@ -187,7 +190,15 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
         "Memory projection scope repair: {vectors_repaired} vectors repaired, {pending} pending, \
          {memories} graph memories and {entities} graph entities repaired, {failures} failures"
     );
-    graph.map(drop)
+    graph?;
+    // A takeover during the last graph operation must keep admission closed.
+    check_authority(store.pool(), ctx).await
+}
+
+async fn check_authority(pool: &Pool, ctx: &FamilyContext) -> Result<()> {
+    pool.fenced_transaction(None, async |_| Ok::<_, TransactionError>(()))
+        .await?;
+    ensure_lease(ctx)
 }
 
 /// Only the active lease holder may write a projection; a missing lease is not active.
@@ -230,7 +241,11 @@ async fn repair_graph(
         let (ctx, graph) = (ctx.clone(), graph.clone());
         let page = fenced(store, async move {
             let mut db = pool.get().await?;
-            let tx = db.transaction().await?;
+            let tx = db
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+                .start()
+                .await?;
             // The rows stay locked until the graph write ends, so no scope change or purge
             // of a row can commit between this read and the write that copies it.
             let rows = tx
@@ -253,8 +268,11 @@ async fn repair_graph(
                     ])
                 })
                 .collect();
-            ensure_lease(&ctx)?;
             let read = page.len();
+            // The row locks may have waited through a takeover. Recheck on this
+            // connection without holding the deployment lock during graph I/O.
+            pool.check_external_authority(&tx).await?;
+            ensure_lease(&ctx)?;
             let written = write_graph(&graph, REPAIR_MEMORIES, json!({"memories": page})).await?;
             tx.commit().await?;
             Ok(Some((written, last, read)))
@@ -271,9 +289,10 @@ async fn repair_graph(
     }
     let mut entities = 0;
     for cypher in [REPAIR_UNSCOPED_ENTITIES, REPAIR_UNFLAGGED_ENTITIES] {
+        let pool = store.shared_pool();
         let (ctx, graph) = (ctx.clone(), graph.clone());
         entities += fenced(store, async move {
-            ensure_lease(&ctx)?;
+            check_authority(&pool, &ctx).await?;
             write_graph(
                 &graph,
                 cypher,
@@ -294,10 +313,12 @@ async fn fenced<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     let fence = ProjectWriteFence::new(store.shared_pool());
-    tokio::spawn(async move { fence.global_writer(work).await })
-        .await
-        .map_err(|_| StoreError::Projection("memory scope repair task failed"))?
-        .map_err(|_| StoreError::Projection("memory scope repair was not admitted"))?
+    tokio::spawn(FenceCapture::carry(async move {
+        fence.global_writer(work).await
+    }))
+    .await
+    .map_err(|_| StoreError::Projection("memory scope repair task failed"))?
+    .map_err(|_| StoreError::Projection("memory scope repair was not admitted"))?
 }
 
 /// Runs one bound graph write off the async runtime and returns its `repaired` count.
