@@ -1,4 +1,5 @@
-use gobby_core::family::ConfigEpoch;
+use gobby_core::bootstrap::parse_hub_database_bootstrap;
+use gobby_core::family::{ConfigEpoch, ContextParts, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::start_migrated_run_database;
@@ -17,6 +18,77 @@ const DEGRADED: &str = include_str!(concat!(
     "/../../tests/contracts/v3/seeds/code_index_bm25_startup_degraded.sql"
 ));
 
+#[test]
+fn only_native_hub_binds_startup_and_verification() -> anyhow::Result<()> {
+    let mut bootstrap = parse_hub_database_bootstrap("hub: true")?.expect("hub bootstrap");
+    for (mode, route, expected) in [
+        (RunMode::Hub, None, false),
+        (RunMode::Hub, Some(RouteBackend::Proxy), false),
+        (RunMode::Standalone, Some(RouteBackend::Native), false),
+        (RunMode::Node, Some(RouteBackend::Native), false),
+        (RunMode::Hub, Some(RouteBackend::Native), true),
+    ] {
+        bootstrap.mode = mode;
+        bootstrap.front_door.routes.clear();
+        if let Some(route) = route {
+            bootstrap.front_door.routes.insert(FAMILY.to_owned(), route);
+        }
+        let mut extensions = Extensions::new();
+        install(&mut extensions, &bootstrap);
+        assert_eq!(extensions.get::<StartupRepair>().is_some(), expected);
+        assert_eq!(
+            extensions.get::<Arc<dyn CodeIndexVerification>>().is_some(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+fn native_context() -> anyhow::Result<FamilyContext> {
+    let mut bootstrap = parse_hub_database_bootstrap("hub: true")?.expect("hub bootstrap");
+    bootstrap
+        .front_door
+        .routes
+        .insert(FAMILY.to_owned(), RouteBackend::Native);
+    let mut extensions = Extensions::new();
+    install(&mut extensions, &bootstrap);
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    Ok(FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: Default::default(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    }))
+}
+
+#[tokio::test]
+async fn disabled_index_or_missing_authority_stays_dormant() -> anyhow::Result<()> {
+    let context = native_context()?;
+    let fence = WriteFence::new(DEPLOYMENT, 1);
+    assert!(start(&context, None, Some(&fence)).is_none());
+    assert!(start(&context, Some("unused"), None).is_none());
+    let active_values = serde_json::from_value(json!({"code_index.enabled": false}))?;
+    context
+        .config_publisher()
+        .reload(|| async {
+            Ok::<_, anyhow::Error>(ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(active_values),
+            })
+        })
+        .await?;
+    assert!(start(&context, Some("unused"), Some(&fence)).is_none());
+    assert!(!context.degraded().contains(SERVICE));
+    Ok(())
+}
+
 fn filenodes(client: &mut postgres::Client) -> anyhow::Result<[u32; 2]> {
     let row = client.query_one(
         "SELECT pg_relation_filenode('code_symbols_search_bm25'::regclass),
@@ -33,6 +105,61 @@ fn connected(client: &mut postgres::Client) -> anyhow::Result<bool> {
         &[&APPLICATION],
     )?;
     Ok(row.try_get(0)?)
+}
+
+fn wait_for_disconnect(client: &mut postgres::Client) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while connected(client)? {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "stopped repair kept its connection"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn cancel_at_write_fence(
+    runtime: &tokio::runtime::Runtime,
+    context: &FamilyContext,
+    client: &mut postgres::Client,
+    url: &str,
+) -> anyhow::Result<()> {
+    let fence = WriteFence::new(DEPLOYMENT, 1);
+    let mut transaction = client.transaction()?;
+    transaction.execute("SELECT pg_advisory_xact_lock($1)", &[&fence.key()])?;
+    let pending = runtime
+        .block_on(async { start(context, Some(url), Some(&fence)).expect("native hub repair") });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        // The transaction holds the fence across polls. Refresh its activity snapshot.
+        transaction.execute("SELECT pg_stat_clear_snapshot()", &[])?;
+        let waiting: bool = transaction
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                WHERE datname = current_database() AND application_name = $1
+                                  AND wait_event_type = 'Lock' AND wait_event = 'advisory')",
+                &[&APPLICATION],
+            )?
+            .try_get(0)?;
+        if waiting {
+            break;
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "repair never reached the fence"
+        );
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+    }
+    pending.abort();
+    assert!(
+        runtime
+            .block_on(pending)
+            .expect_err("stop aborts publication")
+            .is_cancelled()
+    );
+    transaction.rollback()?;
+    wait_for_disconnect(client)
 }
 
 #[test]
@@ -80,7 +207,7 @@ fn hub_repair_uses_admitted_fence_identity_and_timeout() -> anyhow::Result<()> {
         .build()?;
     let _log_capture =
         tracing::subscriber::set_default(tracing_subscriber::fmt().with_test_writer().finish());
-    let context = FamilyContext::unconfigured();
+    let context = native_context()?;
     let active_values =
         serde_json::from_value(json!({"code_index.maintenance_index_timeout_seconds": 1.375}))?;
     runtime.block_on(context.config_publisher().reload(|| async {
@@ -89,14 +216,18 @@ fn hub_repair_uses_admitted_fence_identity_and_timeout() -> anyhow::Result<()> {
             active_values: Arc::new(active_values),
         })
     }))?;
-    let repair = Arc::new(StartupRepair::default());
+    let repair = context
+        .extension::<Arc<dyn CodeIndexVerification>>()
+        .expect("bound verification");
     let run = |epoch| {
         runtime.block_on(async {
-            repair
-                .clone()
-                .start(&context, db.url(), &WriteFence::new(DEPLOYMENT, epoch))
-                .expect("native hub repair")
-                .await
+            start(
+                &context,
+                Some(db.url()),
+                Some(&WriteFence::new(DEPLOYMENT, epoch)),
+            )
+            .expect("native hub repair")
+            .await
         })
     };
     run(2)?;
@@ -110,6 +241,13 @@ fn hub_repair_uses_admitted_fence_identity_and_timeout() -> anyhow::Result<()> {
         "stale lease publishes no verification"
     );
 
+    cancel_at_write_fence(&runtime, &context, &mut client, db.url())?;
+    assert_eq!(
+        filenodes(&mut client)?,
+        before,
+        "a cancelled repair cannot reindex after the fence opens"
+    );
+    assert!(repair.verification().is_none());
     run(1)?;
     let after = filenodes(&mut client)?;
     assert_ne!(before[0], after[0]);
@@ -139,12 +277,15 @@ fn hub_repair_uses_admitted_fence_identity_and_timeout() -> anyhow::Result<()> {
         &[],
     )?;
     let pending = runtime.block_on(async {
-        repair.clone().launch(
-            &context,
-            db.url().to_owned(),
-            Duration::from_secs(30),
-            WriteFence::new(DEPLOYMENT, 1),
-        )
+        context
+            .extension::<StartupRepair>()
+            .expect("bound repair")
+            .launch(
+                &context,
+                db.url().to_owned(),
+                Duration::from_secs(30),
+                WriteFence::new(DEPLOYMENT, 1),
+            )
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while !connected(&mut client)? {
@@ -162,14 +303,7 @@ fn hub_repair_uses_admitted_fence_identity_and_timeout() -> anyhow::Result<()> {
             .is_cancelled()
     );
     drop(runtime);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while connected(&mut client)? {
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "stopped repair kept waiting for the lock"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_disconnect(&mut client)?;
     assert_eq!(
         filenodes(&mut client)?,
         after,
