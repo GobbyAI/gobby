@@ -632,19 +632,20 @@ fn plan_mode_admits_only_plan_artifacts_and_scratch_files() {
 #[test]
 fn every_written_path_is_judged() {
     let workspace = Workspace::new();
-    let outside = workspace.fill("{base}/outside/new.rs");
-    for (tool, input) in [
-        ("Edit", json!({"file_paths": ["src/new.rs", outside]})),
-        (
-            "Write",
-            json!({"changes": [{"path": "src/new.rs"}, {"path": outside}]}),
-        ),
-    ] {
-        assert_eq!(
-            workspace.outside(tool, &input),
-            [Some(outside.clone()), Some(outside.clone())],
-            "{tool}"
-        );
+    for outside in [workspace.fill("{base}/outside/new.rs"), "~/new.rs".into()] {
+        for (tool, input) in [
+            ("Edit", json!({"file_paths": ["src/new.rs", outside]})),
+            (
+                "Write",
+                json!({"changes": [{"path": "src/new.rs"}, {"path": outside}]}),
+            ),
+        ] {
+            assert_eq!(
+                workspace.outside(tool, &input),
+                [Some(outside.clone()), Some(outside.clone())],
+                "{tool} {outside}"
+            );
+        }
     }
     let plans = json!({"file_paths": [".gobby/plans/a.md", ".gobby/plans/b.md"]});
     assert!(workspace.plan_allows("Edit", &plans));

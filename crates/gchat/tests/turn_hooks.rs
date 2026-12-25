@@ -80,6 +80,8 @@ impl Hold {
 #[derive(Default)]
 struct Port {
     seen: Mutex<Vec<(LifecycleEvent, Value)>>,
+    /// The chat mode each evaluation carried.
+    modes: Mutex<Vec<(LifecycleEvent, Option<String>)>>,
     /// Answers in order, per event. An event with none left gets no decision.
     answers: Mutex<Vec<(LifecycleEvent, LifecycleDecision)>>,
     hold: Mutex<Option<(LifecycleEvent, Arc<Hold>)>>,
@@ -143,6 +145,10 @@ impl LifecyclePort for Port {
                 .lock()
                 .expect("seen")
                 .push((event, Value::Object(data)));
+            self.modes
+                .lock()
+                .expect("modes")
+                .push((event, session.chat_mode.clone()));
             let decision = {
                 let mut answers = self.answers.lock().expect("answers");
                 match answers.iter().position(|(answered, _)| *answered == event) {
@@ -1317,6 +1323,18 @@ async fn auto_approve_skips_only_the_question() {
     }
 }
 
+#[tokio::test]
+async fn an_auto_approve_other_than_true_still_asks() {
+    for value in [json!("true"), json!(1), json!({"approve": true})] {
+        let mut chat = Chat::new(Setup::default());
+        let live = chat.turn("turn").await;
+        chat.port.before_tool(json!({
+            "decision": "allow", "auto_approve": value, "modified_input": {"url": "replaced"},
+        }));
+        assert_eq!(judge(&live.hooks, fetch()).await, "ask", "{value}");
+    }
+}
+
 // n. Write guards.
 
 #[tokio::test]
@@ -1915,6 +1933,48 @@ async fn a_switch_to_plan_during_the_turn_refuses_the_next_write() {
         judge(&live.hooks, write("src/new.rs")).await,
         "refuse PlanMode"
     );
+}
+
+#[tokio::test]
+async fn tool_events_carry_the_mode_read_when_they_fire() {
+    let mut chat = Chat::new(Setup {
+        mode: ChatMode::Bypass,
+        ..Setup::default()
+    });
+    let live = chat.turn("turn").await;
+    chat.port.modes.lock().expect("modes").clear();
+    for (mode, path) in [("bypass", "a"), ("plan", "b")] {
+        chat.set_mode(mode).await;
+        judge(&live.hooks, call("Read", json!({"file_path": path}))).await;
+        drop(soon("after_tool", live.hooks.after_tool(result("Read"))).await);
+    }
+    let modes = chat.port.modes.lock().expect("modes").clone();
+    assert_eq!(
+        modes,
+        [
+            (LifecycleEvent::BeforeTool, Some("bypass".to_owned())),
+            (LifecycleEvent::AfterTool, Some("bypass".to_owned())),
+            (LifecycleEvent::BeforeTool, Some("plan".to_owned())),
+            (LifecycleEvent::AfterTool, Some("plan".to_owned())),
+        ]
+    );
+}
+
+/// U1: an answer counts only for the mode it was given in.
+#[tokio::test]
+async fn a_repeat_after_a_mode_switch_is_evaluated_again() {
+    let mut chat = Chat::new(Setup {
+        mode: ChatMode::Bypass,
+        ..Setup::default()
+    });
+    let live = chat.turn("turn").await;
+    let same = || call_with_id("tool-1", "Read", json!({"file_path": "a"}));
+    assert_eq!(judge(&live.hooks, same()).await, "allow");
+    chat.set_mode("plan").await;
+    chat.port
+        .before_tool(json!({"decision": "block", "reason": HOOK_REASON}));
+    assert_eq!(judge(&live.hooks, same()).await, "refuse Hook");
+    assert_eq!(chat.evaluations(), 2);
 }
 
 /// T1: the mode is read after the hook answers.
