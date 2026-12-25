@@ -20,6 +20,7 @@ use gobby_comms::threads::ThreadMap;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::StaleAuthority;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -298,12 +299,13 @@ impl NativeSendParts {
             return Err(Unsent::NotRecorded);
         }
         let result = if self.wait_for_turn(&channel.config).await {
-            // Any failure of this empty guarded transaction stops the send. Nothing may await
-            // between it and the adapter call.
+            // Any failure of this empty guarded transaction, or a lease the pool gave up since,
+            // stops the send. Nothing may await between it and the adapter call.
             let lease = self
                 .pool
                 .transaction(None, async |_| Ok::<_, StoreError>(()))
-                .await;
+                .await
+                .and_then(|()| self.still_leased());
             if let Err(error) = lease {
                 self.withhold(&mut message, &error).await;
                 return Err(Unsent::Unavailable);
@@ -355,6 +357,17 @@ impl NativeSendParts {
             tracing::warn!(channel_id = %channel.id, %error, "channel rate limit not applied");
         }
         self.limiter.wait_if_needed(channel.id).await.is_ok()
+    }
+
+    /// Refuses once the pool gave up the lease this send started under. The send's own capture
+    /// outlives a revoke, and its transactions pass until the hub's epoch rises.
+    fn still_leased(&self) -> Result<(), StoreError> {
+        let started_leased = FenceCapture::current_for(&self.pool)
+            .is_some_and(|lease| lease.is_armed_for(&self.pool));
+        if started_leased && !self.pool.capture_fence().is_armed_for(&self.pool) {
+            return Err(TransactionError::Stale(StaleAuthority::revoked()).into());
+        }
+        Ok(())
     }
 
     /// Whether the channel is still active with the same id and adapter.
