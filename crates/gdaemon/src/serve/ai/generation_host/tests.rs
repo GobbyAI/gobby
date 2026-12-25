@@ -89,7 +89,7 @@ fn served_summary_uses_an_isolated_codex_cli_after_refused_candidates() -> anyho
                         prompt: "synthetic summary input".into(),
                         system_prompt: "synthetic summary instructions".into(),
                         caller: "sessions.summary",
-                        feature: json!({"candidates": ["claude/haiku"]}),
+                        feature: json!({"candidates": ["claude/sonnet"]}),
                     }),
                 )
                 .await?;
