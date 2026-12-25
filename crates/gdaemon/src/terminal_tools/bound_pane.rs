@@ -380,7 +380,7 @@ fn invoke_release_composer(state: State<'_>, after_auth: &str) -> Result<Option<
         let (driver, client) = ExchangeDriver::spawn(link, session, retire.clone());
         let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
         let ops = WorkerOps::new(watch::channel(Some(ops)).1);
-        let family = tools(&pool).with_composer_release(composer_worker(ops));
+        let family = tools(&pool).with_composer_release(composer_worker(ops, Arc::clone(&pool)));
         let registry = ToolRegistry::new(vec![Box::new(family)])?;
         let call = registry.call(
             "gobby-sessions",

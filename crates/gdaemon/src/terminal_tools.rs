@@ -19,6 +19,7 @@ use crate::state_services::terminal_effects::{RecipientPolicy, TargetGate, Termi
 use gobby_core::session_ref;
 
 mod caller_scope;
+pub(crate) mod target_gate;
 mod transcript;
 
 /// The hub's transcripts as the terminal tools read them. The family is built before the
@@ -337,16 +338,13 @@ pub(crate) async fn terminal_for_session(
     terminal_context: Option<&Value>,
     use_context: bool,
 ) -> anyhow::Result<Option<Terminal>> {
+    let session_id = Uuid::parse_str(session_id)?;
     pool.transaction(None, async |tx| {
-        let bound = tx
-            .query_opt(
-                "SELECT id FROM terminals WHERE session_id = $1::text::uuid
-                 AND state IN ('live', 'pending') ORDER BY updated_at DESC LIMIT 1",
-                &[&session_id],
-            )
-            .await?;
-        if let Some(row) = bound {
-            return Ok(repository::get(tx, row.try_get(0)?).await?);
+        if let Some(id) = repository::session_binding::live_for_session(tx, session_id).await? {
+            return Ok(repository::get(tx, id).await?.filter(|terminal| {
+                terminal.session_id == Some(session_id)
+                    && matches!(terminal.state, State::Live | State::Pending)
+            }));
         }
         if !use_context || session_type != "terminal" {
             return Ok(None);
@@ -358,7 +356,6 @@ pub(crate) async fn terminal_for_session(
         else {
             return Ok(None);
         };
-        let session_id = Uuid::parse_str(session_id)?;
         Ok(repository::get(tx, id).await?.filter(|terminal| {
             matches!(terminal.state, State::Live | State::Pending)
                 && Some(terminal.project_id) == project_id
@@ -509,15 +506,13 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             .terminal_context
             .as_ref()
             .filter(|context| context.is_object());
-        match self
+        let cleared = match self
             .effects
             .send_keys_target_refusal(&target.id, context, clear_held, wake)
             .await
         {
-            Ok(None) => {}
-            Ok(Some(TargetGate::ComposerCleared)) => {
-                return json!({"success": true, "cleared": true});
-            }
+            Ok(None) => false,
+            Ok(Some(TargetGate::ComposerCleared)) => true,
             Ok(Some(TargetGate::SendKeysRefusal {
                 code,
                 message,
@@ -527,13 +522,15 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
                 return json!({"success": false, "error_code": code, "error": message, "recovery": recovery});
             }
             Err(_) => return unconfirmed(),
-        }
-        // The gate awaits the worker, so the binding is read again: the write goes only to the
-        // pane that was bound when the gate ran, and only while it still is.
+        };
+        // Both a clear acknowledgement and a pending write require the same live binding.
         let terminal = match self.terminal_for_session(&target, false).await {
-            Ok(Some(terminal)) if terminal.id == bound.id => terminal,
+            Ok(Some(terminal)) if target_gate::same_binding(&bound, &terminal) => terminal,
             _ => return unconfirmed(),
         };
+        if cleared {
+            return json!({"success": true, "cleared": true});
+        }
         let (kind, payload, submit) = match named.as_deref() {
             Some(key) if named_key(key) => ("key", key, false),
             Some(_) => {

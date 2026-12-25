@@ -34,7 +34,7 @@ use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::native_seat_repair::SystemProbe;
 use crate::wake_host::{
     LedgerProbe, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
-    TerminalHandles, TranscriptTurn, focus_observer, load_ledger,
+    TerminalHandles, TranscriptTurn, focus_observer,
 };
 use crate::websocket::broker::BroadcastBroker;
 
@@ -254,7 +254,11 @@ fn terminal_handles(
         "TerminalRouteSlot",
     )?;
     let observer = focus_observer(host, Arc::clone(&handles.wake), Arc::new(NativeWebChatWake));
-    let ledger = Arc::new(tokio::sync::Mutex::new(load_ledger(&handles.home)));
+    let ledger = present(
+        ctx.extension::<tokio::sync::Mutex<gobby_terminals::composer_ledger::ComposerLedger>>(),
+        LANES_UNBOUND,
+        "ComposerLedger",
+    )?;
     Some(TerminalHandles {
         route: Arc::new(SlotRoute::new(slot, observer)),
         ledger: Arc::clone(&ledger),
