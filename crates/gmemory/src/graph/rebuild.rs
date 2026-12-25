@@ -1,12 +1,15 @@
 use std::{collections::HashMap, sync::Arc};
 
 use futures_util::{StreamExt, stream};
-use gobby_core::{embedding_generation::ServingGeneration, project_fence::ProjectWriteFence};
+use gobby_core::{
+    embedding_generation::ServingGeneration, postgres_pool::FenceCapture,
+    project_fence::ProjectWriteFence,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
-use super::{GraphClearMode, Maintenance, jobs::Reservation};
+use super::{GraphClearMode, Maintenance, jobs::Reservation, orphans};
 use crate::{
     config::GraphRead,
     graph::{
@@ -234,7 +237,7 @@ impl Maintenance {
         };
         let guard = Arc::clone(&self.graph_exclusion).lock_owned().await;
         let service = Arc::clone(self);
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             let _guard = guard;
             ProjectWriteFence::new(service.store.shared_pool())
                 .global_writer(async {
@@ -263,6 +266,7 @@ impl Maintenance {
                             writer::embedding(&generation.binding, name.to_owned()).await?;
                         vectors.insert(key.to_owned(), vector);
                     }
+                    orphans::ensure_authority(service.store.pool()).await?;
                     writer::graph_operation(graph, move |client| {
                         generation.lease.assert_serving()?;
                         if !vectors.is_empty() {
@@ -279,7 +283,7 @@ impl Maintenance {
                 })
                 .await
                 .map_err(|_| StoreError::Projection("Graph vector repair admission failed"))?
-        })
+        }))
         .await
         .map_err(|_| StoreError::Projection("Graph vector repair task failed"))?
     }

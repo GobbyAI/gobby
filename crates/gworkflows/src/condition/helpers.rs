@@ -14,7 +14,6 @@ pub mod message_delivery;
 pub(crate) mod monolith_guard;
 pub(crate) mod navigation;
 pub mod paths;
-pub mod posix_glob;
 pub(crate) mod proxy_tools;
 pub mod read_path_patterns;
 pub mod read_targets;
@@ -29,6 +28,7 @@ pub(crate) mod time_windows;
 pub(crate) mod tool_outcomes;
 pub(crate) mod validation_wrapper;
 
+pub use gobby_core::posix_glob;
 pub use tasks::{call_task_helper, is_task_helper};
 
 #[cfg(test)]

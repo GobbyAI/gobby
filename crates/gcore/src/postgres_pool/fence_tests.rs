@@ -7,7 +7,7 @@ use anyhow::Result;
 use tokio_postgres::NoTls;
 
 use super::*;
-use crate::postgres_pool::{PoolSettings, TransactionError};
+use crate::postgres_pool::{DedicatedSession, PoolSettings, TransactionError};
 use crate::write_fence::{StaleAuthority, WriteFence};
 
 fn database_url() -> Option<String> {
@@ -763,6 +763,182 @@ async fn fenced_transaction_commits_when_armed_and_reports_revoked_authority() -
     assert!(armed.is_ok(), "an armed pool commits: {armed:?}");
     assert_eq!(stale(revoked), Some(StaleAuthority::revoked()));
     assert_eq!(written, vec!["armed".to_owned()]);
+    Ok(())
+}
+
+/// A session of `pool` holding the session-level lock on the scratch token.
+async fn held_session(scratch: &Scratch, pool: &Pool) -> Result<DedicatedSession> {
+    pool.try_locked_dedicated_session(&scratch.token)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("another session holds the scratch key"))
+}
+
+/// Whether another session finds the held session's lock taken.
+async fn still_locked(scratch: &Scratch) -> Result<bool> {
+    let free: bool = scratch
+        .admin
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock(hashtext($1))",
+            &[&scratch.token],
+        )
+        .await?
+        .get(0);
+    Ok(!free)
+}
+
+async fn insert_on(
+    pool: &Pool,
+    session: &mut DedicatedSession,
+    id: &str,
+) -> Result<(), TransactionError> {
+    pool.fenced_transaction_on(session, async |txn| {
+        txn.execute("INSERT INTO writes (id) VALUES ($1)", &[&id])
+            .await
+    })
+    .await
+    .map(drop)
+}
+
+#[tokio::test]
+async fn held_session_transaction_commits_under_the_fence_on_its_own_connection() -> Result<()> {
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
+    let mut scratch = Scratch::open(&url, true).await?;
+    scratch
+        .pool_url
+        .push_str("%20-cdefault_transaction_isolation%3Drepeatable%5C%20read");
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let mut session = held_session(&scratch, &pool).await?;
+    let connection: i32 = session.query("SELECT pg_backend_pid()", &[]).await?[0].get(0);
+
+    let (inside, pid, isolation) = pool
+        .fenced_transaction_on(&mut session, async |txn| {
+            let row = txn
+                .query_one(
+                    "SELECT pg_backend_pid(), current_setting('transaction_isolation')",
+                    &[],
+                )
+                .await?;
+            txn.execute("INSERT INTO writes (id) VALUES ('held')", &[])
+                .await?;
+            let holders = scratch
+                .fence_holders()
+                .await
+                .map_err(|_| TransactionError::Aborted)?;
+            Ok::<_, TransactionError>((holders, row.get::<_, i32>(0), row.get::<_, String>(1)))
+        })
+        .await?;
+    let after = scratch.fence_holders().await?;
+    let locked = still_locked(&scratch).await?;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert_eq!(pid, connection, "it ran on the held session");
+    assert_eq!(inside, vec![(pid, "ShareLock".to_owned())]);
+    assert_eq!(isolation, "read committed");
+    assert!(after.is_empty(), "COMMIT releases the fence: {after:?}");
+    assert!(locked, "the session lock outlives the commit");
+    assert_eq!(written, ["held"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_session_transaction_refuses_a_superseded_epoch_and_keeps_its_lock() -> Result<()> {
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let mut session = held_session(&scratch, &pool).await?;
+    insert_on(&pool, &mut session, "current").await?;
+    scratch.rotate(2).await?;
+
+    let refused = insert_on(&pool, &mut session, "superseded").await;
+    let locked = still_locked(&scratch).await?;
+    pool.rebind_fence(scratch.fence(2));
+    let next = insert_on(&pool, &mut session, "rebound").await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert_eq!(stale(refused), Some(ROTATED));
+    assert!(locked, "the session lock outlives the refusal's rollback");
+    assert!(next.is_ok(), "the session is usable again: {next:?}");
+    assert_eq!(written, ["current", "rebound"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_session_transaction_refuses_revoked_and_unarmed_pools() -> Result<()> {
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
+    let scratch = Scratch::open(&url, true).await?;
+    let unarmed = scratch.pool()?;
+    let mut session = held_session(&scratch, &unarmed).await?;
+    let unfenced = insert_on(&unarmed, &mut session, "unarmed").await;
+    drop(session);
+
+    let revoked = scratch.pool()?.with_fence(scratch.fence(1));
+    let mut session = revoked.dedicated_session().await?;
+    revoked.revoke_fence();
+    let refused = insert_on(&revoked, &mut session, "revoked").await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert!(
+        matches!(unfenced, Err(TransactionError::Unfenced)),
+        "{unfenced:?}"
+    );
+    assert_eq!(stale(refused), Some(StaleAuthority::revoked()));
+    assert!(written.is_empty(), "{written:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_session_transaction_rolls_back_a_failed_body_and_keeps_its_lock() -> Result<()> {
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let mut session = held_session(&scratch, &pool).await?;
+
+    let failed: Result<(), TransactionError> = pool
+        .fenced_transaction_on(&mut session, async |txn| {
+            txn.execute("INSERT INTO writes (id) VALUES ('undone')", &[])
+                .await?;
+            Err(TransactionError::DeadlinePassed)
+        })
+        .await;
+    let locked = still_locked(&scratch).await?;
+    let next = insert_on(&pool, &mut session, "next").await;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    assert!(matches!(failed, Err(TransactionError::DeadlinePassed)));
+    assert!(locked, "the session lock outlives the rollback");
+    assert!(next.is_ok(), "{next:?}");
+    assert_eq!(written, ["next"]);
+    Ok(())
+}
+
+/// A connection lost at COMMIT leaves the outcome unknown.
+#[tokio::test]
+async fn held_session_transaction_reports_an_unobserved_commit() -> Result<()> {
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?.with_fence(scratch.fence(1));
+    let mut session = held_session(&scratch, &pool).await?;
+
+    let lost: Result<(), TransactionError> = pool
+        .fenced_transaction_on(&mut session, async |txn| {
+            let pid: i32 = txn.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+            scratch
+                .admin
+                .execute("SELECT pg_terminate_backend($1, 5000)", &[&pid])
+                .await?;
+            Ok(())
+        })
+        .await;
+    scratch.close().await?;
+
+    assert!(
+        matches!(lost, Err(TransactionError::IndeterminateCommit(_))),
+        "{lost:?}"
+    );
     Ok(())
 }
 

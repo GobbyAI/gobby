@@ -12,6 +12,7 @@ mod orchestrator;
 mod plan;
 mod planner;
 mod purge;
+pub(crate) mod recovery;
 mod related;
 mod report;
 mod revert;

@@ -25,6 +25,99 @@ fn recorded_string(value: &'static Value) -> &'static str {
     value.as_str().expect("recorded wire name")
 }
 
+#[test]
+fn model_metadata_has_one_native_owner_for_the_complete_daily_worker_row() {
+    use crate::periodic::natives::{CohortPolicy, NATIVE_STEPS};
+
+    let group = "model-metadata-refresh";
+    let rows = crate::periodic::steps::groups();
+    let row = rows.iter().find(|row| row.group == group).unwrap();
+    assert_eq!(row.origin, GroupOrigin::WorkerRow);
+    assert!(row.hub_only);
+    assert_eq!(row.cadence.first_run, Duration::ZERO);
+    assert_eq!(row.cadence.next, Duration::from_secs(24 * 60 * 60));
+    let [SegmentSpec::Python { steps }] = row.segments.as_slice() else {
+        panic!("expected one incumbent Python segment");
+    };
+
+    let entries: Vec<_> = NATIVE_STEPS
+        .iter()
+        .filter(|entry| entry.group == group)
+        .collect();
+    assert_eq!(
+        entries.iter().map(|entry| entry.step).collect::<Vec<_>>(),
+        *steps,
+        "every step in the metadata refresh must transfer together"
+    );
+    assert!(entries.iter().all(|entry| {
+        entry.family == Some("ai")
+            && entry.hub_only
+            && matches!(entry.cohort, Some(CohortPolicy::AtomicRow))
+            && entry
+                .cut
+                .as_ref()
+                .is_some_and(|cut| cut.id == "CP-WAVE1-CUT")
+    }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn model_metadata_runs_daily_and_skips_completion_after_a_failed_refresh() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let group = "model-metadata-refresh";
+    let row = crate::periodic::steps::groups()
+        .into_iter()
+        .find(|row| row.group == group)
+        .unwrap();
+    let day = row.cadence.next;
+    for ok in [true, false] {
+        let registry = Arc::new(Registry::new(vec![row.clone()]));
+        let fetch = ProbeNative {
+            ok,
+            ..ProbeNative::new("fetch-models", SECOND)
+        };
+        let replace = ProbeNative::new("replace-model-metadata", SECOND);
+        let audit = ProbeNative::new("coverage-audit", SECOND);
+        assert!(registry.bind_cohort(
+            group,
+            vec![
+                (fetch.step, Arc::new(fetch.clone())),
+                (replace.step, Arc::new(replace.clone())),
+                (audit.step, Arc::new(audit.clone())),
+            ],
+        ));
+        let worker = FakeWorker::scheduling(&[(
+            group,
+            0,
+            &[
+                "native:fetch-models",
+                "native:replace-model-metadata",
+                "native:coverage-audit",
+            ],
+        )]);
+        let handle = driver(&registry);
+        let admitted_at = Instant::now();
+        attach(&handle, GENERATION, &worker);
+        sleep(4 * SECOND).await;
+
+        assert_eq!(fetch.began(), [admitted_at]);
+        assert_eq!(replace.run_count(), usize::from(ok));
+        assert_eq!(audit.run_count(), usize::from(ok));
+        let first_finished = if ok {
+            audit.ended()[0]
+        } else {
+            fetch.ended()[0]
+        };
+        sleep(day).await;
+        handle.drain().await;
+
+        assert_eq!(fetch.began(), [admitted_at, first_finished + day]);
+        assert!(
+            worker.starts(group).is_empty(),
+            "Python ran none of the owned slots"
+        );
+    }
+}
+
 fn worker_singleton(name: &str, step: &str) -> GroupSpec {
     let template =
         recorded_string(&vector("disabled_omitted_row")["schedule"]["request"]["bound_natives"][0]);

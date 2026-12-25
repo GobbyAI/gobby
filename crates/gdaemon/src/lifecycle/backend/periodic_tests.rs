@@ -1829,6 +1829,9 @@ mod construct;
 #[path = "periodic_tests/prune_startup_marks.rs"]
 mod prune_startup_marks;
 
+#[path = "periodic_tests/run_lease.rs"]
+mod run_lease;
+
 // The daemon's own lease, read from the bootstrap file under its home.
 
 /// A worker port whose `periodic.schedule` builds every op group of `groups` with one Python
@@ -2369,6 +2372,36 @@ fn missing_cohort_member_keeps_all_python() {
             );
         }
     }
+}
+
+#[test]
+fn partial_model_metadata_cohort_leaves_all_slots_with_the_worker() {
+    let group = "model-metadata-refresh";
+    let row = crate::periodic::steps::groups()
+        .into_iter()
+        .find(|row| row.group == group)
+        .unwrap();
+    let registry = Registry::new(vec![row.clone()]);
+    let entries: Vec<_> = crate::periodic::natives::NATIVE_STEPS
+        .iter()
+        .copied()
+        .filter(|entry| entry.group == group && entry.step != "fetch-models")
+        .collect();
+    assert_eq!(entries.len(), 2, "stage the two non-writing slots only");
+    super::bind_natives(
+        &registry,
+        &entries,
+        &unused(),
+        &BTreeSet::from(["ai"]),
+        true,
+    );
+
+    assert!(registry.bound_natives().is_empty());
+    assert_eq!(registry.groups(), [row]);
+    assert_eq!(
+        registry.statuses().refused_bindings,
+        [format!("{group}:cohort_incomplete")],
+    );
 }
 
 #[test]

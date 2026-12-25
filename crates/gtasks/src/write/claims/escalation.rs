@@ -5,7 +5,7 @@
 //! commits; here they share its transaction, so a failure refuses the whole call.
 
 use chrono::{DateTime, Utc};
-use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_core::postgres_pool::{DedicatedSession, Pool, Transaction};
 use gobby_core::session_variables::SessionVariableTransfer;
 use uuid::Uuid;
 
@@ -170,22 +170,9 @@ pub(crate) async fn escalate_claimed(
                     if let Some(owner) = owner {
                         release_projection(tx, owner, &[&task_id]).await?;
                     }
-                    let escalated_at: DateTime<Utc> = column(
-                        &tx.query_one(
-                            "SELECT escalated_at FROM tasks WHERE id = $1",
-                            &[&escalation.task_id],
-                        )
-                        .await?,
-                        0,
-                    )?;
-                    EscalationOutcome::Applied(ParentNotice {
-                        state: "escalated".into(),
-                        reference: reference(&task_id, locked.seq),
-                        event_id: Some(format!(
-                            "task-escalated:{task_id}:{}",
-                            isoformat(escalated_at)
-                        )),
-                    })
+                    EscalationOutcome::Applied(
+                        escalated_notice(tx, escalation.task_id, locked.seq).await?,
+                    )
                 }
             };
             insert_session_task(tx, escalation.caller, escalation.task_id, "escalated").await?;
@@ -193,6 +180,61 @@ pub(crate) async fn escalate_claimed(
         })
         .await,
     )
+}
+
+/// The parent's notice of an escalation stored in `tx`.
+async fn escalated_notice(
+    tx: &Transaction<'_>,
+    task: Uuid,
+    seq: Option<i32>,
+) -> Result<ParentNotice, WriteError> {
+    // An escalated row may lack its time, which then names no event.
+    let escalated_at: Option<DateTime<Utc>> = column(
+        &tx.query_one("SELECT escalated_at FROM tasks WHERE id = $1", &[&task])
+            .await?,
+        0,
+    )?;
+    Ok(ParentNotice {
+        state: "escalated".into(),
+        reference: reference(&task.to_string(), seq),
+        event_id: escalated_at.map(|at| format!("task-escalated:{task}:{}", isoformat(at))),
+    })
+}
+
+/// Escalates a conflicting landing's task on the session that holds the landing lock
+/// (`_escalate`, `src/gobby/tasks/land_commit.py:475-490`, with `coordinate_task_escalation`).
+/// The landing's own admission stands in for claim authority. An earlier escalation is kept.
+/// `None`: the task is closed, so nothing was written.
+pub(crate) async fn escalate_landing(
+    pool: &Pool,
+    session: &mut DedicatedSession,
+    escalation: &TaskEscalation<'_>,
+) -> Result<Option<ParentNotice>, WriteError> {
+    let task_id = escalation.task_id.to_string();
+    let result = pool
+        .fenced_transaction_on(session, async |tx| {
+            let locked = lock_task(tx, escalation, true).await?;
+            match locked.state.as_str() {
+                "closed" => return Ok(None),
+                "escalated" => {}
+                _ => transitions::escalate_in(tx, &task_id, escalation.reason, None).await?,
+            }
+            if let Some(owner) = locked.owner {
+                release_projection(tx, owner, &[&task_id]).await?;
+            }
+            let notice = escalated_notice(tx, escalation.task_id, locked.seq).await?;
+            insert_session_task(tx, escalation.caller, escalation.task_id, "escalated").await?;
+            Ok(Some(notice))
+        })
+        .await;
+    result.map_err(|refusal| match refusal {
+        LinkRefusal::Write(error) => error,
+        // No claim is judged here.
+        LinkRefusal::Claim { owner, .. } => WriteError::AlreadyClaimed {
+            task_id,
+            claimed_by: owner.to_string(),
+        },
+    })
 }
 
 /// De-escalate in Python's order: claim authority unless the caller created or delegated the
