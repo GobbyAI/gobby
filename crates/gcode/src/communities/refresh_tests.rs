@@ -25,6 +25,31 @@ mod sibling_read_tests;
 
 #[test]
 #[serial_test::serial(serial_db)]
+fn standalone_transactions_keep_the_session_isolation() {
+    let (mut conn, _, _, _cleanup) = seeded_project("standalone-isolation");
+    conn.batch_execute("SET default_transaction_isolation = 'repeatable read'")
+        .expect("set the standalone caller's session default");
+    let fence = community_test_fence(&mut conn);
+    let lease = db::IndexLease::new(fence, || true);
+
+    let mut standalone = db::transaction(&mut conn, None).expect("standalone index transaction");
+    let isolation: String = standalone
+        .query_one("SHOW transaction_isolation", &[])
+        .expect("read standalone isolation")
+        .get(0);
+    assert_eq!(isolation, "repeatable read");
+    standalone.rollback().expect("end standalone transaction");
+
+    let mut leased = db::transaction(&mut conn, Some(&lease)).expect("leased index transaction");
+    let isolation: String = leased
+        .query_one("SHOW transaction_isolation", &[])
+        .expect("read leased isolation")
+        .get(0);
+    assert_eq!(isolation, "read committed");
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
 fn leased_refresh_preserves_a_newer_partition() {
     let (mut conn, database_url, project_id, _cleanup) = seeded_project("leased-refresh-newer");
     let root = Path::new("/tmp").join(&project_id);
