@@ -15,7 +15,7 @@ use crate::commits::test_support::{FOREIGN_PROJECT, PROJECT, ROOT, with_database
 pub(in crate::attestations) const AUTHOR_SESSION: &str = "40000000-0000-4000-8000-000000000011";
 pub(in crate::attestations) const OTHER_SESSION: &str = "40000000-0000-4000-8000-000000000012";
 const UNREGISTERED_SESSION: &str = "40000000-0000-4000-8000-0000000000ee";
-const MACHINE: &str = "30000000-0000-4000-8000-000000000011";
+pub(in crate::attestations) const MACHINE: &str = "30000000-0000-4000-8000-000000000011";
 const REGISTERED: &str = "attestation author must be a registered session in this project";
 const NO_DEFINITION: &str = "attestation author requires an enabled installed definition";
 const AUTHORSHIP: &str = "synthetic-closure rule: this session already recorded review on \

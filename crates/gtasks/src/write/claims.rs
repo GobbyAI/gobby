@@ -739,7 +739,7 @@ pub(crate) async fn reopen_claimed(
 /// too, so it takes this lock as well.
 /// The absent row cannot be held by the session's advisory lock instead, because not every first
 /// insert takes it (src/gobby/sessions/handoff.py:429-469 inserts under the sessions row lock).
-pub(super) struct ClaimedTransition;
+pub(crate) struct ClaimedTransition;
 
 impl LockTarget for ClaimedTransition {
     /// Below every other target, so it is always the first a transition takes.

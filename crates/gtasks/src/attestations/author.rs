@@ -137,7 +137,7 @@ pub(super) async fn resolve_author(
 
 /// The session's `_agent_type`: its stored variables over its project's defaults, when that is
 /// a nonempty string.
-async fn agent_type(tx: &Transaction<'_>, session: Uuid) -> Result<Option<String>, AppendError> {
+pub(super) async fn agent_type(tx: &Transaction<'_>, session: Uuid) -> Result<Option<String>, AppendError> {
     let stored = tx
         .query_opt(
             "SELECT variables::text FROM session_variables WHERE session_id = $1",
@@ -178,7 +178,7 @@ pub(super) async fn admit_fresh(
     submission: &Map<String, Value>,
     history: &[Value],
     policy: &dyn AdmissionPolicy,
-) -> Result<(), AppendError> {
+) -> Result<Option<String>, AppendError> {
     let rules = effective_rules(tx, project_id).await?;
     let (waived, declarations) = policy
         .authorship(&author.body, &rules)
@@ -231,7 +231,9 @@ pub(super) async fn admit_fresh(
     {
         return Err(AppendError::Refused(refusal.to_owned()));
     }
-    Ok(())
+    policy
+        .claim_handoff(&author.body, &rules, &task, &evidence)
+        .map_err(|PolicyError(text)| AppendError::Policy(text))
 }
 
 /// `RuleDefinitionManager.list_effective`: live global and project rows, a project row

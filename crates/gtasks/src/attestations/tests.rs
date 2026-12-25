@@ -9,7 +9,7 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::author::tests::{
-    AUTHOR_SESSION, FixturePolicy, OTHER_SESSION, committed, rolled_back, test_pool, with_authors,
+    AUTHOR_SESSION, FixturePolicy, MACHINE, OTHER_SESSION, committed, rolled_back, test_pool, with_authors,
 };
 use super::{
     AttestationRefusal, AttestationRow, append_attestation, attestation_history,
@@ -434,6 +434,87 @@ fn a_failed_claim_handoff_leaves_no_new_evidence_or_task_update() -> Result<()> 
         assert!(matches!(outcome, Err(super::AttestationRefusal::Refused(_))));
         assert!(crate::detail::attestations(&client, ROOT).await?.is_empty());
         assert_eq!(task_updated_at(&client, task).await?, before);
+        Ok(())
+    })
+}
+
+struct CleanCheckout;
+
+impl crate::write::claim_transfer::CheckoutProbe for CleanCheckout {
+    fn holder_checkout<'a>(
+        &'a self,
+        _evidence: &'a crate::write::claim_transfer::HolderEvidence,
+    ) -> gobby_core::route_family::BoxFut<'a, crate::write::claim_transfer::CheckoutState> {
+        Box::pin(async { crate::write::claim_transfer::CheckoutState::Clean })
+    }
+}
+
+async fn stage_fixture(client: &Client) -> Result<FixturePolicy> {
+    client.batch_execute(&format!(
+        "UPDATE tasks SET claimed_by_session_id = '{AUTHOR_SESSION}' WHERE id = '{ROOT}';
+         UPDATE agent_definitions SET definition_json = '
+            {{\"name\":\"fixture-author\",\"capabilities\":[\"manage_task_claims\"],
+              \"prompts\":{{\"agent\":\"fixture\"}},\"workflows\":{{\"rule_selectors\":{{}}}},
+              \"fixture_grants\":[]}}' WHERE name = 'fixture-author';
+         INSERT INTO agent_definitions (id, name, definition_json)
+         VALUES (gen_random_uuid(), 'fixture-recipient', '{{\"fixture_grants\":[]}}');
+         UPDATE session_variables SET variables = '{{\"_agent_type\":\"fixture-recipient\"}}'
+         WHERE session_id = '{OTHER_SESSION}';"
+    )).await?;
+    client.execute(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, task_id,
+                                 provider, prompt, status, created_at)
+         SELECT $1::text::uuid, machine_id, id, $2::text::uuid, $3::text::uuid,
+                'claude', 'Fixture prompt', 'running', now()
+         FROM sessions WHERE id = $4::text::uuid",
+        &[&ASSIGNED_RUN, &OTHER_SESSION, &ROOT, &AUTHOR_SESSION],
+    ).await?;
+    Ok(FixturePolicy {
+        claim_recipient: Some("fixture-recipient"),
+        ..FixturePolicy::default()
+    })
+}
+
+#[test]
+fn claim_handoff_moves_once_and_replay_returns_the_original_record() -> Result<()> {
+    with_authors(async |client, pool| {
+        let policy = stage_fixture(&client).await?;
+        let evidence = submission(json!({"checked": true}), Some("stage-once"))?;
+        let first = super::record_attestation_with_probe(
+            &pool, &policy, AUTHOR_SESSION, ROOT, evidence.clone(), Some((MACHINE.parse()?, &CleanCheckout)),
+        ).await.map_err(|error| anyhow!("{error:?}"))?;
+        assert_eq!(first["created"], true);
+        let owner: String = client.query_one(
+            "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1",
+            &[&ROOT.parse::<Uuid>()?],
+        ).await?.get(0);
+        assert_eq!(owner, OTHER_SESSION);
+        let replay = record_attestation(&pool, &policy, AUTHOR_SESSION, ROOT, evidence)
+            .await.map_err(|error| anyhow!("{error:?}"))?;
+        assert_eq!(replay["created"], false);
+        assert_eq!(replay["record"], first["record"]);
+        assert_eq!(crate::detail::attestations(&client, ROOT).await?, [first["record"].clone()]);
+        Ok(())
+    })
+}
+
+#[test]
+fn competing_claim_handoffs_commit_only_the_winners_evidence() -> Result<()> {
+    with_authors(async |client, pool| {
+        let policy = stage_fixture(&client).await?;
+        let first = submission(json!({"checked": true}), Some("first"))?;
+        let second = submission(json!({"checked": true}), Some("second"))?;
+        let checkout = Some((MACHINE.parse()?, &CleanCheckout as &dyn crate::write::claim_transfer::CheckoutProbe));
+        let (a, b) = tokio::join!(
+            super::record_attestation_with_probe(&pool, &policy, AUTHOR_SESSION, ROOT, first, checkout),
+            super::record_attestation_with_probe(&pool, &policy, AUTHOR_SESSION, ROOT, second, checkout),
+        );
+        let (winner, loser) = match (a, b) {
+            (Ok(record), Err(error)) | (Err(error), Ok(record)) => (record, error),
+            outcomes => return Err(anyhow!("expected exactly one handoff: {outcomes:?}")),
+        };
+        assert!(matches!(loser, AttestationRefusal::Refused(_)));
+        assert_eq!(crate::detail::attestations(&client, ROOT).await?, [winner["record"].clone()]);
         Ok(())
     })
 }

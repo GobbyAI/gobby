@@ -434,3 +434,26 @@ fn claim_handoff_matches_only_the_selected_enabled_rule_and_its_task_scope() {
     assert_eq!(decision("docs", "fixture-accepted").unwrap(), None);
     assert_eq!(decision("code", "fixture-refused").unwrap(), None);
 }
+
+#[test]
+fn claim_handoff_refuses_ambiguous_or_invalid_selected_stages() {
+    let selected = selecting(&["fixture-first", "fixture-second"]);
+    let rule = |when: &str| json!({
+        "event": "task_attestation",
+        "when": when,
+        "claim_handoff": {
+            "kind": "fixture-inspected",
+            "result": "fixture-accepted",
+            "recipient_agent": "fixture-recipient"
+        }
+    });
+    let decision = |rules: &[Value]| DefinitionAdmission.claim_handoff(
+        &selected, rules, &json!({"category": "code"}),
+        &Evidence { kind: "fixture-inspected", result: "fixture-accepted", reference: None },
+    );
+    let first = row("fixture-first", true, 1, json!([]), rule("task['category'] == 'code'"));
+    let second = row("fixture-second", true, 2, json!([]), rule("task['category'] == 'code'"));
+    assert!(decision(&[first, second]).is_err());
+    let invalid = row("fixture-first", true, 1, json!([]), rule("task["));
+    assert!(decision(&[invalid]).is_err());
+}

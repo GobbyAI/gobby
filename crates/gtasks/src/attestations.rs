@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 mod admission;
 mod author;
+mod stage;
 
 use crate::admission::AdmissionPolicy;
 use crate::detail::{ATTESTATIONS, ReadError, attestation_rows};
@@ -95,6 +96,7 @@ async fn attestation_history(
 /// Why an append wrote nothing.
 #[derive(Debug)]
 enum AppendError {
+    Prepare(Box<stage::Selection>),
     MissingTask,
     DifferentEvidence,
     Refused(String),
@@ -107,6 +109,7 @@ enum AppendError {
 impl std::fmt::Display for AppendError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Prepare(_) => formatter.write_str("claim handoff requires checkout inspection"),
             Self::MissingTask => formatter.write_str("attestation task does not exist"),
             Self::DifferentEvidence => {
                 formatter.write_str("idempotency key already names different evidence")
@@ -127,7 +130,7 @@ impl std::fmt::Display for AppendError {
 impl std::error::Error for AppendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::MissingTask | Self::DifferentEvidence | Self::Refused(_) | Self::Policy(_) => {
+            Self::Prepare(_) | Self::MissingTask | Self::DifferentEvidence | Self::Refused(_) | Self::Policy(_) => {
                 None
             }
             Self::History(error) => Some(error),
@@ -184,17 +187,41 @@ pub async fn record_attestation(
     task_id: &str,
     submission: Map<String, Value>,
 ) -> Result<Value, AttestationRefusal> {
+    record_attestation_with_probe(pool, policy, caller, task_id, submission, None).await
+}
+
+/// A matching stage needs a local checkout witness. Ordinary evidence and keyed replays
+/// finish in the first transaction. A stage prepares its witnesses outside the transaction,
+/// then repeats admission under the same locks used for an explicit handoff.
+pub async fn record_attestation_with_probe(
+    pool: &Pool,
+    policy: &dyn AdmissionPolicy,
+    caller: &str,
+    task_id: &str,
+    submission: Map<String, Value>,
+    checkout: Option<(Uuid, &dyn crate::write::claim_transfer::CheckoutProbe)>,
+) -> Result<Value, AttestationRefusal> {
     if let Some(problem) = payload_refusal(&submission) {
         return Err(AttestationRefusal::Refused(problem.to_owned()));
     }
     let Ok(task) = Uuid::parse_str(task_id) else {
         return Err(AppendError::MissingTask.into());
     };
-    let (record, created) = pool
+    let first = pool
         .transaction(None, async |tx| {
-            append_attestation(tx, task, caller, submission, Utc::now(), policy).await
+            append_checked(tx, task, caller, submission.clone(), Utc::now(), policy, None).await
         })
-        .await?;
+        .await;
+    let (record, created) = match first {
+        Err(AppendError::Prepare(selection)) => {
+            let prepared = (*selection).prepare(pool, checkout).await?;
+            pool.transaction(Some(&crate::write::claims::ClaimedTransition), async |tx| {
+                prepared.lock_recipient(tx).await?;
+                append_checked(tx, task, caller, submission, Utc::now(), policy, Some(&prepared)).await
+            }).await?
+        }
+        result => result?,
+    };
     Ok(json!({"record": record, "created": created}))
 }
 
@@ -255,6 +282,7 @@ fn submitted_content(record: &Map<String, Value>) -> [Value; 7] {
 /// judges only a fresh write, against the locked history: the writer grant, declared kind and
 /// result, the definition's task scope, an open task, then authorship, shape and correction.
 /// Returns the stored record and whether this call created it.
+#[cfg(test)]
 async fn append_attestation(
     tx: &Transaction<'_>,
     task_id: Uuid,
@@ -262,6 +290,18 @@ async fn append_attestation(
     submission: Map<String, Value>,
     recorded_at: DateTime<Utc>,
     policy: &dyn AdmissionPolicy,
+) -> Result<(Value, bool), AppendError> {
+    append_checked(tx, task_id, session_id, submission, recorded_at, policy, None).await
+}
+
+async fn append_checked(
+    tx: &Transaction<'_>,
+    task_id: Uuid,
+    session_id: &str,
+    submission: Map<String, Value>,
+    recorded_at: DateTime<Utc>,
+    policy: &dyn AdmissionPolicy,
+    prepared: Option<&stage::Prepared>,
 ) -> Result<(Value, bool), AppendError> {
     let task = tx
         .query_opt(
@@ -272,6 +312,9 @@ async fn append_attestation(
         .ok_or(AppendError::MissingTask)?;
     let project_id: Uuid = task.try_get(0)?;
     let closed: bool = task.try_get(1)?;
+    if let Some(prepared) = prepared {
+        prepared.lock_inputs(tx).await?;
+    }
     let author = resolve_author(tx, project_id, session_id, policy).await?;
     let submission = canonical_submission(submission);
     let history = attestation_history(tx, &task_id.to_string()).await?;
@@ -313,7 +356,7 @@ async fn append_attestation(
             "closed tasks cannot receive new attestations".to_owned(),
         ));
     }
-    admit_fresh(
+    let recipient = admit_fresh(
         tx,
         task_id,
         project_id,
@@ -323,6 +366,16 @@ async fn append_attestation(
         policy,
     )
     .await?;
+    let selection = match recipient {
+        Some(agent) => Some(stage::select(tx, task_id, project_id, &author, agent, policy).await?),
+        None => None,
+    };
+    match (selection, prepared) {
+        (Some(selection), None) => return Err(AppendError::Prepare(Box::new(selection))),
+        (Some(selection), Some(prepared)) if prepared.matches(&selection) => {}
+        (None, None) => {}
+        _ => return Err(AppendError::Refused("claim handoff changed during checkout inspection".into())),
+    }
     let sequence = history
         .last()
         .and_then(|record| record["sequence"].as_i64())
@@ -342,6 +395,9 @@ async fn append_attestation(
         &author.capabilities,
     );
     persist_attestation(tx, &row).await?;
+    if let Some(prepared) = prepared {
+        prepared.apply(tx).await?;
+    }
     Ok((row.body, true))
 }
 
