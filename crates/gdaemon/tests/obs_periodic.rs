@@ -217,9 +217,13 @@ async fn obs_snapshot_takeover_between_save_and_trim() {
         INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
         VALUES ('obs-fence', 1, 'fixture');
         INSERT INTO metric_snapshots (timestamp, metrics_json) VALUES ('2026-01-01', '{}');
-        BEGIN;
-        LOCK TABLE metric_snapshots IN ACCESS EXCLUSIVE MODE;
     ",
+    )
+    .await;
+    // Its own batch: a BEGIN beside the rows above would keep them uncommitted.
+    execute(
+        &client,
+        "BEGIN; LOCK TABLE metric_snapshots IN ACCESS EXCLUSIVE MODE",
     )
     .await;
     let now = DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
@@ -257,10 +261,11 @@ async fn obs_snapshot_takeover_between_save_and_trim() {
                 .query_one("SELECT pg_advisory_xact_lock($1)", &[&key])
                 .await
                 .expect("exclusive lease");
-            transaction.execute(
+            let advanced = transaction.execute(
                 "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = 'obs-fence'",
                 &[],
             ).await.expect("advance lease");
+            assert_eq!(advanced, 1, "the takeover advances the committed lease");
             transaction.commit().await.expect("commit takeover");
             pool.rebind_fence(WriteFence::new("obs-fence", 2));
         };
