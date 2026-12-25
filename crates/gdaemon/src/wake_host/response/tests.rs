@@ -14,7 +14,7 @@ use gobby_agents::attention::{AttentionState, AttentionStore, AttentionTransitio
 use gobby_agents::attention_family::AttentionFamily;
 use gobby_agents::host::ForegroundProcess;
 use gobby_core::admission::{Admission, Caller};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FromRow, Pool};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_core::write_fence::WriteFence;
 use gobby_terminals::composer_ledger::ComposerLedger;
@@ -434,12 +434,11 @@ impl Rig {
         result.current.context("the seeded episode")
     }
 
+    /// The stored row, read past the lease and the roster's filter, which hides a cleared one.
     async fn episode(&self, entry: &str) -> Result<AttentionState> {
-        let states = self.store.snapshot().await?.states;
-        states
-            .into_iter()
-            .find(|state| state.entry_id == entry)
-            .context("the stored episode")
+        let sql = "SELECT * FROM attention_states WHERE entry_id = $1";
+        let row = self.hub.pool.get().await?.query_one(sql, &[&entry]).await?;
+        Ok(AttentionState::from_row(&row)?)
     }
 
     async fn post(

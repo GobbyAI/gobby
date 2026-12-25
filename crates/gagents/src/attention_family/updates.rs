@@ -12,7 +12,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::json_response;
-use crate::attention::{AttentionEpisodeResult, AttentionState, AttentionStore, AttentionSubject};
+use crate::attention::{
+    AttentionEpisodeResult, AttentionState, AttentionStore, AttentionSubject, metadata_text,
+    metadata_ttl,
+};
 use crate::host::{
     AttentionAnswer, AttentionHost, AttentionKey, ResponseTargetError, ResponseWrite,
 };
@@ -247,11 +250,11 @@ impl<'a> Update<'a> {
             UpdateRoute::Metadata if body.len() == 2 => Ok(Self::Metadata {
                 text: body
                     .get("text")
-                    .filter(|text| text.is_string())
+                    .filter(|text| metadata_text(text).is_ok())
                     .ok_or_else(|| invalid("text"))?,
                 ttl_ms: body
                     .get("ttl_ms")
-                    .filter(|ttl| ttl.is_u64())
+                    .filter(|ttl| metadata_ttl(ttl).is_ok())
                     .ok_or_else(|| invalid("ttl_ms"))?,
             }),
             UpdateRoute::Seen if body.len() == 1 => {

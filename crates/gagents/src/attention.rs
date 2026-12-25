@@ -688,7 +688,7 @@ fn validate_entry_id(entry_id: &str) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn metadata_text(value: &Value) -> Result<&str, DomainError> {
+pub(crate) fn metadata_text(value: &Value) -> Result<&str, DomainError> {
     let text = value
         .as_str()
         .filter(|text| !text.is_empty() && text.chars().count() <= MAX_METADATA_TEXT_CHARS)
@@ -707,7 +707,7 @@ fn metadata_text(value: &Value) -> Result<&str, DomainError> {
     Ok(text)
 }
 
-fn metadata_ttl(value: &Value) -> Result<Duration, DomainError> {
+pub(crate) fn metadata_ttl(value: &Value) -> Result<Duration, DomainError> {
     value
         .as_u64()
         .filter(|ttl| (1..=MAX_METADATA_TTL_MS).contains(ttl))
