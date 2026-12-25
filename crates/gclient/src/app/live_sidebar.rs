@@ -357,6 +357,7 @@ fn error_class(error: &DaemonError) -> &'static str {
         DaemonError::ControlScopeIndeterminate => "control_scope_indeterminate",
         DaemonError::Timeout { .. } => "timeout",
         DaemonError::Workspace(_) => "workspace",
+        DaemonError::AnswerRefused(_) => "answer_refused",
     }
 }
 
