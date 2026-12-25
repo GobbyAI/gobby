@@ -1024,13 +1024,23 @@ pub(crate) fn native_headers() -> Vec<(String, String)> {
     headers
 }
 
-/// What a row expects: a native answer with this text, or a relay of the request whole,
-/// before or after a probe.
+/// What a row expects: a native answer with this text, a relay of the request whole,
+/// before or after a probe, or the SDK's 404 with nothing relayed.
 #[derive(Clone, Copy, Debug)]
 enum Expect {
     Native(&'static str),
     Relay,
     RelayAfterProbe,
+    NotFound,
+}
+
+impl Expect {
+    fn status(self) -> u16 {
+        match self {
+            Self::Native(_) | Self::Relay | Self::RelayAfterProbe => 200,
+            Self::NotFound => 404,
+        }
+    }
 }
 
 /// The answer body and effects `expect` means for `probe`.
@@ -1052,6 +1062,16 @@ fn expected(probe: &Probe, id: u64, expect: Expect) -> (String, Effects) {
                 passes: 0,
                 dispatched: 0,
                 relayed: 1,
+            },
+        ),
+        Expect::NotFound => (
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Session not found"}}"#
+                .to_owned(),
+            Effects {
+                probes: 0,
+                passes: 0,
+                dispatched: 0,
+                relayed: 0,
             },
         ),
     }
@@ -1101,7 +1121,7 @@ async fn only_a_request_meeting_every_interception_condition_is_served_natively(
             Prep::None,
             echo(5).without("authorization").set("x-gobby-break-glass", BREAK_GLASS),
             5,
-            Expect::Relay,
+            Expect::NotFound,
         ),
         (
             "class B cookie",
@@ -1265,7 +1285,7 @@ async fn only_a_request_meeting_every_interception_condition_is_served_natively(
         wanted.push((
             label,
             true,
-            200,
+            expect.status(),
             body,
             effects,
             !matches!(prep, Prep::PingNotFound),
@@ -1318,29 +1338,44 @@ async fn mcp_calls_without_native_authority_relay_the_entire_sessions_call() {
         },
     );
     let class_b = format!("gobby_session={cookie}");
-    for (id, probe) in [
-        (2, call(2).without("authorization").set("cookie", &class_b)),
+    for (id, probe, expect) in [
+        (
+            2,
+            call(2).without("authorization").set("cookie", &class_b),
+            Expect::Relay,
+        ),
         (
             3,
             call(3)
                 .without("authorization")
                 .set("x-gobby-break-glass", BREAK_GLASS),
+            Expect::NotFound,
         ),
     ] {
         let answer = send(&door, &probe).await;
-        let (body, effects) = expected(&probe, id, Expect::Relay);
-        assert_eq!(answer.status, 200, "request {id}");
+        let (body, effects) = expected(&probe, id, expect);
+        assert_eq!(answer.status, expect.status(), "request {id}");
         assert_eq!(answer.body, body, "request {id}");
-        assert_eq!(
-            gateway.relayed.lock().unwrap().as_slice(),
-            &[Relayed {
+        let relayed: Vec<_> = (effects.relayed > 0)
+            .then(|| Relayed {
                 method: probe.method.clone(),
                 target: probe.target.clone(),
                 body: Bytes::copy_from_slice(&probe.body),
-            }],
-            "request {id} reaches Python with the original method, target and body"
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(
+            gateway.relayed.lock().unwrap().as_slice(),
+            relayed.as_slice(),
+            "a relayed request {id} reaches Python with the original method, target and body"
         );
         assert_eq!(gateway.effects(), effects, "request {id}");
+        assert!(
+            gateway
+                .sessions()
+                .is_some_and(|sessions| sessions.entry(SESSION).is_some()),
+            "request {id} keeps the entry"
+        );
     }
 
     // The public POST relays under Python's browser owner. Check the native gateway
