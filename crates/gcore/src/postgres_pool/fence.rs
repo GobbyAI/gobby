@@ -15,8 +15,8 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use super::Pool;
-use crate::write_fence::WriteFence;
+use super::{Pool, TransactionError};
+use crate::write_fence::{StaleAuthority, WriteFence, prelude};
 
 /// What one transaction is bound to.
 #[derive(Clone, Debug, Default)]
@@ -137,6 +137,36 @@ impl FenceCapture {
 }
 
 impl Pool {
+    /// Recheck admission after a row wait, on a READ COMMITTED transaction already held
+    /// on this pool. For external I/O only: this read takes no deployment lock, so authority
+    /// can change immediately afterward. Database writes still require a guarded transaction.
+    pub async fn check_external_authority(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+    ) -> Result<(), TransactionError> {
+        let bound = match self.binding() {
+            Binding::Armed(bound) => bound,
+            Binding::Dormant => return Err(TransactionError::Unfenced),
+            Binding::Revoked => {
+                self.note_refused();
+                return Err(StaleAuthority::revoked().into());
+            }
+        };
+        let row = tx.query_opt(&prelude().epoch, &[&bound.token()]).await?;
+        let epoch = row.map(|row| row.try_get(0)).transpose()?;
+        let result = bound.check(epoch).and_then(|()| {
+            if matches!(self.fence.current(), Binding::Armed(current) if current == bound) {
+                Ok(())
+            } else {
+                Err(StaleAuthority::revoked())
+            }
+        });
+        if result.is_err() {
+            self.note_refused();
+        }
+        result.map_err(Into::into)
+    }
+
     /// Arms a pool before its first use with the lease lifetime's fence. It is never dormant
     /// again.
     #[must_use]
