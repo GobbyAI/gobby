@@ -26,6 +26,28 @@ fn recorded_string(value: &'static Value) -> &'static str {
 }
 
 #[test]
+fn memory_reconcile_worker_row_keeps_its_startup_offset_and_daily_period() {
+    let rows = crate::periodic::steps::groups();
+    let row = rows
+        .iter()
+        .find(|row| row.group == "memory-reconcile")
+        .unwrap();
+    assert_eq!(row.cadence.first_run, Duration::from_secs(221));
+    assert_eq!(row.cadence.next, Duration::from_secs(24 * 60 * 60));
+    assert_eq!(row.segments, [python("memory-reconcile")]);
+}
+
+#[test]
+fn graph_queue_worker_row_keeps_core_services_and_its_existing_period() {
+    let rows = crate::periodic::steps::groups();
+    let row = rows.iter().find(|row| row.group == "session-kg").unwrap();
+    assert_eq!(row.slots, [RecoverySlot::CoreServices]);
+    assert_eq!(row.cadence.first_run, Duration::ZERO);
+    assert_eq!(row.cadence.next, Duration::from_secs(30 * 60));
+    assert_eq!(row.segments, [python("graph-queue")]);
+}
+
+#[test]
 fn model_metadata_has_one_native_owner_for_the_complete_daily_worker_row() {
     use crate::periodic::natives::{CohortPolicy, NATIVE_STEPS};
 
