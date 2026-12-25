@@ -906,6 +906,46 @@ async fn live_holder_is_released_when_the_stored_channel_moved_to_another_projec
     assert_eq!(h.holder(DM), Some(OTHER));
 }
 
+/// An offline holder is kept only for a session the stored channel still owns. Otherwise the
+/// messages would wait for a session that can never receive them.
+#[tokio::test]
+async fn offline_resumable_holder_is_released_when_the_stored_channel_moved_to_another_project() {
+    let h = dm_held_by_resumable().await;
+    h.add(live_session(OTHER, OTHER_PROJECT_ID));
+    h.set_live(&[CANDIDATE, OTHER]);
+    let stale = h.channel();
+    h.world().channels[0].config_json.insert(
+        "operator_project_id".to_owned(),
+        json!(OTHER_PROJECT_ID.to_string()),
+    );
+
+    let target = h
+        .bindings
+        .reconcile_operator(&stale, Some(DM), h.fake.as_ref())
+        .await
+        .unwrap();
+
+    assert_eq!(target, Some(OTHER));
+    assert_eq!(h.holder(DM), Some(OTHER));
+}
+
+#[tokio::test]
+async fn offline_resumable_holder_is_kept_when_its_ownership_read_fails() {
+    let h = dm_held_by_resumable().await;
+    let fake = h.fake.clone();
+    // The first read of the holder succeeds; the one after the resumability lookup fails.
+    h.world().clear_attempt_hook = Some(Box::new(move || {
+        Box::pin(async move {
+            lock(&fake.world).failing.insert(Fail::BindingSession);
+        })
+    }));
+
+    assert!(h.reconcile(DM).await.is_err());
+    h.world().failing.remove(&Fail::BindingSession);
+    assert_eq!(h.holder(DM), Some(ENDED));
+    assert!(h.writes().is_empty());
+}
+
 #[tokio::test]
 async fn operator_choice_during_the_resumability_lookup_waits_and_then_wins() {
     let h = dm_held_by_resumable().await;
