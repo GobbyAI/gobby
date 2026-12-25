@@ -2,6 +2,9 @@
 //! composer and turn reads under it, focus holds and their release, and the guard that rechecks
 //! every physical write (Python's events/wake.py terminal path, wake.py:235-245 for release).
 
+#[cfg(test)]
+mod restart_handover;
+
 use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
