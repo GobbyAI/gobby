@@ -29,6 +29,9 @@ use crate::hook_handlers::agent::is_help_prompt;
 
 const PART: &str = "pending_messages";
 
+#[cfg(test)]
+mod tests;
+
 struct Limits {
     aggregate: usize,
     inline: usize,
@@ -111,12 +114,18 @@ impl Drop for Delivery<'_> {
             .filter(|id| !self.receipted || !self.ids.contains(id))
             .cloned()
             .collect::<Vec<_>>();
-        if self
+        if let Err(error) = self
             .book
             .release(&self.session, &self.reservation, &release)
-            .is_err()
         {
-            tracing::debug!("Native hook mailbox reservation release failed");
+            tracing::warn!(
+                target: "gobby.hooks",
+                parent: None,
+                reservation_token = self.reservation.token,
+                session_id = %self.session,
+                %error,
+                "Native hook mailbox reservation release failed. Hold remains until daemon restart"
+            );
         }
     }
 }

@@ -34,9 +34,10 @@ use deadpool_postgres::{Hook, HookError, ManagerConfig, RecyclingMethod, Runtime
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::Client;
 
+use crate::database_concurrency::MINIMUM_SHARE;
+
 const RUNTIME_ROLE: &str = "gobby_daemon_runtime";
 const APPLICATION_NAME_PREFIX: &str = "gobby-gdaemon";
-const MINIMUM_SHARE: usize = 2;
 
 /// The registry key whose value bounds `post_recycle`, in milliseconds.
 pub const RECYCLE_TIMEOUT_KEY: &str = "database_concurrency.pool_recycle_timeout_ms";
@@ -118,12 +119,7 @@ pub struct Pool {
 impl Pool {
     /// Build a pool without connecting; the first checkout opens the first connection.
     pub fn build(database_url: &str, settings: PoolSettings) -> Result<Self, PoolError> {
-        if settings.max_size < MINIMUM_SHARE {
-            return Err(PoolError::NativeShareTooSmall {
-                actual: settings.max_size,
-                minimum: MINIMUM_SHARE,
-            });
-        }
+        validate_share(settings.max_size)?;
         // The server rewrites bytes outside printable ASCII, which would fail
         // every verification.
         let name = &settings.application_name;
@@ -188,6 +184,18 @@ impl Pool {
             #[cfg(test)]
             rollback_gate: Default::default(),
         })
+    }
+
+    /// Apply the startup share to this pool before work is admitted. A pool starts at
+    /// the default share and can grow without reserving storage for idle connections.
+    pub fn grow_at_startup(&self, max_size: usize) -> Result<(), PoolError> {
+        validate_share(max_size)?;
+        let current = self.inner.status().max_size;
+        if max_size > current {
+            self.inner.resize(max_size);
+            self.project_fence_slots.add_permits(max_size - current);
+        }
+        Ok(())
     }
 
     /// Bound every later `post_recycle` by `timeout`, which [`RECYCLE_TIMEOUT_KEY`] sets.
@@ -268,6 +276,17 @@ impl Pool {
             ) => Err(PoolError::Closed),
         }
     }
+}
+
+fn validate_share(max_size: usize) -> Result<(), PoolError> {
+    let minimum = MINIMUM_SHARE as usize;
+    if max_size < minimum {
+        return Err(PoolError::NativeShareTooSmall {
+            actual: max_size,
+            minimum,
+        });
+    }
+    Ok(())
 }
 
 /// Whole milliseconds, saturating.

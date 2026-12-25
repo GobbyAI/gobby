@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:d50e3111b4009669a508985a3ca120a74e727a8a"
+    "head:814aa17ca4de37c4827a31d2c2579e57aabf961a"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -342,6 +342,7 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_share": 2,
           "pool_max_size": "auto",
           "pool_recycle_timeout_ms": 1000
         },
@@ -1529,6 +1530,7 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_share": 2,
           "pool_max_size": "auto",
           "pool_recycle_timeout_ms": 1000
         },

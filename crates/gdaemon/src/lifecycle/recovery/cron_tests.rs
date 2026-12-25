@@ -13,8 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::bootstrap::RunMode;
-use gobby_core::family::FamilyContext;
-use gobby_core::recovery_step::{Reached, RecoveryProgress, RecoveryRegistry, RecoverySlot};
+use gobby_core::family::{FamilyContext, lifecycle::HookError};
+use gobby_core::recovery_step::{
+    BarrierOutcome, DrainFields, NativeRecoveryStep, Reached, RecoveryProgress, RecoveryRegistry,
+    RecoverySlot, StepInput, StepOutput, StepTiming,
+};
+use gobby_core::route_family::BoxFut;
 use gobby_core::startup_step::StepOutcome;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -23,6 +27,8 @@ use super::carry::{CallClass, classify};
 use super::driver::{OrderReport, RecoveryDriver, RecoveryRow};
 use super::tests::capturing;
 use super::{RECOVERY_ORDER, SlotSpec};
+use crate::front_door::registry::{FAMILIES, activation_plan};
+use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey, OwnerSnapshot};
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::{ChannelError, RunnerMode, WorkerSession};
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
@@ -194,7 +200,7 @@ impl RecoveryRow for QuietRow {
     fn record(&self, _name: &'static str, _outcome: StepOutcome) {}
 }
 
-/// A driver over the compiled order with no native step, in a hub mode.
+/// A driver over the compiled order in a hub mode.
 struct Fixture {
     driver: RecoveryDriver,
     progress: RecoveryProgress,
@@ -202,10 +208,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_registry(RecoveryRegistry::default())
+    }
+
+    fn with_registry(registry: RecoveryRegistry) -> Self {
         let progress = RecoveryProgress::new();
         let driver = RecoveryDriver::new(
             RECOVERY_ORDER,
-            RecoveryRegistry::default().freeze(),
+            registry.freeze(),
             Vec::new(),
             FamilyContext::unconfigured(),
             progress.clone(),
@@ -544,6 +554,126 @@ async fn a_classification_that_raised_withholds_the_cron_slot() {
     )
     .await;
     assert_eq!(seen, CronSlotSeen::withheld(), "a raised classification");
+}
+
+struct TimedOutDrain;
+
+impl NativeRecoveryStep for TimedOutDrain {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        _input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async {
+            Ok(StepOutput::Drain(DrainFields {
+                timed_out: true,
+                replayed: 1,
+                unresolved_run_ids: vec!["run-unresolved".into()],
+                unresolved_session_ids: vec!["session-unresolved".into()],
+                residue_hook_count: 2,
+                live_hook_count: 0,
+                receipt_count: 1,
+            }))
+        })
+    }
+}
+
+struct Classification(Option<bool>);
+
+impl NativeRecoveryStep for Classification {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async move {
+            let fields = input
+                .drain
+                .expect("Native classification receives the drain");
+            assert!(fields.timed_out);
+            assert_eq!(fields.unresolved_run_ids, ["run-unresolved"]);
+            assert_eq!(fields.unresolved_session_ids, ["session-unresolved"]);
+            let Some(safe) = self.0 else {
+                return Err(HookError::Ordinary {
+                    message: "synthetic classification failure".into(),
+                });
+            };
+            Ok(StepOutput::Outcome(BarrierOutcome {
+                settled: false,
+                session_recovery_safe: safe,
+                excluded_session_ids: Vec::new(),
+                queued_run_ids: safe
+                    .then(|| "run-unresolved".to_owned())
+                    .into_iter()
+                    .collect(),
+                queued_session_ids: Vec::new(),
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn activated_native_classification_controls_cron_without_a_worker_frame() {
+    let ctx = FamilyContext::unconfigured();
+    let hooks = FAMILIES
+        .iter()
+        .copied()
+        .find(|family| family.name() == "hooks")
+        .expect("the registered hooks family");
+    let activation = activation_plan(&[hooks], &Default::default());
+    let owners = Arc::new(OwnerSnapshot::resolve(OWNER_TABLE, &activation, &ctx).unwrap());
+    let classifies_natively =
+        owners.native_owns(OwnerKey::Recovery(RecoverySlot::HookBarrierClassification));
+    assert!(owners.native_owns(OwnerKey::Recovery(RecoverySlot::HookInboxDrain)));
+
+    for safe in [Some(false), None, Some(true)] {
+        let registry = RecoveryRegistry::default();
+        registry
+            .register(
+                "hooks",
+                RecoverySlot::HookInboxDrain,
+                StepTiming::EveryStart,
+                Arc::new(TimedOutDrain),
+            )
+            .unwrap();
+        if classifies_natively {
+            registry
+                .register(
+                    "hooks",
+                    RecoverySlot::HookBarrierClassification,
+                    StepTiming::EveryStart,
+                    Arc::new(Classification(safe)),
+                )
+                .unwrap();
+        }
+        let fx = Fixture::with_registry(registry);
+        fx.driver.install_owners(Arc::clone(&owners));
+        let mut skipped = vec![DRAIN];
+        if classifies_natively {
+            skipped.push(CLASSIFY);
+        }
+        if safe != Some(true) {
+            skipped.extend([WAKE, COMPLETION, CRON]);
+        }
+        let requests = order_requests(&skipped);
+        let worker_classification = safe.map_or(Answer::OpFailed, |safe| classified(false, safe));
+        let (_, channel, warnings) = fx
+            .attempt(replies(&requests, vec![(CLASSIFY, worker_classification)]))
+            .await;
+        assert!(
+            !ops(&channel).iter().any(|op| op == CLASSIFY),
+            "Native hooks must not send a worker classification frame"
+        );
+        assert_eq!(cron_frames(&channel), usize::from(safe == Some(true)));
+        assert_eq!(warned_withheld(&warnings), safe != Some(true));
+        // classification_slot records both an unsafe returned carry and a step error as failures.
+        assert_eq!(
+            fx.reached()
+                .failed
+                .contains(&RecoverySlot::HookBarrierClassification),
+            safe != Some(true)
+        );
+    }
 }
 
 #[tokio::test]

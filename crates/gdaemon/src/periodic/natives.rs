@@ -1,6 +1,7 @@
 //! The native steps bound before admission at each lease's start.
 
 mod comms_retention;
+pub(crate) mod dream_retention;
 mod hook_retention;
 mod skills_retention;
 mod workflow_audit_retention;
@@ -302,7 +303,8 @@ fn chat_attachment_sweep(context: &NativeContext<'_>) -> io::Result<Arc<dyn Nati
     let family = context
         .family
         .ok_or_else(|| io::Error::other("the family context is unavailable"))?;
-    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
+    let share = crate::native_pools::lease_pool_share(family.budget());
+    let pool = crate::native_pools::build_set(context.database_url, false, context.fence, share)
         .map_err(io::Error::other)?
         .active;
     if context.fence.is_none() {
@@ -506,6 +508,24 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     .cut(hook_retention::CUT, hook_retention::cut_active),
     expiry(sessions_jobs::empty_sessions, "expire-empty-sessions"),
     expiry(sessions_jobs::prune_empty, "prune-empty-sessions"),
+    NativeEntry::existing(
+        dream_retention::GROUP,
+        dream_retention::PURGE,
+        Some(dream_retention::FAMILY),
+        true,
+        dream_retention::purge,
+    )
+    .cohort(dream_retention::COHORT)
+    .cut(dream_retention::CUT, dream_retention::cut_active),
+    NativeEntry::existing(
+        dream_retention::GROUP,
+        dream_retention::PRUNE,
+        Some(dream_retention::FAMILY),
+        true,
+        dream_retention::prune,
+    )
+    .cohort(dream_retention::COHORT)
+    .cut(dream_retention::CUT, dream_retention::cut_active),
     NativeEntry::existing(
         "session-expire",
         DEFINITION_PURGE,

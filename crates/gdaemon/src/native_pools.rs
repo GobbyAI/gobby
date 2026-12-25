@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use gobby_core::database_concurrency::PostgresCapacity;
 use gobby_core::database_concurrency::pool_budget::{
-    POOL_SHARE, PoolBudget, StoredKeys, resolve_pool_budget,
+    DEFAULT_POOL_SHARE, NATIVE_POOL_SHARE_KEY, PoolBudget, StoredKeys, resolve_pool_budget,
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings, RECYCLE_TIMEOUT_KEY, default_recycle_timeout};
 use gobby_core::write_fence::WriteFence;
@@ -30,10 +30,11 @@ const LEASE_ACQUIRE: Duration = Duration::from_secs(2);
 const DEGRADED_POOL: &str = "database_pool";
 
 /// The keys whose stored values size the pools, in [`StoredKeys`] field order.
-const BUDGET_KEYS: [&str; 3] = [
+const BUDGET_KEYS: [&str; 4] = [
     "database_concurrency.pool_max_size",
     "database_concurrency.executor_max_workers",
     "database_concurrency.coverage_max_concurrency",
+    NATIVE_POOL_SHARE_KEY,
 ];
 
 /// The stored reset bound, in milliseconds, that pools built after the start read take.
@@ -41,12 +42,13 @@ const BUDGET_KEYS: [&str; 3] = [
 /// it, and those pools keep the registry default.
 static RECYCLE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Builds one lazy pool at the native share.
+/// Builds one lazy pool at the default share so startup never reserves storage for a
+/// potentially large configured size before any connections exist.
 fn build(url: &str, application_name: &str, acquire_timeout: Duration) -> Result<Pool> {
     let pool = Pool::build(
         url,
         PoolSettings {
-            max_size: usize::try_from(POOL_SHARE)?,
+            max_size: usize::try_from(DEFAULT_POOL_SHARE)?,
             application_name: application_name.into(),
             acquire_timeout,
         },
@@ -117,12 +119,24 @@ pub fn build_serve(url: &str) -> Result<Pool> {
     build(url, "gobby-gdaemon", Duration::from_secs(5))
 }
 
+/// The share for lease pools when startup did or did not resolve a budget.
+pub(crate) fn lease_pool_share(budget: Option<&PoolBudget>) -> u32 {
+    budget.map_or(DEFAULT_POOL_SHARE, |budget| budget.share)
+}
+
 /// The lease-scoped pools. A daemon that owns the terminals also builds their two pools.
 /// Each is built for one lifetime, so `fence`, that lifetime's write fence, arms every
 /// transaction it runs; without one (no lease) they stay dormant.
-pub fn build_set(url: &str, owner: bool, fence: Option<&WriteFence>) -> Result<NativePools> {
+pub fn build_set(
+    url: &str,
+    owner: bool,
+    fence: Option<&WriteFence>,
+    share: u32,
+) -> Result<NativePools> {
+    let max_size = usize::try_from(share)?;
     let lease_pool = |name: &str| -> Result<Pool> {
         let pool = build(url, name, LEASE_ACQUIRE)?;
+        pool.grow_at_startup(max_size)?;
         Ok(match fence {
             Some(fence) => pool.with_fence(fence.clone()),
             None => pool,
@@ -154,7 +168,7 @@ pub enum PoolOutcome {
     Refused { message: String },
 }
 
-/// Reads the three stored `database_concurrency` keys and the hub's connection capacity,
+/// Reads the stored budget and share keys and the hub's connection capacity,
 /// each on its own checkout, one after the other, so the read holds one connection at a
 /// time.
 pub async fn read_budget_inputs(pool: &Pool) -> Result<(StoredKeys, PostgresCapacity)> {
@@ -172,7 +186,7 @@ async fn read_stored_keys(pool: &Pool) -> Result<StoredKeys> {
         )
         .await
         .context("reading the stored database_concurrency keys")?;
-    let mut values: [Option<String>; 3] = Default::default();
+    let mut values: [Option<String>; BUDGET_KEYS.len()] = Default::default();
     for row in rows {
         let key: String = row.try_get(0)?;
         let value: String = row.try_get(1)?;
@@ -184,11 +198,13 @@ async fn read_stored_keys(pool: &Pool) -> Result<StoredKeys> {
         pool_max_size,
         executor_max_workers,
         coverage_max_concurrency,
+        native_pool_share,
     ] = values;
     Ok(StoredKeys {
         pool_max_size,
         executor_max_workers,
         coverage_max_concurrency,
+        native_pool_share,
     })
 }
 
@@ -242,14 +258,22 @@ pub fn outcome_for(read: Result<(StoredKeys, PostgresCapacity)>, cpu_count: u32)
     }
 }
 
-/// Applies the stored reset bound, then reads the budget inputs from the hub and decides
-/// the outcome. An unusable reset bound runs on the default and degrades the pool.
+/// Applies the stored reset bound and resolved share before admission. An unusable
+/// reset bound runs on the default and degrades the pool.
 pub async fn resolve_outcome(pool: &Pool, cpu_count: u32) -> PoolOutcome {
     let recycle_valid = apply_recycle_timeout(pool).await;
-    with_recycle_bound(
-        outcome_for(read_budget_inputs(pool).await, cpu_count),
-        recycle_valid,
-    )
+    let outcome = outcome_for(read_budget_inputs(pool).await, cpu_count);
+    if let PoolOutcome::Ready(budget) = &outcome {
+        let resized = usize::try_from(budget.share)
+            .map_err(anyhow::Error::from)
+            .and_then(|max_size| pool.grow_at_startup(max_size).map_err(anyhow::Error::from));
+        if let Err(error) = resized {
+            return PoolOutcome::Refused {
+                message: error.to_string(),
+            };
+        }
+    }
+    with_recycle_bound(outcome, recycle_valid)
 }
 
 #[cfg(test)]
@@ -285,10 +309,12 @@ mod tests {
         let serve = build_serve(LAZY_URL).expect("the serve pool builds lazily");
         assert_eq!(serve.status().max_size, 2);
 
-        let owner = build_set(LAZY_URL, true, None).expect("the owner set builds lazily");
+        let owner = build_set(LAZY_URL, true, None, DEFAULT_POOL_SHARE)
+            .expect("the owner set builds lazily");
         assert_eq!(max_sizes(&owner), vec![Some(2), Some(2), Some(2)]);
 
-        let follower = build_set(LAZY_URL, false, None).expect("the follower set builds lazily");
+        let follower = build_set(LAZY_URL, false, None, DEFAULT_POOL_SHARE)
+            .expect("the follower set builds lazily");
         assert_eq!(max_sizes(&follower), vec![Some(2), None, None]);
     }
 

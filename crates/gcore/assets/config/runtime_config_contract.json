@@ -2688,6 +2688,18 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 2,
+      "description": "Maximum connections in each native PostgreSQL pool.",
+      "key": "database_concurrency.native_pool_share",
+      "machineExport": false,
+      "namespace": "database_concurrency",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": "auto",
       "description": "Runtime PostgreSQL pool maximum, or 'auto' for capacity sizing.",
       "key": "database_concurrency.pool_max_size",
