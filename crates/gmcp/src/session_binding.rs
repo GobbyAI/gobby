@@ -9,13 +9,24 @@
 //! instead names its thread in `_meta`, and the dialer exchanges that thread id for the
 //! thread's own credential (see `daemon::Dialer`).
 
-use gobby_core::process_identity::{current_cli_pid, parent_is_codex_shared_host};
+use gobby_core::process_identity::{
+    ProcessInfo, current_cli_pid, is_codex_shared_host, parent_is_codex_shared_host, parent_process,
+};
 use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
 use serde_json::{Map, Value};
 
 /// The credential stored for this unspawned client's CLI process, if one exists.
 pub fn cli_binding() -> Option<SessionCredential> {
-    if session_credential::is_managed_environment() || parent_is_codex_shared_host() {
+    cli_binding_with_parent(parent_process)
+}
+
+/// [`cli_binding`], reading the process that spawned this one through `parent`.
+fn cli_binding_with_parent(
+    parent: impl FnOnce() -> Option<ProcessInfo>,
+) -> Option<SessionCredential> {
+    if session_credential::is_managed_environment()
+        || parent().is_some_and(|parent| is_codex_shared_host(&parent))
+    {
         return None;
     }
     let home = gobby_core::gobby_home().ok()?;

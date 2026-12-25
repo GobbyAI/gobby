@@ -114,6 +114,35 @@ fn a_record_for_another_cli_process_is_not_read() {
 }
 
 #[test]
+fn a_parent_that_may_be_a_shared_host_reads_no_record() {
+    let home = machine_key_home();
+    store_for_this_cli(home.path());
+    let codex = |argv: Option<&[&str]>| {
+        Some(ProcessInfo {
+            parent: None,
+            name: "codex".into(),
+            argv: argv.map(|args| args.iter().map(|arg| (*arg).to_owned()).collect()),
+        })
+    };
+
+    in_surroundings(home.path(), Surroundings::default(), || {
+        let own_cli = codex(Some(&["codex", "resume"]));
+        let binding = cli_binding_with_parent(|| own_cli).expect("a Codex TUI reads its record");
+        assert_eq!(binding.token, TOKEN);
+
+        for parent in [
+            codex(Some(&["codex", "app-server", "--managed-daemon"])),
+            codex(None),
+            codex(Some(&[])),
+            None,
+        ] {
+            let shown = format!("{parent:?}");
+            assert!(cli_binding_with_parent(|| parent).is_none(), "{shown}");
+        }
+    });
+}
+
+#[test]
 fn a_managed_run_has_no_cli_binding() {
     let home = machine_key_home();
     store_for_this_cli(home.path());

@@ -98,11 +98,21 @@ fn listens_on_unix_socket(argv: &[String]) -> bool {
         })
 }
 
+/// Whether `process` is provably one session's own CLI, so its pid may name that session's
+/// credential. A Codex shared host is not, and neither is a `codex` whose arguments read
+/// empty or not at all, because it may be one.
+pub fn is_single_session_cli(process: &ProcessInfo) -> bool {
+    !is_codex_shared_host(process)
+}
+
+/// The process that spawned this one, or `None` when it cannot be read.
+pub fn parent_process() -> Option<ProcessInfo> {
+    parent_pid().and_then(process_info)
+}
+
 /// Whether the process that spawned this one is a shared Codex app-server.
 pub fn parent_is_codex_shared_host() -> bool {
-    parent_pid()
-        .and_then(process_info)
-        .is_some_and(|parent| is_codex_shared_host(&parent))
+    parent_process().is_some_and(|parent| is_codex_shared_host(&parent))
 }
 
 #[cfg(unix)]
