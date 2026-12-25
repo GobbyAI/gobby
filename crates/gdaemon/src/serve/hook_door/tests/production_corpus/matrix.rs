@@ -805,6 +805,45 @@ fn production_hook_corpus_agent_run_manager_effect_order() -> Result<()> {
 }
 
 #[test]
+fn production_hook_corpus_memory_manager_effect_order() -> Result<()> {
+    let row = corpus()?
+        .into_iter()
+        .find(|row| row["id"] == "failing-memory-manager")
+        .context("recorded memory manager failure")?;
+    let calls = row["expect"]["collaborator_calls"]
+        .as_array()
+        .context("ordered collaborator calls")?;
+    let relevant: Vec<_> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call["method"].as_str(),
+                Some("update_session_status" | "(attribute read)" | "broadcast_event")
+            )
+        })
+        .collect();
+    let [status, failure, broadcast] = relevant.as_slice() else {
+        anyhow::bail!("expected status, memory failure and broadcast");
+    };
+    assert_eq!(status["method"], "update_session_status");
+    assert_eq!(status["outcome"], "ok");
+    assert_eq!(failure["collaborator"], "memory_manager");
+    assert_eq!(failure["outcome"], "failed");
+    assert_eq!(broadcast["method"], "broadcast_event");
+    assert_eq!(broadcast["outcome"], "ok");
+    with_hook_database(async |pool| {
+        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        assert_eq!(setups, 2);
+        assert!(verdict.starts_with("unmeasured | "), "{verdict}");
+        assert!(
+            verdict.contains("committed awaiting_handoff before broadcast"),
+            "{verdict}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn production_hook_corpus_ordinary_matrix() -> Result<()> {
     assert_eq!(run_matrix(CaseKind::Ordinary)?, (43, 82));
     Ok(())
