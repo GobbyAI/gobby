@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::{
     BackgroundReceipt, ShellCheckout, ShellEdits, ShellWriteLedger,
+    checkout_calls::{lock_checkout, overlaps},
     job_tree::{self, JobProcesses, JobTree},
     registration::HOLD_REGISTRATION,
     terminal_pid,
@@ -239,8 +240,8 @@ impl Store<'_> {
     ) -> anyhow::Result<()> {
         self.pool
             .transaction(None, async |txn| {
-                self.lock_checkout(txn, root).await?;
-                let peers = self.overlaps(txn, root, now).await?;
+                lock_checkout(txn, self.scope, root).await?;
+                let peers = overlaps(txn, self.scope, self.session, root, now).await?;
                 let lock = SessionVariableTransfer::new(
                     peers.keys().copied().chain(std::iter::once(self.session)),
                 );
@@ -350,8 +351,8 @@ impl Store<'_> {
         rerun: Option<&str>,
     ) -> anyhow::Result<()> {
         self.transaction_until(event.cutoff, None, async |txn| {
-            self.lock_checkout(txn, root).await?;
-            let peers = self.overlaps(txn, root, event.now).await?;
+            lock_checkout(txn, self.scope, root).await?;
+            let peers = overlaps(txn, self.scope, self.session, root, event.now).await?;
             let lock = SessionVariableTransfer::new(peers.keys().copied().chain([self.session]));
             txn.acquire_lock(&lock).await?;
             self.require_scope(txn).await?;
@@ -609,58 +610,6 @@ impl Store<'_> {
         }
         Ok(overlapped)
     }
-
-    async fn lock_checkout(&self, txn: &Transaction<'_>, root: &str) -> anyhow::Result<()> {
-        // Serializes native begin and settle across different claimant rows for this checkout.
-        let key = format!(
-            "hook-shell:{}:{}:{root}",
-            self.scope.machine_id, self.scope.project_id
-        );
-        txn.query_one(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            &[&key],
-        )
-        .await?;
-        Ok(())
-    }
-
-    async fn overlaps(
-        &self,
-        txn: &Transaction<'_>,
-        root: &str,
-        now: f64,
-    ) -> anyhow::Result<BTreeMap<Uuid, Vec<String>>> {
-        let rows = txn
-            .query(
-                "SELECT vars.session_id, calls.key, calls.value
-             FROM session_variables AS vars
-             JOIN sessions AS sess ON sess.id = vars.session_id
-             CROSS JOIN LATERAL jsonb_each(
-                CASE WHEN jsonb_typeof(vars.variables -> 'worktree_shell_calls') = 'object'
-                     THEN vars.variables -> 'worktree_shell_calls' ELSE '{}'::jsonb END
-             ) AS calls
-             WHERE sess.machine_id = $1 AND sess.project_id = $2
-               AND sess.id <> $3 AND calls.value ->> 'root' = $4
-             ORDER BY vars.session_id, calls.key",
-                &[
-                    &self.scope.machine_id,
-                    &self.scope.project_id,
-                    &self.session,
-                    &root,
-                ],
-            )
-            .await?;
-        let mut peers = BTreeMap::<_, Vec<_>>::new();
-        for row in rows {
-            if current(&row.try_get::<_, Value>(2)?, now) {
-                peers
-                    .entry(row.try_get(0)?)
-                    .or_default()
-                    .push(row.try_get(1)?);
-            }
-        }
-        Ok(peers)
-    }
 }
 
 /// What proves a call ended.
@@ -788,7 +737,7 @@ fn receipt_fields(
     ])
 }
 
-fn current(call: &Value, now: f64) -> bool {
+pub(super) fn current(call: &Value, now: f64) -> bool {
     call.is_object()
         && is_fresh(
             call["started_at"].as_f64().unwrap_or_default(),

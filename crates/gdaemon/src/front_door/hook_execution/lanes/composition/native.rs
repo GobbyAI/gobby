@@ -1,7 +1,8 @@
 //! The door's handlers for one delivery. SessionStart, the stop family, the agent family
 //! (BeforeAgent, AfterAgent and the subagent start and stop), the two worktree hooks, the two tool
-//! hooks and the observation arm (the neutral events, the model reports and the permission events)
-//! run their native handlers; every other family answers as [`UnboundHandlers`] until its lane binds it.
+//! hooks, the two compaction hooks and the observation arm (the neutral events, the model reports
+//! and the permission events) run their native handlers; every other family answers as
+//! [`UnboundHandlers`] until its lane binds it.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -25,6 +26,7 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::super::super::answer::bound_session;
 use super::super::super::replay_evidence::AdmittedHookDelivery;
 use super::super::session_start::{ClearRollout, StartDelivery};
 use super::super::tool_attribution::ToolDelivery;
@@ -34,6 +36,7 @@ use super::refusal::refusal;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_dispatch_composition::registered_checkout;
 use crate::hook_handlers::agent::{self, AgentPorts};
+use crate::hook_handlers::compaction::post_compact;
 use crate::hook_handlers::composer::agent_ports::{NativeAgent, NativeAgentHost};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::composer::start_authority::LocalStartCaller;
@@ -460,6 +463,30 @@ impl DoorHandlers<'_> {
         }
     }
 
+    /// A compaction hook, for the bound row within the admitted machine and project. No proof says
+    /// that another row is the same seat, so a PreCompact moves no seat whose terminal another
+    /// row owns.
+    async fn compaction(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
+        let hub = self.lanes.handles.hub;
+        let bound = bound_session(self.scope, hub, self.row(), event);
+        let scope = HookMutationScope {
+            machine_id: match self.scope {
+                EpochScope::Local => hub,
+                EpochScope::Remote(machine) => machine,
+            },
+            project_id: self.project,
+        };
+        let delivery =
+            self.lanes
+                .compaction()
+                .delivery(bound.as_ref(), scope, self.shutting_down, Utc::now());
+        if event.event_type == HookEventType::PreCompact {
+            delivery.pre_compact(event, None).await
+        } else {
+            post_compact(event, &delivery.ports()).await
+        }
+    }
+
     async fn worktree(&self, event: &mut HookEvent) -> Result<HookResponse, HandlerError> {
         let repository = self.repository(event).await?;
         let owner = Owner {
@@ -537,10 +564,10 @@ impl HookHandlers for DoorHandlers<'_> {
                 AfterAgent, AfterModel, AfterTool, BeforeAgent, BeforeModel, BeforeTool,
                 BeforeToolSelection, ConfigChange, CwdChanged, DirectoryAdded, Elicitation,
                 ElicitationResult, FileChanged, InstructionsLoaded, Interrupt, MessageDisplay,
-                Notification, PermissionDenied, PermissionRequest, PostModelSwitch, PostToolBatch,
-                PreModelSwitch, Setup, Stop, StopFailure, SubagentStart, SubagentStop,
-                TaskCompleted, TaskCreated, TeammateIdle, UserPromptExpansion, WorktreeCreate,
-                WorktreeRemove,
+                Notification, PermissionDenied, PermissionRequest, PostCompact, PostModelSwitch,
+                PostToolBatch, PreCompact, PreModelSwitch, Setup, Stop, StopFailure, SubagentStart,
+                SubagentStop, TaskCompleted, TaskCreated, TeammateIdle, UserPromptExpansion,
+                WorktreeCreate, WorktreeRemove,
             };
             if let Some(refused) = refusal(event, !self.local) {
                 return Ok(refused);
@@ -552,6 +579,7 @@ impl HookHandlers for DoorHandlers<'_> {
                 BeforeAgent | AfterAgent | SubagentStart | SubagentStop => {
                     self.agent_hook(event).await
                 }
+                PreCompact | PostCompact => self.compaction(event).await,
                 WorktreeCreate | WorktreeRemove => self.worktree(event).await,
                 BeforeTool | AfterTool => {
                     let delivery = ToolDelivery {

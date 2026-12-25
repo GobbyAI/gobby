@@ -3181,6 +3181,7 @@ dependencies = [
  "form_urlencoded",
  "gobby-core",
  "gobby-projects",
+ "gobby-runtime",
  "gobby-sessions",
  "gobby-test-support",
  "percent-encoding",
