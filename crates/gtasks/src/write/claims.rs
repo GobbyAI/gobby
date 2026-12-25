@@ -27,6 +27,7 @@ pub(crate) use authority::{ClaimAuthorityRefusal, require_claim_authority_locked
 pub(crate) use delegation::{TaskDelegation, delegate_task};
 pub(crate) use escalation::{
     EscalationOutcome, ParentNotice, TaskEscalation, de_escalate_claimed, escalate_claimed,
+    escalate_landing,
 };
 pub(crate) use session_claim::{SessionClaim, claim_for_session};
 

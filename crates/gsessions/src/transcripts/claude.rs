@@ -165,16 +165,23 @@ pub(super) fn parse(raw: &Map<String, Value>, context: &ParserContext, event: &m
         | "file-history-snapshot"
         | "custom-title"
         | "atis-latch"
-        | "cost-state" => return,
+        | "cost-state"
+        | "api-request"
+        | "call-started" => return,
         _ => {
             let session = context
                 .session_id
                 .as_deref()
                 .filter(|id| !id.is_empty())
                 .unwrap_or("unknown");
-            let raw_json = dump_json(&Value::Object(raw.clone()), gobby_core::json::PYTHON);
+            // The record can hold anything a user typed: log its type name and size only. A type
+            // that is not a string is content too.
+            let name = text(raw, "type")
+                .filter(|name| !name.is_empty())
+                .unwrap_or("<missing>");
+            let size = dump_json(&Value::Object(raw.clone()), gobby_core::json::PYTHON).len();
             let now = context.timestamp(None);
-            tracing::info!(target: "gobby.parser_error.claude", "[{now}] line:{index} session:{session} — Unknown block type: {kind}\n{raw_json}");
+            tracing::info!(target: "gobby.parser_error.claude", "[{now}] line:{index} session:{session} — Unknown block type: {name} ({size} bytes)");
             let label = raw
                 .get("type")
                 .filter(|value| !truthy(value))

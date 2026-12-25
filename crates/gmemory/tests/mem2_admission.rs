@@ -27,6 +27,7 @@ use gobby_core::{
     postgres_pool::{Pool, PoolSettings},
     route_family::RouteFamily,
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_memory::{
     MemoryFamily,
@@ -56,6 +57,9 @@ const REBUILD_STATUS: &str = "/api/memories/graph/rebuild/status";
 const OWN_MEMORY: &str = "00000000-0000-4000-8000-000000000001";
 const GLOBAL_MEMORY: &str = "00000000-0000-4000-8000-000000000002";
 const FOREIGN_MEMORY: &str = "00000000-0000-4000-8000-000000000003";
+const DEPLOYMENT: &str = "
+    INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+    VALUES ('admission-fixture', 1, 'fixture');";
 const GRAPH_SEED: &str = "CREATE
     (own:_Entity {entity_key: 'own', name: 'Own entity', project_id: '00000000-0000-4000-8000-0000000000a1', is_global: false, updated_at: 2}),
     (shared:_Entity {entity_key: 'shared', name: 'Global entity', is_global: true, updated_at: 1}),
@@ -83,7 +87,7 @@ async fn database() -> RunDatabase {
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("use an isolated test hub");
         let identity = schema_identity();
-        start_migrated_run_database(
+        let database = start_migrated_run_database(
             &guard,
             identity.runner_protocol_version,
             &identity.root_hash,
@@ -93,7 +97,12 @@ async fn database() -> RunDatabase {
                 Ok(())
             },
         )
-        .expect("clone isolated admission database")
+        .expect("clone isolated admission database");
+        connect_readwrite_without_grant(database.url())
+            .expect("connect to the isolated database")
+            .batch_execute(DEPLOYMENT)
+            .expect("seed the current deployment");
+        database
     })
     .await
     .expect("join admission database setup")
@@ -109,7 +118,8 @@ fn serving_pool(db: &RunDatabase) -> Arc<Pool> {
                 acquire_timeout: Duration::from_secs(2),
             },
         )
-        .expect("build isolated admission pool"),
+        .expect("build isolated admission pool")
+        .with_fence(WriteFence::new("admission-fixture", 1)),
     )
 }
 

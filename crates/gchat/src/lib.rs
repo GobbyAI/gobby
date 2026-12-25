@@ -18,6 +18,7 @@ pub mod speech;
 pub mod store;
 pub mod sweep;
 pub mod tool_approval;
+pub mod turn_hooks;
 pub mod wire;
 pub mod ws_config;
 pub mod ws_decisions;

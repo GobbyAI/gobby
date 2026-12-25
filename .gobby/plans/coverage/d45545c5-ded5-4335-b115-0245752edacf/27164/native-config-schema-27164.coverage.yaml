@@ -1,0 +1,361 @@
+header:
+  plan_id: native-config-schema-27164
+  plan_hash: f901e93d8e6e172224b4de12b5cb8aa7501bcb0ba67cce87415ebe9eede56010
+  root_task_ref: '27164'
+  project_id: d45545c5-ded5-4335-b115-0245752edacf
+  generated_at: '2026-12-24T16:43:23Z'
+  task_tree_source: db
+  task_tree_source_hash: db432ecb5001caa1d998212bc1474722b2033e120cf0f542d9c1e35fe89dcd03
+  evidence_summary: []
+  evidence: []
+rows:
+- section_id: '1.1'
+  item_id: 1.1.1
+  plan_node_hash: b423ec7aa59614447df82f56f156851c8c75331d777fb43ae891eb5f86837cfb
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27177'
+    validation_criteria_snippet: '1.1.1: The registry file holds every contract entry
+      and every carrier spec (545 entries) plus `codec`, `removedKeys`, `bootstrapPaths`,
+      `candidate`, `pydantic`...'
+    matched_artifact_ref: crates/gcore/assets/config/runtime_config_registry.json
+  deferral_target: null
+  detail: ''
+- section_id: '1.1'
+  item_id: 1.1.2
+  plan_node_hash: 6695a9a6a03c523d2e343dfc8658ec0273552b45d87057053be3032166a7e3fc
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27177'
+    validation_criteria_snippet: '1.1.1: The registry file holds every contract entry
+      and every carrier spec (545 entries) plus `codec`, `removedKeys`, `bootstrapPaths`,
+      `candidate`, `pydantic`...'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::generated_contract_matches_checked_in_bytes
+  deferral_target: null
+  detail: ''
+- section_id: '1.1'
+  item_id: 1.1.3
+  plan_node_hash: 68f7b04af44e7aef8a4079036717500a4951d5f080380c205068a75665d2dbf7
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27177'
+    validation_criteria_snippet: '1.1.1: The registry file holds every contract entry
+      and every carrier spec (545 entries) plus `codec`, `removedKeys`, `bootstrapPaths`,
+      `candidate`, `pydantic`...'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::generated_validation_carrier_matches_checked_in_bytes
+  deferral_target: null
+  detail: ''
+- section_id: '1.1'
+  item_id: 1.1.4
+  plan_node_hash: 14f14881b5aaa7cfd05786c9d122f5bac0413388c2388617e3d38a3e1923105f
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27177'
+    validation_criteria_snippet: '1.1.1: The registry file holds every contract entry
+      and every carrier spec (545 entries) plus `codec`, `removedKeys`, `bootstrapPaths`,
+      `candidate`, `pydantic`...'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::registry_source_is_canonical
+  deferral_target: null
+  detail: ''
+- section_id: '1.1'
+  item_id: 1.1.5
+  plan_node_hash: 5cb07324d8fe02ce908c628f9e037efb54cc511dae54125c0f3b467fbbfd66e7
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27177'
+    validation_criteria_snippet: '1.1.1: The registry file holds every contract entry
+      and every carrier spec (545 entries) plus `codec`, `removedKeys`, `bootstrapPaths`,
+      `candidate`, `pydantic`...'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::registry_invariants_hold
+  deferral_target: null
+  detail: ''
+- section_id: '1.1'
+  item_id: 1.1.6
+  plan_node_hash: 5ba580e04b99d71d9691dccfdbfea45f2a9f45ffc604f7b4bfcaedf67202cb5c
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27177'
+    validation_criteria_snippet: '1.1.1: The registry file holds every contract entry
+      and every carrier spec (545 entries) plus `codec`, `removedKeys`, `bootstrapPaths`,
+      `candidate`, `pydantic`...'
+    matched_artifact_ref: Defining a configuration key
+  deferral_target: null
+  detail: ''
+- section_id: '1.2'
+  item_id: 1.2.1
+  plan_node_hash: 623c41a6b5ecb103673de1094ba2b235ea5171b931490680b7a372e63d6da9e1
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27178'
+    validation_criteria_snippet: '1.2.1: The native generator writes the key reference
+      page, and the checked-in page matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry....'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::generated_key_reference_matches_checked_in_bytes
+  deferral_target: null
+  detail: ''
+- section_id: '1.2'
+  item_id: 1.2.2
+  plan_node_hash: 330a40b3abc6256216886c2137b8fc7152a4486c01c275a9cc6e7474cb782686
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27178'
+    validation_criteria_snippet: '1.2.1: The native generator writes the key reference
+      page, and the checked-in page matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry....'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::key_reference_covers_the_contract_projection
+  deferral_target: null
+  detail: ''
+- section_id: '1.2'
+  item_id: 1.2.3
+  plan_node_hash: e10289a5a7c22b957737992612f58379251f4bb4acb81279ee18398ad6acb3fc
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27178'
+    validation_criteria_snippet: '1.2.1: The native generator writes the key reference
+      page, and the checked-in page matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry....'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::key_reference_cells_render_each_node_kind
+  deferral_target: null
+  detail: ''
+- section_id: '1.2'
+  item_id: 1.2.4
+  plan_node_hash: 54595d66c9e2999805a3c5623e5eed0630360ffdbe7a056e533d61f3f0594801
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27178'
+    validation_criteria_snippet: '1.2.1: The native generator writes the key reference
+      page, and the checked-in page matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry....'
+    matched_artifact_ref: tests/skills/test_reference_library.py::test_reference_contract_3_2_1
+  deferral_target: null
+  detail: ''
+- section_id: '1.3'
+  item_id: 1.3.1
+  plan_node_hash: e7b1ab7052ccdd0aab9a68d14e7e1f2b73fd588b7ce936c646a22f9a085ef017
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27179'
+    validation_criteria_snippet: '1.3.1: A Target on a `src/gobby/config/` Python
+      file without the registry file as a carrier is refused by the native lint. test:
+      `crates/gplans/tests/semantic_...'
+    matched_artifact_ref: crates/gplans/tests/semantic_lint_ordering.rs::carriers_config_triggers
+  deferral_target: null
+  detail: ''
+- section_id: '1.3'
+  item_id: 1.3.2
+  plan_node_hash: 73bb4f2e020146615ccc7f2e4016be2a1b09e4dbd3dda0bfa08318f8c4c448c4
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27179'
+    validation_criteria_snippet: '1.3.1: A Target on a `src/gobby/config/` Python
+      file without the registry file as a carrier is refused by the native lint. test:
+      `crates/gplans/tests/semantic_...'
+    matched_artifact_ref: crates/gplans/tests/semantic_lint_ordering.rs::carriers_registry_triggers
+  deferral_target: null
+  detail: ''
+- section_id: '1.3'
+  item_id: 1.3.3
+  plan_node_hash: 4699255de46e099f9f7b7410c1b5137b66b4d9029ec2c8c42e25b3ac74a75954
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27179'
+    validation_criteria_snippet: '1.3.1: A Target on a `src/gobby/config/` Python
+      file without the registry file as a carrier is refused by the native lint. test:
+      `crates/gplans/tests/semantic_...'
+    matched_artifact_ref: derived-carriers
+  deferral_target: null
+  detail: ''
+- section_id: '1.4'
+  item_id: 1.4.1
+  plan_node_hash: 3a54e33821a0029acb699931e32badbc01df0641e8c89963d91460d509fcd06b
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27180'
+    validation_criteria_snippet: '1.4.1: `gobby-tasks.plan_file_max_bytes` is a registered
+      public, live key with default 8,388,608, minimum 1 and no maximum. test: `crates/gcore/src/config/test...'
+    matched_artifact_ref: crates/gcore/src/config/tests/runtime_contract.rs::plan_file_limit_is_a_registered_key
+  deferral_target: null
+  detail: ''
+- section_id: '1.4'
+  item_id: 1.4.2
+  plan_node_hash: 16a8507b5dc4689bf1b6beb271da138d9c9f698c18f0dada40ac243032fdef9b
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27180'
+    validation_criteria_snippet: '1.4.1: `gobby-tasks.plan_file_max_bytes` is a registered
+      public, live key with default 8,388,608, minimum 1 and no maximum. test: `crates/gcore/src/config/test...'
+    matched_artifact_ref: crates/gcore/src/config/tests/runtime_contract.rs::plan_file_limit_effective_reads_default_and_saturates
+  deferral_target: null
+  detail: ''
+- section_id: '1.4'
+  item_id: 1.4.3
+  plan_node_hash: b92ce80e7290157dd95a60eda69010716bf49f71b23a3cea0446c2325da022e2
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27180'
+    validation_criteria_snippet: '1.4.1: `gobby-tasks.plan_file_max_bytes` is a registered
+      public, live key with default 8,388,608, minimum 1 and no maximum. test: `crates/gcore/src/config/test...'
+    matched_artifact_ref: crates/gruntime/tests/config_write.rs::plan_limit_below_minimum_is_refused_and_large_values_accepted
+  deferral_target: null
+  detail: ''
+- section_id: '1.4'
+  item_id: 1.4.4
+  plan_node_hash: b38ef23cc7f8f01898d8710a30588f8f1a375d8329c30f1a7e58c75fab8c84dc
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27180'
+    validation_criteria_snippet: '1.4.1: `gobby-tasks.plan_file_max_bytes` is a registered
+      public, live key with default 8,388,608, minimum 1 and no maximum. test: `crates/gcore/src/config/test...'
+    matched_artifact_ref: crates/gruntime/tests/config_write.rs::plan_limit_patch_applies_atomically
+  deferral_target: null
+  detail: ''
+- section_id: '1.4'
+  item_id: 1.4.5
+  plan_node_hash: 63179015e598315a192dddec83c1f40cdee76e0519d93dc26dae5aa9c7ac713a
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27180'
+    validation_criteria_snippet: '1.4.1: `gobby-tasks.plan_file_max_bytes` is a registered
+      public, live key with default 8,388,608, minimum 1 and no maximum. test: `crates/gcore/src/config/test...'
+    matched_artifact_ref: tests/config/test_tasks.py::TestGobbyTasksConfigDefaults::test_plan_file_max_bytes_default_and_minimum
+  deferral_target: null
+  detail: ''
+- section_id: '1.4'
+  item_id: 1.4.6
+  plan_node_hash: 8d9d13cf8e58f7fc321c365ad6bd11894b5eacfcb2bc39ea29ec018cb6510324
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27180'
+    validation_criteria_snippet: '1.4.1: `gobby-tasks.plan_file_max_bytes` is a registered
+      public, live key with default 8,388,608, minimum 1 and no maximum. test: `crates/gcore/src/config/test...'
+    matched_artifact_ref: tests/contracts/test_pilot_replay_a1.py::test_replay_case
+  deferral_target: null
+  detail: ''
+- section_id: '1.4'
+  item_id: 1.4.7
+  plan_node_hash: f6fe1be1cd663fc289fa7cecf8dbf8e9e7e97190bb9d0497ae4c5ff1437ec92e
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27180'
+    validation_criteria_snippet: '1.4.1: `gobby-tasks.plan_file_max_bytes` is a registered
+      public, live key with default 8,388,608, minimum 1 and no maximum. test: `crates/gcore/src/config/test...'
+    matched_artifact_ref: tests/contracts/test_http_corpus.py::test_case_replays_equal
+  deferral_target: null
+  detail: ''
+- section_id: '1.4'
+  item_id: 1.4.8
+  plan_node_hash: fff870ec439b637ebfee1ccfec8adca27132a893ecb6d403c8dd2583e2c85a24
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27180'
+    validation_criteria_snippet: '1.4.1: `gobby-tasks.plan_file_max_bytes` is a registered
+      public, live key with default 8,388,608, minimum 1 and no maximum. test: `crates/gcore/src/config/test...'
+    matched_artifact_ref: tests/contracts/test_corpus_v3.py::test_v2_corpus_bytes_match_the_digests_taken_at_head
+  deferral_target: null
+  detail: ''
+- section_id: '2.1'
+  item_id: 2.1.1
+  plan_node_hash: c137834c1b5854ec0de5a4734b8998cd7d98b8e7f056670cf8d24b20203961fb
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27181'
+    validation_criteria_snippet: '2.1.1: The native generator writes the web codec
+      vectors, and the checked-in file matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry.r...'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::generated_web_codec_vectors_match_checked_in_bytes
+  deferral_target: null
+  detail: ''
+- section_id: '2.1'
+  item_id: 2.1.2
+  plan_node_hash: 677ed1dbfb04bd9ea6d7793f3e245ed623a70ea171f24159dea84c58a0d359e2
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27181'
+    validation_criteria_snippet: '2.1.1: The native generator writes the web codec
+      vectors, and the checked-in file matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry.r...'
+    matched_artifact_ref: crates/gcore/src/config/tests/runtime_contract.rs::frozen_policy_vectors_cover_every_frozen_key
+  deferral_target: null
+  detail: ''
+- section_id: '2.1'
+  item_id: 2.1.3
+  plan_node_hash: 13e3bc30b682572014ada2d233b4a7f705046f08c1d1156f31cd6bfc3929ed4d
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27181'
+    validation_criteria_snippet: '2.1.1: The native generator writes the web codec
+      vectors, and the checked-in file matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry.r...'
+    matched_artifact_ref: crates/gruntime/tests/validation.rs::corpus_covers_every_function_free_key
+  deferral_target: null
+  detail: ''
+- section_id: '2.1'
+  item_id: 2.1.4
+  plan_node_hash: 95efc8646b89130a04dfdc678dd9d0a6df5dd24e945bb6f2e885c8d33843551d
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27181'
+    validation_criteria_snippet: '2.1.1: The native generator writes the web codec
+      vectors, and the checked-in file matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry.r...'
+    matched_artifact_ref: crates/gruntime/tests/validation.rs::retired_python_contract_cases_hold
+  deferral_target: null
+  detail: ''
+- section_id: '2.1'
+  item_id: 2.1.5
+  plan_node_hash: 3d60b12858c23f0185df3bc709f1ca029be56bb711c2fcdba72ccd77de580f9f
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27181'
+    validation_criteria_snippet: '2.1.1: The native generator writes the web codec
+      vectors, and the checked-in file matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry.r...'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::audit_registration_claims_match_registry
+  deferral_target: null
+  detail: ''
+- section_id: '2.1'
+  item_id: 2.1.6
+  plan_node_hash: 7fbb8fd8bbdd455b28967e51ca4d3090fb01e580944893f4fa664de58b0b5fba
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27181'
+    validation_criteria_snippet: '2.1.1: The native generator writes the web codec
+      vectors, and the checked-in file matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry.r...'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::python_generator_and_drift_tests_are_retired
+  deferral_target: null
+  detail: ''
+- section_id: '2.1'
+  item_id: 2.1.7
+  plan_node_hash: 9ec535c6985121cc80fc6c2ea0476bef72df10a9bdb7b0316c0e813b42fedb13
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27181'
+    validation_criteria_snippet: '2.1.1: The native generator writes the web codec
+      vectors, and the checked-in file matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry.r...'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::generated_contract_matches_checked_in_bytes
+  deferral_target: null
+  detail: ''
+- section_id: '2.1'
+  item_id: 2.1.8
+  plan_node_hash: 251b00d5efeb5b04d38e1a63bbe1d6c43d0f060430cfeb4f6816da1fc7160390
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27181'
+    validation_criteria_snippet: '2.1.1: The native generator writes the web codec
+      vectors, and the checked-in file matches it byte for byte. test: `crates/gcore/tests/runtime_config_registry.r...'
+    matched_artifact_ref: crates/gcore/tests/runtime_config_registry.rs::generated_validation_carrier_matches_checked_in_bytes
+  deferral_target: null
+  detail: ''
+- section_id: '2.2'
+  item_id: 2.2.1
+  plan_node_hash: 67b35679c9efe3bade46fdc9d22832936e56e7ebb4342b1ee4bedc9874dbed39
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27182'
+    validation_criteria_snippet: '2.2.1: A `src/gobby/config/` Python Target no longer
+      requires any carrier, and the registry row still does. test: `crates/gplans/tests/semantic_lint_ordering.r...'
+    matched_artifact_ref: crates/gplans/tests/semantic_lint_ordering.rs::carriers_registry_triggers
+  deferral_target: null
+  detail: ''
+- section_id: '2.2'
+  item_id: 2.2.2
+  plan_node_hash: 7a1fe80a00c985603bfa41d70aeec7778068aa91ae552a72aac7c875a4269286
+  status: covered
+  leaves:
+  - leaf_task_ref: '#27182'
+    validation_criteria_snippet: '2.2.1: A `src/gobby/config/` Python Target no longer
+      requires any carrier, and the registry row still does. test: `crates/gplans/tests/semantic_lint_ordering.r...'
+    matched_artifact_ref: derived-carriers
+  deferral_target: null
+  detail: ''

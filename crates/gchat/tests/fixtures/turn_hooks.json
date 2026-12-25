@@ -1,0 +1,44 @@
+{
+  "before_tool": [
+    {
+      "call": {"name": "Read", "input": {"file_path": "a"}, "tool_use_id": "tool-1"},
+      "data": {"tool_name": "Read", "tool_input": {"file_path": "a"}, "tool_use_id": "tool-1"}
+    },
+    {
+      "call": {"name": "Read", "input": "raw text", "tool_use_id": "unknown"},
+      "data": {"tool_name": "Read", "tool_input": "raw text"}
+    },
+    {
+      "call": {"name": "Read", "input": {}, "tool_use_id": ""},
+      "data": {"tool_name": "Read", "tool_input": {}}
+    }
+  ],
+  "after_tool": {
+    "tool_name": "mcp__gobby__call_tool",
+    "tool_input": {"server_name": "fixture", "tool_name": "list_rows", "arguments": {"limit": 1}},
+    "tool_response": {"rows": []},
+    "is_error": false,
+    "tool_use_id": "tool-2",
+    "verification_execution_id": "tool-2",
+    "_verification_pending": true,
+    "mcp_server": "fixture",
+    "mcp_tool": "list_rows"
+  },
+  "after_tool_without_optional_fields": {
+    "tool_name": "Read",
+    "tool_input": {"file_path": "a"},
+    "tool_response": "text"
+  },
+  "pre_compact": {"trigger": "auto"},
+  "plan_permission": {
+    "interaction_id": "plan-1",
+    "permission_type": "plan",
+    "_gobby_wait_kind": "approval"
+  },
+  "tool_permission": {
+    "tool_use_id": "tool-3",
+    "permission_type": "tool",
+    "tool_name": "Edit",
+    "_gobby_wait_kind": "approval"
+  }
+}

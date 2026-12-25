@@ -308,7 +308,6 @@ where
             Arc::clone(&auth),
             form,
         );
-        super::code_index_edit::install(&mut extensions);
         if let Some(admission) = &admission {
             extensions.insert(admission.clone());
         }
@@ -479,6 +478,12 @@ where
             &bootstrap,
             mount,
         )?;
+        super::code_index_edit::install_for_native(
+            &mut extensions,
+            bootstrap.mode,
+            families,
+            &bootstrap.front_door.routes,
+        );
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {

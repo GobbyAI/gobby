@@ -1,12 +1,7 @@
 //! Source-control route family for the Gobby daemon.
 //!
-//! The family is dormant: it declares no prefixes and no router, ships with the Proxy
-//! default, and keeps its claim rows off until a native source-control service exists.
-//! Its five `/api/source-control` rows bind the shared admission: an admitted API key,
-//! break-glass or browser caller continues to Python, a confined browser caller continues
-//! to Python before any native effect, and every other caller is refused. A confined
-//! caller's GET with no `project_id` continues only when its own project is the one Python
-//! would read, which the family resolves once and forwards as the selector.
+//! The Proxy default stays in force until the family cut. A started native family uses
+//! the shared admission checks and resolves Git roots exclusively from registered checkouts.
 
 mod http {
     pub(crate) mod admission;
@@ -14,6 +9,7 @@ mod http {
     pub(crate) mod commits;
     pub(crate) mod diff;
     pub(crate) mod resolve;
+    pub(crate) mod service;
     pub(crate) mod status;
     pub(crate) mod status_route;
 }
@@ -28,35 +24,44 @@ pub use http::status_route::{
 };
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Request, Response};
 use gobby_core::admission::{BrowserScope, Refusal};
+use gobby_core::family::{FamilyContext, lifecycle::HookError};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteClaim, RouteFamily};
 
+pub use http::service::NodeStatus;
+
 /// The source-control family.
+#[derive(Default)]
 pub struct SourceControlFamily {
     /// Read to resolve a confined caller's project. Without them that resolution fails closed.
-    checkouts: Option<http::resolve::Checkouts>,
+    checkouts: OnceLock<http::resolve::Checkouts>,
+    status: OnceLock<StatusDispatcher>,
 }
 
 /// The family's registry entry.
-pub static SOURCE_CONTROL: SourceControlFamily = SourceControlFamily { checkouts: None };
+pub static SOURCE_CONTROL: SourceControlFamily = SourceControlFamily {
+    checkouts: OnceLock::new(),
+    status: OnceLock::new(),
+};
 
 impl SourceControlFamily {
-    /// The family reading project checkouts through `pool`, as the daemon on `machine_id`.
+    /// Bind only the checkout resolver for admission replay without a native service.
     pub fn with_checkouts(pool: Arc<Pool>, machine_id: impl Into<String>) -> Self {
         Self {
-            checkouts: Some(http::resolve::Checkouts::new(pool, machine_id.into())),
+            checkouts: OnceLock::from(http::resolve::Checkouts::new(pool, machine_id.into())),
+            status: OnceLock::new(),
         }
     }
 }
 
-impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for SourceControlFamily {
+impl<S: Clone + Send + Sync + NodeStatus + 'static> RouteFamily<S> for SourceControlFamily {
     fn name(&self) -> &'static str {
         "source_control"
     }
@@ -81,15 +86,33 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for SourceControlFamily {
         http::admission::CLAIMS
     }
 
-    /// No native source-control service exists yet, so the rows stay off and every
-    /// request reaches Python unchanged.
     fn claim_enabled(&self, _state: &S) -> bool {
-        false
+        self.status.get().is_some()
+    }
+
+    fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async move {
+            if let Some(pool) = ctx.serve_pool() {
+                let home = ctx.home().to_owned();
+                let machine = tokio::task::spawn_blocking(move || {
+                    gobby_core::machine::read_machine_id_from_home(&home)
+                })
+                .await;
+                if let Ok(Ok(machine)) = machine
+                    && uuid::Uuid::parse_str(&machine).is_ok()
+                {
+                    self.checkouts
+                        .get_or_init(|| http::resolve::Checkouts::new(pool, machine));
+                    self.status.get_or_init(StatusDispatcher::default);
+                }
+            }
+            Ok(())
+        })
     }
 
     fn serve_claim<'a>(
         &'a self,
-        _state: &'a S,
+        state: &'a S,
         _peer: SocketAddr,
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
@@ -98,10 +121,17 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for SourceControlFamily {
             if let Some(refusal) = http::admission::refusal(&parts) {
                 return Err(refusal);
             }
-            http::resolve::confined_project(self.checkouts.as_ref(), &mut parts)
+            let checkouts = self.checkouts.get();
+            http::resolve::confined_project(checkouts, &mut parts)
                 .await
                 .map_err(Refusal::into_response)?;
-            Ok(Request::from_parts(parts, body))
+            let (Some(checkouts), Some(status)) = (checkouts, self.status.get()) else {
+                return Ok(Request::from_parts(parts, body));
+            };
+            if !http::admission::is_row(&parts.method, parts.uri.path()) {
+                return Ok(Request::from_parts(parts, body));
+            }
+            Err(http::service::serve(checkouts, status, state, parts).await)
         })
     }
 }
