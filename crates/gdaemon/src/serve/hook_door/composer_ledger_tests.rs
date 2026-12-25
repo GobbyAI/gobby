@@ -131,8 +131,8 @@ impl Fixture {
             )),
         };
         let mut feed = None;
-        let wake = terminal_handles(&context, &handles, Weak::new(), &mut feed)
-            .context("wake handles")?;
+        let wake =
+            terminal_handles(&context, &handles, Weak::new(), &mut feed).context("wake handles")?;
         Ok(Self {
             _home: home,
             _feed: feed.context("composer feed")?,
@@ -217,4 +217,235 @@ fn self_release_leaves_the_bound_composer_held() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[cfg(unix)]
+mod native_release {
+    use super::*;
+    use crate::terminal_tools::target_gate::NativeTargetGate;
+    use gobby_core::mcp::ToolCaller;
+    use gobby_terminals::composer_ledger::ComposerRead;
+    use gobby_terminals::leases::Registry;
+    use gobby_terminals::write::{Coordinator, Runtimes};
+    use gobby_terminals::write_api::TokenSlot;
+    use uuid::Uuid;
+
+    const OTHER_PROJECT: &str = "26000000-0000-4000-8000-000000000099";
+    const OTHER_PANE: &str = "26000000-0000-4000-8000-000000000098";
+
+    struct NativeFixture {
+        registry: ToolRegistry,
+        ledger: Arc<AsyncMutex<ComposerLedger>>,
+        pool: Arc<Pool>,
+        route: Arc<Route>,
+        caller: ToolContext,
+    }
+
+    impl NativeFixture {
+        fn new(pool: Arc<Pool>, mut caller: ToolContext) -> Result<Self> {
+            let project = caller.project_id.clone().context("fixture project")?;
+            caller.caller = Some(ToolCaller::Session {
+                session_id: CALLER.into(),
+                project_id: project,
+                user_id: None,
+            });
+            let (leases, _events) = Registry::new(8);
+            let coordinator = Coordinator::new(
+                Arc::clone(&pool),
+                Arc::new(leases),
+                Runtimes { native: None },
+            );
+            let route = Arc::new(Route::new(Arc::new(coordinator), TokenSlot::default()));
+            let routes = TerminalRouteSlot::default();
+            *routes.write().expect("fixture route") = Some(Arc::clone(&route));
+            let mut ledger = ComposerLedger::default();
+            for pane in [TERMINAL, OTHER_PANE] {
+                ledger.record_spawn(pane, "fixture-host-epoch");
+                let _ = ledger.observe_write(
+                    pane,
+                    Origin::Daemon,
+                    &Step {
+                        kind: Kind::Text,
+                        payload: HELD.into(),
+                        submit: false,
+                    },
+                    true,
+                    1.0,
+                );
+            }
+            let ledger = Arc::new(AsyncMutex::new(ledger));
+            let gate = NativeTargetGate::new(Arc::clone(&pool), routes, Arc::clone(&ledger));
+            let sessions = crate::front_door::sessions::tools(&pool)
+                .with_composer_release(gate.release_port());
+            let registry = ToolRegistry::new(vec![Box::new(sessions)])?;
+            Ok(Self {
+                registry,
+                ledger,
+                pool,
+                route,
+                caller,
+            })
+        }
+
+        async fn release(&self, caller: ToolContext, target: &str) -> Result<Value> {
+            Ok(self
+                .registry
+                .call(
+                    "gobby-sessions",
+                    "release_composer",
+                    caller,
+                    json!({"session_id": target}),
+                )
+                .await?)
+        }
+
+        async fn change(&self, sql: &str) -> Result<()> {
+            self.pool
+                .transaction(None, async |tx| {
+                    tx.batch_execute(sql).await?;
+                    anyhow::Ok(())
+                })
+                .await?;
+            Ok(())
+        }
+
+        async fn snapshot(&self) -> Result<Vec<u8>> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("ledger.json");
+            self.ledger.lock().await.save(&path)?;
+            Ok(std::fs::read(path)?)
+        }
+
+        async fn refused(&self, case: &str, caller: ToolContext) -> Result<()> {
+            let before = self.snapshot().await?;
+            let response = self.release(caller, TARGET).await?;
+            assert_eq!(response["success"], false, "{case} admitted release");
+            assert!(
+                self.snapshot().await? == before,
+                "{case} changed the ledger"
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn verified_release_clears_only_the_bound_pane() -> Result<()> {
+        with_bound_terminal(|pool, caller| async move {
+            let fixture = NativeFixture::new(pool, caller)?;
+            let response = fixture.release(fixture.caller.clone(), TARGET).await?;
+            assert_eq!(response["terminal_id"], TERMINAL);
+            let ledger = fixture.ledger.lock().await;
+            assert_eq!(ledger.read(TERMINAL), ComposerRead::Empty);
+            assert!(matches!(ledger.read(OTHER_PANE), ComposerRead::Held { .. }));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn native_release_rejects_unverified_and_mismatched_callers() -> Result<()> {
+        with_bound_terminal(|pool, api| async move {
+            let fixture = NativeFixture::new(pool, api.clone())?;
+            let mut browser = api.clone();
+            browser.caller = Some(ToolCaller::Browser {
+                user_id: "fixture".into(),
+            });
+            let mut missing = fixture.caller.clone();
+            missing.caller = None;
+            let mut mismatch = fixture.caller.clone();
+            mismatch.session_id = Some(OTHER_PANE.into());
+            let mut foreign = fixture.caller.clone();
+            foreign.caller = Some(ToolCaller::Agent {
+                session_id: CALLER.into(),
+                project_id: OTHER_PROJECT.into(),
+                user_id: None,
+                agent_run_id: None,
+            });
+            let mut unbound = fixture.caller.clone();
+            unbound.session_id = None;
+            for (case, caller) in [
+                ("API key", api),
+                ("browser", browser),
+                ("missing caller", missing),
+                ("mismatched dispatch", mismatch),
+                ("foreign claim", foreign),
+                ("unbound dispatch", unbound),
+            ] {
+                fixture.refused(case, caller).await?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn native_release_refuses_stale_and_foreign_rows() -> Result<()> {
+        for (case, sql) in [
+            (
+                "stale caller",
+                format!("UPDATE sessions SET status = 'expired' WHERE id = '{CALLER}'"),
+            ),
+            (
+                "stale target",
+                format!("UPDATE sessions SET status = 'expired' WHERE id = '{TARGET}'"),
+            ),
+            (
+                "foreign caller",
+                format!(
+                    "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Other'); UPDATE sessions SET project_id = '{OTHER_PROJECT}' WHERE id = '{CALLER}'"
+                ),
+            ),
+            (
+                "foreign target",
+                format!(
+                    "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Other'); UPDATE sessions SET project_id = '{OTHER_PROJECT}' WHERE id = '{TARGET}'"
+                ),
+            ),
+            (
+                "foreign terminal",
+                format!(
+                    "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Other'); UPDATE terminals SET project_id = '{OTHER_PROJECT}' WHERE id = '{TERMINAL}'"
+                ),
+            ),
+            (
+                "context only",
+                format!(
+                    "UPDATE terminals SET session_id = NULL WHERE id = '{TERMINAL}'; UPDATE sessions SET terminal_context = '{{\"gobby_terminal_id\":\"{TERMINAL}\"}}' WHERE id = '{TARGET}'"
+                ),
+            ),
+        ] {
+            with_bound_terminal(|pool, caller| async move {
+                let fixture = NativeFixture::new(pool, caller)?;
+                fixture.change(&sql).await?;
+                fixture.refused(case, fixture.caller.clone()).await
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_release_rechecks_the_binding_after_waiting_for_the_writer() -> Result<()> {
+        with_bound_terminal(|pool, caller| async move {
+            let fixture = NativeFixture::new(pool, caller)?;
+            let hold = fixture
+                .route
+                .coordinator()
+                .lock_verified_submit(Uuid::parse_str(TERMINAL)?)
+                .await;
+            let before = fixture.snapshot().await?;
+            let call = fixture.release(fixture.caller.clone(), TARGET);
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => anyhow::bail!("release bypassed the writer lock"),
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            fixture
+                .change(&format!(
+                    "UPDATE terminals SET host_epoch = 'replacement' WHERE id = '{TERMINAL}'"
+                ))
+                .await?;
+            drop(hold);
+            assert_eq!(call.await?["success"], false);
+            assert!(fixture.snapshot().await? == before);
+            Ok(())
+        })
+    }
 }
