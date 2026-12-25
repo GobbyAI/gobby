@@ -23,6 +23,7 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use sha2::Sha256;
 
+use super::agent::AuthorityUnavailable;
 pub use super::confine::confine;
 pub use super::cookie::BROWSER_COOKIE_PREFIX;
 use super::cookie::{session_cookie, token_hash};
@@ -307,6 +308,15 @@ pub fn upgrade_allowed(path: &str) -> bool {
 pub trait CapabilityLiveness: Send + Sync {
     /// True while the session, agent run or managed execution `claims` names is live.
     fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool>;
+
+    /// [`CapabilityLiveness::is_live`] with a read that failed kept apart from a capability
+    /// that ended. The default reads `is_live`, whose failed read is already `false`.
+    fn try_is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async move { Ok(self.is_live(claims).await) })
+    }
 }
 
 /// The inputs of a class B decision.

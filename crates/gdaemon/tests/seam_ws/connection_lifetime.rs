@@ -125,21 +125,41 @@ impl KeyResolver for Keys {
 
 /// Every session is live until a test ends it.
 #[derive(Default)]
-struct Runs(Mutex<HashSet<String>>);
+struct Runs {
+    ended: Mutex<HashSet<String>>,
+    unreadable: AtomicBool,
+}
 
 impl Runs {
     fn end(&self, session: &str) {
-        self.0.lock().unwrap().insert(session.into());
+        self.ended.lock().unwrap().insert(session.into());
+    }
+
+    fn outage(&self, on: bool) {
+        self.unreadable.store(on, Ordering::SeqCst);
     }
 
     fn live(&self, claims: &AgentClaims) -> bool {
-        !self.0.lock().unwrap().contains(&claims.session_id)
+        !self.ended.lock().unwrap().contains(&claims.session_id)
     }
 }
 
+/// As the hub's own check: a failed read is `false` for a request, and an error here.
 impl CapabilityLiveness for Runs {
     fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async move { self.live(claims) })
+        Box::pin(async move { !self.unreadable.load(Ordering::SeqCst) && self.live(claims) })
+    }
+
+    fn try_is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async move {
+            if self.unreadable.load(Ordering::SeqCst) {
+                return Err(AuthorityUnavailable);
+            }
+            Ok(self.live(claims))
+        })
     }
 }
 
@@ -585,6 +605,7 @@ async fn a_key_that_goes_during_the_upgrade_gets_no_frame_handled() {
             }
         };
         assert_eq!(u16::from(close.code), 4401, "{mode:?}");
+        fixture.settled(&mut open, "closed at once").await;
         while let Ok(event) = fixture.events.try_recv() {
             assert!(
                 !matches!(event, BridgeEvent::Handled(..)),
@@ -613,6 +634,12 @@ async fn frames_behind_a_running_handler_are_dropped() {
             ));
             fixture.keys.forget(1);
             open.public.send(frame("second", false)).await;
+            if kind == MESSAGE_TYPE {
+                // No native claim: the private leg would get it. Behind a queued handler it
+                // may still pass before the credential is known to be gone.
+                let relayed = json!({"type": "fixture_unclaimed", "tag": "third"});
+                open.public.send(Message::text(relayed.to_string())).await;
+            }
             fixture.ended(&mut open, 4401, kind).await;
             // The held handler may already be gone, and then nobody takes the release.
             let _ = fixture.release.send(());
@@ -625,24 +652,41 @@ async fn frames_behind_a_running_handler_are_dropped() {
     }
 }
 
+const BATCHES: usize = 12;
+const FRAMES: usize = 64;
+
+/// A socket with far more output queued than the socket buffers hold, none of it read.
+async fn backlogged(mode: Mode) -> (Fixture, Open) {
+    let mut fixture = Setup::new(mode, no_period()).start().await;
+    let mut open = fixture.open(&bearer(1), false).await;
+    let subscribe = json!({"type": "subscribe", "events": ["*"]});
+    open.public.send(Message::text(subscribe.to_string())).await;
+    open.public.text("subscribed").await;
+    // One frame stays below the bound message size.
+    let filter = json!({"type": "fixture_bulk"});
+    let frame = json!({"type": "fixture_bulk", "filler": "x".repeat(60 * 1024)});
+    let frames = vec![frame.to_string(); FRAMES];
+    for _ in 0..BATCHES {
+        fixture.bridge.publish_batch(&filter, &frames).await;
+    }
+    (fixture, open)
+}
+
+/// The end does not wait for a client that reads nothing.
+#[tokio::test]
+async fn a_client_that_stopped_reading_is_ended_too() {
+    for mode in MODES {
+        let (mut fixture, mut open) = backlogged(mode).await;
+        fixture.keys.forget(1);
+        fixture.call(LOGOUT).await;
+        fixture.settled(&mut open, "client reads nothing").await;
+    }
+}
+
 #[tokio::test]
 async fn queued_output_is_not_delivered_after_the_end() {
-    const BATCHES: usize = 12;
-    const FRAMES: usize = 64;
     for mode in MODES {
-        let mut fixture = Setup::new(mode, no_period()).start().await;
-        let mut open = fixture.open(&bearer(1), false).await;
-        let subscribe = json!({"type": "subscribe", "events": ["*"]});
-        open.public.send(Message::text(subscribe.to_string())).await;
-        open.public.text("subscribed").await;
-        // Far more than the socket buffers hold, so the last batches wait in the queue. One
-        // frame stays below the bound message size.
-        let filter = json!({"type": "fixture_bulk"});
-        let frame = json!({"type": "fixture_bulk", "filler": "x".repeat(60 * 1024)});
-        let frames = vec![frame.to_string(); FRAMES];
-        for _ in 0..BATCHES {
-            fixture.bridge.publish_batch(&filter, &frames).await;
-        }
+        let (mut fixture, mut open) = backlogged(mode).await;
         fixture.keys.forget(1);
         fixture.call(LOGOUT).await;
         let mut delivered = 0;
@@ -707,6 +751,41 @@ async fn an_outage_is_tolerated_up_to_its_limit() {
             fixture.keys.answer(Answer::Known);
             fixture.ended(&mut open, 4401, "gone after an outage").await;
         }
+    }
+}
+
+/// A confined caller may not send the fixture message; the refusal is an answer.
+async fn confined_alive(open: &mut Open, context: &str) {
+    let frame = json!({"type": MESSAGE_TYPE});
+    open.public.send(Message::text(frame.to_string())).await;
+    assert_eq!(open.public.text(context).await, confined_refusal_frame());
+}
+
+#[tokio::test]
+async fn an_unreadable_run_check_is_an_outage_and_not_the_end_of_the_run() {
+    for mode in MODES {
+        let timing = channel_timing();
+        let mut fixture = Setup::new(mode, timing).start().await;
+        let token = fixture.confined_login(SESSION);
+        let mut open = fixture.open(&login(&token), true).await;
+        fixture.runs.outage(true);
+        tokio::time::sleep(timing.key_recheck * 2).await;
+        confined_alive(&mut open, "during a short outage").await;
+        fixture.runs.outage(false);
+        tokio::time::sleep(timing.idle_timeout).await;
+        confined_alive(&mut open, "after a short outage").await;
+        fixture.runs.outage(true);
+        fixture.ended(&mut open, 1013, "long outage").await;
+
+        fixture.runs.outage(false);
+        let mut open = fixture.open(&login(&token), true).await;
+        fixture.runs.outage(true);
+        tokio::time::sleep(timing.key_recheck).await;
+        fixture.runs.end(SESSION);
+        fixture.runs.outage(false);
+        fixture
+            .ended(&mut open, 4401, "run ended after an outage")
+            .await;
     }
 }
 
@@ -953,6 +1032,30 @@ async fn a_login_ends_its_socket_at_expiry_with_or_without_the_database() {
             }
             rows.run(forget_login("short-login")).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn a_login_outlasts_a_short_database_outage_and_not_a_long_one() {
+    const LOCK: &str = "BEGIN; LOCK TABLE auth_sessions IN ACCESS EXCLUSIVE MODE";
+    let Some(rows) = Rows::start().await else {
+        return;
+    };
+    for mode in MODES {
+        let timing = channel_timing();
+        rows.login("outage-login", "1 hour").await;
+        let mut fixture = rows.setup(mode, timing).start().await;
+        let mut open = fixture.open(&login("outage-login"), false).await;
+        rows.run(LOCK.into()).await;
+        tokio::time::sleep(timing.key_recheck * 2).await;
+        fixture.alive(&mut open, "during a short outage").await;
+        rows.run("ROLLBACK".into()).await;
+        tokio::time::sleep(timing.idle_timeout).await;
+        fixture.alive(&mut open, "after a short outage").await;
+        rows.run(LOCK.into()).await;
+        fixture.ended(&mut open, 1013, "long outage").await;
+        rows.run("ROLLBACK".into()).await;
+        rows.run(forget_login("outage-login")).await;
     }
 }
 
