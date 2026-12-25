@@ -23,7 +23,8 @@ fn dispatch_probe() {
         "--type",
         "PreToolUse",
     ]);
-    assert_eq!(run_gobby_owned(&args), ExitCode::from(2));
+    let expected = if source == "git" { 2 } else { 0 };
+    assert_eq!(run_gobby_owned(&args), ExitCode::from(expected));
 }
 
 fn refused_dispatch(source: &str) -> usize {

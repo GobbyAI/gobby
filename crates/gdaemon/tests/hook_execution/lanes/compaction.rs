@@ -34,6 +34,9 @@ use serde_json::{Value, json};
 
 use crate::hook_execution::{HUB, Hub, uuid};
 
+/// Both hooks through the composed door (#27259).
+mod door;
+
 /// The router's installed folder (exemption Q5).
 const ROUTER_FOLDER: &str = "gobby";
 const ROUTER_BODY: &str = "# Synthetic router\n\nRoutes help requests.\n<!-- synthetic-end -->";
@@ -305,10 +308,10 @@ mod compaction_ports {
 
     /// Counts every call to a cross-lane double.
     #[derive(Default)]
-    struct Calls {
-        submits: AtomicUsize,
-        boundaries: AtomicUsize,
-        watches: AtomicUsize,
+    pub(super) struct Calls {
+        pub(super) submits: AtomicUsize,
+        pub(super) boundaries: AtomicUsize,
+        pub(super) watches: AtomicUsize,
     }
 
     fn done<'a, T: Send + 'a>(value: T) -> BoxFut<'a, anyhow::Result<T>> {
@@ -414,7 +417,7 @@ mod compaction_ports {
     }
 
     /// Replaces only the other lanes' ports; the compaction part stays production.
-    struct Doubles(Arc<Calls>);
+    pub(super) struct Doubles(pub(super) Arc<Calls>);
 
     impl LaneOverrides for Doubles {
         fn turns(&self) -> Option<Arc<dyn TurnComposer>> {

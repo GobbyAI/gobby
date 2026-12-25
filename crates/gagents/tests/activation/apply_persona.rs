@@ -442,3 +442,38 @@ fn persona_refuses_the_pending_step_transition_notice_as_a_caller_variable() -> 
         Ok(())
     })
 }
+
+#[test]
+fn persona_refuses_the_edit_ledgers_as_caller_variables() -> Result<()> {
+    with_db(async |pool| {
+        seed_definition(&pool, PERSONA, true, &persona_body()).await?;
+        let before = rows_snapshot(&pool).await?;
+        let caller = object(json!({
+            "task_edited_checkout_hashes": {},
+            "task_edited_checkout_times": {},
+            "task_live_edit_starts": {},
+            "task_edited_file_times": {},
+            "task_edited_file_checkouts_history": {},
+            "task_edited_file_checkouts_history_started_at": {},
+            "session_edited_files": {},
+            "task_edited_files": {},
+        }));
+        let result = apply_persona(
+            &pool,
+            ApplyPersonaInput {
+                variables: Some(&caller),
+                task: ActivationTask::Resolved { reference: "#1" },
+                ..input(PERSONA)
+            },
+        )
+        .await?;
+        assert_eq!(
+            result.answer,
+            refusal(
+                "Caller variables collide with reserved or definition-owned keys: session_edited_files, task_edited_checkout_hashes, task_edited_checkout_times, task_edited_file_checkouts_history, task_edited_file_checkouts_history_started_at, task_edited_file_times, task_edited_files, task_live_edit_starts"
+            )
+        );
+        assert_eq!(rows_snapshot(&pool).await?, before);
+        Ok(())
+    })
+}

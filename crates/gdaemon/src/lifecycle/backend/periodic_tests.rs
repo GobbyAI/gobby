@@ -13,6 +13,8 @@
 mod code_index_registration;
 #[path = "periodic_tests/cron_ownership.rs"]
 mod cron_ownership;
+#[path = "periodic_tests/dream_retention.rs"]
+mod dream_retention;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
 #[path = "periodic_tests/unhealthy_runs.rs"]

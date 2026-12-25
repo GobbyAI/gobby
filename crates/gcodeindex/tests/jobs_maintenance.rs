@@ -916,3 +916,51 @@ fn a_missing_binary_is_unavailable() {
 
     assert_eq!(failure_kind(&outcome), FailureKind::Unavailable);
 }
+
+#[test]
+fn maintenance_dispatches_enrichment_after_active_project_reindex() {
+    let h = Harness::new();
+    let root = h.active(P1, "a");
+    h.add(P2, None, (true, false));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let reindex_log = Arc::clone(&h.log);
+    let job = h.job().with_enrichment(move |_, project_id, project_root| {
+        assert!(
+            reindex_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| { event == &format!("reindex a grant={P1} 600s") })
+        );
+        captured
+            .lock()
+            .unwrap()
+            .push((project_id.to_owned(), project_root.to_owned()));
+    });
+
+    let report = job.pass(&ctx(), &settings()).expect("maintenance pass");
+
+    assert_eq!(report.reindexed, [P1]);
+    assert_eq!(*events.lock().unwrap(), [(P1.to_owned(), root)]);
+}
+
+#[test]
+fn enrichment_skips_purged_projects_and_runs_after_other_reindex_failures() {
+    let h = Harness::new();
+    let purged = h.active(P1, "a");
+    let timed_out = h.active(P2, "b");
+    h.result(&purged, failed(FailureKind::ProjectNotFound));
+    h.result(&timed_out, failed(FailureKind::Timeout));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let job = h.job().with_enrichment(move |_, project, _| {
+        captured.lock().unwrap().push(project.to_owned());
+    });
+
+    let report = job.pass(&ctx(), &settings()).unwrap();
+
+    assert_eq!(report.purged, [P1]);
+    assert_eq!(report.failed, [P2]);
+    assert_eq!(*events.lock().unwrap(), [P2]);
+}
