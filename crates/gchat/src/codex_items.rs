@@ -3,6 +3,7 @@
 //! The caller supplies display normalization, tool-input error detection, and the
 //! tool-name map.
 
+use gobby_runtime::classifier::shlex;
 use gobby_sessions::execution_chain::{
     DIRECT_EXEC_NAMES, FUNCTIONS_EXEC_NAMES, extract_direct_exec_command,
     extract_direct_exec_terminal_result, extract_direct_exec_workdir,
@@ -97,7 +98,7 @@ pub fn codex_command_input(payload: &Map<String, Value>) -> Map<String, Value> {
     };
     let argv = shlex::split(command);
     let command = match argv.as_deref() {
-        Some([shell, flag, script])
+        Ok([shell, flag, script])
             if matches!(shell.rsplit('/').next(), Some("bash" | "sh" | "zsh"))
                 && matches!(flag.as_str(), "-c" | "-lc") =>
         {

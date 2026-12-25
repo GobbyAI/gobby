@@ -254,6 +254,15 @@
    }
   },
   {
+   "name": "comment_words_keep_command_whole",
+   "input": {
+    "command": "zsh -lc x # y"
+   },
+   "output": {
+    "command": "zsh -lc x # y"
+   }
+  },
+  {
    "name": "semicolon_kept_in_script",
    "input": {
     "command": "sh -c 'a; b'"
