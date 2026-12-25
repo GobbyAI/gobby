@@ -18,7 +18,6 @@ fn serve_exposes_no_edit_trigger_without_a_native_hub_consumer() {
         (RunMode::Hub, Some(RouteBackend::Proxy)),
         (RunMode::Hub, Some(RouteBackend::Compare)),
         (RunMode::Node, Some(RouteBackend::Native)),
-        (RunMode::Standalone, Some(RouteBackend::Native)),
     ] {
         let mut routes = BTreeMap::new();
         if let Some(backend) = backend {
@@ -31,6 +30,14 @@ fn serve_exposes_no_edit_trigger_without_a_native_hub_consumer() {
             "unexpected edit trigger for {mode:?} with {backend:?}"
         );
     }
+}
+
+#[test]
+fn serve_exposes_the_edit_trigger_for_native_standalone() {
+    let mut extensions = Extensions::new();
+    let routes = BTreeMap::from([(FAMILY.to_owned(), RouteBackend::Native)]);
+    install_for_native(&mut extensions, RunMode::Standalone, FAMILIES, &routes);
+    assert!(extensions.get::<EditTrigger>().is_some());
 }
 
 #[test]
