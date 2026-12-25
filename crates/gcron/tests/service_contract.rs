@@ -549,9 +549,9 @@ async fn shell_completion_persists_capture_on_catalog() -> Result<()> {
     use gobby_cron::output_files::OutputFiles;
     use gobby_cron::scheduler::RunOutcome;
 
-    let Some(mut fixture) = dispatch::DispatchFixture::open("shell").await? else {
-        return Ok(());
-    };
+    let mut fixture = dispatch::DispatchFixture::open("shell")
+        .await?
+        .context("shell completion requires an isolated test hub")?;
     let run = fixture.admit().await?;
     let home = http::trusted_files_home()?;
     let files = OutputFiles::hold(home.path())?;
@@ -614,8 +614,42 @@ async fn shell_completion_persists_capture_on_catalog() -> Result<()> {
     assert_eq!(row.get::<_, Option<i64>>(0), None);
     assert_eq!(row.get::<_, Option<bool>>(1), None);
     assert_eq!(row.get::<_, Option<String>>(2), None);
+
+    let dsn = fixture.db.url().to_owned();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("uv")
+            .args(["run", "--no-sync", "python", "-c", CHECK_PYTHON_RUNS])
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env("DATABASE_URL", dsn)
+            .args([run.to_string(), legacy.to_string()])
+            .output()
+    })
+    .await??;
+    assert!(status.status.success(), "Python must read both cron runs");
     Ok(())
 }
+
+#[cfg(unix)]
+const CHECK_PYTHON_RUNS: &str = r#"
+import os
+import sys
+
+from gobby.storage.cron import CronJobStorage
+from gobby.storage.hub.postgres import PostgresHubDatabase
+
+database = PostgresHubDatabase(os.environ["DATABASE_URL"])
+try:
+    store = CronJobStorage(database)
+    captured = store.get_run(sys.argv[1])
+    assert captured is not None and captured.status == "completed"
+    assert captured.output == "shell output"
+    legacy = store.get_run(sys.argv[2])
+    assert legacy is not None and legacy.status == "pending"
+    assert legacy.output is None
+finally:
+    database.close()
+"#;
 
 #[cfg(unix)]
 #[tokio::test]
