@@ -7,6 +7,7 @@ use super::super::{
 use anyhow::{Result, anyhow};
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, Lanes};
 use gobby_daemon::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
@@ -23,8 +24,8 @@ use gobby_sessions::ports::{
 };
 use gobby_sessions::processor::Processor;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const TERMINAL: &str = "64a6bd10-7110-4c21-942f-0619bfeaaa30";
@@ -144,7 +145,75 @@ impl EndServices for FailingAutoLink {
     }
 }
 
-struct EndServicesOverride(Arc<FailingAutoLink>);
+/// Moves the bound session to another project at the first step, after the delivery is bound and
+/// before the status write, and records every step asked of the services after the move.
+struct MovedProject {
+    lanes: Lanes,
+    pool: Arc<Pool>,
+    later: Mutex<Vec<String>>,
+}
+
+impl EndServices for MovedProject {
+    fn apply<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+        step: SessionEndStep<'a>,
+    ) -> BoxFut<'a, Result<(), HandlerError>> {
+        if step != SessionEndStep::MarkRecentlyHandled {
+            self.later.lock().unwrap().push(format!("{step:?}"));
+            return self.lanes.end_services().apply(owner, step);
+        }
+        Box::pin(async move {
+            self.lanes.end_services().apply(owner, step).await?;
+            let moved = async {
+                let client = self.pool.get().await?;
+                let project = uuid::Uuid::parse_str(super::super::NODE_PROJECT)?;
+                let update = "UPDATE sessions SET project_id = $2 WHERE id = $1";
+                anyhow::Ok(client.execute(update, &[&owner.session, &project]).await?)
+            };
+            assert_eq!(moved.await.expect("move the session's project"), 1);
+            Ok(())
+        })
+    }
+
+    fn attested_turns<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+    ) -> BoxFut<'a, Result<u32, HandlerError>> {
+        self.lanes.end_services().attested_turns(owner)
+    }
+
+    fn workflow_cleanup_available(&self) -> Result<bool, HandlerError> {
+        self.lanes.end_services().workflow_cleanup_available()
+    }
+
+    fn live_terminal<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+    ) -> BoxFut<'a, Result<Option<SessionEndTerminal>, HandlerError>> {
+        self.lanes.end_services().live_terminal(owner)
+    }
+
+    fn admit_run<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+    ) -> BoxFut<'a, Result<Option<EndRun<'a>>, HandlerError>> {
+        self.lanes.end_services().admit_run(owner)
+    }
+
+    fn decision<'a>(
+        &'a self,
+        owner: WakeBinding<'a>,
+        run_id: uuid::Uuid,
+        attested_turns: Option<u32>,
+    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+        self.lanes
+            .end_services()
+            .decision(owner, run_id, attested_turns)
+    }
+}
+
+struct EndServicesOverride(Arc<dyn EndServices + Send + Sync>);
 
 impl LaneOverrides for EndServicesOverride {
     fn end_services(&self) -> Option<Arc<dyn EndServices + Send + Sync>> {
@@ -193,6 +262,24 @@ fn end(hub: &Hub, reason: &str) -> Delivery {
         }),
     )
     .header(SESSION)
+}
+
+/// An end the managed run's own CLI sends.
+fn managed_end(hub: &Hub) -> Delivery {
+    Delivery::claude(
+        "session-end",
+        EpochScope::Local,
+        json!({
+            "session_id": EXTERNAL,
+            "cwd": hub.project_dir,
+            "machine_id": HUB,
+            "hook_event_name": "SessionEnd",
+            "reason": "exit",
+            "terminal_context": {"gobby_agent_run_id": RUN},
+        }),
+    )
+    .header(SESSION)
+    .agent_run()
 }
 
 fn queued_end(hub: &Hub) -> Value {
@@ -519,10 +606,9 @@ fn assert_foreign_end_preserves_effects(
                 .response,
             super::super::claude_render_for("session-end", Default::default())
         ),
-        (EpochScope::Remote(_), true) => {
+        (EpochScope::Remote(_), _) => {
             assert_eq!(outcome.err(), super::super::unverified::<()>().err());
         }
-        (EpochScope::Remote(_), false) => {}
     }
     runtime.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
     assert_eq!(snapshot()?, before);
@@ -765,6 +851,117 @@ fn native_session_end_completes_and_releases_its_managed_run_once() -> Result<()
         .block_on(door.execute(delivery().admitted()))
         .map_err(|error| anyhow!("repeat managed end was not acknowledged: {error:?}"))?;
     assert_eq!(snapshot()?, completed);
+    Ok(())
+}
+
+/// The liveness expiry can end the row first and leave the run open.
+#[test]
+fn native_session_end_completes_the_run_of_an_already_expired_session() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    db.batch_execute(&format!(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                                 prompt, status)
+         VALUES ('{RUN}', '{HUB}', '{SUCCESSOR}', '{SESSION}', 'claude', 'Synthetic run', 'running');
+         UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SESSION}';
+         INSERT INTO worktrees (id, project_id, machine_id, worktree_path, agent_session_id)
+         VALUES (gen_random_uuid(), '{PROJECT}', '{HUB}', 'fixture-worktree', '{SESSION}');
+         INSERT INTO tasks (id, project_id, title, seq_num)
+         VALUES ('{TASK}', '{PROJECT}', 'Synthetic leased task', 7);
+         INSERT INTO task_dispatch_mutex (task_id, lease_until, lease_holder, run_id, action_kind)
+         VALUES ('{TASK}', now() + interval '1 hour', 'fixture-holder', '{RUN}', 'spawn');"
+    ))?;
+    let pass = Recorder::new(allow);
+    let door = binding(&hub, Parts::with(&pass));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    assert!(matches!(
+        runtime.block_on(expire_from_status_owner(&hub))?,
+        EndStatusOutcome::Applied(_)
+    ));
+    runtime
+        .block_on(door.execute(managed_end(&hub).admitted()))
+        .map_err(|error| anyhow!("late managed end refused: {error:?}"))?;
+    let row = db.query_one(
+        "SELECT s.status, r.status <> 'running', r.completed_at IS NOT NULL,
+                (SELECT count(*) FROM worktrees WHERE agent_session_id = s.id),
+                (SELECT count(*) FROM task_dispatch_mutex WHERE run_id::text = $2)
+         FROM sessions s, agent_runs r WHERE s.id::text = $1 AND r.id::text = $2",
+        &[&SESSION, &RUN],
+    )?;
+    assert_eq!(row.get::<_, String>(0), "expired");
+    assert_eq!(
+        (row.get::<_, bool>(1), row.get::<_, bool>(2)),
+        (true, true),
+        "the late end settles the run"
+    );
+    assert_eq!((row.get::<_, i64>(3), row.get::<_, i64>(4)), (0, 0));
+    Ok(())
+}
+
+/// The status write finds the row outside the admitted scope, so nothing after it runs.
+#[test]
+fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Result<()> {
+    let hub = summary_hub()?;
+    hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    db.batch_execute(&format!(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                                 prompt, status)
+         VALUES ('{RUN}', '{HUB}', '{SUCCESSOR}', '{SESSION}', 'claude', 'Synthetic run', 'running');
+         UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SESSION}';
+         INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                project_id, session_id, locator, locator_key, host_epoch)
+         VALUES ('{TERMINAL}', 'native', 'gobby', 'live', 'session-end-seat', '{HUB}',
+                 '{PROJECT}', '{SESSION}', '{{\"host_terminal_id\":\"end-seat\"}}',
+                 'end-seat', 'end-epoch');
+         INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json)
+         VALUES (gen_random_uuid(), '{SESSION}', 'end-fixture', '{{}}');
+         INSERT INTO tasks (id, project_id, title, seq_num, labels, validation_criteria)
+         VALUES ('{TASK}', '{PROJECT}', 'Synthetic planning', 7,
+                 '[\"interactive:planning-in-progress:{SESSION}\",\"retained\"]', 'fixture');"
+    ))?;
+    let mut snapshot = || -> Result<(String, Vec<String>)> {
+        let row = db.query_one(
+            "SELECT s.project_id::text, s.status, to_jsonb(t)::text, to_jsonb(r)::text,
+                    to_jsonb(i)::text, a.labels::text
+             FROM sessions s, terminals t, agent_runs r, agent_step_instances i, tasks a
+             WHERE s.id::text = $1 AND t.id::text = $2 AND r.id::text = $3
+               AND i.session_id = s.id AND a.id::text = $4",
+            &[&SESSION, &TERMINAL, &RUN, &TASK],
+        )?;
+        Ok((row.get(0), (1..6).map(|index| row.get(index)).collect()))
+    };
+    let (_, before) = snapshot()?;
+    let services = Arc::new(MovedProject {
+        lanes: Lanes::build(super::super::seam::handles(&hub)?, None),
+        pool: Arc::clone(&hub.pool),
+        later: Mutex::default(),
+    });
+    let pass = Recorder::new(allow);
+    let model = Arc::new(FailedSummary::default());
+    let mut parts = Parts::with(&pass);
+    parts.lanes = Some(Arc::new(EndServicesOverride(services.clone())));
+    let door = binding_with_summary_model(&hub, parts, Some(SummaryModelPort(model.clone())));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime
+        .block_on(door.execute(managed_end(&hub).admitted()))
+        .map_err(|error| anyhow!("moved end was not acknowledged: {error:?}"))?;
+    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+    let (project, after) = snapshot()?;
+    assert_eq!(
+        project,
+        super::super::NODE_PROJECT,
+        "the project moved during the end"
+    );
+    assert_eq!(after, before);
+    assert_eq!(*services.later.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(model.0.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
