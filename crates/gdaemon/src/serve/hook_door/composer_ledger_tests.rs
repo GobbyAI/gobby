@@ -448,6 +448,28 @@ mod native_release {
     }
 
     #[test]
+    fn verified_release_resolves_alias_in_an_explicit_other_project() -> Result<()> {
+        with_bound_terminal(|pool, caller| async move {
+            let fixture = NativeFixture::new(pool, caller)?;
+            fixture
+                .change(&format!(
+                    "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Other');
+                 UPDATE sessions SET project_id = '{OTHER_PROJECT}' WHERE id = '{TARGET}';
+                 UPDATE terminals SET project_id = '{OTHER_PROJECT}' WHERE id = '{TERMINAL}'"
+                ))
+                .await?;
+            let mut lookup = fixture.caller.clone();
+            lookup.project_id = Some(OTHER_PROJECT.into());
+            let response = fixture.release(lookup, "terminal-recipient").await?;
+            assert_eq!(response["terminal_id"], TERMINAL);
+            let ledger = fixture.ledger.lock().await;
+            assert_eq!(ledger.read(TERMINAL), ComposerRead::Empty);
+            assert!(matches!(ledger.read(OTHER_PANE), ComposerRead::Held { .. }));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn verified_agent_can_release_a_target_by_alias() -> Result<()> {
         with_bound_terminal(|pool, caller| async move {
             let fixture = NativeFixture::new(pool, caller)?;
@@ -486,8 +508,7 @@ mod native_release {
                 user_id: None,
                 agent_run_id: None,
             });
-            let mut project_mismatch = fixture.caller.clone();
-            project_mismatch.project_id = Some(OTHER_PROJECT.into());
+            foreign.project_id = Some(OTHER_PROJECT.into());
             let mut unbound = fixture.caller.clone();
             unbound.session_id = None;
             let mut failures = Vec::new();
@@ -497,7 +518,6 @@ mod native_release {
                 ("missing caller", missing),
                 ("mismatched dispatch", mismatch),
                 ("foreign claim", foreign),
-                ("mismatched dispatch project", project_mismatch),
                 ("unbound dispatch", unbound),
             ] {
                 let row = NativeFixture::new(Arc::clone(&fixture.pool), fixture.caller.clone())?;

@@ -352,6 +352,11 @@ fn native_gate_requires_a_verified_caller_and_bound_subject() -> Result<()> {
         wrong_sender.session_id = Some(TARGET.into());
         let mut wrong_project = caller(context.clone());
         wrong_project.project_id = Some(OTHER_PROJECT.into());
+        wrong_project.caller = Some(ToolCaller::Session {
+            session_id: CALLER.into(),
+            project_id: OTHER_PROJECT.into(),
+            user_id: Some(USER.into()),
+        });
         let mut wrong_user = caller(context.clone());
         wrong_user.caller = Some(ToolCaller::Session {
             session_id: CALLER.into(),
@@ -395,9 +400,24 @@ fn native_gate_requires_a_verified_caller_and_bound_subject() -> Result<()> {
             &format!("UPDATE terminals SET project_id = '{OTHER_PROJECT}' WHERE id = '{TERMINAL}'"),
         )
         .await?;
-        let result = run(&pool, caller(context), RequestCase::new(BASE, false)).await?;
+        let mut lookup = caller(context.clone());
+        lookup.project_id = Some(OTHER_PROJECT.into());
+        let mut request = RequestCase::new(BASE, false);
+        request.reference = "terminal-recipient";
+        let result = run(&pool, lookup, request).await?;
         if let Err(error) = result.check("cross-project", BASE.expected(false)) {
             failures.push(error.to_string());
+        }
+        change(&pool, &format!(
+            "INSERT INTO machines (id, hostname, owner_user_id) VALUES ('{OTHER_MACHINE}', 'mismatch', '{USER}');
+             UPDATE sessions SET machine_id = '{OTHER_MACHINE}' WHERE id = '{TARGET}'"
+        )).await?;
+        let result = run(&pool, caller(context), RequestCase::new(BASE, false)).await?;
+        if result.answer["success"] != false
+            || !result.ops.is_empty()
+            || result.counts != Counts::default()
+        {
+            failures.push("target/terminal machine mismatch".into());
         }
         ensure!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(())

@@ -122,6 +122,7 @@ fn caller(mut ctx: ToolContext) -> ToolContext {
 
 struct RequestCase {
     case: Case,
+    reference: &'static str,
     processes: Option<Processes>,
     wake: bool,
     keys: &'static str,
@@ -137,6 +138,7 @@ impl RequestCase {
     fn new(case: Case, wake: bool) -> Self {
         Self {
             case,
+            reference: TARGET,
             processes: None,
             wake,
             keys: "resume\n",
@@ -248,11 +250,11 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
     let family = family_with(Arc::clone(pool), ops, source, WORKER_REPLY_BUDGET);
     let registry = ToolRegistry::new(vec![family])?;
     let (tool, args) = if input.wake {
-        ("send_wake", json!({"session_id": TARGET}))
+        ("send_wake", json!({"session_id": input.reference}))
     } else {
         (
             "send_keys",
-            json!({"session_id": TARGET, "keys": input.keys, "literal": input.literal, "idempotency_key": Uuid::new_v4().simple().to_string()}),
+            json!({"session_id": input.reference, "keys": input.keys, "literal": input.literal, "idempotency_key": Uuid::new_v4().simple().to_string()}),
         )
     };
     let answer = registry.call("gobby-sessions", tool, ctx, args).await?;
