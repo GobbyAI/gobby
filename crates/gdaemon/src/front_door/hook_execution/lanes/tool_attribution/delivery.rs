@@ -44,6 +44,7 @@ const NODE_WRITES_UNATTRIBUTED: &str =
 /// What the door admitted for one tool delivery.
 #[derive(Clone, Copy)]
 pub(in crate::front_door::hook_execution::lanes) struct ToolDelivery<'a> {
+    pub replayed: bool,
     /// The admitted row's binding; `None` when the door bound no session.
     pub binding: Option<WakeBinding<'a>>,
     /// The door-resolved project.
@@ -85,6 +86,7 @@ impl Lanes {
             machine_id: machine,
             project_id: delivery.project,
         });
+        let notify_index = notify_index.filter(|_| !delivery.replayed);
         let edits = HookEditOwner::new(Arc::clone(pool), || UnboundCheckoutBackend, notify_index);
         let services = LaneToolServices {
             pool,

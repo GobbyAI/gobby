@@ -78,6 +78,7 @@ fn binding() -> WakeBinding<'static> {
 
 fn delivery(scope: EpochScope, deadline: Instant) -> ToolDelivery<'static> {
     ToolDelivery {
+        replayed: false,
         binding: Some(binding()),
         project: PROJECT,
         scope,

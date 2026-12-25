@@ -1,6 +1,6 @@
 //! The tool attribution lane: event normalization, handoff scheduling, shell receipts and skill
 //! metadata. The door resolves the project before a tool hook runs, so the lane resolves none.
-//! Edit index notification is unbound.
+//! Successful local edits notify the shared index trigger after attribution commits.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::Context as _;
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::{
     hook_ledger::EpochScope, postgres_pool::Transaction, route_family::BoxFut,
     session_variables::SessionVariableMutation,
@@ -28,7 +29,7 @@ use uuid::Uuid;
 use super::{AttributionBundle, LaneHandles, ToolAttribution, WorkerHandoff};
 use crate::{
     front_door::hook_execution::UnboundCheckoutBackend,
-    hook_edit_owners::{SettledEdits, record_settled_edits},
+    hook_edit_owners::{IndexNotification, IndexNotifier, SettledEdits, record_settled_edits},
     hook_fact_reads::ownership::{checkout_ledgers, live_held_paths, newest_owners},
     hook_handlers::{
         composer::provider_recovery::WakeBinding,
@@ -195,10 +196,24 @@ pub(super) fn services(
     })
 }
 
+/// The trigger canonicalizes paths and takes a lock. Neither belongs on the hook response path.
+pub(super) fn index_notifier(trigger: Arc<EditTrigger>) -> Box<IndexNotifier> {
+    Box::new(move |_, root, path| {
+        let trigger = Arc::clone(&trigger);
+        let root = PathBuf::from(root);
+        let path = PathBuf::from(path);
+        // Detach the notification. The worker owns batching and retries.
+        drop(tokio::task::spawn_blocking(move || {
+            trigger.notify_file_changed(&root, &path);
+        }));
+    })
+}
+
 /// The owners for one delivery; `scope` is that delivery's, never cached.
 pub(super) fn bundle<'a>(
     handles: &'a LaneHandles,
     services: &'a dyn ToolAttribution,
+    notify_index: Option<IndexNotification<'a>>,
     scope: HookMutationScope,
 ) -> AttributionBundle<'a> {
     AttributionBundle {
@@ -209,7 +224,7 @@ pub(super) fn bundle<'a>(
             scope,
             handles.hub,
         ),
-        notify_index: None,
+        notify_index,
         skills: services,
     }
 }

@@ -583,6 +583,7 @@ impl HookHandlers for DoorHandlers<'_> {
                 WorktreeCreate | WorktreeRemove => self.worktree(event).await,
                 BeforeTool | AfterTool => {
                     let delivery = ToolDelivery {
+                        replayed: self.delivery.is_detached_replay(),
                         binding: self.row().map(wake_binding),
                         project: self.project,
                         scope: self.scope,

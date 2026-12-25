@@ -135,6 +135,7 @@ impl HookExecution {
                     DoorLanes {
                         lanes: Arc::new(
                             Lanes::build(LaneHandles::clone(&handles), None)
+                                .with_edit_trigger(self.context.extension())
                                 .announcing_labels(self.context.extension()),
                         ),
                         manager: HookManager::default(),

@@ -150,7 +150,8 @@ impl From<anyhow::Error> for EditReservationError {
     }
 }
 
-pub type IndexNotification<'a> = &'a (dyn Fn(Uuid, &str, &str) + Sync);
+pub type IndexNotifier = dyn Fn(Uuid, &str, &str) + Send + Sync;
+pub type IndexNotification<'a> = &'a IndexNotifier;
 
 /// Owner API for a future hook composer.
 pub struct HookEditOwner<'a, B> {

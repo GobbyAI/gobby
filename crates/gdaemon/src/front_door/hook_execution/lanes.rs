@@ -49,7 +49,7 @@ use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
-use crate::hook_edit_owners::IndexNotification;
+use crate::hook_edit_owners::{IndexNotification, IndexNotifier};
 use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget, pre_compact_with_proof};
 use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::end_ports::EndServices;
@@ -476,6 +476,7 @@ pub struct Lanes {
     webhooks: WebhookPorts,
     hold_open: Arc<dyn HoldOpen>,
     attribution: Arc<dyn ToolAttribution + Send>,
+    notify_index: Option<Box<IndexNotifier>>,
     worker_handoff: Arc<dyn WorkerHandoff>,
     help_routing: Arc<dyn HelpRoutingSource>,
     startup_claim_commit: Arc<dyn StartupClaimCommit>,
@@ -537,6 +538,7 @@ impl Lanes {
             hold_open: swap
                 .and_then(LaneOverrides::hold_open)
                 .unwrap_or_else(|| hold_open::hold_open(&handles)),
+            notify_index: None,
             attribution: swap
                 .and_then(LaneOverrides::attribution)
                 .unwrap_or_else(|| {
@@ -645,7 +647,20 @@ impl Lanes {
 
     /// The tool attribution owners for one delivery, within its mutation scope.
     pub fn tool_attribution(&self, scope: HookMutationScope) -> AttributionBundle<'_> {
-        tool_attribution::bundle(&self.handles, &*self.attribution, scope)
+        tool_attribution::bundle(
+            &self.handles,
+            &*self.attribution,
+            self.notify_index.as_deref(),
+            scope,
+        )
+    }
+
+    pub(super) fn with_edit_trigger(
+        mut self,
+        trigger: Option<Arc<gobby_codeindex::jobs::trigger::EditTrigger>>,
+    ) -> Self {
+        self.notify_index = trigger.map(tool_attribution::index_notifier);
+        self
     }
 
     pub fn worker_handoff(&self) -> &dyn WorkerHandoff {
