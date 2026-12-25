@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[cfg(unix)]
+#[path = "support/dispatch.rs"]
+mod dispatch;
 mod support;
 use support::{TestDb, fixed_now, seed_job};
 #[path = "support/http.rs"]
@@ -540,6 +543,116 @@ async fn check_mcp_output() -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn shell_completion_persists_capture_on_catalog() -> Result<()> {
+    use gobby_cron::executor::{ActionResult, ShellResult};
+    use gobby_cron::model::RunStatus;
+    use gobby_cron::output_files::OutputFiles;
+    use gobby_cron::scheduler::RunOutcome;
+
+    let mut fixture = dispatch::DispatchFixture::open("shell")
+        .await?
+        .context("shell completion requires an isolated test hub")?;
+    let run = fixture.admit().await?;
+    let home = http::trusted_files_home()?;
+    let files = OutputFiles::hold(home.path())?;
+    let capture = files.capture(run, &b"shell output"[..])?;
+    let reference = capture.facts.reference.clone();
+    let outcome = RunOutcome::Shell(ShellResult {
+        action: ActionResult {
+            status: RunStatus::Completed,
+            output: Some(capture.output),
+            error: None,
+        },
+        capture: capture.facts,
+    });
+    let completion = fixture
+        .scheduler
+        .finish(&mut fixture.writer, run, outcome, fixed_now())
+        .await;
+    if let Err(error) = &completion {
+        let row = fixture
+            .db
+            .client
+            .query_one("SELECT status FROM cron_runs WHERE id = $1", &[&run])
+            .await?;
+        let status: String = row.get(0);
+        let columns = fixture
+            .db
+            .client
+            .prepare("SELECT output_bytes_seen, output_truncated, output_raw_ref FROM cron_runs")
+            .await;
+        anyhow::bail!(
+            "shell completion failed ({error}), run status {status}, catalog: {columns:?}"
+        );
+    }
+    assert!(completion?, "shell completion must update the admitted run");
+    let row = fixture
+        .db
+        .client
+        .query_one(
+            "SELECT status, output_bytes_seen, output_truncated, output_raw_ref
+             FROM cron_runs WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    assert_eq!(row.get::<_, String>(0), "completed");
+    assert_eq!(row.get::<_, i64>(1), 12);
+    assert!(!row.get::<_, bool>(2));
+    assert_eq!(row.get::<_, String>(3), reference);
+
+    let legacy = fixture.admit().await?;
+    assert_eq!(fixture.run(legacy).await?.id, legacy.to_string());
+    let row = fixture
+        .db
+        .client
+        .query_one(
+            "SELECT output_bytes_seen, output_truncated, output_raw_ref
+             FROM cron_runs WHERE id = $1",
+            &[&legacy],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Option<i64>>(0), None);
+    assert_eq!(row.get::<_, Option<bool>>(1), None);
+    assert_eq!(row.get::<_, Option<String>>(2), None);
+
+    let dsn = fixture.db.url().to_owned();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("uv")
+            .args(["run", "--no-sync", "python", "-c", CHECK_PYTHON_RUNS])
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env("DATABASE_URL", dsn)
+            .args([run.to_string(), legacy.to_string()])
+            .output()
+    })
+    .await??;
+    assert!(status.status.success(), "Python must read both cron runs");
+    Ok(())
+}
+
+#[cfg(unix)]
+const CHECK_PYTHON_RUNS: &str = r#"
+import os
+import sys
+
+from gobby.storage.cron import CronJobStorage
+from gobby.storage.hub.postgres import PostgresHubDatabase
+
+database = PostgresHubDatabase(os.environ["DATABASE_URL"])
+try:
+    store = CronJobStorage(database)
+    captured = store.get_run(sys.argv[1])
+    assert captured is not None and captured.status == "completed"
+    assert captured.output == "shell output"
+    legacy = store.get_run(sys.argv[2])
+    assert legacy is not None and legacy.status == "pending"
+    assert legacy.output is None
+finally:
+    database.close()
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
 async fn mcp_tool_reads_committed_output_with_project_scope() -> Result<()> {
     use axum::body::to_bytes;
     use axum::http::Request;
@@ -562,15 +675,6 @@ async fn mcp_tool_reads_committed_output_with_project_scope() -> Result<()> {
     let source = [0, 0xff, b'\n', 0xfe].repeat(MAX_BYTES / 4 + 1);
     let capture = files.capture(run, source.as_slice())?;
 
-    // Apply migration 507's nullable columns only in this per-test database.
-    db.client
-        .batch_execute(
-            "ALTER TABLE cron_runs
-                ADD COLUMN IF NOT EXISTS output_bytes_seen BIGINT,
-                ADD COLUMN IF NOT EXISTS output_truncated BOOLEAN,
-                ADD COLUMN IF NOT EXISTS output_raw_ref TEXT",
-        )
-        .await?;
     let bytes_seen = i64::try_from(capture.facts.bytes_seen)?;
     assert_eq!(
         db.client

@@ -2,6 +2,7 @@
 
 mod activity;
 mod compact_recovery;
+mod ghost_locks;
 mod launch_binding;
 mod preparation_reads;
 mod registration;
@@ -43,7 +44,7 @@ use crate::refs::{SessionReference, resolve_session_ref};
 use crate::register::{revive_terminal, revive_terminal_row};
 use crate::store::{RowLock, SELECT_SESSIONS, SessionSelector, session_row, session_rows};
 use crate::usage_ledger::{write_context_usage, write_session_usage};
-use terminal_backfill::{terminal_backfill, terminal_fields};
+use terminal_backfill::terminal_backfill;
 
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const CACHE_LIMIT: usize = 4096;
@@ -169,6 +170,7 @@ pub struct HookRows<'a> {
     status: &'a StatusSink,
     terminal: Option<&'a dyn TerminalBinding>,
     local_machine: Uuid,
+    ghost_wait: Duration,
     mappings: Mutex<HashMap<MappingKey, (Uuid, Instant)>>,
     run: run_hook::RunGuard,
 }
@@ -194,6 +196,7 @@ impl<'a> HookRows<'a> {
             status,
             terminal,
             local_machine,
+            ghost_wait: ghost_locks::DEFAULT_WAIT,
             mappings: Mutex::default(),
             run: run_hook::RunGuard::default(),
         }
@@ -719,30 +722,6 @@ impl<'a> HookRows<'a> {
         )
         .await
         .map(|row| row.or(Some(current)))
-    }
-
-    pub async fn settle_terminal_context(
-        &self,
-        session_id: Uuid,
-        context: &Map<String, Value>,
-        marker_key: &str,
-        pending: &str,
-    ) -> Row {
-        self.change_row(
-            session_id,
-            "UPDATE sessions SET terminal_context = COALESCE(terminal_context, '{}'::jsonb) || $2,
-                updated_at = $3 WHERE id = $1 AND terminal_context ->> $4::text = $5
-                AND terminal_context ->> 'parent_pid' IS NULL",
-            &[
-                &session_id,
-                &Value::Object(terminal_fields(context)),
-                &Utc::now(),
-                &marker_key,
-                &pending,
-            ],
-            RowEffect::NotifyOnWrite,
-        )
-        .await
     }
 
     pub async fn clear_gobby_terminal_id(&self, session_id: Uuid) -> Row {

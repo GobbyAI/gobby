@@ -3543,6 +3543,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 5.0,
+      "description": "Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it.",
+      "key": "hooks.compact_ghost_wait_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 16,
       "description": "Maximum pending inter-session messages considered for one Native Grok briefing.",
       "key": "hooks.grok_pending_message_selection",
