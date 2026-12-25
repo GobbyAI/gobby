@@ -752,6 +752,37 @@ async fn operator_drain_stops_on_durable_pending_and_idle_resumes_in_order() {
     }));
 }
 
+/// The next target is the same session after its resume, or another agent the operator chose:
+/// the waiting messages go to whichever holds the conversation then.
+#[tokio::test]
+async fn operator_messages_wait_without_a_target_and_reach_the_next_one_once_in_order() {
+    let f = operator_fixture();
+    let target = Uuid::new_v4();
+    {
+        let mut state = f.state.lock().unwrap();
+        state.sessions.insert(target, session(target, "active"));
+        let channel = state.channel.id;
+        state.rows = vec![
+            pending_operator_row(channel, "second", 2),
+            pending_operator_row(channel, "first", 1),
+        ];
+    }
+    for _ in 0..3 {
+        f.sink.drain_operator_messages(CHANNEL).await.unwrap();
+    }
+    assert!(operator_calls(&f).is_empty());
+
+    f.state.lock().unwrap().operator_target = Some(target);
+    for _ in 0..2 {
+        f.sink.drain_operator_messages(CHANNEL).await.unwrap();
+    }
+
+    assert_eq!(
+        operator_calls(&f),
+        vec![("first".into(), target), ("second".into(), target)]
+    );
+}
+
 #[tokio::test]
 async fn operator_drain_skips_missing_target_and_prefers_live_reply_session() {
     let f = operator_fixture();

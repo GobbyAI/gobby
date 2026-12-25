@@ -112,6 +112,9 @@ enum Fail {
     Children,
     LiveSessions,
     TargetWrites,
+    /// The bindings' own reads, which leave no [`Call`].
+    BindingSession,
+    BindingChannel,
 }
 
 /// Runs inside the fallback's channel lookup, outside the bindings' gate.
@@ -132,6 +135,7 @@ struct World {
     failing_channels: HashSet<Uuid>,
     channel_hook: Option<Hook>,
     project_list_hook: Option<Hook>,
+    clear_attempt_hook: Option<Hook>,
     calls: Vec<Call>,
 }
 
@@ -144,6 +148,13 @@ impl Fake {
         let mut world = lock(&self.world);
         world.calls.push(call);
         if world.failing.contains(&fail) {
+            return Err(StoreError::Direction);
+        }
+        Ok(())
+    }
+
+    fn binding_read(&self, fail: Fail) -> Result<(), StoreError> {
+        if lock(&self.world).failing.contains(&fail) {
             return Err(StoreError::Direction);
         }
         Ok(())
@@ -207,11 +218,15 @@ impl BindingComms for Fake {
     }
 
     fn channel(&self, channel_id: Uuid) -> BoxFut<'_, Result<Option<ChannelConfig>, StoreError>> {
-        Box::pin(async move { Ok(self.channel_with_id(channel_id)) })
+        Box::pin(async move {
+            self.binding_read(Fail::BindingChannel)?;
+            Ok(self.channel_with_id(channel_id))
+        })
     }
 
     fn session(&self, session_id: Uuid) -> BoxFut<'_, Result<Option<BindingSession>, StoreError>> {
         Box::pin(async move {
+            self.binding_read(Fail::BindingSession)?;
             let found = lock(&self.world)
                 .sessions
                 .get(&session_id)
@@ -293,6 +308,10 @@ impl FallbackComms for Fake {
     fn clear_attempt(&self, session_id: Uuid) -> BoxFut<'_, Result<Option<Value>, StoreError>> {
         Box::pin(async move {
             self.record(Call::ClearAttempt(session_id), Fail::ClearAttempt)?;
+            let hook = lock(&self.world).clear_attempt_hook.take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
             Ok(lock(&self.world).clear_attempts.get(&session_id).cloned())
         })
     }
@@ -692,6 +711,234 @@ async fn operator_reconcile_holds_binding_gate_across_project_listing() {
     assert_eq!(reconcile.await.unwrap(), Some(CANDIDATE));
     assert!(attach.await.is_err());
     assert_eq!(h.holder(DM), Some(CANDIDATE));
+}
+
+/// [`DM`] is attached to [`ENDED`], which has expired and can resume, while [`CANDIDATE`] is
+/// live and eligible.
+async fn dm_held_by_resumable() -> Harness {
+    let h = Harness::new();
+    h.attach(DM, ENDED).await;
+    h.end(true);
+    h.add(live_session(CANDIDATE, PROJECT_ID));
+    h.set_live(&[CANDIDATE]);
+    h.clear_calls();
+    h
+}
+
+impl Harness {
+    async fn reconcile(&self, conversation_id: &str) -> Result<Option<Uuid>, BindingError> {
+        self.bindings
+            .reconcile_operator(&self.channel(), Some(conversation_id), self.fake.as_ref())
+            .await
+    }
+
+    fn resume(&self, project_id: Uuid) {
+        self.add(live_session(ENDED, project_id));
+    }
+}
+
+#[tokio::test]
+async fn operator_target_survives_exit_drains_and_resume_without_a_new_attach() {
+    let h = dm_held_by_resumable().await;
+    let targets = h.targets();
+    h.run().await;
+    for _ in 0..3 {
+        assert_eq!(h.reconcile(DM).await.unwrap(), None);
+        assert_eq!(h.holder(DM), Some(ENDED));
+    }
+
+    h.resume(PROJECT_ID);
+
+    assert_eq!(h.reconcile(DM).await.unwrap(), Some(ENDED));
+    assert_eq!(h.targets(), targets);
+    assert!(h.writes().is_empty());
+}
+
+#[tokio::test]
+async fn operator_reconcile_and_status_fallback_agree_on_what_is_resumable() {
+    type Shape = fn(&mut World);
+    fn ended(world: &mut World) -> &mut FallbackSession {
+        world.sessions.get_mut(&ENDED).expect("the ended session")
+    }
+    let cases: [(&str, Shape, bool); 7] = [
+        ("expired terminal", |_| {}, true),
+        (
+            "archived",
+            |world| ended(world).status = "archived".into(),
+            false,
+        ),
+        (
+            "headless",
+            |world| ended(world).session_type = Some("headless".into()),
+            false,
+        ),
+        (
+            "spawned run",
+            |world| ended(world).agent_run_id = Some("run-ended".into()),
+            false,
+        ),
+        (
+            "clear marker",
+            |world| {
+                world
+                    .clear_attempts
+                    .insert(ENDED, json!({"requested": true}));
+            },
+            false,
+        ),
+        (
+            "clear successor",
+            |world| {
+                let successor = expired_session(SUCCESSOR, PROJECT_ID);
+                world.sessions.insert(SUCCESSOR, successor);
+                world.children.insert(ENDED, vec![SUCCESSOR]);
+            },
+            false,
+        ),
+        (
+            "deleted",
+            |world| {
+                world.sessions.remove(&ENDED);
+            },
+            false,
+        ),
+    ];
+    for (label, shape, kept) in cases {
+        let expected = if kept { ENDED } else { CANDIDATE };
+
+        let fallback = dm_held_by_resumable().await;
+        shape(&mut fallback.world());
+        fallback.run().await;
+        assert_eq!(fallback.holder(DM), Some(expected), "fallback: {label}");
+
+        let reconcile = dm_held_by_resumable().await;
+        shape(&mut reconcile.world());
+        let target = reconcile.reconcile(DM).await.unwrap();
+        assert_eq!(target, (!kept).then_some(CANDIDATE), "reconcile: {label}");
+        assert_eq!(reconcile.holder(DM), Some(expected), "reconcile: {label}");
+    }
+}
+
+#[tokio::test]
+async fn operator_choice_made_while_the_holder_is_offline_is_not_undone_by_its_resume() {
+    let h = dm_held_by_resumable().await;
+    assert_eq!(h.reconcile(DM).await.unwrap(), None);
+    h.bindings
+        .switch_conversation(CHANNEL, CHANNEL_ID, DM, CANDIDATE)
+        .await
+        .unwrap();
+
+    h.resume(PROJECT_ID);
+
+    assert_eq!(h.reconcile(DM).await.unwrap(), Some(CANDIDATE));
+    assert_eq!(h.targets()[DM], json!(CANDIDATE));
+}
+
+#[tokio::test]
+async fn operator_reconcile_releases_an_unmanaged_holder_that_could_resume() {
+    let h = Harness::new();
+    h.attach(GROUP, ENDED).await;
+    h.end(true);
+
+    assert_eq!(h.reconcile(GROUP).await.unwrap(), None);
+    assert_eq!(h.holder(GROUP), None);
+}
+
+#[tokio::test]
+async fn operator_reconcile_keeps_the_target_when_the_resumability_lookup_fails() {
+    let h = dm_held_by_resumable().await;
+    for fail in [
+        Fail::Session,
+        Fail::ClearAttempt,
+        Fail::Children,
+        Fail::BindingSession,
+        Fail::BindingChannel,
+    ] {
+        h.world().failing.insert(fail);
+        assert!(h.reconcile(DM).await.is_err(), "{fail:?}");
+        h.world().failing.remove(&fail);
+    }
+
+    assert_eq!(h.reconcile(DM).await.unwrap(), None);
+    assert_eq!(h.holder(DM), Some(ENDED));
+    assert!(h.writes().is_empty());
+}
+
+/// A provider may resume a session from another project's directory, which moves its row. The
+/// operator could not attach that session, so it must not receive the waiting messages.
+#[tokio::test]
+async fn holder_that_resumes_in_a_project_the_channel_does_not_own_is_released() {
+    let h = dm_held_by_resumable().await;
+    assert_eq!(h.reconcile(DM).await.unwrap(), None);
+
+    h.resume(OTHER_PROJECT_ID);
+
+    // Without an eligible seat nobody receives the messages, so they stay queued.
+    h.set_live(&[]);
+    assert_eq!(h.reconcile(DM).await.unwrap(), None);
+    assert_eq!(h.holder(DM), None);
+
+    h.set_live(&[CANDIDATE]);
+    assert_eq!(h.reconcile(DM).await.unwrap(), Some(CANDIDATE));
+}
+
+/// The caller's copy of the channel may be older than the stored one, which decides.
+#[tokio::test]
+async fn live_holder_is_released_when_the_stored_channel_moved_to_another_project() {
+    let h = Harness::new();
+    h.attach(DM, ENDED).await;
+    h.add(live_session(CANDIDATE, PROJECT_ID));
+    h.add(live_session(OTHER, OTHER_PROJECT_ID));
+    h.set_live(&[CANDIDATE, OTHER]);
+    let stale = h.channel();
+    h.world().channels[0].config_json.insert(
+        "operator_project_id".to_owned(),
+        json!(OTHER_PROJECT_ID.to_string()),
+    );
+
+    let target = h
+        .bindings
+        .reconcile_operator(&stale, Some(DM), h.fake.as_ref())
+        .await
+        .unwrap();
+
+    assert_eq!(target, Some(OTHER));
+    assert_eq!(h.holder(DM), Some(OTHER));
+}
+
+#[tokio::test]
+async fn operator_choice_during_the_resumability_lookup_waits_and_then_wins() {
+    let h = dm_held_by_resumable().await;
+    h.add(live_session(SECOND_CANDIDATE, PROJECT_ID));
+    h.world()
+        .clear_attempts
+        .insert(ENDED, json!({"requested": true}));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (lookup_entered, finish_lookup) = (entered.clone(), release.clone());
+    h.world().clear_attempt_hook = Some(Box::new(move || {
+        Box::pin(async move {
+            lookup_entered.notify_one();
+            finish_lookup.notified().await;
+        })
+    }));
+    let mut reconcile = std::pin::pin!(h.reconcile(DM));
+    tokio::select! {
+        _ = entered.notified() => {},
+        result = &mut reconcile => panic!("reconcile returned before the lookup: {result:?}"),
+    }
+    let mut choice =
+        std::pin::pin!(
+            h.bindings
+                .switch_conversation(CHANNEL, CHANNEL_ID, DM, SECOND_CANDIDATE)
+        );
+    assert!(poll_fn(|cx| Poll::Ready(choice.as_mut().poll(cx).is_pending())).await);
+    release.notify_one();
+
+    assert_eq!(reconcile.await.unwrap(), Some(CANDIDATE));
+    choice.await.unwrap();
+    assert_eq!(h.holder(DM), Some(SECOND_CANDIDATE));
+    assert_eq!(h.targets()[DM], json!(SECOND_CANDIDATE));
 }
 
 #[tokio::test]
