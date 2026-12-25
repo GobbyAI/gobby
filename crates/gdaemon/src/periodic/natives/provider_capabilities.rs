@@ -10,7 +10,7 @@ use tokio::sync::OnceCell;
 use super::{AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub(super) const STEP: &str = "provider-capability-refresh";
 pub(super) const CUT: &str = "CP-WAVE1-CUT";

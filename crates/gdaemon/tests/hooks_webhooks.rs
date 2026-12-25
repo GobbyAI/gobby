@@ -35,6 +35,7 @@ use gobby_core::family::{
     config_channel,
 };
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -95,8 +96,11 @@ fn key() -> String {
 struct Live;
 
 impl CapabilityLiveness for Live {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

@@ -483,11 +483,14 @@ async fn accept_loop_serves_after_transient_emfile() -> Result<()> {
 struct AlwaysLive;
 
 impl crate::front_door::admission::browser::CapabilityLiveness for AlwaysLive {
-    fn is_live<'a>(
+    fn try_is_live<'a>(
         &'a self,
         _claims: &'a gobby_core::admission::AgentClaims,
-    ) -> gobby_core::route_family::BoxFut<'a, bool> {
-        Box::pin(async { true })
+    ) -> gobby_core::route_family::BoxFut<
+        'a,
+        Result<bool, crate::front_door::admission::agent::AuthorityUnavailable>,
+    > {
+        Box::pin(async { Ok(true) })
     }
 }
 

@@ -413,17 +413,17 @@ fn decode_and_diagnostics_match_python() {
                 (
                     Level::DEBUG,
                     0,
-                    "non_json): Expecting value: line 1 column 1 (char 0)\njunk\n",
+                    "non_json): Expecting value: line 1 column 1 (char 0) (5 bytes)",
                 ),
                 (
                     Level::DEBUG,
                     second,
-                    "non_json): Invalid control character at: line 1 column 10 (char 9)\n{\"part\":\"\n",
+                    "non_json): Invalid control character at: line 1 column 10 (char 9) (10 bytes)",
                 ),
                 (
                     Level::DEBUG,
                     third,
-                    "non_json): Line is not a JSON object\n[]\n",
+                    "non_json): Line is not a JSON object (3 bytes)",
                 ),
             ],
         );
@@ -450,12 +450,17 @@ fn decode_and_diagnostics_match_python() {
                 Level::INFO,
                 "truncated): Unterminated string starting at: line 1 column 6 (char 5)",
             ),
+            (
+                "{\"bad\": \"synthetic-private-é\"",
+                Level::INFO,
+                "truncated): Expecting ',' delimiter: line 1 column 30 (char 29)",
+            ),
         ].into_iter().enumerate() {
             let capture = Diagnostics::default();
             tracing::subscriber::with_default(capture.clone(), || {
                 parser.parse_lines(&format!("{raw}\n{bad_line}"), 0)
             });
-            let body = format!("{detail}\n{bad_line}");
+            let body = format!("{detail} ({} bytes)", bad_line.len());
             let line = if provider == "agy" && case_index > 0 { 2 } else { 1 };
             assert_diagnostics(&capture, provider, &[(level, line, &body)]);
         }
@@ -472,6 +477,7 @@ fn assert_diagnostics(capture: &Diagnostics, provider: &str, expected: &[(Level,
     for (diagnostic, (level, line, detail)) in diagnostics.iter().zip(expected) {
         assert_eq!(diagnostic.target, format!("gobby.parser_error.{provider}"));
         assert_eq!(diagnostic.level, *level);
+        assert!(!diagnostic.message.contains("synthetic-private"));
         let (_, message) = diagnostic
             .message
             .split_once("] ")
@@ -479,6 +485,84 @@ fn assert_diagnostics(capture: &Diagnostics, provider: &str, expected: &[(Level,
         assert_eq!(
             message,
             format!("line:{line} session:{SESSION} — Malformed line ({detail}")
+        );
+    }
+}
+
+#[test]
+fn a_claude_api_request_record_leaves_no_trace() {
+    assert_eq!(claude_record_diagnostics("api-request"), []);
+}
+
+#[test]
+fn a_claude_call_started_record_leaves_no_trace() {
+    assert_eq!(claude_record_diagnostics("call-started"), []);
+}
+
+fn claude_record_diagnostics(kind: &str) -> Vec<Diagnostic> {
+    let input = json_lines(&[
+        json!({"type": kind, "note": "made-up content"}),
+        json!({"type": "user", "message": {"role": "user", "content": "made-up prompt"}}),
+    ]);
+    let capture = Diagnostics::default();
+    let records = tracing::subscriber::with_default(capture.clone(), || {
+        parser(CliFormat::Claude, None).parse_lines(&input, 0)
+    });
+    let contents: Vec<_> = records
+        .iter()
+        .map(|record| match record {
+            TranscriptRecord::Message(message) => message.content.as_str(),
+            TranscriptRecord::ToolEvent(_) => None,
+        })
+        .collect();
+    assert_eq!(contents, [Some("made-up prompt")]);
+    std::mem::take(&mut *capture.0.lock().unwrap())
+}
+
+#[test]
+fn unknown_records_are_logged_without_their_contents() {
+    for (provider, record, expected) in [
+        (
+            "claude",
+            json!({
+                "z": null, "type": "weird", "data": {"nested": "synthetic-private"}, "a\nkey": 1
+            }),
+            r#"weird keys:["a\nkey", "data", "type", "z"]"#,
+        ),
+        (
+            "claude",
+            json!({"type": {"note": "synthetic-private"}}),
+            r#"<missing> keys:["type"]"#,
+        ),
+        ("claude", json!({}), "<missing> keys:[]"),
+        (
+            "claude",
+            json!({"type": "future\nrecord", "é": 1}),
+            r#"future\nrecord keys:["type", "\u00e9"]"#,
+        ),
+        (
+            "agy",
+            json!({
+                "source": "SYNTHETIC", "type": "RECORD", "note": "synthetic-private",
+                "timestamp": "2020-01-01T00:00:00Z"
+            }),
+            r#"SYNTHETIC/RECORD keys:["note", "source", "timestamp", "type"]"#,
+        ),
+    ] {
+        let capture = Diagnostics::default();
+        let records = tracing::subscriber::with_default(capture.clone(), || {
+            parser(format_for(provider), None).parse_lines(&json_lines(&[record]), 0)
+        });
+        assert_eq!(records.len(), 1, "{expected}");
+        let diagnostics = capture.0.lock().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{expected}: {diagnostics:?}");
+        let message = &diagnostics[0].message;
+        assert!(!message.contains("synthetic-private"));
+        assert_eq!(
+            message,
+            &format!(
+                "[2026-11-23T12:00:00+00:00] line:0 session:{SESSION} — Unknown block type: {expected}"
+            )
         );
     }
 }

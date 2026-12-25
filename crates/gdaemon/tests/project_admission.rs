@@ -221,9 +221,13 @@ impl NodeAdmissionAuthority for Counting {
 struct Live(bool);
 
 impl CapabilityLiveness for Live {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, gobby_daemon::front_door::admission::agent::AuthorityUnavailable>>
+    {
         let live = self.0;
-        Box::pin(async move { live })
+        Box::pin(async move { Ok(live) })
     }
 }
 

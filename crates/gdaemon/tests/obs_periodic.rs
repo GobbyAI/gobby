@@ -4,7 +4,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use gobby_obs::maintenance::{self, IterationError};
+use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
+use gobby_core::write_fence::WriteFence;
+use gobby_obs::maintenance::{self, IterationError, SnapshotOutcome};
+use gobby_obs::observations::{self, ObservationError, ObservationInput, RedactedSample};
 #[cfg(unix)]
 use gobby_obs::resources::ProcessUsage;
 use gobby_obs::resources::{self, ResourcePolicy, RuntimeOutput};
@@ -12,6 +15,396 @@ use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
 use crate::fixture_database::ready_database;
+
+fn writer(url: &str) -> Pool {
+    Pool::build(
+        url,
+        PoolSettings {
+            max_size: 3,
+            application_name: "gobby-gdaemon-obs-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("OBS pool")
+    .with_fence(WriteFence::new("obs-fence", 1))
+}
+
+/// Seeds the lease at epoch 1 and returns a pool armed as its owner.
+pub(crate) async fn lease_writer(client: &Client, url: &str) -> Pool {
+    execute(
+        client,
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ('obs-fence', 1, 'fixture')",
+    )
+    .await;
+    writer(url)
+}
+
+#[tokio::test]
+async fn obs_writes_refuse_stale_epoch() {
+    refused_writes(Loss::Stale).await;
+}
+
+#[tokio::test]
+async fn obs_writes_refuse_old_capture_after_rebind() {
+    refused_writes(Loss::Rebound).await;
+}
+
+#[tokio::test]
+async fn obs_writes_refuse_revoked_lease() {
+    refused_writes(Loss::Revoked).await;
+}
+
+#[tokio::test]
+async fn obs_writes_refuse_another_pools_capture() {
+    refused_writes(Loss::Foreign).await;
+}
+
+enum Loss {
+    Stale,
+    Rebound,
+    Revoked,
+    /// The pool stays the live owner, but the caller's capture belongs to another pool.
+    Foreign,
+}
+
+async fn refused_writes(loss: Loss) {
+    let database = ready_database().expect("isolated OBS fence fixture");
+    let pool = writer(database.url());
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
+        .await
+        .expect("connect fixture");
+    let connection = tokio::spawn(connection);
+    let now = DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
+        .expect("fixed clock")
+        .with_timezone(&Utc);
+    execute(&client, r#"
+        INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+        VALUES ('obs-fence', 1, 'fixture');
+        INSERT INTO projects (id, name) VALUES ('00000000-0000-4000-8000-000000000101', 'obs');
+        INSERT INTO tool_metrics (id, project_id, server_name, tool_name, call_count,
+                                  success_count, failure_count, total_latency_ms, last_called_at)
+        VALUES ('00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000101',
+                'fixture', 'expired', 1, 1, 0, 1, '2026-01-01');
+        INSERT INTO metrics_events (event_type, name, created_at)
+        VALUES ('rule', 'expired', '2026-01-01');
+        INSERT INTO spans (span_id, trace_id, name, start_time_ns, created_at)
+        VALUES ('expired', 'fixture', 'first', 1, '2026-01-01');
+        INSERT INTO metric_snapshots (timestamp, metrics_json) VALUES ('2026-01-01', '{}');
+        INSERT INTO unmodeled_observation_events
+            (id, source, kind, name, source_ref, first_seen_at, last_seen_at, sample_keys, sample_hash)
+        VALUES ('00000000-0000-4000-8000-000000000201', 'fixture', 'tool', 'expired', '1',
+                '2026-01-01', '2026-01-01', '[]', 'old');
+        INSERT INTO unmodeled_observations (source, kind, name, count, sample_hash)
+        VALUES ('fixture', 'tool', 'expired', 1, 'old');
+    "#).await;
+    let before = stored_rows(&client).await;
+    let original = if matches!(loss, Loss::Foreign) {
+        writer(database.url()).capture_fence()
+    } else if matches!(loss, Loss::Revoked) {
+        pool.revoke_fence();
+        pool.capture_fence()
+    } else {
+        let original = pool.capture_fence();
+        execute(
+            &client,
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = 'obs-fence'",
+        )
+        .await;
+        if matches!(loss, Loss::Rebound) {
+            pool.rebind_fence(WriteFence::new("obs-fence", 2));
+        }
+        original
+    };
+    let refused = original.scope(attempt_writes(&pool, now)).await;
+    let refused_effects = write_effects(&client).await;
+    let after = stored_rows(&client).await;
+    // The current owner's binding admits the same seven writes on the same rows, with its own
+    // capture in force or with none.
+    let owned = if matches!(loss, Loss::Foreign) {
+        pool.capture_fence().scope(attempt_writes(&pool, now)).await
+    } else {
+        pool.rebind_fence(WriteFence::new(
+            "obs-fence",
+            if matches!(loss, Loss::Revoked) { 1 } else { 2 },
+        ));
+        attempt_writes(&pool, now).await
+    };
+    let owned_effects = write_effects(&client).await;
+    drop(pool);
+    drop(client);
+    connection
+        .await
+        .expect("connection task")
+        .expect("connection");
+    database.teardown().expect("drop OBS run database");
+    let Writes {
+        cleanup: Err(IterationError::Database(cleanup)),
+        archive: Err(IterationError::Database(archive)),
+        spans: Err(IterationError::Database(spans)),
+        prune: Err(IterationError::Database(prune)),
+        snapshot:
+            SnapshotOutcome {
+                save: Err(save),
+                trim: Err(IterationError::Database(trim)),
+            },
+        single: Err(ObservationError::Database(single)),
+        batch: Err(ObservationError::Database(batch)),
+    } = &refused
+    else {
+        panic!("every write is refused: {refused:?}");
+    };
+    for error in [cleanup, archive, spans, prune, save, trim, single, batch] {
+        assert!(
+            match loss {
+                Loss::Foreign => matches!(error, TransactionError::Unfenced),
+                _ => matches!(error, TransactionError::Stale(_)),
+            },
+            "{refused:?}"
+        );
+    }
+    assert_eq!(refused_effects, [1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(after, before, "a refused write changes no stored row");
+    assert!(
+        matches!(
+            owned,
+            Writes {
+                cleanup: Ok(1),
+                archive: Ok(1),
+                spans: Ok(1),
+                prune: Ok(1),
+                snapshot: SnapshotOutcome {
+                    save: Ok(()),
+                    trim: Ok(1),
+                },
+                single: Ok(true),
+                batch: Ok(2),
+            }
+        ),
+        "{owned:?}"
+    );
+    assert_eq!(owned_effects, [0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1, 2, 2]);
+}
+
+#[derive(Debug)]
+struct Writes {
+    cleanup: Result<u64, IterationError>,
+    archive: Result<u64, IterationError>,
+    spans: Result<u64, IterationError>,
+    prune: Result<u64, IterationError>,
+    snapshot: SnapshotOutcome,
+    single: Result<bool, ObservationError>,
+    batch: Result<u64, ObservationError>,
+}
+
+async fn attempt_writes(pool: &Pool, now: DateTime<Utc>) -> Writes {
+    let input = |name: &str, source_ref: &str| ObservationInput {
+        session_id: None,
+        source: "fixture".into(),
+        kind: "tool".into(),
+        name: name.into(),
+        server_name: String::new(),
+        tool_type: String::new(),
+        source_ref: source_ref.into(),
+        source_line: None,
+        sample: RedactedSample::from_json(&Default::default()),
+    };
+    Writes {
+        cleanup: maintenance::cleanup_tool_metrics(pool, now, 7).await,
+        archive: maintenance::archive_tool_events(pool, now, 30).await,
+        spans: maintenance::cleanup_spans(pool, now, 7).await,
+        prune: maintenance::cleanup_observations(pool, now, 30).await,
+        snapshot: maintenance::snapshot_metrics(pool, now, 24, &json!({"new": true})).await,
+        single: observations::record(pool, now, &input("single", "1")).await,
+        batch: observations::record_many(pool, now, &[input("batch", "1"), input("batch", "2")])
+            .await,
+    }
+}
+
+/// Every row of the tables the seven writes touch.
+async fn stored_rows(client: &Client) -> Vec<String> {
+    client
+        .query(
+            "SELECT 'tool_metrics' || to_jsonb(t)::text AS stored FROM tool_metrics t
+             UNION ALL SELECT 'tool_metrics_daily' || to_jsonb(t)::text FROM tool_metrics_daily t
+             UNION ALL SELECT 'metrics_events' || to_jsonb(t)::text FROM metrics_events t
+             UNION ALL SELECT 'metrics_events_archive' || to_jsonb(t)::text FROM metrics_events_archive t
+             UNION ALL SELECT 'spans' || to_jsonb(t)::text FROM spans t
+             UNION ALL SELECT 'metric_snapshots' || to_jsonb(t)::text FROM metric_snapshots t
+             UNION ALL SELECT 'events' || to_jsonb(t)::text FROM unmodeled_observation_events t
+             UNION ALL SELECT 'aggregates' || to_jsonb(t)::text FROM unmodeled_observations t
+             ORDER BY stored",
+            &[],
+        )
+        .await
+        .expect("read stored rows")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// Row counts that show each write's own effect, and the new aggregates' own counts.
+async fn write_effects(client: &Client) -> Vec<i64> {
+    let effects = client
+        .query_one(
+            "SELECT (SELECT count(*) FROM tool_metrics WHERE tool_name = 'expired'),
+                (SELECT count(*) FROM tool_metrics_daily WHERE tool_name = 'expired'),
+                (SELECT count(*) FROM metrics_events WHERE name = 'expired'),
+                (SELECT count(*) FROM metrics_events_archive WHERE name = 'expired'),
+                (SELECT count(*) FROM spans WHERE span_id = 'expired'),
+                (SELECT count(*) FROM metric_snapshots WHERE timestamp = '2026-01-01'),
+                (SELECT count(*) FROM metric_snapshots WHERE metrics_json ? 'new'),
+                (SELECT count(*) FROM unmodeled_observation_events WHERE name = 'expired'),
+                (SELECT count(*) FROM unmodeled_observations WHERE name = 'expired'),
+                (SELECT count(*) FROM unmodeled_observation_events WHERE name = 'single'),
+                (SELECT coalesce(sum(count), 0)::bigint FROM unmodeled_observations
+                 WHERE name = 'single'),
+                (SELECT count(*) FROM unmodeled_observation_events WHERE name = 'batch'),
+                (SELECT coalesce(sum(count), 0)::bigint FROM unmodeled_observations
+                 WHERE name = 'batch')",
+            &[],
+        )
+        .await
+        .expect("read effects");
+    (0..effects.len()).map(|i| effects.get(i)).collect()
+}
+
+#[tokio::test]
+async fn obs_snapshot_takeover_between_save_and_trim() {
+    snapshot_takeover(true).await;
+}
+
+#[tokio::test]
+async fn obs_snapshot_takeover_without_a_caller_capture() {
+    snapshot_takeover(false).await;
+}
+
+async fn snapshot_takeover(caller_capture: bool) {
+    let database = ready_database().expect("isolated OBS snapshot fixture");
+    let pool = writer(database.url());
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
+        .await
+        .expect("fixture control");
+    let connection = tokio::spawn(connection);
+    execute(
+        &client,
+        "
+        INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+        VALUES ('obs-fence', 1, 'fixture');
+        INSERT INTO metric_snapshots (timestamp, metrics_json) VALUES ('2026-01-01', '{}');
+    ",
+    )
+    .await;
+    // Its own batch: a BEGIN beside the rows above would keep them uncommitted.
+    execute(
+        &client,
+        "BEGIN; LOCK TABLE metric_snapshots IN ACCESS EXCLUSIVE MODE",
+    )
+    .await;
+    let now = DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
+        .expect("fixed clock")
+        .with_timezone(&Utc);
+    let mut takeover = pool.get().await.expect("takeover checkout");
+    let pid: i32 = takeover
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .expect("takeover pid")
+        .get(0);
+    let key = WriteFence::new("obs-fence", 1).key();
+    let payload = json!({"saved": true});
+    let snapshot = maintenance::snapshot_metrics(&pool, now, 24, &payload);
+    let save = async {
+        if caller_capture {
+            pool.capture_fence().scope(snapshot).await
+        } else {
+            snapshot.await
+        }
+    };
+    // Queue the exclusive lease lock behind the blocked save. The trim queues
+    // behind the takeover, then checks the original epoch.
+    let change_owner = async {
+        while count(
+            &client,
+            "SELECT count(*) FROM pg_locks
+             WHERE relation = 'metric_snapshots'::regclass AND NOT granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .await
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+        let transaction = takeover.transaction().await.expect("start takeover");
+        let change = async {
+            transaction
+                .query_one("SELECT pg_advisory_xact_lock($1)", &[&key])
+                .await
+                .expect("exclusive lease");
+            let advanced = transaction.execute(
+                "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = 'obs-fence'",
+                &[],
+            ).await.expect("advance lease");
+            assert_eq!(advanced, 1, "the takeover advances the committed lease");
+            transaction.commit().await.expect("commit takeover");
+            pool.rebind_fence(WriteFence::new("obs-fence", 2));
+        };
+        let release = async {
+            // The save holds the shared lease lock, so the takeover has to wait for it.
+            while !client
+                .query_one(
+                    "SELECT EXISTS (
+                    SELECT 1 FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' AND NOT granted
+                 )",
+                    &[&pid],
+                )
+                .await
+                .expect("takeover queued")
+                .get::<_, bool>(0)
+            {
+                tokio::task::yield_now().await;
+            }
+            execute(&client, "COMMIT").await;
+        };
+        tokio::join!(change, release);
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(save, change_owner)
+    })
+    .await
+    .expect("bounded takeover");
+    let saved = count(
+        &client,
+        "SELECT count(*) FROM metric_snapshots WHERE metrics_json ? 'saved'",
+    )
+    .await;
+    let expired = count(
+        &client,
+        "SELECT count(*) FROM metric_snapshots WHERE timestamp = '2026-01-01'",
+    )
+    .await;
+    let current = maintenance::snapshot_metrics(&pool, now, 24, &json!({"current": true})).await;
+    drop(takeover);
+    drop(pool);
+    drop(client);
+    connection
+        .await
+        .expect("connection task")
+        .expect("connection");
+    database.teardown().expect("drop OBS run database");
+    assert!(
+        matches!(
+            outcome,
+            SnapshotOutcome {
+                save: Ok(()),
+                trim: Err(IterationError::Database(TransactionError::Stale(_))),
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!((saved, expired), (1, 1));
+    assert!(current.save.is_ok());
+    assert_eq!(current.trim.expect("new owner can trim"), 1);
+}
 
 #[test]
 fn obs_periodic_iterations_preserve_effects() {
@@ -24,15 +417,17 @@ fn obs_periodic_iterations_preserve_effects() {
         .build()
         .expect("isolated test runtime");
     runtime.block_on(async {
-        let (mut client, connection) = tokio_postgres::connect(database.url(), NoTls)
+        let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
             .await
             .expect("connect to migrated OBS fixture");
         let connection = tokio::spawn(connection);
-        tool_cleanup(&client, clock).await;
-        tool_archive(&client, clock).await;
-        span_cleanup(&client, clock).await;
-        observation_cleanup(&mut client, clock).await;
-        snapshot_iteration(&client, clock).await;
+        let pool = lease_writer(&client, database.url()).await;
+        tool_cleanup(&pool, &client, clock).await;
+        tool_archive(&pool, &client, clock).await;
+        span_cleanup(&pool, &client, clock).await;
+        observation_cleanup(&pool, &client, clock).await;
+        snapshot_iteration(&pool, &client, clock).await;
+        drop(pool);
         drop(client);
         connection
             .await
@@ -56,7 +451,7 @@ async fn count(client: &Client, sql: &str) -> i64 {
         .get(0)
 }
 
-async fn tool_cleanup(client: &Client, clock: DateTime<Utc>) {
+async fn tool_cleanup(pool: &Pool, client: &Client, clock: DateTime<Utc>) {
     execute(client, r"
         INSERT INTO projects (id, name) VALUES ('00000000-0000-4000-8000-000000000101', 'obs-fixture');
         INSERT INTO tool_metrics (id, project_id, server_name, tool_name, call_count,
@@ -70,7 +465,7 @@ async fn tool_cleanup(client: &Client, clock: DateTime<Utc>) {
         VALUES ('00000000-0000-4000-8000-000000000101', 'fixture', 'expired', '2026-07-25', 1, 1, 0, 14, 14);
     ").await;
     assert_eq!(
-        maintenance::cleanup_tool_metrics(client, clock, 7)
+        maintenance::cleanup_tool_metrics(pool, clock, 7)
             .await
             .expect("tool cleanup"),
         1,
@@ -96,7 +491,7 @@ async fn tool_cleanup(client: &Client, clock: DateTime<Utc>) {
         1
     );
     assert!(matches!(
-        maintenance::cleanup_tool_metrics(client, clock, 0).await,
+        maintenance::cleanup_tool_metrics(pool, clock, 0).await,
         Err(IterationError::InvalidToolRetention)
     ));
 
@@ -111,8 +506,8 @@ async fn tool_cleanup(client: &Client, clock: DateTime<Utc>) {
     )
     .await;
     assert!(matches!(
-        maintenance::cleanup_tool_metrics(client, clock, 7).await,
-        Err(IterationError::Database(_))
+        maintenance::cleanup_tool_metrics(pool, clock, 7).await,
+        Err(IterationError::Database(TransactionError::Server(_)))
     ));
     assert_eq!(
         count(
@@ -124,7 +519,7 @@ async fn tool_cleanup(client: &Client, clock: DateTime<Utc>) {
     );
 }
 
-async fn tool_archive(client: &Client, clock: DateTime<Utc>) {
+async fn tool_archive(pool: &Pool, client: &Client, clock: DateTime<Utc>) {
     execute(client, r"
         INSERT INTO metrics_events_archive (event_type, server_name, name, call_count,
                                             success_count, total_latency_ms, allow_count)
@@ -135,7 +530,7 @@ async fn tool_archive(client: &Client, clock: DateTime<Utc>) {
                ('rule', NULL, 'boundary', true, 1, 'allow', '2026-07-02T12:00:00Z');
     ").await;
     assert_eq!(
-        maintenance::archive_tool_events(client, clock, 30)
+        maintenance::archive_tool_events(pool, clock, 30)
             .await
             .expect("archive"),
         2
@@ -172,8 +567,8 @@ async fn tool_archive(client: &Client, clock: DateTime<Utc>) {
     )
     .await;
     assert!(matches!(
-        maintenance::archive_tool_events(client, clock, 30).await,
-        Err(IterationError::Database(_))
+        maintenance::archive_tool_events(pool, clock, 30).await,
+        Err(IterationError::Database(TransactionError::Server(_)))
     ));
     assert_eq!(
         count(
@@ -185,7 +580,7 @@ async fn tool_archive(client: &Client, clock: DateTime<Utc>) {
     );
 }
 
-async fn span_cleanup(client: &Client, clock: DateTime<Utc>) {
+async fn span_cleanup(pool: &Pool, client: &Client, clock: DateTime<Utc>) {
     execute(
         client,
         r"
@@ -197,7 +592,7 @@ async fn span_cleanup(client: &Client, clock: DateTime<Utc>) {
     )
     .await;
     assert_eq!(
-        maintenance::cleanup_spans(client, clock, 7)
+        maintenance::cleanup_spans(pool, clock, 7)
             .await
             .expect("span trim"),
         1
@@ -220,7 +615,7 @@ async fn span_cleanup(client: &Client, clock: DateTime<Utc>) {
     );
 }
 
-async fn observation_cleanup(client: &mut Client, clock: DateTime<Utc>) {
+async fn observation_cleanup(pool: &Pool, client: &Client, clock: DateTime<Utc>) {
     execute(client, r#"
         INSERT INTO unmodeled_observation_events
             (id, source, kind, name, source_ref, first_seen_at, last_seen_at, sample_keys, sample_hash)
@@ -237,7 +632,7 @@ async fn observation_cleanup(client: &mut Client, clock: DateTime<Utc>) {
                ('fixture', 'tool', 'unrelated', 99, 'unchanged');
     "#).await;
     assert_eq!(
-        maintenance::cleanup_observations(client, clock, 30)
+        maintenance::cleanup_observations(pool, clock, 30)
             .await
             .expect("prune occurrences"),
         2
@@ -290,8 +685,8 @@ async fn observation_cleanup(client: &mut Client, clock: DateTime<Utc>) {
         VALUES ('fixture', 'tool', 'reject-prune', 2, 'stale');
     ").await;
     assert!(matches!(
-        maintenance::cleanup_observations(client, clock, 0).await,
-        Err(IterationError::Database(_))
+        maintenance::cleanup_observations(pool, clock, 0).await,
+        Err(IterationError::Database(TransactionError::Server(_)))
     ));
     assert_eq!(
         count(
@@ -311,7 +706,7 @@ async fn observation_cleanup(client: &mut Client, clock: DateTime<Utc>) {
     );
 }
 
-async fn snapshot_iteration(client: &Client, clock: DateTime<Utc>) {
+async fn snapshot_iteration(pool: &Pool, client: &Client, clock: DateTime<Utc>) {
     execute(client, r#"
         INSERT INTO metric_snapshots (timestamp, metrics_json)
         SELECT '2026-07-31T11:00:00Z'::timestamptz + n * INTERVAL '1 second', '{}'::jsonb
@@ -320,7 +715,7 @@ async fn snapshot_iteration(client: &Client, clock: DateTime<Utc>) {
         CREATE TABLE obs_snapshot_effects (seq bigint GENERATED ALWAYS AS IDENTITY, effect text);
         CREATE FUNCTION obs_snapshot_effect() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-            IF TG_OP = 'DELETE' AND current_setting('obs_test.reject_trim', true) = 'on' THEN
+            IF TG_OP = 'DELETE' AND to_regclass('obs_reject_trim') IS NOT NULL THEN
                 RAISE EXCEPTION 'fixture rejects trim';
             END IF;
             INSERT INTO obs_snapshot_effects (effect) VALUES (TG_OP);
@@ -332,7 +727,7 @@ async fn snapshot_iteration(client: &Client, clock: DateTime<Utc>) {
         ALTER TABLE metric_snapshots ADD CHECK (NOT (metrics_json ? 'reject_save'));
     "#).await;
     let payload = json!({"counter": 12, "nested": ["fixture"]});
-    let outcome = maintenance::snapshot_metrics(client, clock, 24, &payload).await;
+    let outcome = maintenance::snapshot_metrics(pool, clock, 24, &payload).await;
     outcome.save.expect("save snapshot");
     assert_eq!(outcome.trim.expect("trim snapshots"), 1_000);
     let row = client
@@ -365,8 +760,8 @@ async fn snapshot_iteration(client: &Client, clock: DateTime<Utc>) {
     assert_eq!(effects, ["INSERT", "DELETE"]);
 
     let failed_save =
-        maintenance::snapshot_metrics(client, clock, 24, &json!({"reject_save": true})).await;
-    assert!(failed_save.save.is_err());
+        maintenance::snapshot_metrics(pool, clock, 24, &json!({"reject_save": true})).await;
+    assert!(matches!(failed_save.save, Err(TransactionError::Server(_))));
     assert_eq!(
         failed_save.trim.expect("trim continues after failed save"),
         1
@@ -380,12 +775,15 @@ async fn snapshot_iteration(client: &Client, clock: DateTime<Utc>) {
         1
     );
 
-    execute(client, "SET obs_test.reject_trim = 'on'").await;
+    execute(client, "CREATE TABLE obs_reject_trim ()").await;
     let failed_trim =
-        maintenance::snapshot_metrics(client, clock, 24, &json!({"saved_before_trim_error": true}))
+        maintenance::snapshot_metrics(pool, clock, 24, &json!({"saved_before_trim_error": true}))
             .await;
     failed_trim.save.expect("save commits before trim error");
-    assert!(matches!(failed_trim.trim, Err(IterationError::Database(_))));
+    assert!(matches!(
+        failed_trim.trim,
+        Err(IterationError::Database(TransactionError::Server(_)))
+    ));
     assert_eq!(
         count(
             client,

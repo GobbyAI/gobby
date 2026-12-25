@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use gobby_agents::attention::AttentionStore;
+use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_core::admission::{AgentClaims, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
@@ -24,7 +25,8 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::hook_execution::lanes::{
     Interactions, LaneHandles, LaneOverrides, Lanes,
 };
@@ -112,6 +114,9 @@ mod native_repair;
 #[path = "hook_execution/proven_pane.rs"]
 mod proven_pane;
 
+#[path = "hook_execution/run_session_row.rs"]
+mod run_session_row;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {
@@ -123,7 +128,7 @@ mod lanes {
     mod preparation;
     mod prompt;
     mod session_end;
-    mod session_start;
+    pub(super) mod session_start;
     mod session_start_response;
     mod stop;
     mod tool;
@@ -565,6 +570,19 @@ struct Parts<D = Recorder> {
     stop: Option<StopControl>,
     /// The attention store the lanes write; `None` keeps one that publishes nowhere.
     attention: Option<Arc<AttentionStore>>,
+    /// The completion hand-off serve always installs; `None` accepts every one.
+    completion: Option<Arc<dyn CompletionDelivery>>,
+}
+
+struct AcceptedCompletions;
+
+impl CompletionDelivery for AcceptedCompletions {
+    fn deliver_completion(
+        &self,
+        _: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl<D> Parts<D> {
@@ -590,6 +608,7 @@ impl<D> Parts<D> {
             workspaces: None,
             stop: None,
             attention: None,
+            completion: None,
         }
     }
 }
@@ -602,7 +621,24 @@ fn with_receipts(pass: &Arc<Recorder>, receipts: &Arc<Receipts>) -> Parts {
 }
 
 fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution {
+    binding_with_summary_model(hub, parts, None)
+}
+
+fn binding_with_summary_model<D: RuleDriver + 'static>(
+    hub: &Hub,
+    parts: Parts<D>,
+    model: Option<gobby_sessions::ports::SummaryModelPort>,
+) -> HookExecution {
     let mut extensions = ContextExtensions::new();
+    extensions.insert::<Arc<dyn CompletionDelivery>>(
+        parts
+            .completion
+            .unwrap_or_else(|| Arc::new(AcceptedCompletions)),
+    );
+    let summarizes = model.is_some();
+    if let Some(model) = model {
+        extensions.insert(model);
+    }
     let (config_publisher, config) = config_channel(parts.config);
     // Serve hands the door its lane handles only over the hub pool and the transcript host.
     let handles = (parts.pool && parts.transcripts)
@@ -683,7 +719,7 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
         }
         extensions.insert(handles);
     }
-    HookExecution::new(FamilyContext::new(ContextParts {
+    let context = FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
         lease: None,
@@ -695,7 +731,20 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
         config_publisher,
         startup: None,
         extensions,
-    }))
+    });
+    if summarizes {
+        // Serve starts the Sessions family over the door's context; the first start in a process
+        // binds the shared services the lanes summarize through.
+        let started = futures_util::FutureExt::now_or_never(RouteFamily::<FrontDoorState>::start(
+            &gobby_sessions::SESSIONS,
+            &context,
+        ));
+        assert!(
+            matches!(started, Some(Ok(()))),
+            "the Sessions family starts"
+        );
+    }
+    HookExecution::new(context)
 }
 
 /// One admitted delivery from `scope`, carrying `header` as its session header.
@@ -4779,6 +4828,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         workspaces: None,
         stop: None,
         attention: None,
+        completion: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",

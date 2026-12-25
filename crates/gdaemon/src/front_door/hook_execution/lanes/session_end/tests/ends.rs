@@ -37,6 +37,7 @@ const EPIC: &str = "_agent_workspace_epic_dir";
 const LINK_WAIT: Duration = Duration::from_secs(10);
 
 mod completion;
+mod cut;
 mod decision;
 mod settle;
 mod sweep;
@@ -215,22 +216,6 @@ impl Fixture {
         receipts: Option<&ShellReceiptOwner<NoLedger>>,
     ) -> anyhow::Result<()> {
         let processor = self.lanes.processor().context("the end lane's processor")?;
-        self.drive(ended, receipts, processor, false).await
-    }
-
-    /// Ends the session as the child of the admitted run RUN, over `processor`: the lane's own
-    /// processor has no worker in tests, so no pass could read the transcript.
-    async fn end_admitted(&self, ended: Ended<'_>, processor: &Processor) -> anyhow::Result<()> {
-        self.drive(ended, None, processor, true).await
-    }
-
-    async fn drive(
-        &self,
-        ended: Ended<'_>,
-        receipts: Option<&ShellReceiptOwner<NoLedger>>,
-        processor: &Processor,
-        has_admitted_run: bool,
-    ) -> anyhow::Result<()> {
         let status: StatusSink = Arc::new(|_| {});
         let ports = NativeEnd {
             pool: &self.pool,
@@ -254,7 +239,7 @@ impl Fixture {
                     live_cli: false,
                     hub_local: true,
                     spawned: ended.spawned,
-                    has_admitted_run,
+                    has_admitted_run: false,
                 },
             )),
         };
@@ -281,6 +266,22 @@ impl Fixture {
             .map_err(|error| anyhow::anyhow!("the lane refused the session end: {error:?}"))?;
         assert_eq!(response.decision, HookDecision::Allow);
         Ok(())
+    }
+
+    /// How many hold the pool. A link task owns a clone of it until its last write is done.
+    fn pool_holders(&self) -> usize {
+        Arc::strong_count(&self.pool)
+    }
+
+    /// Waits until every link task started since `holders` was read has ended.
+    async fn links_end(&self, holders: usize) -> anyhow::Result<()> {
+        tokio::time::timeout(LINK_WAIT, async {
+            while self.pool_holders() > holders {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("a link task never ended")
     }
 }
 
@@ -406,6 +407,27 @@ fn spawned_clear_requests_the_run_cancel_and_keeps_the_terminal() -> anyhow::Res
         assert_eq!(intent, json!(["cancel", "user_cancelled"]));
         assert_eq!(fixture.status().await?, "expired");
         assert_eq!(fixture.pane().await?, json!(["live", SESSION]));
+        Ok(())
+    })
+}
+
+/// Only a clear ends a spawned seat that awaits its successor.
+#[test]
+fn spawned_exit_keeps_a_session_that_awaits_its_successor() -> anyhow::Result<()> {
+    run(async |fixture| {
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET status = 'awaiting_handoff' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        fixture
+            .end(Ended {
+                status: "awaiting_handoff",
+                spawned: true,
+                ..Ended::new("exit")
+            })
+            .await?;
+        assert_eq!(fixture.status().await?, "awaiting_handoff");
         Ok(())
     })
 }
@@ -564,6 +586,7 @@ fn session_end_links_the_commits_made_since_it_started() -> anyhow::Result<()> {
         tagged_repo(&root)?;
         register_checkout(&fixture, &root).await?;
         fixture.seed_task(json!([])).await?;
+        let holders = fixture.pool_holders();
         fixture
             .end(Ended {
                 cwd: Some(&root),
@@ -571,17 +594,8 @@ fn session_end_links_the_commits_made_since_it_started() -> anyhow::Result<()> {
             })
             .await?;
         // The link may run after the answer, as Python's worker does.
-        let linked = tokio::time::timeout(LINK_WAIT, async {
-            loop {
-                let commits = fixture.commits().await?;
-                if commits != json!([]) {
-                    return anyhow::Ok(commits);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .context("the tagged commit was never linked")??;
+        fixture.links_end(holders).await?;
+        let linked = fixture.commits().await?;
         assert_eq!(linked.as_array().map(Vec::len), Some(1));
         Ok(())
     })
@@ -631,22 +645,15 @@ fn session_end_links_no_commit_older_than_the_session() -> anyhow::Result<()> {
         anyhow::ensure!(before != during, "the fixture needs two commits");
         register_checkout(&fixture, &root).await?;
         fixture.seed_task(json!([])).await?;
+        let holders = fixture.pool_holders();
         fixture
             .end(Ended {
                 cwd: Some(&root),
                 ..Ended::new("exit")
             })
             .await?;
-        tokio::time::timeout(LINK_WAIT, async {
-            while fixture.commits().await? == json!([]) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await
-        .context("the session's own commit was never linked")??;
-        // Each commit is its own write, so give an older one time to follow.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Each commit is its own write, so an older one could follow until the task ends.
+        fixture.links_end(holders).await?;
         let linked = fixture.commits().await?;
         let linked = linked.as_array().context("the linked commits")?;
         assert_eq!(linked.len(), 1, "{linked:?}");
@@ -665,6 +672,7 @@ fn session_end_outside_the_project_links_nothing_and_still_ends() -> anyhow::Res
         let outside = fixture.homes.user_home.join("outside");
         tagged_repo(&outside)?;
         fixture.seed_task(json!([])).await?;
+        let holders = fixture.pool_holders();
         fixture
             .end(Ended {
                 cwd: Some(&outside),
@@ -672,8 +680,52 @@ fn session_end_outside_the_project_links_nothing_and_still_ends() -> anyhow::Res
             })
             .await?;
         assert_eq!(fixture.status().await?, "expired");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        fixture.links_end(holders).await?;
         assert_eq!(fixture.commits().await?, json!([]));
+        Ok(())
+    })
+}
+
+/// An in-process restart re-arms the pool under the next lease. A link task from before it keeps
+/// the fence its end came in under, so only a link queued under the new lease is stored.
+#[test]
+fn a_link_task_from_before_a_restart_stores_nothing_under_the_next_lease() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let root = fixture.homes.user_home.join("checkout");
+        tagged_repo(&root)?;
+        register_checkout(&fixture, &root).await?;
+        fixture.seed_task(json!([])).await?;
+        let link = async || {
+            let owner = WakeBinding {
+                session: uuid(SESSION),
+                scope: scope(),
+                source: "claude",
+                external_id: "end-lane-live",
+            };
+            let cwd = root.to_str().context("a UTF-8 checkout path")?;
+            fixture
+                .lanes
+                .end_services()
+                .apply(owner, SessionEndStep::EnqueueAutoLink { cwd: Some(cwd) })
+                .await
+                .map_err(|error| anyhow::anyhow!("the link was refused: {error:?}"))
+        };
+        let before = fixture.pool.capture_fence();
+        fixture
+            .sql("UPDATE deployment_runtime SET fencing_epoch = 2")
+            .await?;
+        fixture.pool.rebind_fence(WriteFence::new(FENCE, 2));
+        let holders = fixture.pool_holders();
+        before.clone().scope(link()).await?;
+        fixture.links_end(holders).await?;
+        assert!(
+            before.refused(),
+            "the old link task never reached its first write"
+        );
+        assert_eq!(fixture.commits().await?, json!([]), "the old lease's link");
+        link().await.context("control")?;
+        fixture.links_end(holders).await?;
+        assert_ne!(fixture.commits().await?, json!([]), "the control's link");
         Ok(())
     })
 }
@@ -712,8 +764,9 @@ fn a_session_on_another_machine_queues_no_commit_link() -> anyhow::Result<()> {
                  UPDATE sessions SET machine_id = '{ELSEWHERE}' WHERE id = '{SESSION}'"
             ))
             .await?;
+        let holders = fixture.pool_holders();
         link(ELSEWHERE).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        fixture.links_end(holders).await?;
         assert_eq!(fixture.commits().await?, json!([]), "another machine");
         fixture
             .sql(&format!(
@@ -721,14 +774,8 @@ fn a_session_on_another_machine_queues_no_commit_link() -> anyhow::Result<()> {
             ))
             .await?;
         link(HUB).await.context("control")?;
-        tokio::time::timeout(LINK_WAIT, async {
-            while fixture.commits().await? == json!([]) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await
-        .context("the control's commit was never linked")??;
+        fixture.links_end(holders).await?;
+        assert_ne!(fixture.commits().await?, json!([]), "the control's link");
         Ok(())
     })
 }

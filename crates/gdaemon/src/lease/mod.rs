@@ -127,9 +127,17 @@ pub struct ActiveDaemonLease {
     application_name: String,
     deployment_token: String,
     authority: Option<Authority>,
+    held_before: bool,
+    retirement: EpochRetirement,
     state: watch::Sender<LeaseState>,
     lifetime_open: bool,
     heartbeat_timeout: Duration,
+}
+
+enum EpochRetirement {
+    Unmanaged,
+    Required,
+    Installed(Box<dyn Fn() + Send + Sync>),
 }
 
 impl ActiveDaemonLease {
@@ -163,10 +171,34 @@ impl ActiveDaemonLease {
             application_name,
             deployment_token: deployment_token.into(),
             authority: None,
+            held_before: false,
+            retirement: EpochRetirement::Unmanaged,
             state,
             lifetime_open: false,
             heartbeat_timeout: DEFAULT_LEASE_HEARTBEAT_TIMEOUT,
         })
+    }
+
+    /// A runtime with recovery must install its retirement before any replacement epoch.
+    pub(crate) fn require_retirement(&mut self) {
+        self.retirement = EpochRetirement::Required;
+    }
+
+    pub(crate) fn on_fresh_epoch(&mut self, retire: impl Fn() + Send + Sync + 'static) {
+        self.retirement = EpochRetirement::Installed(Box::new(retire));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_retirement(&mut self, observe: impl Fn() + Send + Sync + 'static) {
+        let EpochRetirement::Installed(retire) =
+            std::mem::replace(&mut self.retirement, EpochRetirement::Required)
+        else {
+            panic!("the fixture must install recovery first");
+        };
+        self.on_fresh_epoch(move || {
+            observe();
+            retire();
+        });
     }
 
     /// Sets the deadline for a supervised heartbeat's reply.
@@ -303,6 +335,19 @@ impl ActiveDaemonLease {
         let Some(authority) = attempt else {
             return Ok(false);
         };
+        // The previous session can already be gone, even after several failed attempts.
+        // Retire its results before exposing either the new fence or Active.
+        if self.held_before {
+            match &self.retirement {
+                EpochRetirement::Unmanaged => {}
+                EpochRetirement::Required => {
+                    tracing::error!(target: "gobby.lease", "lease epoch retirement is missing");
+                    bail!("lease epoch retirement is missing");
+                }
+                EpochRetirement::Installed(retire) => retire(),
+            }
+        }
+        self.held_before = true;
         self.authority = Some(authority);
         self.state.send_replace(LeaseState::Active);
         Ok(true)

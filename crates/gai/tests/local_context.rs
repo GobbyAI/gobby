@@ -2,6 +2,8 @@
 
 include!("local_context/support.rs");
 
+use gobby_core::write_fence::WriteFence;
+
 #[tokio::test]
 async fn generation_without_pool_skips_local_context_collectors() {
     for (protocol, expected) in [
@@ -407,6 +409,57 @@ async fn local_observation_transactions_match_python() {
     assert_eq!(
         after[0]["provenance"]["context_length"]["local_context"],
         readback[0]
+    );
+}
+
+/// A daemon whose lease was revoked or superseded leaves its successor's rows alone and still
+/// answers the generation.
+#[tokio::test]
+async fn local_observations_are_replaced_only_under_the_lease() {
+    const DEPLOYMENT: &str = "local-context-lease-fixture";
+    let Some(database) = tokio::task::spawn_blocking(isolated_database)
+        .await
+        .unwrap()
+    else {
+        return;
+    };
+    let pool = pool(&database);
+    let deployment = async |statement: &str| {
+        let client = pool.get().await.expect("deployment connection");
+        client
+            .execute(statement, &[&DEPLOYMENT])
+            .await
+            .expect("write the deployment epoch");
+    };
+    // A new fixture each time, so no refresh is answered from an earlier one's cache.
+    let refresh = async || {
+        let mut fixture = fixture("openai-compatible", Some(&pool), None, false);
+        assert_eq!(generate(&mut fixture.router).await["text"], ANSWER);
+        rows(&pool, GENERIC_NAMESPACE).await
+    };
+    deployment(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) \
+         VALUES ($1, 1, 'synthetic')",
+    )
+    .await;
+    let fence = WriteFence::new(DEPLOYMENT, 1);
+    pool.rebind_fence(fence.clone());
+
+    let first = refresh().await;
+    let current = refresh().await;
+    pool.revoke_fence();
+    let revoked = refresh().await;
+    pool.rebind_fence(fence);
+    deployment("UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1").await;
+    let superseded = refresh().await;
+    drop(pool);
+    database.teardown().expect("drop lease fixture");
+
+    assert_eq!((first.len(), current.len()), (1, 1));
+    assert_ne!(first, current, "a valid lease replaces the row");
+    assert_eq!(
+        [("revoked", revoked), ("superseded", superseded)],
+        [("revoked", current.clone()), ("superseded", current)]
     );
 }
 

@@ -157,6 +157,7 @@ pub(crate) fn validate_transition(current: Option<&str>, status: &str) -> Result
 ///
 /// The variable lock comes before the session row lock, the order Python's variable
 /// writers use. A caller that also holds an `attention_states` row takes it first.
+/// The row lock admits foreign key checks, like the update that follows it.
 pub async fn update_status_in(
     transaction: &Transaction<'_>,
     session_id: Uuid,
@@ -171,7 +172,7 @@ pub async fn update_status_in(
         .map_err(DomainError::internal)?;
     let previous = transaction
         .query_opt(
-            "SELECT status FROM sessions WHERE id = $1 FOR UPDATE",
+            "SELECT status FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
             &[&session_id],
         )
         .await
@@ -254,11 +255,41 @@ pub async fn transition_run_sessions_in(
         RunSessionOutcome::Expired => "expired",
         RunSessionOutcome::Idle => "idle",
     };
+    run_sessions_in(tx, run_id, None, status, sink)
+        .await
+        .map_err(DomainError::internal)
+}
+
+/// The session state observed when a finished run's live sessions were selected.
+pub struct RunSessionSnapshot {
+    pub id: Uuid,
+    pub status: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Expire one live session of a finished run only if it still matches the selection.
+pub async fn expire_run_session_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    session: &RunSessionSnapshot,
+    sink: StatusSink,
+) -> Result<u64, TransactionError> {
+    run_sessions_in(tx, run_id, Some(session), "expired", sink).await
+}
+
+async fn run_sessions_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    only: Option<&RunSessionSnapshot>,
+    status: &'static str,
+    sink: StatusSink,
+) -> Result<u64, TransactionError> {
     let now = Utc::now();
     let statement = format!(
         "WITH locked AS (
              {SELECT_SESSIONS}
              WHERE s.agent_run_id = $1 AND s.status = ANY($2)
+               AND ($5::uuid IS NULL OR (s.id = $5 AND s.status = $6 AND s.updated_at = $7))
                AND ($3::text <> 'idle' OR s.status NOT IN ('paused', 'interrupted'))
              ORDER BY s.id FOR UPDATE OF s
          ), updated AS (
@@ -271,11 +302,18 @@ pub async fn transition_run_sessions_in(
     let previous: Vec<SessionRow> = tx
         .query_as(
             &statement,
-            &[&run_id, &LIVE_STATUSES.as_slice(), &status, &now],
+            &[
+                &run_id,
+                &LIVE_STATUSES.as_slice(),
+                &status,
+                &now,
+                &only.map(|session| session.id),
+                &only.map(|session| session.status.as_str()),
+                &only.map(|session| session.updated_at),
+            ],
         )
-        .await
-        .map_err(DomainError::internal)?;
-    let count = u64::try_from(previous.len()).map_err(DomainError::internal)?;
+        .await?;
+    let count = previous.len() as u64;
     for row in previous {
         if row.status.as_deref() != Some(status) {
             dispatch_after_commit(

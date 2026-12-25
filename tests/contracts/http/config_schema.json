@@ -3157,6 +3157,16 @@
           "default": 16777216,
           "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
         },
+        "hooks.compact_ghost_wait_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5.0,
+          "description": "Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it."
+        },
         "hooks.grok_pending_message_selection": {
           "type": "integer",
           "namespace": "hooks",

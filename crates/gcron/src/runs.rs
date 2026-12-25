@@ -1,9 +1,14 @@
 use gobby_core::domain_error::DomainError;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use tokio_postgres::{Client, GenericClient, Row};
 use uuid::Uuid;
 
 use crate::jobs::{Page, PageRequest, storage_error};
 use crate::model::{ChildType, CronRun, CronRunChild};
+use crate::write::write;
+
+const COUNT_RUNNING: &str = "SELECT COUNT(*) FROM cron_runs
+                 WHERE machine_id = $1 AND status IN ('pending', 'running')";
 
 const SCOPED_HISTORY: &str = "SELECT r.*, p.status AS pipeline_status, a.status AS agent_status
     FROM cron_runs AS r JOIN cron_jobs AS j ON j.id = r.cron_job_id
@@ -48,7 +53,7 @@ impl Runs {
         .transpose()
     }
     pub async fn fail_dispatched_pipeline(
-        db: &Client,
+        db: &Pool,
         project_id: Uuid,
         run_id: Uuid,
         claim: &CronRun,
@@ -57,27 +62,30 @@ impl Runs {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, DomainError> {
         let machine_id = Uuid::parse_str(&claim.machine_id).map_err(DomainError::internal)?;
-        let changed = db
-            .execute(
-                "UPDATE cron_runs r SET status = 'failed', completed_at = $6, error = $5
+        write(db, async |tx| {
+            let changed = tx
+                .execute(
+                    "UPDATE cron_runs r SET status = 'failed', completed_at = $6, error = $5
                FROM cron_jobs j, pipeline_executions p
               WHERE r.id = $1 AND r.scheduler_owner = $2 AND r.pipeline_execution_id = $3
                 AND r.status = 'dispatched' AND j.id = r.cron_job_id AND j.project_id = $4
                 AND j.action_type = 'pipeline' AND r.agent_run_id IS NULL
                 AND p.id = $3 AND p.project_id = j.project_id AND r.machine_id = $7",
-                &[
-                    &run_id,
-                    &claim.scheduler_owner,
-                    &execution_id,
-                    &project_id,
-                    &error,
-                    &now,
-                    &machine_id,
-                ],
-            )
-            .await
-            .map_err(storage_error)?;
-        Ok(changed != 0)
+                    &[
+                        &run_id,
+                        &claim.scheduler_owner,
+                        &execution_id,
+                        &project_id,
+                        &error,
+                        &now,
+                        &machine_id,
+                    ],
+                )
+                .await
+                .map_err(storage_error)?;
+            Ok(changed != 0)
+        })
+        .await
     }
 
     pub async fn count_running(
@@ -85,14 +93,21 @@ impl Runs {
         machine_id: Uuid,
     ) -> Result<i64, DomainError> {
         let row = db
-            .query_one(
-                "SELECT COUNT(*) FROM cron_runs
-                 WHERE machine_id = $1 AND status IN ('pending', 'running')",
-                &[&machine_id],
-            )
+            .query_one(COUNT_RUNNING, &[&machine_id])
             .await
             .map_err(storage_error)?;
         row.try_get(0).map_err(storage_error)
+    }
+
+    pub(crate) async fn count_running_in(
+        tx: &Transaction<'_>,
+        machine_id: Uuid,
+    ) -> Result<i64, DomainError> {
+        tx.query_one(COUNT_RUNNING, &[&machine_id])
+            .await
+            .map_err(storage_error)?
+            .try_get(0)
+            .map_err(storage_error)
     }
 
     pub async fn get(

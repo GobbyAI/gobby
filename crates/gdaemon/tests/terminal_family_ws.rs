@@ -263,6 +263,7 @@ mod effects {
     use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
     use gobby_core::route_family::BoxFut;
     use gobby_daemon::front_door::FrontDoorState;
+    use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
     use gobby_daemon::front_door::admission::browser::{
         BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
     };
@@ -464,8 +465,11 @@ mod effects {
     struct LiveBrowserFixture;
 
     impl CapabilityLiveness for LiveBrowserFixture {
-        fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-            Box::pin(async { claims.session_id == "terminal-fixture-session" })
+        fn try_is_live<'a>(
+            &'a self,
+            claims: &'a AgentClaims,
+        ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+            Box::pin(async { Ok(claims.session_id == "terminal-fixture-session") })
         }
     }
 

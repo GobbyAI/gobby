@@ -49,7 +49,7 @@ async fn agent_dispatch_preserves_admission_and_lineage() -> Result<()> {
     let (parent, child) = persist_child(&fixture, run).await?;
     let result = fixture
         .scheduler
-        .finish(&mut fixture.writer, run, dispatched(), fixed_now())
+        .finish(&fixture.db.pool, run, dispatched(), fixed_now())
         .await;
     assert!(
         matches!(result, Ok(true)),
@@ -97,7 +97,7 @@ async fn agent_children_are_durable_and_recoverable() -> Result<()> {
     let run = fixture.admit().await?;
     let missing = fixture
         .scheduler
-        .finish(&mut fixture.writer, run, dispatched(), fixed_now())
+        .finish(&fixture.db.pool, run, dispatched(), fixed_now())
         .await;
     assert!(
         !matches!(missing, Ok(true)),
@@ -108,13 +108,13 @@ async fn agent_children_are_durable_and_recoverable() -> Result<()> {
     fixture.scheduler = Scheduler::new(fixture.machine, Uuid::new_v4());
     let report = fixture
         .scheduler
-        .reconcile(&mut fixture.writer, fixed_now())
+        .reconcile(&fixture.db.pool, fixed_now())
         .await?;
     assert_eq!(report.dispatched, 1);
     fixture.scheduler = Scheduler::new(fixture.machine, Uuid::new_v4());
     let report = fixture
         .scheduler
-        .reconcile(&mut fixture.writer, fixed_now())
+        .reconcile(&fixture.db.pool, fixed_now())
         .await?;
     assert_eq!(report.dispatched, 0);
     let stored = fixture.run(run).await?;

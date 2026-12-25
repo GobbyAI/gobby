@@ -12,11 +12,11 @@ use axum::http::{Method, Response, StatusCode};
 use gobby_core::admission::{self, Admission, BrowserScope, Caller, ObjectScope, Refusal};
 use gobby_core::route_family::{Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
 
-const STATUS: &str = "/api/source-control/status";
-const BRANCHES: &str = "/api/source-control/branches";
-const BRANCH_PREFIX: &str = "/api/source-control/branches/";
-const COMMITS_SUFFIX: &str = "/commits";
-const DIFF: &str = "/api/source-control/diff";
+pub(super) const STATUS: &str = "/api/source-control/status";
+pub(super) const BRANCHES: &str = "/api/source-control/branches";
+pub(super) const BRANCH_PREFIX: &str = "/api/source-control/branches/";
+pub(super) const COMMITS_SUFFIX: &str = "/commits";
+pub(super) const DIFF: &str = "/api/source-control/diff";
 const CHECKOUT: &str = "/api/source-control/branches/checkout";
 
 const fn claim(method: Method, path: PathMatch) -> RouteClaim {
@@ -40,7 +40,7 @@ pub(crate) const CLAIMS: &[RouteClaim] = &[
 ];
 
 /// Whether `method` and raw `path` name one of the five rows.
-fn is_row(method: &Method, path: &str) -> bool {
+pub(crate) fn is_row(method: &Method, path: &str) -> bool {
     match *method {
         Method::GET => is_read_row(path),
         Method::POST => path == CHECKOUT,
@@ -91,7 +91,7 @@ pub(crate) fn refusal(parts: &Parts) -> Option<Response<Body>> {
     };
     match caller {
         Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. } => None,
-        // Python serves the confined caller these rows today; it stays there during the hold.
+        // The shared selector checks and confined_project narrow the caller's project.
         Caller::BrowserConfined(_) => None,
         // No agent capability names a source-control route (auth_service.py:112).
         Caller::Agent(_) => Some(forbidden()),

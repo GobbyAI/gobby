@@ -726,10 +726,10 @@ async fn check_recovered_run_now() -> Result<()> {
         };
         let case = Case::http(name)?;
         case.seed_identity(&db).await?;
-        let mut writer = db.connect().await?;
+        let writer = db.pool.clone();
         let mut scheduler = Scheduler::new(http::MACHINE, Uuid::new_v4());
         let now = chrono::Utc::now();
-        scheduler.reconcile(&mut writer, now).await?;
+        scheduler.reconcile(&writer, now).await?;
         case.seed_rows(&db).await?;
         let scheduler = Arc::new(Mutex::new((scheduler, writer)));
         let native = family(&db)?.with_manual(Arc::new(move |project, job| {

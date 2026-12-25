@@ -94,25 +94,25 @@ impl Maintenance {
             Ok(None) => {
                 return json!({"success": false, "error": "Vector store or embedding function not configured"});
             }
-            Err(error) => {
-                log::warn!("Memory embedding reindex unavailable: {error}");
+            Err(_) => {
+                log::warn!("Memory embedding reindex unavailable");
                 return failed(0);
             }
         };
         let rows = match self.rows(project).await {
             Ok(rows) => rows,
-            Err(error) => {
-                log::warn!("Memory embedding reindex source read failed: {error}");
+            Err(_) => {
+                log::warn!("Memory embedding reindex source read failed");
                 return failed(0);
             }
         };
         match self.rebuild_rows(&vectors, project, &rows).await {
             Ok(result) => result,
-            Err(error) => {
+            Err(_) => {
                 if project.is_none() {
                     self.reindex.state().completed = None;
                 }
-                log::warn!("Memory embedding reindex failed: {error}");
+                log::warn!("Memory embedding reindex failed");
                 failed(rows.len())
             }
         }

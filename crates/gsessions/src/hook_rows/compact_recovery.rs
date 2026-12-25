@@ -1,14 +1,14 @@
-use std::collections::HashSet;
-
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_core::session_variables::SessionVariableMutation;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::ghost_locks::{Attempt, Halt};
 use super::preparation_reads::{CompactSelection, compact_selection_in, matches_process};
 use super::{HookMutationScope, HookRows, RowEffect};
 use crate::model::SessionRow;
-use crate::mutate::{blocking_references, delete_row_in};
+use crate::mutate::blocking_references;
 use crate::store::SELECT_SESSIONS;
 use crate::variables::HAS_UNCLAIMED_EDITS;
 
@@ -28,9 +28,38 @@ impl HookRows<'_> {
         source: &str,
         context: &Map<String, Value>,
     ) -> Result<CompactRecovery, DomainError> {
-        let result = self
-            .pool
-            .transaction(None, async |tx| {
+        let mut attempt = Attempt::First;
+        let result = loop {
+            match self.recover_once(id, scope, source, context, attempt).await {
+                Ok(result) => break result,
+                Err(Halt::InUse(row)) => row.wait(self.pool, self.ghost_wait).await?,
+                Err(Halt::Conflict(ghost)) => {
+                    return Ok(CompactRecovery::Conflict(vec![ghost]));
+                }
+                Err(Halt::Failed(error)) => return Err(error),
+            }
+            attempt = Attempt::Last;
+        };
+        let row = match result {
+            Ok(recovered) => recovered,
+            Err(refusal) => return Ok(refusal),
+        };
+        self.cache_row(&row, source);
+        Ok(CompactRecovery::Recovered(row.external_id))
+    }
+
+    async fn recover_once(
+        &self,
+        id: Uuid,
+        scope: HookMutationScope,
+        source: &str,
+        context: &Map<String, Value>,
+        attempt: Attempt,
+    ) -> Result<Result<SessionRow, CompactRecovery>, Halt> {
+        // The variables key comes before the session row, as in every other writer of both.
+        let lock = SessionVariableMutation { session_id: id };
+        self.pool
+            .transaction(Some(&lock), async |tx| {
                 let Some(current) = locked_compact_row(tx, scope, source, id)
                     .await?
                     .filter(|row| matches_process(row.terminal_context.as_ref(), context))
@@ -65,27 +94,10 @@ impl HookRows<'_> {
                     )
                     .await?
                     .ok_or(TransactionError::Aborted)?;
-                for ghost in &ghosts {
-                    delete_row_in(tx, ghost, self.status.clone()).await?;
-                }
-                Ok::<_, TransactionError>(Ok((recovered, ghosts)))
+                self.delete_free_ghosts(tx, &ghosts, attempt).await?;
+                Ok::<_, Halt>(Ok(recovered))
             })
             .await
-            .map_err(DomainError::internal)?;
-
-        let (row, ghosts) = match result {
-            Ok(recovered) => recovered,
-            Err(refusal) => return Ok(refusal),
-        };
-        if !ghosts.is_empty() {
-            let deleted: HashSet<_> = ghosts.into_iter().map(|ghost| ghost.id).collect();
-            self.mappings
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .retain(|_, (id, _)| !deleted.contains(id));
-        }
-        self.cache_row(&row, source);
-        Ok(CompactRecovery::Recovered(row.external_id))
     }
 }
 
@@ -166,7 +178,7 @@ async fn locked_compact_row(
     let statement = format!(
         "{SELECT_SESSIONS} WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3
            AND s.source = $4 AND s.session_type = 'terminal' AND s.status IS DISTINCT FROM 'deleted'
-         FOR UPDATE OF s"
+         FOR NO KEY UPDATE OF s"
     );
     Ok(tx
         .query_as(

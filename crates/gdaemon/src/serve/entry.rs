@@ -14,16 +14,23 @@ use crate::lifecycle::worker_handshake::RUNNER_DEFAULT;
 #[cfg(any(unix, windows))]
 use crate::lifecycle::worker_handshake::RunnerMode;
 #[cfg(any(unix, windows))]
+use crate::mcp::routing::ToolKey;
+#[cfg(any(unix, windows))]
 use crate::mcp::surface::GatewayMount;
 #[cfg(any(unix, windows))]
 use crate::startup::StartForm;
 #[cfg(unix)]
 use crate::startup::readiness::ReadinessProbes;
 
-/// The tools production serve compiles Native: none. A Native memory write needs the hook
-/// door's rule pass as the gateway's policy, so the hooks family resolves Native first.
+/// The individually reviewed Tasks MCP reads selected by production serve.
 #[cfg(any(unix, windows))]
-const PRODUCTION_NATIVE_TOOLS: &[crate::mcp::routing::ToolKey] = &[];
+static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 2]> =
+    std::sync::LazyLock::new(|| {
+        [
+            ToolKey::new("gobby-tasks", "get_task"),
+            ToolKey::new("gobby-tasks", "list_tasks"),
+        ]
+    });
 
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
 /// `inherited` is the handoff tuple `main` captured, adopted before any startup effect.
@@ -33,7 +40,7 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
         crate::startup::START_FORM,
         RUNNER_DEFAULT,
         GatewayMount::default(),
-        PRODUCTION_NATIVE_TOOLS,
+        &*PRODUCTION_NATIVE_TOOLS,
         crate::startup::readiness::ProductionProbes::new,
         inherited,
         None,
@@ -81,7 +88,7 @@ where
         form,
         runner,
         mount,
-        PRODUCTION_NATIVE_TOOLS,
+        &*PRODUCTION_NATIVE_TOOLS,
         probes,
         None,
         None,
@@ -128,7 +135,7 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
         StartForm::NoWorker,
         RunnerMode::Rust,
         GatewayMount::default(),
-        PRODUCTION_NATIVE_TOOLS,
+        &*PRODUCTION_NATIVE_TOOLS,
         crate::startup::readiness::ProductionProbes::new,
         None,
         None,
@@ -153,6 +160,17 @@ mod tests {
     use super::PRODUCTION_NATIVE_TOOLS;
     use crate::front_door::registry::{FAMILIES, activation_plan};
 
+    #[test]
+    fn production_selects_only_the_verified_tasks_mcp_reads() {
+        let task_tools: Vec<_> = PRODUCTION_NATIVE_TOOLS
+            .iter()
+            .filter(|key| key.server == "gobby-tasks")
+            .map(|key| key.tool.as_str())
+            .collect();
+        assert_eq!(task_tools, ["get_task", "list_tasks"]);
+        assert!(FAMILIES.iter().all(|family| family.name() != "tasks"));
+    }
+
     /// HOOK-3 C2: the worker preflight answers no tool scope, so a memory tool production
     /// compiles Native requires the hooks family, and with it the hook door's gateway policy,
     /// to resolve Native by default.
@@ -169,9 +187,7 @@ mod tests {
         assert!(!memory_native || hooks_native);
     }
 
-    /// Closure gating stays in Python whatever the hooks backend: under default routes every
-    /// tasks family resolves Proxy and production compiles no gobby-tasks tool Native. Native
-    /// close evaluation waits for the D41 re-binding (#27103).
+    /// Closure gating and Tasks HTTP defaults are independent of the Hooks backend.
     #[test]
     fn task_closure_gating_does_not_follow_the_hooks_backend() {
         // Serve selects no tasks family yet, so compose it the way the tasks route tests do:
@@ -200,9 +216,12 @@ mod tests {
         assert!(
             !PRODUCTION_NATIVE_TOOLS
                 .iter()
-                .any(|key| key.server == "gobby-tasks"),
-            "a gobby-tasks tool compiles Native before #27103 (D41) binds native closure \
-             evaluation"
+                .any(|key| key.server == "gobby-tasks"
+                    && matches!(
+                        key.tool.as_str(),
+                        "close_task" | "repair_closed_candidate" | "record_attestation"
+                    )),
+            "a Tasks closure tool compiles Native"
         );
     }
 }
