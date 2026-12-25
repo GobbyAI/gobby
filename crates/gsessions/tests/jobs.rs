@@ -211,7 +211,7 @@ async fn run(
 ) -> Result<u64> {
     Ok(pool
         .transaction(None, async |tx| -> Result<u64, TransactionError> {
-            run_expiry_step(tx, step, settings, owner, &sent.sink()).await
+            run_expiry_step(tx, step, None, settings, owner, &sent.sink()).await
         })
         .await?)
 }
@@ -282,6 +282,7 @@ fn expiry_cycle_matches_python() -> Result<()> {
                     let returned = run_expiry_step(
                         tx,
                         step,
+                        None,
                         &settings(Some(MACHINE)),
                         &Owner::default(),
                         &sent.sink(),
@@ -330,7 +331,15 @@ fn expiry_cycle_matches_python() -> Result<()> {
         let idle = ExpiryStep::IdleInactive;
         let undone = pool
             .transaction(None, async |tx| -> Result<()> {
-                run_expiry_step(tx, idle, &settings(None), &Owner::default(), &sent.sink()).await?;
+                run_expiry_step(
+                    tx,
+                    idle,
+                    None,
+                    &settings(None),
+                    &Owner::default(),
+                    &sent.sink(),
+                )
+                .await?;
                 Err(anyhow!("roll back"))
             })
             .await;
