@@ -354,7 +354,8 @@ impl ConfigSource for NoPrimaryAiConfigSource {
 pub struct PostgresAiConfigSource<'a, R> {
     conn: &'a mut postgres::Client,
     _resolver: R,
-    config_store_available: bool,
+    // Unknown until the first lookup. Cache the result only for this source.
+    config_store_available: Option<bool>,
 }
 
 #[cfg(feature = "postgres")]
@@ -366,12 +367,12 @@ where
         Self {
             conn,
             _resolver: resolver,
-            config_store_available: true,
+            config_store_available: None,
         }
     }
 
     pub fn config_store_available(&self) -> bool {
-        self.config_store_available
+        self.config_store_available != Some(false)
     }
 }
 
@@ -381,20 +382,29 @@ where
     R: FnMut(&str, &mut postgres::Client) -> anyhow::Result<String>,
 {
     fn snapshot_revision(&mut self) -> anyhow::Result<Option<i64>> {
-        if !self.config_store_available {
+        if !self.config_store_available() {
             return Ok(None);
         }
         crate::postgres::read_config_revision(self.conn).map(Some)
     }
 
     fn config_value(&mut self, key: &str) -> Option<String> {
-        if !self.config_store_available {
+        if self.config_store_available.is_none() {
+            match crate::postgres::can_read_config_value(self.conn) {
+                Ok(readable) => self.config_store_available = Some(readable),
+                Err(error) => {
+                    log::warn!("failed to check AI config read privileges: {error}");
+                    return None;
+                }
+            }
+        }
+        if !self.config_store_available() {
             return None;
         }
         match crate::postgres::read_config_value(self.conn, key) {
             Ok(raw) => raw.and_then(|raw| crate::config::decode_config_value(&raw)),
             Err(error) if config_store_unreadable(&error) => {
-                self.config_store_available = false;
+                self.config_store_available = Some(false);
                 None
             }
             Err(error) => {

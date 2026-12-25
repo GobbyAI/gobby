@@ -19,6 +19,7 @@ pub mod inbound_access;
 pub mod mcp;
 pub mod message_chunks;
 pub mod model;
+pub mod outbound;
 pub mod platform_http;
 pub mod polling;
 mod query;

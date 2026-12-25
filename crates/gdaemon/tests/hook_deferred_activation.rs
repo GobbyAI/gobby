@@ -9,12 +9,15 @@ use anyhow::Result;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::agent_workspaces::AgentWorkspaceBinding;
+use gobby_daemon::front_door::hook_runtime::policy::SessionActivation;
 use gobby_daemon::hook_deferred_activation::{
     AgentInstructions, HubDeferredMaterialization, HubMaterializedActivation,
     HubTranscriptRederive, MaterializedActivation, STARTUP_STAGED_EFFECTS, StartupClaimCommit,
     TranscriptRederive, UnboundStep, agent_instructions::HubAgentInstructions,
 };
+use gobby_daemon::hook_preparation::SessionStartDefinitionActivation;
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::ordering::Webhooks;
@@ -755,6 +758,61 @@ fn materialized_activation_binds_the_admitted_definition() -> Result<()> {
 }
 
 #[test]
+fn session_start_definition_refuses_lost_write_authority_without_partial_activation() -> Result<()>
+{
+    for revoked in [false, true] {
+        let world = world(
+            HUB,
+            json!({"_agent_type": "fixture-activation"}),
+            Rules::answering(HookResponse::default()),
+            None,
+        )?;
+        let mut admin = connect_readwrite_without_grant(world.hub.database.url())?;
+        admin.batch_execute(
+            r#"INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+               VALUES ('fixture-activation', 1, 'fixture');
+               INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+               VALUES (gen_random_uuid(), 'fixture-activation', true,
+                 '{"prompts":{"agent":"Synthetic agent."},"workflows":{"rule_selectors":{}}}',
+                 'custom')"#,
+        )?;
+        world
+            .hub
+            .pool
+            .rebind_fence(WriteFence::new("fixture-activation", 1));
+        let root = tempfile::tempdir()?;
+        let owner = SessionStartDefinitionActivation::new(
+            Arc::clone(&world.hub.pool),
+            AgentWorkspaceBinding::new(root.path().to_owned()),
+            uuid(HUB)?,
+        );
+        let start = event(HookEventType::SessionStart, json!({}));
+        let before = world.variables()?;
+        if revoked {
+            world.hub.pool.revoke_fence();
+        } else {
+            admin.batch_execute("UPDATE deployment_runtime SET fencing_epoch = 2")?;
+        }
+        let result = runtime()?.block_on(owner.reconcile(
+            &start,
+            uuid(SESSION)?,
+            Some(uuid(PROJECT)?),
+            Some(EpochScope::Local),
+            deadline(),
+        ));
+        assert!(result.is_err(), "revoked={revoked}: {result:?}");
+        assert_eq!(world.variables()?, before, "revoked={revoked}");
+        let row = admin.query_one(
+            "SELECT (SELECT count(*) FROM session_agent_definition_bindings WHERE session_id = $1),
+                    (SELECT count(*) FROM agent_step_instances WHERE session_id = $1)",
+            &[&uuid(SESSION)?],
+        )?;
+        assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn an_unbound_step_refuses_before_any_startup_effect() -> Result<()> {
     let mut world = world(
         HUB,
@@ -1040,6 +1098,7 @@ fn a_native_grok_child_binding_for_another_project_does_not_activate_its_platfor
         event
             .metadata
             .insert("_native_subagent_binding".to_owned(), json!(true));
+        assert_ne!(event.project_id.as_deref(), Some(PROJECT));
         event
     })
 }

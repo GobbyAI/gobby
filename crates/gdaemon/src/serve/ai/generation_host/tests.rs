@@ -23,9 +23,173 @@ const ENDPOINT: &str = "synthetic-loopback";
 const MODEL: &str = "synthetic-model";
 const ANSWER: &str = "The synthetic summary is ready.";
 
+#[cfg(unix)]
+#[test]
+fn served_summary_uses_an_isolated_codex_cli_after_refused_candidates() -> anyhow::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    use gobby_sessions::ports::{SummaryModelFailure, SummaryModelPort, SummaryModelRequest};
+
+    const CHILD: &str = "GOBBY_TEST_SUMMARY_CLI_CHILD";
+    const MODEL_OUTPUT: &str = "The isolated Codex fixture wrote this summary.";
+
+    if std::env::var_os(CHILD).is_some() {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let (context, source) = installed_context();
+                publish_endpoint(&source, "http://127.0.0.1:9");
+                let service = context
+                    .extension::<TextGenerationService>()
+                    .expect("general proxy service installed");
+                let general = service
+                    .generate_result(TextGenerationRequest {
+                        prompt: "The general proxy service cannot start a CLI.".into(),
+                        candidates: vec![json!("codex/fixture-model")],
+                        ..Default::default()
+                    })
+                    .await;
+                assert!(
+                    matches!(general, Err(GenerationError::Unavailable(details)) if details.message().contains("Codex CLI is not installed")),
+                    "the general proxy service permits no CLI candidate"
+                );
+                let model = context
+                    .extension::<SummaryModelPort>()
+                    .expect("proxy summary port installed");
+                for candidate in ["droid/fixture-model", "grok/fixture-model", "agy/fixture-model"] {
+                    let refused = model
+                        .0
+                        .generate(SummaryModelRequest {
+                            prompt: "The refused provider must start no process.".into(),
+                            system_prompt: "Synthetic summary instructions.".into(),
+                            caller: "sessions.summary",
+                            feature: json!({"candidates": [candidate]}),
+                        })
+                        .await;
+                    assert!(
+                        matches!(refused, Err(SummaryModelFailure::Unavailable(_))),
+                        "the summary port refuses {candidate}"
+                    );
+                }
+                let generated = model
+                    .0
+                    .generate(SummaryModelRequest {
+                        prompt: "synthetic summary input".into(),
+                        system_prompt: "synthetic summary instructions".into(),
+                        caller: "sessions.summary",
+                        feature: json!({"candidates": ["grok/fixture-model", "codex/fixture-model"]}),
+                    })
+                    .await;
+                let claude = timeout(
+                    Duration::from_secs(5),
+                    model.0.generate(SummaryModelRequest {
+                        prompt: "synthetic summary input".into(),
+                        system_prompt: "synthetic summary instructions".into(),
+                        caller: "sessions.summary",
+                        feature: json!({"candidates": ["claude/sonnet"]}),
+                    }),
+                )
+                .await?;
+                assert!(
+                    matches!(&generated, Ok(text) if text == MODEL_OUTPUT),
+                    "the installed summary model did not use the isolated Codex fixture: {generated:?}"
+                );
+                assert!(
+                    matches!(&claude, Ok(text) if text == "The isolated Claude fixture wrote this summary."),
+                    "Claude did not summarize in a home without hook settings: {claude:?}"
+                );
+                Ok(())
+            });
+    }
+
+    let root = tempfile::tempdir()?;
+    let bin = root.path().join("bin");
+    fs::create_dir(&bin)?;
+    let codex = bin.join("codex");
+    fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\n[ \"$GOBBY_HOOKS_DISABLED\" = 1 ] || exit 2\n[ -z \"${{GOBBY_AGENT_API_TOKEN+x}}\" ] || exit 3\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --output-last-message ]; then\n    shift\n    /bin/cat >/dev/null\n    printf '%s' '{MODEL_OUTPUT}' > \"$1\"\n    exit 0\n  fi\n  shift\ndone\nexit 1\n"
+        ),
+    )?;
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    let claude = bin.join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+[ "$GOBBY_HOOKS_DISABLED" = 1 ] || exit 2
+[ -z "${GOBBY_AGENT_API_TOKEN+x}" ] || exit 3
+IFS= read -r initialize || exit 4
+request=${initialize#*\"request_id\":\"}
+request_id=${request%%\"*}
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$request_id"
+IFS= read -r prompt || exit 5
+case "$prompt" in
+    *'synthetic summary input'*) ;;
+    *) exit 6 ;;
+esac
+printf '{"type":"result","result":"The isolated Claude fixture wrote this summary."}\n'
+"#,
+    )?;
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700))?;
+    for provider in ["droid", "grok", "agy"] {
+        let executable = bin.join(provider);
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\n: > \"$TMPDIR/{provider}-started\"\nexit 1\n"),
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+    }
+
+    let (_, module) = module_path!().split_once("::").expect("test module path");
+    let child = Command::new(std::env::current_exe()?)
+        .env_clear()
+        .env(CHILD, "1")
+        .env("GOBBY_AGENT_API_TOKEN", "synthetic-token-must-be-stripped")
+        .env("PATH", &bin)
+        .env("HOME", root.path())
+        .env("TMPDIR", root.path())
+        .current_dir(root.path())
+        .arg("--exact")
+        .arg(format!(
+            "{module}::served_summary_uses_an_isolated_codex_cli_after_refused_candidates"
+        ))
+        .output()?;
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "isolated summary child failed\n{}\n{}",
+        stdout,
+        String::from_utf8_lossy(&child.stderr),
+    );
+    for provider in ["droid", "grok", "agy"] {
+        assert!(!root.path().join(format!("{provider}-started")).exists());
+    }
+    Ok(())
+}
+
 fn installed_service(
     api_base: &str,
 ) -> (Arc<TextGenerationService>, Arc<AiState>, ServeConfigSource) {
+    let (context, source) = installed_context();
+    let ai = context
+        .extension::<Arc<AiState>>()
+        .expect("shared AI state");
+    let service = context
+        .extension::<TextGenerationService>()
+        .expect("shared generation service");
+    publish_endpoint(&source, api_base);
+    assert!(
+        ai.config().is_some(),
+        "production publisher accepted the fixture"
+    );
+    (service, Arc::clone(ai.as_ref()), source)
+}
+
+fn installed_context() -> (FamilyContext, ServeConfigSource) {
     let home = tempfile::tempdir().expect("isolated daemon home");
     let pool = Arc::new(
         crate::native_pools::build_serve("postgresql://test@127.0.0.1:9/gobby")
@@ -47,18 +211,7 @@ fn installed_service(
         startup: None,
         extensions,
     });
-    let ai = context
-        .extension::<Arc<AiState>>()
-        .expect("shared AI state");
-    let service = context
-        .extension::<TextGenerationService>()
-        .expect("shared generation service");
-    publish_endpoint(&source, api_base);
-    assert!(
-        ai.config().is_some(),
-        "production publisher accepted the fixture"
-    );
-    (service, Arc::clone(ai.as_ref()), source)
+    (context, source)
 }
 
 fn publish_endpoint(source: &ServeConfigSource, api_base: &str) {

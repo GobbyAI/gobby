@@ -235,8 +235,11 @@ impl AgentAuthority for FixtureCapability {
 }
 
 impl CapabilityLiveness for FixtureCapability {
-    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async move { claims.session_id == SESSION && claims.project_id == PROJECT })
+    fn try_is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async move { Ok(claims.session_id == SESSION && claims.project_id == PROJECT) })
     }
 }
 

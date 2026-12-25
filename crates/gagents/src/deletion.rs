@@ -11,7 +11,7 @@ use gobby_core::{
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
     machine::read_machine_id_from_home,
-    postgres_pool::Pool,
+    postgres_pool::{Pool, TransactionError},
     project_metadata,
 };
 use serde_json::{Value, json};
@@ -140,14 +140,16 @@ async fn restore_prior_status(
     prior: &str,
     reservation: &str,
 ) -> Result<(), DomainError> {
-    let conn = pool.get().await.map_err(DomainError::internal)?;
-    conn.execute(
-        &format!(
-            "UPDATE {table} SET status=$2, updated_at=now() \
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET status=$2, updated_at=now() \
              WHERE id=$1 AND status='deleting' AND xmin::text=$3"
-        ),
-        &[&id, &prior, &reservation],
-    )
+            ),
+            &[&id, &prior, &reservation],
+        )
+        .await
+    })
     .await
     .map_err(DomainError::internal)?;
     Ok(())
@@ -189,6 +191,32 @@ pub(crate) async fn remove_cleanup(
     .await
 }
 
+/// Keep domain refusals distinct from storage errors across the transaction boundary.
+struct WriteError(DomainError);
+
+impl From<TransactionError> for WriteError {
+    fn from(error: TransactionError) -> Self {
+        Self(DomainError::internal(error))
+    }
+}
+
+impl From<DomainError> for WriteError {
+    fn from(error: DomainError) -> Self {
+        Self(error)
+    }
+}
+
+struct Reservation {
+    row_project: Uuid,
+    machine: Uuid,
+    branch: Option<String>,
+    path: String,
+    base: Option<String>,
+    source: String,
+    prior: String,
+    version: Option<String>,
+}
+
 async fn remove(
     ctx: &FamilyContext,
     target: (Kind, Uuid),
@@ -222,64 +250,137 @@ async fn remove(
     } else {
         None
     };
-    let mut conn = pool.get().await.map_err(DomainError::internal)?;
-    let tx = conn.transaction().await.map_err(DomainError::internal)?;
-    let expiry = if matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
-        format!(" AND w.cleanup_after < now() AND {CLEANUP_TASK_CLOSED}")
-    } else {
-        String::new()
-    };
-    let row = tx.query_opt(&format!("SELECT w.project_id, w.machine_id, w.branch_name, w.{path_column}, w.base_branch, w.status, m.owner_user_id, pc.root_path, w.agent_session_id, w.xmin::text FROM {table} w JOIN machines m ON m.id=w.machine_id LEFT JOIN project_checkouts pc ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id WHERE w.id=$1{expiry} FOR UPDATE OF w"), &[&id]).await.map_err(DomainError::internal)?;
-    let Some(row) = row else {
-        return Ok(Outcome::Missing);
-    };
-    let row_project: Uuid = row.get(0);
-    let machine: Uuid = row.get(1);
-    let branch: Option<String> = row.get(2);
-    let path: String = row.get(3);
-    let base: Option<String> = row.get(4);
-    let owner: Option<Uuid> = row.get(6);
-    let source: Option<String> = row.get(7);
-    if project.is_some_and(|p| p != row_project)
-        || caller.is_some_and(|c| !authorized(c, row_project, owner))
-    {
-        return Err(forbidden());
-    }
-    let prior = require_status(row.get(5))?;
-    if recovery && (machine != local || prior != "deleting") {
-        return Ok(Outcome::Refused(refusal("worktree_removal_in_progress")));
-    }
-    if !recovery && prior == "deleting" {
-        return Ok(Outcome::Refused(refusal("worktree_removal_in_progress")));
-    }
-    let remote = machine != local;
-    if let Some(cleanup) = cleanup
-        && (remote
-            || row.get::<_, Option<Uuid>>(8).is_some()
-            || !cleanup.eligible(&prior, row.get(9)))
-    {
-        return Ok(Outcome::Refused(refusal("checkout_cleanup_changed")));
-    }
-    if remote && branch.is_none() {
-        return Ok(Outcome::Refused(refusal("branch_required")));
-    }
-    if !remote {
-        let bound = if matches!(kind, Kind::Worktree) {
-            row.get::<_, Option<Uuid>>(8)
-        } else {
-            None
-        };
-        let occupied: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.machine_id=$1 AND s.status IN ('active','paused','waiting','idle','interrupted','awaiting_input','awaiting_approval','awaiting_handoff') AND (s.id=$2 OR s.workspace_path=$3 OR starts_with(s.workspace_path,$3 || '/')) AND (NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.child_session_id=s.id) OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.child_session_id=s.id AND r.status IN ('queued','pending','running'))))", &[&machine,&bound,&path]).await.map_err(DomainError::internal)?.get(0);
-        if occupied {
-            return Ok(Outcome::Refused(
-                json!({"success":false,"error_code":"worktree_in_use","error":"Live session is working in the checkout; it was not deleted"}),
-            ));
-        }
-    }
+    let retain = retained_removal.is_some();
+    let reserved = pool
+        .transaction(None, async |tx| -> Result<_, WriteError> {
+            let expiry = if matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
+                format!(" AND w.cleanup_after < now() AND {CLEANUP_TASK_CLOSED}")
+            } else {
+                String::new()
+            };
+            let row = tx
+                .query_opt(
+                    &format!(
+                        "SELECT w.project_id, w.machine_id, w.branch_name, w.{path_column},
+                                w.base_branch, w.status, m.owner_user_id, pc.root_path,
+                                w.agent_session_id, w.xmin::text
+                         FROM {table} w JOIN machines m ON m.id=w.machine_id
+                         LEFT JOIN project_checkouts pc
+                           ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
+                         WHERE w.id=$1{expiry} FOR UPDATE OF w"
+                    ),
+                    &[&id],
+                )
+                .await?;
+            let Some(row) = row else {
+                return Ok(Err(Outcome::Missing));
+            };
+            let row_project: Uuid = row.get(0);
+            let machine: Uuid = row.get(1);
+            let branch: Option<String> = row.get(2);
+            let path: String = row.get(3);
+            let base: Option<String> = row.get(4);
+            let owner: Option<Uuid> = row.get(6);
+            let source: Option<String> = row.get(7);
+            if project.is_some_and(|p| p != row_project)
+                || caller.is_some_and(|c| !authorized(c, row_project, owner))
+            {
+                return Err(forbidden().into());
+            }
+            let prior = require_status(row.get(5))?;
+            if recovery && (machine != local || prior != "deleting") {
+                return Ok(Err(Outcome::Refused(refusal(
+                    "worktree_removal_in_progress",
+                ))));
+            }
+            if !recovery && prior == "deleting" {
+                return Ok(Err(Outcome::Refused(refusal(
+                    "worktree_removal_in_progress",
+                ))));
+            }
+            let remote = machine != local;
+            if let Some(cleanup) = cleanup
+                && (remote
+                    || row.get::<_, Option<Uuid>>(8).is_some()
+                    || !cleanup.eligible(&prior, row.get(9)))
+            {
+                return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
+            }
+            if remote && branch.is_none() {
+                return Ok(Err(Outcome::Refused(refusal("branch_required"))));
+            }
+            if !remote {
+                let bound = if matches!(kind, Kind::Worktree) {
+                    row.get::<_, Option<Uuid>>(8)
+                } else {
+                    None
+                };
+                let occupied: bool = tx
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.machine_id=$1
+             AND s.status IN ('active','paused','waiting','idle','interrupted','awaiting_input',
+                              'awaiting_approval','awaiting_handoff')
+             AND (s.id=$2 OR s.workspace_path=$3 OR starts_with(s.workspace_path,$3 || '/'))
+             AND (NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.child_session_id=s.id)
+                  OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.child_session_id=s.id
+                             AND r.status IN ('queued','pending','running'))))",
+                        &[&machine, &bound, &path],
+                    )
+                    .await?
+                    .get(0);
+                if occupied {
+                    return Ok(Err(Outcome::Refused(
+                        json!({"success":false,"error_code":"worktree_in_use",
+                    "error":"Live session is working in the checkout; it was not deleted"}),
+                    )));
+                }
+            }
 
-    let Some(source) = source else {
-        return Ok(Outcome::Refused(refusal("checkout_unresolved")));
+            let Some(source) = source else {
+                return Ok(Err(Outcome::Refused(refusal("checkout_unresolved"))));
+            };
+            let version = if retain {
+                None
+            } else {
+                Some(
+                    tx.query_one(
+                        &format!(
+                            "UPDATE {table} SET status='deleting', updated_at=now() \
+                      WHERE id=$1 RETURNING xmin::text"
+                        ),
+                        &[&id],
+                    )
+                    .await?
+                    .get(0),
+                )
+            };
+            Ok(Ok(Reservation {
+                row_project,
+                machine,
+                branch,
+                path,
+                base,
+                source,
+                prior,
+                version,
+            }))
+        })
+        .await
+        .map_err(|error| error.0)?;
+    let Reservation {
+        row_project,
+        machine,
+        branch,
+        path,
+        base,
+        source,
+        prior,
+        version,
+    } = match reserved {
+        Ok(reservation) => reservation,
+        Err(outcome) => return Ok(outcome),
     };
+    let remote = machine != local;
     let local_request = || LocalWorkspaceRemove {
         project_id: row_project,
         mode: kind.mode(),
@@ -292,11 +393,12 @@ async fn remove(
         merged_into: options.merged_into.clone(),
         surface,
     };
-    if let Some(remove) = retained_removal {
+    let Some(reservation) = version else {
+        let remove =
+            retained_removal.ok_or_else(|| unavailable("retained checkout removal unavailable"))?;
         // Retain the abandoned registration even if the daemon stops during Git
         // removal. Explicit deletion recovery only owns durable deleting rows.
         let outcome = remove(local_request()).await;
-        tx.commit().await.map_err(DomainError::internal)?;
         return Ok(match outcome {
             LocalRemoveOutcome::Removed => Outcome::Removed {
                 id,
@@ -322,7 +424,7 @@ async fn remove(
                 "error": error, "error_code": error_code, "git_deleted": git_deleted,
             })),
         });
-    }
+    };
     let index_root = if matches!(kind, Kind::Worktree) {
         let root = Path::new(&path);
         if remote {
@@ -351,16 +453,6 @@ async fn remove(
     } else {
         None
     };
-    let reservation: String = tx
-        .query_one(
-            &format!("UPDATE {table} SET status='deleting', updated_at=now() WHERE id=$1 RETURNING xmin::text"),
-            &[&id],
-        )
-        .await
-        .map_err(DomainError::internal)?
-        .get(0);
-    tx.commit().await.map_err(DomainError::internal)?;
-    drop(conn);
     let result = if remote {
         match effects
             .workspace_remove(
@@ -455,55 +547,70 @@ async fn remove(
         }
         return Ok(outcome);
     }
-    let mut conn = pool.get().await.map_err(DomainError::internal)?;
-    let tx = conn.transaction().await.map_err(DomainError::internal)?;
-    // Another writer can replace the deleting reservation while removal runs.
-    let reserved_row = tx
-        .query_opt(
-            &format!("SELECT 1 FROM {table} WHERE id=$1 AND status='deleting' AND xmin::text=$2 FOR UPDATE"),
-            &[&id, &reservation],
-        )
-        .await
-        .map_err(DomainError::internal)?;
-    if reserved_row.is_none() {
-        return Ok(Outcome::Incomplete(json!({
-            "success": false,
-            "error_code": "worktree_removal_incomplete",
-            "error": "Checkout removal could not be finalized because its reservation changed",
-        })));
-    }
-    let artifact_id = format!("{}_id", kind.name());
-    if let Some(root) = index_root.as_deref().and_then(Path::to_str) {
-        let overlay: Uuid = gobby_core::project::code_index_id_for_canonical_root(Path::new(root))
-            .parse()
-            .map_err(DomainError::internal)?;
-        tx.execute(
-            "DELETE FROM code_indexed_project_states s
+    pool.transaction(None, async |tx| -> Result<_, WriteError> {
+        // Another writer can replace the deleting reservation while removal runs.
+        let reserved_row = tx
+            .query_opt(
+                &format!(
+                    "SELECT 1 FROM {table} WHERE id=$1 AND status='deleting' \
+                      AND xmin::text=$2 FOR UPDATE"
+                ),
+                &[&id, &reservation],
+            )
+            .await?;
+        if reserved_row.is_none() {
+            return Ok(Outcome::Incomplete(json!({
+                "success": false,
+                "error_code": "worktree_removal_incomplete",
+                "error": "Checkout removal could not be finalized because its reservation changed",
+            })));
+        }
+        let artifact_id = format!("{}_id", kind.name());
+        if let Some(root) = index_root.as_deref().and_then(Path::to_str) {
+            let overlay: Uuid =
+                gobby_core::project::code_index_id_for_canonical_root(Path::new(root))
+                    .parse()
+                    .map_err(DomainError::internal)?;
+            tx.execute(
+                "DELETE FROM code_indexed_project_states s
              WHERE s.machine_id=$1 AND s.project_id=$2 AND s.root_path=$3 AND s.project_id<>$4
              AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=s.project_id)",
-            &[&machine, &overlay, &root, &row_project],
+                &[&machine, &overlay, &root, &row_project],
+            )
+            .await?;
+        }
+        let artifacts = tx
+            .execute(
+                &format!(
+                    "UPDATE task_artifacts SET {artifact_id}=NULL, {path_column}=NULL \
+                  WHERE {artifact_id}=$1"
+                ),
+                &[&id],
+            )
+            .await?;
+        tx.execute(
+            "UPDATE sessions SET workspace_path=NULL, workspace_generation=workspace_generation+1
+         WHERE project_id=$1 AND machine_id=$2 AND workspace_path=$3",
+            &[&row_project, &machine, &path],
         )
-        .await
-        .map_err(DomainError::internal)?;
-    }
-    let artifacts = tx.execute(&format!("UPDATE task_artifacts SET {artifact_id}=NULL, {path_column}=NULL WHERE {artifact_id}=$1"), &[&id]).await.map_err(DomainError::internal)?;
-    tx.execute("UPDATE sessions SET workspace_path=NULL, workspace_generation=workspace_generation+1 WHERE project_id=$1 AND machine_id=$2 AND workspace_path=$3", &[&row_project, &machine, &path]).await.map_err(DomainError::internal)?;
-    tx.execute(
-        &format!("DELETE FROM {table} WHERE id=$1 AND status='deleting'"),
-        &[&id],
-    )
-    .await
-    .map_err(DomainError::internal)?;
-    tx.commit().await.map_err(DomainError::internal)?;
-    Ok(Outcome::Removed {
-        id,
-        project: row_project,
-        machine,
-        branch,
-        path,
-        artifacts,
-        remote,
+        .await?;
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE id=$1 AND status='deleting'"),
+            &[&id],
+        )
+        .await?;
+        Ok(Outcome::Removed {
+            id,
+            project: row_project,
+            machine,
+            branch,
+            path,
+            artifacts,
+            remote,
+        })
     })
+    .await
+    .map_err(|error| error.0)
 }
 
 pub(crate) async fn resolve_reference(
@@ -682,42 +789,77 @@ async fn adopt_path(
     let Some(canonical) = inspected.path.to_str() else {
         return Ok(Err("Invalid checkout path".into()));
     };
-    let mut conn = pool.get().await.map_err(DomainError::internal)?;
-    let tx = conn.transaction().await.map_err(DomainError::internal)?;
-    // The unique (machine, path) index collapses concurrent adoptions. A winner from
-    // another project is refused rather than overwritten or passed to deletion.
-    match kind {
-        Kind::Worktree => {
-            let other_machine: bool = tx.query_one(
+    pool.transaction(None, async |tx| -> Result<_, WriteError> {
+        // The unique (machine, path) index collapses concurrent adoptions. A winner from
+        // another project is refused rather than overwritten or passed to deletion.
+        match kind {
+            Kind::Worktree => {
+                let other_machine: bool = tx.query_one(
                 "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree_path=$1 AND machine_id<>$2)",
                 &[&canonical, &local],
-            ).await.map_err(DomainError::internal)?.get(0);
-            if other_machine {
-                return Ok(Err(format!(
-                    "Worktree path is registered on another machine: {canonical}"
-                )));
+            ).await?.get(0);
+                if other_machine {
+                    return Ok(Err(format!(
+                        "Worktree path is registered on another machine: {canonical}"
+                    )));
+                }
+                tx.execute(
+                    "INSERT INTO worktrees(id,project_id,machine_id,worktree_path,branch_name,
+                                       base_branch,last_activity_at)
+                 VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,now())
+                 ON CONFLICT(machine_id,worktree_path) DO NOTHING",
+                    &[
+                        &project,
+                        &local,
+                        &canonical,
+                        &inspected.branch_name,
+                        &inspected.base_branch,
+                    ],
+                )
+                .await?;
             }
-            tx.execute("INSERT INTO worktrees(id,project_id,machine_id,worktree_path,branch_name,base_branch,last_activity_at) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,now()) ON CONFLICT(machine_id,worktree_path) DO NOTHING", &[&project,&local,&canonical,&inspected.branch_name,&inspected.base_branch]).await.map_err(DomainError::internal)?;
+            Kind::Clone => {
+                tx.execute(
+                    "INSERT INTO clones(id,project_id,machine_id,clone_path,branch_name,
+                                    base_branch,remote_url)
+                 VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6)
+                 ON CONFLICT(machine_id,clone_path) DO NOTHING",
+                    &[
+                        &project,
+                        &local,
+                        &canonical,
+                        &inspected.branch_name,
+                        &inspected.base_branch,
+                        &inspected.remote_url,
+                    ],
+                )
+                .await?;
+            }
         }
-        Kind::Clone => {
-            tx.execute("INSERT INTO clones(id,project_id,machine_id,clone_path,branch_name,base_branch,remote_url) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6) ON CONFLICT(machine_id,clone_path) DO NOTHING", &[&project,&local,&canonical,&inspected.branch_name,&inspected.base_branch,&inspected.remote_url]).await.map_err(DomainError::internal)?;
+        let row = tx
+            .query_one(&format!("{query} FOR UPDATE"), &[&local, &canonical])
+            .await?;
+        if row.get::<_, Uuid>(1) != project {
+            return Ok(Err(project_mismatch(kind, canonical)));
         }
-    }
-    let row = tx
-        .query_one(&format!("{query} FOR UPDATE"), &[&local, &canonical])
-        .await
-        .map_err(DomainError::internal)?;
-    if row.get::<_, Uuid>(1) != project {
-        return Ok(Err(project_mismatch(kind, canonical)));
-    }
-    let id = row.get(0);
-    let status = require_status(row.get(2))?;
-    if matches!(kind, Kind::Clone) && status == "cleanup" {
-        tx.execute(
-            "UPDATE clones SET branch_name=$2, base_branch=$3, remote_url=$4, task_id=NULL, agent_session_id=NULL, status='active', cleanup_after=NULL, last_sync_at=NULL, updated_at=now() WHERE id=$1",
-            &[&id, &inspected.branch_name, &inspected.base_branch, &inspected.remote_url],
-        ).await.map_err(DomainError::internal)?;
-    }
-    tx.commit().await.map_err(DomainError::internal)?;
-    Ok(Ok(id))
+        let id = row.get(0);
+        let status = require_status(row.get(2))?;
+        if matches!(kind, Kind::Clone) && status == "cleanup" {
+            tx.execute(
+                "UPDATE clones SET branch_name=$2, base_branch=$3, remote_url=$4, task_id=NULL,
+             agent_session_id=NULL, status='active', cleanup_after=NULL, last_sync_at=NULL,
+             updated_at=now() WHERE id=$1",
+                &[
+                    &id,
+                    &inspected.branch_name,
+                    &inspected.base_branch,
+                    &inspected.remote_url,
+                ],
+            )
+            .await?;
+        }
+        Ok(Ok(id))
+    })
+    .await
+    .map_err(|error| error.0)
 }

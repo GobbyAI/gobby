@@ -107,6 +107,34 @@ async fn spawn_cold_limit_follows_config_published_after_service_creation() {
         .expect("released slot wakes the waiting admission");
 }
 
+#[tokio::test]
+async fn spawn_cold_limit_is_shared_across_services_on_the_same_state() {
+    let (_publish, config) = watch::channel(Some(snapshot(1, 1)));
+    let state = AiState::new(config, Arc::new(UnusedIo), Arc::new(UnusedIo));
+    let general = TextGenerationService::new(Arc::clone(&state));
+    let router = TextGenerationService::new(state);
+    let holder = general.acquire_spawn_cold().await;
+    let mut waiter = Box::pin(router.acquire_spawn_cold());
+    assert!(
+        poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "a second service waits at the shared configured limit"
+    );
+    drop(waiter);
+    let mut waiter = pin!(router.acquire_spawn_cold());
+    assert!(
+        poll_fn(|cx| Poll::Ready(waiter.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "dropping a queued waiter did not release the holder's permit"
+    );
+    drop(holder);
+    let _next = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("dropping the holder reopens the same gate");
+}
+
 #[derive(Default)]
 struct AdmissionWake(AtomicBool);
 

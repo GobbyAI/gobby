@@ -48,6 +48,7 @@ use gobby_core::{
     postgres_pool::{Pool, PoolSettings},
     route_family::RouteFamily,
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_memory::{MEMORY as REGISTERED_MEMORY, MemoryFamily};
 use gobby_test_support::{
@@ -84,7 +85,8 @@ fn pool(url: &str) -> Arc<Pool> {
                 acquire_timeout: Duration::from_secs(1),
             },
         )
-        .expect("build lazy test pool"),
+        .expect("build lazy test pool")
+        .with_fence(WriteFence::new("memory-record-fixture", 1)),
     )
 }
 
@@ -134,9 +136,13 @@ async fn database(seed: bool) -> RunDatabase {
             },
         )
         .expect("clone migrated test database");
+        let mut connection =
+            connect_readwrite_without_grant(db.url()).expect("open private test database");
+        connection.batch_execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ('memory-record-fixture', 1, 'fixture')"
+        ).expect("seed the current deployment");
         if seed {
-            let mut connection =
-                connect_readwrite_without_grant(db.url()).expect("open private test database");
             connection
                 .execute(
                     "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'memory test')",

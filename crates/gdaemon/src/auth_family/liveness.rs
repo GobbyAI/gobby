@@ -67,11 +67,14 @@ impl HubCapabilityLiveness {
 }
 
 impl CapabilityLiveness for HubCapabilityLiveness {
-    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+    fn try_is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
         Box::pin(async move {
-            self.read(claims).await.unwrap_or_else(|error| {
-                tracing::warn!(error = %error, "capability liveness read failed; read as not live");
-                false
+            self.read(claims).await.map_err(|error| {
+                tracing::warn!(error = %error, "capability liveness read failed");
+                AuthorityUnavailable
             })
         })
     }

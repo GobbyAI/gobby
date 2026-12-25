@@ -317,6 +317,14 @@ impl BackendSupervisor {
         self
     }
 
+    pub(crate) fn configure_epoch_retirement(&self, lease: &mut ActiveDaemonLease) {
+        // A no-worker runtime has no recovery progress to retire.
+        if let Some(driver) = self.recovery_handle() {
+            lease.require_retirement();
+            driver.install_epoch_retirement(lease);
+        }
+    }
+
     /// The stop control the admin rows and the signal path reserve and commit stops through.
     pub fn stop_control(&self) -> StopControl {
         self.stop.clone()
@@ -390,8 +398,12 @@ impl BackendSupervisor {
     /// The installed recovery driver, in Rust mode only. Every supervisor use of the driver goes
     /// through here, so a Python-mode supervisor never reaches it.
     fn recovery_driver(&self) -> Option<&RecoveryDriver> {
+        self.recovery_handle().map(Arc::as_ref)
+    }
+
+    fn recovery_handle(&self) -> Option<&Arc<RecoveryDriver>> {
         self.recovery
-            .as_deref()
+            .as_ref()
             .filter(|_| self.mode == RunnerMode::Rust)
     }
 

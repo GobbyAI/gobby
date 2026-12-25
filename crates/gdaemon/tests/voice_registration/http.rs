@@ -13,6 +13,7 @@ use gobby_core::admission::AgentClaims;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::grant::AiCapability;
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -409,8 +410,11 @@ async fn legacy_chatterbox_keys_parse_without_effect() {
 struct LiveProject;
 
 impl CapabilityLiveness for LiveProject {
-    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { claims.project_id == STATUS_PROJECT })
+    fn try_is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(claims.project_id == STATUS_PROJECT) })
     }
 }
 

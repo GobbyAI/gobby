@@ -2,7 +2,7 @@ use gobby_core::admission::py_strip;
 use serde_json::{Map, Value, json};
 
 use super::claude_records::{MessageBuilder, expand, py_string};
-use super::parser::{ParserContext, dump_json, integer, message, text, truthy};
+use super::parser::{ParserContext, integer, message, text, truthy};
 use super::protocol::{ParseEvent, TokenUsage, TranscriptRecord};
 
 pub(super) fn parse(raw: &Map<String, Value>, context: &ParserContext, event: &mut ParseEvent) {
@@ -169,19 +169,10 @@ pub(super) fn parse(raw: &Map<String, Value>, context: &ParserContext, event: &m
         | "api-request"
         | "call-started" => return,
         _ => {
-            let session = context
-                .session_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .unwrap_or("unknown");
-            // The record can hold anything a user typed: log its type name and size only. A type
-            // that is not a string is content too.
             let name = text(raw, "type")
                 .filter(|name| !name.is_empty())
                 .unwrap_or("<missing>");
-            let size = dump_json(&Value::Object(raw.clone()), gobby_core::json::PYTHON).len();
-            let now = context.timestamp(None);
-            tracing::info!(target: "gobby.parser_error.claude", "[{now}] line:{index} session:{session} — Unknown block type: {name} ({size} bytes)");
+            tracing::info!(target: "gobby.parser_error.claude", "{}", context.unknown_block_diagnostic(index, name, raw));
             let label = raw
                 .get("type")
                 .filter(|value| !truthy(value))
