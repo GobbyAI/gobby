@@ -25,7 +25,8 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::hook_execution::lanes::{
     Interactions, LaneHandles, LaneOverrides, Lanes,
 };
@@ -631,6 +632,7 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
             .completion
             .unwrap_or_else(|| Arc::new(AcceptedCompletions)),
     );
+    let summarizes = model.is_some();
     if let Some(model) = model {
         extensions.insert(model);
     }
@@ -714,7 +716,7 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
         }
         extensions.insert(handles);
     }
-    HookExecution::new(FamilyContext::new(ContextParts {
+    let context = FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
         lease: None,
@@ -726,7 +728,20 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
         config_publisher,
         startup: None,
         extensions,
-    }))
+    });
+    if summarizes {
+        // Serve starts the Sessions family over the door's context; the first start in a process
+        // binds the shared services the lanes summarize through.
+        let started = futures_util::FutureExt::now_or_never(RouteFamily::<FrontDoorState>::start(
+            &gobby_sessions::SESSIONS,
+            &context,
+        ));
+        assert!(
+            matches!(started, Some(Ok(()))),
+            "the Sessions family starts"
+        );
+    }
+    HookExecution::new(context)
 }
 
 /// One admitted delivery from `scope`, carrying `header` as its session header.

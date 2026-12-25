@@ -410,6 +410,27 @@ fn spawned_clear_requests_the_run_cancel_and_keeps_the_terminal() -> anyhow::Res
     })
 }
 
+/// Only a clear ends a spawned seat that awaits its successor.
+#[test]
+fn spawned_exit_keeps_a_session_that_awaits_its_successor() -> anyhow::Result<()> {
+    run(async |fixture| {
+        fixture
+            .sql(&format!(
+                "UPDATE sessions SET status = 'awaiting_handoff' WHERE id = '{SESSION}'"
+            ))
+            .await?;
+        fixture
+            .end(Ended {
+                status: "awaiting_handoff",
+                spawned: true,
+                ..Ended::new("exit")
+            })
+            .await?;
+        assert_eq!(fixture.status().await?, "awaiting_handoff");
+        Ok(())
+    })
+}
+
 #[test]
 fn operator_clear_resets_the_identity_and_keeps_the_session() -> anyhow::Result<()> {
     run(async |fixture| {

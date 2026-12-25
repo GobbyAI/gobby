@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use chrono::Utc;
+use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -56,6 +57,8 @@ use crate::hook_handlers::session_start::response::{StartEffect, StartupClaim};
 use crate::hook_handlers::stop;
 use crate::hook_handlers::worktree::native::Owner;
 use crate::hook_handlers::worktree::{worktree_create_recovering, worktree_remove};
+
+mod session_end;
 
 const DEBUG_ECHO_KEY: &str = "workflow.debug_echo_context";
 
@@ -187,6 +190,8 @@ pub(super) struct DoorHandlers<'a> {
     pub shutting_down: bool,
     /// The delivery's blocking deadline.
     pub deadline: Instant,
+    /// Serve's completion hand-off for an ended managed run.
+    pub completion: Option<&'a dyn CompletionDelivery>,
     pub rest: UnboundHandlers,
 }
 
@@ -552,7 +557,7 @@ impl HookHandlers for DoorHandlers<'_> {
         &'a self,
         event: &'a mut HookEvent,
     ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
-        self.rest.handle_session_end(event)
+        Box::pin(self.session_end(event))
     }
 
     fn handle_event<'a>(

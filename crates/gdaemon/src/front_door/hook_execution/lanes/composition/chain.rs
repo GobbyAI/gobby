@@ -179,6 +179,8 @@ pub(in crate::front_door::hook_execution) struct DoorPass<'a> {
     pub matches_no_row: bool,
     pub scope: EpochScope,
     pub deadline: Instant,
+    /// Serve's completion hand-off for an ended managed run.
+    pub completion: Option<&'a dyn gobby_agents::runs::completion::CompletionDelivery>,
 }
 
 /// What one dispatched pass answers.
@@ -514,6 +516,7 @@ impl Lanes {
             matches_no_row,
             scope,
             deadline,
+            completion,
         } = door;
         let bound = row.map(row_binding);
         // Built first: the delivery's blocking budget covers the repair below too.
@@ -576,6 +579,7 @@ impl Lanes {
             scope,
             shutting_down: self.handles.stop.in_progress(),
             deadline,
+            completion,
             rest: UnboundHandlers { session },
         };
         let handlers = CheckedHandlers {
