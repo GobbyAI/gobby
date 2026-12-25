@@ -122,6 +122,7 @@ fn refresh_with_partition_builder(
         partition.partition_signature
     );
     if target_signature.as_deref() == Some(stored_signature.as_str()) {
+        replace.guard(ctx.index_lease.as_ref())?;
         replace.commit_input_digest(&input_digest)?;
         return Ok(CommunityRefreshReport {
             communities: partition.communities.len(),
@@ -165,6 +166,7 @@ fn refresh_with_partition_builder(
         .count();
     let communities = rows.len();
     timings.phase("communities.persist");
+    replace.guard(ctx.index_lease.as_ref())?;
     replace.commit_with_input_digest(rows, watermark, &stored_signature, Some(&input_digest))?;
     Ok(CommunityRefreshReport {
         communities,

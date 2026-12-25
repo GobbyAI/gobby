@@ -1,5 +1,7 @@
 use anyhow::Context;
+use gobby_core::write_fence::{WriteFence, sync};
 use postgres::Client;
+use std::sync::Arc;
 
 use crate::schema;
 
@@ -16,6 +18,60 @@ pub use local_callee::*;
 pub use pin_gaps::*;
 pub use queries::*;
 pub use resolution::*;
+
+/// Daemon indexing carries the original deployment fence and the local
+/// admission check. CLI indexing has no daemon lease.
+#[derive(Clone)]
+pub struct IndexLease {
+    fence: WriteFence,
+    active: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for IndexLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IndexLease")
+    }
+}
+
+impl IndexLease {
+    pub fn new(fence: WriteFence, active: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            fence,
+            active: Arc::new(active),
+        }
+    }
+
+    pub fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!((self.active)(), "lost lease");
+        Ok(())
+    }
+
+    pub(crate) fn guard(&self, tx: &mut postgres::Transaction<'_>) -> anyhow::Result<()> {
+        self.check()?;
+        sync::guard(tx, &self.fence)?;
+        self.check()
+    }
+
+    /// Check before an external effect and release the lock before starting it.
+    pub fn admit(&self, conn: &mut Client) -> anyhow::Result<()> {
+        transaction(conn, Some(self))?.rollback()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn transaction<'a>(
+    conn: &'a mut Client,
+    lease: Option<&IndexLease>,
+) -> anyhow::Result<postgres::Transaction<'a>> {
+    let Some(lease) = lease else {
+        return Ok(conn.transaction()?);
+    };
+    lease.check()?;
+    let tx = sync::begin(conn, &lease.fence)?;
+    // The local binding may have changed while waiting for the shared lock.
+    lease.check()?;
+    Ok(tx)
+}
 
 /// Open a connection for command paths that may write to the hub.
 ///

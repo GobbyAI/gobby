@@ -64,6 +64,16 @@ pub struct FenceCapture {
 }
 
 impl FenceCapture {
+    /// Long-lived workers must stop admitting writes after local revocation,
+    /// even when the database epoch has not advanced yet.
+    pub fn is_current(&self) -> bool {
+        match (&self.binding, self.slot.current()) {
+            (Binding::Dormant, Binding::Dormant) => true,
+            (Binding::Armed(original), Binding::Armed(current)) => Arc::ptr_eq(original, &current),
+            _ => false,
+        }
+    }
+
     pub fn is_armed_for(&self, pool: &Pool) -> bool {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
     }

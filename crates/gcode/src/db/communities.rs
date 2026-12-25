@@ -213,7 +213,10 @@ pub fn begin_community_refresh<'a>(
 ) -> anyhow::Result<ReplaceTxn<'a>> {
     let machine_id = id_param(machine_id)?;
     let project_id = id_param(project_id)?;
-    let mut tx = conn.transaction()?;
+    let mut tx = conn
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::ReadCommitted)
+        .start()?;
     let state = tx
         .query_opt(
             "SELECT community_id_watermark, partition_signature, community_input_digest
@@ -239,6 +242,13 @@ pub fn begin_community_refresh<'a>(
 }
 
 impl ReplaceTxn<'_> {
+    pub(crate) fn guard(&mut self, lease: Option<&super::IndexLease>) -> anyhow::Result<()> {
+        if let Some(lease) = lease {
+            lease.guard(&mut self.tx)?;
+        }
+        Ok(())
+    }
+
     pub fn load_prior(&mut self) -> anyhow::Result<()> {
         self.prior = read_rows(&mut self.tx, &self.machine_id, &self.project_id, true)?;
         Ok(())

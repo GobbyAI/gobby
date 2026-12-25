@@ -549,6 +549,16 @@ echo '{}'
         );
         std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755))
             .expect("make the isolated child executable");
+        let watchdog = PathBuf::from(
+            std::env::var_os("GOBBY_CODE_INDEX_TEST_WATCHDOG")
+                .expect("set GOBBY_CODE_INDEX_TEST_WATCHDOG to the candidate gdaemon executable"),
+        );
+        assert!(
+            watchdog.is_absolute() && watchdog.is_file(),
+            "candidate watchdog is missing"
+        );
+        std::os::unix::fs::symlink(watchdog, bin.join("gdaemon"))
+            .expect("install the candidate watchdog under the isolated home");
         let old = build(&fence);
         write(&hub.root, "src/one.rs", "pub fn one() {}\n");
         write(&hub.root, "src/two.rs", "pub fn two() {}\n");

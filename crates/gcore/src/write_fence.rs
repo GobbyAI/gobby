@@ -164,10 +164,32 @@ pub mod sync {
         fence: &WriteFence,
         f: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T, postgres::Error>,
     ) -> Result<T, GuardedError> {
+        let mut transaction = begin(client, fence)?;
+        let value = f(&mut transaction)?;
+        transaction.commit()?;
+        Ok(value)
+    }
+
+    /// Start a guarded transaction for callers that already own their commit
+    /// and rollback paths. The shared lock lives exactly as long as the transaction.
+    pub fn begin<'a>(
+        client: &'a mut postgres::Client,
+        fence: &WriteFence,
+    ) -> Result<postgres::Transaction<'a>, GuardedError> {
         let mut transaction = client
             .build_transaction()
             .isolation_level(postgres::IsolationLevel::ReadCommitted)
             .start()?;
+        guard(&mut transaction, fence)?;
+        Ok(transaction)
+    }
+
+    /// For work that must take its own row locks before computing a replacement,
+    /// take the deployment lock only when the replacement is ready to write.
+    pub fn guard(
+        transaction: &mut postgres::Transaction<'_>,
+        fence: &WriteFence,
+    ) -> Result<(), GuardedError> {
         let prelude = prelude();
         transaction.query_one(prelude.lock.as_str(), &[&fence.key()])?;
         let found = transaction
@@ -175,9 +197,7 @@ pub mod sync {
             .map(|row| row.try_get::<_, i64>(0))
             .transpose()?;
         fence.check(found)?;
-        let value = f(&mut transaction)?;
-        transaction.commit()?;
-        Ok(value)
+        Ok(())
     }
 }
 

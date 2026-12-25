@@ -4527,6 +4527,18 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:CIX-2 -->
+- #27288, ruling r1 (2026-12-25). Native edit, sync, and maintenance
+  workers bind their PostgreSQL writes to the lease that admitted the pass.
+  On stop or loss of authority, the daemon stops and reaps its managed
+  `gcode` children. An already-sent child statement may still commit.
+  The maintenance login does not have access to `deployment_runtime`, so
+  adding a child-side database fence would require a schema change. The
+  accepted repair path is the next index or sync pass. The interrupted
+  CLI index and vector sync cases exercise replay from persisted state.
+  FalkorDB and Qdrant cannot validate the daemon lease. An operation those
+  stores already received can finish after lease loss. Daemon-side
+  projection admission and PostgreSQL marks check the lease separately,
+  with the projection call outside the fenced transaction.
 <!-- gport:end debt:CIX-2 -->
 
 ### COMMS-1: Communications core: channels, messages and sends

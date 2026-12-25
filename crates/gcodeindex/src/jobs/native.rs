@@ -22,16 +22,17 @@
 use std::future::Future;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use gobby_ai::llm::generation::{TextGenerationRequest, TextGenerationService};
+use gobby_code::node::hub::IndexLease;
 use gobby_code::node::hub::job_maintenance::{
-    ProjectionTargets, clear_project_projections, graph_namespaces,
+    ProjectionTargets, clear_project_projections, clear_project_projections_fenced,
+    graph_namespaces,
 };
 use gobby_code::node::hub::job_summaries::summarize_project;
 use gobby_code::node::hub::job_sync::SyncHub;
-use gobby_code::node::hub::job_trigger::index_files;
 use gobby_code::node::hub::label_project;
 use gobby_core::child::ProviderEnvironment;
 use gobby_core::config::{
@@ -42,7 +43,7 @@ use gobby_core::family::FamilyContext;
 use gobby_core::grant::deployment_token;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::periodic::{NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop};
-use gobby_core::postgres_pool::{Pool, PoolError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, PoolError, TransactionError};
 use gobby_core::tool_results::config::MapConfigSource;
 use gobby_runtime::config::{ActiveState, active_state};
 use gobby_runtime::maintenance_grant::MaintenanceGrantIssuer;
@@ -62,12 +63,13 @@ use super::maintenance_sweep::{
     GcodeCliSweepCommands, HubSweepStore, MaintenanceSweep, NamespaceLister, ProjectionStores,
     SweepCommands,
 };
+use super::run::run_blocking_with;
 use super::sync::{
     Projector, SharedBreaker, SyncSettings, SyncWorker, ThreadSleeper, vector_breaker,
 };
 use super::sync_hub::{GcodeCliProjector, HubSyncStore, expand_root, store_error};
-use super::trigger::{Batch, EditTrigger};
-use super::{JobCtx, JobOutcome, JobSlot, JobSpec, run_blocking};
+use super::trigger::{EditTrigger, RETRY_BASE};
+use super::{JobCtx, JobOutcome, JobSlot, JobSpec};
 use crate::family::{active_flag, falkor_config, qdrant_config};
 
 /// The family whose Native backend gates both steps (`CodeIndexFamily::name`).
@@ -114,6 +116,7 @@ pub fn projection_clear(database_url: String, targets: ProjectionTargets) -> Pro
 /// Builds the maintenance pass, its grant-issuing launch and its orphan sweep from the
 /// lease's context.
 pub fn maintenance_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    static SLOT: OnceLock<JobSlot> = OnceLock::new();
     let hub = Hub::new(context, "code-index maintenance")?;
     let machine = hub
         .machine_id
@@ -127,10 +130,11 @@ pub fn maintenance_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn Nativ
         machine,
         deployment_token(&home),
     );
+    hub.lease.check().map_err(io::Error::other)?;
     Ok(Arc::new(Maintenance(Arc::new(MaintenanceState {
         hub,
         issuer: Arc::new(issuer),
-        slot: JobSlot::default(),
+        slot: SLOT.get_or_init(JobSlot::default).clone(),
         gateway: gateway_breaker(),
     }))))
 }
@@ -152,38 +156,7 @@ struct EditState {
     trigger: Arc<EditTrigger>,
 }
 
-impl NativeStep for EditTick {
-    /// Starts each ready root's batch and returns without waiting for it: the trigger takes
-    /// every outcome itself, a panic included. Edits wait while the settings are unreadable.
-    fn run(&self, stop: NativeStop) -> NativeFuture {
-        let state = Arc::clone(&self.0);
-        Box::pin(async move {
-            if *stop.0.borrow() || !state.trigger.is_ready(Instant::now()) {
-                return skipped(None);
-            }
-            let settings = match state.settings().await {
-                Ok(settings) => settings,
-                Err(unread) => return failed(unread.text()),
-            };
-            let enabled = settings.enabled;
-            let (url, machine) = (state.hub.database_url.clone(), state.hub.machine_id.clone());
-            state.trigger.tick(
-                enabled,
-                Arc::new(move |batch: &Batch| {
-                    index_files(
-                        &url,
-                        &machine,
-                        &batch.root,
-                        &batch.files,
-                        &settings.indexing,
-                        settings.falkor.as_ref(),
-                    )
-                }),
-            );
-            skipped(None)
-        })
-    }
-}
+mod edit;
 
 struct EditSettings {
     enabled: bool,
@@ -214,6 +187,7 @@ impl EditState {
 
 /// Builds the projection sync worker from the lease's context.
 pub fn sync_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    static SLOT: OnceLock<JobSlot> = OnceLock::new();
     let hub = Hub::new(context, "code-index sync")?;
     let gateway = gateway_breaker();
     let worker = SyncWorker::new(
@@ -227,7 +201,7 @@ pub fn sync_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>
     Ok(Arc::new(ProjectionSync(Arc::new(SyncState {
         hub,
         worker,
-        slot: JobSlot::default(),
+        slot: SLOT.get_or_init(JobSlot::default).clone(),
         gateway,
     }))))
 }
@@ -235,6 +209,8 @@ pub fn sync_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>
 /// The daemon's hub as both steps reach it. It holds the hub's connection string, so it has
 /// no `Debug`.
 struct Hub {
+    lease: IndexLease,
+    capture: FenceCapture,
     family: FamilyContext,
     pool: Arc<Pool>,
     database_url: String,
@@ -273,9 +249,21 @@ impl Hub {
         let pool = family
             .serve_pool()
             .ok_or_else(|| requires("the shared serve pool"))?;
+        let fence = context
+            .fence
+            .ok_or_else(|| requires("a daemon lease fence"))?;
+        let capture = pool
+            .capture_fence_for(fence)
+            .ok_or_else(|| requires("the current daemon lease"))?;
+        let bound = capture.clone();
+        let lease = IndexLease::new(fence.clone(), move || {
+            bound.is_current() && !super::run::worker_stop().is_cancelled()
+        });
         let machine_id = read_machine_id_from_home(context.home)
             .map_err(|_| requires("the installed machine id"))?;
         Ok(Self {
+            lease,
+            capture,
             family,
             pool,
             database_url: context.database_url.to_owned(),
@@ -285,6 +273,73 @@ impl Hub {
 
     fn sync_hub(&self) -> SyncHub {
         SyncHub::new(self.database_url.clone(), self.machine_id.clone())
+            .with_lease(self.lease.clone())
+    }
+
+    /// A running child cannot use the daemon's lease. Check the original
+    /// binding and the database epoch before launch and while the pass runs.
+    async fn admitted(&self) -> bool {
+        if !self.capture.is_current() {
+            return false;
+        }
+        let check = self
+            .pool
+            .fenced_transaction(None, async |_| Ok::<_, TransactionError>(()));
+        self.capture.clone().scope(check).await.is_ok() && self.capture.is_current()
+    }
+
+    async fn run_pass(
+        &self,
+        spec: &JobSpec,
+        slot: &JobSlot,
+        mut stop: NativeStop,
+        work: impl FnOnce(&JobCtx) -> Result<NativeOutcome, super::JobError> + Send + 'static,
+    ) -> NativeOutcome {
+        if slot.is_busy() {
+            return finished(spec, JobOutcome::AlreadyRunning);
+        }
+        let admitted = tokio::select! {
+            biased;
+            () = stop.stopped() => return finished(spec, JobOutcome::Stopped),
+            admitted = self.admitted() => admitted,
+        };
+        if !admitted {
+            return failed("lost lease".into());
+        }
+        let (cancel, receiver) = tokio::sync::watch::channel(false);
+        let launch_hub = self.sync_hub();
+        let ctx =
+            JobCtx::new(NO_PASS_TIMEOUT).with_child_admission(move || launch_hub.admit().is_ok());
+        let pass = run_blocking_with(spec, slot, NO_PASS_TIMEOUT, ctx, NativeStop(receiver), work);
+        tokio::pin!(pass);
+        let lost = tokio::select! {
+            biased;
+            () = stop.stopped() => false,
+            result = &mut pass => {
+                return if self.admitted().await {
+                    finished(spec, result)
+                } else {
+                    failed("lost lease".into())
+                };
+            }
+            () = self.await_lease_loss() => true,
+        };
+        cancel.send_replace(true);
+        let result = pass.await;
+        if lost {
+            failed("lost lease".into())
+        } else {
+            finished(spec, result)
+        }
+    }
+
+    async fn await_lease_loss(&self) {
+        loop {
+            tokio::time::sleep(RETRY_BASE).await;
+            if !self.admitted().await {
+                return;
+            }
+        }
     }
 
     /// The configuration this attempt runs under.
@@ -426,14 +481,12 @@ impl NativeStep for Maintenance {
                 Ok((settings, None)) => return skipped(Some(settings.interval)),
                 Err(unread) => return failed(unread.text()),
             };
-            let ran = run_blocking(
-                &MAINTENANCE,
-                &state.slot,
-                NO_PASS_TIMEOUT,
-                stop,
-                move |ctx| Ok(job.step(ctx, &settings)),
-            );
-            finished(&MAINTENANCE, ran.await)
+            state
+                .hub
+                .run_pass(&MAINTENANCE, &state.slot, stop, move |ctx| {
+                    Ok(job.step(ctx, &settings))
+                })
+                .await
         })
     }
 }
@@ -497,14 +550,17 @@ impl MaintenanceState {
             lister,
         )
         .with_log(Arc::new(log));
-        let clear = projection_clear(
-            hub.database_url.clone(),
-            ProjectionTargets {
-                machine_id: hub.machine_id.clone(),
-                falkor,
-                qdrant,
-            },
-        );
+        let targets = ProjectionTargets {
+            machine_id: hub.machine_id.clone(),
+            falkor,
+            qdrant,
+        };
+        let url = hub.database_url.clone();
+        let lease = hub.lease.clone();
+        let clear = Arc::new(move |project_id: &str| {
+            clear_project_projections_fenced(&url, &targets, project_id, &lease)
+                .map_err(|error| format!("{error:#}"))
+        });
         let launch: Arc<dyn MaintenanceLaunch> = Arc::new(ManagedMaintenanceLaunch::new(
             Handle::current(),
             Arc::clone(&self.issuer),
@@ -553,10 +609,12 @@ impl NativeStep for ProjectionSync {
                 Err(unread) => return failed(unread.text()),
             };
             let work = Arc::clone(&state);
-            let ran = run_blocking(&SYNC, &state.slot, NO_PASS_TIMEOUT, stop, move |ctx| {
-                Ok(work.worker.step(ctx, &settings, true))
-            });
-            finished(&SYNC, ran.await)
+            state
+                .hub
+                .run_pass(&SYNC, &state.slot, stop, move |ctx| {
+                    Ok(work.worker.step(ctx, &settings, true))
+                })
+                .await
         })
     }
 }

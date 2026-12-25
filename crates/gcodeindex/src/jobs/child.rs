@@ -3,8 +3,13 @@
 //! [`super::sync_hub`], which re-exports the public items; see its module docs for the
 //! named differences from Python they carry.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+use gobby_core::child::{
+    Captured, Cleanup, RunOutcome, RunSpec, Watchdog, run_blocking_cancellable,
+};
+use gobby_core::installed_set::{native_bin_dir, native_bin_name};
 use serde_json::Value;
 
 use super::sync::{FailureKind, ProjectionFailure};
@@ -15,7 +20,22 @@ pub const STDOUT_CAP: usize = 1 << 20;
 pub const STDERR_CAP: usize = 64 << 10;
 
 /// `timeout` from now, halved until it fits the clock.
-pub(super) fn deadline(timeout: Duration) -> Instant {
+pub(super) fn run_child(binary: &Path, spec: RunSpec<'_>, timeout: Duration) -> RunOutcome {
+    if !super::run::admit_child() {
+        return RunOutcome::Cancelled {
+            capture: Captured::default(),
+            cleanup: Cleanup::Confirmed,
+        };
+    }
+    // Only the managed directory is trusted to supply the watchdog. Standalone
+    // callers may supply a different gcode executable for an isolated run.
+    let watchdog = native_bin_dir()
+        .filter(|dir| binary == dir.join(native_bin_name("gcode")))
+        .map(|dir| Watchdog::new(dir.join(native_bin_name("gdaemon"))));
+    run_blocking_cancellable(spec, deadline(timeout), super::run::worker_stop(), watchdog)
+}
+
+fn deadline(timeout: Duration) -> Instant {
     let now = Instant::now();
     let mut budget = timeout;
     loop {

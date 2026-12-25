@@ -7,6 +7,7 @@ use super::*;
 use crate::jobs::maintenance::MaintenanceStore;
 use crate::jobs::maintenance_sweep::SweepStore;
 use crate::jobs::sync::{IndexedFile, SyncStore};
+use gobby_code::node::hub::job_trigger::index_files;
 use gobby_code::test_env::{
     reset_graph_sync_for_project, reset_pin_graph_projection, reset_vectors_sync_for_project,
 };
