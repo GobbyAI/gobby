@@ -1,6 +1,9 @@
 //! Delivery facts supplied by the admitted door, independent of the translated event.
 
+use std::sync::Arc;
+
 use gobby_agents::turn::KeylessBeginReplay;
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::admission::VerifiedSocketPeer;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::{
@@ -47,6 +50,7 @@ pub(in crate::front_door::hook_execution) struct AdmittedHookDelivery {
     caller: DeliveryCaller,
     receipt_id: Option<String>,
     pub(super) mutation_scope: Option<(Uuid, HookMutationScope)>,
+    pub(super) edit_trigger: Option<Arc<EditTrigger>>,
 }
 
 impl AdmittedHookDelivery {
@@ -60,6 +64,7 @@ impl AdmittedHookDelivery {
             caller: DeliveryCaller::new(None, None),
             receipt_id: None,
             mutation_scope: None,
+            edit_trigger: None,
         }
     }
 
@@ -78,6 +83,7 @@ impl AdmittedHookDelivery {
             caller: adapter.caller.clone(),
             receipt_id: None,
             mutation_scope: None,
+            edit_trigger: None,
         };
         // Receipts address the live decision when present, while replay consumers always
         // receive the canonical spool key. No receipt ID was projected for a non-object body.
