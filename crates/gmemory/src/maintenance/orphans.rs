@@ -18,8 +18,10 @@ const BUDGET: Duration = Duration::from_secs(5);
 
 /// Check the write fence before a write that has no transaction of its own.
 pub(super) async fn ensure_authority(pool: &Pool) -> Result<(), TransactionError> {
-    pool.fenced_transaction_until(Instant::now() + BUDGET, None, async |_| Ok(()))
-        .await?;
+    pool.fenced_transaction_until(Instant::now() + BUDGET, None, async |_| {
+        Ok::<_, TransactionError>(())
+    })
+    .await?;
     ensure_not_revoked(pool)
 }
 
