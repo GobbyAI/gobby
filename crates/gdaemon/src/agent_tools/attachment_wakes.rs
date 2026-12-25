@@ -126,6 +126,7 @@ pub(crate) async fn dispatch_live_wakes<C: WorkerChannel + Send + 'static>(
         OpError::Unwritten | OpError::NotServing | OpError::UnknownCommand => {
             "wake_dispatch_unavailable"
         }
+        OpError::OpFailed(_) if notice => "wake_dispatch_failed",
         _ => UNKNOWN,
     })?;
     let job_id = match serde_json::from_value::<WakeSubmission>(result).map_err(|_| UNKNOWN)? {
@@ -154,7 +155,10 @@ pub(crate) async fn dispatch_live_wakes<C: WorkerChannel + Send + 'static>(
                 .invoke("poll_live_wakes", params, poll_deadline)
                 .await
         }
-        .map_err(|_| UNKNOWN)?;
+        .map_err(|error| match error {
+            OpError::OpFailed(_) if notice => "wake_dispatch_failed",
+            _ => UNKNOWN,
+        })?;
         match serde_json::from_value::<WakePoll>(reply).map_err(|_| UNKNOWN)? {
             WakePoll::Pending => {
                 tokio::time::sleep_until((now + POLL_INTERVAL).min(deadline)).await;
