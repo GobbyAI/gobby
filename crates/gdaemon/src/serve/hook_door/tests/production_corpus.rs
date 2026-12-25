@@ -1,0 +1,297 @@
+use std::collections::BTreeSet;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use gobby_core::admission::{
+    Admission, Caller, PeerClaimant, PendingSocketPeer, ProcessStart, SocketPeerProbe,
+    VerifiedSocketPeer,
+};
+use gobby_core::route_family::RouteFamily;
+use gobby_ingress::family::HooksFamily;
+use tower_service::Service;
+
+use super::*;
+
+const OWNER: Uuid = Uuid::from_u128(300);
+const PROJECT: Uuid = Uuid::from_u128(301);
+const NODE: Uuid = Uuid::from_u128(302);
+const DEPLOYMENT: &str = "synthetic-hook-corpus";
+const RETIRED: [&str; 2] = ["codex-pre-model-request", "codex-post-model-request"];
+
+struct LocalCliPeer;
+
+impl SocketPeerProbe for LocalCliPeer {
+    fn probe(&self) -> Option<VerifiedSocketPeer> {
+        let start = ProcessStart::from_unix_micros(1_700_000_000_000_000);
+        Some(VerifiedSocketPeer::new(
+            42001,
+            start,
+            Some(PeerClaimant::Cli {
+                parent_pid: 42000,
+                cli_pid: 42000,
+                start,
+            }),
+        ))
+    }
+}
+
+fn corpus() -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for bytes in [
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/contracts/pipeline/cases/edge.json"
+        )),
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/contracts/pipeline/cases/failures.json"
+        )),
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/contracts/pipeline/cases/handlers.json"
+        )),
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/contracts/pipeline/cases/session_start.json"
+        )),
+    ] {
+        let file: Value = serde_json::from_str(bytes)?;
+        rows.extend(
+            file["cases"]
+                .as_array()
+                .context("recorded cases")?
+                .iter()
+                .cloned(),
+        );
+    }
+    Ok(rows)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CaseKind {
+    Ordinary,
+    Failure,
+    Direct,
+    Retired,
+}
+
+fn case_kind(row: &Value) -> Result<CaseKind> {
+    let id = row["id"].as_str().context("recorded ID")?;
+    if RETIRED.contains(&id) {
+        return Ok(CaseKind::Retired);
+    }
+    match row["kind"].as_str() {
+        Some("event") if row.get("event").is_some() => Ok(CaseKind::Direct),
+        Some("event") => Ok(CaseKind::Ordinary),
+        Some("collaborator_failure") => Ok(CaseKind::Failure),
+        _ => anyhow::bail!("unknown corpus case kind for {id}"),
+    }
+}
+
+#[test]
+fn production_hook_corpus_accounts_for_every_recorded_case() -> Result<()> {
+    let rows = corpus()?;
+    let mut unique = BTreeSet::new();
+    let mut counts = BTreeMap::new();
+    let mut setups = 0;
+    for row in &rows {
+        let id = row["id"].as_str().context("recorded ID")?;
+        ensure!(unique.insert(id), "duplicate case {id}");
+        let kind = case_kind(row)?;
+        *counts.entry(kind).or_insert(0) += 1;
+        if kind != CaseKind::Retired {
+            setups += row["setup"].as_array().context("ordered setup")?.len();
+        }
+    }
+    assert_eq!(
+        counts,
+        BTreeMap::from([
+            (CaseKind::Ordinary, 43),
+            (CaseKind::Failure, 22),
+            (CaseKind::Direct, 1),
+            (CaseKind::Retired, 2),
+        ])
+    );
+    assert_eq!(setups, 123);
+    Ok(())
+}
+
+struct RouteReplay {
+    served: ServedDoor,
+    router: Router,
+    hub: Uuid,
+    checkout: PathBuf,
+    _root: tempfile::TempDir,
+}
+
+impl RouteReplay {
+    async fn new(pool: Arc<Pool>) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("gobby-home");
+        let checkout = root.path().join("user-home/project");
+        fs::create_dir_all(checkout.join(".gobby"))?;
+        fs::create_dir_all(home.join("hooks/inbox"))?;
+        fs::write(
+            checkout.join(".gobby/project.json"),
+            json!({
+                "id": PROJECT, "name": "synthetic-app",
+            })
+            .to_string(),
+        )?;
+        let mut inputs = test_inputs_on(&home, Arc::clone(&pool));
+        let hub = inputs.hub;
+        let user_home = root.path().join("user-home");
+        inputs.user_home = Some(user_home.clone());
+        inputs.observer.user_home = user_home.clone();
+        fs::write(home.join("machine_id"), hub.to_string())?;
+        let coordinator = Arc::clone(&inputs.coordinator);
+        let tools = Arc::new(inputs.tools.clone());
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        inputs.observer.config = config.clone();
+        seed(&pool, hub, &checkout).await?;
+        let (served, _, drain, mut parts) =
+            inbox_registration_fixture(inputs, RouteBackend::Native).await;
+        let transcripts = Arc::new(TranscriptHost::new(Arc::clone(&pool), home.clone()));
+        parts.extensions.insert_shared(Arc::clone(&transcripts));
+        parts.config = config.clone();
+        parts.config_publisher = config_publisher;
+        use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
+        parts.extensions.insert(LaneHandles {
+            transcripts,
+            home,
+            user_home,
+            hub,
+            config,
+            drain,
+            coordinator,
+            tools,
+            ..fixture_handles(pool, Arc::clone(&parts.publisher))
+        });
+        let family = FamilyContext::new(parts);
+        served
+            .door
+            .as_ref()
+            .context("production hook door")?
+            .bind(&family);
+        let hooks = HooksFamily::new(|state: &FamilyContext| state);
+        ensure!(
+            hooks.default_backend() == RouteBackend::Native,
+            "native HooksFamily default"
+        );
+        Ok(Self {
+            served,
+            hub,
+            checkout,
+            _root: root,
+            router: hooks.router().with_state(family),
+        })
+    }
+
+    async fn deliver(&mut self, row: &Value, machine: Uuid) -> Result<(StatusCode, Value)> {
+        let source = row["source"].as_str().context("route source")?;
+        let hook = row["hook_type"].as_str().context("route hook type")?;
+        let payload = expand_payload(
+            &row["payload"],
+            self.checkout.to_str().context("checkout path")?,
+            &machine.to_string(),
+        );
+        let mut request = Request::post("/api/hooks/execute")
+            .header("content-type", "application/json")
+            .header("x-gobby-user-id", OWNER.to_string())
+            .header("x-gobby-machine-id", machine.to_string())
+            .header("x-gobby-key-id", "synthetic-key")
+            .body(Body::from(
+                json!({
+                    "schema_version": 1, "response_capability": "hook-response.v1",
+                    "source": source, "hook_type": hook, "input_data": payload,
+                })
+                .to_string(),
+            ))?;
+        request
+            .extensions_mut()
+            .insert(Admission::Admitted(Caller::ApiKey {
+                user_id: OWNER.to_string(),
+                machine_id: machine.to_string(),
+                key_id: "synthetic-key".into(),
+            }));
+        if machine == self.hub {
+            request
+                .extensions_mut()
+                .insert(PendingSocketPeer::new(Arc::new(LocalCliPeer)));
+        }
+        let response = self.router.call(request).await?;
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, usize::MAX).await?;
+        Ok((
+            parts.status,
+            serde_json::from_slice(&bytes).context("hook route JSON")?,
+        ))
+    }
+}
+
+fn expand_payload(value: &Value, checkout: &str, machine: &str) -> Value {
+    match value {
+        Value::String(text) => json!(
+            text.replace("<project>", checkout)
+                .replace("<machine>", machine)
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| expand_payload(item, checkout, machine))
+                .collect(),
+        ),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), expand_payload(value, checkout, machine)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
+async fn seed(pool: &Pool, hub: Uuid, checkout: &Path) -> Result<()> {
+    let root = checkout.to_str().context("checkout path")?;
+    pool.transaction::<_, TransactionError, _>(None, async |tx| {
+        tx.execute("INSERT INTO users (id, email, name, password_hash) VALUES ($1, 'replay@example.invalid', 'Replay', 'unused')", &[&OWNER]).await?;
+        tx.execute("INSERT INTO machines (id, owner_user_id) VALUES ($1, $3), ($2, $3)", &[&hub, &NODE, &OWNER]).await?;
+        tx.execute("INSERT INTO projects (id, name) VALUES ($1, 'synthetic-app')", &[&PROJECT]).await?;
+        tx.execute("INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $3, $4), ($2, $3, $4)", &[&hub, &NODE, &PROJECT, &root]).await?;
+        tx.execute("INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'synthetic')", &[&DEPLOYMENT]).await?;
+        Ok(())
+    }).await?;
+    pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+    Ok(())
+}
+
+#[test]
+fn production_hook_corpus_binds_the_native_route() -> Result<()> {
+    let rows = corpus()?;
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == "claude-first-prompt-activates-deferred-session")
+        .context("recorded first prompt")?;
+    with_hook_database(async |pool| {
+        let mut replay = RouteReplay::new(Arc::clone(&pool)).await?;
+        let hub = replay.hub;
+        let (status, _) = replay.deliver(&row["setup"][0], hub).await?;
+        assert_eq!(status, StatusCode::OK, "recorded startup delivery");
+        let (status, _) = replay.deliver(row, hub).await?;
+        assert_eq!(status, StatusCode::OK, "recorded first prompt delivery");
+        let external = row["payload"]["session_id"]
+            .as_str()
+            .context("recorded session")?;
+        let session = pool.get().await?.query_opt(
+            "SELECT id FROM sessions WHERE machine_id = $1 AND project_id = $2 AND external_id = $3",
+            &[&hub, &PROJECT, &external],
+        ).await?;
+        assert!(
+            session.is_some(),
+            "the production route must materialize the recorded session"
+        );
+        shutdown(Some(replay.served)).await;
+        Ok(())
+    })
+}
