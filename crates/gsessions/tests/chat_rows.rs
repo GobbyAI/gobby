@@ -8,7 +8,7 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::session_variables::SessionVariableMutation;
 use gobby_sessions::chat_rows::{activate, approve, read};
 use gobby_sessions::events::StatusEffects;
-use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::mutate::{StatusSink, status_effect_sink};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -76,7 +76,14 @@ fn read_is_confined_to_web_chat_and_project() -> Result<()> {
 
 #[test]
 fn approval_refuses_wrong_owner_and_ended_rows() -> Result<()> {
-    for status in ["active", "expired", "deleted", "cancelled", "closed", "completed"] {
+    for status in [
+        "active",
+        "expired",
+        "deleted",
+        "cancelled",
+        "closed",
+        "completed",
+    ] {
         with_session(status, async |pool| {
             let other = Uuid::new_v4();
             let before = stored(&pool).await?;
@@ -107,14 +114,25 @@ fn activation_commits_before_notifications_and_approval() -> Result<()> {
     for status in ["expired", "cancelled", "closed", "completed"] {
         with_session(status, async |pool| {
             as_chat(&pool).await?;
-            let (sink, events) = capture();
+            let (publish, events) = capture();
+            let transitions = Arc::new(Mutex::new(Vec::new()));
+            let recorded = transitions.clone();
+            let sink = status_effect_sink(publish, move |op, params| {
+                recorded.lock().unwrap().push((op, params));
+            });
             pool.transaction(None, async |tx| {
                 assert!(activate(tx, SESSION, PROJECT, sink.clone()).await?);
                 assert!(events.lock().unwrap().is_empty());
+                assert!(transitions.lock().unwrap().is_empty());
                 Ok::<_, TransactionError>(())
             })
             .await?;
             assert_eq!(stored(&pool).await?.0, "active");
+            {
+                let transitions = transitions.lock().unwrap();
+                assert_eq!(transitions.len(), 1);
+                assert_eq!(transitions[0].1["status"], "active");
+            }
             {
                 let events = events.lock().unwrap();
                 assert_eq!(events.len(), 1);
@@ -131,6 +149,7 @@ fn activation_commits_before_notifications_and_approval() -> Result<()> {
             })
             .await?;
             assert_eq!(events.lock().unwrap().len(), 1);
+            assert_eq!(transitions.lock().unwrap().len(), 1);
             assert_eq!(stored(&pool).await?.1, Some(json!([KEY])));
             Ok(())
         })?;
@@ -190,38 +209,50 @@ fn activation_waits_for_variables_before_locking_row() -> Result<()> {
         let (sink, events) = capture();
         let task = pool
             .transaction(None, async |tx| {
-                tx.acquire_lock(&SessionVariableMutation { session_id: SESSION }).await?;
+                tx.acquire_lock(&SessionVariableMutation {
+                    session_id: SESSION,
+                })
+                .await?;
                 let mut task = tokio::spawn(async move {
-                    worker.transaction(None, async |tx| {
-                        activate(tx, SESSION, PROJECT, sink).await
-                    }).await
+                    worker
+                        .transaction(None, async |tx| activate(tx, SESSION, PROJECT, sink).await)
+                        .await
                 });
-                let waiting = async {
-                    let mut tick = tokio::time::interval(Duration::from_millis(20));
-                    loop {
-                        tick.tick().await;
-                        let row = observer.query_one(
+                let waiting =
+                    async {
+                        let mut tick = tokio::time::interval(Duration::from_millis(20));
+                        loop {
+                            tick.tick().await;
+                            let row = observer.query_one(
                             "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_stat_activity a \
                              ON a.pid = l.pid WHERE a.datname = current_database() \
                              AND l.locktype = 'advisory' AND NOT l.granted)",
                             &[],
                         ).await.unwrap();
-                        if row.get::<_, bool>(0) {
-                            break;
+                            if row.get::<_, bool>(0) {
+                                break;
+                            }
                         }
-                    }
-                };
+                    };
                 let waited = tokio::time::timeout(LIMIT, async {
                     tokio::select! {
                         _ = &mut task => false,
                         () = waiting => true,
                     }
-                }).await.expect("activation must reach the variables lock");
-                assert!(waited, "activation returned before the variables key was released");
-                observer.query_one(
-                    "SELECT id FROM sessions WHERE id = $1 FOR UPDATE NOWAIT",
-                    &[&SESSION],
-                ).await.expect("activation holds no row lock yet");
+                })
+                .await
+                .expect("activation must reach the variables lock");
+                assert!(
+                    waited,
+                    "activation returned before the variables key was released"
+                );
+                observer
+                    .query_one(
+                        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE NOWAIT",
+                        &[&SESSION],
+                    )
+                    .await
+                    .expect("activation holds no row lock yet");
                 assert!(events.lock().unwrap().is_empty());
                 Ok::<_, TransactionError>(task)
             })

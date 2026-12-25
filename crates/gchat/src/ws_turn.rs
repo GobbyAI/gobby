@@ -93,9 +93,13 @@ pub enum TurnEnd {
 /// This slice uses fixture hosts. Identity lookup is read-only. All other methods
 /// receive a resolved, caller-authorized identity.
 pub trait TurnHost: Send + Sync {
-    fn resolve(&self, conversation: &str, session_hint: Option<&str>) -> Option<TurnIdentity>;
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>>;
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String>;
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>>;
 
     fn stream<'a>(
         &'a self,
@@ -103,7 +107,11 @@ pub trait TurnHost: Send + Sync {
         output: &'a mut TurnOutput<'_>,
     ) -> BoxFut<'a, Result<TurnCompletion, String>>;
 
-    fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String>;
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>>;
 
     /// The model the live session runs, when the host knows it.
     fn live_model(&self, _target: &TurnIdentity) -> Option<String> {
@@ -271,7 +279,13 @@ impl ChatRuntime {
             .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
         let lock = self.configuration_lock(&ConfigTarget::Conversation(id.clone()));
         let _guard = lock.lock().await;
-        let target = self.live_target(&id).or_else(|| host.resolve(&id, None));
+        let target = match self.live_target(&id) {
+            Some(target) => Some(target),
+            None => match host.resolve(&id, None).await {
+                Ok(target) => target,
+                Err(_) => return error(sender, request_id, "Chat target is unavailable").await,
+            },
+        };
         let Some(target) = target.filter(|target| {
             permits(connection, frame, &id, target) && self.active_target_matches(target)
         }) else {
@@ -343,7 +357,7 @@ impl ChatRuntime {
             }
         };
         if superseded {
-            host.end(&request.target, TurnEnd::Superseded)?;
+            host.end(&request.target, TurnEnd::Superseded).await?;
         }
         // A session the runtime does not hold yet is launched (Python _session_launch.py:310).
         let launched = self
@@ -351,7 +365,7 @@ impl ChatRuntime {
             .conversations
             .get(&id)
             .is_none_or(|(live, _)| live.session_id != request.target.session_id);
-        let session = host.prepare(&request)?;
+        let session = host.prepare(&request).await?;
         let lifecycle = self.lifecycle_call(&request.target, &session.config);
         if launched && let Some(lifecycle) = &lifecycle {
             let pending_agent = request
@@ -416,8 +430,7 @@ impl ChatRuntime {
             ));
             // The stream is polled first, so a completed turn always reports.
             // A caller that stops waiting stops its turn: the stream is dropped
-            // and ended with no await between, so a successor's cancel either
-            // aborts the turn before this or finds it ended.
+            // before the host is asked to end the turn.
             let result = poll_fn(|cx| match run.as_mut().poll(cx) {
                 Poll::Ready(result) => Poll::Ready(Some(result)),
                 Poll::Pending if owner == TurnOwner::Caller && ended.poll_closed(cx).is_ready() => {
@@ -432,7 +445,7 @@ impl ChatRuntime {
                 }
                 None => {
                     drop(run);
-                    let _ = host.end(&stopped, TurnEnd::Stop);
+                    let _ = host.end(&stopped, TurnEnd::Stop).await;
                 }
             }
         });
@@ -487,7 +500,7 @@ impl ChatRuntime {
                 continue;
             };
             if self.interrupt(&target).await
-                && let Err(message) = host.end(&target, TurnEnd::Stop)
+                && let Err(message) = host.end(&target, TurnEnd::Stop).await
             {
                 return error(
                     connection.sender.as_ref(),
@@ -520,7 +533,20 @@ impl ChatRuntime {
         let lock = self.configuration_lock(&ConfigTarget::Conversation(id.to_owned()));
         let _guard = lock.lock().await;
         let session = field(frame, "session_id");
-        let target = self.live_target(id).or_else(|| host.resolve(id, session));
+        let target = match self.live_target(id) {
+            Some(target) => Some(target),
+            None => match host.resolve(id, session).await {
+                Ok(target) => target,
+                Err(_) => {
+                    return error(
+                        connection.sender.as_ref(),
+                        field(frame, "request_id").unwrap_or_default(),
+                        "Chat target is unavailable",
+                    )
+                    .await;
+                }
+            },
+        };
         let project = target.as_ref().map(|target| target.project_id.as_str());
         let authorized = self.pending_project_matches(id, project)
             && match &target {
@@ -543,7 +569,7 @@ impl ChatRuntime {
             self.notify_lifecycle(&target, LifecycleEvent::SessionEnd, json!({}))
                 .await;
             self.interrupt(&target).await;
-            if let Err(message) = host.end(&target, reason) {
+            if let Err(message) = host.end(&target, reason).await {
                 return error(sender, request_id, &message).await;
             }
         }

@@ -227,23 +227,31 @@ struct Host {
 }
 
 impl TurnHost for Host {
-    fn resolve(&self, conversation: &str, _session_hint: Option<&str>) -> Option<TurnIdentity> {
-        Some(TurnIdentity {
-            conversation_id: conversation.into(),
-            project_id: PROJECT.into(),
-            session_id: self.session.lock().expect("session").clone(),
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move {
+            Ok(Some(TurnIdentity {
+                conversation_id: conversation.into(),
+                project_id: PROJECT.into(),
+                session_id: self.session.lock().expect("session").clone(),
+            }))
         })
     }
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
-        Ok(TurnSession {
-            config: self.config.clone(),
-            message_id: format!("message-{}", request.request_id),
-            session_ref: "fixture-project#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            Ok(TurnSession {
+                config: self.config.clone(),
+                message_id: format!("message-{}", request.request_id),
+                session_ref: "fixture-project#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -271,8 +279,12 @@ impl TurnHost for Host {
         })
     }
 
-    fn end(&self, _target: &TurnIdentity, _reason: TurnEnd) -> Result<(), String> {
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move { Ok(()) })
     }
 
     fn tool_policy(&self, _target: &TurnIdentity) -> TurnPolicy {

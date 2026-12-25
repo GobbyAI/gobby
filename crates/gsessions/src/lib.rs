@@ -6,6 +6,7 @@ pub mod analyzer;
 pub mod analyzer_turns;
 pub mod approval_policy;
 pub mod approved_tools;
+pub mod chat_rows;
 mod browser;
 mod claim_hold;
 pub mod clear_lineage;

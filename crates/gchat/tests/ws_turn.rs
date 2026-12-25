@@ -218,42 +218,50 @@ fn fixture_provider(request: &TurnRequest) -> &str {
 }
 
 impl TurnHost for FakeHost {
-    fn resolve(&self, conversation: &str, session_hint: Option<&str>) -> Option<TurnIdentity> {
-        let session_id = match conversation {
-            "chat-ws-idle" => return None,
-            "chat-ws-deleted" if session_hint == Some(DELETED_SESSION) => DELETED_SESSION,
-            "chat-ws-deleted" => return None,
-            _ => SESSION,
-        };
-        Some(TurnIdentity {
-            conversation_id: conversation.into(),
-            project_id: PROJECT.into(),
-            session_id: session_id.into(),
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move {
+            let session_id = match conversation {
+                "chat-ws-idle" => return Ok(None),
+                "chat-ws-deleted" if session_hint == Some(DELETED_SESSION) => DELETED_SESSION,
+                "chat-ws-deleted" => return Ok(None),
+                _ => SESSION,
+            };
+            Ok(Some(TurnIdentity {
+                conversation_id: conversation.into(),
+                project_id: PROJECT.into(),
+                session_id: session_id.into(),
+            }))
         })
     }
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
-        self.events
-            .lock()
-            .expect("events")
-            .push(Event::Prepared(request.request_id.clone()));
-        let provider = fixture_provider(request);
-        Ok(TurnSession {
-            config: LiveConfig {
-                mode: ChatMode::Plan,
-                provider: Some(provider.into()),
-                agent_name: Some("default".into()),
-                ..LiveConfig::default()
-            },
-            message_id: request
-                .message_id
-                .clone()
-                .unwrap_or_else(|| MESSAGE_ID.into()),
-            session_ref: SESSION_REF.into(),
-            current_branch: Some("main".into()),
-            worktree_path: Some(".".into()),
-            plan_auto_switch: provider == "claude",
-            available_commands: (provider == "grok").then(Vec::new),
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            self.events
+                .lock()
+                .expect("events")
+                .push(Event::Prepared(request.request_id.clone()));
+            let provider = fixture_provider(request);
+            Ok(TurnSession {
+                config: LiveConfig {
+                    mode: ChatMode::Plan,
+                    provider: Some(provider.into()),
+                    agent_name: Some("default".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: request
+                    .message_id
+                    .clone()
+                    .unwrap_or_else(|| MESSAGE_ID.into()),
+                session_ref: SESSION_REF.into(),
+                current_branch: Some("main".into()),
+                worktree_path: Some(".".into()),
+                plan_auto_switch: provider == "claude",
+                available_commands: (provider == "grok").then(Vec::new),
+            })
         })
     }
 
@@ -295,12 +303,18 @@ impl TurnHost for FakeHost {
         })
     }
 
-    fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String> {
-        self.events
-            .lock()
-            .expect("events")
-            .push(Event::Ended(target.clone(), reason));
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.events
+                .lock()
+                .expect("events")
+                .push(Event::Ended(target.clone(), reason));
+            Ok(())
+        })
     }
 }
 

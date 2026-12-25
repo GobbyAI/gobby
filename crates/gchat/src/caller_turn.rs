@@ -59,7 +59,13 @@ impl ChatRuntime {
         let id = turn.conversation_id.clone();
         let lock = self.configuration_lock(&ConfigTarget::Conversation(id.clone()));
         let guard = lock.lock().await;
-        let target = self.live_target(&id).or_else(|| host.resolve(&id, None));
+        let target = match self.live_target(&id) {
+            Some(target) => Some(target),
+            None => match host.resolve(&id, None).await {
+                Ok(target) => target,
+                Err(_) => return refuse(UNAVAILABLE).await,
+            },
+        };
         let Some(target) = target.filter(|target| {
             target.conversation_id == id
                 && turn
@@ -137,10 +143,14 @@ impl ChatRuntime {
         let lock = self.configuration_lock(&ConfigTarget::Conversation(conversation_id.into()));
         let _guard = lock.lock().await;
         let live = self.live_target(conversation_id);
-        let session = live
-            .clone()
-            .or_else(|| host.resolve(conversation_id, None))
-            .map(|target| target.session_id);
+        let session = match live.clone() {
+            Some(target) => Some(target),
+            None => host
+                .resolve(conversation_id, None)
+                .await
+                .map_err(|_| UNAVAILABLE.to_owned())?,
+        }
+        .map(|target| target.session_id);
         if !caller_permits(caller, Some(project_id), session.as_deref())
             || live.as_ref().is_some_and(|target| {
                 !caller_permits(caller, Some(&target.project_id), Some(&target.session_id))
@@ -227,7 +237,7 @@ impl ChatRuntime {
         // reset_chat_session does (_streaming.py:442-448); SessionEnd belongs to clear, delete
         // and idle cleanup (session_lifecycle.py:134, :180, :241).
         self.interrupt(target).await;
-        host.end(target, TurnEnd::Reset)?;
+        host.end(target, TurnEnd::Reset).await?;
         self.state().conversations.remove(conversation_id);
         Ok(())
     }

@@ -62,6 +62,7 @@ pub struct DecisionRequest<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecisionOutcome {
+    NotPending,
     Quiet,
     PlanResolved { mode: ChatMode, notify_client: bool },
     AttachedDispatched { option_id: String },
