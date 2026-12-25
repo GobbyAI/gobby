@@ -15,6 +15,7 @@ pub(crate) enum BroadcastProbe {
         tool: String,
         kind: &'static str,
     },
+    AwaitingHandoff(Uuid),
     FaultHits,
 }
 
@@ -37,6 +38,18 @@ pub(crate) async fn tool_progress(
             "SELECT count(*) FROM loop_progress
              WHERE session_id = $1 AND progress_type = $2 AND tool_name = $3",
             &[&session, &kind, &tool],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+async fn awaiting_handoff(pool: &Pool, session: Uuid) -> anyhow::Result<i64> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM sessions WHERE id = $1 AND status = 'awaiting_handoff'",
+            &[&session],
         )
         .await?;
     Ok(row.try_get(0)?)
@@ -135,6 +148,9 @@ impl HookBroadcast for RecordingBroadcast {
                         tool,
                         kind,
                     } => tool_progress(&pending.pool, session, &tool, kind).await,
+                    BroadcastProbe::AwaitingHandoff(session) => {
+                        awaiting_handoff(&pending.pool, session).await
+                    }
                     BroadcastProbe::FaultHits => fault_hits(&pending.pool).await,
                 };
                 let _ = pending.result.send(count);

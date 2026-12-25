@@ -463,13 +463,11 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
         Some("failing-agent-run-manager") => Some(("tool_call", "tool call")),
         _ => None,
     };
-    let probe = if let Some((kind, label)) = progress {
+    let compact = row["id"] == "failing-memory-manager";
+    let probe = if progress.is_some() || compact {
         let external = row["payload"]["session_id"]
             .as_str()
             .context("external session")?;
-        let tool = row["payload"]["tool_name"]
-            .as_str()
-            .context("recorded tool")?;
         let session: Uuid = pool
             .get()
             .await?
@@ -479,15 +477,26 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
             )
             .await?
             .try_get(0)?;
-        ensure!(
-            tool_progress(&pool, session, tool, kind).await? == 0,
-            "setup already recorded a {label}"
-        );
-        Some(BroadcastProbe::ToolProgress {
-            session,
-            tool: tool.to_owned(),
-            kind,
-        })
+        if let Some((kind, label)) = progress {
+            let tool = row["payload"]["tool_name"]
+                .as_str()
+                .context("recorded tool")?;
+            ensure!(
+                tool_progress(&pool, session, tool, kind).await? == 0,
+                "setup already recorded a {label}"
+            );
+            Some(BroadcastProbe::ToolProgress {
+                session,
+                tool: tool.to_owned(),
+                kind,
+            })
+        } else {
+            ensure!(
+                matches!(before.as_slice(), [(status, _)] if status == "active"),
+                "expected one active session before compaction"
+            );
+            Some(BroadcastProbe::AwaitingHandoff(session))
+        }
     } else if fault == Fault::SessionTasks {
         ensure!(before.is_empty(), "setup materialized the prompt session");
         Some(BroadcastProbe::FaultHits)
@@ -512,7 +521,10 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
         let count = observation
             .try_recv()
             .context("missing pre-broadcast capture")??;
-        if let Some((_, label)) = progress {
+        let committed = progress
+            .map(|(_, label)| label)
+            .or(compact.then_some("awaiting_handoff"));
+        if let Some(label) = committed {
             ensure!(
                 count == 1,
                 "expected one committed {label} before broadcast, got {count}"
