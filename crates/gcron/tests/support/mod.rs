@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 pub struct TestDb {
     pub client: Client,
+    io: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
     run: RunDatabase,
     pub project: Uuid,
     pub other_project: Uuid,
@@ -42,7 +43,8 @@ impl TestDb {
             Ok(run)
         })
         .await??;
-        let client = connect(run.url()).await?;
+        let (client, io) = tokio_postgres::connect(run.url(), NoTls).await?;
+        let io = tokio::spawn(io);
         let project = Uuid::new_v4();
         let other_project = Uuid::new_v4();
         client
@@ -53,6 +55,7 @@ impl TestDb {
             .await?;
         Ok(Some(Self {
             client,
+            io,
             run,
             project,
             other_project,
@@ -61,6 +64,14 @@ impl TestDb {
 
     pub fn url(&self) -> &str {
         self.run.url()
+    }
+
+    /// Finish the connection before the run database is dropped with FORCE.
+    pub async fn close(self) -> Result<()> {
+        drop(self.client);
+        self.io.await??;
+        self.run.teardown()?;
+        Ok(())
     }
 
     pub async fn connect(&self) -> Result<Client> {
