@@ -302,7 +302,9 @@ mod native_release {
         async fn change(&self, sql: &str) -> Result<()> {
             self.pool
                 .transaction(None, async |tx| {
-                    tx.batch_execute(sql).await?;
+                    for statement in sql.split(';') {
+                        tx.execute(statement, &[]).await?;
+                    }
                     anyhow::Ok(())
                 })
                 .await?;
@@ -342,6 +344,26 @@ mod native_release {
     }
 
     #[test]
+    fn verified_agent_can_release_a_target_by_alias() -> Result<()> {
+        with_bound_terminal(|pool, caller| async move {
+            let fixture = NativeFixture::new(pool, caller)?;
+            let mut agent = fixture.caller.clone();
+            agent.caller = Some(ToolCaller::Agent {
+                session_id: CALLER.into(),
+                project_id: agent.project_id.clone().context("fixture project")?,
+                user_id: None,
+                agent_run_id: None,
+            });
+            let response = fixture.release(agent, "terminal-recipient").await?;
+            assert_eq!(response["terminal_id"], TERMINAL);
+            let ledger = fixture.ledger.lock().await;
+            assert_eq!(ledger.read(TERMINAL), ComposerRead::Empty);
+            assert!(matches!(ledger.read(OTHER_PANE), ComposerRead::Held { .. }));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn native_release_rejects_unverified_and_mismatched_callers() -> Result<()> {
         with_bound_terminal(|pool, api| async move {
             let fixture = NativeFixture::new(pool, api.clone())?;
@@ -360,6 +382,8 @@ mod native_release {
                 user_id: None,
                 agent_run_id: None,
             });
+            let mut project_mismatch = fixture.caller.clone();
+            project_mismatch.project_id = Some(OTHER_PROJECT.into());
             let mut unbound = fixture.caller.clone();
             unbound.session_id = None;
             for (case, caller) in [
@@ -368,6 +392,7 @@ mod native_release {
                 ("missing caller", missing),
                 ("mismatched dispatch", mismatch),
                 ("foreign claim", foreign),
+                ("mismatched dispatch project", project_mismatch),
                 ("unbound dispatch", unbound),
             ] {
                 fixture.refused(case, caller).await?;
