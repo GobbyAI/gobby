@@ -286,7 +286,8 @@ async fn due_and_direct_case(hub: &Hub, native_handler: &'static str) -> Result<
             let _ = finish.send(run);
             async {}
         },
-    );
+    )
+    .with_domain_worker(tokio::sync::watch::channel(None).1);
     let home = hub.home.path();
     let checkout = home.join("cron-project");
     std::fs::create_dir(&checkout)?;

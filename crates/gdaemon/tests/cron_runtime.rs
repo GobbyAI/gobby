@@ -34,6 +34,7 @@ fn roles_and_lease_gate_cron_ownership() {
     assert!(prepare(RunnerMode::Rust, false, true, RouteBackend::Native).is_none());
     assert!(prepare(RunnerMode::Rust, true, false, RouteBackend::Native).is_none());
     assert!(prepare(RunnerMode::Rust, true, true, RouteBackend::Proxy).is_none());
+    assert!(prepare(RunnerMode::Rust, true, true, RouteBackend::Compare).is_none());
     assert!(prepare(RunnerMode::Rust, true, true, RouteBackend::Native).is_some());
 }
 

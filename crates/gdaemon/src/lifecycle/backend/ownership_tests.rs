@@ -596,6 +596,45 @@ fn forced_active() -> Vec<OwnerRow> {
         .collect()
 }
 
+#[test]
+fn production_cron_selects_the_whole_scheduler_cohort_only_on_native() -> anyhow::Result<()> {
+    let cron: &'static dyn RouteFamily<()> = &gobby_cron::family::CRON;
+    let context = FamilyContext::unconfigured();
+    let table = forced_active();
+    let keys = [
+        OwnerKey::Recovery(RecoverySlot::CronScheduler),
+        OwnerKey::PeriodicStep("check-due-jobs"),
+        OwnerKey::PeriodicStep("run-history-cleanup"),
+    ];
+    for (backend, native) in [
+        (cron.default_backend(), false),
+        (RouteBackend::Proxy, false),
+        (RouteBackend::Compare, false),
+        (RouteBackend::Native, true),
+    ] {
+        let owners = OwnerSnapshot::resolve(
+            &table,
+            &[ActivationEntry { family: cron, backend }],
+            &context,
+        )?;
+        for key in keys {
+            assert_eq!(owners.native_owns(key), native, "{backend:?}: {key:?}");
+        }
+    }
+    let owners = OwnerSnapshot::resolve(
+        OWNER_TABLE,
+        &[ActivationEntry {
+            family: cron,
+            backend: RouteBackend::Native,
+        }],
+        &context,
+    )?;
+    for key in keys {
+        assert!(!owners.native_owns(key), "unconfigured context: {key:?}");
+    }
+    Ok(())
+}
+
 /// Row 11: one production row claims the whole cohort for the chat family, and the table
 /// validates.
 #[test]
