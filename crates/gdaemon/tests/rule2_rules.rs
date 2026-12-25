@@ -1585,3 +1585,42 @@ async fn rules_browser_write_and_mcp_rows_refuse_at_door() -> Result<()> {
     assert_eq!(stored(&fixture).await?, before);
     Ok(())
 }
+
+/// A rule whose effect sets an edit ledger is refused when it is written, and stores nothing.
+#[tokio::test]
+async fn mcp_rule_update_refuses_an_edit_ledger_writer() -> Result<()> {
+    let fixture = fixture_with_mcp_rule(&definition("synthetic-group")).await?;
+    let before = stored(&fixture).await?;
+    let mut mismatches = Vec::new();
+    for name in [
+        "task_edited_checkout_hashes",
+        "task_edited_checkout_times",
+        "task_live_edit_starts",
+        "task_edited_file_times",
+        "task_edited_file_checkouts_history",
+        "task_edited_file_checkouts_history_started_at",
+        "session_edited_files",
+        "task_edited_files",
+    ] {
+        let mut body = reserved_definition();
+        body["effects"][0]["variable"] = json!(name);
+        let reply = fixture
+            .registry
+            .call(
+                SERVER,
+                "update_rule",
+                session_caller(),
+                json!({"name": PROBE, "definition": body}),
+            )
+            .await?;
+        let expected = json!({"success": false, "error": format!(
+            "Rule effects cannot write reserved workflow variable '{name}'"
+        )});
+        if reply != expected {
+            mismatches.push(format!("{name}: {reply}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    assert_eq!(stored(&fixture).await?, before);
+    Ok(())
+}

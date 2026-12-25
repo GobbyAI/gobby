@@ -3,6 +3,7 @@
 pub mod capabilities;
 pub(crate) mod endpoint_composition;
 pub mod endpoint_health;
+pub mod endpoint_rows;
 pub mod health;
 pub mod list;
 pub mod model_metadata;
@@ -25,7 +26,7 @@ use gobby_core::route_family::RouteFamily;
 
 use crate::AiState;
 use health::WebChatHealth;
-use usage::UsageService;
+use usage::{AgyUsage, UsageService};
 
 const LIST: &str = "/api/providers";
 const MODELS: &str = "/api/providers/models";
@@ -50,13 +51,16 @@ impl ProvidersFamily {
         Self { services: None }
     }
 
-    /// A family that reads `health` for web chat availability and `ai` for the registry.
+    /// A family that reads `health` for web chat availability, and `ai` for the registry and
+    /// the usage reporters.
     pub fn with_services(health: Arc<dyn WebChatHealth>, ai: Arc<AiState>) -> Self {
         let usage = ai.local_store().map(|store| {
-            Arc::new(UsageService::new(
-                Arc::clone(&store.pool),
-                &store.machine_id,
-            ))
+            let agy = Arc::new(AgyUsage::new(Arc::clone(&ai)));
+            Arc::new(
+                UsageService::new(Arc::clone(&store.pool), &store.machine_id)
+                    .with_reporter("agy", Arc::<AgyUsage>::clone(&agy))
+                    .with_support("agy", agy),
+            )
         });
         Self {
             services: Some(ProvidersServices { health, ai, usage }),

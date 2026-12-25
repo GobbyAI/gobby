@@ -26,6 +26,7 @@ gobby-sessions = { path = "../gsessions" }
 gobby-tasks = { path = "../gtasks" }
 hdbscan = { version = "=0.12.0", default-features = false, features = ["serial"] }
 icu_casemap = "2.1"
+jsonschema = { version = "0.17", default-features = false }
 log = "0.4"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
@@ -41,7 +42,7 @@ uuid = { version = "1", features = ["v5"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 gobby-runtime = { path = "../gruntime" }
 gobby-test-support = { path = "../gtest-support" }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [[test]]
@@ -95,3 +96,19 @@ path = "tests/mem2_dispatch.rs"
 [[test]]
 name = "dream_routes"
 path = "tests/dream_routes.rs"
+
+[[test]]
+name = "dream_binding"
+path = "tests/dream_binding.rs"
+
+[[test]]
+name = "dream_runs"
+path = "tests/dream_runs.rs"
+
+[[test]]
+name = "dream_recovery"
+path = "tests/dream_recovery.rs"
+
+[[test]]
+name = "reconcile_fence"
+path = "tests/reconcile_fence.rs"

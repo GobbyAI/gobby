@@ -238,20 +238,20 @@ pub(crate) enum ShutdownStep {
     Kill,
 }
 
-/// EOF, wait, terminate, wait, kill, reap (`acp_client.py:945-975`). `advance`
-/// performs one step and returns true once the process has exited.
-pub(crate) async fn stop_ladder(mut advance: impl AsyncFnMut(ShutdownStep) -> bool) {
-    use ShutdownStep::{CloseStdin, Kill, Terminate, Wait};
-    for step in [
-        CloseStdin,
-        Wait(Some(STOP_GRACE)),
-        Terminate,
-        Wait(Some(STOP_GRACE)),
-        Kill,
-        Wait(None),
-    ] {
-        if advance(step).await {
-            return;
-        }
-    }
+/// EOF, wait, terminate, wait, kill, reap (`acp_client.py:945-975`).
+pub(crate) const SHUTDOWN_STEPS: [ShutdownStep; 6] = [
+    ShutdownStep::CloseStdin,
+    ShutdownStep::Wait(Some(STOP_GRACE)),
+    ShutdownStep::Terminate,
+    ShutdownStep::Wait(Some(STOP_GRACE)),
+    ShutdownStep::Kill,
+    ShutdownStep::Wait(None),
+];
+
+/// The ladder's next step, or `None` once the process has exited or the steps are spent.
+pub(crate) fn next_shutdown_step(
+    steps: &mut impl Iterator<Item = ShutdownStep>,
+    exited: bool,
+) -> Option<ShutdownStep> {
+    if exited { None } else { steps.next() }
 }

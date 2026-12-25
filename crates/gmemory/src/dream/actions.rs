@@ -57,7 +57,8 @@ pub(super) async fn update_memory(
             let tags = tags.as_ref().map(|tags| json!(tags).to_string());
             tx.execute(
                 "UPDATE memories SET content = $2, tags = COALESCE($3::text::jsonb, tags),
-                     updated_at = now(), last_dreamed_at = $4, vector_needs_reindex = TRUE
+                     updated_at = now(), last_dreamed_at = $4, vector_needs_reindex = TRUE,
+                     graph_processed = FALSE, graph_attempts = 0, graph_status = 'pending'
                  WHERE id = $1",
                 &[&id, &content, &tags, &stamp],
             )

@@ -1013,6 +1013,97 @@ async fn revert_matches_python() {
     );
 }
 
+/// Leaves every action memory as a finished projection pass does.
+const PROJECTED: &str = r#"UPDATE memories SET graph_processed = TRUE, graph_attempts = 2,
+           graph_status = 'completed', vector_needs_reindex = FALSE
+     WHERE id::text LIKE '79a27cc0-c08e-4bb0-b928-eb843426440%'"#;
+
+fn graph_queue(memory: &Value) -> Value {
+    json!([
+        memory["graph_processed"],
+        memory["graph_attempts"],
+        memory["graph_status"],
+    ])
+}
+
+#[tokio::test]
+async fn revert_queues_the_graph_for_memories_a_reconcile_dropped() {
+    let (db, store) = action_database().await;
+    let actions = [
+        planned(1, DreamAction::Keep),
+        planned(2, DreamAction::Review),
+        planned(3, DreamAction::Delete),
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "new dream content".into(),
+                tags: Some(vec!["fresh".into()]),
+            },
+        ),
+        planned(5, DreamAction::Promote),
+    ];
+    store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+    let db = change_fixture(db, PROJECTED).await;
+    let db = change_fixture(
+        db,
+        "UPDATE memory_dream_runs SET status = 'completed'
+          WHERE id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404'",
+    )
+    .await;
+
+    let result = store.revert_run(PORTED_RUN, applied_at()).await.unwrap();
+
+    assert_eq!(result["restored"], 5, "every action is reverted");
+    let evidence = action_evidence(db).await;
+    let memories = evidence["memory"].as_array().unwrap();
+    for memory in memories {
+        assert!(memory["deleted_at"].is_null(), "visible again: {memory}");
+        assert_eq!(memory["vector_needs_reindex"], true, "{memory}");
+    }
+    let pending = json!([false, 0, "pending"]);
+    let completed = json!([true, 2, "completed"]);
+    assert_eq!(
+        memories.iter().map(graph_queue).collect::<Value>(),
+        json!([completed, pending, pending, pending, completed]),
+        "graph queue after keep, review, delete, refresh, promote"
+    );
+}
+
+#[tokio::test]
+async fn refresh_queues_the_graph_for_the_new_content() {
+    let (db, store) = action_database().await;
+    let db = change_fixture(db, PROJECTED).await;
+    let actions = [
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "new dream content".into(),
+                tags: Some(vec!["fresh".into()]),
+            },
+        ),
+        planned(5, DreamAction::Promote),
+    ];
+
+    store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+
+    let evidence = action_evidence(db).await;
+    let refreshed = &evidence["memory"][3];
+    assert_eq!(refreshed["content"], "new dream content");
+    assert_eq!(refreshed["vector_needs_reindex"], true);
+    assert_eq!(graph_queue(refreshed), json!([false, 0, "pending"]));
+    assert_eq!(
+        graph_queue(&evidence["memory"][4]),
+        json!([true, 2, "completed"]),
+        "a promotion changes no content"
+    );
+}
+
 #[tokio::test]
 async fn stale_plan_and_revert_fences() {
     let (db, store) = action_database().await;
@@ -1238,6 +1329,32 @@ async fn completed_and_reverted_runs_cannot_accept_pending_actions() {
         evidence["ledger"],
         json!([[planned(1, DreamAction::Keep).memory_id, false]])
     );
+}
+
+#[tokio::test]
+async fn purge_refuses_nonpositive_windows_without_deleting_or_journaling() {
+    let (db, store) = action_database().await;
+    let db = change_fixture(
+        db,
+        "UPDATE memories SET deleted_at = '2024-12-31 00:00:00+00', dream_action = 'review'
+            WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264401';
+         UPDATE memories SET deleted_at = '2024-12-31 00:00:00+00', dream_action = 'delete'
+            WHERE id = '79a27cc0-c08e-4bb0-b928-eb8434264402';",
+    )
+    .await;
+    for action in [DreamHiddenAction::Delete, DreamHiddenAction::Review] {
+        for days in [0, -1] {
+            assert!(
+                store
+                    .purge_dream_hidden(action, days, applied_at())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    let evidence = action_evidence(db).await;
+    assert_eq!(evidence["memory"].as_array().unwrap().len(), 5);
+    assert_eq!(evidence["ledger"], json!([]));
 }
 
 #[tokio::test]

@@ -13,6 +13,8 @@
 mod code_index_registration;
 #[path = "periodic_tests/cron_ownership.rs"]
 mod cron_ownership;
+#[path = "periodic_tests/dream_retention.rs"]
+mod dream_retention;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
 #[path = "periodic_tests/unhealthy_runs.rs"]
@@ -2367,6 +2369,36 @@ fn missing_cohort_member_keeps_all_python() {
             );
         }
     }
+}
+
+#[test]
+fn partial_model_metadata_cohort_leaves_all_slots_with_the_worker() {
+    let group = "model-metadata-refresh";
+    let row = crate::periodic::steps::groups()
+        .into_iter()
+        .find(|row| row.group == group)
+        .unwrap();
+    let registry = Registry::new(vec![row.clone()]);
+    let entries: Vec<_> = crate::periodic::natives::NATIVE_STEPS
+        .iter()
+        .copied()
+        .filter(|entry| entry.group == group && entry.step != "fetch-models")
+        .collect();
+    assert_eq!(entries.len(), 2, "stage the two non-writing slots only");
+    super::bind_natives(
+        &registry,
+        &entries,
+        &unused(),
+        &BTreeSet::from(["ai"]),
+        true,
+    );
+
+    assert!(registry.bound_natives().is_empty());
+    assert_eq!(registry.groups(), [row]);
+    assert_eq!(
+        registry.statuses().refused_bindings,
+        [format!("{group}:cohort_incomplete")],
+    );
 }
 
 #[test]

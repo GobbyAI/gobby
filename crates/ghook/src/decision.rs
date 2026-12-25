@@ -110,6 +110,20 @@ impl DecisionHook {
             return self.deny(source, "hook timed out");
         }
         let warning = "Gobby timed out before checking this call. Continuing with the host's normal permissions.";
+        Self::warn_and_continue(source, warning)
+    }
+
+    pub(crate) fn on_connect_failure(self, source: &str, fail_closed: bool) -> HookAction {
+        if fail_closed {
+            return self.deny(source, "daemon unreachable");
+        }
+        Self::warn_and_continue(
+            source,
+            "Gobby could not reach the daemon to check this call. Continuing with the host's normal permissions.",
+        )
+    }
+
+    fn warn_and_continue(source: &str, warning: &str) -> HookAction {
         let response = match source {
             "agy" => json!({"reason": warning}),
             "grok" => json!({"hookSpecificOutput": {

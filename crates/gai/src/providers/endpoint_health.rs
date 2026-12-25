@@ -172,6 +172,11 @@ impl EndpointHealth {
         self.rows.borrow().clone()
     }
 
+    /// The cached rows, as a receiver that outlives this handle.
+    pub(crate) fn rows(&self) -> watch::Receiver<Vec<HealthRow>> {
+        self.rows.clone()
+    }
+
     /// Stop the loop and, on normal shutdown, return once it and every in-flight probe future
     /// are gone. A probe factory that panics synchronously after earlier spawns unwinds the
     /// loop without an awaited join of those probes.

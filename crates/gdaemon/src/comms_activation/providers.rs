@@ -1,4 +1,4 @@
-//! Slack, Teams, SMS and Discord adapters composed for the native communications owner.
+//! Slack, Teams, SMS, Discord and email adapters composed for the native communications owner.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -12,6 +12,7 @@ use gobby_comms::adapter::{
     InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, SecretLookup,
 };
 use gobby_comms::discord::DiscordAdapter;
+use gobby_comms::email::EmailAdapter;
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::platform_http::PlatformHttp;
 use gobby_comms::polling::{InboundSink, SinkError};
@@ -21,6 +22,7 @@ use gobby_comms::sms::SmsAdapter;
 use gobby_comms::teams::TeamsAdapter;
 use gobby_comms::teams_webhook::{TEAMS_KEYS_COOLDOWN, TEAMS_KEYS_URL, TeamsKeySource};
 use gobby_comms::webhook_ingress::VerifiedTeamsDelivery;
+use gobby_core::family::ConfigEpoch;
 use gobby_core::route_family::BoxFut;
 use reqwest::{Method, Url};
 use serde_json::Value;
@@ -68,11 +70,10 @@ pub struct LoopbackEndpoints {
 type Reservations = Mutex<HashMap<String, Vec<(Uuid, u64)>>>;
 type KeysWindow = Option<(Instant, watch::Receiver<Option<Option<Value>>>)>;
 
-/// The provider adapter factory: one generation `Instance` per activation. The default
-/// builds each provider at its fixed production origin.
-#[derive(Default)]
+/// The provider adapter factory: one generation `Instance` per activation.
 pub struct ProviderAdapters {
     loopback: Option<LoopbackEndpoints>,
+    config: watch::Receiver<ConfigEpoch>,
     serial: AtomicU64,
     /// Each live `Instance` by address; a `Weak` keeps the address from reuse while recorded.
     instances: Mutex<HashMap<usize, Weak<Instance>>>,
@@ -84,12 +85,26 @@ pub struct ProviderAdapters {
 }
 
 impl ProviderAdapters {
-    /// Adapters whose every origin is a loopback fake.
+    /// Adapters at their production origins, reading live settings from `config`.
+    pub fn new(config: watch::Receiver<ConfigEpoch>) -> Self {
+        Self {
+            loopback: None,
+            config,
+            serial: AtomicU64::default(),
+            instances: Mutex::default(),
+            serials: Mutex::default(),
+            reservations: Arc::default(),
+            sink: Arc::default(),
+        }
+    }
+
+    /// Adapters whose every fixed origin is a loopback fake, over default settings. Email
+    /// has no fixed origin: its hosts are the channel's own.
     pub fn for_loopback(endpoints: LoopbackEndpoints) -> Result<Self, AdapterError> {
-        let loopback = Some(endpoints);
+        let (_, config) = watch::channel(ConfigEpoch::unpublished());
         let adapters = Self {
-            loopback,
-            ..Self::default()
+            loopback: Some(endpoints),
+            ..Self::new(config)
         };
         for kind in ["slack", "teams", "sms", "discord"] {
             adapters.provider(kind)?;
@@ -106,6 +121,10 @@ impl ProviderAdapters {
     }
 
     fn provider(&self, kind: &str) -> Result<Option<Provider>, AdapterError> {
+        if kind == "email" {
+            let email = EmailAdapter::new(self.config.clone());
+            return Ok(Some(Provider::Email(email)));
+        }
         let Some(local) = &self.loopback else {
             return Ok(match kind {
                 "slack" => Some(Provider::Slack(SlackAdapter::new())),
@@ -268,6 +287,12 @@ fn credential_keys(channel_type: &str) -> &'static [&'static str] {
         "sms" => &["auth_token"],
         "discord" => &["bot_token"],
         "telegram" => &["bot_token", "proxy_url"],
+        "email" => &[
+            "password",
+            "oauth2_client_id",
+            "oauth2_client_secret",
+            "oauth2_refresh_token",
+        ],
         _ => &[],
     }
 }
@@ -275,11 +300,15 @@ fn credential_keys(channel_type: &str) -> &'static [&'static str] {
 /// Each `(setting, store name)` the channel references, `webhook_secret` included.
 fn references(channel: &ChannelConfig) -> Vec<(&'static str, &str)> {
     let mut names = Vec::new();
+    let setting = |key: &str| channel.config_json.get(key).and_then(Value::as_str);
     for key in credential_keys(&channel.channel_type) {
-        match channel.config_json.get(*key).and_then(Value::as_str) {
-            Some(value) => names.extend(value.strip_prefix(SECRET).map(|name| (*key, name))),
-            None if channel.channel_type == "discord" => names.push((*key, "DISCORD_BOT_TOKEN")),
-            None => {}
+        match (setting(key), channel.channel_type.as_str(), *key) {
+            (Some(value), ..) => names.extend(value.strip_prefix(SECRET).map(|name| (*key, name))),
+            (None, "discord", _) => names.push((*key, "DISCORD_BOT_TOKEN")),
+            (None, "email", "password") if setting("auth_method") != Some("oauth2") => {
+                names.push((*key, "EMAIL_PASSWORD"));
+            }
+            _ => {}
         }
     }
     let hook = channel.webhook_secret.as_deref();
@@ -344,6 +373,7 @@ enum Provider {
     Teams(TeamsAdapter),
     Sms(SmsAdapter),
     Discord(DiscordAdapter),
+    Email(EmailAdapter),
 }
 
 #[derive(Default)]
@@ -368,6 +398,7 @@ impl Instance {
             Provider::Teams(adapter) => adapter,
             Provider::Sms(adapter) => adapter,
             Provider::Discord(adapter) => adapter,
+            Provider::Email(adapter) => adapter,
         }
     }
 

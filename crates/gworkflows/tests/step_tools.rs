@@ -1785,6 +1785,21 @@ fn before_handler_cannot_write_a_runtime_variable() {
             wrote(&[("later", json!(1))]),
         ));
     }
+    for ledger in [
+        "task_edited_checkout_hashes",
+        "task_edited_checkout_times",
+        "task_live_edit_starts",
+        "task_edited_file_times",
+        "task_edited_file_checkouts_history",
+        "task_edited_file_checkouts_history_started_at",
+        "session_edited_files",
+        "task_edited_files",
+    ] {
+        rows.push((
+            erase(json!([write(ledger, json!({})), write("later", json!(1))])),
+            wrote(&[("later", json!(1))]),
+        ));
+    }
     rows.push((
         erase(json!([write("", json!(1))])),
         wrote(&[("", json!(1))]),

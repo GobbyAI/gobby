@@ -18,6 +18,8 @@ use crate::{
 pub enum DreamApplyError {
     #[error("invalid dream plan")]
     InvalidPlan,
+    #[error("dream retention must be at least one day")]
+    InvalidRetention,
     #[error("dream action transaction failed")]
     Transaction(#[from] TransactionError),
     #[error("memory dream write failed")]

@@ -234,6 +234,168 @@ fn a_managed_run_keeps_its_ordinary_identity() {
     );
 }
 
+fn shared_host() -> Option<ProcessInfo> {
+    Some(ProcessInfo {
+        parent: None,
+        name: "codex".into(),
+        argv: Some(
+            ["codex", "app-server", "--managed-daemon"]
+                .map(str::to_owned)
+                .into(),
+        ),
+    })
+}
+
+fn unreadable_codex_parent() -> Option<ProcessInfo> {
+    Some(ProcessInfo {
+        parent: None,
+        name: "codex".into(),
+        argv: None,
+    })
+}
+
+fn credential_response() -> String {
+    json!({
+        "continue": true,
+        SESSION_CREDENTIAL_FIELD: {
+            "token": TOKEN,
+            "session_id": SESSION_UUID,
+            "project_id": "22222222-2222-4222-8222-222222222222"
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn a_shared_hosts_hook_presents_no_stored_credential() {
+    let home = machine_key_home();
+    store_for_this_cli(home.path(), &credential("sid-1"));
+    isolated(home.path(), || {
+        let caller = caller_for_with_parent(&envelope("sid-1", &[]), shared_host);
+        assert!(
+            matches!(caller, Caller::Unbound),
+            "shared-host caller must use machine identity"
+        );
+        assert_eq!(
+            record_count(home.path()),
+            1,
+            "the old record is left in place"
+        );
+    });
+}
+
+#[test]
+fn a_shared_hosts_response_credential_is_not_kept() {
+    let home = machine_key_home();
+    isolated(home.path(), || {
+        let body = credential_response();
+        let stripped =
+            remember_response_credential_with_parent(&envelope("sid-1", &[]), &body, shared_host);
+        assert!(
+            serde_json::from_str::<Value>(&stripped)
+                .is_ok_and(|rest| rest == json!({"continue": true})),
+            "response must contain only the hook decision"
+        );
+        assert_eq!(
+            record_count(home.path()),
+            0,
+            "shared-host response must leave no record"
+        );
+    });
+}
+
+#[test]
+fn an_unreadable_codex_parent_keeps_no_credential() {
+    let (records, caller) = observe_parent_cache(unreadable_codex_parent);
+    assert_eq!(records, 0);
+    assert!(matches!(caller, Caller::Unbound));
+}
+
+#[test]
+fn an_unreadable_parent_process_keeps_no_credential() {
+    let (records, caller) = observe_parent_cache(|| None);
+    assert_eq!(records, 0);
+    assert!(matches!(caller, Caller::Unbound));
+}
+
+#[test]
+fn a_codex_parent_with_empty_arguments_keeps_no_credential() {
+    let (records, caller) = observe_parent_cache(|| {
+        Some(ProcessInfo {
+            parent: None,
+            name: "codex".into(),
+            argv: Some(Vec::new()),
+        })
+    });
+    assert_eq!(records, 0);
+    assert!(matches!(caller, Caller::Unbound));
+}
+
+fn observe_parent_cache(parent: impl Fn() -> Option<ProcessInfo>) -> (usize, Caller) {
+    let home = machine_key_home();
+    isolated(home.path(), || {
+        let request = envelope("sid-1", &[]);
+        let body = credential_response();
+        let stripped = remember_response_credential_with_parent(&request, &body, &parent);
+        assert!(
+            serde_json::from_str::<Value>(&stripped)
+                .is_ok_and(|rest| rest == json!({"continue": true})),
+            "response must contain only the hook decision"
+        );
+        let records = record_count(home.path());
+        store_for_this_cli(home.path(), &credential("sid-1"));
+        (records, caller_for_with_parent(&request, parent))
+    })
+}
+
+#[test]
+fn an_ordinary_codex_parent_stores_and_presents_its_credential() {
+    let home = machine_key_home();
+    isolated(home.path(), || {
+        let parent = || {
+            Some(ProcessInfo {
+                parent: None,
+                name: "codex".into(),
+                argv: Some(vec!["codex".into(), "--no-daemon".into()]),
+            })
+        };
+        let request = envelope("sid-1", &[]);
+        let body = credential_response();
+        let stripped = remember_response_credential_with_parent(&request, &body, parent);
+        assert!(
+            serde_json::from_str::<Value>(&stripped)
+                .is_ok_and(|rest| rest == json!({"continue": true}))
+        );
+        assert_eq!(record_count(home.path()), 1);
+        assert!(matches!(
+            caller_for_with_parent(&request, parent),
+            Caller::Bound(record) if record.token == TOKEN && record.provider_session_id == "sid-1"
+        ));
+    });
+}
+
+#[test]
+fn a_managed_run_under_a_shared_host_is_unchanged() {
+    let home = machine_key_home();
+    isolated_with(
+        home.path(),
+        &[("GOBBY_AGENT_RUN_ID", Some("run-1"))],
+        || {
+            let request = envelope("sid-1", &[]);
+            let caller = caller_for_with_parent(&request, shared_host);
+            assert!(matches!(caller, Caller::Managed));
+
+            let body = credential_response();
+            let stripped = remember_response_credential_with_parent(&request, &body, shared_host);
+            assert!(
+                serde_json::from_str::<Value>(&stripped)
+                    .is_ok_and(|rest| rest == json!({"continue": true}))
+            );
+            assert_eq!(record_count(home.path()), 1);
+        },
+    );
+}
+
 fn session_start_envelope(provider_session_id: &str, source: &str) -> Envelope {
     Envelope::new(
         true,
