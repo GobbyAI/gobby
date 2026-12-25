@@ -1,5 +1,7 @@
 //! `gdaemon serve`: bind the public HTTP and WS ports and run the front door.
 
+pub(crate) mod bm25_startup;
+
 mod embedding_generation;
 pub(crate) use embedding_generation::ServingRegistration;
 pub use embedding_generation::{ServingConsumer, ServingSource};

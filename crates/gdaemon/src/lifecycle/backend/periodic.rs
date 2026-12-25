@@ -676,7 +676,8 @@ impl BackendSupervisor {
                     .owners
                     .as_ref()
                     .is_some_and(|owners| owners.cron_requires_worker_proof());
-                let cron = CronLease::new(Arc::clone(binding), runtime, worker_proof);
+                let fence = self.fence.as_ref().context("missing native cron lease")?;
+                let cron = CronLease::new(Arc::clone(binding), runtime, worker_proof, fence)?;
                 cron.bind(&registry)?;
                 recovery.set_cron_lease(Some(Arc::clone(&cron)));
                 *previous = Some(cron);

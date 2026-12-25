@@ -10,6 +10,7 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::net::IpAddr;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
@@ -188,12 +189,19 @@ impl PlatformHttp {
             headers.insert(AUTHORIZATION, value);
         }
         // No total timeout: each call bounds its own silences (see [`execute`]).
-        let client = Client::builder()
+        let mut client = Client::builder()
             .connect_timeout(idle.saturating_sub(CONNECT_MARGIN))
             .redirect(Policy::none())
-            .default_headers(headers)
-            .build()
-            .map_err(|_| refuse())?;
+            .default_headers(headers);
+        // The environment's proxy must not see a call to this machine.
+        let ip = root.host_str().and_then(|host| {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            host.parse::<IpAddr>().ok()
+        });
+        if ip.is_some_and(|ip| ip.is_loopback()) {
+            client = client.no_proxy();
+        }
+        let client = client.build().map_err(|_| refuse())?;
         Ok(Self {
             platform,
             client,

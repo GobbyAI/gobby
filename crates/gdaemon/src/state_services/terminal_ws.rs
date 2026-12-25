@@ -235,12 +235,12 @@ impl TerminalEffects for TerminalWsEffects {
             });
             match self.invoke("resize_terminal", params).await {
                 Ok(reply) if reply["applied"] == true => Ok(()),
-                Ok(reply) => {
-                    tracing::warn!(terminal_id = %terminal.id, refusal = ?reply["refusal"], "terminal resize refused");
+                Ok(_) => {
+                    tracing::warn!(terminal_id = %terminal.id, "terminal resize refused");
                     Err(EffectUnavailable)
                 }
-                Err(error) => {
-                    tracing::warn!(terminal_id = %terminal.id, %error, "terminal resize worker failed");
+                Err(_) => {
+                    tracing::warn!(terminal_id = %terminal.id, "terminal resize worker failed");
                     Err(EffectUnavailable)
                 }
             }

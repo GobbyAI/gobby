@@ -225,6 +225,7 @@ impl GroupTask {
             |saved| *saved.lock().unwrap_or_else(PoisonError::into_inner),
         );
         let mut seq: u64 = 0;
+        let mut previous_failure = None;
         loop {
             if !self.sleep_until(due).await {
                 return;
@@ -247,14 +248,15 @@ impl GroupTask {
                     let delay = iteration
                         .next_delay
                         .unwrap_or_else(|| self.cadence_delay(context.as_ref(), &iteration.result));
-                    if !iteration.result.ok {
+                    let failure = (!iteration.result.ok).then_some(iteration.result.timed_out);
+                    if let Some(timed_out) = failure.filter(|_| failure != previous_failure) {
                         tracing::warn!(
                             group = %self.spec.group,
-                            error = iteration.result.error.as_deref().unwrap_or(""),
-                            timed_out = iteration.result.timed_out,
+                            timed_out,
                             "periodic iteration failed"
                         );
                     }
+                    previous_failure = failure;
                     self.registry.update(self.index, generation, |status| {
                         let now = Utc::now();
                         status.tick_count = status.tick_count.saturating_add(1);
@@ -274,7 +276,6 @@ impl GroupTask {
                 Err(Halt::Refused(reason)) => {
                     tracing::warn!(
                         group = %self.spec.group,
-                        %reason,
                         "worker refused a periodic request; the group is disabled"
                     );
                     self.registry.update(self.index, generation, |status| {

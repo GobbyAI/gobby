@@ -72,6 +72,7 @@ impl Maintenance {
         let Some(config) = self.store.settings().graph_store() else {
             return Ok(0);
         };
+        orphans::ensure_authority(self.store.pool()).await?;
         let result = query(config, move |client| {
             let Some(project) = project else {
                 let params = json!({});
@@ -99,12 +100,13 @@ impl Maintenance {
             }
             (result, _) => result?,
         };
-        let connection = self.store.pool().get().await?;
-        let pending = connection.execute(
+        let pending = self.store.pool().fenced_transaction(None, async |tx| {
+        tx.execute(
             "UPDATE memories SET graph_processed = FALSE, graph_attempts = 0, graph_status = 'pending'
              WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1)",
             &[&project],
-        ).await?;
+        ).await
+        }).await?;
         report["graph_cleared"] = result;
         Ok(pending)
     }

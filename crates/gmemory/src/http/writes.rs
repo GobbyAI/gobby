@@ -242,7 +242,7 @@ async fn apply(state: StoreState, raw_id: String, id: Uuid, change: Change) -> W
 /// Finish a write after its client disconnects, so that a committed row still gets its
 /// projections.
 async fn detached(work: impl Future<Output = WriteReply> + Send + 'static) -> WriteReply {
-    tokio::spawn(work)
+    tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(work))
         .await
         .unwrap_or_else(|_| Err(internal_error().into()))
 }

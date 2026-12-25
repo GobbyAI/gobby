@@ -4,7 +4,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
-use gobby_comms::adapter::{AdapterError, ChannelAdapter, InboundMessage, OutboundMessage};
+use gobby_comms::adapter::{AdapterError, ChannelAdapter, InboundMessage};
 use gobby_comms::attachments::tools::AttachmentTools;
 use gobby_comms::attachments::{
     BindingComms, BindingSession, ConversationBindings, TELEGRAM_AGENT_TARGETS,
@@ -33,6 +33,7 @@ use tokio::time::Instant;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use super::outbound::{NativeSend, Outgoing};
 use super::{NativeCommsInputs, RuntimeView};
 
 mod mirror_read;
@@ -66,6 +67,7 @@ impl NativeOperator {
     pub(super) fn new(
         inputs: &NativeCommsInputs,
         view: Arc<RuntimeView>,
+        sender: NativeSend,
         operator: OperatorIoInputs,
         home: &Path,
         config: &watch::Receiver<ConfigEpoch>,
@@ -82,6 +84,7 @@ impl NativeOperator {
             pool: inputs.pool.clone(),
             machine: inputs.machine_id,
             view,
+            sender,
             roots: operator.transcript_roots.into(),
             writes: Arc::default(),
         });
@@ -577,41 +580,18 @@ impl NativeOperator {
         reason: &str,
     ) -> Result<bool, SinkError> {
         if self.current(selected) {
-            send(
-                selected,
-                reason,
-                Map::from_iter([("platform_destination".into(), json!(chat))]),
-            )
-            .await?;
+            let metadata = Map::from_iter([("platform_destination".into(), json!(chat))]);
+            let outgoing = Outgoing::text(reason, None, metadata, None);
+            // A refused adapter call left a failed row and a log line, and the press stays
+            // refused. A refusal that was not recorded fails the press.
+            self.store
+                .sender
+                .deliver(selected.clone(), outgoing)
+                .await
+                .map_err(|_| "the menu refusal was not sent")?;
         }
         Ok(false)
     }
-}
-
-async fn send(
-    selected: &ActiveChannel,
-    content: &str,
-    metadata: Map<String, Value>,
-) -> Result<(), AdapterError> {
-    let destination = metadata
-        .get("platform_destination")
-        .or_else(|| metadata.get("chat_id"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| AdapterError::Config("Telegram destination missing".into()))?;
-    let message = OutboundMessage {
-        platform_destination: destination.to_owned(),
-        content: content.to_owned(),
-        content_type: "text".to_owned(),
-        platform_thread_id: metadata
-            .get("message_thread_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        id: None,
-        session_id: None,
-        metadata,
-    };
-    selected.adapter.outbound(&message).await?;
-    Ok(())
 }
 
 /// Operations reached through the composed native owner.

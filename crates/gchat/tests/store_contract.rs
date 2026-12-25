@@ -5,8 +5,9 @@ use anyhow::{Result, ensure};
 use gobby_chat::store::{self, NewMessage, StoreError};
 use gobby_chat::wire::decode_optional_fields;
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -413,5 +414,60 @@ async fn save_interleaves_with_python_on_existing_fence() -> Result<()> {
         )
         .await?;
     assert!(empty_fence.is_none());
+    Ok(())
+}
+
+/// A daemon whose lease was superseded or revoked deletes no message of the conversation. The
+/// daemon that holds the lease deletes them and counts them.
+#[tokio::test]
+async fn history_is_deleted_only_under_the_lease() -> Result<()> {
+    const DEPLOYMENT: &str = "chat-lease-fixture";
+    const LEASED: &str = "leased-conversation";
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    db.client
+        .batch_execute(
+            "
+            INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+            VALUES ('chat-lease-fixture', 1, 'synthetic');
+            INSERT INTO chat_messages (id, conversation_id, role, content, seq)
+            VALUES (gen_random_uuid(), 'leased-conversation', 'user', 'first', 1),
+                   (gen_random_uuid(), 'leased-conversation', 'agent', 'second', 2);
+            ",
+        )
+        .await?;
+    let before = db.history(LEASED, 0, 500).await?;
+
+    db.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+    db.client
+        .execute(
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    let superseded = store::delete(&db.pool, LEASED).await;
+    assert_eq!(db.history(LEASED, 0, 500).await?, before, "superseded");
+    assert!(
+        matches!(
+            superseded,
+            Err(StoreError::Transaction(TransactionError::Stale(_)))
+        ),
+        "superseded: {superseded:?}"
+    );
+
+    db.pool.revoke_fence();
+    let revoked = store::delete(&db.pool, LEASED).await;
+    assert_eq!(db.history(LEASED, 0, 500).await?, before, "revoked");
+    assert!(
+        matches!(
+            revoked,
+            Err(StoreError::Transaction(TransactionError::Stale(_)))
+        ),
+        "revoked: {revoked:?}"
+    );
+
+    db.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    assert_eq!(store::delete(&db.pool, LEASED).await?, 2);
     Ok(())
 }

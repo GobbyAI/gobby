@@ -9,6 +9,7 @@ use crate::{
     lifecycle::{
         backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit},
         pid_file::PidFileClaim,
+        stop::budget::{T4_SERVICES, TEARDOWN},
         worker_handshake::{RUNNER_DEFAULT, RunnerMode},
     },
     startup::gate::PgStartGate,
@@ -25,7 +26,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 /// The adopted claim when one was handed over, else a direct claim of `home`'s `gobby.pid`.
 /// A refused adoption never reaches here, so no refusal falls back to a direct claim.
@@ -307,6 +308,10 @@ impl RuntimeState {
         // The lifetime the next acquisition ends. A guard dropped any other way is abandoned
         // and keeps every other acquisition refused for the rest of the process.
         let mut previous: Option<LeaseLifetime> = None;
+        if let Some(lease) = &self.lease {
+            let mut guard = lease.lock_as("install lease recovery").await;
+            supervisor.configure_epoch_retirement(&mut guard);
+        }
         // Armed per admitted lifetime; prepare revoked it, since a lease runtime holds it.
         let serve_pool = self.lease.as_ref().and(families.ctx.serve_pool());
         loop {
@@ -387,13 +392,23 @@ impl RuntimeState {
                     Err(_) | Ok(SupervisorExit::Stopped | SupervisorExit::StopTerminals)
                 );
             let native_ws = native_ws.as_ref().filter(|_| ending);
+            let stop = supervisor.stop_control();
+            let uncommitted_end =
+                (ending && stop.socket_cut().is_none()).then(|| Instant::now() + TEARDOWN);
             // The ends still need the services and the fence.
             if ending {
-                supervisor.stop_control().settle_ends().await;
+                stop.settle_ends(uncommitted_end.map(|end| end - T4_SERVICES))
+                    .await;
             }
             let started = services.is_some();
-            let stopped =
-                crate::state_services::end_services(services, &supervisor, drain, native_ws).await;
+            let stopped = crate::state_services::end_services(
+                services,
+                &supervisor,
+                drain,
+                native_ws,
+                uncommitted_end,
+            )
+            .await;
             if started && stopped.is_ok() {
                 supervisor.teardown_phase("services_stopped");
             }

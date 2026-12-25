@@ -155,6 +155,7 @@ pub(super) fn index_overlay_files(
     let root_path = &request.project_root;
     let head_blobs = HeadBlobs::read(root_path);
     let target = IndexTarget {
+        lease: ctx.index_lease.as_ref(),
         project_id: overlay_project_id,
         root_path,
         mode: api::IndexWriteMode::Overlay,
@@ -162,13 +163,15 @@ pub(super) fn index_overlay_files(
         machine_id: &ctx.machine_id,
     };
     let machine_id = ctx.machine_id.as_str();
-    api::upsert_project_seed(
-        conn,
-        machine_id,
-        overlay_project_id,
-        root_path,
-        api::IndexWriteMode::Overlay,
-    )?;
+    ctx.write_index(conn, |tx| {
+        api::upsert_project_seed(
+            tx,
+            machine_id,
+            overlay_project_id,
+            root_path,
+            api::IndexWriteMode::Overlay,
+        )
+    })?;
     let mut outcome = IndexOutcome::new(overlay_project_id);
     outcome.degraded = parent_degraded;
     outcome.overlay = Some(OverlayIndexMetadata {
@@ -354,24 +357,29 @@ pub(super) fn index_overlay_files(
             && indexable
             && matches!(action, OverlayReconcileAction::Index)
             && let Some(hash) = current_hash
-            && api::file_state::adopt_file_state(
-                conn,
-                machine_id,
-                overlay_project_id,
-                &rel,
-                hash,
-                root_path,
-                api::IndexWriteMode::Overlay,
-            )?
+            && ctx.write_index(conn, |tx| {
+                let adopted = api::file_state::adopt_file_state(
+                    tx,
+                    machine_id,
+                    overlay_project_id,
+                    &rel,
+                    hash,
+                    root_path,
+                    api::IndexWriteMode::Overlay,
+                )?;
+                if adopted {
+                    selector_blob::record_selector_blob(
+                        tx,
+                        machine_id,
+                        overlay_project_id,
+                        &rel,
+                        hash,
+                        clean_blob_by_rel.get(&rel).map(String::as_str),
+                    )?;
+                }
+                Ok(adopted)
+            })?
         {
-            selector_blob::record_selector_blob(
-                conn,
-                machine_id,
-                overlay_project_id,
-                &rel,
-                hash,
-                clean_blob_by_rel.get(&rel).map(String::as_str),
-            )?;
             adopted_paths.push(rel.clone());
             outcome.skipped_files += 1;
             continue;
@@ -397,19 +405,28 @@ pub(super) fn index_overlay_files(
                 }
             }
             OverlayReconcileAction::Inherit => {
-                api::file_state::delete_file_state(
-                    conn,
-                    machine_id,
-                    overlay_project_id,
-                    &rel,
-                    root_path,
-                    api::IndexWriteMode::Overlay,
-                )?;
+                ctx.write_index(conn, |tx| {
+                    api::file_state::delete_file_state(
+                        tx,
+                        machine_id,
+                        overlay_project_id,
+                        &rel,
+                        root_path,
+                        api::IndexWriteMode::Overlay,
+                    )
+                })?;
                 outcome.skipped_files += 1;
                 outcome.deselected_paths.push(rel.clone());
             }
             OverlayReconcileAction::Tombstone => {
-                write_tombstone(conn, machine_id, overlay_project_id, root_path, &rel)?;
+                write_tombstone(
+                    conn,
+                    target.lease,
+                    machine_id,
+                    overlay_project_id,
+                    root_path,
+                    &rel,
+                )?;
                 outcome.tombstones_indexed += 1;
                 // The tombstone replaces the overlay's own version, which no sync visits again.
                 if overlay.is_some() {
@@ -417,14 +434,16 @@ pub(super) fn index_overlay_files(
                 }
             }
             OverlayReconcileAction::DeleteOverlay => {
-                api::file_state::delete_file_state(
-                    conn,
-                    machine_id,
-                    overlay_project_id,
-                    &rel,
-                    root_path,
-                    api::IndexWriteMode::Overlay,
-                )?;
+                ctx.write_index(conn, |tx| {
+                    api::file_state::delete_file_state(
+                        tx,
+                        machine_id,
+                        overlay_project_id,
+                        &rel,
+                        root_path,
+                        api::IndexWriteMode::Overlay,
+                    )
+                })?;
                 outcome.deselected_paths.push(rel.clone());
             }
             OverlayReconcileAction::Index => {
@@ -435,14 +454,16 @@ pub(super) fn index_overlay_files(
                 if let (Some(hash), Some(state)) = (current_hash, overlay)
                     && (state.content_hash != hash || state.git_blob_id.as_deref() != clean_blob)
                 {
-                    selector_blob::record_selector_blob(
-                        conn,
-                        machine_id,
-                        overlay_project_id,
-                        &rel,
-                        hash,
-                        clean_blob,
-                    )?;
+                    ctx.write_index(conn, |tx| {
+                        selector_blob::record_selector_blob(
+                            tx,
+                            machine_id,
+                            overlay_project_id,
+                            &rel,
+                            hash,
+                            clean_blob,
+                        )
+                    })?;
                 }
                 outcome.skipped_files += 1;
             }
@@ -454,10 +475,17 @@ pub(super) fn index_overlay_files(
     // now skips as current; a narrower run resolves only what it wrote.
     timings.phase("overlay.local_imports");
     if primary::RunScope::of(request).reconciles_project() {
-        resolve_project_local_import_calls(conn, overlay_project_id, machine_id, options.deadline)?;
+        resolve_project_local_import_calls(
+            conn,
+            target.lease,
+            overlay_project_id,
+            machine_id,
+            options.deadline,
+        )?;
     } else {
         resolve_local_import_calls(
             conn,
+            target.lease,
             overlay_project_id,
             machine_id,
             &outcome.indexed_file_paths,
@@ -467,8 +495,13 @@ pub(super) fn index_overlay_files(
     timings.phase("overlay.local_inheritance");
     let mut trigger_paths = outcome.indexed_file_paths.clone();
     trigger_paths.extend(adopted_paths);
-    let promoted_owners =
-        resolve_local_import_inheritance(conn, overlay_project_id, machine_id, &trigger_paths)?;
+    let promoted_owners = resolve_local_import_inheritance(
+        conn,
+        target.lease,
+        overlay_project_id,
+        machine_id,
+        &trigger_paths,
+    )?;
     outcome.record_promotion_owners(promoted_owners);
     outcome.durations.indexing_ms = indexing_start.elapsed().as_millis() as u64;
 
@@ -784,12 +817,13 @@ fn rel_matches_filter(root_path: &Path, path_filter: &Path, rel: &str) -> bool {
 
 pub(super) fn write_tombstone(
     conn: &mut Client,
+    lease: Option<&db::IndexLease>,
     machine_id: &str,
     project_id: &str,
     root_path: &Path,
     rel: &str,
 ) -> anyhow::Result<()> {
-    let mut tx = conn.transaction().context("start tombstone transaction")?;
+    let mut tx = db::transaction(conn, lease).context("start tombstone transaction")?;
     let mut sink = PostgresCodeFactSink::new(
         &mut tx,
         project_id,

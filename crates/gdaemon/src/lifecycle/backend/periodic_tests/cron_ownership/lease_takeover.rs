@@ -133,11 +133,7 @@ async fn exercise_lease(
         )
         .await?;
 
-    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
-        db.url().parse()?,
-        tokio_postgres::NoTls,
-    ))
-    .build()?;
+    let pool = db.pool.clone();
     let (sent, mut dispatches) = mpsc::unbounded_channel();
     let binding = CronBinding::new(
         pool,
@@ -157,11 +153,7 @@ async fn exercise_lease(
     );
     let home = tempfile::tempdir_in(hub.home.path())?;
     let home = home.path();
-    let mut lease = hub.lease()?;
-    ensure!(
-        lease.try_acquire().await?,
-        "acquire the isolated singleton lease"
-    );
+    let lease = super::acquire_cron_lease(db).await?;
     let epoch = lease.fence().context("the lease has a fence")?.epoch;
     let lease_name = lease.application_name().to_owned();
     let mut lease_state = lease.subscribe();
@@ -223,7 +215,12 @@ async fn exercise_lease(
                 None
             };
             if lose_lease {
-                hub.terminate_own_lease_session(&lease_name).await?;
+                let terminated: bool = db.client.query_one(
+                    "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+                     WHERE datname = current_database() AND application_name = $1",
+                    &[&lease_name],
+                ).await?.try_get(0)?;
+                ensure!(terminated, "the fixture lease backend terminated");
                 timeout(ADMIT_WAIT, lease_state.changed()).await??;
             }
             Ok::<_, anyhow::Error>(dispatched)
@@ -233,7 +230,8 @@ async fn exercise_lease(
             }
             result
         };
-    let (exit, observed) = tokio::join!(supervisor.run(stopped), observe);
+    // Keep the supervisor's lifetime future off the debug test thread's stack.
+    let (exit, observed) = tokio::join!(Box::pin(supervisor.run(stopped)), observe);
     let observed = observed?;
     assert_eq!(
         exit?,

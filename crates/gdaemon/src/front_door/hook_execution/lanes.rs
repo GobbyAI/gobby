@@ -49,7 +49,6 @@ use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
-use crate::hook_edit_owners::IndexNotification;
 use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget, pre_compact_with_proof};
 use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::end_ports::EndServices;
@@ -376,7 +375,6 @@ pub trait ToolAttribution: SkillMetadataSource + Sync {
 pub struct AttributionBundle<'a> {
     pub services: &'a dyn ToolAttribution,
     pub receipts: ShellReceiptOwner<LaneShellLedger>,
-    pub notify_index: Option<IndexNotification<'a>>,
     pub skills: &'a dyn SkillMetadataSource,
 }
 

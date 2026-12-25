@@ -267,7 +267,7 @@ async fn write_parent_result(pool: &Pool, sender: Uuid, content: &str) {
         .await
         .map_err(gobby_core::domain_error::DomainError::internal);
     if let Err(error) = updated {
-        tracing::warn!(%sender, %error, "Could not store the agent run result");
+        tracing::warn!(%sender, error_class = error.class().as_str(), "Could not store the agent run result");
     }
 }
 

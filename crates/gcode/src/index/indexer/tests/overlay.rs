@@ -201,6 +201,7 @@ fn owned_rows_leave_divergence_without_discovery() {
     );
     write_tombstone(
         &mut conn,
+        None,
         &machine_id,
         &overlay_project_id,
         &overlay_root,
@@ -630,6 +631,7 @@ fn overlay_index_indexes_a_missing_parent_first() {
         code_vectors: CodeVectorSettings::default(),
         machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,
@@ -768,6 +770,7 @@ fn overlay_index_reports_parent_projection_failure_for_parsed_parent_files() {
         code_vectors: CodeVectorSettings::default(),
         machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,
@@ -1118,6 +1121,7 @@ fn overlay_index_indexes_persisted_pin_gaps() {
         code_vectors: CodeVectorSettings::default(),
         machine_id: machine_id.clone(),
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,

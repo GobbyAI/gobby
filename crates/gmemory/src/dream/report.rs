@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fmt::Write as _,
     fs,
     io::{self, Write as _},
@@ -7,10 +8,18 @@ use std::{
 };
 
 use chrono::{DateTime, Local};
+use gobby_core::{
+    files_home::held_folder::HeldFolder,
+    postgres_pool::{FenceCapture, Pool, TransactionError},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{DreamRun, DreamStore, DreamStoreError, store::RUN_COLUMNS};
+
+#[cfg(test)]
+#[path = "report/tests.rs"]
+mod tests;
 
 pub(super) type ReportRoots = BTreeMap<Uuid, PathBuf>;
 
@@ -28,16 +37,46 @@ async fn publish_to_root(
     run: &mut DreamRun,
     root: &Path,
 ) -> Result<(), DreamStoreError> {
+    let pool = &store.pool;
+    let capture = match FenceCapture::current_for(pool) {
+        Some(capture) => capture,
+        None if FenceCapture::current().is_some() => {
+            return Err(TransactionError::Unfenced.into());
+        }
+        None => pool.capture_fence(),
+    };
+    capture
+        .clone()
+        .scope(publish_captured(store, run, root, capture))
+        .await
+}
+
+async fn publish_captured(
+    store: &DreamStore,
+    run: &mut DreamRun,
+    root: &Path,
+    capture: FenceCapture,
+) -> Result<(), DreamStoreError> {
     let content = render(store, run).await?;
+    // Check before creating directories. Staging can outlive this caller and the lease.
+    store
+        .pool
+        .fenced_transaction(None, async |_| Ok::<_, DreamStoreError>(()))
+        .await?;
     let root = root.to_owned();
     let dry_run = run.dry_run;
     let day = DateTime::<Local>::from(run.created_at)
         .format("%Y%m%d")
         .to_string();
-    let publish = tokio::task::spawn_blocking(move || write_report(&root, dry_run, &day, &content))
-        .await
-        .map_err(io::Error::other)
-        .and_then(|result| result);
+    let pool = store.pool.clone();
+    let publish = match tokio::task::spawn_blocking(move || {
+        write_report(&pool, capture, &root, dry_run, &day, &content)
+    })
+    .await
+    {
+        Ok(result) => result?,
+        Err(error) => Err(io::Error::other(error)),
+    };
     let (key, remove, value) = match publish {
         Ok(path) => (
             "report_path",
@@ -51,12 +90,19 @@ async fn publish_to_root(
         ),
     };
     let encoded = value.to_string();
-    store.pool.get().await?.execute(
-        "UPDATE memory_dream_runs SET summary =
-             (COALESCE(summary, '{}'::jsonb) - $2::text) || jsonb_build_object($3::text, $4::text::jsonb),
-             updated_at = now() WHERE id = $1 AND status = $5",
-        &[&run.id, &remove, &key, &encoded, &run.status],
-    ).await?;
+    store
+        .pool
+        .fenced_transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE memory_dream_runs SET summary =
+                (COALESCE(summary, '{}'::jsonb) - $2::text)
+                || jsonb_build_object($3::text, $4::text::jsonb),
+                updated_at = now() WHERE id = $1 AND status = $5",
+                &[&run.id, &remove, &key, &encoded, &run.status],
+            )
+            .await
+        })
+        .await?;
     let summary = run.summary.get_or_insert_with(|| json!({}));
     if let Some(summary) = summary.as_object_mut() {
         summary.remove(remove);
@@ -65,7 +111,56 @@ async fn publish_to_root(
     Ok(())
 }
 
-fn write_report(root: &Path, dry_run: bool, day: &str, content: &str) -> io::Result<PathBuf> {
+fn write_report(
+    pool: &Pool,
+    capture: FenceCapture,
+    root: &Path,
+    dry_run: bool,
+    day: &str,
+    content: &str,
+) -> Result<io::Result<PathBuf>, TransactionError> {
+    let stage = match stage_report(root, dry_run, day, content) {
+        Ok(stage) => stage,
+        Err(error) => return Ok(Err(error)),
+    };
+    let target = stage.directory.join(&stage.filename);
+    #[cfg(test)]
+    let _finished = tests::pause(&target, tests::Point::Staged);
+    // The blocking worker owns the transaction and the rename even after cancellation.
+    let written = tokio::runtime::Handle::current().block_on(capture.clone().scope(
+        pool.fenced_transaction(None, async |_| {
+            let current_parent = match HeldFolder::hold(&stage.directory) {
+                Ok(parent) => parent,
+                Err(error) => return Ok(Err(io::Error::other(error))),
+            };
+            capture.with_current_binding(pool, || {
+                #[cfg(test)]
+                let _renaming = tests::pause(&target, tests::Point::Renaming);
+                stage
+                    .parent
+                    .replace_staged_file(
+                        &current_parent,
+                        OsStr::new(&stage.temporary),
+                        OsStr::new(&stage.filename),
+                    )
+                    .map_err(io::Error::other)
+            })
+        }),
+    ));
+    if !matches!(written, Ok(Ok(()))) {
+        let _ = stage.parent.remove(OsStr::new(&stage.temporary));
+    }
+    written.map(|result| result.map(|()| target))
+}
+
+struct StagedReport {
+    directory: PathBuf,
+    parent: HeldFolder,
+    temporary: String,
+    filename: String,
+}
+
+fn stage_report(root: &Path, dry_run: bool, day: &str, content: &str) -> io::Result<StagedReport> {
     let mut directory = fs::canonicalize(root)?;
     let parts = [".gobby", "reports", "dream"];
     for part in parts.into_iter().chain(dry_run.then_some("dry-run")) {
@@ -81,31 +176,24 @@ fn write_report(root: &Path, dry_run: bool, day: &str, content: &str) -> io::Res
             ));
         }
     }
-    verify_report_directory(&directory)?;
-    let target = directory.join(format!("gobby-dream-{day}.md"));
-    let temporary = directory.join(format!(".dream-{}.tmp", Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let written = (|| {
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        verify_report_directory(&directory)?;
-        fs::rename(&temporary, &target)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
+    let parent = HeldFolder::hold(&directory).map_err(io::Error::other)?;
+    let temporary = format!(".dream-{}.tmp", Uuid::new_v4());
+    let name = OsStr::new(&temporary);
+    let mut file = parent.create(name).map_err(io::Error::other)?;
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = parent.remove(name);
+        return Err(error);
     }
-    written.map(|()| target)
-}
-
-fn verify_report_directory(directory: &Path) -> io::Result<()> {
-    if fs::canonicalize(directory)? != directory {
-        return Err(io::Error::other("dream report destination changed"));
-    }
-    Ok(())
+    Ok(StagedReport {
+        directory,
+        parent,
+        temporary,
+        filename: format!("gobby-dream-{day}.md"),
+    })
 }
 
 async fn daily_runs(store: &DreamStore, run: &DreamRun) -> Result<Vec<DreamRun>, DreamStoreError> {
@@ -283,4 +371,34 @@ fn write_decision(output: &mut String, decision: &Value) {
         let _ = write!(output, " Snapshot: `{snapshot}`.");
     }
     output.push('\n');
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::fence_tests::{Fixture, PROJECT};
+
+    #[tokio::test]
+    async fn publish_to_root() {
+        let fixture = Fixture::new().await;
+        let store = DreamStore::new(fixture.pool.clone());
+        let id = store
+            .start_child(Some(PROJECT), false, &json!({}))
+            .await
+            .unwrap();
+        store
+            .finish_run(id, super::super::RunEnding::Completed, &json!({}), None)
+            .await
+            .unwrap();
+        let root = std::env::temp_dir().join(id.to_string());
+        fs::create_dir(&root).unwrap();
+        let summary = fixture
+            .check("SELECT summary::text FROM memory_dream_runs", async || {
+                let mut run = store.get(id).await.unwrap().unwrap();
+                let _ = super::publish_to_root(&store, &mut run, &root).await;
+            })
+            .await;
+        assert!(summary.contains("report_path"));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

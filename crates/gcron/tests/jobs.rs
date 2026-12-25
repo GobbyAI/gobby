@@ -34,7 +34,7 @@ fn patch(value: Value) -> JobPatch {
 
 #[tokio::test]
 async fn create_resolves_missing_and_invalid_timezones() -> Result<()> {
-    let Some(mut fixture) = TestDb::open().await? else {
+    let Some(fixture) = TestDb::open().await? else {
         return Ok(());
     };
     let mut stored_zone = None;
@@ -47,7 +47,7 @@ async fn create_resolves_missing_and_invalid_timezones() -> Result<()> {
         input.interval_seconds = None;
         input.cron_expr = Some("0 2 * * *".to_owned());
         input.timezone = timezone.to_owned();
-        let job = Jobs::create(&mut fixture.client, input, fixed_now()).await?;
+        let job = Jobs::create(&fixture.pool, input, fixed_now()).await?;
         assert!(
             job.timezone.parse::<chrono_tz::Tz>().is_ok(),
             "{}",
@@ -80,7 +80,7 @@ async fn crud_and_keyset_filters_match_service_vectors() -> Result<()> {
     let now = fixed_now();
     let interval_recording = service_case("service_create_interval");
     let expected = &interval_recording["expect"]["result"]["job"];
-    let created = Jobs::create(db, interval(project, "keyset-created"), now).await?;
+    let created = Jobs::create(&fixture.pool, interval(project, "keyset-created"), now).await?;
     assert_eq!(
         json!(created.interval_seconds),
         expected["interval_seconds"]
@@ -110,14 +110,18 @@ async fn crud_and_keyset_filters_match_service_vectors() -> Result<()> {
             .is_none()
     );
     assert_eq!(
-        Jobs::create(db, interval(other_project, "keyset-created"), now)
-            .await
-            .unwrap_err()
-            .class(),
+        Jobs::create(
+            &fixture.pool,
+            interval(other_project, "keyset-created"),
+            now
+        )
+        .await
+        .unwrap_err()
+        .class(),
         Conflict
     );
-    assert!(Jobs::delete(db, project, created.id.parse()?, None).await?);
-    assert!(!Jobs::delete(db, project, created.id.parse()?, None).await?);
+    assert!(Jobs::delete(&fixture.pool, project, created.id.parse()?, None).await?);
+    assert!(!Jobs::delete(&fixture.pool, project, created.id.parse()?, None).await?);
 
     let older = now - TimeDelta::days(1);
     let newer = now + TimeDelta::days(1);
@@ -289,7 +293,7 @@ async fn patch_merges_locked_state_and_distinguishes_null() -> Result<()> {
     )
     .await?;
     let first = Jobs::patch(
-        &mut fixture.client,
+        &fixture.pool,
         project,
         id,
         patch(
@@ -301,7 +305,7 @@ async fn patch_merges_locked_state_and_distinguishes_null() -> Result<()> {
     assert_eq!(first.interval_seconds, Some(90));
     assert_eq!(first.display_name.as_deref(), Some("Custom"));
     let cleared = Jobs::patch(
-        &mut fixture.client,
+        &fixture.pool,
         project,
         id,
         patch(json!({"description": null, "display_name": " ", "cron_expr": null})),
@@ -324,7 +328,7 @@ async fn patch_merges_locked_state_and_distinguishes_null() -> Result<()> {
         json!({"schedule_type": "cron", "cron_expr": "61 * * * *"}),
     ] {
         assert_eq!(
-            Jobs::patch(&mut fixture.client, project, id, patch(invalid), now)
+            Jobs::patch(&fixture.pool, project, id, patch(invalid), now)
                 .await
                 .unwrap_err()
                 .class(),
@@ -339,9 +343,11 @@ async fn patch_merges_locked_state_and_distinguishes_null() -> Result<()> {
         serde_json::to_value(cleared)?
     );
 
-    let mut competing = fixture.connect().await?;
+    let competing = fixture.pool.clone();
     let reader = fixture.connect().await?;
     let pid: i32 = competing
+        .get()
+        .await?
         .query_one("SELECT pg_backend_pid()", &[])
         .await?
         .get(0);
@@ -353,7 +359,7 @@ async fn patch_merges_locked_state_and_distinguishes_null() -> Result<()> {
     .await?;
     let mut edit = tokio::spawn(async move {
         Jobs::patch(
-            &mut competing,
+            &competing,
             project,
             id,
             patch(json!({"timezone": "Pacific/Chatham"})),
@@ -401,7 +407,7 @@ async fn protected_and_retired_rows_keep_policy() -> Result<()> {
     .await?;
     assert_eq!(
         Jobs::patch(
-            db,
+            &fixture.pool,
             project,
             system,
             patch(json!({"action_config": {"command": "false"}})),
@@ -413,7 +419,7 @@ async fn protected_and_retired_rows_keep_policy() -> Result<()> {
         Forbidden
     );
     let edited = Jobs::patch(
-        db,
+        &fixture.pool,
         project,
         system,
         patch(json!({"interval_seconds": 200, "display_name": "Adjusted schedule"})),
@@ -425,14 +431,14 @@ async fn protected_and_retired_rows_keep_policy() -> Result<()> {
     assert_eq!(edited.next_run_at, Some(now + TimeDelta::seconds(200)));
     assert_eq!(edited.display_name.as_deref(), Some("Adjusted schedule"));
     assert_eq!(
-        Jobs::toggle(db, project, system, now)
+        Jobs::toggle(&fixture.pool, project, system, now)
             .await
             .unwrap_err()
             .class(),
         Forbidden
     );
     assert_eq!(
-        Jobs::delete(db, project, system, None)
+        Jobs::delete(&fixture.pool, project, system, None)
             .await
             .unwrap_err()
             .class(),
@@ -444,7 +450,7 @@ async fn protected_and_retired_rows_keep_policy() -> Result<()> {
     )
     .await?;
     assert_eq!(
-        Jobs::toggle(db, project, retired, now)
+        Jobs::toggle(&fixture.pool, project, retired, now)
             .await
             .unwrap_err()
             .class(),
@@ -478,10 +484,10 @@ async fn parked_system_rows_survive_reconciliation() -> Result<()> {
     let now = fixed_now();
     let name = "gobby:synthetic-parked";
     seed_job(db, id, project, name, true, now).await?;
-    let parked = Jobs::park(db, id, now).await?;
+    let parked = Jobs::park(&fixture.pool, id, now).await?;
     assert!(parked.enabled && parked.next_run_at.is_none());
     let observed = Jobs::update_system_bookkeeping(
-        db,
+        &fixture.pool,
         id,
         SystemBookkeeping {
             last_run_at: Some(Some(now)),
@@ -498,14 +504,14 @@ async fn parked_system_rows_survive_reconciliation() -> Result<()> {
     assert_eq!(observed.next_run_at, None);
     let mut definition = interval(project, name);
     definition.interval_seconds = Some(120);
-    let reconciled = Jobs::reconcile_system_definition(db, definition, now).await?;
+    let reconciled = Jobs::reconcile_system_definition(&fixture.pool, definition, now).await?;
     assert_eq!(reconciled.id, id.to_string());
     assert_eq!(reconciled.interval_seconds, Some(120));
     assert!(reconciled.enabled && reconciled.next_run_at.is_none());
     assert_eq!(reconciled.consecutive_failures, 2);
     assert_eq!(reconciled.last_status.as_deref(), Some("failed"));
     assert_eq!(
-        Jobs::wake(db, id, now).await?.next_run_at,
+        Jobs::wake(&fixture.pool, id, now).await?.next_run_at,
         Some(now + TimeDelta::seconds(120))
     );
     let name = "gobby:synthetic-expired-definition";
@@ -514,7 +520,7 @@ async fn parked_system_rows_survive_reconciliation() -> Result<()> {
     expired.interval_seconds = None;
     expired.run_at = Some(now - TimeDelta::hours(1));
     assert_eq!(
-        Jobs::reconcile_system_definition(db, expired, now)
+        Jobs::reconcile_system_definition(&fixture.pool, expired, now)
             .await
             .unwrap_err()
             .class(),
@@ -542,7 +548,7 @@ async fn toggle_without_future_schedule_preserves_row() -> Result<()> {
     )
     .await?;
     assert_eq!(
-        Jobs::toggle(db, project, id, now)
+        Jobs::toggle(&fixture.pool, project, id, now)
             .await
             .unwrap_err()
             .class(),

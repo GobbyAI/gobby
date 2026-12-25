@@ -2,6 +2,11 @@
 
 use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
 
+// Exercise the real projection stamp writes independently of external stores.
+pub use crate::db::{
+    reset_graph_sync_for_project, reset_pin_graph_projection, reset_vectors_sync_for_project,
+};
+
 #[cfg(test)]
 const GOBBY_HOME_ENV: &str = "GOBBY_HOME";
 const GCODE_POSTGRES_TEST_ALLOW_DESTRUCTIVE_ENV: &str = "GCODE_POSTGRES_TEST_ALLOW_DESTRUCTIVE";

@@ -481,7 +481,20 @@
             "terminal": null
           }
         ],
-        "envelopes": []
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": "stale-pending",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ]
       },
       "tables": [
         "agent_runs"
@@ -2827,7 +2840,20 @@
             "terminal": null
           }
         ],
-        "envelopes": [],
+        "envelopes": [
+          {
+            "label": "marker",
+            "kind": "residue",
+            "offset_ms": -3600000,
+            "hook_type": "Notification",
+            "response_capability": "hook-response.v1",
+            "run": "stale-pending",
+            "marker": {
+              "status": "processing",
+              "lease_seconds": 86400
+            }
+          }
+        ],
         "pipelines": [
           {
             "label": "running",

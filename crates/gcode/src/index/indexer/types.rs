@@ -149,6 +149,7 @@ pub struct OverlayIndexMetadata {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct IndexTarget<'a> {
+    pub lease: Option<&'a crate::db::IndexLease>,
     pub machine_id: &'a str,
     pub project_id: &'a str,
     pub root_path: &'a Path,

@@ -285,8 +285,8 @@ fn flag(fields: &Map<String, Value>, key: &str) -> bool {
 
 /// Python wraps these steps in `try`/`except` at the call site: log and continue.
 fn logged(step: &str, result: Result<(), HandlerError>) {
-    if let Err(error) = result {
-        tracing::warn!(%error, "AfterTool {step} failed");
+    if result.is_err() {
+        tracing::warn!("AfterTool {step} failed");
     }
 }
 

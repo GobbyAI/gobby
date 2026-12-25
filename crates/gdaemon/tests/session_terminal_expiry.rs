@@ -1090,7 +1090,7 @@ fn expiry_rechecks_the_holder_under_the_row_lock() -> anyhow::Result<()> {
 }
 
 /// A lease whose effects no announcement may use.
-struct NoEffects;
+pub(super) struct NoEffects;
 
 impl TerminalEffects for NoEffects {
     fn terminal(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {
