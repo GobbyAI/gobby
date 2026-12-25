@@ -40,6 +40,7 @@ use gobby_core::{
     },
     route_family::{BoxFut, RouteFamily},
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_memory::{
     MemoryFamily,
@@ -63,6 +64,9 @@ use tokio::{
 const SLOT: RecoverySlot = RecoverySlot::MemoryProjectionRepair;
 const SCOPES: &str = include_str!("fixtures/mem2/background.json");
 const BUDGET: Duration = Duration::from_secs(20);
+const DEPLOYMENT: &str = "
+    INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+    VALUES ('scope-repair-fixture', 1, 'fixture');";
 
 struct NoPublisher;
 
@@ -78,7 +82,7 @@ async fn database() -> RunDatabase {
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("use an isolated test hub");
         let identity = schema_identity();
-        start_migrated_run_database(
+        let database = start_migrated_run_database(
             &guard,
             identity.runner_protocol_version,
             &identity.root_hash,
@@ -88,7 +92,12 @@ async fn database() -> RunDatabase {
                 Ok(())
             },
         )
-        .expect("clone migrated database for scope repair")
+        .expect("clone migrated database for scope repair");
+        connect_readwrite_without_grant(database.url())
+            .expect("connect to the isolated database")
+            .batch_execute(DEPLOYMENT)
+            .expect("seed the current deployment");
+        database
     })
     .await
     .expect("join isolated database setup")
@@ -111,7 +120,8 @@ async fn context(
                 acquire_timeout: Duration::from_secs(2),
             },
         )
-        .expect("build isolated scope repair pool"),
+        .expect("build isolated scope repair pool")
+        .with_fence(WriteFence::new("scope-repair-fixture", 1)),
     );
     let mut extensions = Extensions::new();
     extensions.insert(registry);
