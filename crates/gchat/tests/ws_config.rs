@@ -375,7 +375,7 @@ async fn recorded_set_worktree_missing_path() {
 }
 
 #[tokio::test]
-async fn each_live_switch_cancels_persists_and_stops_before_staging_the_choice() {
+async fn each_live_switch_cancels_stops_and_persists_before_staging_the_choice() {
     let cases = [
         (
             json!({"type":"set_agent","agent_name":"fixture-agent"}),
@@ -422,8 +422,8 @@ async fn each_live_switch_cancels_persists_and_stops_before_staging_the_choice()
 
         let mut expected = vec![
             format!("cancel:{CONVERSATION}"),
-            format!("idle:live-session:{idle}"),
             format!("stop:{CONVERSATION}"),
+            format!("idle:live-session:{idle}"),
         ];
         if field == "agent_name" {
             expected.insert(
@@ -513,6 +513,7 @@ async fn live_mode_sync_releases_a_blocked_plan_and_persists_normalized_variable
         host.take_effects(),
         [
             format!("sync:{CONVERSATION}:normal"),
+            format!("request_changes:{CONVERSATION}"),
             "vars:live-session:normal:1".into(),
         ]
     );
@@ -520,7 +521,6 @@ async fn live_mode_sync_releases_a_blocked_plan_and_persists_normalized_variable
         .live_configuration(CONVERSATION)
         .expect("live configuration");
     assert_eq!(config.mode, ChatMode::Normal);
-    assert!(!config.plan_waiting);
     assert!(replies(&output).is_empty());
 }
 

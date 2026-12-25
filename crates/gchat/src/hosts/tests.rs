@@ -566,7 +566,9 @@ async fn activation_precedes_the_first_prompt_even_after_live_expiry() {
             .calls()
             .ends_with(&["activate".into(), "stream first".into()])
     );
-    interactions::approve_always(&rig, &callbacks).await;
+    interactions::approve_always(&rig, &callbacks)
+        .await
+        .unwrap();
     rig.fake.ended.store(true, Ordering::SeqCst);
     rig.send("chat_message", "again").await;
     tokio::time::timeout(WAIT, rig.fake.started.notified())

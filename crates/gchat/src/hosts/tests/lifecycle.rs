@@ -31,7 +31,7 @@ fn runtime_shutdown_releases_waiters_without_spawning_an_interrupt() {
     runtime.block_on(async {
         tokio::select! {
             _ = &mut approval => panic!("provider returned early"),
-            () = super::interactions::wait_for_prompt(&rig) => {}
+            result = super::interactions::wait_for_prompt(&rig) => result.unwrap(),
         }
     });
     drop(runtime);
@@ -130,6 +130,17 @@ async fn disconnect_and_configuration_cancel_interrupt_once_and_revoke_hooks() {
     }
 }
 
+async fn assert_successor_waits(rig: &Rig, mut next: std::pin::Pin<&mut impl Future<Output = ()>>) {
+    for _ in 0..20 {
+        tokio::select! {
+            biased;
+            () = &mut next => panic!("successor returned while interrupt was held"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(!rig.fake.calls().iter().any(|call| call == "stream second"));
+    }
+}
+
 #[tokio::test]
 async fn stop_and_supersede_join_the_guard_interrupt_before_a_successor() {
     for stop in [false, true] {
@@ -147,7 +158,7 @@ async fn stop_and_supersede_join_the_guard_interrupt_before_a_successor() {
             result = tokio::time::timeout(WAIT, rig.fake.interrupted.notified()) => result.unwrap(),
         }
         assert!(callbacks.hooks(TURN).is_err());
-        assert!(!rig.fake.calls().iter().any(|call| call == "stream second"));
+        assert_successor_waits(&rig, next.as_mut()).await;
         rig.fake.resume_interrupt.notify_one();
         tokio::time::timeout(WAIT, next).await.unwrap();
         tokio::time::timeout(WAIT, rig.fake.started.notified())
@@ -295,11 +306,7 @@ async fn successor_waits_for_a_dropped_caller_turn_to_finish_interrupting() {
         .await
         .unwrap();
     let mut next = Box::pin(rig.send("chat_message", "second"));
-    tokio::select! {
-        () = &mut next => panic!("successor returned while interrupt was held"),
-        () = tokio::task::yield_now() => {}
-    }
-    assert!(!rig.fake.calls().iter().any(|call| call == "stream second"));
+    assert_successor_waits(&rig, next.as_mut()).await;
     rig.fake.resume_interrupt.notify_one();
     tokio::time::timeout(WAIT, next).await.unwrap();
     tokio::time::timeout(WAIT, rig.fake.started.notified())
@@ -321,7 +328,7 @@ async fn reset_refuses_pending_interactions_and_reloads_stored_keys() {
     let callbacks = rig.start().await;
     let pending = callbacks.approval(TURN, "a", "Write");
     let reset = async {
-        super::interactions::wait_for_prompt(&rig).await;
+        super::interactions::wait_for_prompt(&rig).await.unwrap();
         assert!(
             rig.runtime
                 .reset_caller_conversation(&Caller::BreakGlass, ID)

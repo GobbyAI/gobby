@@ -1,7 +1,9 @@
 use super::*;
 use crate::hosts::interactions::{
-    APPROVAL_LIMIT, PERSIST_LIMIT, PLAN_LIMIT, PlanOutcome, QUESTION_LIMIT,
+    APPROVAL_LIMIT, PERSIST_LIMIT, PLAN_LIMIT, PlanOutcome, PlanState, QUESTION_LIMIT,
+    extract_marked_plan, should_supersede_pending_plan,
 };
+use crate::ws_config::ChatMode;
 
 fn tool(id: &str, decision: ToolDecision) -> ChatDecision<'_> {
     ChatDecision::Tool {
@@ -23,27 +25,31 @@ fn questions() -> Value {
     json!({"questions":[{"question":SECRET}],"answers":{"x":"model supplied"}})
 }
 
-pub(super) async fn wait_for_prompt(rig: &Rig) {
+pub(super) async fn wait_for_prompt(rig: &Rig) -> Result<(), tokio::time::error::Elapsed> {
     tokio::time::timeout(WAIT, async {
         while rig.pending().await.is_none() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("pending interaction must be reconnectable");
 }
 
-pub(super) async fn approve_always(rig: &Rig, callbacks: &Callbacks) {
+pub(super) async fn approve_always(
+    rig: &Rig,
+    callbacks: &Callbacks,
+) -> Result<(), tokio::time::error::Elapsed> {
     let pending = callbacks.approval(TURN, "a", "Write");
     let decision = async {
-        wait_for_prompt(rig).await;
+        wait_for_prompt(rig).await?;
         assert_eq!(
             rig.decide(&target(), tool("a", ToolDecision::ApproveAlways))
                 .await,
             DecisionOutcome::Quiet
         );
+        Ok(())
     };
-    let (result, ()) = tokio::join!(pending, decision);
+    let (result, prompted) = tokio::join!(pending, decision);
+    prompted?;
     assert!(result.is_ok());
     assert!(
         rig.fake
@@ -54,6 +60,7 @@ pub(super) async fn approve_always(rig: &Rig, callbacks: &Callbacks) {
         rig.hosts.tool_policy(&target()).approved_tools,
         ["stored", "Write"]
     );
+    Ok(())
 }
 
 #[tokio::test]
@@ -81,7 +88,7 @@ async fn policy_reads_current_rules_and_approval_without_a_database_round_trip()
     *rig.fake.rules.lock().unwrap() = None;
     assert!(rig.hosts.tool_policy(&target()).global_rules.is_empty());
     assert_eq!(calls, rig.fake.calls());
-    approve_always(&rig, &callbacks).await;
+    approve_always(&rig, &callbacks).await.unwrap();
 }
 
 #[tokio::test]
@@ -96,7 +103,7 @@ async fn approval_decides_once_and_failed_persistence_denies() {
         rig.fake.persist_failed.store(true, Ordering::SeqCst);
         let wait = callbacks.approval(TURN, "a", "Write");
         let answer = async {
-            wait_for_prompt(&rig).await;
+            wait_for_prompt(&rig).await.unwrap();
             rig.decide(&target(), tool("a", decision)).await
         };
         let (result, outcome) = tokio::join!(wait, answer);
@@ -131,7 +138,7 @@ async fn two_approvals_and_reconnect_are_exactly_scoped() {
     let first = callbacks.approval(TURN, "a", "Read");
     let second = callbacks.approval(TURN, "b", "Write");
     let decisions = async {
-        wait_for_prompt(&rig).await;
+        wait_for_prompt(&rig).await.unwrap();
         let snapshot = rig.pending().await.unwrap();
         assert_eq!(snapshot.target, target());
         assert_eq!(snapshot.interactions.len(), 2);
@@ -191,7 +198,7 @@ async fn dropped_waiter_leaves_nothing_to_approve() {
     let mut pending = Box::pin(callbacks.approval(TURN, "a", "Write"));
     tokio::select! {
         _ = &mut pending => panic!("approval returned before a decision"),
-        () = wait_for_prompt(&rig) => {}
+        result = wait_for_prompt(&rig) => result.unwrap(),
     }
     drop(pending);
     assert!(rig.pending().await.is_none());
@@ -208,7 +215,7 @@ async fn unknown_wire_decision_declines_without_persisting() {
     let rig = Rig::new();
     let callbacks = rig.start().await;
     let decision = async {
-        wait_for_prompt(&rig).await;
+        wait_for_prompt(&rig).await.unwrap();
         let kind = "tool_approval_response";
         let frame =
             json!({"type":kind,"conversation_id":ID,"tool_call_id":"a","decision":"unknown"});
@@ -241,7 +248,7 @@ async fn plan_decisions_consume_the_prompt_once() {
             PlanDecision::RequestChanges {
                 feedback: Some(SECRET),
             },
-            PlanOutcome::Changes,
+            PlanOutcome::Changes(Some(SECRET.into())),
         ),
     ] {
         let waiting = callbacks.plan(TURN, "plan", plan());
@@ -250,7 +257,7 @@ async fn plan_decisions_consume_the_prompt_once() {
             decision,
         };
         let answer = async {
-            wait_for_prompt(&rig).await;
+            wait_for_prompt(&rig).await.unwrap();
             assert_eq!(rig.pending().await.unwrap().plan.unwrap().content, SECRET);
             assert!(matches!(
                 rig.decide(&target(), decision).await,
@@ -331,7 +338,7 @@ async fn exact_question_id_replaces_model_answers() {
     let callbacks = rig.start().await;
     let answers = json!({"x":"user supplied"});
     let answer = async {
-        wait_for_prompt(&rig).await;
+        wait_for_prompt(&rig).await.unwrap();
         let answers = answers.as_object().unwrap();
         assert_eq!(
             rig.decide(
@@ -367,7 +374,7 @@ async fn stop_refuses_pending_interactions_and_revokes_callbacks() {
     let rig = Rig::new();
     let callbacks = rig.start().await;
     let end = async {
-        wait_for_prompt(&rig).await;
+        wait_for_prompt(&rig).await.unwrap();
         rig.send("stop_chat", TURN).await;
     };
     let (approval, question, plan, ()) = tokio::join!(
@@ -404,7 +411,7 @@ async fn end_joins_approval_writes_or_fails_without_storing_effects() {
             rig.fake.hold_persist.store(true, Ordering::SeqCst);
             let approval = callbacks.approval(TURN, "a", "Write");
             let end = async {
-                wait_for_prompt(&rig).await;
+                wait_for_prompt(&rig).await.unwrap();
                 rig.frames();
                 let identity = target();
                 let mut answer =
@@ -459,6 +466,121 @@ async fn end_joins_approval_writes_or_fails_without_storing_effects() {
                 assert_eq!(rig.hosts.tool_policy(&target()).approved_tools, ["stored"]);
             }
         }
+    }
+}
+
+#[test]
+fn marked_plan_distinguishes_empty_body_from_no_marker() {
+    assert_eq!(
+        extract_marked_plan("MCP stands for Model Context Protocol."),
+        None
+    );
+    for (text, body) in [
+        ("<proposed_plan></proposed_plan>", ""),
+        ("<proposed_plan>   \n </proposed_plan>", ""),
+        (
+            "Here it is:\n<proposed_plan>## Plan\n1. Do it</proposed_plan>\nThoughts?",
+            "## Plan\n1. Do it",
+        ),
+        ("<Proposed_Plan>the plan</PROPOSED_PLAN>", "the plan"),
+        ("<proposed_plan>## Plan\n1. Do it", "## Plan\n1. Do it"),
+    ] {
+        assert_eq!(extract_marked_plan(text), Some(body));
+    }
+}
+
+#[test]
+fn pending_plan_prefers_structured_content_and_fuller_prose() {
+    assert!(should_supersede_pending_plan(None, "first", false));
+    for (current, text, structured, expected) in [
+        (("first", false), "first", true, false),
+        (("first", false), "new", true, true),
+        (("first", true), "new", true, true),
+        (("first", true), "a longer revision", false, false),
+        (("first", false), "new", false, false),
+        (("first", false), "other", false, true),
+        (("first", false), "a longer revision", false, true),
+        (("éé", false), "abc", false, true),
+    ] {
+        assert_eq!(
+            should_supersede_pending_plan(Some(current), text, structured),
+            expected
+        );
+    }
+}
+
+#[test]
+fn plan_context_carries_feedback_until_delivery_and_distinguishes_approval() {
+    let mut plan = PlanState::default();
+    plan.set_mode(ChatMode::Plan);
+    plan.request_changes(Some("Do it better"));
+    let active = plan.context(ChatMode::Plan).expect("active plan context");
+    assert_eq!(
+        active,
+        concat!(
+            "<plan-mode status=\"active\">\n",
+            "You are in PLAN MODE. Your role is to research and design, not execute.\n\n",
+            "ALLOWED: Read, Glob, Grep, gcode via Bash for code navigation (gcode outline/search/symbol), read-only Bash (ls, cat, grep, git status/log/diff, find)\n",
+            "BLOCKED: Edit, Write, NotebookEdit, write/destructive Bash/exec_command\n\n",
+            "Answer questions normally. Only produce a plan when the user asks you to plan, design, or build something.\n\n",
+            "When you do present a plan, structure it with:\n",
+            "1. Summary of changes needed\n",
+            "2. Files to modify and what changes to make\n",
+            "3. Implementation order\n",
+            "4. Verification steps\n\n",
+            "When you present a plan as message text, the message MUST use this exact format:\n",
+            "<proposed_plan>\n...the full plan...\n</proposed_plan>\n",
+            "Without the <proposed_plan> wrapper the plan cannot reach the user's approval UI and is lost. Never wrap answers or status text in these tags.\n",
+            "A plan delivered through a structured plan tool (ExitSpecMode, plan_update) is submitted as plain content — no tags.\n",
+            "The user will approve or request changes via the chat UI.\n\n",
+            "USER FEEDBACK on previous plan:\nDo it better\n",
+            "Address the feedback and present the revised plan. Prose plans go wrapped in <proposed_plan> tags again; structured plan tools (ExitSpecMode, plan_update) submit plain content.\n",
+            "</plan-mode>"
+        )
+    );
+    assert_eq!(
+        plan.context(ChatMode::Plan).as_deref(),
+        Some(active.as_str())
+    );
+    plan.clear_feedback();
+    assert!(
+        !plan
+            .context(ChatMode::Plan)
+            .unwrap()
+            .contains("Do it better")
+    );
+    plan.approve(ChatMode::Normal);
+    assert_eq!(
+        plan.context(ChatMode::Plan).as_deref(),
+        Some(concat!(
+            "<plan-mode status=\"approved\">\n",
+            "The user has approved your plan, but you are still in PLAN MODE.\n",
+            "Do not execute changes until the session is explicitly switched to YOLO.\n",
+            "</plan-mode>"
+        ))
+    );
+    for mode in [ChatMode::Normal, ChatMode::Bypass] {
+        assert_eq!(plan.context(mode), None);
+    }
+}
+
+#[test]
+fn plan_approved_is_reported_once_only_after_leaving_plan_mode() {
+    let mut plan = PlanState::default();
+    for mode in [ChatMode::Normal, ChatMode::Bypass] {
+        plan.set_mode(ChatMode::Plan);
+        plan.approve(mode);
+        assert_eq!(plan.take_approved_mode(ChatMode::Plan), None);
+        plan.set_mode(mode);
+        assert_eq!(plan.take_approved_mode(mode), Some(mode));
+        assert_eq!(plan.take_approved_mode(mode), None);
+        plan.set_mode(ChatMode::Plan);
+        plan.set_mode(mode);
+        assert_eq!(plan.take_approved_mode(mode), None);
+        plan.set_mode(ChatMode::Plan);
+        plan.approve(mode);
+        plan.set_mode(ChatMode::Plan);
+        assert_eq!(plan.take_approved_mode(mode), None);
     }
 }
 

@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use super::state::Callbacks;
 use crate::turn_hooks::ToolRefusal;
+use crate::ws_config::ChatMode;
 use crate::ws_reconnect::ReconnectPlan;
 
 pub const APPROVAL_LIMIT: Duration = Duration::from_secs(300);
@@ -15,8 +16,43 @@ pub const PERSIST_LIMIT: Duration = Duration::from_secs(5);
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlanOutcome {
     Approved,
-    Changes,
+    Changes(Option<String>),
     TimedOut,
+}
+
+pub fn extract_marked_plan(_text: &str) -> Option<&str> {
+    None
+}
+
+pub fn should_supersede_pending_plan(
+    _current: Option<(&str, bool)>,
+    _text: &str,
+    _structured: bool,
+) -> bool {
+    false
+}
+
+#[derive(Default)]
+pub struct PlanState {
+    pending_mode: Option<ChatMode>,
+}
+
+impl PlanState {
+    pub fn set_mode(&mut self, _mode: ChatMode) {}
+
+    pub fn request_changes(&mut self, _feedback: Option<&str>) {}
+
+    pub fn clear_feedback(&mut self) {}
+
+    pub fn approve(&mut self, _mode: ChatMode) {}
+
+    pub fn context(&self, _mode: ChatMode) -> Option<String> {
+        None
+    }
+
+    pub fn take_approved_mode(&mut self, _mode: ChatMode) -> Option<ChatMode> {
+        self.pending_mode.take()
+    }
 }
 
 impl Callbacks {

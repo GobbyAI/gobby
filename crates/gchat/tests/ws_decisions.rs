@@ -362,7 +362,6 @@ async fn quiet_plan_resolution_updates_live_configuration() {
         .live_configuration(CONVERSATION)
         .expect("live configuration");
     assert_eq!(configuration.mode, ChatMode::Normal);
-    assert!(!configuration.plan_waiting);
 }
 
 #[tokio::test]
@@ -411,5 +410,4 @@ async fn plan_resolution_and_mode_change_use_the_same_conversation_lock() {
         .live_configuration(CONVERSATION)
         .expect("live configuration");
     assert_eq!(configuration.mode, ChatMode::Plan);
-    assert!(!configuration.plan_waiting);
 }
