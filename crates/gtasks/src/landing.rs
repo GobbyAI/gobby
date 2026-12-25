@@ -21,7 +21,7 @@ use gobby_core::daemon_git::DaemonGit;
 use gobby_core::family::FramePublisher;
 use gobby_core::json::{Json, PYTHON, dumps};
 use gobby_core::mcp::ToolError;
-use gobby_core::postgres_pool::{DedicatedSession, Pool, TransactionError};
+use gobby_core::postgres_pool::{DedicatedSession, FenceCapture, Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use tokio_postgres::{Client, Error};
@@ -156,8 +156,9 @@ pub(crate) async fn land_commit(
     };
     let key = format!("main_checkout_landing:{project}");
     let mut lock = landing_lock(pool, &key).await?;
-    // Its own task: a cancelled call must not free the lock while a landing is under way.
-    let landed = tokio::spawn(async move {
+    // Its own task: a cancelled call must not free the lock while a landing is under way. It
+    // carries the request's write fence, so it never lands under a later lease.
+    let landed = tokio::spawn(FenceCapture::carry(async move {
         let mut notice = None;
         let answer = landing.run(&mut lock, &mut notice).await;
         // The drop frees the lock too, but only once the server sees the connection close.
@@ -167,7 +168,7 @@ pub(crate) async fn land_commit(
             notify_parent(&landing.pool, publisher.as_ref(), task, notice).await;
         }
         answer
-    });
+    }));
     landed
         .await
         .map_err(|_| raised("The landing did not finish."))?

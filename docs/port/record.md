@@ -8195,6 +8195,8 @@ The exception covers the deletions and the rewrites they required, with no other
   - Branch `0.5.0`: native generates no version bump, so it refuses with `binary_version_generation_failed` before any ref moves. This includes a landing from a linked tree, which Python lands without a bump. Recovery still verifies the version bump receipts and commits already recorded there.
   - Shared with Python, not a difference: the lease is read again as the last database step before `git merge --ff-only`. This narrows the window in which a lost lease can still move the ref and does not close it.
   - The recorded case `tasks_mcp_land_commit_ok` predates `worktree_merged`, which Python has answered since `6fb596f2e5`. The recording keeps its bytes and provenance; the native parity row adds the key as a current-contract witness.
+  - Owed before activation: proof of what a daemon stop does to a landing whose `git merge` is running. Nothing waits for that task today, so either the stop waits for it, or a row shows that a later call recovers it.
+  - Owed before activation: whatever binds the `LandingMessages` port must write through the pool's write fence. The port has no production implementation yet.
 <!-- gport:end found:B0-CLOSE -->
 
 ### CP-TEMPLATE-REVIEW
