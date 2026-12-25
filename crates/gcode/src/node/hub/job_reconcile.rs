@@ -48,8 +48,7 @@ pub struct NightlyReconcileReceipt {
     pub finished_at: String,
 }
 
-/// The gcode steps one attempt makes. Each error is the step's failure text.
-/// Project-scoped operations used by the nightly reconciliation algorithm.
+/// The project-scoped gcode steps one reconciliation attempt makes.
 pub trait ReconcileGateway {
     /// The dry-run JSON report `gcode vector reconcile --format json` prints.
     fn dry_run(&mut self) -> Result<Value, String>;

@@ -17,7 +17,7 @@ use super::child::redact;
 use super::maintenance::{Eligibility, MaintenanceLaunch, resolve_indexed_project};
 use super::run::{JobOutcome, JobSlot};
 use super::sync::{IndexedProject, StoreError};
-use command::ScopedGcode;
+use command::{ScopedGcode, UNCONFIRMED_CHILD};
 
 mod command;
 
@@ -188,7 +188,19 @@ impl Pass {
                 redact(&error)
             );
         }
-        result.map(Some)
+        let (receipt, unconfirmed) = result?;
+        if let Err(error) = self.store.record_receipt(&receipt) {
+            log::warn!(
+                "Nightly repair {} could not record the receipt for {}: {}",
+                self.run_id,
+                project.id,
+                redact(&error.to_string())
+            );
+        }
+        if unconfirmed {
+            return Err(UNCONFIRMED_CHILD.to_owned());
+        }
+        Ok(Some(()))
     }
 
     fn repair_with_lease(
@@ -196,7 +208,7 @@ impl Pass {
         project_id: &str,
         root: &Path,
         environment: &gobby_core::child::ProviderEnvironment,
-    ) -> Result<(), String> {
+    ) -> Result<(NightlyReconcileReceipt, bool), String> {
         self.check_stop()?;
         let mut gcode = ScopedGcode::new(
             &self.runtime,
@@ -215,15 +227,7 @@ impl Pass {
             &self.settings.receipt_dir,
             &mut || self.check_stop(),
         );
-        if let Err(error) = self.store.record_receipt(&receipt) {
-            log::warn!(
-                "Nightly repair {} could not record the receipt for {}: {}",
-                self.run_id,
-                project_id,
-                redact(&error.to_string())
-            );
-        }
-        Ok(())
+        Ok((receipt, gcode.cleanup_unconfirmed()))
     }
 
     fn check_stop(&self) -> Result<(), String> {

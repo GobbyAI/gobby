@@ -13,6 +13,8 @@ use tokio::runtime::Handle;
 use super::super::child::{STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact};
 use super::super::sync::{FailureKind, ProjectionFailure};
 
+pub(super) const UNCONFIRMED_CHILD: &str = "gcode child cleanup could not be confirmed";
+
 pub(super) struct ScopedGcode<'a> {
     runtime: &'a Handle,
     binary: &'a Path,
@@ -20,6 +22,7 @@ pub(super) struct ScopedGcode<'a> {
     env: &'a ProviderEnvironment,
     timeout: Duration,
     cancel: &'a CancelSignal,
+    cleanup_unconfirmed: bool,
 }
 
 impl<'a> ScopedGcode<'a> {
@@ -38,6 +41,7 @@ impl<'a> ScopedGcode<'a> {
             env,
             timeout,
             cancel,
+            cleanup_unconfirmed: false,
         }
     }
 
@@ -47,6 +51,12 @@ impl<'a> ScopedGcode<'a> {
     }
 
     fn execute(&mut self, args: Vec<OsString>) -> Result<Vec<u8>, ProjectionFailure> {
+        if self.cleanup_unconfirmed {
+            return Err(ProjectionFailure::new(
+                FailureKind::Command,
+                UNCONFIRMED_CHILD,
+            ));
+        }
         let outcome = self.runtime.block_on(run_command(
             self.binary,
             self.root,
@@ -59,7 +69,12 @@ impl<'a> ScopedGcode<'a> {
     }
 
     fn result(&mut self, outcome: RunOutcome) -> Result<Vec<u8>, ProjectionFailure> {
+        self.cleanup_unconfirmed |= unconfirmed(&outcome);
         command_result(outcome, self.timeout)
+    }
+
+    pub(super) fn cleanup_unconfirmed(&self) -> bool {
+        self.cleanup_unconfirmed
     }
 
     fn projection(&mut self, command: &[&str], flags: Vec<OsString>) -> Result<Value, String> {
@@ -164,17 +179,19 @@ async fn run_command(
 }
 
 fn command_result(outcome: RunOutcome, timeout: Duration) -> Result<Vec<u8>, ProjectionFailure> {
-    let (code, capture, cleanup) = match outcome {
-        RunOutcome::Exited {
-            code,
-            capture,
-            cleanup,
-        } => (code, capture, cleanup),
+    if unconfirmed(&outcome) {
+        let kind = if matches!(outcome, RunOutcome::TimedOut { .. }) {
+            FailureKind::Timeout
+        } else {
+            FailureKind::Command
+        };
+        return Err(ProjectionFailure::new(kind, UNCONFIRMED_CHILD));
+    }
+    let (code, capture) = match outcome {
+        RunOutcome::Exited { code, capture, .. } => (code, capture),
         RunOutcome::Signaled {
-            signal,
-            capture,
-            cleanup,
-        } => (-signal, capture, cleanup),
+            signal, capture, ..
+        } => (-signal, capture),
         RunOutcome::TimedOut { capture, .. } => {
             let stderr = String::from_utf8_lossy(&capture.stderr);
             let tail = final_error_block(stderr.trim());
@@ -198,12 +215,6 @@ fn command_result(outcome: RunOutcome, timeout: Duration) -> Result<Vec<u8>, Pro
             ));
         }
     };
-    if cleanup == Cleanup::Unconfirmed {
-        return Err(ProjectionFailure::new(
-            FailureKind::Command,
-            "gcode child cleanup could not be confirmed",
-        ));
-    }
     if code != 0 {
         return Err(classify(
             code,
@@ -224,6 +235,17 @@ fn command_result(outcome: RunOutcome, timeout: Duration) -> Result<Vec<u8>, Pro
         ));
     }
     Ok(capture.stdout)
+}
+
+fn unconfirmed(outcome: &RunOutcome) -> bool {
+    match outcome {
+        RunOutcome::Exited { cleanup, .. }
+        | RunOutcome::Signaled { cleanup, .. }
+        | RunOutcome::TimedOut { cleanup, .. }
+        | RunOutcome::Cancelled { cleanup, .. }
+        | RunOutcome::StageUnmet { cleanup, .. } => *cleanup == Cleanup::Unconfirmed,
+        RunOutcome::SpawnFailed(_) => false,
+    }
 }
 
 #[cfg(test)]
