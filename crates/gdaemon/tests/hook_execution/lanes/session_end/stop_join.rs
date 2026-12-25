@@ -27,6 +27,7 @@ use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::state::RuntimeState;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::AdapterExecutionError;
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout};
 
@@ -66,7 +67,22 @@ fn managed_hub() -> Result<Hub> {
     managed(summarized(Hub::new(Some(HUB))?)?)
 }
 
+/// The step workflow as `insert_step_instance` (crates/gagents/src/step_instances.rs:86) stores
+/// it: from the normalized agent definition.
+fn step_snapshot() -> Result<Value> {
+    let definition = json!({
+        "name": "end-fixture",
+        "prompts": {"agent": "Synthetic prompt"},
+        "workflows": {"rule_selectors": {}},
+        "step_workflow": {"variables": {}, "steps": [{"name": "work"}]},
+    });
+    let definition = AgentDefinitionBody::validate(definition, InputMode::IgnoreExtras)
+        .map_err(|issues| anyhow!("invalid step fixture: {issues:?}"))?;
+    Ok(definition.normalized()["step_workflow"].clone())
+}
+
 fn managed(hub: Hub) -> Result<Hub> {
+    let snapshot = step_snapshot()?;
     hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
     connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
         "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
@@ -80,8 +96,9 @@ fn managed(hub: Hub) -> Result<Hub> {
          VALUES ('{TERMINAL}', 'native', 'gobby', 'live', 'session-end-seat', '{HUB}',
                  '{PROJECT}', '{SESSION}', '{{\"host_terminal_id\":\"end-seat\"}}',
                  'end-seat', 'end-epoch');
-         INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json)
-         VALUES (gen_random_uuid(), '{SESSION}', 'end-fixture', '{{}}');
+         INSERT INTO agent_step_instances (id, session_id, agent_name, current_step, variables,
+                                           snapshot_json)
+         VALUES (gen_random_uuid(), '{SESSION}', 'end-fixture', 'work', '{{}}', '{snapshot}');
          INSERT INTO tasks (id, project_id, title, seq_num, labels, validation_criteria)
          VALUES ('{TASK}', '{PROJECT}', 'Synthetic planning', 7,
                  '[\"interactive:planning-in-progress:{SESSION}\",\"retained\"]', 'fixture');
