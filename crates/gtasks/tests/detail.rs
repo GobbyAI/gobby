@@ -751,11 +751,7 @@ fn build_repo(home: &Path) -> (PathBuf, [String; 3]) {
 
 /// Links ROOT to one commit of a checkout on MACHINE, with one manual and one stale observed
 /// file, and binds `update_observed_files` as the daemon of MACHINE.
-async fn observed_files_registry(
-    client: &Client,
-    url: &str,
-    home: &Path,
-) -> Result<ToolRegistry> {
+async fn observed_files_registry(client: &Client, url: &str, home: &Path) -> Result<ToolRegistry> {
     let (repo, [_, linked, _]) = build_repo(home);
     let repo = repo.to_str().expect("UTF-8 fixture path");
     seed_machines(client).await?;
