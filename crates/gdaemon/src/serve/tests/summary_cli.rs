@@ -1,7 +1,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,7 +33,9 @@ fn native_install_summarizes_active_and_expired_rows_through_codex() -> Result<(
         with_hub(async |pool, machine| summary_rows(pool, machine).await.unwrap());
         return Ok(());
     }
-    run_isolated("native_install_summarizes_active_and_expired_rows_through_codex")
+    let child = run_isolated("native_install_summarizes_active_and_expired_rows_through_codex")?;
+    assert!(fixture_succeeded(&child), "{}", fixture_diagnostics(&child));
+    Ok(())
 }
 
 #[test]
@@ -42,10 +44,12 @@ fn native_cli_slots_reopen_after_error_timeout_and_drop() -> Result<()> {
         with_hub(async |pool, machine| gate_rows(pool, machine).await.unwrap());
         return Ok(());
     }
-    run_isolated("native_cli_slots_reopen_after_error_timeout_and_drop")
+    let child = run_isolated("native_cli_slots_reopen_after_error_timeout_and_drop")?;
+    assert!(fixture_succeeded(&child), "{}", fixture_diagnostics(&child));
+    Ok(())
 }
 
-fn run_isolated(test: &str) -> Result<()> {
+fn run_isolated(test: &str) -> Result<Output> {
     let database = gobby_test_support::hub_guard::database_url_for_tests()?;
     let home = tempfile::tempdir()?;
     let bin = home.path().join("bin");
@@ -88,7 +92,7 @@ exit 1
     let (_, module) = module_path!()
         .split_once("::")
         .context("test module path")?;
-    let child = Command::new(std::env::current_exe()?)
+    Ok(Command::new(std::env::current_exe()?)
         .env_clear()
         .env(CHILD, "1")
         .env("DATABASE_URL", database)
@@ -100,14 +104,20 @@ exit 1
         .current_dir(home.path())
         .arg("--exact")
         .arg(format!("{module}::{test}"))
-        .output()?;
-    let stdout = String::from_utf8_lossy(&child.stdout);
-    assert!(
-        child.status.success() && stdout.contains("test result: ok. 1 passed;"),
-        "native summary child failed\n{stdout}\n{}",
+        .output()?)
+}
+
+fn fixture_succeeded(child: &Output) -> bool {
+    child.status.success()
+        && String::from_utf8_lossy(&child.stdout).contains("test result: ok. 1 passed;")
+}
+
+fn fixture_diagnostics(child: &Output) -> String {
+    format!(
+        "native summary child failed\n{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
         String::from_utf8_lossy(&child.stderr)
-    );
-    Ok(())
+    )
 }
 
 async fn summary_rows(pool: Arc<Pool>, machine: Uuid) -> Result<()> {
