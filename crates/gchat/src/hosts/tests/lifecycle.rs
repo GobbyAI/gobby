@@ -3,6 +3,7 @@ use crate::ws_config::{
     AttachedConfig, ConfigEffect, ConfigError, ConfigWorktree, PersonaDelivery, WorktreeSelector,
 };
 use crate::ws_heartbeat::LiveConversation;
+use gobby_core::family::websocket::{WsDisconnectReason, WsLifecyclePort};
 
 fn seed_context(rig: &Rig) {
     rig.runtime.register_conversation(
@@ -477,6 +478,10 @@ async fn dropped_switch_finishes_under_the_configuration_lock() {
             result = tokio::time::timeout(WAIT, rig.fake.stopped.notified()) => result.unwrap(),
         }
         drop(change);
+        rig.runtime
+            .disconnected(&rig.connection, WsDisconnectReason::SocketClose)
+            .await
+            .unwrap();
         rig.fake.resume_stop.notify_one();
         tokio::time::timeout(WAIT, async {
             while rig.runtime.conversation(ID).is_some() {
@@ -485,11 +490,45 @@ async fn dropped_switch_finishes_under_the_configuration_lock() {
         })
         .await
         .expect("switch must finish after the socket closes");
+        let lock = rig
+            .runtime
+            .configuration_lock(&crate::ws_config::ConfigTarget::Conversation(ID.into()));
+        let _guard = tokio::time::timeout(WAIT, lock.lock()).await.unwrap();
+        assert_eq!(
+            rig.runtime.connection_conversation_id(rig.connection.id),
+            None
+        );
         assert!(
             rig.fake
                 .calls()
                 .ends_with(&["stop conversation".into(), "store".into()])
         );
         assert!(rig.frames().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn late_end_of_an_abandoned_turn_leaves_the_successor_running() {
+    for reason in [TurnEnd::Stop, TurnEnd::Superseded] {
+        let rig = Rig::new();
+        let callbacks = rig.start().await;
+        let identity = target();
+        let late = rig.hosts.end(&identity, reason);
+        rig.runtime.disconnect_turns(rig.connection.id).await;
+        rig.send("chat_message", "second").await;
+        tokio::time::timeout(WAIT, rig.fake.started.notified())
+            .await
+            .unwrap();
+        assert!(callbacks.hooks("second").is_ok());
+        tokio::time::timeout(WAIT, late).await.unwrap().unwrap();
+        assert!(callbacks.hooks("second").is_ok());
+        assert_eq!(
+            rig.fake
+                .calls()
+                .iter()
+                .filter(|call| *call == "interrupt")
+                .count(),
+            1
+        );
     }
 }

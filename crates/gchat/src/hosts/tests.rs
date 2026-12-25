@@ -87,6 +87,7 @@ struct Fake {
     read_failed: AtomicBool,
     activation_failed: AtomicBool,
     persist_failed: AtomicBool,
+    panic_persist: AtomicBool,
     interrupt_failed: AtomicBool,
     stop_failed: AtomicBool,
     already_gone: AtomicBool,
@@ -193,6 +194,10 @@ impl HostPorts for Fake {
             );
             self.record(&format!("persist {key}"));
             self.persisting.notify_one();
+            assert!(
+                !self.panic_persist.load(Ordering::SeqCst),
+                "fixture persistence panic"
+            );
             if self.hold_persist.load(Ordering::SeqCst) {
                 self.resume_persist.notified().await;
             }

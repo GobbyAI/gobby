@@ -116,6 +116,29 @@ async fn approval_decides_once_and_failed_persistence_denies() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn panicking_approval_write_releases_teardown() {
+    let rig = Rig::new();
+    let callbacks = rig.start().await;
+    rig.fake.panic_persist.store(true, Ordering::SeqCst);
+    let decision = async {
+        wait_for_prompt(&rig).await.unwrap();
+        rig.decide(&target(), tool("a", ToolDecision::ApproveAlways))
+            .await
+    };
+    let (approval, outcome) = tokio::join!(callbacks.approval(TURN, "a", "Write"), decision);
+    assert_eq!(outcome, DecisionOutcome::Quiet);
+    assert!(approval.is_err());
+    assert_eq!(rig.hosts.tool_policy(&target()).approved_tools, ["stored"]);
+    rig.send("clear_chat", TURN).await;
+    assert!(rig.runtime.conversation(ID).is_none());
+    assert!(
+        rig.fake
+            .calls()
+            .ends_with(&["interrupt".into(), "stop".into()])
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn approval_times_out_and_a_late_decision_is_quiet() {
     let rig = Rig::new();
     let callbacks = rig.start().await;
