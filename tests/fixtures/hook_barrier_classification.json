@@ -1,0 +1,92 @@
+{
+  "ids": {
+    "active": "00000000-0000-4000-8000-000000000001",
+    "pending": "00000000-0000-4000-8000-000000000002",
+    "queued": "00000000-0000-4000-8000-000000000003",
+    "terminal": "00000000-0000-4000-8000-000000000004",
+    "fenced": "00000000-0000-4000-8000-000000000005",
+    "missing": "00000000-0000-4000-8000-000000000006",
+    "ordinary": "00000000-0000-4000-8000-000000000011",
+    "active_child": "00000000-0000-4000-8000-000000000012",
+    "pending_child": "00000000-0000-4000-8000-000000000013",
+    "queued_child": "00000000-0000-4000-8000-000000000014",
+    "terminal_child": "00000000-0000-4000-8000-000000000015",
+    "fenced_child": "00000000-0000-4000-8000-000000000016",
+    "missing_session": "00000000-0000-4000-8000-000000000017",
+    "malformed": "not-a-uuid"
+  },
+  "sessions": {
+    "ordinary": null,
+    "active_child": "active",
+    "pending_child": "pending",
+    "queued_child": "queued",
+    "terminal_child": "terminal",
+    "fenced_child": "fenced"
+  },
+  "runs": {
+    "active": {"status": "running", "child_session_id": "active_child", "metadata": {"fixture": "keep"}},
+    "pending": {"status": "pending", "child_session_id": "pending_child", "metadata": {}},
+    "queued": {"status": "queued", "child_session_id": "queued_child", "metadata": {"reconciliation_pending": "true"}},
+    "terminal": {"status": "success", "child_session_id": "terminal_child", "metadata": {}},
+    "fenced": {"status": "queued", "child_session_id": "fenced_child", "metadata": {"reconciliation_pending": true}}
+  },
+  "cases": [
+    {
+      "name": "successful_drain_does_not_lookup_or_fence",
+      "drain": {"timed_out": false, "unresolved_run_ids": ["active", "malformed"], "unresolved_session_ids": ["ordinary", "malformed"], "replayed": 2, "residue_hook_count": 3, "live_hook_count": 4, "receipt_count": 5},
+      "expected": {"settled": true, "session_recovery_safe": true, "excluded_session_ids": [], "queued_run_ids": [], "queued_session_ids": []},
+      "fences": {}
+    },
+    {
+      "name": "ordinary_and_missing_sessions",
+      "drain": {"timed_out": true, "unresolved_run_ids": [], "unresolved_session_ids": ["missing_session", "ordinary", "ordinary"], "replayed": 0, "residue_hook_count": 0, "live_hook_count": 2, "receipt_count": 1},
+      "expected": {"settled": true, "session_recovery_safe": true, "excluded_session_ids": ["ordinary"], "queued_run_ids": [], "queued_session_ids": []},
+      "fences": {}
+    },
+    {
+      "name": "terminal_and_missing_runs_settle",
+      "drain": {"timed_out": true, "unresolved_run_ids": ["missing", "terminal"], "unresolved_session_ids": ["terminal_child"], "replayed": 0, "residue_hook_count": 2, "live_hook_count": 0, "receipt_count": 0},
+      "expected": {"settled": true, "session_recovery_safe": true, "excluded_session_ids": [], "queued_run_ids": [], "queued_session_ids": []},
+      "fences": {}
+    },
+    {
+      "name": "active_runs_fenced_by_explicit_and_session_ids",
+      "drain": {"timed_out": true, "unresolved_run_ids": ["pending"], "unresolved_session_ids": ["active_child", "ordinary"], "replayed": 0, "residue_hook_count": 2, "live_hook_count": 0, "receipt_count": 0},
+      "expected": {"settled": false, "session_recovery_safe": true, "excluded_session_ids": ["ordinary", "active_child", "pending_child"], "queued_run_ids": [], "queued_session_ids": []},
+      "fences": {"active": {"fixture": "keep", "reconciliation_pending": true}, "pending": {"reconciliation_pending": true}}
+    },
+    {
+      "name": "only_boolean_true_is_fenced_in_the_second_pass",
+      "drain": {"timed_out": true, "unresolved_run_ids": ["fenced", "queued", "queued", "terminal"], "unresolved_session_ids": ["fenced_child", "queued_child", "ordinary"], "replayed": 1, "residue_hook_count": 2, "live_hook_count": 7, "receipt_count": 4},
+      "expected": {"settled": false, "session_recovery_safe": true, "excluded_session_ids": ["ordinary", "queued_child", "fenced_child"], "queued_run_ids": ["queued"], "queued_session_ids": ["queued_child"]},
+      "fences": {}
+    },
+    {
+      "name": "malformed_session_is_missing_and_keeps_known_exclusions",
+      "drain": {"timed_out": true, "unresolved_run_ids": [], "unresolved_session_ids": ["malformed", "ordinary"], "replayed": 0, "residue_hook_count": 1, "live_hook_count": 0, "receipt_count": 0},
+      "expected": {"settled": true, "session_recovery_safe": true, "excluded_session_ids": ["ordinary"], "queued_run_ids": [], "queued_session_ids": []},
+      "fences": {}
+    },
+    {
+      "name": "run_lookup_error_disables_queue_carry",
+      "drain": {"timed_out": true, "unresolved_run_ids": ["queued", "malformed", "active"], "unresolved_session_ids": ["ordinary"], "replayed": 0, "residue_hook_count": 2, "live_hook_count": 0, "receipt_count": 0},
+      "expected": {"settled": false, "session_recovery_safe": true, "excluded_session_ids": ["ordinary", "active_child", "queued_child"], "queued_run_ids": ["queued"], "queued_session_ids": ["queued_child"]},
+      "python_expected": {"settled": false, "session_recovery_safe": false, "excluded_session_ids": ["ordinary", "active_child", "queued_child"], "queued_run_ids": [], "queued_session_ids": []},
+      "fences": {"active": {"fixture": "keep", "reconciliation_pending": true}}
+    },
+    {
+      "name": "well_formed_session_lookup_error_is_unsafe",
+      "lookup_fault": "session",
+      "drain": {"timed_out": true, "unresolved_run_ids": [], "unresolved_session_ids": ["ordinary"], "replayed": 0, "residue_hook_count": 1, "live_hook_count": 0, "receipt_count": 0},
+      "expected": {"settled": true, "session_recovery_safe": false, "excluded_session_ids": [], "queued_run_ids": [], "queued_session_ids": []},
+      "fences": {}
+    },
+    {
+      "name": "well_formed_run_lookup_error_is_unsafe",
+      "lookup_fault": "run",
+      "drain": {"timed_out": true, "unresolved_run_ids": ["active"], "unresolved_session_ids": ["ordinary"], "replayed": 0, "residue_hook_count": 1, "live_hook_count": 0, "receipt_count": 0},
+      "expected": {"settled": false, "session_recovery_safe": false, "excluded_session_ids": ["ordinary"], "queued_run_ids": [], "queued_session_ids": []},
+      "fences": {}
+    }
+  ]
+}
