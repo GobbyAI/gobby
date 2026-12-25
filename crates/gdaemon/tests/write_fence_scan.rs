@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use fancy_regex::Regex;
 
 /// The crates whose code runs on the daemon's native pools.
-const CRATES: [&str; 22] = [
+const CRATES: [&str; 23] = [
+    "gobby-voice",
     "gagents",
     "gai",
     "gchat",
@@ -128,8 +129,8 @@ const ALLOWED: [(&str, &str); 24] = [
     ),
     (
         "gmemory/src/projection_repair.rs::repair_graph",
-        "read only here: its SQL selects FOR SHARE. It writes the graph store after `ensure_lease`, \
-         and a lease lost after that check can cost one page",
+        "open defect #27311: its SQL only selects FOR SHARE, but it writes the graph store after \
+         `ensure_lease`, and a lease lost after that check can cost one page",
     ),
     (
         "gskills/src/search.rs::search_candidates",
@@ -236,7 +237,7 @@ impl Patterns {
                 .expect("fn pattern"),
             // A checkout taken here, or a raw connection handed in.
             checkout: Regex::new(
-                r"\.get\(\)\s*\.await|dedicated_session\(|&DedicatedSession\b|ClientWrapper\b|deadpool_postgres::Object\b",
+                r"\.get\(\)\s*\.await|dedicated_session\(|&(?:mut\s+)?DedicatedSession\b|ClientWrapper\b|deadpool_postgres::Object\b",
             )
             .expect("checkout"),
             // A schema function is always called through its schema, as `{auth}.name(`.
@@ -287,11 +288,17 @@ fn dml_constants(patterns: &Patterns, path: &Path, lines: &[&str]) -> BTreeSet<S
     names
 }
 
-/// `body` without the arguments of its guarded transactions (`.transaction(..)` and
-/// `.transaction_with_local(..)` with arguments), whose statements run under the fence. A raw
-/// client's argument-less `.transaction()` stays, since it opens an unguarded transaction.
+/// `body` without the arguments of its guarded transactions (each of `CALLS` with arguments),
+/// whose statements run under the fence. A raw client's argument-less `.transaction()` stays,
+/// since it opens an unguarded transaction.
 fn outside_guarded(body: &str) -> String {
-    const CALLS: [&str; 2] = [".transaction(", ".transaction_with_local("];
+    const CALLS: [&str; 5] = [
+        ".transaction(",
+        ".transaction_with_local(",
+        ".fenced_transaction(",
+        ".fenced_transaction_on(",
+        ".fenced_transaction_until(",
+    ];
     let mut kept = String::new();
     let mut rest = body;
     loop {
@@ -377,11 +384,12 @@ fn file_violations(patterns: &Patterns, path: &Path, text: &str) -> Vec<(String,
     found
 }
 
-/// Every `path::function` whose body checks out a raw connection and writes.
-fn violations() -> BTreeMap<String, usize> {
+/// Every `path::function` whose body checks out a raw connection and writes, with the line of
+/// each function of that name.
+fn violations() -> BTreeMap<String, Vec<usize>> {
     let patterns = Patterns::new();
     let root = crates_root();
-    let mut found = BTreeMap::new();
+    let mut found: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for krate in CRATES {
         let mut files = Vec::new();
         sources(&root.join(krate).join("src"), &mut files);
@@ -398,22 +406,42 @@ fn violations() -> BTreeMap<String, usize> {
             }
             let text = std::fs::read_to_string(&path).expect("a source file reads");
             for (name, line) in file_violations(&patterns, &path, &text) {
-                found.insert(format!("{relative}::{name}"), line);
+                let site = format!("{relative}::{name}");
+                found.entry(site).or_default().push(line);
             }
         }
     }
     found
 }
 
+/// The reported sites no exception covers, with their lines. An exception covers one function, so
+/// a second one of the same name in the same file uncovers both.
+fn uncovered(found: &BTreeMap<String, Vec<usize>>, allowed: &BTreeSet<&str>) -> Vec<String> {
+    found
+        .iter()
+        .filter(|(site, lines)| lines.len() > 1 || !allowed.contains(site.as_str()))
+        .map(|(site, lines)| format!("{site} (lines {lines:?})"))
+        .collect()
+}
+
+#[test]
+fn an_exception_covers_exactly_one_function() {
+    let site = "gchat/src/store.rs::delete";
+    let allowed = BTreeSet::from([site]);
+    let one = BTreeMap::from([(site.to_owned(), vec![40])]);
+    assert_eq!(uncovered(&one, &allowed), Vec::<String>::new());
+    let two = BTreeMap::from([(site.to_owned(), vec![40, 90])]);
+    assert_eq!(
+        uncovered(&two, &allowed),
+        ["gchat/src/store.rs::delete (lines [40, 90])"]
+    );
+}
+
 #[test]
 fn pooled_writes_run_inside_the_guarded_transaction() {
     let allowed: BTreeSet<&str> = ALLOWED.iter().map(|(site, _)| *site).collect();
     let found = violations();
-    let unguarded: Vec<String> = found
-        .iter()
-        .filter(|(site, _)| !allowed.contains(site.as_str()))
-        .map(|(site, line)| format!("{site} (line {line})"))
-        .collect();
+    let unguarded = uncovered(&found, &allowed);
     assert!(
         unguarded.is_empty(),
         "a raw pooled checkout issues DML outside Pool::transaction:\n  {}",
@@ -465,6 +493,27 @@ fn every_spelling_of_a_raw_update_is_flagged() {
             .collect();
         assert_eq!(names, ["inline", "named"], "{statement}");
     }
+}
+
+/// A write on a session handed in is refused raw and accepted inside each fenced transaction.
+#[test]
+fn a_write_on_a_session_runs_in_a_fenced_transaction() {
+    let patterns = Patterns::new();
+    let source = r#"async fn raw(session: &mut DedicatedSession) {
+    session.execute("DELETE FROM messages", &[]).await?;
+}
+async fn on(pool: &Pool, session: &mut DedicatedSession) {
+    pool.fenced_transaction_on(session, async |tx| tx.execute("DELETE FROM messages", &[]).await).await?;
+}
+async fn plain(pool: &Pool, session: &mut DedicatedSession) {
+    pool.fenced_transaction(None, async |tx| tx.execute("DELETE FROM messages", &[]).await).await?;
+}
+async fn until(pool: &Pool, session: &mut DedicatedSession) {
+    pool.fenced_transaction_until(end, None, async |tx| tx.execute("DELETE FROM messages", &[]).await).await?;
+}
+"#;
+    let found = file_violations(&patterns, Path::new("synthetic.rs"), source);
+    assert_eq!(found, [("raw".to_owned(), 1)]);
 }
 
 /// A function ends at its own closing brace: a constant that follows it is not part of it, and
