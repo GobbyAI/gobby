@@ -88,6 +88,37 @@ describe("useChat connection lifecycle", () => {
     expect(msg.events).toContain("token_event");
   });
 
+  it("backs off after immediate closes and resets after a stable open", async () => {
+    vi.useFakeTimers();
+    try {
+      await loadModule();
+      const { result } = renderHook(() => useChat());
+
+      for (const delay of [2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+        const count = mockWs.instances.length;
+        const ws = mockWs.instances[count - 1];
+        act(() => ws.simulateOpen());
+        act(() => ws.simulateClose());
+        expect(result.current.isReconnecting).toBe(true);
+        act(() => vi.advanceTimersByTime(delay - 1));
+        expect(mockWs.instances).toHaveLength(count);
+        act(() => vi.advanceTimersByTime(1));
+        expect(mockWs.instances).toHaveLength(count + 1);
+      }
+
+      const stable = mockWs.instances[6];
+      act(() => stable.simulateOpen());
+      act(() => vi.advanceTimersByTime(1_000));
+      act(() => stable.simulateClose());
+      act(() => vi.advanceTimersByTime(1_999));
+      expect(mockWs.instances).toHaveLength(7);
+      act(() => vi.advanceTimersByTime(1));
+      expect(mockWs.instances).toHaveLength(8);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("rebinds the active conversation with a heartbeat on reconnect", async () => {
     vi.useFakeTimers();
     try {
