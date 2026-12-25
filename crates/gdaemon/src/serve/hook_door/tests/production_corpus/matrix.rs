@@ -715,6 +715,41 @@ fn production_hook_corpus_session_manager_effect_order() -> Result<()> {
 }
 
 #[test]
+fn production_hook_corpus_session_task_failure() -> Result<()> {
+    let row = corpus()?
+        .into_iter()
+        .find(|row| row["id"] == "failing-session-task-manager")
+        .context("recorded session task failure")?;
+    let calls = row["expect"]["collaborator_calls"]
+        .as_array()
+        .context("ordered collaborator calls")?;
+    let order: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call["method"].as_str()? {
+            "get_session_tasks" | "broadcast_event" => {
+                Some((call["method"].as_str()?, call["outcome"].as_str()?))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [("get_session_tasks", "failed"), ("broadcast_event", "ok")]
+    );
+    with_hook_database(async |pool| {
+        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        assert_eq!(setups, 1);
+        assert!(verdict.contains("[] -> [(\"active\", true)]"), "{verdict}");
+        assert!(verdict.starts_with("match | "), "{verdict}");
+        assert!(
+            verdict.contains("session task read failed before broadcast"),
+            "{verdict}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn production_hook_corpus_ordinary_matrix() -> Result<()> {
     assert_eq!(run_matrix(CaseKind::Ordinary)?, (43, 82));
     Ok(())
