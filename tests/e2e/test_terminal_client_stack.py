@@ -64,6 +64,7 @@ from tests.e2e.conftest import (
     create_host_socket_dir,
     daemon_token,
     link_spawning_operator_srt,
+    name_project_for_seat_spawns,
     stop_terminal_host,
 )
 from tests.e2e.gclient_driver import GclientDriver, Screen, in_prefix_mode
@@ -173,6 +174,7 @@ def e2e_pre_daemon_setup(
         directory.mkdir(exist_ok=True)
         copy_daemon_api_key(daemon_home, directory)
     link_spawning_operator_srt(daemon_home)
+    name_project_for_seat_spawns(postgres_db)
     claude = stub_dir / "claude"
     claude.write_text(_STUB)
     claude.chmod(0o755)
