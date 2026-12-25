@@ -2,6 +2,14 @@
 //! composer and turn reads under it, focus holds and their release, and the guard that rechecks
 //! every physical write (Python's events/wake.py terminal path, wake.py:235-245 for release).
 
+#[cfg(test)]
+#[path = "tests/restart_handover.rs"]
+mod restart_handover;
+
+#[cfg(test)]
+#[path = "tests/composer_feed.rs"]
+mod composer_feed;
+
 use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
@@ -363,16 +371,20 @@ impl Rig {
 
     /// A rig whose host resolves the route from an empty serve slot and reads `ledger`.
     async fn published(ledger: ComposerLedger) -> Result<Self> {
+        Self::published_shared(Arc::new(Mutex::new(ledger))).await
+    }
+
+    async fn published_shared(ledger: Arc<Mutex<ComposerLedger>>) -> Result<Self> {
         Self::build(Some(ledger)).await
     }
 
-    async fn build(published: Option<ComposerLedger>) -> Result<Self> {
+    async fn build(published: Option<Arc<Mutex<ComposerLedger>>>) -> Result<Self> {
         let mut built = None;
         let hub = Hub::with(|pool| {
             let (registry, events) = Registry::new(16);
             let leases = Arc::new(registry);
             let publish = published.is_some();
-            let ledger = Arc::new(Mutex::new(published.unwrap_or_default()));
+            let ledger = published.unwrap_or_default();
             let pane = Arc::new(Pane {
                 pool: Arc::clone(pool),
                 leases: Arc::clone(&leases),

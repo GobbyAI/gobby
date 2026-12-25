@@ -401,6 +401,10 @@ impl WakeGuard<'_, '_> {
 }
 
 impl VerifiedWriteGuard for WakeGuard<'_, '_> {
+    fn composer_ledger(&self) -> Option<Arc<Mutex<ComposerLedger>>> {
+        Some(Arc::clone(&self.handles.ledger))
+    }
+
     fn allows<'a>(&'a self, terminal: &'a Terminal, write: VerifiedWrite) -> BoxFut<'a, bool> {
         Box::pin(async move {
             match self.check(terminal, write).await {
