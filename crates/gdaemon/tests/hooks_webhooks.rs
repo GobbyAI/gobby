@@ -4,10 +4,8 @@
 //! `src/gobby/servers/routes/mcp/webhooks.py`, the endpoint defaults in
 //! `src/gobby/config/extensions.py`, and the browser refusal in
 //! `src/gobby/servers/auth_service.py` and `src/gobby/servers/middleware/auth.py`.
-//! Both management claims stay Proxy in the compiled default until the family's activation.
-//! They form their own route family, `webhooks`, because the hooks family goes Native at a
-//! different cut. These tests route `webhooks` Native over a temporary home, so they hold the
-//! dormant native handlers to Python's answers. The list differs by the operator's decision:
+//! These tests use the compiled default for the `webhooks` family with the backend down.
+//! The list differs by the operator's decision:
 //! it shows only each URL's scheme, host and port, to every caller. The test route makes one
 //! attempt, follows no redirect and verifies the endpoint's certificate, as Python's default
 //! `httpx.AsyncClient` does. Unlike that client it ignores the environment's proxy, because
@@ -29,7 +27,6 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderValue, Method, Request, Response};
 use gobby_core::admission::AgentClaims;
 use gobby_core::api_key_format;
-use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
     config_channel,
@@ -137,7 +134,7 @@ fn context(home: &Path, values: Value) -> FamilyContext {
     })
 }
 
-/// The front door with the webhooks family routed Native over `home`. With a registry, the
+/// The front door with default routes over `home`. With a registry, the
 /// front door owns the browser cookie (the native owner).
 fn door(home: &Path, values: Value, browser: Option<&Arc<BrowserTestingRegistry>>) -> FrontDoor {
     let resolver: Arc<dyn KeyResolver> = Arc::new(LocalKey {
@@ -160,8 +157,7 @@ fn door(home: &Path, values: Value, browser: Option<&Arc<BrowserTestingRegistry>
     }
     state.context = Arc::new(context(home, values));
     let families = selectable(None, home);
-    let routes = BTreeMap::from([("webhooks".to_owned(), RouteBackend::Native)]);
-    let table = RouteTable::new(&families, &routes, &state);
+    let table = RouteTable::new(&families, &BTreeMap::new(), &state);
     FrontDoor::new(state, table)
 }
 
