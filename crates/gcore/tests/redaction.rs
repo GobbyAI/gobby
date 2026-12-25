@@ -65,6 +65,31 @@ fn bot_url_tokens_are_redacted() {
     );
 }
 
+/// A bare Google OAuth access token that straddles the bound leaves no fragment. The token is
+/// built from parts, so no token literal is in the file.
+#[test]
+fn a_google_oauth_token_across_the_cut_is_redacted_whole() {
+    let token = ["ya", "29", ".", "a0SYNTHETIC_-TOKEN00"].concat();
+    let bounded = redact_and_bound(&format!("{} {token}", "a".repeat(490)), 512);
+    // Compared without printing it, so a failure puts no token fragment in the log.
+    assert!(
+        bounded == Ok(format!("{} ya29.<redacted>", "a".repeat(490))),
+        "the token was not redacted whole"
+    );
+}
+
+/// A bare JWT that straddles the bound leaves no fragment.
+#[test]
+fn a_jwt_across_the_cut_is_redacted_whole() {
+    let header = ["ey", "J", "SYNTHETICHEADER00000"].concat();
+    let token = [header.as_str(), "SYNTHETICPAYLOAD", "SYNTHETICSIGNATURE"].join(".");
+    let bounded = redact_and_bound(&format!("{} {token}", "a".repeat(490)), 512);
+    assert!(
+        bounded == Ok(format!("{} eyJ<redacted>", "a".repeat(490))),
+        "the token was not redacted whole"
+    );
+}
+
 /// The shared terminal patterns run too, and before the cut: a key that straddles the bound
 /// is redacted whole and leaves no fragment.
 #[test]
