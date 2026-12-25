@@ -307,7 +307,7 @@ async fn replacing_the_staged_parent_during_fence_wait_refuses_publication() {
             if waiting {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await

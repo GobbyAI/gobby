@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fmt::Write as _,
     fs,
     io::{self, Write as _},
@@ -7,7 +8,10 @@ use std::{
 };
 
 use chrono::{DateTime, Local};
-use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
+use gobby_core::{
+    files_home::held_folder::HeldFolder,
+    postgres_pool::{FenceCapture, Pool, TransactionError},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -115,34 +119,48 @@ fn write_report(
     day: &str,
     content: &str,
 ) -> Result<io::Result<PathBuf>, TransactionError> {
-    let (temporary, target) = match stage_report(root, dry_run, day, content) {
-        Ok(paths) => paths,
+    let stage = match stage_report(root, dry_run, day, content) {
+        Ok(stage) => stage,
         Err(error) => return Ok(Err(error)),
     };
+    let target = stage.directory.join(&stage.filename);
     #[cfg(test)]
     let _finished = tests::pause(&target, tests::Point::Staged);
     // The blocking worker owns the transaction and the rename even after cancellation.
     let written = tokio::runtime::Handle::current().block_on(capture.clone().scope(
         pool.fenced_transaction(None, async |_| {
+            let current_parent = match HeldFolder::hold(&stage.directory) {
+                Ok(parent) => parent,
+                Err(error) => return Ok(Err(io::Error::other(error))),
+            };
             capture.with_current_binding(pool, || {
                 #[cfg(test)]
                 let _renaming = tests::pause(&target, tests::Point::Renaming);
-                fs::rename(&temporary, &target)
+                stage
+                    .parent
+                    .replace_staged_file(
+                        &current_parent,
+                        OsStr::new(&stage.temporary),
+                        OsStr::new(&stage.filename),
+                    )
+                    .map_err(io::Error::other)
             })
         }),
     ));
     if !matches!(written, Ok(Ok(()))) {
-        let _ = fs::remove_file(&temporary);
+        let _ = stage.parent.remove(OsStr::new(&stage.temporary));
     }
     written.map(|result| result.map(|()| target))
 }
 
-fn stage_report(
-    root: &Path,
-    dry_run: bool,
-    day: &str,
-    content: &str,
-) -> io::Result<(PathBuf, PathBuf)> {
+struct StagedReport {
+    directory: PathBuf,
+    parent: HeldFolder,
+    temporary: String,
+    filename: String,
+}
+
+fn stage_report(root: &Path, dry_run: bool, day: &str, content: &str) -> io::Result<StagedReport> {
     let mut directory = fs::canonicalize(root)?;
     let parts = [".gobby", "reports", "dream"];
     for part in parts.into_iter().chain(dry_run.then_some("dry-run")) {
@@ -158,30 +176,24 @@ fn stage_report(
             ));
         }
     }
-    verify_report_directory(&directory)?;
-    let target = directory.join(format!("gobby-dream-{day}.md"));
-    let temporary = directory.join(format!(".dream-{}.tmp", Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let written = (|| {
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        verify_report_directory(&directory)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
+    let parent = HeldFolder::hold(&directory).map_err(io::Error::other)?;
+    let temporary = format!(".dream-{}.tmp", Uuid::new_v4());
+    let name = OsStr::new(&temporary);
+    let mut file = parent.create(name).map_err(io::Error::other)?;
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = parent.remove(name);
+        return Err(error);
     }
-    written.map(|()| (temporary, target))
-}
-
-fn verify_report_directory(directory: &Path) -> io::Result<()> {
-    if fs::canonicalize(directory)? != directory {
-        return Err(io::Error::other("dream report destination changed"));
-    }
-    Ok(())
+    Ok(StagedReport {
+        directory,
+        parent,
+        temporary,
+        filename: format!("gobby-dream-{day}.md"),
+    })
 }
 
 async fn daily_runs(store: &DreamStore, run: &DreamRun) -> Result<Vec<DreamRun>, DreamStoreError> {

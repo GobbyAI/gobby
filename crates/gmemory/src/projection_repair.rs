@@ -14,6 +14,7 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use gobby_core::{
+    falkor::GraphClient,
     family::{FamilyContext, LeaseState, lifecycle::HookError},
     postgres_pool::{FenceCapture, Pool, TransactionError},
     project::GLOBAL_PROJECT_ID,
@@ -145,7 +146,15 @@ impl NativeRecoveryStep for Repair {
             let pool = ctx.serve_pool().ok_or_else(|| HookError::Ordinary {
                 message: "memory scope repair has no database".to_owned(),
             })?;
-            let capture = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+            let capture = match FenceCapture::current_for(&pool) {
+                Some(capture) => capture,
+                None if FenceCapture::current().is_some() => {
+                    return Err(HookError::Ordinary {
+                        message: "memory scope repair has a foreign pool capture".to_owned(),
+                    });
+                }
+                None => pool.capture_fence(),
+            };
             capture
                 .scope(repair(&MemoryStore::new(pool, ctx.clone()), ctx))
                 .await
@@ -269,11 +278,13 @@ async fn repair_graph(
                 })
                 .collect();
             let read = page.len();
-            // The row locks may have waited through a takeover. Recheck on this
-            // connection without holding the deployment lock during graph I/O.
+            let params = json!({"memories": page});
+            let mut client = open_graph(&graph, CONNECT_TIMEOUT).map_err(|_| GRAPH_ERROR)?;
+            // Row locks and the graph connection may have waited through a takeover.
+            // Check on the held connection immediately before submitting the graph write.
             pool.check_external_authority(&tx).await?;
             ensure_lease(&ctx)?;
-            let written = write_graph(&graph, REPAIR_MEMORIES, json!({"memories": page})).await?;
+            let written = write_graph(&mut client, REPAIR_MEMORIES, &params)?;
             tx.commit().await?;
             Ok(Some((written, last, read)))
         })
@@ -292,13 +303,10 @@ async fn repair_graph(
         let pool = store.shared_pool();
         let (ctx, graph) = (ctx.clone(), graph.clone());
         entities += fenced(store, async move {
+            let params = json!({"global_project_id": GLOBAL_PROJECT_ID});
+            let mut client = open_graph(&graph, CONNECT_TIMEOUT).map_err(|_| GRAPH_ERROR)?;
             check_authority(&pool, &ctx).await?;
-            write_graph(
-                &graph,
-                cypher,
-                json!({"global_project_id": GLOBAL_PROJECT_ID}),
-            )
-            .await
+            write_graph(&mut client, cypher, &params)
         })
         .await?;
     }
@@ -313,25 +321,21 @@ async fn fenced<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     let fence = ProjectWriteFence::new(store.shared_pool());
-    tokio::spawn(FenceCapture::carry(async move {
-        fence.global_writer(work).await
-    }))
-    .await
-    .map_err(|_| StoreError::Projection("memory scope repair task failed"))?
-    .map_err(|_| StoreError::Projection("memory scope repair was not admitted"))?
+    let runtime = tokio::runtime::Handle::current();
+    let work = FenceCapture::carry(async move { fence.global_writer(work).await });
+    // Own both the row transaction and the synchronous graph client on this worker.
+    // Its writer guard survives caller cancellation and there is no dispatch queue
+    // between the final authority check and the graph submission.
+    tokio::task::spawn_blocking(move || runtime.block_on(work))
+        .await
+        .map_err(|_| StoreError::Projection("memory scope repair task failed"))?
+        .map_err(|_| StoreError::Projection("memory scope repair was not admitted"))?
 }
 
-/// Runs one bound graph write off the async runtime and returns its `repaired` count.
-async fn write_graph(graph: &GraphRead, cypher: &'static str, params: Value) -> Result<u64> {
-    let graph = graph.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut client = open_graph(&graph, CONNECT_TIMEOUT).map_err(|_| GRAPH_ERROR)?;
-        let rows = run_cypher(&mut client, cypher, &params, None).map_err(|_| GRAPH_ERROR)?;
-        Ok(rows
-            .first()
-            .and_then(|row| row["repaired"].as_u64())
-            .unwrap_or(0))
-    })
-    .await
-    .map_err(|_| GRAPH_ERROR)?
+fn write_graph(client: &mut GraphClient, cypher: &'static str, params: &Value) -> Result<u64> {
+    let rows = run_cypher(client, cypher, params, None).map_err(|_| GRAPH_ERROR)?;
+    Ok(rows
+        .first()
+        .and_then(|row| row["repaired"].as_u64())
+        .unwrap_or(0))
 }
