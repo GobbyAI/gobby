@@ -379,7 +379,10 @@ impl fmt::Debug for ConversationBindings {
 }
 
 impl ConversationBindings {
-    /// Chooses the live terminal session for the resolved operator conversation.
+    /// Chooses the live terminal session for the resolved operator conversation. `None` leaves
+    /// the operator's messages waiting: nobody is eligible, or the managed holder is offline
+    /// and can resume, which keeps the target for it. The stored channel decides, not the
+    /// caller's copy.
     pub async fn reconcile_operator(
         &self,
         channel: &ChannelConfig,
@@ -390,8 +393,12 @@ impl ConversationBindings {
             return Ok(None);
         };
         let mut gate = self.gate().await;
+        let Some(channel) = self.comms.channel(channel.id).await? else {
+            return Ok(None);
+        };
+        let channel = &channel;
         let mut holder = self.raw_holder(channel.id, conversation_id);
-        if self.is_live_terminal(holder).await? {
+        if self.is_live_terminal(channel, holder).await? {
             return Ok(holder);
         }
         let Some(project) = channel
@@ -406,11 +413,22 @@ impl ConversationBindings {
             .live_project_sessions(project, crate::telegram_fallback::LIVE_SESSION_LIMIT)
             .await?;
         holder = self.raw_holder(channel.id, conversation_id);
-        if self.is_live_terminal(holder).await? {
+        if self.is_live_terminal(channel, holder).await? {
             return Ok(holder);
         }
-        if let Some(holder) = holder {
-            self.clear_held(channel.id, conversation_id, holder, &mut gate)
+        if let Some(ended) = holder {
+            let key = BindingKey::new(channel.id, conversation_id);
+            if self.state().managed.contains(&key) {
+                match crate::telegram_fallback::lineage(sessions, ended).await? {
+                    Some(lineage) if lineage.resumable => return Ok(None),
+                    Some(_) => {}
+                    // Live again since the check above, though perhaps not as a terminal the
+                    // channel owns.
+                    None if self.is_live_terminal(channel, holder).await? => return Ok(holder),
+                    None => {}
+                }
+            }
+            self.clear_held(channel.id, conversation_id, ended, &mut gate)
                 .await?;
         }
         for candidate in candidates {
@@ -433,7 +451,13 @@ impl ConversationBindings {
         Ok(None)
     }
 
-    async fn is_live_terminal(&self, holder: Option<Uuid>) -> Result<bool, StoreError> {
+    /// Whether `holder` is a live terminal session that `channel` still owns: a resume can move
+    /// a session to another project, and the channel can move too.
+    async fn is_live_terminal(
+        &self,
+        channel: &ChannelConfig,
+        holder: Option<Uuid>,
+    ) -> Result<bool, StoreError> {
         let Some(holder) = holder else {
             return Ok(false);
         };
@@ -442,6 +466,7 @@ impl ConversationBindings {
                 && !UNATTACHABLE_SOURCES.contains(&session.source.as_str())
                 && session.source != "system"
                 && session.session_type.as_deref() != Some(WEB_CHAT_SESSION_TYPE)
+                && owns_channel(channel, &session)
         }))
     }
 
