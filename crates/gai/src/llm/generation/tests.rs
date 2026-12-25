@@ -87,6 +87,83 @@ async fn grok_preparation_at_the_model_cutoff_removes_the_prompt_without_launchi
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn grok_hard_timeout_leaves_blocked_preparation_owned_until_removal() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let program = dir.path().join("grok");
+    let launch_marker = dir.path().join("launched");
+    std::fs::write(&program, "#!/bin/sh\ntouch \"${0%/*}/launched\"\n")?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    let workspace = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(dir.path())?;
+    let workspace_path = workspace.path().to_path_buf();
+    let prompt_file = workspace_path.join("prompt.txt");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()?;
+    let (release, unblock) = std::sync::mpsc::channel();
+
+    runtime.block_on(async {
+        let (preparing, started) = tokio::sync::oneshot::channel();
+        let (_, config) = watch::channel(Some(snapshot(1, 1)));
+        let state = AiState::new(
+            config,
+            Arc::new(FixtureIo::default()),
+            Arc::new(FixtureIo {
+                program: Some(program),
+                prompt_file: Some(prompt_file.clone()),
+            }),
+        );
+        let (_cancel, signal) = watch::channel(false);
+        let request = super::TextGenerationRequest::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let window = super::cli_runner::LaunchWindow::new(deadline);
+        let mut call = pin!(super::cli_runner::generate_once(
+            &state,
+            "grok",
+            &request,
+            (Some("grok-4"), None),
+            (8.0, deadline.into_std(), Some(&window)),
+            signal,
+            (None, move || {
+                let _ = preparing.send(());
+                unblock.recv().map_err(|_| super::cancellation_error())?;
+                Ok(workspace)
+            }),
+        ));
+        tokio::select! {
+            started = started => started.expect("Grok preparation reached the blocking worker"),
+            _ = &mut call => panic!("Grok completed while publication was blocked"),
+        }
+        let mut hard = pin!(tokio::time::timeout_at(deadline, call));
+        assert!(
+            poll_fn(|cx| Poll::Ready(hard.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(hard.await.is_err(), "caller returns at the hard deadline");
+        assert!(
+            workspace_path.is_dir(),
+            "blocked worker still owns its workspace"
+        );
+        assert!(!prompt_file.exists(), "publication is still blocked");
+        assert!(!window.started());
+        assert!(!launch_marker.exists());
+    });
+
+    release.send(()).expect("release the blocked preparation");
+    drop(runtime); // Join the released blocking task and its owned workspace cleanup.
+    assert!(!workspace_path.exists());
+    assert!(!launch_marker.exists());
+    Ok(())
+}
+
 impl AiHost for FixtureIo {
     fn send(&self, _: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
         panic!("cold admission does not send HTTP requests")
