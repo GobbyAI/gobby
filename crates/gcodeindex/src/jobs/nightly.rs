@@ -65,25 +65,20 @@ impl NightlyJob {
         }
     }
 
-    /// Stop starts no further work and waits for admitted projects to settle.
+    /// Stop or caller drop ends admission. The pass retains its slot until its workers settle.
     pub async fn run(
         &self,
         run_id: &str,
         settings: NightlySettings,
-        mut stop: watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
     ) -> JobOutcome<NightlyReport> {
-        let Some(_guard) = self.slot.try_begin() else {
+        let Some(guard) = self.slot.try_begin() else {
             return JobOutcome::AlreadyRunning;
         };
-        if *stop.borrow() {
+        if *stop.borrow() || stop.has_changed().is_err() {
             return JobOutcome::Stopped;
         }
-        let store = Arc::clone(&self.store);
-        let mut projects = match spawn_blocking(move || store.list_projects()).await {
-            Ok(Ok(projects)) => projects.into_iter(),
-            Ok(Err(error)) => return JobOutcome::Failed(redact(&error.to_string())),
-            Err(_) => return JobOutcome::Panicked,
-        };
+        let (caller, caller_lifetime) = watch::channel(());
         let pass = Arc::new(Pass {
             run_id: run_id.to_owned(),
             binary: self.binary.clone(),
@@ -92,38 +87,26 @@ impl NightlyJob {
             settings,
             runtime: Handle::current(),
             cancel: CancelSignal::new(),
-            stop: stop.clone(),
+            stop,
+            caller: caller_lifetime,
         });
-        let mut running = JoinSet::new();
-        let mut report = NightlyReport::default();
-        loop {
-            while running.len() < pass.settings.concurrency.max(1) && !*stop.borrow() {
-                let Some(project) = projects.next() else {
-                    break;
-                };
-                let pass = Arc::clone(&pass);
-                running.spawn_blocking(move || pass.repair(project));
-            }
-            tokio::select! {
-                biased;
-                () = wait_for_stop(&mut stop) => {
-                    pass.cancel.cancel();
-                    while running.join_next().await.is_some() {}
-                    return JobOutcome::Stopped;
-                }
-                outcome = running.join_next() => match outcome {
-                    Some(Ok(ProjectOutcome::Completed)) => report.completed += 1,
-                    Some(Ok(ProjectOutcome::Skipped)) => report.skipped += 1,
-                    Some(Ok(ProjectOutcome::Failed) | Err(_)) => report.failed += 1,
-                    None => return JobOutcome::Completed(report),
-                },
-            }
-        }
+        // The caller owns the sender. The supervisor stays alive to cancel and join
+        // the workers if the caller drops the future.
+        let supervisor = tokio::spawn(async move {
+            let _guard = guard;
+            pass.run().await
+        });
+        let outcome = supervisor.await.unwrap_or(JobOutcome::Panicked);
+        drop(caller);
+        outcome
     }
 }
 
-async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
-    let _ = stop.wait_for(|stopped| *stopped).await;
+async fn wait_for_stop(stop: &mut watch::Receiver<bool>, caller: &mut watch::Receiver<()>) {
+    tokio::select! {
+        _ = stop.wait_for(|stopped| *stopped) => {}
+        _ = caller.changed() => {}
+    }
 }
 
 enum ProjectOutcome {
@@ -141,9 +124,59 @@ struct Pass {
     runtime: Handle,
     cancel: CancelSignal,
     stop: watch::Receiver<bool>,
+    caller: watch::Receiver<()>,
 }
 
 impl Pass {
+    async fn run(self: Arc<Self>) -> JobOutcome<NightlyReport> {
+        let mut stop = self.stop.clone();
+        let mut caller = self.caller.clone();
+        if self.check_stop().is_err() {
+            return JobOutcome::Stopped;
+        }
+        let store = Arc::clone(&self.store);
+        let mut inventory = spawn_blocking(move || store.list_projects());
+        let listed = tokio::select! {
+            biased;
+            () = wait_for_stop(&mut stop, &mut caller) => {
+                // Inventory is synchronous. Keep the slot until the read has returned.
+                let _ = inventory.await;
+                return JobOutcome::Stopped;
+            }
+            listed = &mut inventory => listed,
+        };
+        let mut projects = match listed {
+            Ok(Ok(projects)) => projects.into_iter(),
+            Ok(Err(error)) => return JobOutcome::Failed(redact(&error.to_string())),
+            Err(_) => return JobOutcome::Panicked,
+        };
+        let mut running = JoinSet::new();
+        let mut report = NightlyReport::default();
+        loop {
+            while running.len() < self.settings.concurrency.max(1) && self.check_stop().is_ok() {
+                let Some(project) = projects.next() else {
+                    break;
+                };
+                let pass = Arc::clone(&self);
+                running.spawn_blocking(move || pass.repair(project));
+            }
+            tokio::select! {
+                biased;
+                () = wait_for_stop(&mut stop, &mut caller) => {
+                    self.cancel.cancel();
+                    while running.join_next().await.is_some() {}
+                    return JobOutcome::Stopped;
+                }
+                outcome = running.join_next() => match outcome {
+                    Some(Ok(ProjectOutcome::Completed)) => report.completed += 1,
+                    Some(Ok(ProjectOutcome::Skipped)) => report.skipped += 1,
+                    Some(Ok(ProjectOutcome::Failed) | Err(_)) => report.failed += 1,
+                    None => return JobOutcome::Completed(report),
+                },
+            }
+        }
+    }
+
     fn repair(&self, project: IndexedProject) -> ProjectOutcome {
         match self.repair_inner(&project) {
             Ok(Some(())) => ProjectOutcome::Completed,
@@ -226,7 +259,11 @@ impl Pass {
     }
 
     fn check_stop(&self) -> Result<(), String> {
-        if self.cancel.is_cancelled() || *self.stop.borrow() {
+        if self.cancel.is_cancelled()
+            || *self.stop.borrow()
+            || self.stop.has_changed().is_err()
+            || self.caller.has_changed().is_err()
+        {
             Err("nightly repair stopped".to_owned())
         } else {
             Ok(())
