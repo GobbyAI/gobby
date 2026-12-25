@@ -85,6 +85,7 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
     legacy.cron_expr = None;
     legacy.interval_seconds = Some(3600);
     let job = Jobs::reconcile_system_definition(&mut db, legacy, now).await?;
+    let job_id = Uuid::parse_str(&job.id)?;
     let due = job.next_run_at.expect("hourly schedule");
     let other = Jobs::create(
         &mut db,
@@ -146,7 +147,7 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
     activate_families(&default, &context(2)?, budget)
         .await
         .expect("default activation");
-    let current = Jobs::get(&db, fixture.project, &job.id.to_string())
+    let current = Jobs::get(&db, fixture.project, &job.id)
         .await?
         .expect("default owner retains the legacy row");
     assert!(current.enabled);
@@ -167,7 +168,7 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
     activate_families(&native, &context(2)?, budget)
         .await
         .expect("node activation");
-    let node = Jobs::get(&db, fixture.project, &job.id.to_string())
+    let node = Jobs::get(&db, fixture.project, &job.id)
         .await?
         .expect("node must retain the legacy row");
     assert!(node.enabled);
@@ -175,7 +176,7 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
 
     std::fs::write(&bootstrap, "")?;
     let missing = activate_families(&native, &context(2)?, budget).await;
-    let unbound = Jobs::get(&db, fixture.project, &job.id.to_string())
+    let unbound = Jobs::get(&db, fixture.project, &job.id)
         .await?
         .expect("no database binding must retain the legacy row");
     assert!(unbound.enabled);
@@ -192,7 +193,7 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
         RouteBackend::Native,
     )]));
     let unsupported = activate_families(&proxy, &context(2)?, budget).await;
-    let preserved = Jobs::get(&db, fixture.project, &job.id.to_string())
+    let preserved = Jobs::get(&db, fixture.project, &job.id)
         .await?
         .expect("the proxy owner must retain the legacy row");
     assert!(preserved.enabled);
@@ -200,7 +201,7 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
 
     std::fs::write(&bootstrap, format!("{local}    cron: native\n"))?;
     let stale = activate_families(&native, &context(1)?, budget).await;
-    let retained = Jobs::get(&db, fixture.project, &job.id.to_string())
+    let retained = Jobs::get(&db, fixture.project, &job.id)
         .await?
         .expect("stale lease must retain the legacy row");
     assert!(retained.enabled);
@@ -243,18 +244,18 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
         max_concurrent_jobs: 1,
     };
     assert!(
-        admit_scheduled(&mut db, fixture.project, job.id, due, owner, due)
+        admit_scheduled(&mut db, fixture.project, job_id, due, owner, due)
             .await?
             .is_none()
     );
     assert!(matches!(
-        admit_manual(&mut db, fixture.project, job.id, owner, due).await?,
+        admit_manual(&mut db, fixture.project, job_id, owner, due).await?,
         ManualAdmission::Retired { .. }
     ));
-    assert!(Jobs::wake(&mut db, job.id, due).await.is_err());
+    assert!(Jobs::wake(&mut db, job_id, due).await.is_err());
     let enable = JobPatch([("enabled".into(), json!(true))].into_iter().collect());
     assert!(
-        Jobs::patch(&mut db, fixture.project, job.id, enable, due)
+        Jobs::patch(&mut db, fixture.project, job_id, enable, due)
             .await
             .is_err()
     );
