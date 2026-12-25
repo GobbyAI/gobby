@@ -577,41 +577,18 @@ impl NativeOperator {
         reason: &str,
     ) -> Result<bool, SinkError> {
         if self.current(selected) {
-            send(
-                selected,
-                reason,
-                Map::from_iter([("platform_destination".into(), json!(chat))]),
-            )
-            .await?;
+            let metadata = Map::from_iter([("platform_destination".into(), json!(chat))]);
+            let outgoing = Outgoing::text(reason, None, metadata, None);
+            // A refused adapter call left a failed row and a log line, and the press stays
+            // refused. A refusal that was not recorded fails the press.
+            self.store
+                .sender
+                .deliver(selected.clone(), outgoing)
+                .await
+                .map_err(|_| "the menu refusal was not sent")?;
         }
         Ok(false)
     }
-}
-
-async fn send(
-    selected: &ActiveChannel,
-    content: &str,
-    metadata: Map<String, Value>,
-) -> Result<(), AdapterError> {
-    let destination = metadata
-        .get("platform_destination")
-        .or_else(|| metadata.get("chat_id"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| AdapterError::Config("Telegram destination missing".into()))?;
-    let message = OutboundMessage {
-        platform_destination: destination.to_owned(),
-        content: content.to_owned(),
-        content_type: "text".to_owned(),
-        platform_thread_id: metadata
-            .get("message_thread_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        id: None,
-        session_id: None,
-        metadata,
-    };
-    selected.adapter.outbound(&message).await?;
-    Ok(())
 }
 
 /// Operations reached through the composed native owner.

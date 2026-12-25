@@ -12,7 +12,7 @@ pub use operator_io::{OperatorIo, OperatorIoInputs};
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use gobby_comms::adapter::{AdapterCall, AdapterError, ChannelAdapter, SecretLookup};
 use gobby_comms::inbound::{HubInboundSink, InboundComms};
@@ -22,6 +22,7 @@ use gobby_comms::runtime::{
     ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime, Gate, RetryPolicy,
 };
 use gobby_comms::telegram_decisions::DecisionLocks;
+use gobby_comms::threads::{MAX_THREADS, ThreadMap};
 use gobby_comms::webhook_ingress::BASE_URL_KEY;
 use gobby_core::comms_mirror_read::CommsMirrorRead;
 use gobby_core::family::ConfigEpoch;
@@ -33,6 +34,7 @@ use uuid::Uuid;
 
 use self::inbound_store::HubInboundStore;
 use self::operator_io::NativeOperator;
+use self::outbound::{NativeSend, NativeSendParts, NoEvents};
 
 /// The connect-time key that carries the trusted webhook base (as Telegram's does).
 const WEBHOOK_BASE_URL: &str = "webhook_base_url";
@@ -159,22 +161,34 @@ impl CommsActivation {
             .map(|context| Arc::clone(&context.locks))
             .or(decision_locks)
             .unwrap_or_default();
+        let threads = Arc::new(Mutex::new(ThreadMap::new(MAX_THREADS)));
+        let sender = NativeSend::new(NativeSendParts {
+            pool: Arc::clone(&inputs.pool),
+            machine_id: inputs.machine_id,
+            channels: view.clone(),
+            config: config.clone(),
+            limiter: Arc::default(),
+            threads: Arc::clone(&threads),
+            events: Arc::new(NoEvents),
+        });
         let telegram = Arc::new(telegram::TelegramComms::new(
             Arc::clone(&inputs.pool),
             inputs.machine_id,
-            Arc::clone(&view),
+            view.clone(),
+            sender.clone(),
             chat,
             context,
             locks,
         ));
         let (operator, transcriber) =
-            NativeOperator::new(&inputs, view.clone(), operator, files_home, &config);
+            NativeOperator::new(&inputs, view.clone(), sender, operator, files_home, &config);
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
             inputs.machine_id,
             inputs.actions,
             Arc::clone(&telegram),
             operator.clone(),
+            threads,
         ));
         let adapter_config = config.clone();
         let inbound =

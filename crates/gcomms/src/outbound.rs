@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::attachment_send::positive_setting;
 use crate::model::{ChannelConfig, CommsMessage, strip_sink_metadata};
 use crate::rate_limiter::{DEFAULT_BURST, DEFAULT_RATE_PER_MINUTE};
+use crate::runtime::python_repr;
 use crate::store::{StoreError, insert_message_in};
 use crate::telegram_adapter::truthy;
 
@@ -209,6 +210,11 @@ pub async fn session_exists(pool: &Pool, session: Uuid) -> Result<bool, StoreErr
         .query_opt("SELECT 1 FROM sessions WHERE id = $1", &[&session])
         .await?;
     Ok(row.is_some())
+}
+
+/// Python's refusal of a session id that no session has.
+pub fn unknown_session(session: &str) -> String {
+    format!("Unknown session {}", python_repr(session))
 }
 
 /// The `conversation_reference` of the session's identity on the channel.
