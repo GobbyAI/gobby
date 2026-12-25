@@ -182,8 +182,11 @@ async fn release_from_http(
     if is_self_release(caller, session_id) {
         return detail(StatusCode::FORBIDDEN, SELF_RELEASE);
     }
-    // The HTTP admission matrix has no authenticated session principal.
-    match owner.0.release_verified(session_id, caller, None).await {
+    match owner
+        .0
+        .release_as_operator(crate::composer::ComposerOperator(()), session_id, caller)
+        .await
+    {
         Ok(terminal_id) => json_response(
             StatusCode::OK,
             &json!({

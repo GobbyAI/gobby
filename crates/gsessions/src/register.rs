@@ -77,7 +77,7 @@ pub async fn refresh_machine_ingress(
 const OPERATOR_CLAIM_HOLD: &str = "operator_claim_hold";
 
 /// Python's `LIVE_SESSION_STATUSES`.
-pub(crate) const LIVE_STATUSES: [&str; 8] = [
+pub const LIVE_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",

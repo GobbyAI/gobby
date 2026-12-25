@@ -11,8 +11,21 @@ pub struct VerifiedComposerCaller {
     pub project: Uuid,
 }
 
+/// Authority supplied by the admitted HTTP control route. A session header
+/// is only a self-release veto, never the source of this authority.
+pub struct ComposerOperator(pub(crate) ());
+
 /// Terminal-owner operation that releases the composer of a single session.
 pub trait ComposerRelease: Send + Sync {
+    fn release_as_operator<'a>(
+        &'a self,
+        _operator: ComposerOperator,
+        session_id: &'a str,
+        unverified_header: Option<&'a str>,
+    ) -> BoxFut<'a, Result<String, DomainError>> {
+        self.release(session_id, unverified_header)
+    }
+
     /// The worker retains its existing protocol. A native owner overrides this method
     /// and requires the verified principal before touching its ledger.
     fn release_verified<'a>(

@@ -52,6 +52,24 @@ struct Fixture {
     gate: Arc<NativeTargetGate>,
     wake: TerminalHandles,
     terminal: Terminal,
+    http: axum::Router,
+}
+
+#[derive(Clone)]
+struct HttpSessions(gobby_sessions::SessionServices);
+
+impl gobby_sessions::SessionsHost for HttpSessions {
+    fn session_services(&self) -> Option<gobby_sessions::SessionServices> {
+        Some(self.0.clone())
+    }
+
+    fn definitions(&self) -> Option<Arc<dyn gobby_sessions::ports::DefinitionCapabilities>> {
+        None
+    }
+
+    fn presents_recovery_key(&self, _: &axum::http::request::Parts) -> bool {
+        false
+    }
 }
 
 impl Fixture {
@@ -70,6 +88,7 @@ impl Fixture {
         let mut extensions = Extensions::new();
         extensions.insert_shared(routes);
         extensions.insert_shared(Arc::clone(&gate));
+        extensions.insert_shared(Arc::new(gate.release_port()));
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let publisher = FamilyContext::unconfigured().publisher();
         let context = FamilyContext::new(ContextParts {
@@ -85,6 +104,13 @@ impl Fixture {
             startup: None,
             extensions,
         });
+        let http = gobby_core::route_family::RouteFamily::<HttpSessions>::router(
+            &gobby_sessions::SESSIONS,
+        )
+        .with_state(HttpSessions(
+            gobby_sessions::SessionServices::from_context(&context)
+                .context("fixture session services")?,
+        ));
         let handles = LaneHandles {
             comms_mirror_read: None,
             pool: Arc::clone(&pool),
@@ -146,6 +172,7 @@ impl Fixture {
             gate,
             wake,
             terminal,
+            http,
         })
     }
 
@@ -191,6 +218,41 @@ fn wake_observes_release_of_a_bound_composer() -> Result<()> {
             ),
             "the wake probe must see the public release in the same composer ledger"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn http_operator_release_uses_the_shared_ledger_and_vetoes_self_release() -> Result<()> {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use gobby_core::admission::{Admission, Caller};
+    use tower_service::Service;
+
+    with_bound_terminal(|pool, _| async move {
+        let mut fixture = Fixture::new(pool).await?;
+        assert!(fixture.held_in_release_ledger().await);
+        for (header, expected) in [
+            (Some(TARGET), StatusCode::FORBIDDEN),
+            (None, StatusCode::OK),
+        ] {
+            let mut request = Request::post(format!("/api/sessions/{TARGET}/release-composer"))
+                .extension(Admission::Admitted(Caller::ApiKey {
+                    user_id: "fixture".into(),
+                    machine_id: "fixture".into(),
+                    key_id: "fixture".into(),
+                }));
+            if let Some(header) = header {
+                request = request.header("x-gobby-session-id", header);
+            }
+            let reply = fixture
+                .http
+                .as_service()
+                .call(request.body(Body::empty())?)
+                .await?;
+            assert_eq!(reply.status(), expected);
+            assert_eq!(fixture.held_in_release_ledger().await, header.is_some());
+        }
         Ok(())
     })
 }
