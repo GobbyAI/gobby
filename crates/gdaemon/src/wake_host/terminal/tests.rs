@@ -3,6 +3,7 @@
 //! every physical write (Python's events/wake.py terminal path, wake.py:235-245 for release).
 
 #[cfg(test)]
+#[path = "tests/restart_handover.rs"]
 mod restart_handover;
 
 use std::collections::{HashMap, HashSet};
