@@ -161,13 +161,22 @@ async fn deliver(
 }
 
 async fn deliver_with(
-    rules: Vec<StoredRule>,
+    mut rules: Vec<StoredRule>,
     probe: Arc<Probe>,
     kind: HookEventType,
     session: Option<Uuid>,
     host: Option<StopAnalysisHost<'_>>,
     config: RuleConfig,
 ) -> DriverOutcome {
+    if kind == HookEventType::AfterAgent {
+        for rule in &mut rules {
+            if let Some(definition) = rule.definition.as_mut()
+                && definition["event"] == "turn_end"
+            {
+                definition["event"] = json!("after_agent");
+            }
+        }
+    }
     let driver = subject(rules, probe, Arc::new(lifecycle(Seams::default())))
         .with_rule_config(move || config);
     let mut hook = event(SessionSource::Claude);
