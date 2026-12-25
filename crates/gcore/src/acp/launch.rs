@@ -235,42 +235,46 @@ pub(crate) const PROVIDER_GRACE: std::time::Duration = std::time::Duration::from
 /// Starts the provider under the shared watchdog with exactly `env`, every stream piped and the
 /// landed ladder, and keeps ACP's launch error wording.
 #[cfg(any(unix, windows))]
-pub(crate) async fn launch_supervised(
+pub(crate) fn launch_supervised(
     command: &super::SupervisorCommand,
     argv: &[OsString],
     env: &ChildEnvironment,
     cwd: &Path,
-) -> Result<crate::child::OwnedChild, ClientError> {
+) -> impl Future<Output = Result<crate::child::OwnedChild, ClientError>> + Send + use<> {
     use crate::child::{
         ChildError, ChildSpec, EnvPolicy, OwnedChild, OwnerLoss, StdioSpec, StopLadder, Watchdog,
     };
-    let Some((program, args)) = argv.split_first() else {
-        return Err(ClientError::Launch("empty provider argv".into()));
-    };
-    let spec = ChildSpec::new(program, cwd)
-        .args(args)
-        .env(
-            ChildEnvironment::new(),
-            EnvPolicy::Clear {
-                allow: &[],
-                overlay: env.clone(),
-            },
-        )
-        .stop(StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE))
-        .stdin(StdioSpec::Piped)
-        .stdout(StdioSpec::Piped)
-        .stderr(StdioSpec::Piped);
+    let spec = argv.split_first().map(|(program, args)| {
+        ChildSpec::new(program, cwd)
+            .args(args)
+            .env(
+                ChildEnvironment::new(),
+                EnvPolicy::Clear {
+                    allow: &[],
+                    overlay: env.clone(),
+                },
+            )
+            .stop(StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE))
+            .stdin(StdioSpec::Piped)
+            .stdout(StdioSpec::Piped)
+            .stderr(StdioSpec::Piped)
+    });
     let loss = OwnerLoss::ReapTree {
         watchdog: Watchdog::new(&command.executable).dispatch_arg(&command.dispatch_arg),
     };
-    OwnedChild::spawn(spec, loss)
-        .await
-        .map_err(|error| match error {
-            ChildError::AdmissionRefused => {
-                ClientError::Refused("ACP supervisor channel was opened by another process".into())
-            }
-            error => ClientError::Launch(format!("failed to start the ACP provider: {error}")),
-        })
+    async move {
+        let Some(spec) = spec else {
+            return Err(ClientError::Launch("empty provider argv".into()));
+        };
+        OwnedChild::spawn(spec, loss)
+            .await
+            .map_err(|error| match error {
+                ChildError::AdmissionRefused => ClientError::Refused(
+                    "ACP supervisor channel was opened by another process".into(),
+                ),
+                error => ClientError::Launch(format!("failed to start the ACP provider: {error}")),
+            })
+    }
 }
 
 /// Private host dispatch for the independent watchdog; see [`crate::child::watchdog_main`].

@@ -3293,6 +3293,7 @@ name = "gobby-codeindex"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "gobby-ai",
  "gobby-code",
  "gobby-core",
  "gobby-runtime",
@@ -3592,6 +3593,7 @@ dependencies = [
  "gobby-test-support",
  "hdbscan",
  "icu_casemap",
+ "jsonschema",
  "log",
  "regex",
  "reqwest",

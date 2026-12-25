@@ -1,21 +1,42 @@
 //! A rule pass of an admitted delivery and its audit observations.
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::engine::driver::{DriverOutcome, RuleAuditRecord, RuleResult};
-use crate::event::HookEvent;
+use crate::engine::pass::RuleBlockMetric;
+use crate::event::{HookDecision, HookEvent};
 
 use super::path_host::DeliveryPaths;
 use super::rule_helpers::DeliveryHelpers;
 use super::{
-    CompiledRuleSource, DriverError, DriverStore, HelperError, HelperQueries, LoopScope, PassInput,
-    PassMode, PassOutcome, PassProject, RuleTriggerEvent, Runner, Selection, TaskQueries,
-    pass_error, tool_identity,
+    BlockAuditRow, CompiledRuleSource, DriverError, DriverStore, HelperError, HelperQueries,
+    LoopScope, PassInput, PassMode, PassOutcome, PassProject, RuleTriggerEvent, Runner, Selection,
+    TaskQueries, block_audit_rows, pass_error, tool_identity,
 };
 use crate::normalize::normalize_tool_fields;
+
+/// Durable rule audits and measurements for one admitted hook.
+pub struct RuleAuditBatch<'a> {
+    pub session_id: Option<Uuid>,
+    pub step: &'a str,
+    pub tool: &'a str,
+    pub blocks: &'a [BlockAuditRow<'a>],
+    pub suppression_tool: &'a str,
+    pub suppressions: &'a [SuppressionAudit],
+    pub metrics: &'a [RuleBlockMetric],
+    pub deadline: Instant,
+}
+
+/// The allow audit for a set of suppressed turn-end gates.
+pub struct SuppressionAudit {
+    pub step: String,
+    pub rule_name: &'static str,
+    pub reason: String,
+}
 
 impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
     pub(super) async fn run_pass(
@@ -127,6 +148,8 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
         event: &HookEvent,
         session_id: Option<Uuid>,
         latency_ms: f64,
+        snapshot: &Map<String, Value>,
+        deadline: Instant,
     ) {
         let wire = event.event_type.as_str();
         let audit_session = session_id.map(|id| id.to_string()).unwrap_or_default();
@@ -150,6 +173,7 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
                 .iter()
                 .map(|gate| record(gate.rule_name.clone(), RuleResult::Block, latency_ms)),
         );
+        let mut suppressions = Vec::new();
         for suppression in self.observations.suppressions.drain(..) {
             records.push(record(suppression.rule_name.into(), RuleResult::Allow, 0.0));
             if let Some(session_id) = session_id {
@@ -175,13 +199,13 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
                     .as_deref()
                     .map(str::trim)
                     .filter(|step| !step.is_empty())
-                    .unwrap_or("-");
-                let tool = tool_identity(&event.data);
-                let tool = if tool.is_empty() { "-" } else { tool.as_str() };
-                self.driver
-                    .store
-                    .audit_suppression(session_id, step, tool, suppression.rule_name, &reason)
-                    .await;
+                    .unwrap_or("-")
+                    .to_owned();
+                suppressions.push(SuppressionAudit {
+                    step,
+                    rule_name: suppression.rule_name,
+                    reason,
+                });
             }
             records.extend(
                 suppression
@@ -190,5 +214,50 @@ impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {
                     .map(|name| record(name, RuleResult::Block, latency_ms)),
             );
         }
+        let blocks = if session_id.is_some() && outcome.response.decision == HookDecision::Block {
+            let reason = outcome.response.reason.as_deref();
+            match self.refused_rule {
+                // A refusal's text can name another rule, so use the check's name.
+                Some(rule_name) => vec![BlockAuditRow {
+                    rule_name,
+                    condition: None,
+                    reason: reason.unwrap_or_default(),
+                }],
+                None => block_audit_rows(&self.gates, reason),
+            }
+        } else {
+            Vec::new()
+        };
+        let metrics = &self.observations.blocks;
+        if blocks.is_empty() && suppressions.is_empty() && metrics.is_empty() {
+            return;
+        }
+        let step = outcome
+            .eager_changes
+            .get("current_step")
+            .or(self.audit_step.as_ref())
+            .or_else(|| snapshot.get("current_step"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|step| !step.is_empty())
+            .unwrap_or("-");
+        let suppression_tool = tool_identity(&event.data);
+        self.driver
+            .store
+            .audit_rules(RuleAuditBatch {
+                session_id,
+                step,
+                tool: nonempty_label(&self.blocked_tool),
+                blocks: &blocks,
+                suppression_tool: nonempty_label(&suppression_tool),
+                suppressions: &suppressions,
+                metrics,
+                deadline,
+            })
+            .await;
     }
+}
+
+fn nonempty_label(value: &str) -> &str {
+    if value.is_empty() { "-" } else { value }
 }

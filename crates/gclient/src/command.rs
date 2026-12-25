@@ -9,6 +9,7 @@ pub mod memory;
 pub mod operator;
 mod option_suggestion;
 mod refs;
+pub mod rollback;
 pub mod rules;
 pub mod sessions;
 pub mod skills;
