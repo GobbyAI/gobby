@@ -351,6 +351,17 @@ async fn configured_json_generation_obeys_total_deadline() {
     assert_eq!(host.requests.lock().expect("requests").len(), 1);
 }
 
+#[tokio::test]
+async fn http_json_can_answer_with_less_than_a_cli_cleanup_budget_remaining() {
+    let (service, host) = fixture(Reply::Content(r#"{"block":true}"#));
+    let result = service
+        .generate_json_before(request(), Instant::now() + Duration::from_secs(1))
+        .await
+        .expect("HTTP generation can use the remaining deadline");
+    assert_eq!(result.get("block"), Some(&Value::Bool(true)));
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+}
+
 fn needs_actions(object: &Map<String, Value>) -> Result<(), String> {
     if object.contains_key("actions") {
         Ok(())

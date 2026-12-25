@@ -19,6 +19,10 @@ use super::generation::{
 };
 use crate::AiState;
 
+const TERMINATION_GRACE: Duration = Duration::from_secs(2);
+const REAP_GRACE: Duration = Duration::from_secs(2);
+pub(super) const CLEANUP_BUDGET: Duration = TERMINATION_GRACE.saturating_add(REAP_GRACE);
+
 pub(super) async fn generate(
     state: &AiState,
     provider: &str,
@@ -143,10 +147,7 @@ async fn generate_once(
             signal.clone(),
         )
         .await??
-        .stop(child::StopLadder::graceful(
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_secs(2),
-        ));
+        .stop(child::StopLadder::graceful(TERMINATION_GRACE, REAP_GRACE));
         let spec = RunSpec {
             child: prepared,
             stdin,

@@ -185,6 +185,7 @@ pub(super) enum GenerationFormat {
 struct GenerationInput<'a> {
     request: &'a TextGenerationRequest,
     format: GenerationFormat,
+    deadline: Option<Instant>,
 }
 
 pub struct TextGenerationService {
@@ -260,7 +261,7 @@ impl TextGenerationService {
         &self,
         request: TextGenerationRequest,
     ) -> Result<TextGenerationResult, GenerationError> {
-        self.generate_with(&request, GenerationFormat::Text, Ok)
+        self.generate_with(&request, GenerationFormat::Text, None, Ok)
             .await
             .map_err(|failure| failure.error)
     }
@@ -269,6 +270,7 @@ impl TextGenerationService {
         &self,
         request: &TextGenerationRequest,
         format: GenerationFormat,
+        deadline: Option<Instant>,
         finish: impl Fn(TextGenerationResult) -> Result<T, GenerationFailure>,
     ) -> Result<T, GenerationFailure> {
         let Some(config) = self.state.config() else {
@@ -280,7 +282,11 @@ impl TextGenerationService {
             .into());
         };
         let (cancel, signal) = watch::channel(false);
-        let input = GenerationInput { request, format };
+        let input = GenerationInput {
+            request,
+            format,
+            deadline,
+        };
         let call = self.run(input, &config, signal, finish);
         let Some((total, limit)) = request
             .total_timeout_seconds
@@ -306,7 +312,29 @@ impl TextGenerationService {
         &self,
         request: TextGenerationRequest,
     ) -> Result<Map<String, Value>, GenerationError> {
-        self.generate_with(&request, GenerationFormat::Json, |result| {
+        self.generate_json_with_deadline(request, None).await
+    }
+
+    /// Run under a caller deadline, reserving the CLI stop ladder before it expires.
+    pub async fn generate_json_before(
+        &self,
+        request: TextGenerationRequest,
+        deadline: Instant,
+    ) -> Result<Map<String, Value>, GenerationError> {
+        tokio::time::timeout_at(
+            deadline,
+            self.generate_json_with_deadline(request, Some(deadline)),
+        )
+        .await
+        .map_err(|_| GenerationError::Failed("JSON generation exceeded its deadline".into()))?
+    }
+
+    async fn generate_json_with_deadline(
+        &self,
+        request: TextGenerationRequest,
+        deadline: Option<Instant>,
+    ) -> Result<Map<String, Value>, GenerationError> {
+        self.generate_with(&request, GenerationFormat::Json, deadline, |result| {
             parse_json_object(&result.text).map_err(Into::into)
         })
         .await
@@ -320,7 +348,7 @@ impl TextGenerationService {
         request: TextGenerationRequest,
         check: impl Fn(&Map<String, Value>) -> Result<(), String>,
     ) -> Result<Map<String, Value>, GenerationError> {
-        self.generate_with(&request, GenerationFormat::Json, |result| {
+        self.generate_with(&request, GenerationFormat::Json, None, |result| {
             let object = parse_json_object(&result.text)?;
             check(&object).map_err(|reason| schema_refusal(&reason))?;
             Ok(object)
@@ -336,7 +364,7 @@ impl TextGenerationService {
         request: TextGenerationRequest,
     ) -> Result<JsonGenerationOutcome, GenerationError> {
         match self
-            .generate_with(&request, GenerationFormat::Json, |result| {
+            .generate_with(&request, GenerationFormat::Json, None, |result| {
                 parse_json_outcome(&result.text)
             })
             .await
@@ -492,7 +520,7 @@ impl TextGenerationService {
     ) -> Result<TextResult, GenerationFailure> {
         let request = input.request;
         let cold = spawn_cold(binding);
-        let seconds = if cold {
+        let mut seconds = if cold {
             request
                 .cli_candidate_timeout_seconds
                 .unwrap_or(budgets.cli_candidate_timeout_seconds)
@@ -509,6 +537,18 @@ impl TextGenerationService {
         } else {
             None
         };
+        if let Some(deadline) = input.deadline
+            && !matches!(&adapter, Adapter::ChatEndpoint(_))
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let work = remaining.saturating_sub(cli_runner::CLEANUP_BUDGET);
+            if work.is_zero() {
+                return Err(candidate_timeout(0.0));
+            }
+            if budget(seconds).is_none_or(|limit| work < limit) {
+                seconds = work.as_secs_f64();
+            }
+        }
         let (cancel, candidate_signal) = watch::channel(false);
         let call = async {
             match adapter {
@@ -563,9 +603,7 @@ impl TextGenerationService {
             _ = timeout => {
                 cancel.send_replace(true);
                 let _ = call.await;
-                Err(GenerationError::Failed(format!(
-                    "candidate timed out after {}s", format_g(seconds)
-                )).into())
+                Err(candidate_timeout(seconds))
             }
         }
     }
@@ -712,6 +750,10 @@ fn cli_json_text(text: String) -> String {
 
 fn invalid_json_object() -> GenerationError {
     GenerationError::Failed("structured generation returned an invalid JSON object".into())
+}
+
+fn candidate_timeout(seconds: f64) -> GenerationFailure {
+    GenerationError::Failed(format!("candidate timed out after {}s", format_g(seconds))).into()
 }
 
 fn parse_json_object(text: &str) -> Result<Map<String, Value>, GenerationError> {

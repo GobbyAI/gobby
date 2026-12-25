@@ -329,17 +329,36 @@ async fn stop_confirmation_cleans_up_a_slow_cli_before_returning() -> anyhow::Re
             acquire_timeout: Duration::from_secs(1),
         },
     )?);
+    let confirmation = |deadline| {
+        HookFactReads::new(
+            pool.clone(),
+            EpochScope::Local,
+            PROJECT,
+            LOCAL_SESSION,
+            Some(HUB),
+            deadline,
+            || NoNode,
+        )
+        .with_stop_confirmation(
+            generation.clone(),
+            "agy".into(),
+            "gemini-3.7-flash".into(),
+        )
+    };
+    let too_short = confirmation(Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        too_short
+            .confirm_found_work_shirk(MESSAGE, INSTRUCTION)
+            .await,
+        Read::Unavailable
+    );
+    assert!(
+        !pid_file.exists(),
+        "insufficient cleanup time must skip launch"
+    );
+
     let deadline = Instant::now() + Duration::from_secs(5);
-    let reads = HookFactReads::new(
-        pool,
-        EpochScope::Local,
-        PROJECT,
-        LOCAL_SESSION,
-        Some(HUB),
-        deadline,
-        || NoNode,
-    )
-    .with_stop_confirmation(generation, "agy".into(), "gemini-3.7-flash".into());
+    let reads = confirmation(deadline);
     assert_eq!(
         reads.confirm_found_work_shirk(MESSAGE, INSTRUCTION).await,
         Read::Unavailable

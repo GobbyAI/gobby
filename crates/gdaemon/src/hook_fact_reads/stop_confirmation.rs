@@ -51,11 +51,10 @@ impl<B> HookFactReads<B> {
     ) -> Read<bool> {
         let now = Instant::now();
         let deadline = Instant::from_std(self.deadline).min(now + MAX_CONFIRMATION_TIME);
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
+        if deadline <= now {
             return Read::Unavailable;
         }
-        let Some(response) = self.stop_confirmation_request(message, user_prompt, remaining) else {
+        let Some(response) = self.stop_confirmation_request(message, user_prompt, deadline) else {
             return Read::Unavailable;
         };
         let Ok(Ok(output)) = timeout_at(deadline, response).await else {
@@ -71,11 +70,15 @@ impl<B> HookFactReads<B> {
         &'a self,
         message: &'a str,
         user_prompt: &'a str,
-        remaining: Duration,
+        deadline: Instant,
     ) -> Option<BoxFut<'a, ConfirmationOutput>> {
         #[cfg(test)]
         if let Some(confirm) = &self.stop_confirmation {
-            return Some(confirm(message, user_prompt, remaining));
+            return Some(confirm(
+                message,
+                user_prompt,
+                deadline.saturating_duration_since(Instant::now()),
+            ));
         }
         let configured = self.configured_stop_confirmation.as_ref()?;
         Some(Box::pin(async move {
@@ -86,17 +89,19 @@ impl<B> HookFactReads<B> {
             };
             configured
                 .service
-                .generate_json(TextGenerationRequest {
-                    prompt: format!(
-                        "USER INSTRUCTION:\n{instruction}\n\nFINAL ASSISTANT MESSAGE:\n{message}"
-                    ),
-                    provider: Some(configured.provider.clone()),
-                    model: Some(configured.model.clone()),
-                    system_prompt: Some(SYSTEM_PROMPT.into()),
-                    caller: Some("workflows.found_work_gate".into()),
-                    total_timeout_seconds: Some(remaining.as_secs_f64()),
-                    ..TextGenerationRequest::default()
-                })
+                .generate_json_before(
+                    TextGenerationRequest {
+                        prompt: format!(
+                            "USER INSTRUCTION:\n{instruction}\n\nFINAL ASSISTANT MESSAGE:\n{message}"
+                        ),
+                        provider: Some(configured.provider.clone()),
+                        model: Some(configured.model.clone()),
+                        system_prompt: Some(SYSTEM_PROMPT.into()),
+                        caller: Some("workflows.found_work_gate".into()),
+                        ..TextGenerationRequest::default()
+                    },
+                    deadline,
+                )
                 .await
         }))
     }
