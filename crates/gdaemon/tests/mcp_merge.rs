@@ -977,7 +977,7 @@ fn legacy_status_refuses_resolution_moved_after_checkout_admission() -> Result<(
     let resolution = Uuid::new_v4();
     db.execute(
         "INSERT INTO worktrees (id,project_id,machine_id,worktree_path,branch_name,status,agent_session_id)
-         SELECT $1,project_id,machine_id,worktree_path || '-other',branch_name,status,agent_session_id
+         SELECT $1,project_id,machine_id,worktree_path || '-other','synthetic-other',status,agent_session_id
          FROM worktrees WHERE id=$2", &[&other,&worktree],
     )?;
     db.execute(
