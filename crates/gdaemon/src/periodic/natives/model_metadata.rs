@@ -8,7 +8,7 @@ use gobby_ai::host::{HostRequest, HostResponse, TransportError};
 use gobby_ai::providers::capabilities::coverage::CoverageAudit;
 use gobby_ai::providers::model_metadata::{REGISTRY_URL, refresh_model_metadata_with};
 use gobby_core::periodic::{NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop};
-use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::write_fence::WriteFence;
 use hyper_rustls::ConfigBuilderExt;
 use tokio_rustls::rustls::{ClientConfig, crypto::ring};
@@ -21,6 +21,7 @@ pub(super) const REPLACE: &str = "replace-model-metadata";
 pub(super) const AUDIT: &str = "coverage-audit";
 pub(super) const CUT: &str = "CP-WAVE1-CUT";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const LEASE_LOST: &str = "model metadata lease was lost";
 
 pub(super) fn cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
     id == CUT
@@ -45,9 +46,9 @@ fn bind(
     fence: &WriteFence,
     auditor: Arc<dyn CoverageAudit>,
 ) -> io::Result<Refresh> {
-    let capture = pool
-        .capture_fence_for(fence)
-        .ok_or_else(|| unavailable("serve pool fence"))?;
+    if pool.capture_fence_for(fence).is_none() {
+        return Err(unavailable("serve pool fence"));
+    }
     let destination = Destination::new(REGISTRY_URL, PeerScope::Public)
         .ok_or_else(|| unavailable("public registry destination"))?;
     let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -63,7 +64,7 @@ fn bind(
     );
     Ok(Refresh {
         pool,
-        capture,
+        fence: fence.clone(),
         auditor,
         transport: Arc::new(transport),
     })
@@ -76,7 +77,9 @@ fn unavailable(component: &str) -> io::Error {
 #[derive(Clone)]
 struct Refresh {
     pool: Arc<Pool>,
-    capture: FenceCapture,
+    /// The lease the step was built under. Each run is admitted under it anew, so one that
+    /// starts after the pool was revoked or rebound sends and writes nothing.
+    fence: WriteFence,
     auditor: Arc<dyn CoverageAudit>,
     transport: Arc<AiHttpTransport>,
 }
@@ -87,15 +90,23 @@ impl Refresh {
         stop: NativeStop,
         send: impl AsyncFnOnce(HostRequest) -> Result<HostResponse, TransportError>,
     ) -> NativeOutcome {
-        run_refresh(
+        let Some(capture) = self.pool.capture_fence_for(&self.fence) else {
+            return outcome(Some(LEASE_LOST));
+        };
+        let refreshed = run_refresh(
             stop,
-            self.capture.scope(refresh_model_metadata_with(
+            capture.clone().scope(refresh_model_metadata_with(
                 &self.pool,
                 send,
                 Some(self.auditor.as_ref()),
             )),
         )
-        .await
+        .await;
+        if capture.refused() {
+            outcome(Some(LEASE_LOST))
+        } else {
+            refreshed
+        }
     }
 }
 
