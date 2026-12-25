@@ -29,12 +29,20 @@ const PROJECT: &str = "763c1ccf-67cf-4f40-a025-b9024accc14b";
 const OUTER_PROJECT: &str = "8020a3ca-cb22-47af-b3ee-bc28c5c74e43";
 
 #[derive(Clone, Default)]
-struct CheckoutReads(Arc<AtomicUsize>);
+struct CheckoutReads {
+    count: Arc<AtomicUsize>,
+    before_read: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CheckoutReads {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         if event.metadata().target() == "gobby.projects.checkout_read" {
-            self.0.fetch_add(1, Ordering::Relaxed);
+            let previous = self.count.fetch_add(1, Ordering::Relaxed);
+            if previous == 0
+                && let Some(before_read) = &self.before_read
+            {
+                before_read();
+            }
         }
     }
 }
@@ -43,13 +51,20 @@ async fn observed_read(
     door: &FrontDoor,
     request: Request<Body>,
 ) -> Result<(axum::response::Response, usize)> {
-    let reads = CheckoutReads::default();
+    observed_read_with(door, request, CheckoutReads::default()).await
+}
+
+async fn observed_read_with(
+    door: &FrontDoor,
+    request: Request<Body>,
+    reads: CheckoutReads,
+) -> Result<(axum::response::Response, usize)> {
     let subscriber = tracing_subscriber::registry().with(reads.clone());
     let response = door
         .handle(request, "127.0.0.1:12345".parse()?, false)
         .with_subscriber(subscriber)
         .await;
-    Ok((response, reads.0.load(Ordering::Relaxed)))
+    Ok((response, reads.count.load(Ordering::Relaxed)))
 }
 
 fn project_root(path: &Path, id: &str) -> Result<PathBuf> {
@@ -382,6 +397,15 @@ async fn authenticated_pass_through_hook_registers_checkout() -> Result<()> {
 
 #[tokio::test]
 async fn registered_node_checkout_serves_tree_text_and_image() -> Result<()> {
+    check_registered_node_checkout(false).await
+}
+
+#[tokio::test]
+async fn restarted_node_checkout_serves_tree_text_and_image() -> Result<()> {
+    check_registered_node_checkout(true).await
+}
+
+async fn check_registered_node_checkout(restart: bool) -> Result<()> {
     let hub = FakeHub::start().await?;
     let machine = uuid::Uuid::new_v4();
     let node = NodeHome::with_projects(&hub, machine)?;
@@ -405,11 +429,19 @@ async fn registered_node_checkout_serves_tree_text_and_image() -> Result<()> {
         StatusCode::FORBIDDEN
     );
     wait_until_registered(&node, &root).await;
+    let node = if restart {
+        let node = node.restart()?;
+        assert!(node.node.agents.registered.lock().await.is_empty());
+        node
+    } else {
+        node
+    };
 
     let admission = gobby_core::admission::NODE_ADMISSION_PATH;
     let allowed = json!({
         "admitted": true, "class": "operator", "user_id": "fixture-operator",
         "project_id": PROJECT, "session_id": null, "machine_id": machine,
+        "checkout": {"root_path": root},
     });
     hub.script(admission, vec![(StatusCode::OK, allowed); 3]);
     let door = FrontDoor::node(node.node.clone(), false);
@@ -495,7 +527,9 @@ async fn node_checkout_reads_require_the_admitted_local_binding() -> Result<()> 
     let tree = tempfile::tempdir()?;
     let root = project_root(&tree.path().join("checkout"), PROJECT)?;
     let unregistered = project_root(&tree.path().join("unregistered"), OUTER_PROJECT)?;
-    for directory in [&root, &unregistered] {
+    let child = root.join("child-without-marker");
+    fs::create_dir(&child)?;
+    for directory in [&root, &unregistered, &child] {
         fs::write(directory.join("protected.txt"), "private content")?;
         fs::write(
             directory.join("protected.svg"),
@@ -518,14 +552,20 @@ async fn node_checkout_reads_require_the_admitted_local_binding() -> Result<()> 
     wait_until_registered(&node, &root).await;
 
     let admission = gobby_core::admission::NODE_ADMISSION_PATH;
-    let admitted = |project: &str, owner: uuid::Uuid| {
-        json!({
+    let admitted = |project: &str, owner: uuid::Uuid, checkout: Option<&Path>| {
+        let mut reply = json!({
             "admitted": true, "class": "operator", "user_id": "fixture-operator",
             "project_id": project, "session_id": null, "machine_id": owner,
-        })
+        });
+        if let Some(root) = checkout {
+            reply["checkout"] = json!({"root_path": root});
+        }
+        reply
     };
     let door = FrontDoor::node(node.node.clone(), false);
     let mut wrong_statuses = Vec::new();
+    let mut malformed = admitted(PROJECT, machine, None);
+    malformed["checkout"] = json!({"root_path": 17});
     let cases = [
         (
             "refused",
@@ -537,28 +577,49 @@ async fn node_checkout_reads_require_the_admitted_local_binding() -> Result<()> 
         (
             "different project",
             PROJECT,
-            admitted(OUTER_PROJECT, machine),
+            admitted(OUTER_PROJECT, machine, Some(&unregistered)),
             false,
             StatusCode::FORBIDDEN,
         ),
         (
             "different machine",
             PROJECT,
-            admitted(PROJECT, uuid::Uuid::new_v4()),
+            admitted(PROJECT, uuid::Uuid::new_v4(), Some(&root)),
             false,
             StatusCode::FORBIDDEN,
         ),
         (
             "unregistered project",
             OUTER_PROJECT,
-            admitted(OUTER_PROJECT, machine),
+            admitted(OUTER_PROJECT, machine, None),
             false,
             StatusCode::CONFLICT,
         ),
         (
+            "stale checkout binding",
+            PROJECT,
+            admitted(PROJECT, machine, Some(&unregistered)),
+            false,
+            StatusCode::CONFLICT,
+        ),
+        (
+            "ancestor would be a different root",
+            PROJECT,
+            admitted(PROJECT, machine, Some(&child)),
+            false,
+            StatusCode::CONFLICT,
+        ),
+        (
+            "malformed checkout binding",
+            PROJECT,
+            malformed,
+            false,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
             "symlink escape",
             PROJECT,
-            admitted(PROJECT, machine),
+            admitted(PROJECT, machine, Some(&root)),
             true,
             StatusCode::FORBIDDEN,
         ),
@@ -603,8 +664,72 @@ async fn node_checkout_reads_require_the_admitted_local_binding() -> Result<()> 
         "unexpected statuses: {wrong_statuses:?}"
     );
     let requests = hub.requests();
-    assert_eq!(requests.iter().filter(|r| r.path == admission).count(), 15);
+    assert_eq!(requests.iter().filter(|r| r.path == admission).count(), 24);
     assert!(requests.iter().all(|r| !r.path.starts_with("/api/files/")));
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_checkout_read_does_not_follow_a_replaced_root() -> Result<()> {
+    let hub = FakeHub::start().await?;
+    let machine = uuid::Uuid::new_v4();
+    let node = NodeHome::with_projects(&hub, machine)?;
+    let tree = tempfile::tempdir()?;
+    let root = project_root(&tree.path().join("checkout"), PROJECT)?;
+    let replacement = project_root(&tree.path().join("replacement"), OUTER_PROJECT)?;
+    let retired = tree.path().join("retired");
+    fs::write(root.join("protected.txt"), "admitted checkout")?;
+    fs::write(replacement.join("protected.txt"), "replacement checkout")?;
+    hub.script(
+        gobby_core::admission::NODE_ADMISSION_PATH,
+        vec![(
+            StatusCode::OK,
+            json!({
+                "admitted": true, "class": "operator", "user_id": "fixture-operator",
+                "project_id": PROJECT, "session_id": null, "machine_id": machine,
+                "checkout": {"root_path": root},
+            }),
+        )],
+    );
+
+    let reads = CheckoutReads {
+        before_read: Some(Arc::new(move || {
+            fs::rename(&root, &retired).expect("retire verified checkout");
+            fs::rename(&replacement, &root).expect("install another checkout at that path");
+        })),
+        ..CheckoutReads::default()
+    };
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/files/read?project_id={PROJECT}&path=protected.txt"
+        ))
+        .header("authorization", "Bearer gobby_fixture_checkout_reader")
+        .body(Body::empty())?;
+    let door = FrontDoor::node(node.node.clone(), false);
+    let (response, reads) = observed_read_with(&door, request, reads).await?;
+    let status = response.status();
+    assert_eq!(
+        reads, 1,
+        "the substitution barrier was missed, status {status}"
+    );
+    let body = to_bytes(response.into_body(), 1024 * 1024).await?;
+    if status == StatusCode::OK {
+        let file: Value = serde_json::from_slice(&body)?;
+        assert_eq!(file["content"], "admitted checkout");
+    } else {
+        assert!(matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::CONFLICT | StatusCode::NOT_FOUND
+        ));
+        assert!(!std::str::from_utf8(&body)?.contains("replacement checkout"));
+    }
+    assert!(
+        hub.requests()
+            .iter()
+            .all(|request| !request.path.starts_with("/api/files/"))
+    );
     hub.shutdown().await;
     Ok(())
 }

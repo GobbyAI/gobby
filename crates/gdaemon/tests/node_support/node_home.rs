@@ -41,6 +41,19 @@ impl NodeHome {
             hub.origin
         );
         std::fs::write(&path, &contents)?;
+        Self::open(home)
+    }
+
+    pub fn restart(self) -> Result<Self> {
+        let Self { home, node, _claim } = self;
+        drop(node);
+        drop(_claim);
+        Self::open(home)
+    }
+
+    fn open(home: TempDir) -> Result<Self> {
+        let path = home.path().join("bootstrap.yaml");
+        let contents = std::fs::read_to_string(&path)?;
         let bootstrap = parse_hub_database_bootstrap(&contents)?.context("node bootstrap")?;
         let (node, claim) =
             NodeServices::prepare(&bootstrap, &path, home.path())?.context("PID claim")?;
