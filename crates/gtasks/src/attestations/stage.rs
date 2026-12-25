@@ -3,6 +3,7 @@
 //! supplies a session, task owner or machine.
 
 use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_core::session_variables::SessionVariableTransfer;
 use uuid::Uuid;
 
 use super::author::{Author, agent_type, resolve_author};
@@ -18,6 +19,7 @@ pub(super) struct Selection {
     task: String,
     holder: String,
     recipient: String,
+    participant_variables: SessionVariableTransfer,
     run: Uuid,
     machine: Uuid,
     agent: String,
@@ -75,6 +77,7 @@ pub(super) async fn select(
         project,
         task: task.to_string(),
         holder: author.session_id.clone(),
+        participant_variables: SessionVariableTransfer::new([author.session, recipient.session]),
         recipient: recipient.session_id,
         run,
         machine,
@@ -150,12 +153,15 @@ impl Prepared {
     /// The task row is held. Fence the selected participants and their installed
     /// roles before the final admission. A later run starts after this decision.
     pub(super) async fn lock_inputs(&self, tx: &Transaction<'_>) -> Result<(), AppendError> {
-        let ids = [&self.selection.holder, &self.selection.recipient];
+        let variables = &self.selection.participant_variables;
+        // Match explicit handoff's task-row then advisory-lock order. Variable
+        // writers hold the advisory key before touching their session's row.
+        tx.acquire_lock(variables).await?;
         let sessions = tx
             .query(
-                "SELECT id FROM sessions WHERE id IN ($1::text::uuid, $2::text::uuid)
+                "SELECT id FROM sessions WHERE id = ANY($1)
              ORDER BY id FOR SHARE NOWAIT",
-                &[ids[0], ids[1]],
+                &[&variables.session_ids()],
             )
             .await?;
         for session in sessions {
