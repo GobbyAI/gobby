@@ -91,7 +91,11 @@ fn refresh_with_partition_builder(
     let input_digest = inputs.digest(ctx);
     let target_project_id = storage_project_id(ctx);
     timings.phase("communities.replace_lock");
-    let mut replace = db::begin_community_refresh(conn, &ctx.machine_id, target_project_id)?;
+    let mut replace = if ctx.index_lease.is_some() {
+        db::begin_bounded_community_refresh(conn, &ctx.machine_id, target_project_id, None)?
+    } else {
+        db::begin_community_refresh(conn, &ctx.machine_id, target_project_id)?
+    };
     let current = |replace: &db::ReplaceTxn<'_>| {
         replace.input_digest() == Some(input_digest.as_str())
             && replace.partition_signature().is_some_and(|signature| {
@@ -119,7 +123,7 @@ fn refresh_with_partition_builder(
         // Build without either lock. Then take the fence before locking project rows.
         replace.skip()?;
         let partition = partition()?;
-        let mut replace = db::begin_community_refresh_with_lease(
+        let mut replace = db::begin_bounded_community_refresh(
             conn,
             &ctx.machine_id,
             target_project_id,

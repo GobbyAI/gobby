@@ -50,7 +50,7 @@ fn leased_refresh_preserves_a_newer_partition() {
                     &project_id,
                     90,
                     &["pkg/a.py", "pkg/b.py"],
-                    "newer-members",
+                    "0000000000000090",
                 )],
                 90,
                 "newer",
@@ -70,7 +70,7 @@ fn leased_refresh_preserves_a_newer_partition() {
     let rows = raw_rows(&mut conn, &project_id);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].community_id, 90);
-    assert_eq!(rows[0].member_signature, "newer-members");
+    assert_eq!(rows[0].member_signature, "0000000000000090");
 }
 
 #[test]

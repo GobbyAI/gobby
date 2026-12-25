@@ -212,18 +212,32 @@ pub fn begin_community_refresh<'a>(
     machine_id: &str,
     project_id: &str,
 ) -> anyhow::Result<ReplaceTxn<'a>> {
-    begin_community_refresh_with_lease(conn, machine_id, project_id, None)
+    let tx = super::transaction(conn, None)?;
+    lock_refresh_state(tx, machine_id, project_id, None)
 }
 
-pub(crate) fn begin_community_refresh_with_lease<'a>(
+pub(crate) fn begin_bounded_community_refresh<'a>(
     conn: &'a mut Client,
+    machine_id: &str,
+    project_id: &str,
+    lease: Option<&'a super::IndexLease>,
+) -> anyhow::Result<ReplaceTxn<'a>> {
+    let mut tx = super::transaction(conn, lease)?;
+    if lease.is_none() {
+        // The preliminary read holds no fence, but a blocked worker must still stop promptly.
+        super::bound_index_lock_wait(&mut tx)?;
+    }
+    lock_refresh_state(tx, machine_id, project_id, lease)
+}
+
+fn lock_refresh_state<'a>(
+    mut tx: Transaction<'a>,
     machine_id: &str,
     project_id: &str,
     lease: Option<&'a super::IndexLease>,
 ) -> anyhow::Result<ReplaceTxn<'a>> {
     let machine_id = id_param(machine_id)?;
     let project_id = id_param(project_id)?;
-    let mut tx = super::transaction(conn, lease)?;
     let state = tx
         .query_opt(
             "SELECT community_id_watermark, partition_signature, community_input_digest

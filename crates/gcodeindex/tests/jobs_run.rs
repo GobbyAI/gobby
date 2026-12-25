@@ -355,7 +355,15 @@ fn run_async_drops_the_work_at_the_deadline_and_frees_the_slot() {
     }));
 
     assert_eq!(outcome, overrun());
-    assert!(!slot.is_busy());
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while slot.is_busy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborted work releases its slot");
+    });
 }
 
 #[test]

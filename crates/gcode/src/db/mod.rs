@@ -48,8 +48,7 @@ impl IndexLease {
 
     pub(crate) fn guard(&self, tx: &mut postgres::Transaction<'_>) -> anyhow::Result<()> {
         self.check()?;
-        // Use the freshness write path's lock bound so a blocked row cannot pin the fence.
-        tx.batch_execute("SET LOCAL lock_timeout = '5s'")?;
+        bound_index_lock_wait(tx)?;
         sync::guard(tx, &self.fence)?;
         self.check()
     }
@@ -65,15 +64,21 @@ pub(crate) fn transaction<'a>(
     conn: &'a mut Client,
     lease: Option<&IndexLease>,
 ) -> anyhow::Result<postgres::Transaction<'a>> {
-    let Some(lease) = lease else {
-        return Ok(conn.transaction()?);
-    };
     let mut tx = conn
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::ReadCommitted)
         .start()?;
-    lease.guard(&mut tx)?;
+    if let Some(lease) = lease {
+        lease.guard(&mut tx)?;
+    }
     Ok(tx)
+}
+
+pub(crate) fn bound_index_lock_wait(
+    tx: &mut postgres::Transaction<'_>,
+) -> Result<(), postgres::Error> {
+    // Match the freshness write path's bound so a row lock cannot strand a worker.
+    tx.batch_execute("SET LOCAL lock_timeout = '5s'")
 }
 
 /// Open a connection for command paths that may write to the hub.

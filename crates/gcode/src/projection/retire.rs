@@ -112,8 +112,8 @@ fn retire_path(
     for hash in &plan.retired_hashes {
         if let Some(lease) = lease {
             let mut tx = conn.transaction()?;
-            // A generic client can open a savepoint. Refuse it here if it cannot
-            // set the isolation required for a fresh epoch read after the fence.
+            // The leased caller uses a top-level client. Set the isolation explicitly
+            // so the epoch read sees a fresh snapshot after acquiring the fence.
             tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
             lease.guard(&mut tx)?;
             reset_retired_version(&mut tx, &project_param, path, hash)?;
