@@ -215,7 +215,9 @@ impl AiHost for NativeHost {
             };
             let args = args.iter().map(String::as_str).collect::<Vec<_>>();
             if let Some(executable) = self.antigravity_probe(program, &args) {
-                let overlay = ProviderEnvironment::new();
+                // A daemon probe must not run Gobby's own hooks.
+                let mut overlay = ProviderEnvironment::new();
+                overlay.insert("GOBBY_HOOKS_DISABLED".into(), "1".into());
                 return self
                     .execute(executable, &args, overlay, LeaderExit::AwaitEof, timeout)
                     .await;
