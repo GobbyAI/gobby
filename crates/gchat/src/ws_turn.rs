@@ -136,6 +136,14 @@ pub struct TurnOutput<'a> {
 }
 
 impl TurnOutput<'_> {
+    /// Accept an event from the provider that owns this turn.
+    pub async fn event(
+        &mut self,
+        _event: crate::turn_output::TurnEvent,
+    ) -> Result<(), WsHandlerError> {
+        Ok(())
+    }
+
     /// The turn's hooks, which a client callback can own.
     pub fn hooks(&self) -> TurnHooks {
         self.hooks.clone()
