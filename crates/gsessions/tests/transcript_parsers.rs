@@ -405,7 +405,8 @@ fn decode_and_diagnostics_match_python() {
             "grok" => (2, 4),
             _ => (1, 2),
         };
-        // Oracle probe: exact CPython decoder details and each provider's index convention.
+        // Oracle probe: exact CPython decoder details and each provider's index convention. Python
+        // also logs the whole line, which can hold anything a user typed; native logs its size.
         assert_diagnostics(
             &capture,
             provider,
@@ -413,17 +414,17 @@ fn decode_and_diagnostics_match_python() {
                 (
                     Level::DEBUG,
                     0,
-                    "non_json): Expecting value: line 1 column 1 (char 0)\njunk\n",
+                    "non_json): Expecting value: line 1 column 1 (char 0) (5 bytes)",
                 ),
                 (
                     Level::DEBUG,
                     second,
-                    "non_json): Invalid control character at: line 1 column 10 (char 9)\n{\"part\":\"\n",
+                    "non_json): Invalid control character at: line 1 column 10 (char 9) (10 bytes)",
                 ),
                 (
                     Level::DEBUG,
                     third,
-                    "non_json): Line is not a JSON object\n[]\n",
+                    "non_json): Line is not a JSON object (3 bytes)",
                 ),
             ],
         );
@@ -455,7 +456,7 @@ fn decode_and_diagnostics_match_python() {
             tracing::subscriber::with_default(capture.clone(), || {
                 parser.parse_lines(&format!("{raw}\n{bad_line}"), 0)
             });
-            let body = format!("{detail}\n{bad_line}");
+            let body = format!("{detail} ({} bytes)", bad_line.len());
             let line = if provider == "agy" && case_index > 0 { 2 } else { 1 };
             assert_diagnostics(&capture, provider, &[(level, line, &body)]);
         }
@@ -479,6 +480,74 @@ fn assert_diagnostics(capture: &Diagnostics, provider: &str, expected: &[(Level,
         assert_eq!(
             message,
             format!("line:{line} session:{SESSION} — Malformed line ({detail}")
+        );
+    }
+}
+
+#[test]
+fn a_claude_api_request_record_leaves_no_trace() {
+    assert_claude_record_leaves_no_trace("api-request");
+}
+
+#[test]
+fn a_claude_call_started_record_leaves_no_trace() {
+    assert_claude_record_leaves_no_trace("call-started");
+}
+
+fn assert_claude_record_leaves_no_trace(kind: &str) {
+    let input = json_lines(&[
+        json!({"type": kind, "note": "made-up content"}),
+        json!({"type": "user", "message": {"role": "user", "content": "made-up prompt"}}),
+    ]);
+    let capture = Diagnostics::default();
+    let records = tracing::subscriber::with_default(capture.clone(), || {
+        parser(CliFormat::Claude, None).parse_lines(&input, 0)
+    });
+    let contents: Vec<_> = records
+        .iter()
+        .map(|record| match record {
+            TranscriptRecord::Message(message) => message.content.as_str(),
+            TranscriptRecord::ToolEvent(_) => None,
+        })
+        .collect();
+    assert_eq!(contents, [Some("made-up prompt")]);
+    assert_eq!(*capture.0.lock().unwrap(), []);
+}
+
+/// An unknown record can hold anything a user typed, so the log gets its type name and size only.
+#[test]
+fn unknown_records_are_logged_without_their_contents() {
+    for (provider, record, expected) in [
+        (
+            "claude",
+            json!({"type": "synthetic-record", "note": "made-up content"}),
+            "synthetic-record (55 bytes)",
+        ),
+        (
+            "claude",
+            json!({"type": {"note": "made-up content"}}),
+            "<missing> (37 bytes)",
+        ),
+        (
+            "agy",
+            json!({"source": "SYNTHETIC", "type": "RECORD", "note": "made-up content"}),
+            "SYNTHETIC/RECORD (68 bytes)",
+        ),
+    ] {
+        let capture = Diagnostics::default();
+        let records = tracing::subscriber::with_default(capture.clone(), || {
+            parser(format_for(provider), None).parse_lines(&json_lines(&[record]), 0)
+        });
+        assert_eq!(records.len(), 1, "{expected}");
+        let diagnostics = capture.0.lock().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{expected}: {diagnostics:?}");
+        let (_, message) = diagnostics[0]
+            .message
+            .split_once("] ")
+            .expect("diagnostic timestamp");
+        assert_eq!(
+            message,
+            format!("line:0 session:{SESSION} — Unknown block type: {expected}")
         );
     }
 }

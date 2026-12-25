@@ -11,7 +11,7 @@ use std::time::Duration;
 use gobby_core::admission::py_strip;
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
 use gobby_core::mcp::{ToolContext, ToolError, ToolFamily, ToolServer};
-use gobby_core::postgres_pool::{DedicatedSession, Pool};
+use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -19,6 +19,7 @@ use uuid::Uuid;
 use super::{Arguments, Fragment, OPS_DESCRIPTION, OPS_SERVER, Slot, raised, recorded, tool};
 use crate::commits::{CommitError, Verified, session_provenance, verified};
 use crate::git::require_root;
+use crate::landing::{holds_claim, landing_lock, unavailable};
 use crate::landing_freeze::{FreezeRequest, LandingFreeze, freeze_path, read_freeze, write_freeze};
 use crate::lifecycle::{Caller, resolve_lifecycle_task};
 use crate::targets::CheckoutRefusal;
@@ -26,8 +27,6 @@ use crate::targets::CheckoutRefusal;
 const TOOL: &str = "set_landing_freeze";
 /// `DaemonGit.run`'s default deadline.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// `advisory_lock`'s pause between tries.
-const LOCK_RETRY: Duration = Duration::from_millis(50);
 
 recorded!(SetLandingFreeze, SET_LANDING_FREEZE_SCHEMA);
 
@@ -163,21 +162,6 @@ async fn set_landing_freeze(
     changed.await.map_err(unfinished)?
 }
 
-/// Waits for the landing lock as Python does, without a limit. No connection is held between
-/// tries, so waiting calls cannot use up the pool.
-async fn landing_lock(pool: &Pool, key: &str) -> Result<DedicatedSession, ToolError> {
-    loop {
-        if let Some(lock) = pool
-            .try_locked_dedicated_session(key)
-            .await
-            .map_err(unavailable)?
-        {
-            return Ok(lock);
-        }
-        tokio::time::sleep(LOCK_RETRY).await;
-    }
-}
-
 /// `_change_landing_freeze`: `client` holds the landing lock.
 async fn change_freeze(client: &Client, change: Change) -> Result<Value, ToolError> {
     let Change {
@@ -249,21 +233,6 @@ async fn change_freeze(client: &Client, change: Change) -> Result<Value, ToolErr
     })
 }
 
-/// `holds_task_claim`: a stored task that is no UUID, or no longer exists, has no holder.
-async fn holds_claim(client: &Client, task: &str, session: Uuid) -> Result<bool, ToolError> {
-    let Ok(task) = Uuid::parse_str(task) else {
-        return Ok(false);
-    };
-    let held = client
-        .query_opt(
-            "SELECT 1 FROM tasks WHERE id = $1 AND claimed_by_session_id = $2",
-            &[&task, &session],
-        )
-        .await
-        .map_err(unavailable)?;
-    Ok(held.is_some())
-}
-
 /// The Git common directory of the checkout at `root`, or Python's detail of why not.
 async fn common_dir(git: &DaemonGit, root: &str) -> Result<PathBuf, String> {
     let request = GitRequest::new(
@@ -310,12 +279,6 @@ fn answer(freeze: &LandingFreeze, path: &Path) -> Value {
         },
         "path": path,
     })
-}
-
-/// A storage failure can name the hub's endpoint, so neither the answer nor the log quotes it.
-fn unavailable<E>(_error: E) -> ToolError {
-    tracing::warn!(target: "gobby.tasks", "landing freeze storage failed");
-    raised("Task storage is temporarily unavailable.")
 }
 
 fn unfinished(_error: tokio::task::JoinError) -> ToolError {
