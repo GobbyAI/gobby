@@ -20,6 +20,10 @@ use crate::closure::ClosureEvaluator;
 
 pub use super::update::{TaskPatch, Updated, update_task, update_task_with_close};
 
+#[cfg(test)]
+#[path = "lock_order_tests.rs"]
+mod lock_order_tests;
+
 /// A failure of the primary write or of the walk after the write committed.
 #[derive(Debug)]
 pub enum WriteWithCloseError {
