@@ -8409,6 +8409,12 @@ Native errors keep the top-level `detail` key. The web create and update handler
 - **Dormant gclient cron list (#26727, landing 1071).** Candidate `170960d41565949271b9e5af623fb06970d2d5c1` landed at `4c32157a0e5047413d17d3aa55c5b305cd7f6209`. JSON uses the native route's computed display_name, while Python prints the stored column (`5224ec5f`). The shared resolver accepts a well-formed project UUID without lookup. An unknown UUID yields an empty list, while Python prints `Project not found: <ref>` and exits 1. Unknown names retain Python's error (`fc2cd000`). Activation is joint with the native cron family.
 
 - **Cron output custody refuses unsupported hosts (#27071, landing 1479).** Candidate `b02a5cd988c1ee77220d0f01ea56eb24f73f1bf3` landed at `a4c202d2981f7351552e73e1a2b2e285a84e6bb0`. The landed receipt admission witness and guard cover cron output on hosts without the custody implementation.
+
+- **Native cron writes need the daemon lease (#27301, #27275).** #27301 landed at `010dc1fe4fca9ecb820d37f7c5421d97b46d027e` and fences job and scheduler writes. #27275 adds the last scheduler path in `e681a60a67fc0c7bfb484e82a66bdce8bcf4e7dd`: the orphan retry lists the output directory, reads the existing runs in a fenced write, and removes files only after that commits. A lease lost after the commit does not stop the removal; a listed file without a run row stays an orphan, because run IDs are never reused.
+  - The native scheduler must get the same pool that daemon state rebinds and the HTTP route uses. A manual run through another pool is refused.
+  - If the lease is lost inside a tick, the tick starts nothing, and the next owner's recovery retries the claimed run. A pipeline run that was already dispatched stays dispatched.
+  - A job edit can answer 503 although it was stored, when the read for the reply fails on its new connection.
+  - A fenced write can still wait for a job row or the admission lock without a limit (#27334). The native scheduler stays inactive until #27275 and #27334 have both landed.
 <!-- gport:end found:CRON -->
 
 ### AI-1A
