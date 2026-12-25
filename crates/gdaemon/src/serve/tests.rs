@@ -9,6 +9,9 @@ use gobby_core::family::Extensions;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
+#[cfg(unix)]
+mod summary_cli;
+
 mod serving_owner {
     mod switch_routes;
 
@@ -71,7 +74,7 @@ mod serving_owner {
         }
     }
 
-    fn with_hub(test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
+    pub(super) fn with_hub(test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
         let url = match database_url_for_tests() {
             Ok(url) => url,
             Err(DbUrlError::Unset) => {
