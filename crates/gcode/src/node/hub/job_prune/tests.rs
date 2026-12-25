@@ -104,7 +104,10 @@ fn seed_project(conn: &mut Client, root: &Path) -> String {
             .success()
     );
     let project: String = conn.query_one(
-        "INSERT INTO projects (id, name) VALUES (gen_random_uuid(), 'prune core fixture') RETURNING id::text", &[],
+        "INSERT INTO projects (id, name)
+         VALUES (gen_random_uuid(), 'prune core fixture ' || gen_random_uuid()::text)
+         RETURNING id::text",
+        &[],
     ).expect("registry project").get(0);
     std::fs::create_dir(root.join(".gobby")).expect("metadata directory");
     std::fs::write(
@@ -226,7 +229,7 @@ fn scheduled_prune_matches_operator_retention_only_under_its_active_lease() {
     )
     .expect("scheduled prune succeeds")
     .expect("scheduled prune ran");
-    assert_eq!(outcome.completed, [project]);
+    assert_eq!(outcome.completed, std::slice::from_ref(&project));
     assert!(outcome.failed.is_empty());
     assert!(outcome.skipped.is_empty());
     assert_eq!(hashes(&mut conn), ["recent"]);
