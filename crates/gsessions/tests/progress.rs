@@ -86,6 +86,7 @@ fn shell_progress_keeps_comment_words_like_python() {
         ("echo x # git commit", "done"),
         ("make check # pytest", "1 passed"),
         ("git commit -m 'unclosed", "done"),
+        ("git commit -m 'fix #1'", "done"),
     ]
     .map(|(command, result)| {
         let arguments = json!({ "command": command });
@@ -96,6 +97,7 @@ fn shell_progress_keeps_comment_words_like_python() {
         [
             ProgressKind::CommitCreated,
             ProgressKind::TestPassed,
+            ProgressKind::CommitCreated,
             ProgressKind::CommitCreated,
         ]
     );

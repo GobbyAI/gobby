@@ -245,6 +245,25 @@ fn comment_words_reach_the_safety_check_like_python() {
     );
 }
 
+/// Python's safety check accepts a commented `--check`. The shell ignores comments,
+/// so the formatter would rewrite files; native refuses it on purpose.
+#[test]
+fn a_commented_check_flag_does_not_make_a_formatter_safe() {
+    let checkout = Checkout::new();
+    for command in ["cargo fmt # --check", "ruff format . # --check"] {
+        let proposals = json!({"commands": {"format": {"command": command, "confidence": 0.9}}});
+        let refresh = checkout.prepare(Synthesis::Auto {
+            response: Some(&proposals),
+            confidence_threshold: CONFIDENCE_THRESHOLD,
+        });
+        assert_eq!(
+            refresh.rejected(),
+            [json!({"name": "format", "command": command, "reason": "mutating validation command"})]
+                .as_slice()
+        );
+    }
+}
+
 #[test]
 fn synthesis_request_matches_python() {
     let checkout = Checkout::new();
