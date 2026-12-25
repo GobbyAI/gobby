@@ -14,9 +14,11 @@ use crate::periodic::registry::{GroupSpec, SegmentSpec};
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
 
 /// The steps, by group and name, that are registered and held back: each predicate refuses its
-/// own cut. `terminal-run-sessions` waits for a production host terminal. Whoever activates one
-/// removes it.
-const HELD_BACK: &[(&str, &str)] = &[("agent-monitor", "terminal-run-sessions")];
+/// own cut. Whoever activates one removes it.
+const HELD_BACK: &[(&str, &str)] = &[
+    ("agent-monitor", "terminal-run-sessions"),
+    ("agent-monitor", "acknowledged-stale-sweep"),
+];
 
 fn slots(value: &Value) -> Vec<String> {
     value
@@ -232,6 +234,45 @@ fn native_cuts_match_the_loop_list() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn acknowledged_stale_sweep_has_one_dormant_fenced_constructor() {
+    let entries: Vec<_> = NATIVE_STEPS
+        .iter()
+        .filter(|entry| entry.group == "agent-monitor" && entry.step == "acknowledged-stale-sweep")
+        .collect();
+    let [entry] = entries.as_slice() else {
+        panic!(
+            "expected one acknowledged-stale sweep registration, found {}",
+            entries.len()
+        );
+    };
+    let family = family_with_serve_pool();
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: Some(&family),
+        native_families: None,
+        clock: None,
+    };
+    let cut = entry.cut.as_ref().expect("the sweep has a cut");
+
+    assert_eq!(entry.family, Some("agents"));
+    assert!(
+        entry.spec.is_none(),
+        "the sweep overlays the agent-monitor group"
+    );
+    assert!(
+        entry.cadence.is_none(),
+        "the group owns its existing cadence"
+    );
+    assert!(!(cut.active)(cut.id, &context), "the sweep remains dormant");
+    assert!(
+        (entry.construct)(&context).is_err(),
+        "a lease fence is required"
+    );
 }
 
 /// RED 5139 item 4: the sweep's loop-list entry carries the remote reconcile as the worker op

@@ -8,6 +8,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
+mod acknowledged_stale_sweep;
 #[cfg(unix)]
 mod admin_lifecycle;
 #[cfg(unix)]
