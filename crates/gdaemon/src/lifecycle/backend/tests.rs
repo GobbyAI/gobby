@@ -2249,9 +2249,12 @@ mod gate {
         .await
     }
 
-    fn with_prior_repair(supervisor: BackendSupervisor) -> (BackendSupervisor, RecoveryProgress) {
+    async fn with_prior_repair(
+        supervisor: BackendSupervisor,
+        lease: &NamedLock<ActiveDaemonLease>,
+    ) -> (BackendSupervisor, RecoveryProgress) {
         let progress = RecoveryProgress::new();
-        let driver = RecoveryDriver::new(
+        let driver = Arc::new(RecoveryDriver::new(
             &[],
             Vec::new(),
             Vec::new(),
@@ -2259,11 +2262,21 @@ mod gate {
             progress.clone(),
             gobby_core::bootstrap::RunMode::Standalone,
             0,
-        );
+        ));
+        let recovery = Arc::clone(&driver);
+        lease
+            .lock_as("fixture recovery")
+            .await
+            .on_fresh_epoch(move || {
+                recovery.after_lifetime(
+                    &Ok(SupervisorExit::LeaseLost),
+                    &**crate::startup::progress::shared(),
+                );
+            });
         progress.begin_attempt(1);
         progress.succeed(1, RecoverySlot::MemoryProjectionRepair);
         progress.succeed(1, RecoverySlot::MemoryDreamReconcile);
-        (supervisor.with_recovery(Arc::new(driver)), progress)
+        (supervisor.with_recovery(driver), progress)
     }
 
     #[tokio::test]
@@ -2272,11 +2285,15 @@ mod gate {
             let (lease, _) = held_lease(hub).await?;
             let log = Log::default();
             let gate = ScriptedGate::new(&log, Script::LoseLease);
-            let supervisor =
-                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
-                    .without_child()
-                    .with_gate(gate.clone());
-            let (supervisor, progress) = with_prior_repair(supervisor);
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::clone(&lease)),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .without_child()
+            .with_gate(gate.clone());
+            let (supervisor, progress) = with_prior_repair(supervisor, &lease).await;
             let (stop, stopped) = watch::channel(false);
             let mut supervisor = recording(supervisor, &log, Some(stop));
 
@@ -2292,10 +2309,13 @@ mod gate {
                 entries(&["gate"]),
                 "nothing is admitted after the gate when the lease is lost"
             );
+            let mut held = lease.lock_as("reacquire after heartbeat loss").await;
+            assert!(held.try_acquire().await?);
             assert!(
                 progress.current().succeeded.is_empty(),
                 "post-gate loss retired repair"
             );
+            held.release().await?;
             Ok(())
         })
         .await
@@ -2310,11 +2330,15 @@ mod gate {
                 &log,
                 Script::Fail(GateError::LeaseLost("fixture lease loss".to_owned())),
             );
-            let supervisor =
-                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
-                    .without_child()
-                    .with_gate(gate.clone());
-            let (supervisor, progress) = with_prior_repair(supervisor);
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::clone(&lease)),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .without_child()
+            .with_gate(gate.clone());
+            let (supervisor, progress) = with_prior_repair(supervisor, &lease).await;
             let (stop, stopped) = watch::channel(false);
             let mut supervisor = recording(supervisor, &log, Some(stop));
 
@@ -2326,10 +2350,14 @@ mod gate {
                 "a lost lease is Standby, never exit 1"
             );
             assert_eq!(log.entries(), entries(&["gate"]), "nothing is admitted");
+            let mut held = lease.lock_as("reacquire after gate loss").await;
+            held.loss().publish();
+            assert!(held.try_acquire().await?);
             assert!(
                 progress.current().succeeded.is_empty(),
                 "gate loss retired repair"
             );
+            held.release().await?;
             Ok(())
         })
         .await

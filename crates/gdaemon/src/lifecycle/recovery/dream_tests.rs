@@ -17,7 +17,6 @@ use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::recovery_step::{RecoveryProgress, RecoveryRegistry, RecoverySlot};
 use gobby_core::route_family::RouteFamily;
 use gobby_core::schema::{SchemaRunner, schema_identity};
-use gobby_core::write_fence::WriteFence;
 use gobby_memory::MemoryFamily;
 use gobby_memory::background::run_reconcile_fixture;
 use gobby_memory::dream::{
@@ -27,11 +26,11 @@ use gobby_memory::dream::{
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::Value;
-use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::driver::RecoveryDriver;
+use super::driver::{HorizonRule, RecoveryDriver};
 use super::{SlotOwner, SlotSpec};
+use crate::lease::{ActiveDaemonLease, LeaseLifetime};
 use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::WorkerSession;
@@ -86,19 +85,56 @@ impl DreamPlanner for Planner {
     }
 }
 
+// Tests-first seam. The lease does not call this callback on the RED baseline.
+impl ActiveDaemonLease {
+    pub(crate) fn on_fresh_epoch(&mut self, _retire: impl Fn() + Send + Sync + 'static) {}
+}
+
+fn lease(db: &RunDatabase) -> ActiveDaemonLease {
+    let pool = Pool::build(
+        db.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-dream-driver-lease".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("build the private lease pool");
+    ActiveDaemonLease::new(
+        Arc::new(pool),
+        "dream-driver",
+        DEPLOYMENT,
+        RunMode::Standalone,
+    )
+    .expect("build a lease")
+}
+
 /// One daemon process: its recovery driver and its memory family with a bound dream service.
 struct Process {
-    driver: RecoveryDriver,
+    driver: Arc<RecoveryDriver>,
     family: MemoryFamily,
     service: Arc<MemoryDreamService<Planner>>,
     pool: Arc<Pool>,
     row: StartupProgress,
-    lease: watch::Sender<LeaseState>,
+    lease: ActiveDaemonLease,
     context: FamilyContext,
 }
 
 impl Process {
     async fn start(db: &RunDatabase) -> Self {
+        let mut process = Self::prepare(db).await;
+        assert!(
+            process
+                .lease
+                .try_acquire()
+                .await
+                .expect("initial acquisition")
+        );
+        process.rebind();
+        process
+    }
+
+    async fn prepare(db: &RunDatabase) -> Self {
         let pool = Arc::new(
             Pool::build(
                 db.url(),
@@ -108,15 +144,15 @@ impl Process {
                     acquire_timeout: Duration::from_secs(5),
                 },
             )
-            .expect("build private pool")
-            .with_fence(WriteFence::new(DEPLOYMENT, 1)),
+            .expect("build private pool"),
         );
         let registry = RecoveryRegistry::default();
         let progress = RecoveryProgress::new();
         let mut extensions = Extensions::new();
         extensions.insert(registry.clone());
         extensions.insert(progress.clone());
-        let (lease, lease_state) = watch::channel(LeaseState::Active);
+        let mut lease = lease(db);
+        let lease_state = lease.subscribe();
         let (config_publisher, config) = config_channel(ConfigEpoch {
             revision: 1,
             active_values: Arc::default(),
@@ -144,7 +180,7 @@ impl Process {
             DreamServiceConfig::default(),
         ));
         assert!(family.bind_dream_http(Arc::clone(&service)));
-        let driver = RecoveryDriver::new(
+        let driver = Arc::new(RecoveryDriver::new(
             ORDER,
             registry.freeze(),
             Vec::new(),
@@ -152,7 +188,15 @@ impl Process {
             progress,
             RunMode::Standalone,
             0,
-        );
+        ));
+        let recovery = Arc::clone(&driver);
+        let before_publication = lease.subscribe();
+        let serve_pool = Arc::clone(&pool);
+        lease.on_fresh_epoch(move || {
+            assert_ne!(*before_publication.borrow(), LeaseState::Active);
+            assert!(!serve_pool.capture_fence().is_armed_for(&serve_pool));
+            recovery.after_lifetime(&Ok(SupervisorExit::LeaseLost), &StartupProgress::new());
+        });
         Self {
             driver,
             family,
@@ -162,6 +206,19 @@ impl Process {
             lease,
             context,
         }
+    }
+
+    fn rebind(&self) {
+        self.pool
+            .rebind_fence(self.lease.write_fence().expect("held lease"));
+    }
+
+    async fn acquire(&mut self, previous: Option<LeaseLifetime>) -> LeaseLifetime {
+        self.lease
+            .begin_lifetime(previous)
+            .await
+            .expect("acquire the lease")
+            .expect("the lease is available")
     }
 
     /// One worker spawn through the recovery order, claims held until the order reaches its slots.
@@ -289,7 +346,9 @@ async fn alter(db: &RunDatabase, sql: &'static str) {
 
 async fn check_lease_exit(exit: SupervisorExit, state: LeaseState) {
     let db = database().await;
-    let process = Process::start(&db).await;
+    let mut process = Process::prepare(&db).await;
+    let lifetime = process.acquire(None).await;
+    process.rebind();
     process.spawn().await;
     let open = (true, true, true);
     let closed = (false, false, false);
@@ -301,14 +360,20 @@ async fn check_lease_exit(exit: SupervisorExit, state: LeaseState) {
     let retired = progress.current().spawn;
     assert_ne!(retired, 0);
     process.worker_exits();
-    process.lease.send_replace(state);
+    lifetime.lose();
     process.driver.after_lifetime(&Ok(exit), &process.row);
+    process.pool.revoke_fence();
+    if state == LeaseState::Standby {
+        process.lease.release().await.expect("release the lease");
+    }
+    assert_eq!(process.context.lease_state(), Some(state));
     assert_eq!(process.admissions().await, closed, "at lease exit");
 
     // A late completion from the old worker must not reopen either route.
     progress.succeed(retired, RecoverySlot::MemoryProjectionRepair);
     progress.succeed(retired, RecoverySlot::MemoryDreamReconcile);
-    process.lease.send_replace(LeaseState::Active);
+    let _next = process.acquire(Some(lifetime)).await;
+    assert_eq!(process.context.lease_state(), Some(LeaseState::Active));
     let regained = process.admissions().await;
     assert_eq!(process.status(ORPHAN).await, "interrupted");
     assert_eq!(
@@ -316,6 +381,12 @@ async fn check_lease_exit(exit: SupervisorExit, state: LeaseState) {
         "record, dream and background before the new spawn"
     );
     assert_eq!(progress.current().spawn, 0);
+    process.rebind();
+    assert_eq!(
+        process.admissions().await,
+        closed,
+        "rebound before the new spawn"
+    );
     process.spawn().await;
     assert_eq!(process.admissions().await, open, "fresh repair");
 }
@@ -333,35 +404,130 @@ async fn standby_closes_memory_until_the_next_repair() {
 #[tokio::test]
 async fn terminal_restart_keeps_memory_open_under_the_same_lease() {
     let db = database().await;
-    let process = Process::start(&db).await;
+    let mut process = Process::prepare(&db).await;
+    let lifetime = process.acquire(None).await;
+    process.rebind();
+    let epoch = process.lease.fence().expect("initial fence").epoch;
     process.spawn().await;
     process.worker_exits();
     process
         .driver
         .after_lifetime(&Ok(SupervisorExit::RestartTerminals), &process.row);
+    process.pool.revoke_fence();
+    let _next = process.acquire(Some(lifetime)).await;
+    assert_eq!(process.lease.fence().expect("retained fence").epoch, epoch);
+    process.rebind();
     assert_eq!(process.admissions().await, (true, true, true));
+}
+
+#[tokio::test]
+async fn terminal_restart_with_a_lost_lease_closes_memory_before_the_new_spawn() {
+    let db = database().await;
+    let mut process = Process::prepare(&db).await;
+    let lifetime = process.acquire(None).await;
+    process.rebind();
+    let epoch = process.lease.fence().expect("initial fence").epoch;
+    process.spawn().await;
+    assert_eq!(process.admissions().await, (true, true, true));
+    process.worker_exits();
+    process
+        .driver
+        .after_lifetime(&Ok(SupervisorExit::RestartTerminals), &process.row);
+    process.pool.revoke_fence();
+    process.lease.loss().publish();
+    let _next = process.acquire(Some(lifetime)).await;
+    assert!(process.lease.fence().expect("fresh fence").epoch > epoch);
+    assert_eq!(
+        process.admissions().await,
+        (false, false, false),
+        "fresh epoch"
+    );
+    process.rebind();
+    assert_eq!(process.admissions().await, (false, false, false));
+    process.spawn().await;
+    assert_eq!(process.admissions().await, (true, true, true));
+}
+
+#[tokio::test]
+async fn a_failed_reacquisition_retires_memory_on_the_next_fresh_epoch() {
+    let db = database().await;
+    let mut process = Process::prepare(&db).await;
+    let lifetime = process.acquire(None).await;
+    process.rebind();
+    process.spawn().await;
+    process.worker_exits();
+    process
+        .driver
+        .after_lifetime(&Ok(SupervisorExit::RestartTerminals), &process.row);
+    process.pool.revoke_fence();
+    process.lease.loss().publish();
+    process
+        .lease
+        .release()
+        .await
+        .expect("release the old lease");
+    let mut contender = lease(&db);
+    assert!(contender.try_acquire().await.expect("hold the lease"));
+    assert!(
+        process
+            .lease
+            .begin_lifetime(Some(lifetime))
+            .await
+            .expect("contend")
+            .is_none()
+    );
+    assert_eq!(process.admissions().await, (false, false, false));
+    contender.release().await.expect("release the lease");
+    let _next = process.acquire(None).await;
+    assert_eq!(
+        process.admissions().await,
+        (false, false, false),
+        "after retry"
+    );
+    process.rebind();
+    process.spawn().await;
+    assert_eq!(process.admissions().await, (true, true, true));
+}
+
+#[tokio::test]
+async fn a_failed_first_acquisition_keeps_the_start_horizon() {
+    let db = database().await;
+    let mut contender = lease(&db);
+    assert!(contender.try_acquire().await.expect("hold the lease"));
+    let mut process = Process::prepare(&db).await;
+    assert!(
+        process
+            .lease
+            .begin_lifetime(None)
+            .await
+            .expect("contend")
+            .is_none()
+    );
+    contender.release().await.expect("release the lease");
+    let _first = process.acquire(None).await;
+    assert!(matches!(
+        process.driver.begin_round(&process.row).horizon,
+        HorizonRule::Bind(0)
+    ));
 }
 
 #[tokio::test]
 async fn a_request_captured_before_loss_cannot_write_after_rebind() {
     let db = database().await;
-    let process = Process::start(&db).await;
+    let mut process = Process::prepare(&db).await;
+    let lifetime = process.acquire(None).await;
+    process.rebind();
     process.spawn().await;
     let captured = process.pool.capture_fence();
     assert!(process.claims_dreams());
     process.worker_exits();
-    process.lease.send_replace(LeaseState::Lost);
+    lifetime.lose();
     process
         .driver
         .after_lifetime(&Ok(SupervisorExit::LeaseLost), &process.row);
     process.pool.revoke_fence();
-    alter(
-        &db,
-        "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = 'dream-driver-fixture'",
-    )
-    .await;
-    process.lease.send_replace(LeaseState::Active);
-    process.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    let _next = process.acquire(Some(lifetime)).await;
+    process.rebind();
     process.spawn().await;
     assert!(process.claims_dreams());
     let request = DreamRunRequest {
@@ -409,7 +575,7 @@ async fn a_failed_reconcile_runs_again_in_the_next_spawn() {
 #[tokio::test]
 async fn a_respawn_keeps_a_live_dream_run_and_a_new_process_interrupts_it() {
     let db = database().await;
-    let first = Process::start(&db).await;
+    let mut first = Process::start(&db).await;
     first.spawn().await;
     assert_eq!(first.status(ORPHAN).await, "interrupted");
     assert!(first.claims_dreams(), "the first spawn reconciled");
@@ -419,6 +585,11 @@ async fn a_respawn_keeps_a_live_dream_run_and_a_new_process_interrupts_it() {
     first.spawn().await;
     assert_eq!(first.status(live).await, "running", "the respawn kept it");
     assert!(first.claims_dreams(), "the respawn opens claims again");
+    first
+        .lease
+        .release()
+        .await
+        .expect("release the first lease");
     drop(first);
 
     let second = Process::start(&db).await;
