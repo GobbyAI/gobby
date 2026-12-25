@@ -29,7 +29,8 @@ use crate::mutate::{bulk_move_sessions, update_status_in};
 use crate::ports::UnboundTerminals;
 use crate::refs::{SessionReference, python_uuid, resolve_session_ref};
 use crate::register::{
-    MissingTranscript, RegisterError, Registration, register_in, revive_registered,
+    MissingTranscript, RegisterError, Registration, register_in, retry_disappeared,
+    revive_registered,
 };
 use crate::terminal_kill::{self, ExpiryTerminal};
 
@@ -340,12 +341,15 @@ async fn register_body(
         sandbox_enabled: body.get("sandbox_enabled").and_then(lax_bool),
         sandbox_policy_hash: None,
     };
-    let registered = services
-        .pool()
-        .transaction(None, async |tx| {
-            register_in(tx, &registration, MissingTranscript::Clear).await
-        })
-        .await;
+    let registered = retry_disappeared(|| async {
+        services
+            .pool()
+            .transaction(None, async |tx| {
+                register_in(tx, &registration, MissingTranscript::Clear).await
+            })
+            .await
+    })
+    .await;
     let registered = match registered {
         Ok(registered) => registered,
         Err(error) => {

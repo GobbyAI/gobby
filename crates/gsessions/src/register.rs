@@ -206,6 +206,19 @@ pub async fn register_session_in(
     )
 }
 
+/// Run a registration's whole transaction once more when its session row went while it waited
+/// for the variable lock. That lock is the last in the order, so only a new transaction can
+/// look for the identity again.
+pub(crate) async fn retry_disappeared<T, F>(register: impl Fn() -> F) -> Result<T, RegisterError>
+where
+    F: Future<Output = Result<T, RegisterError>>,
+{
+    match register().await {
+        Err(RegisterError::Disappeared) => register().await,
+        answer => answer,
+    }
+}
+
 /// Create the session, or reuse the row that already holds its external identity. A row
 /// found in another project moves to the requested one and keeps its ID.
 pub(crate) async fn register_in(
@@ -312,6 +325,7 @@ pub(crate) async fn register_with_details(
                 session_id: elsewhere,
             })
             .await?;
+            identified(tx, registration, elsewhere, None).await?;
             existing = move_to_project(tx, elsewhere, registration.project_id).await?;
             if existing.is_none() {
                 return Err(RegisterError::Disappeared);
@@ -448,6 +462,19 @@ async fn find(
     };
     tx.acquire_lock(&SessionVariableMutation { session_id })
         .await?;
+    identified(tx, registration, session_id, project)
+        .await
+        .map(Some)
+}
+
+/// Lock the row that [`newest`] named, if it still holds this external identity. It can have
+/// changed while this transaction waited for the session's variable lock.
+async fn identified(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+    session_id: Uuid,
+    project: Option<Uuid>,
+) -> Result<SessionRow, RegisterError> {
     let statement = format!(
         "{SELECT_SESSIONS} WHERE s.id = $1 AND s.external_id = $2 AND s.source = $3
          AND s.session_type = $4 AND ($5::uuid IS NULL OR s.project_id = $5) FOR UPDATE OF s"
@@ -464,10 +491,10 @@ async fn find(
             ],
         )
         .await?;
-    row.map(Some).ok_or(RegisterError::Disappeared)
+    row.ok_or(RegisterError::Disappeared)
 }
 
-/// The ID of the row [`find`] locks, read without a lock.
+/// The ID of the row that [`identified`] locks, read without a lock.
 async fn newest(
     tx: &Transaction<'_>,
     registration: &Registration<'_>,

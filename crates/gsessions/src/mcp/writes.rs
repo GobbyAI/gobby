@@ -22,7 +22,7 @@ use crate::mutate::{StatusSink, python_error_text};
 use crate::refs::python_uuid;
 use crate::register::{
     MissingTranscript, RegisterError, Registration, machine_ownership_envelope, register_in,
-    revive_registered,
+    retry_disappeared, revive_registered,
 };
 use crate::status_line::{self, TranscriptFlusher};
 use crate::store::session_row;
@@ -272,11 +272,13 @@ async fn register_session(
         sandbox_enabled: args.sandbox_enabled,
         sandbox_policy_hash: None,
     };
-    let registered = pool
-        .transaction(None, async |tx| {
+    let registered = retry_disappeared(|| async {
+        pool.transaction(None, async |tx| {
             register_in(tx, &registration, MissingTranscript::Keep).await
         })
-        .await;
+        .await
+    })
+    .await;
     let registered = match registered {
         Ok(registered) => registered,
         Err(error) => {

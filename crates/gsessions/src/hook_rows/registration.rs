@@ -1,6 +1,6 @@
 use crate::register::{
     LIVE_STATUSES, MissingTranscript, RegisterError, Registration, RegistrationDetails,
-    register_with_details,
+    register_with_details, retry_disappeared,
 };
 
 use super::{
@@ -81,25 +81,31 @@ impl HookRows<'_> {
             workflow_name: hook.workflow_name,
             workspace_path: hook.project_path,
         };
-        let result = self
-            .pool
-            .transaction(None, async |tx| -> Result<_, RegisterError> {
-                let registered =
-                    register_with_details(tx, &registration, MissingTranscript::Clear, &details)
-                        .await?;
-                dispatch_after_commit(
-                    tx,
-                    self.status.clone(),
-                    StatusEffects {
-                        session_id: registered.row.id,
-                        project_id: registered.row.project_id,
-                        event: registered.event,
-                        transition: None,
-                    },
-                );
-                Ok(registered.row)
-            })
-            .await;
+        let result = retry_disappeared(|| async {
+            self.pool
+                .transaction(None, async |tx| -> Result<_, RegisterError> {
+                    let registered = register_with_details(
+                        tx,
+                        &registration,
+                        MissingTranscript::Clear,
+                        &details,
+                    )
+                    .await?;
+                    dispatch_after_commit(
+                        tx,
+                        self.status.clone(),
+                        StatusEffects {
+                            session_id: registered.row.id,
+                            project_id: registered.row.project_id,
+                            event: registered.event,
+                            transition: None,
+                        },
+                    );
+                    Ok(registered.row)
+                })
+                .await
+        })
+        .await;
         let row = match result {
             Ok(row) => row,
             Err(RegisterError::BindingChanged) => return Ok(None),
