@@ -271,6 +271,51 @@ describe("useChat connection lifecycle", () => {
     }
   });
 
+  it.each([
+    { mode: "direct", timing: "before", openAt: 29_250 },
+    { mode: "direct", timing: "after", openAt: 29_750 },
+    { mode: "queued", timing: "before", openAt: 29_250 },
+    { mode: "queued", timing: "after", openAt: 29_750 },
+  ])(
+    "gives a $mode send $timing expiry on a provisional socket its own deadline",
+    async ({ mode, openAt }) => {
+      vi.useFakeTimers();
+      try {
+        await loadModule();
+        const { result } = renderHook(() => useChat());
+        const first = mockWs.instances[0];
+        act(() => first.simulateOpen());
+        act(() => result.current.sendMessage("Interrupted"));
+        act(() => first.simulateClose());
+        if (mode === "queued") act(() => result.current.sendMessage("Fresh"));
+
+        act(() => vi.advanceTimersByTime(openAt));
+        const retry = mockWs.instances[1];
+        act(() => retry.simulateOpen());
+        // Queued sends flush 500 ms after open. Match that timing for direct sends.
+        act(() => vi.advanceTimersByTime(500));
+        if (mode === "direct") act(() => result.current.sendMessage("Fresh"));
+        const sent = retry.send.mock.calls.map(([raw]) => JSON.parse(raw));
+        expect(sent).toContainEqual(
+          expect.objectContaining({ type: "chat_message", content: "Fresh" }),
+        );
+
+        act(() => vi.advanceTimersByTime(300));
+        act(() => retry.simulateClose());
+        expect(result.current.isStreaming).toBe(true);
+        expect(result.current.isThinking).toBe(true);
+        act(() => vi.advanceTimersByTime(29_999));
+        expect(result.current.isStreaming).toBe(true);
+        expect(result.current.isThinking).toBe(true);
+        act(() => vi.advanceTimersByTime(1));
+        expect(result.current.isStreaming).toBe(false);
+        expect(result.current.isThinking).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("does not reconnect when a close event races with unmount", async () => {
     vi.useFakeTimers();
     try {
