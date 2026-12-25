@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gobby_ingress::handlers::agent::messages::PendingMessageReservations;
+use gobby_workflows::event::SessionSource;
 use serde_json::{Map, json};
 
 use super::Delivery;
@@ -57,7 +58,11 @@ fn agy_receipt_requires_complete_mail_in_an_ephemeral_step() {
         ),
     ] {
         let response = Map::from_iter([("injectSteps".to_owned(), steps)]);
-        assert_eq!(delivery.appeared_in(&response), expected, "{label}");
+        assert_eq!(
+            delivery.appeared_in(SessionSource::Agy, &response),
+            expected,
+            "{label}",
+        );
     }
 }
 

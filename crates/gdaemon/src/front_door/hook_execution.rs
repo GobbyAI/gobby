@@ -494,7 +494,7 @@ impl HookExecution {
             match adapter.render_decision(with_mail, carrier_pool).await {
                 Ok(rendered)
                     if rendered.context_shown
-                        && mail.appeared_in(&rendered.response)
+                        && mail.appeared_in(event.source, &rendered.response)
                         && pending_messages::open(&self.context)
                         && mail.pin() =>
                 {

@@ -456,16 +456,20 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
 
 #[test]
 fn native_agy_delivers_mail_at_the_first_model_invocation() {
-    assert_agy_mail_at_invocation(0);
+    if let Some((marked, after_next_call)) = agy_mail_at_invocation(0) {
+        assert_eq!(marked, after_next_call);
+    }
 }
 
 #[test]
 fn native_agy_delivers_mail_that_arrives_during_a_turn() {
-    assert_agy_mail_at_invocation(2);
+    if let Some((marked, after_next_call)) = agy_mail_at_invocation(2) {
+        assert_eq!(marked, after_next_call);
+    }
 }
 
-fn assert_agy_mail_at_invocation(invocation: u32) {
-    let Some(_url) = test_hub() else { return };
+fn agy_mail_at_invocation(invocation: u32) -> Option<(Value, Value)> {
+    let _url = test_hub()?;
     let daemon = start(Case::default());
     let home = home_of(&daemon);
     assert!(super::auth::native_hooks(&home));
@@ -530,9 +534,10 @@ fn assert_agy_mail_at_invocation(invocation: u32) {
     envelope["input_data"]["invocationNum"] = json!(invocation + 1);
     let next = post(&envelope_id(now_ms()), &envelope);
     assert!(!next.to_string().contains(message), "{next}");
-    assert_eq!(delivered_at(&daemon, message), marked);
+    let after_next_call = delivered_at(&daemon, message);
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
+    Some((marked, after_next_call))
 }
 
 #[test]
@@ -679,8 +684,7 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
     // A negative window: while the gate is shut neither the hook route's sweep nor the periodic
     // drain, which starts at the open, can consume the acknowledgement, so a few seconds show
     // that nothing else does.
-    std::thread::sleep(std::time::Duration::from_secs(5));
-    let waiting = ack.exists();
+    let waiting = !wait_until(std::time::Duration::from_secs(5), || !ack.exists());
     let unmarked = delivered_at(&daemon, message);
     release(&home, 2, CLASSIFICATION);
     assert!(
@@ -1105,13 +1109,18 @@ fn inbound_polling_waits_for_the_open_and_stores_one_message() {
     );
     // A negative window: a started poller polls at once, so a fetch the held barrier failed to
     // stop would be recorded within these seconds.
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    let fetched_while_held = wait_until(std::time::Duration::from_secs(5), || {
+        !json_lines(&home, FETCHES).is_empty()
+    });
     let while_held = json_lines(&home, FETCHES);
     let stored_while_held = stored(&daemon);
     let received_while_held = received(&home);
     release(&home, 1, DRAIN);
     assert!(
-        while_held.is_empty() && stored_while_held == 0 && received_while_held == 0,
+        !fetched_while_held
+            && while_held.is_empty()
+            && stored_while_held == 0
+            && received_while_held == 0,
         "nothing was fetched, stored or fanned out while the barrier was held: \
          {while_held:?}, {stored_while_held} stored, {received_while_held} event(s)"
     );
