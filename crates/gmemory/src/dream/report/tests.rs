@@ -256,6 +256,75 @@ async fn report_refuses_a_capture_from_another_pool() {
     assert!(!root.0.join(".gobby/reports/dream").exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn replacing_the_staged_parent_during_fence_wait_refuses_publication() {
+    let (_db, pool, root) = fixture().await;
+    let store = DreamStore::new(Arc::clone(&pool));
+    let mut first = store.get(FIRST).await.unwrap().unwrap();
+    let (reached, staged) = oneshot::channel();
+    let (release, resume) = mpsc::channel();
+    let (finished, _done) = oneshot::channel();
+    PAUSES.lock().expect("pause slots").push(Pause {
+        root: root.0.clone(),
+        point: Point::Staged,
+        reached,
+        release: resume,
+        finished,
+    });
+    let path = root.0.clone();
+    let publish = tokio::spawn(async move {
+        let result = publish_to_root(&store, &mut first, &path).await;
+        (result, first.summary)
+    });
+    let target = timeout(LIMIT, staged).await.unwrap().unwrap();
+    let mut db = pool.get().await.unwrap();
+    let lock = db.transaction().await.unwrap();
+    lock.query_one(
+        "SELECT pg_advisory_xact_lock($1)",
+        &[&WriteFence::new(DEPLOYMENT, 1).key()],
+    )
+    .await
+    .unwrap();
+    release.send(()).unwrap();
+    timeout(LIMIT, async {
+        loop {
+            let waiting: bool = lock
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("publication waits on the deployment fence");
+    let parent = target.parent().unwrap();
+    let moved = root.0.join("moved-report-parent");
+    fs::rename(parent, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, parent).unwrap();
+    lock.commit().await.unwrap();
+    let (result, summary) = timeout(LIMIT, publish).await.unwrap().unwrap();
+    assert!(
+        !target.exists(),
+        "report was published through the replacement path"
+    );
+    assert_eq!(
+        fs::read_dir(moved).unwrap().count(),
+        0,
+        "staging was cleaned up"
+    );
+    result.expect("record the publication failure in run metadata");
+    assert!(summary.unwrap().get("summary_file_error").is_some());
+}
+
 #[tokio::test]
 async fn rebind_waits_for_the_rename_only() {
     let (_db, pool, root) = fixture().await;

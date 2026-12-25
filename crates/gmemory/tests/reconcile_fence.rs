@@ -31,7 +31,7 @@ use gobby_core::{
         LeaseState, PublishRefused, config_channel, lifecycle::SpawnKind,
     },
     postgres::connect_readwrite_without_grant,
-    postgres_pool::{Pool, PoolSettings},
+    postgres_pool::{FenceCapture, Pool, PoolSettings},
     recovery_step::{RecoveryProgress, RecoveryRegistry, RecoverySlot, Registration, StepInput},
     route_family::RouteFamily,
     schema::{SchemaRunner, schema_identity},
@@ -96,6 +96,7 @@ impl FramePublisher for NoPublisher {
 /// A point in the pass where a change happens once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Moment {
+    GraphRepairConnect,
     /// The memory ids are read; the vector ids are not.
     VectorListing,
     /// The first vector batch is confirmed; its points still exist.
@@ -338,6 +339,7 @@ fn names(request: &[u8], text: &[u8]) -> bool {
 
 /// Pass one graph connection through and report the listing and the first delete.
 async fn relay(mut client: TcpStream, script: Arc<Script>) {
+    script.reach(Moment::GraphRepairConnect).await;
     let mut store = TcpStream::connect((script.graph.host.as_str(), script.graph.port))
         .await
         .expect("connect to the isolated graph");
@@ -695,6 +697,14 @@ async fn repair_stage(loss: Option<(Moment, Change)>) -> (Stage, Registration) {
 }
 
 async fn repair_scope(stage: &Stage, step: &Registration) -> bool {
+    run_scope_repair(stage, step, Some(stage.script.pool.capture_fence())).await
+}
+
+async fn run_scope_repair(
+    stage: &Stage,
+    step: &Registration,
+    capture: Option<FenceCapture>,
+) -> bool {
     let input = StepInput {
         spawn: SpawnKind::FirstStart,
         restart_horizon_ms: 0,
@@ -703,10 +713,15 @@ async fn repair_scope(stage: &Stage, step: &Registration) -> bool {
         barrier: None,
         barrier_complete: None,
     };
-    let capture = stage.script.pool.capture_fence();
-    let result = timeout(BUDGET, capture.scope(step.step.run(&stage.context, input)))
-        .await
-        .expect("scope repair ends");
+    let work = step.step.run(&stage.context, input);
+    let result = timeout(BUDGET, async {
+        match capture {
+            Some(capture) => capture.scope(work).await,
+            None => work.await,
+        }
+    })
+    .await
+    .expect("scope repair ends");
     result.is_ok()
 }
 
@@ -822,10 +837,57 @@ async fn scope_repair_rechecks_authority_after_a_row_wait() {
 }
 
 #[tokio::test]
-async fn scope_repair_with_authority_repairs_every_page() {
-    let (mut stage, step) = repair_stage(None).await;
-    assert!(repair_scope(&stage, &step).await);
+async fn scope_repair_rechecks_authority_after_graph_connection_setup() {
+    let (mut stage, step) = repair_stage(Some((Moment::GraphRepairConnect, Change::Regain))).await;
+    let before = unrepaired(&mut stage);
+    let succeeded = repair_scope(&stage, &step).await;
+    stage.assert_changed("the relay changed the epoch during graph connection setup");
+    assert_eq!(
+        unrepaired(&mut stage),
+        before,
+        "a stale connection wrote to the graph"
+    );
+    assert!(!succeeded, "connection setup crossed an authority change");
+    assert!(repair_scope(&stage, &step).await, "fresh retry");
     assert_eq!(unrepaired(&mut stage), (BTreeSet::new(), BTreeSet::new()));
+}
+
+#[tokio::test]
+async fn scope_repair_refuses_a_foreign_capture_without_graph_writes() {
+    let (mut stage, step) = repair_stage(None).await;
+    let before = unrepaired(&mut stage);
+    let foreign = Pool::build(
+        stage._database.url(),
+        PoolSettings {
+            max_size: 1,
+            application_name: "gobby-memory-foreign-capture-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("build a distinct pool")
+    .with_fence(WriteFence::new(DEPLOYMENT, 1));
+    let succeeded = run_scope_repair(&stage, &step, Some(foreign.capture_fence())).await;
+    assert_eq!(
+        unrepaired(&mut stage),
+        before,
+        "foreign capture wrote to the graph"
+    );
+    assert!(!succeeded, "foreign capture admitted scope repair");
+    assert!(
+        repair_scope(&stage, &step).await,
+        "matching capture can repair"
+    );
+    assert_eq!(unrepaired(&mut stage), (BTreeSet::new(), BTreeSet::new()));
+}
+
+#[tokio::test]
+async fn scope_repair_with_authority_repairs_every_page() {
+    for ambient in [false, true] {
+        let (mut stage, step) = repair_stage(None).await;
+        let capture = ambient.then(|| stage.script.pool.capture_fence());
+        assert!(run_scope_repair(&stage, &step, capture).await);
+        assert_eq!(unrepaired(&mut stage), (BTreeSet::new(), BTreeSet::new()));
+    }
 }
 
 #[tokio::test]
