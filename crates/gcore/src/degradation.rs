@@ -113,9 +113,12 @@ static TERMINAL_SECRET_PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static
         [
             // JWTs and Google OAuth access tokens. First, because a later pattern can match
             // inside one and break it up, which would leave the rest readable. The shortest
-            // JWT header, `{"alg":"none"}`, has 16 characters after `eyJ`.
+            // JWT header, `{"alg":"none"}`, has 16 characters after `eyJ`. A signed token has three
+            // parts and an encrypted one five; any part after the header can be empty. A token
+            // directly after a letter, digit or underscore is not recognised, for example after a
+            // colour code.
             (
-                r"\beyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+                r"\beyJ[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]*){2,4}",
                 "eyJ<redacted>",
             ),
             (r"\bya29\.[A-Za-z0-9._-]{16,}", "ya29.<redacted>"),
