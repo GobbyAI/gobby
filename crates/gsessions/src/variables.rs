@@ -51,7 +51,10 @@ const SKILL_LISTS: [&str; 3] = [
 ];
 /// The runtime's records of who edited what. Activating a definition neither writes nor
 /// withdraws them.
-pub const EDIT_LEDGERS: [&str; 9] = [
+pub const EDIT_LEDGERS: [&str; 12] = [
+    "session_dirty_file_checkouts",
+    "session_dirty_files",
+    "session_unclaimed_edits",
     "task_edited_file_checkouts",
     "task_edited_checkout_hashes",
     "task_edited_checkout_times",
@@ -61,6 +64,13 @@ pub const EDIT_LEDGERS: [&str; 9] = [
     "task_edited_file_checkouts_history_started_at",
     "session_edited_files",
     "task_edited_files",
+];
+/// The records of operator authority: approved dirty paths, held claims and the installed project
+/// policy. Activating a definition neither writes nor withdraws them.
+pub const OPERATOR_RECORDS: [&str; 3] = [
+    "operator_dirty_path_approvals",
+    "operator_claim_hold",
+    "project_policy",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLES`: only trusted runtime code writes these.
 ///
