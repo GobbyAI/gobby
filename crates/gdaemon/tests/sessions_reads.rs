@@ -8,11 +8,17 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use gobby_chat::ws_heartbeat::{ChatRuntime, LiveConversation};
 use gobby_core::admission::{Admission, Caller, Confinement};
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::domain_error::DomainError;
+use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::FrontDoorState;
+use gobby_daemon::front_door::sessions::{current_chat_policy, native_read_mount};
+use gobby_sessions::SESSIONS;
 use gobby_sessions::git_views::{CheckoutMode, CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::http::{ReadServices, read_router};
 use gobby_sessions::model::{SessionRow, TaskRefs};
@@ -389,6 +395,87 @@ async fn get_as(router: &Router, uri: &str, caller: Caller) -> (StatusCode, Valu
         serde_json::from_slice(&bytes).expect("reads response JSON")
     };
     (head.status, body)
+}
+
+#[test]
+fn native_read_mount_serves_detail_and_tracks_live_chat_inputs() {
+    assert_eq!(
+        <_ as RouteFamily<FrontDoorState>>::default_backend(&SESSIONS),
+        RouteBackend::Proxy
+    );
+    with_fixture(async |fixture| {
+        let (publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let policy = current_chat_policy(config.clone());
+        // Python web_chat_sandbox_policy_hash for the default and reloaded policies.
+        const DEFAULT: &str = "7b6190a4ce41a95f7bd3aa3b39d8abb6ebbea23ebeaf2af87e472b9c7f5b57b3";
+        const RELOADED: &str = "15583f7525eeb725217d44466ef8c9c1e7ac12de63a6ce057f4353816119fa98";
+        assert_eq!(policy().as_ref(), DEFAULT);
+        let chat = Arc::new(ChatRuntime::default());
+        let router = native_read_mount(&fixture.pool, MACHINE, Arc::clone(&chat), config);
+        let (status, body) = get(&router, &format!("/api/sessions/{CHILD}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "success");
+        assert_eq!(body["session"]["id"], json!(CHILD));
+        assert_eq!(body["session"]["project_id"], json!(PROJECT));
+        assert_eq!(body["session"]["external_id"], "home-child");
+        assert_eq!(body["session"]["tasks_closed"], 0);
+
+        fixture
+            .pool
+            .transaction(None, async |tx| {
+                tx.execute(
+                    "UPDATE sessions SET session_type = 'web_chat', source = 'grok', \
+                     sandbox_policy_hash = $1 WHERE id = $2",
+                    &[&DEFAULT, &CHILD],
+                )
+                .await?;
+                Ok::<_, gobby_core::postgres_pool::TransactionError>(())
+            })
+            .await
+            .expect("seed a resumable chat");
+        let uri = "/api/sessions?include_resumability=true&source=grok";
+        let (status, body) = get(&router, uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["sessions"][0]["id"], json!(CHILD));
+        assert_eq!(body["sessions"][0]["acp"]["capabilities"]["resume"], false);
+        chat.register_conversation(
+            "fixture-chat".into(),
+            LiveConversation {
+                project_id: PROJECT.to_string(),
+                session_id: CHILD.to_string(),
+                last_activity: chrono::DateTime::UNIX_EPOCH,
+            },
+        );
+        let (status, body) = get(&router, uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["sessions"], json!([]));
+
+        let values = json!({
+            "web_chat_sandbox.allow_network": true,
+            "web_chat_sandbox.extra_read_paths": ["/fixture/雪"],
+        });
+        publisher
+            .reload(|| async {
+                Ok::<_, std::convert::Infallible>(ConfigEpoch {
+                    revision: 1,
+                    active_values: Arc::new(values.as_object().expect("policy values").clone()),
+                })
+            })
+            .await
+            .expect("publish the new sandbox policy");
+        assert_eq!(policy().as_ref(), RELOADED);
+    });
+}
+
+#[test]
+fn native_read_mount_hides_foreign_detail() {
+    with_fixture(async |fixture| {
+        let (_, config) = config_channel(ConfigEpoch::unpublished());
+        let router = native_read_mount(&fixture.pool, MACHINE, Arc::default(), config);
+        let (status, body) = get(&router, &format!("/api/sessions/{FOREIGN_SESSION}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, json!({"detail": "Session not found"}));
+    });
 }
 
 #[test]
