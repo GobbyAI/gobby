@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use gobby_core::admission::{PeerClaimant, ProcessStart, VerifiedSocketPeer};
@@ -24,8 +24,8 @@ use super::super::lanes::session_start::admission::{
 };
 use super::super::proven_pane::{Cli, Shell, live_pane};
 use super::super::{
-    Built, Delivery, EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder, RuleDriver, SESSION,
-    allow, binding, codex_port, node, run,
+    Built, CodexObservationsPort, Delivery, EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder,
+    RuleDriver, SESSION, allow, binding, codex_port, node, run,
 };
 use super::{CLI_START, OTHER_PID, OWNER_PID, Owner, OwnerSeen};
 
@@ -447,7 +447,18 @@ fn from_host(hook_type: &'static str, input: Value, host: Cli) -> Delivery {
 /// Sends the start of a new thread that a `/clear` on the shared host made, and nothing after it.
 /// Returns the terminal context its row then stores.
 fn clear(hub: &Hub, host: Cli) -> Result<Value> {
-    let (id, rollout) = cleared_thread(hub)?;
+    clear_with(hub, host, cleared_thread(hub)?, codex_port(&Arc::default()))
+}
+
+/// [`clear`] to the thread `id`, through a door whose Codex observations come from `port`. The
+/// door asks for them after it has decided the thread's seat and before the start lane proves the
+/// predecessor.
+fn clear_with(
+    hub: &Hub,
+    host: Cli,
+    (id, rollout): (String, PathBuf),
+    port: CodexObservationsPort,
+) -> Result<Value> {
     let input = json!({
         "session_id": id,
         "transcript_path": rollout,
@@ -457,8 +468,15 @@ fn clear(hub: &Hub, host: Cli) -> Result<Value> {
         "source": "clear",
         "terminal_context": {},
     });
-    through_door(hub, &from_host("SessionStart", input, host))?
-        .map_err(|error| anyhow::anyhow!("the clear's start was refused: {error:?}"))?;
+    let parts = Parts {
+        codex: Some(port),
+        ..Parts::with(&Recorder::new(allow))
+    };
+    run(
+        &binding(hub, parts),
+        &from_host("SessionStart", input, host),
+    )?
+    .map_err(|error| anyhow::anyhow!("the clear's start was refused: {error:?}"))?;
     let row = stored_thread(hub, &id)?.context("the clear's start stores its row")?;
     Ok(row["terminal_context"].clone())
 }
@@ -583,6 +601,42 @@ fn each_clear_in_one_tui_records_that_tui() -> Result<()> {
         assert_eq!(birth, &json!(tui.cli.birth), "{number}");
         assert_eq!(stored(&hub, &FIRST)?.0, "expired", "{number}");
     }
+    Ok(())
+}
+
+/// #27203, the cause of a cleared session that stays active. The seat is decided on one look at
+/// the process table, the predecessor on a second one. A window that opens on the new thread
+/// between the two must not part them: the clear that records the TUI also ends the session that
+/// held it.
+#[test]
+fn a_window_that_opens_during_a_clear_leaves_no_session_behind() -> Result<()> {
+    let hub = start_hub()?;
+    ensure_capability_signing_key(&hub.home)?;
+    let codex = Arc::new(CodexDir::in_project(&hub)?);
+    let (host, tui) = (codex.host()?, codex.tui(&FIRST)?);
+    let seat = json!({"parent_pid": tui.cli.pid, "parent_create_time": tui.cli.birth});
+    seed_thread(&hub, &FIRST, host.cli, &tui, &seat)?;
+
+    let (id, rollout) = cleared_thread(&hub)?;
+    let opened: Arc<Mutex<Option<Shell>>> = Arc::default();
+    let CodexObservationsPort(build) = codex_port(&Arc::default());
+    let port = {
+        let (codex, opened, id) = (Arc::clone(&codex), Arc::clone(&opened), id.clone());
+        CodexObservationsPort(Arc::new(move |scope, hub, row, limits| {
+            let mut opened = opened.lock().expect("the second window");
+            if opened.is_none() {
+                let arguments = ["resume", "--remote", &codex.socket(), &id];
+                let window = codex.launch(&arguments, Some(SECOND.pane));
+                *opened = Some(window.expect("the second window starts"));
+            }
+            build(scope, hub, row, limits)
+        }))
+    };
+    let recorded = clear_with(&hub, host.cli, (id, rollout), port)?;
+
+    assert!(opened.lock().expect("the second window").is_some());
+    assert_eq!(recorded["parent_pid"], json!(tui.cli.pid));
+    assert_eq!(stored(&hub, &FIRST)?.0, "expired");
     Ok(())
 }
 
