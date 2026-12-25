@@ -408,7 +408,11 @@ impl NativeStep for CompactWorkflowPrune {
             let error = match result {
                 Ok(count) => {
                     if count > 0 {
-                        tracing::info!(count, "pruned stale compact workflow instances");
+                        tracing::info!(
+                            target: "gobby.workflows",
+                            count,
+                            "pruned stale compact workflow instances"
+                        );
                     }
                     None
                 }

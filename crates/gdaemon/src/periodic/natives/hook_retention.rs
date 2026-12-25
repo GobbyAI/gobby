@@ -92,6 +92,7 @@ impl NativeStep for HookMaintenance {
                         Ok(result) => {
                             if result.deleted > 0 {
                                 tracing::info!(
+                                    target: "gobby.daemon",
                                     deleted = result.deleted,
                                     backlog_remaining = result.truncated,
                                     "Pruned {} expired hook receipt(s)",
@@ -107,6 +108,7 @@ impl NativeStep for HookMaintenance {
                 Kind::RetireEffects => {
                     if let Err(error) = retire_expired_session_hook_effects(pool, now).await {
                         tracing::warn!(
+                            target: "gobby.daemon",
                             error = %error,
                             "Failed to retire hook effects for expired sessions"
                         );
@@ -115,7 +117,10 @@ impl NativeStep for HookMaintenance {
                 }
                 Kind::PruneStartupMarks => {
                     if prune_startup_marks(pool, now).await.is_err() {
-                        tracing::warn!("Failed to prune unconsumed session startup marks");
+                        tracing::warn!(
+                            target: "gobby.daemon",
+                            "Failed to prune unconsumed session startup marks"
+                        );
                     }
                     None
                 }
