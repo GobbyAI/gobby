@@ -27,6 +27,128 @@ async fn unstarted() -> Result<Fixture> {
     Ok(fixture)
 }
 
+async fn fresh() -> Result<Fixture> {
+    let fixture = Fixture::open(divergent_checkout).await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "DELETE FROM merge_resolutions WHERE id = $1",
+            &[&fixture.id],
+        )
+        .await?;
+    Ok(fixture)
+}
+
+async fn start_main(fixture: &Fixture) -> Value {
+    merge_start(
+        &fixture.pool,
+        fixture.repo.path(),
+        fixture.project,
+        fixture.worktree,
+        "main",
+        "topic",
+        "auto",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn fresh_conflict_reuses_exact_operation_then_aborts_only_that_merge() -> Result<()> {
+    let fixture = fresh().await?;
+    let root = fixture.repo.path();
+    let path = root.join("conflict.txt");
+    let marker = root.join(".git/MERGE_HEAD");
+    let original = fs::read(&path)?;
+    let response = start_main(&fixture).await;
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(
+        response["conflicts"],
+        json!([{"file": "conflict.txt"}]),
+        "{response}"
+    );
+    assert_eq!(response["needs_human_review"], true);
+    let id = response["resolution_id"]
+        .as_str()
+        .expect("persisted resolution");
+    let merge_head = fs::read(&marker)?;
+    let conflict = fs::read(&path)?;
+    assert_ne!(conflict, original);
+    let reused = start_main(&fixture).await;
+    assert_eq!(reused["reused_resolution"], true, "{reused}");
+    assert_eq!(reused["resolution_id"], id);
+    assert_eq!(fs::read(&path)?, conflict);
+
+    fs::write(&marker, fs::read(root.join(".git/refs/heads/main"))?)?;
+    let foreign = fs::read(&marker)?;
+    let refused = merge_abort(&fixture.pool, root, id).await;
+    assert_eq!(refused["success"], false, "{refused}");
+    assert!(refused["error_code"].is_string(), "{refused}");
+    assert_eq!(fs::read(&marker)?, foreign);
+    assert_eq!(fs::read(&path)?, conflict);
+    let stale = start_main(&fixture).await;
+    assert_eq!(stale["success"], false, "{stale}");
+    assert!(stale["error_code"].is_string(), "{stale}");
+    assert!(stale.get("reused_resolution").is_none());
+
+    fs::write(&marker, merge_head)?;
+    let aborted = merge_abort(&fixture.pool, root, id).await;
+    assert_eq!(aborted["success"], true, "{aborted}");
+    assert_eq!(fs::read(&path)?, original);
+    assert!(!marker.exists());
+    let status = merge_status(&fixture.pool, root, id, false).await;
+    assert_eq!(status["success"], false, "{status}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_start_refuses_an_unrelated_active_merge_without_adopting_it() -> Result<()> {
+    let fixture = fresh().await?;
+    let root = fixture.repo.path();
+    git(root, &["merge", "topic"], 1)?;
+    let marker = root.join(".git/MERGE_HEAD");
+    let head = fs::read(&marker)?;
+    let conflict = fs::read(root.join("conflict.txt"))?;
+    let refused = start_main(&fixture).await;
+    assert_eq!(refused["success"], false, "{refused}");
+    assert!(refused["error_code"].is_string(), "{refused}");
+    assert_eq!(fs::read(marker)?, head);
+    assert_eq!(fs::read(root.join("conflict.txt"))?, conflict);
+    let row = fixture
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM merge_resolutions WHERE worktree_id = $1",
+            &[&fixture.worktree],
+        )
+        .await?;
+    assert_eq!(row.get::<_, i64>(0), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_clean_start_records_the_merged_target_and_reuses_it() -> Result<()> {
+    let fixture = fresh().await?;
+    let root = fixture.repo.path();
+    git(root, &["switch", "topic"], 0)?;
+    git(root, &["restore", "--source=main", "conflict.txt"], 0)?;
+    fs::write(root.join("incoming.txt"), "incoming\n")?;
+    git(root, &["add", "incoming.txt", "conflict.txt"], 0)?;
+    git(root, &["commit", "-m", "clean target"], 0)?;
+    git(root, &["switch", "main"], 0)?;
+    let started = start_main(&fixture).await;
+    assert_eq!(started["success"], true, "{started}");
+    assert_eq!(started["tier"], "git_auto");
+    assert_eq!(fs::read_to_string(root.join("incoming.txt"))?, "incoming\n");
+    let reused = start_main(&fixture).await;
+    assert_eq!(reused["success"], true, "{reused}");
+    assert_eq!(reused["reused_resolution"], true);
+    assert_eq!(reused["resolution_id"], started["resolution_id"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn pending_start_reuses_stored_conflicts_without_git_effects() -> Result<()> {
     let fixture = unstarted().await?;
