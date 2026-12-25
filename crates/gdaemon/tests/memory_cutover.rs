@@ -583,6 +583,9 @@ mod cutover {
             RouteFamily::<FrontDoorState>::start(&*MEMORY, &context)
                 .await
                 .expect("start the memory fixture");
+            // The dream routes are claimed only with a bound service.
+            let dreams = crate::memory_dream::idle_service(pool(database.url(), NATIVE));
+            assert!(MEMORY.bind_dream_http(dreams), "one harness per process");
 
             let python_peer = Arc::new(Python {
                 pool: pool(database.url(), PYTHON),

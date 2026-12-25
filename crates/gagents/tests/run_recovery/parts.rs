@@ -4,6 +4,126 @@ use std::sync::Mutex as StdMutex;
 
 use super::*;
 
+async fn expiry_sibling(world: &World<'_>, run: Uuid, offset: u128) -> Uuid {
+    let sibling = Uuid::from_u128(child_of(run).as_u128() + offset);
+    execute(
+        world.pool,
+        &format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id,
+                                   seq_num, status, agent_run_id)
+             VALUES ('{sibling}', '{sibling}', '{MACHINE}', 'codex', '{PROJECT}',
+                     {}, 'waiting', '{run}')",
+            900 + offset
+        ),
+    )
+    .await;
+    sibling
+}
+
+#[test]
+fn expiry_row_failure_keeps_other_sessions_of_the_same_run_committed() {
+    fixture(async |world| {
+        let run = world.run(1, unexpired()).await;
+        let first = child_of(run);
+        let refused = expiry_sibling(world, run, 1).await;
+        let later = expiry_sibling(world, run, 2).await;
+        world.fault(&format!(
+            "CREATE FUNCTION refuse_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'synthetic expiry failure'; END $$;
+             CREATE TRIGGER refuse_expiry BEFORE UPDATE ON sessions FOR EACH ROW
+             WHEN (OLD.id = '{refused}' AND NEW.status = 'expired')
+             EXECUTE FUNCTION refuse_expiry()"
+        ));
+        let published = Arc::default();
+        let outcome = publishing(world, &published).await;
+        assert_eq!(
+            world.session_status(first).await,
+            "expired",
+            "earlier commit"
+        );
+        assert_eq!(
+            world.session_status(refused).await,
+            "waiting",
+            "failed commit"
+        );
+        assert_eq!(world.session_status(later).await, "expired", "later commit");
+        assert_eq!(outcome.expired, 2, "only successful transactions count");
+        assert!(
+            outcome.error.is_none(),
+            "a row refusal only warns: {outcome:?}"
+        );
+        assert_eq!(*published.lock().expect("published"), vec![first, later]);
+    });
+}
+
+#[test]
+fn expiry_stops_after_losing_the_write_fence_between_sessions() {
+    fixture(async |world| {
+        let run = world.run(1, unexpired()).await;
+        let first = child_of(run);
+        let later = expiry_sibling(world, run, 1).await;
+        on_expiry(world, "UPDATE deployment_runtime SET fencing_epoch = 2");
+        let published = Arc::default();
+        let outcome = publishing(world, &published).await;
+        assert_eq!(
+            world.session_status(first).await,
+            "expired",
+            "earlier commit"
+        );
+        assert_eq!(
+            world.session_status(later).await,
+            "waiting",
+            "lost authority"
+        );
+        assert_eq!(outcome.expired, 1);
+        assert!(outcome.error.is_some(), "fence loss surfaced: {outcome:?}");
+        assert_eq!(*published.lock().expect("published"), [first]);
+    });
+}
+
+#[test]
+fn expiry_leaves_revived_and_refreshed_siblings_live() {
+    fixture(async |world| {
+        let run = world.run(1, unexpired()).await;
+        let first = child_of(run);
+        let revived = expiry_sibling(world, run, 1).await;
+        let refreshed = expiry_sibling(world, run, 2).await;
+        let later = expiry_sibling(world, run, 3).await;
+        on_expiry(
+            world,
+            &format!(
+                "IF NEW.id = '{first}' THEN
+                    UPDATE sessions SET status = 'active' WHERE id = '{revived}';
+                    UPDATE sessions SET updated_at = updated_at + interval '1 second'
+                    WHERE id = '{refreshed}';
+                 END IF"
+            ),
+        );
+        let published = Arc::default();
+        let outcome = publishing(world, &published).await;
+        assert_eq!(
+            world.session_status(first).await,
+            "expired",
+            "earlier commit"
+        );
+        assert_eq!(
+            [
+                world.session_status(revived).await,
+                world.session_status(refreshed).await,
+                world.session_status(later).await,
+            ],
+            ["active", "waiting", "expired"],
+            "only the unchanged sibling should expire"
+        );
+        assert_eq!(outcome.expired, 2);
+        assert_eq!(*published.lock().expect("published"), [first, later]);
+        assert!(
+            outcome.error.is_none(),
+            "revival is a benign race: {outcome:?}"
+        );
+    });
+}
+
 #[test]
 fn r15_a_failing_close_still_lets_recover_and_expire_run_and_reports_the_error() {
     fixture(async |world| {
