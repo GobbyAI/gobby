@@ -4,6 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::write_fence::WriteFence;
 use gobby_obs::maintenance::{self, IterationError};
 use gobby_obs::observations::{self, ObservationInput, RedactedSample};
 #[cfg(unix)]
@@ -14,10 +16,44 @@ use tokio_postgres::{Client, NoTls};
 
 use crate::fixture_database::ready_database;
 
+fn writer(url: &str) -> Pool {
+    Pool::build(
+        url,
+        PoolSettings {
+            max_size: 3,
+            application_name: "gobby-gdaemon-obs-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("OBS pool")
+    .with_fence(WriteFence::new("obs-fence", 1))
+}
+
 #[tokio::test]
 async fn obs_writes_refuse_stale_epoch() {
+    refused_writes(Loss::Stale).await;
+}
+
+#[tokio::test]
+async fn obs_writes_refuse_old_capture_after_rebind() {
+    refused_writes(Loss::Rebound).await;
+}
+
+#[tokio::test]
+async fn obs_writes_refuse_revoked_lease() {
+    refused_writes(Loss::Revoked).await;
+}
+
+enum Loss {
+    Stale,
+    Rebound,
+    Revoked,
+}
+
+async fn refused_writes(loss: Loss) {
     let database = ready_database().expect("isolated OBS fence fixture");
-    let (mut client, connection) = tokio_postgres::connect(database.url(), NoTls)
+    let pool = writer(database.url());
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
         .await
         .expect("connect fixture");
     let connection = tokio::spawn(connection);
@@ -55,26 +91,45 @@ async fn obs_writes_refuse_stale_epoch() {
         source_line: None,
         sample: RedactedSample::from_json(&Default::default()),
     };
-    execute(
-        &client,
-        "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = 'obs-fence'",
-    )
-    .await;
-    let cleanup = maintenance::cleanup_tool_metrics(&client, now, 7).await;
-    let archive = maintenance::archive_tool_events(&client, now, 30).await;
-    let spans = maintenance::cleanup_spans(&client, now, 7).await;
-    let prune = maintenance::cleanup_observations(&mut client, now, 30).await;
-    let snapshot = maintenance::snapshot_metrics(&client, now, 24, &json!({"new": true})).await;
-    let single = observations::record(&mut client, now, &input).await;
-    let batch = observations::record_many(
-        &mut client,
-        now,
-        &[ObservationInput {
-            source_ref: "batch".into(),
-            ..input
-        }],
-    )
-    .await;
+    let mut raw = pool.get().await.expect("writer checkout");
+    let original = if matches!(loss, Loss::Revoked) {
+        pool.revoke_fence();
+        pool.capture_fence()
+    } else {
+        let original = pool.capture_fence();
+        execute(
+            &client,
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = 'obs-fence'",
+        )
+        .await;
+        if matches!(loss, Loss::Rebound) {
+            pool.rebind_fence(WriteFence::new("obs-fence", 2));
+        }
+        original
+    };
+    let (cleanup, archive, spans, prune, snapshot, single, batch) = original
+        .scope(async {
+            let cleanup = maintenance::cleanup_tool_metrics(&raw, now, 7).await;
+            let archive = maintenance::archive_tool_events(&raw, now, 30).await;
+            let spans = maintenance::cleanup_spans(&raw, now, 7).await;
+            let prune = maintenance::cleanup_observations(&mut raw, now, 30).await;
+            let snapshot =
+                maintenance::snapshot_metrics(&raw, now, 24, &json!({"new": true})).await;
+            let single = observations::record(&mut raw, now, &input).await;
+            let batch = observations::record_many(
+                &mut raw,
+                now,
+                &[ObservationInput {
+                    source_ref: "batch".into(),
+                    ..input
+                }],
+            )
+            .await;
+            (cleanup, archive, spans, prune, snapshot, single, batch)
+        })
+        .await;
+    drop(raw);
+    drop(pool);
     let effects = client
         .query_one(
             "SELECT (SELECT count(*) FROM tool_metrics WHERE tool_name = 'expired'),
@@ -114,6 +169,116 @@ async fn obs_writes_refuse_stale_epoch() {
     );
     let counts: Vec<i64> = (0..effects.len()).map(|i| effects.get(i)).collect();
     assert_eq!(counts, [1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0]);
+}
+
+#[tokio::test]
+async fn obs_snapshot_takeover_between_save_and_trim() {
+    let database = ready_database().expect("isolated OBS snapshot fixture");
+    let pool = writer(database.url());
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
+        .await
+        .expect("fixture control");
+    let connection = tokio::spawn(connection);
+    execute(
+        &client,
+        "
+        INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+        VALUES ('obs-fence', 1, 'fixture');
+        INSERT INTO metric_snapshots (timestamp, metrics_json) VALUES ('2026-01-01', '{}');
+        BEGIN;
+        LOCK TABLE metric_snapshots IN ACCESS EXCLUSIVE MODE;
+    ",
+    )
+    .await;
+    let now = DateTime::parse_from_rfc3339("2026-08-01T12:00:00Z")
+        .expect("fixed clock")
+        .with_timezone(&Utc);
+    let raw = pool.get().await.expect("writer checkout");
+    let mut takeover = pool.get().await.expect("takeover checkout");
+    let pid: i32 = takeover
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .expect("takeover pid")
+        .get(0);
+    let key = WriteFence::new("obs-fence", 1).key();
+    let payload = json!({"saved": true});
+    let save = pool
+        .capture_fence()
+        .scope(maintenance::snapshot_metrics(&raw, now, 24, &payload));
+    // Queue the exclusive lease lock behind the blocked save. A fenced trim
+    // must queue behind the takeover, then check the original epoch.
+    let change_owner = async {
+        while count(
+            &client,
+            "SELECT count(*) FROM pg_locks
+             WHERE relation = 'metric_snapshots'::regclass AND NOT granted",
+        )
+        .await
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+        let transaction = takeover.transaction().await.expect("start takeover");
+        let change = async {
+            transaction
+                .query_one("SELECT pg_advisory_xact_lock($1)", &[&key])
+                .await
+                .expect("exclusive lease");
+            transaction.execute(
+                "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = 'obs-fence'",
+                &[],
+            ).await.expect("advance lease");
+            transaction.commit().await.expect("commit takeover");
+            pool.rebind_fence(WriteFence::new("obs-fence", 2));
+        };
+        let release = async {
+            // The unfenced baseline can finish the takeover before the save.
+            while client
+                .query_one(
+                    "SELECT fencing_epoch = 1 AND NOT EXISTS (
+                    SELECT 1 FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' AND NOT granted
+                 ) FROM deployment_runtime WHERE deployment_token = 'obs-fence'",
+                    &[&pid],
+                )
+                .await
+                .expect("takeover queued")
+                .get::<_, bool>(0)
+            {
+                tokio::task::yield_now().await;
+            }
+            execute(&client, "COMMIT").await;
+        };
+        tokio::join!(change, release);
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(save, change_owner)
+    })
+    .await
+    .expect("bounded takeover");
+    let saved = count(
+        &client,
+        "SELECT count(*) FROM metric_snapshots WHERE metrics_json ? 'saved'",
+    )
+    .await;
+    let expired = count(
+        &client,
+        "SELECT count(*) FROM metric_snapshots WHERE timestamp = '2026-01-01'",
+    )
+    .await;
+    let current = maintenance::snapshot_metrics(&raw, now, 24, &json!({"current": true})).await;
+    drop(raw);
+    drop(takeover);
+    drop(pool);
+    drop(client);
+    connection
+        .await
+        .expect("connection task")
+        .expect("connection");
+    database.teardown().expect("drop OBS run database");
+    assert!(outcome.save.is_ok() && outcome.trim.is_err(), "{outcome:?}");
+    assert_eq!((saved, expired), (1, 1));
+    assert!(current.save.is_ok());
+    assert_eq!(current.trim.expect("new owner can trim"), 1);
 }
 
 #[test]
