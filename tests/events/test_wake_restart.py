@@ -31,7 +31,7 @@ from gobby.terminals.composer_lock import bind_composer_coordinator
 from gobby.terminals.host_client import HostClient, decode_control_line, encode_control_line
 from gobby.terminals.leases import TerminalLeaseRegistry
 from gobby.terminals.native_runtime import NativeTerminalRuntime
-from gobby.terminals.runtime import Delivered
+from gobby.terminals.runtime import Delivered, TerminalWriteError
 from gobby.terminals.write_coordinator import WriteCoordinator, WriteRequest
 from tests.terminals.fakes import runtime_registry
 
@@ -424,6 +424,80 @@ async def test_refused_before_dispatch_does_not_mark_a_composer_gap(
         restart.assert_unlocked()
         assert (await restart.dispatcher.dispatch_live_wake(seat))["delivered"] is True
         assert peer.operations == ["paste", "key"]
+
+
+async def test_operator_queue_refusal_does_not_create_a_draft(
+    restart: Restart, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peer = Peer()
+    async with peer.connect() as client:
+        restart.start(client, monkeypatch)
+        terminal = next(iter(restart.seats.values()))
+        leases = restart.coordinator.lease_registry
+        await leases.attach(terminal, attachment_id="viewer", viewer="web")
+        grant = await leases.take_control(terminal, "viewer")
+        assert grant.granted
+        before = restart.ledger.to_state()
+        monkeypatch.setattr(client, "write_ack_timeout_seconds", 0.1, raising=False)
+        async with client._operation_lock:
+            with pytest.raises(TerminalWriteError) as error:
+                await asyncio.wait_for(
+                    restart.coordinator.write(
+                        WriteRequest(
+                            terminal_id=terminal,
+                            action_key="operator",
+                            origin="operator",
+                            kind="input",
+                            payload="a",
+                            attachment_id="viewer",
+                            expected_lease_generation=grant.lease_generation,
+                        )
+                    ),
+                    2,
+                )
+        assert error.value.stage == "none"
+        assert restart.ledger.to_state() == before
+        assert not peer.operations
+        restart.assert_unlocked()
+
+
+async def test_refused_enter_keeps_delivered_paste_unsubmitted(
+    restart: Restart, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peer = Peer("single")
+    async with peer.connect() as client:
+        restart.start(client, monkeypatch)
+        seat = next(iter(restart.seats))
+        terminal = restart.seats[seat]
+        task = asyncio.create_task(
+            restart.coordinator.write(
+                WriteRequest(
+                    terminal_id=terminal,
+                    action_key=f"wake:{terminal}",
+                    origin="automatic",
+                    kind="text",
+                    payload=CONTINUE_WAKE_MESSAGE,
+                    submit=True,
+                )
+            )
+        )
+        try:
+            await asyncio.wait_for(peer.received.wait(), 5)
+            monkeypatch.setattr(client, "write_ack_timeout_seconds", 0.1, raising=False)
+            peer.release.set()
+            async with client._operation_lock:
+                with pytest.raises(TerminalWriteError) as error:
+                    await asyncio.wait_for(task, 4)
+            assert error.value.stage == "partial"
+            assert peer.operations == ["paste"]
+            assert restart.latched() == {seat}
+            read = restart.ledger.read_for_delivery(terminal)
+            assert read.state == "held" and read.unsubmitted
+            assert read.holds_payload(CONTINUE_WAKE_MESSAGE)
+            restart.assert_unlocked()
+        finally:
+            peer.release.set()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_stranded_text_submits_only_enter_after_admission(

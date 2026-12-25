@@ -53,6 +53,30 @@ class _Writer:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_failed_receipt_callback_prevents_dispatch(batch: bool) -> None:
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    client = HostClient(reader, writer)
+
+    def refuse() -> None:
+        raise RuntimeError("receipt unavailable")
+
+    try:
+        with pytest.raises(RuntimeError, match="receipt unavailable"):
+            if batch:
+                await client.write_batch([batch_target()], on_dispatch=refuse)
+            else:
+                await client.write(
+                    host_terminal_id="one", kind="key", data=b"enter", on_dispatch=refuse
+                )
+        assert not writer.writes and not client._pending
+        assert not client.closed and client.next_seq == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_write_deadline_includes_queue_without_fencing_active_writer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
