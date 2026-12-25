@@ -23,6 +23,9 @@ use crate::evidence::{
 };
 use crate::seams::PathKind;
 
+#[path = "ownership_evidence_tests.rs"]
+mod ownership_evidence_tests;
+
 #[derive(Deserialize)]
 pub(in crate::engine::facts) struct Step {
     pub(in crate::engine::facts) call: Value,
@@ -32,9 +35,18 @@ pub(in crate::engine::facts) struct Step {
 pub(in crate::engine::facts) struct FakeReads<'a> {
     pub(in crate::engine::facts) name: &'a str,
     pub(in crate::engine::facts) steps: Mutex<VecDeque<Step>>,
+    local: Option<ownership_evidence_tests::LocalReads>,
 }
 
-impl FakeReads<'_> {
+impl<'a> FakeReads<'a> {
+    pub(in crate::engine::facts) fn scripted(name: &'a str, steps: VecDeque<Step>) -> Self {
+        Self {
+            name,
+            steps: Mutex::new(steps),
+            local: None,
+        }
+    }
+
     fn next(&self, call: Value) -> Value {
         let Step {
             call: expected,
@@ -130,6 +142,9 @@ impl FactReads for FakeReads<'_> {
         timeout: Duration,
     ) -> BoxFut<'a, Result<GitOutput, GitChildError>> {
         Box::pin(async move {
+            if let Some(local) = &self.local {
+                return local.git(cwd, args, timeout);
+            }
             assert_eq!(timeout.subsec_nanos(), 0, "whole-second Git deadline");
             git_reply(&self.next(json!(["git", cwd, args, timeout.as_secs()])))
         })
@@ -186,6 +201,9 @@ impl FactReads for FakeReads<'_> {
         paths: &'a [&'a str],
     ) -> BoxFut<'a, Result<Vec<PathKind>, OwnershipReadError>> {
         Box::pin(async move {
+            if let Some(local) = &self.local {
+                return local.path_kinds(cwd.expect("rooted inspection"), paths);
+            }
             let reply = self.next(json!(["kinds", cwd, paths]));
             ownership_error(&reply)?;
             let kinds: Vec<String> = serde_json::from_value(reply).expect("scripted path kinds");
