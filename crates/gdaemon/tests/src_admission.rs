@@ -648,7 +648,10 @@ async fn started_family(pool: Arc<Pool>) -> Result<&'static dyn RouteFamily<Fron
     });
     let family: &'static dyn RouteFamily<FrontDoorState> =
         Box::leak(Box::new(SourceControlFamily::default()));
-    family.start(&ctx).await?;
+    family
+        .start(&ctx)
+        .await
+        .map_err(|error| anyhow!("starting source-control family: {error:?}"))?;
     Ok(family)
 }
 
@@ -732,15 +735,25 @@ fn native_source_reads_use_the_registered_checkout_without_forwarding() -> Resul
                 _ => unreachable!(),
             }
         }
-        let encoded = format!("{BRANCHES}/topic%2Ffixture/commits?project_id={PROJECT}&limit=1");
+        let encoded = format!("{BRANCHES}/to%70ic/fixture/commits?project_id={PROJECT}&limit=1");
         let response = door
             .handle(source_request(Method::GET, &encoded, "")?, PEER, false)
             .await;
+        assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
         assert_eq!(body["commits"].as_array().map(Vec::len), Some(1));
+        let ambiguous = format!("{BRANCHES}/topic%2Ffixture/commits?project_id={PROJECT}");
+        let response = door
+            .handle(source_request(Method::GET, &ambiguous, "")?, PEER, false)
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body["detail"], "Invalid request path");
         for target in [
             format!("{BRANCHES}/%2Dhelp/commits?project_id={PROJECT}"),
+            format!("{BRANCHES}/topic%252Ffixture/commits?project_id={PROJECT}"),
             format!("{DIFF}?project_id={PROJECT}&base=.."),
         ] {
             let response = door
@@ -886,6 +899,12 @@ fn native_status_binds_node_commands_to_the_admitted_checkout() -> Result<()> {
         let refusal: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
         assert_eq!(refusal["error_code"], "machine_not_owned");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), commands.recv())
+                .await
+                .is_err(),
+            "a cached or refused request must not dispatch another node command"
+        );
         nodes.registry.remove(machine, connection);
         let response = door
             .handle(source_request(Method::GET, &target, "")?, PEER, false)

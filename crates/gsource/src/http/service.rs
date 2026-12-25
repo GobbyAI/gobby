@@ -9,7 +9,6 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Method, Response, StatusCode, header};
 use gobby_core::admission::{self, Admission, Caller, query_pairs};
-use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -133,8 +132,8 @@ async fn dispatch(
             else {
                 return (StatusCode::NOT_FOUND, json!({"detail": "Not Found"}));
             };
-            let branch = percent_decode_str(branch).decode_utf8_lossy();
-            list_branch_commits(root, &branch, selector("limit")).await
+            // The front door has already decoded the path and refused ambiguous separators.
+            list_branch_commits(root, branch, selector("limit")).await
         }
     }
 }
