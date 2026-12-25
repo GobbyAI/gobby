@@ -8,6 +8,7 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use fake_hub::{FakeHub, RecordedRequest};
+use gobby_core::api_key_format;
 use gobby_daemon::{front_door::FrontDoor, node_commands::CONTRACT_VERSION};
 use node_home::{NODE_KEY, NodeHome};
 use serde_json::{Value, json};
@@ -27,6 +28,7 @@ const HOOK: &str = "/api/hooks/execute";
 const CHECKOUTS: &str = "/api/nodes/checkouts";
 const PROJECT: &str = "763c1ccf-67cf-4f40-a025-b9024accc14b";
 const OUTER_PROJECT: &str = "8020a3ca-cb22-47af-b3ee-bc28c5c74e43";
+const READER_KEY_BYTES: [u8; 32] = [7; 32];
 
 #[derive(Clone, Default)]
 struct CheckoutReads {
@@ -65,6 +67,15 @@ async fn observed_read_with(
         .with_subscriber(subscriber)
         .await;
     Ok((response, reads.count.load(Ordering::Relaxed)))
+}
+
+fn file_request(uri: String) -> Result<Request<Body>> {
+    let key = api_key_format::encode(&READER_KEY_BYTES);
+    Ok(Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header("authorization", format!("Bearer {key}"))
+        .body(Body::empty())?)
 }
 
 fn project_root(path: &Path, id: &str) -> Result<PathBuf> {
@@ -452,13 +463,9 @@ async fn check_registered_node_checkout(restart: bool) -> Result<()> {
         ("read", "files.read", "docs/guide.txt"),
         ("image", "files.image", "docs/diagram.svg"),
     ] {
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri(format!(
-                "/api/files/{route}?project_id={PROJECT}&path={path}"
-            ))
-            .header("authorization", "Bearer gobby_fixture_checkout_reader")
-            .body(Body::empty())?;
+        let request = file_request(format!(
+            "/api/files/{route}?project_id={PROJECT}&path={path}"
+        ))?;
         let (response, reads) = observed_read(&door, request).await?;
         if response.status() != StatusCode::OK {
             wrong_statuses.push((operation, response.status()));
@@ -496,6 +503,13 @@ async fn check_registered_node_checkout(restart: bool) -> Result<()> {
         assert_eq!(
             questions.last().expect("hub admission question").body["project_id"],
             PROJECT
+        );
+        let credential = &questions.last().expect("hub admission question").body["credential"];
+        assert_eq!(credential["kind"], "api_key");
+        assert!(
+            credential["sha256"].as_str()
+                == Some(api_key_format::hash(&api_key_format::encode(&READER_KEY_BYTES)).as_str()),
+            "the admission question must carry the reader credential digest"
         );
     }
     assert!(
@@ -632,13 +646,9 @@ async fn node_checkout_reads_require_the_admitted_local_binding() -> Result<()> 
             ("image", "protected.svg", "escape/protected.svg"),
         ] {
             let path = if escape { linked } else { direct };
-            let request = Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "/api/files/{route}?project_id={project}&path={path}"
-                ))
-                .header("authorization", "Bearer gobby_fixture_checkout_reader")
-                .body(Body::empty())?;
+            let request = file_request(format!(
+                "/api/files/{route}?project_id={project}&path={path}"
+            ))?;
             let (response, reads) = observed_read(&door, request).await?;
             if response.status() != status {
                 wrong_statuses.push((route, label, status, response.status()));
@@ -700,13 +710,9 @@ async fn node_checkout_read_does_not_follow_a_replaced_root() -> Result<()> {
         })),
         ..CheckoutReads::default()
     };
-    let request = Request::builder()
-        .method(Method::GET)
-        .uri(format!(
-            "/api/files/read?project_id={PROJECT}&path=protected.txt"
-        ))
-        .header("authorization", "Bearer gobby_fixture_checkout_reader")
-        .body(Body::empty())?;
+    let request = file_request(format!(
+        "/api/files/read?project_id={PROJECT}&path=protected.txt"
+    ))?;
     let door = FrontDoor::node(node.node.clone(), false);
     let (response, reads) = observed_read_with(&door, request, reads).await?;
     let status = response.status();
