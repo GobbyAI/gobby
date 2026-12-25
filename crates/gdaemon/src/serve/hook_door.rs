@@ -385,6 +385,8 @@ pub(super) async fn shutdown(served: Option<ServedDoor>) {
     };
     let drain = served.drain.take();
     if let Some(door) = served.door.take() {
+        #[cfg(test)]
+        let _ = tests::OBSERVED_AUDIT_BOUND.try_with(|seen| seen.set(Some(AUDIT_DRAIN_BOUND)));
         let counts = door.shutdown_audit(AUDIT_DRAIN_BOUND).await;
         tracing::info!(target: TARGET, ?counts, "hook door allow audit drained");
         stop_recovery(drain).await;

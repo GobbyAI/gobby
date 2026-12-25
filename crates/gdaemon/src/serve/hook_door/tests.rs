@@ -36,6 +36,10 @@ mod classification;
 mod replay;
 mod run_first_hook;
 
+tokio::task_local! {
+    pub(super) static OBSERVED_AUDIT_BOUND: std::cell::Cell<Option<Duration>>;
+}
+
 async fn inbox_registration_fixture(
     inputs: HookExtensionInputs,
     backend: RouteBackend,
@@ -153,6 +157,76 @@ async fn native_hook_door_uses_the_configured_live_ack_wait_budget() -> Result<(
             .map_err(|error| anyhow::anyhow!("inbox acknowledgement failed: {error:?}"))?,
         0
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_shutdown_uses_the_inner_audit_timeout_plus_margin() -> Result<()> {
+    use crate::front_door::hook_runtime::allow_audit::AllowAuditSettings;
+
+    let rows = [
+        (None, None, 2, 5),
+        (Some(8.0), None, 8, 11),
+        (Some(8.0), Some(1), 8, 9),
+    ];
+    let mut observed = Vec::new();
+    for (inner, margin, expected_inner, _) in rows {
+        let home = tempfile::tempdir()?;
+        let mut inputs = test_inputs(home.path());
+        let mut epoch = ConfigEpoch::unpublished();
+        let values = Arc::make_mut(&mut epoch.active_values);
+        if let Some(inner) = inner {
+            values.insert(
+                "logging.allow_audit_shutdown_timeout_seconds".into(),
+                json!(inner),
+            );
+        }
+        if let Some(margin) = margin {
+            values.insert(
+                "logging.allow_audit_drain_margin_seconds".into(),
+                json!(margin),
+            );
+        }
+        assert_eq!(
+            AllowAuditSettings::from_values(values).shutdown_timeout,
+            Duration::from_secs(expected_inner)
+        );
+        let (_publisher, config) = config_channel(epoch);
+        inputs.observer.config = config;
+        let (served, _, lane, _) = inbox_registration_fixture(inputs, RouteBackend::Native).await;
+        assert!(
+            lane.is_some(),
+            "a valid stored audit timeout keeps the native door available"
+        );
+        let bound = OBSERVED_AUDIT_BOUND
+            .scope(std::cell::Cell::new(None), async {
+                shutdown(Some(served)).await;
+                OBSERVED_AUDIT_BOUND.with(std::cell::Cell::get)
+            })
+            .await;
+        observed.push(bound);
+    }
+    assert_eq!(
+        observed,
+        rows.map(|(_, _, _, outer)| Some(Duration::from_secs(outer)))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_hook_inbox_order_violation_does_not_register_the_native_drain() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut inputs = test_inputs(home.path());
+    let mut epoch = ConfigEpoch::unpublished();
+    Arc::make_mut(&mut epoch.active_values)
+        .insert("hooks.hook_inbox_barrier_poll_ms".into(), json!(6000));
+    let (_publisher, config) = config_channel(epoch);
+    inputs.observer.config = config;
+    let (served, registry, lane, _) =
+        inbox_registration_fixture(inputs, RouteBackend::Native).await;
+    assert!(lane.is_none());
+    assert!(registry.freeze().is_empty());
+    shutdown(Some(served)).await;
     Ok(())
 }
 

@@ -20,7 +20,7 @@ fn native_hook_inbox_drain_timings_have_runtime_defaults() {
         "hooks.hook_inbox_barrier_budget_seconds",
         "hooks.hook_inbox_barrier_hard_limit_seconds",
         "hooks.hook_inbox_barrier_poll_ms",
-        "hooks.hook_inbox_audit_drain_seconds",
+        "logging.allow_audit_drain_margin_seconds",
     ];
     assert_eq!(
         keys.map(|key| exact_key_default(key).cloned()),
@@ -28,7 +28,7 @@ fn native_hook_inbox_drain_timings_have_runtime_defaults() {
             Some(json!(5.0)),
             Some(json!(60.0)),
             Some(json!(50)),
-            Some(json!(5.0))
+            Some(json!(3))
         ]
     );
 }
