@@ -405,8 +405,7 @@ fn decode_and_diagnostics_match_python() {
             "grok" => (2, 4),
             _ => (1, 2),
         };
-        // Oracle probe: exact CPython decoder details and each provider's index convention. Python
-        // also logs the whole line, which can hold anything a user typed; native logs its size.
+        // Oracle probe: exact CPython decoder details and each provider's index convention.
         assert_diagnostics(
             &capture,
             provider,
@@ -451,6 +450,11 @@ fn decode_and_diagnostics_match_python() {
                 Level::INFO,
                 "truncated): Unterminated string starting at: line 1 column 6 (char 5)",
             ),
+            (
+                "{\"bad\": \"synthetic-private-é\"",
+                Level::INFO,
+                "truncated): Expecting ',' delimiter: line 1 column 30 (char 29)",
+            ),
         ].into_iter().enumerate() {
             let capture = Diagnostics::default();
             tracing::subscriber::with_default(capture.clone(), || {
@@ -473,6 +477,7 @@ fn assert_diagnostics(capture: &Diagnostics, provider: &str, expected: &[(Level,
     for (diagnostic, (level, line, detail)) in diagnostics.iter().zip(expected) {
         assert_eq!(diagnostic.target, format!("gobby.parser_error.{provider}"));
         assert_eq!(diagnostic.level, *level);
+        assert!(!diagnostic.message.contains("synthetic-private"));
         let (_, message) = diagnostic
             .message
             .split_once("] ")
@@ -514,24 +519,34 @@ fn assert_claude_record_leaves_no_trace(kind: &str) {
     assert_eq!(*capture.0.lock().unwrap(), []);
 }
 
-/// An unknown record can hold anything a user typed, so the log gets its type name and size only.
 #[test]
 fn unknown_records_are_logged_without_their_contents() {
     for (provider, record, expected) in [
         (
             "claude",
-            json!({"type": "synthetic-record", "note": "made-up content"}),
-            "synthetic-record (55 bytes)",
+            json!({
+                "z": null, "type": "weird", "data": {"nested": "synthetic-private"}, "a\nkey": 1
+            }),
+            r#"weird keys:["a\nkey", "data", "type", "z"]"#,
         ),
         (
             "claude",
-            json!({"type": {"note": "made-up content"}}),
-            "<missing> (37 bytes)",
+            json!({"type": {"note": "synthetic-private"}}),
+            r#"<missing> keys:["type"]"#,
+        ),
+        ("claude", json!({}), "<missing> keys:[]"),
+        (
+            "claude",
+            json!({"type": "future\nrecord", "é": 1}),
+            r#"future\nrecord keys:["type", "\u00e9"]"#,
         ),
         (
             "agy",
-            json!({"source": "SYNTHETIC", "type": "RECORD", "note": "made-up content"}),
-            "SYNTHETIC/RECORD (68 bytes)",
+            json!({
+                "source": "SYNTHETIC", "type": "RECORD", "note": "synthetic-private",
+                "timestamp": "2020-01-01T00:00:00Z"
+            }),
+            r#"SYNTHETIC/RECORD keys:["note", "source", "timestamp", "type"]"#,
         ),
     ] {
         let capture = Diagnostics::default();
@@ -541,13 +556,13 @@ fn unknown_records_are_logged_without_their_contents() {
         assert_eq!(records.len(), 1, "{expected}");
         let diagnostics = capture.0.lock().unwrap();
         assert_eq!(diagnostics.len(), 1, "{expected}: {diagnostics:?}");
-        let (_, message) = diagnostics[0]
-            .message
-            .split_once("] ")
-            .expect("diagnostic timestamp");
+        let message = &diagnostics[0].message;
+        assert!(!message.contains("synthetic-private"));
         assert_eq!(
             message,
-            format!("line:0 session:{SESSION} — Unknown block type: {expected}")
+            &format!(
+                "[2026-11-23T12:00:00+00:00] line:0 session:{SESSION} — Unknown block type: {expected}"
+            )
         );
     }
 }
