@@ -29,6 +29,9 @@ use super::super::{
 };
 use super::{CLI_START, OTHER_PID, OWNER_PID, Owner, OwnerSeen};
 
+#[path = "shared_worker/window_notice.rs"]
+mod window_notice;
+
 /// A hook process whose parent is the shared worker `pid`, started at `start` seconds.
 fn worker(pid: u32, start: i64) -> VerifiedSocketPeer {
     let start = ProcessStart::from_unix_micros(start * 1_000_000);

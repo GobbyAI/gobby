@@ -65,6 +65,22 @@ pub struct ThreadSeatRequest<'a> {
     pub recorded: Option<Seat>,
 }
 
+/// The last session a pane was bound to. Moving that session away or deleting it keeps this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastBound {
+    Nobody,
+    ThisThread,
+    Another,
+}
+
+/// The binding record of one pane. Both times are Unix seconds, like a TUI's start time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneBinding {
+    pub last: LastBound,
+    pub created: f64,
+    pub changed: f64,
+}
+
 /// The facts a decision reads, each from the kernel or the hub.
 pub trait ThreadSeatFacts: Sync {
     /// Whether the process with this pid and birth still runs.
@@ -79,6 +95,13 @@ pub trait ThreadSeatFacts: Sync {
         thread_id: &'a str,
         seat: Seat,
     ) -> BoxFut<'a, Result<SeatOwner, DispatchError>>;
+
+    /// What the pane that shows this TUI was last bound to, or `None` when no pane shows it.
+    fn pane_binding<'a>(
+        &'a self,
+        thread_id: &'a str,
+        seat: Seat,
+    ) -> BoxFut<'a, Result<Option<PaneBinding>, DispatchError>>;
 
     /// Whether the clear proof names this TUI as the thread's seat.
     fn proves_clear<'a>(

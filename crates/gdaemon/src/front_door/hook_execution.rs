@@ -378,6 +378,7 @@ impl HookExecution {
             evaluated: false,
             credential: None,
             hold: None,
+            notice: None,
         };
         let Some(event) = adapter
             .translate(overflow_permit.or(transcript_permit))
@@ -599,6 +600,7 @@ impl HookExecution {
             evaluated: tool_decision && verdict.is_some(),
             credential: None,
             hold,
+            notice: None,
         })
     }
 

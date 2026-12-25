@@ -22,6 +22,9 @@ use tokio::sync::mpsc;
 
 use super::*;
 
+#[path = "window_code_tests.rs"]
+mod window_linking;
+
 const SESSION: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);
 const PROJECT: Uuid = Uuid::from_u128(3);
@@ -260,6 +263,15 @@ fn with_fixture(
     setup: &str,
     test: impl AsyncFnOnce(Fixture) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    with_pool_fixture(setup, |pool| pool, test)
+}
+
+/// `with_fixture` over the pool that `prepare` returns.
+fn with_pool_fixture(
+    setup: &str,
+    prepare: impl FnOnce(Pool) -> Pool,
+    test: impl AsyncFnOnce(Fixture) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
@@ -312,7 +324,7 @@ fn with_fixture(
                 },
             )?;
             test(Fixture {
-                pool: Arc::new(pool),
+                pool: Arc::new(prepare(pool)),
                 probe: seated_probe(),
             })
             .await

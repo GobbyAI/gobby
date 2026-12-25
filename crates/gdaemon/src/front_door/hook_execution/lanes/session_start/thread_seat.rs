@@ -13,7 +13,8 @@ use uuid::Uuid;
 use super::seat_processes::{ClearRollout, SeatCapture, live_thread_processes};
 use super::{HubClearSeat, StartLane};
 use crate::codex_thread_seat::{
-    CodexProcess, SeatHook, ThreadSeat, ThreadSeatFacts, ThreadSeatRequest, is_running, resolve,
+    CodexProcess, PaneBinding, SeatHook, ThreadSeat, ThreadSeatFacts, ThreadSeatRequest,
+    is_running, resolve,
 };
 use crate::hook_clear_seat::{ClearSeatOutcome, ClearSeatRequest, ClearSeatWitness};
 use crate::hook_seat_owners::HubSeatOwners;
@@ -55,6 +56,14 @@ impl ThreadSeatFacts for LiveSeatFacts<'_> {
                 .other_owner(self.own_row, seat.pid, seat.create_time)
                 .await
         })
+    }
+
+    fn pane_binding<'a>(
+        &'a self,
+        _thread_id: &'a str,
+        _seat: Seat,
+    ) -> BoxFut<'a, Result<Option<PaneBinding>, DispatchError>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn proves_clear<'a>(

@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 mod system_probe;
+mod window_code;
 
 pub use system_probe::SystemProbe;
 
@@ -63,6 +64,12 @@ pub enum Refusal {
     Competitor,
     /// A competing session's CLI identity cannot be read.
     CompetitorUnverifiable,
+    /// The printed code is spent, replaced or past its lifetime.
+    CodeEnded,
+    /// The pane's thread has an open turn, or its hook arrived after the code was made.
+    HolderBusy,
+    /// The lease changed since the search for the code started.
+    LeaseChanged,
 }
 
 /// The result of one repair attempt.

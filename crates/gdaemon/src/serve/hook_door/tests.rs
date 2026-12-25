@@ -856,6 +856,7 @@ fn replay_already_answered_and_exception_paths_keep_settled_outcomes() -> Result
                         evaluated: true,
                         credential: None,
                         hold: None,
+                        notice: None,
                     })
                 })
             }),
