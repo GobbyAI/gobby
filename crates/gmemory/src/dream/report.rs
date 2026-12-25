@@ -12,6 +12,10 @@ use uuid::Uuid;
 
 use super::{DreamRun, DreamStore, DreamStoreError, store::RUN_COLUMNS};
 
+#[cfg(test)]
+#[path = "report/tests.rs"]
+mod tests;
+
 pub(super) type ReportRoots = BTreeMap<Uuid, PathBuf>;
 
 pub(super) async fn publish(store: &DreamStore, run: &mut DreamRun, roots: &ReportRoots) {
@@ -88,11 +92,17 @@ fn write_report(root: &Path, dry_run: bool, day: &str, content: &str) -> io::Res
         .write(true)
         .create_new(true)
         .open(&temporary)?;
+    #[cfg(test)]
+    let mut _finished = None;
     let written = (|| {
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);
         verify_report_directory(&directory)?;
+        #[cfg(test)]
+        {
+            _finished = tests::pause_before_rename(&target);
+        }
         fs::rename(&temporary, &target)
     })();
     if written.is_err() {

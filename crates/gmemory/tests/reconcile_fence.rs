@@ -28,15 +28,16 @@ use gobby_core::{
     falkor::GraphClient,
     family::{
         ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
-        LeaseState, PublishRefused, config_channel,
+        LeaseState, PublishRefused, config_channel, lifecycle::SpawnKind,
     },
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
-    recovery_step::{RecoveryProgress, RecoverySlot},
+    recovery_step::{RecoveryProgress, RecoveryRegistry, RecoverySlot, Registration, StepInput},
+    route_family::RouteFamily,
     schema::{SchemaRunner, schema_identity},
     write_fence::WriteFence,
 };
-use gobby_memory::background::run_reconcile_fixture;
+use gobby_memory::{MemoryFamily, background::run_reconcile_fixture};
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     falkor_store::{ISOLATED_FALKOR_PORT, isolated_falkor},
@@ -107,6 +108,11 @@ enum Moment {
     GraphDelete,
     /// The first graph batch is deleted.
     GraphBatch,
+    /// The first scope repair page has reached the graph, before the next page starts.
+    GraphRepairPage,
+    GraphRepairLastPage,
+    GraphRepairUnscoped,
+    GraphRepairUnflagged,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -357,6 +363,18 @@ async fn relay(mut client: TcpStream, script: Arc<Script>) {
                 let Ok(count @ 1..) = read else { return };
                 if names(&request, b"DETACH DELETE") {
                     script.reach(Moment::GraphBatch).await;
+                }
+                if names(&request, b"SET m.project_id = project_id") {
+                    script.reach(Moment::GraphRepairPage).await;
+                    if names(&request, b"6e1f0000-0000-4000-8000-000000000500") {
+                        script.reach(Moment::GraphRepairLastPage).await;
+                    }
+                }
+                if names(&request, b"SET e.project_id = $global_project_id") {
+                    script.reach(Moment::GraphRepairUnscoped).await;
+                }
+                if names(&request, b"SET e.is_global = CASE") {
+                    script.reach(Moment::GraphRepairUnflagged).await;
                 }
                 request.clear();
                 if client.write_all(&received[..count]).await.is_err() {
@@ -612,6 +630,7 @@ async fn context(
     progress.succeed(1, RecoverySlot::MemoryProjectionRepair);
     let mut extensions = Extensions::new();
     extensions.insert(progress);
+    extensions.insert(RecoveryRegistry::default());
     extensions.insert_shared(slot);
     let (config_publisher, config) = config_channel(ConfigEpoch {
         revision: snapshot.revision,
@@ -634,6 +653,128 @@ async fn context(
 
 fn set<const N: usize>(ids: [&str; N]) -> BTreeSet<String> {
     ids.map(str::to_owned).into()
+}
+
+/// Two existing rows and 500 more ordered after them. Only the first page should
+/// reach the graph when the relay retires the authority before returning its reply.
+async fn repair_stage(loss: Option<(Moment, Change)>) -> (Stage, Registration) {
+    let mut stage = Stage::new(0, loss).await;
+    stage
+        .script
+        .execute(
+            "INSERT INTO memories (id, project_id, content, vector_needs_reindex)
+         SELECT ('6e1f0000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid,
+                '5e1f0000-0000-4000-8000-000000000001', 'Page fixture', false
+         FROM generate_series(1, 500) AS n",
+        )
+        .await;
+    let ids: Vec<_> = (1..=500)
+        .map(|n| format!("6e1f0000-0000-4000-8000-{n:012}"))
+        .collect();
+    stage.graph.query(
+        &format!("CREATE (:Memory {{memory_id: '{MISSING}'}}),
+                         (:_Entity {{entity_key: 'unflagged', project_id: '5e1f0000-0000-4000-8000-000000000001'}})
+                  WITH 1 AS ignored
+                  UNWIND {ids:?} AS id CREATE (:Memory {{memory_id: id}})"),
+        None,
+    ).expect("seed both graph pages");
+    let family = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&family, &stage.context)
+        .await
+        .expect("register memory recovery");
+    let registry = stage
+        .context
+        .extension::<RecoveryRegistry>()
+        .expect("recovery registry");
+    let step = registry
+        .freeze()
+        .into_iter()
+        .find(|entry| entry.slot == RecoverySlot::MemoryProjectionRepair)
+        .expect("scope repair registration");
+    (stage, step)
+}
+
+async fn repair_scope(stage: &Stage, step: &Registration) -> bool {
+    let input = StepInput {
+        spawn: SpawnKind::FirstStart,
+        restart_horizon_ms: 0,
+        drain: None,
+        outcome: None,
+        barrier: None,
+        barrier_complete: None,
+    };
+    let capture = stage.script.pool.capture_fence();
+    let result = timeout(BUDGET, capture.scope(step.step.run(&stage.context, input)))
+        .await
+        .expect("scope repair ends");
+    result.is_ok()
+}
+
+fn unrepaired(stage: &mut Stage) -> (BTreeSet<String>, BTreeSet<String>) {
+    let memories = stage.graph_values(
+        "MATCH (m:Memory) WHERE NOT exists(m.project_id) RETURN m.memory_id AS value",
+    );
+    let entities = stage.graph_values(
+        "MATCH (e:_Entity) WHERE NOT exists(e.project_id) OR NOT exists(e.is_global) RETURN e.entity_key AS value",
+    );
+    (memories, entities)
+}
+
+#[tokio::test]
+async fn scope_repair_stops_between_pages_on_lease_loss() {
+    for loss in LOSSES {
+        let (mut stage, step) = repair_stage(Some((Moment::GraphRepairPage, loss))).await;
+        let succeeded = repair_scope(&stage, &step).await;
+        stage.assert_changed("the first repair page reached the graph");
+        assert_eq!(
+            unrepaired(&mut stage),
+            (
+                set([
+                    "6e1f0000-0000-4000-8000-000000000499",
+                    "6e1f0000-0000-4000-8000-000000000500"
+                ]),
+                set(["kept", "loose", "unflagged"])
+            ),
+            "{loss:?}: the next page and both entity writes must stay untouched"
+        );
+        assert!(!succeeded, "{loss:?}: the failed slot must stay closed");
+        if !matches!(loss, Change::Regain) {
+            stage.script.apply(Change::Regain).await;
+        }
+        assert!(repair_scope(&stage, &step).await, "{loss:?}: fresh retry");
+        assert_eq!(unrepaired(&mut stage), (BTreeSet::new(), BTreeSet::new()));
+    }
+}
+
+#[tokio::test]
+async fn scope_repair_checks_authority_at_each_entity_boundary() {
+    for (moment, pending) in [
+        (
+            Moment::GraphRepairLastPage,
+            set(["kept", "loose", "unflagged"]),
+        ),
+        (Moment::GraphRepairUnscoped, set(["unflagged"])),
+        (Moment::GraphRepairUnflagged, BTreeSet::new()),
+    ] {
+        let (mut stage, step) = repair_stage(Some((moment, Change::Regain))).await;
+        let succeeded = repair_scope(&stage, &step).await;
+        stage.assert_changed("the relay changed the epoch at the requested boundary");
+        assert_eq!(
+            unrepaired(&mut stage),
+            (BTreeSet::new(), pending),
+            "{moment:?}"
+        );
+        assert!(!succeeded, "{moment:?}: no stale success");
+        assert!(repair_scope(&stage, &step).await, "{moment:?}: fresh retry");
+        assert_eq!(unrepaired(&mut stage), (BTreeSet::new(), BTreeSet::new()));
+    }
+}
+
+#[tokio::test]
+async fn scope_repair_with_authority_repairs_every_page() {
+    let (mut stage, step) = repair_stage(None).await;
+    assert!(repair_scope(&stage, &step).await);
+    assert_eq!(unrepaired(&mut stage), (BTreeSet::new(), BTreeSet::new()));
 }
 
 #[tokio::test]
