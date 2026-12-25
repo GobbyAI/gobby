@@ -179,7 +179,9 @@ fn agy_post_invocation_binds_clean_stop_facts() -> Result<()> {
     assert_eq!(outcome.response.get("decision"), Some(&json!("continue")));
     assert_eq!(
         outcome.response.get("reason"),
-        Some(&json!("Fixture cargo test failed"))
+        Some(&json!(
+            "Rule enforced by Gobby: [fixture-stop-validation-block]\nFixture cargo test failed"
+        ))
     );
     Ok(())
 }
