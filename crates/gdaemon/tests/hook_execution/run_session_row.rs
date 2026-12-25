@@ -1144,21 +1144,64 @@ fn a_launch_id_without_a_token_fills_in_nothing() -> Result<()> {
     Ok(())
 }
 
+/// A hub whose run has no recorded child.
+fn childless(cli: &str) -> Result<Hub> {
+    let hub = hub(cli)?;
+    sql(
+        &hub,
+        &format!(
+            "UPDATE agent_runs SET child_session_id = NULL WHERE id = '{RUN}';
+             UPDATE sessions SET agent_run_id = NULL WHERE id = '{OWN}'"
+        ),
+    )?;
+    Ok(hub)
+}
+
 /// Control, passes on RED: the first hook of a run with no recorded child creates its row.
 #[test]
 fn a_first_hook_of_a_run_with_no_child_creates_a_row() -> Result<()> {
     for named in HOOKS {
-        let hub = hub(named.2)?;
-        sql(
-            &hub,
-            &format!(
-                "UPDATE agent_runs SET child_session_id = NULL WHERE id = '{RUN}';
-                 UPDATE sessions SET agent_run_id = NULL WHERE id = '{OWN}'"
-            ),
-        )?;
+        let hub = childless(named.2)?;
         accepted(&hub, &from_run(named, hook(&hub, named, NEW)))?;
         assert_eq!(stored(&hub, NEW)?, 1, "{}", named.1);
     }
+    Ok(())
+}
+
+/// A spawn may record the child only after the CLI has started. Until then the session of the
+/// run's token is the child if it names the run, so the first hook binds that row.
+#[test]
+fn a_first_hook_before_the_child_is_recorded_binds_the_runs_session() -> Result<()> {
+    for named in choosers() {
+        let hub = spawned(named.2)?;
+        sql(
+            &hub,
+            &format!("UPDATE agent_runs SET child_session_id = NULL WHERE id = '{RUN}'"),
+        )?;
+        let first = first_hook(&hub, named);
+        let conversation = first_conversation(named.2);
+        for _ in 0..2 {
+            accepted(&hub, &first)?;
+            let case = format!("{} {}", named.2, named.1);
+            assert_eq!(own(&hub)?.0, conversation, "{case}");
+            assert_eq!(stored(&hub, conversation)?, 1, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// A run with no recorded child may create a row, and may not use another session's.
+#[test]
+fn a_run_with_no_child_uses_no_row_of_another_session() -> Result<()> {
+    let mut wrong = Vec::new();
+    for named in HOOKS {
+        let hub = childless(named.2)?;
+        let seat = (SEAT, SEAT_CONVERSATION);
+        stores(&hub, named.2, seat, PROJECT, "interrupted")?;
+        let delivery = from_run(named, hook(&hub, named, SEAT_CONVERSATION));
+        wrong.extend(unrefused(&hub, named, "childless", &delivery)?);
+    }
+    assert_eq!(wrong, Vec::<String>::new());
     Ok(())
 }
 
