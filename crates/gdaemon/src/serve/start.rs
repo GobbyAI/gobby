@@ -308,6 +308,7 @@ where
             Arc::clone(&auth),
             form,
         );
+        super::code_index_edit::install(&mut extensions);
         if let Some(admission) = &admission {
             extensions.insert(admission.clone());
         }
