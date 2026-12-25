@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use serde_json::Value;
-use tokio_postgres::{Client, Error};
 
 pub const TOOL_CLEANUP_INTERVAL: Duration = Duration::from_secs(86_400);
 pub const TOOL_ARCHIVE_INTERVAL: Duration = Duration::from_secs(86_400);
@@ -26,24 +26,31 @@ pub const METRIC_SNAPSHOT_CLEANUP_BATCH: i64 = 1_000;
 pub enum IterationError {
     InvalidToolRetention,
     CutoffOutOfRange,
-    Database(Error),
+    /// Holds `TransactionError::Stale` when the daemon lease was lost; nothing was written.
+    Database(TransactionError),
 }
 
-impl From<Error> for IterationError {
-    fn from(error: Error) -> Self {
+impl From<TransactionError> for IterationError {
+    fn from(error: TransactionError) -> Self {
         Self::Database(error)
+    }
+}
+
+impl From<tokio_postgres::Error> for IterationError {
+    fn from(error: tokio_postgres::Error) -> Self {
+        Self::Database(error.into())
     }
 }
 
 /// Saving and trimming run separately so each effect has its own result.
 #[derive(Debug)]
 pub struct SnapshotOutcome {
-    pub save: Result<(), Error>,
+    pub save: Result<(), TransactionError>,
     pub trim: Result<u64, IterationError>,
 }
 
 pub async fn cleanup_tool_metrics(
-    client: &Client,
+    pool: &Pool,
     now: DateTime<Utc>,
     retention_days: i32,
 ) -> Result<u64, IterationError> {
@@ -51,9 +58,10 @@ pub async fn cleanup_tool_metrics(
         return Err(IterationError::InvalidToolRetention);
     }
     let cutoff = retention_cutoff(now, chrono::TimeDelta::days(i64::from(retention_days)))?;
-    let row = client
-        .query_one(
-            "WITH archived AS (
+    pool.fenced_transaction(None, async |tx| {
+        let row = tx
+            .query_one(
+                "WITH archived AS (
                 DELETE FROM tool_metrics WHERE last_called_at < $1
                 RETURNING project_id, server_name, tool_name, last_called_at,
                           call_count, success_count, failure_count, total_latency_ms
@@ -76,27 +84,32 @@ pub async fn cleanup_tool_metrics(
                     call_count = tool_metrics_daily.call_count + excluded.call_count,
                     success_count = tool_metrics_daily.success_count + excluded.success_count,
                     failure_count = tool_metrics_daily.failure_count + excluded.failure_count,
-                    total_latency_ms = tool_metrics_daily.total_latency_ms + excluded.total_latency_ms,
-                    avg_latency_ms = (tool_metrics_daily.total_latency_ms + excluded.total_latency_ms)
+                    total_latency_ms = tool_metrics_daily.total_latency_ms
+                                     + excluded.total_latency_ms,
+                    avg_latency_ms = (tool_metrics_daily.total_latency_ms
+                                      + excluded.total_latency_ms)
                                    / (tool_metrics_daily.call_count + excluded.call_count)
                 RETURNING 1
              )
              SELECT COUNT(*) FROM archived",
-            &[&cutoff],
-        )
-        .await?;
-    Ok(row.try_get::<_, i64>(0)? as u64)
+                &[&cutoff],
+            )
+            .await?;
+        Ok(row.try_get::<_, i64>(0)? as u64)
+    })
+    .await
 }
 
 pub async fn archive_tool_events(
-    client: &Client,
+    pool: &Pool,
     now: DateTime<Utc>,
     retention_days: i32,
 ) -> Result<u64, IterationError> {
     let cutoff = retention_cutoff(now, chrono::TimeDelta::days(i64::from(retention_days)))?;
-    let row = client
-        .query_one(
-            "WITH archived AS (
+    pool.fenced_transaction(None, async |tx| {
+        let row = tx
+            .query_one(
+                "WITH archived AS (
                 DELETE FROM metrics_events WHERE created_at < $1
                 RETURNING event_type, project_id, server_name, name, success, latency_ms, result
              ), rollup AS (
@@ -121,31 +134,37 @@ pub async fn archive_tool_events(
                     call_count = metrics_events_archive.call_count + excluded.call_count,
                     success_count = metrics_events_archive.success_count + excluded.success_count,
                     failure_count = metrics_events_archive.failure_count + excluded.failure_count,
-                    total_latency_ms = metrics_events_archive.total_latency_ms + excluded.total_latency_ms,
+                    total_latency_ms = metrics_events_archive.total_latency_ms
+                                     + excluded.total_latency_ms,
                     block_count = metrics_events_archive.block_count + excluded.block_count,
                     allow_count = metrics_events_archive.allow_count + excluded.allow_count
                 RETURNING 1
              )
              SELECT COUNT(*) FROM archived",
-            &[&cutoff],
-        )
-        .await?;
-    Ok(row.try_get::<_, i64>(0)? as u64)
+                &[&cutoff],
+            )
+            .await?;
+        Ok(row.try_get::<_, i64>(0)? as u64)
+    })
+    .await
 }
 
 pub async fn cleanup_spans(
-    client: &Client,
+    pool: &Pool,
     now: DateTime<Utc>,
     retention_days: i32,
 ) -> Result<u64, IterationError> {
     let cutoff = retention_cutoff(now, chrono::TimeDelta::days(i64::from(retention_days)))?;
-    Ok(client
-        .execute("DELETE FROM spans WHERE created_at < $1", &[&cutoff])
-        .await?)
+    pool.fenced_transaction(None, async |tx| {
+        Ok(tx
+            .execute("DELETE FROM spans WHERE created_at < $1", &[&cutoff])
+            .await?)
+    })
+    .await
 }
 
 pub async fn cleanup_observations(
-    client: &mut Client,
+    pool: &Pool,
     now: DateTime<Utc>,
     retention_days: i32,
 ) -> Result<u64, IterationError> {
@@ -153,10 +172,10 @@ pub async fn cleanup_observations(
     let retention =
         chrono::TimeDelta::days(i64::from(retention_days.max(1))) + chrono::TimeDelta::hours(1);
     let cutoff = retention_cutoff(now, retention)?;
-    let transaction = client.transaction().await?;
-    let affected = transaction
-        .query(
-            "WITH expired AS (
+    pool.fenced_transaction(None, async |transaction| {
+        let affected = transaction
+            .query(
+                "WITH expired AS (
                 DELETE FROM unmodeled_observation_events WHERE last_seen_at < $1
                 RETURNING source, kind, name, server_name, tool_type
              )
@@ -164,27 +183,30 @@ pub async fn cleanup_observations(
              FROM expired
              GROUP BY source, kind, name, server_name, tool_type
              ORDER BY source, kind, name, server_name, tool_type",
-            &[&cutoff],
-        )
-        .await?;
-    let mut deleted_count = 0;
-    for key in affected {
-        let source: &str = key.try_get(0)?;
-        let kind: &str = key.try_get(1)?;
-        let name: &str = key.try_get(2)?;
-        let server_name: &str = key.try_get(3)?;
-        let tool_type: &str = key.try_get(4)?;
-        deleted_count += key.try_get::<_, i64>(5)? as u64;
-        transaction
-            .execute(
-                "WITH remaining AS (
+                &[&cutoff],
+            )
+            .await?;
+        let mut deleted_count = 0;
+        for key in affected {
+            let source: &str = key.try_get(0)?;
+            let kind: &str = key.try_get(1)?;
+            let name: &str = key.try_get(2)?;
+            let server_name: &str = key.try_get(3)?;
+            let tool_type: &str = key.try_get(4)?;
+            deleted_count += key.try_get::<_, i64>(5)? as u64;
+            transaction
+                .execute(
+                    "WITH remaining AS (
                     SELECT COUNT(*) AS count, MIN(first_seen_at) AS first_seen_at,
                            MAX(last_seen_at) AS last_seen_at,
-                           (ARRAY_AGG(session_id ORDER BY last_seen_at DESC, first_seen_at DESC))[1]
+                           (ARRAY_AGG(session_id
+                               ORDER BY last_seen_at DESC, first_seen_at DESC))[1]
                                AS example_session_id,
-                           (ARRAY_AGG(sample_keys ORDER BY last_seen_at DESC, first_seen_at DESC))[1]
+                           (ARRAY_AGG(sample_keys
+                               ORDER BY last_seen_at DESC, first_seen_at DESC))[1]
                                AS sample_keys,
-                           (ARRAY_AGG(sample_hash ORDER BY last_seen_at DESC, first_seen_at DESC))[1]
+                           (ARRAY_AGG(sample_hash
+                               ORDER BY last_seen_at DESC, first_seen_at DESC))[1]
                                AS sample_hash
                     FROM unmodeled_observation_events
                     WHERE source = $1 AND kind = $2 AND name = $3
@@ -205,29 +227,58 @@ pub async fn cleanup_observations(
                  DELETE FROM unmodeled_observations
                  WHERE source = $1 AND kind = $2 AND name = $3
                    AND server_name = $4 AND tool_type = $5 AND (SELECT count FROM remaining) = 0",
-                &[&source, &kind, &name, &server_name, &tool_type],
-            )
-            .await?;
-    }
-    transaction.commit().await?;
-    Ok(deleted_count)
+                    &[&source, &kind, &name, &server_name, &tool_type],
+                )
+                .await?;
+        }
+        Ok(deleted_count)
+    })
+    .await
 }
 
+/// Both effects run under one capture of the lease: the caller's, or else the one current at
+/// the start. A trim never runs under an owner that took over after the save.
 pub async fn snapshot_metrics(
-    client: &Client,
+    pool: &Pool,
     now: DateTime<Utc>,
     retention_hours: i32,
     payload: &Value,
 ) -> SnapshotOutcome {
-    let save = client
-        .execute(
+    FenceCapture::current_for(pool)
+        .unwrap_or_else(|| pool.capture_fence())
+        .scope(async {
+            SnapshotOutcome {
+                save: save_snapshot(pool, now, payload).await,
+                trim: trim_snapshots(pool, now, retention_hours).await,
+            }
+        })
+        .await
+}
+
+async fn save_snapshot(
+    pool: &Pool,
+    now: DateTime<Utc>,
+    payload: &Value,
+) -> Result<(), TransactionError> {
+    pool.fenced_transaction(None, async |tx| {
+        tx.execute(
             "INSERT INTO metric_snapshots (timestamp, metrics_json) VALUES ($1, $2)",
             &[&now, &payload],
         )
-        .await
-        .map(|_| ());
-    let trim = match retention_cutoff(now, chrono::TimeDelta::hours(i64::from(retention_hours))) {
-        Ok(cutoff) => client
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+async fn trim_snapshots(
+    pool: &Pool,
+    now: DateTime<Utc>,
+    retention_hours: i32,
+) -> Result<u64, IterationError> {
+    let cutoff = retention_cutoff(now, chrono::TimeDelta::hours(i64::from(retention_hours)))?;
+    pool.fenced_transaction(None, async |tx| {
+        Ok(tx
             .execute(
                 "DELETE FROM metric_snapshots WHERE id IN (
                     SELECT id FROM metric_snapshots WHERE timestamp < $1
@@ -235,11 +286,9 @@ pub async fn snapshot_metrics(
                  )",
                 &[&cutoff, &METRIC_SNAPSHOT_CLEANUP_BATCH],
             )
-            .await
-            .map_err(IterationError::from),
-        Err(error) => Err(error),
-    };
-    SnapshotOutcome { save, trim }
+            .await?)
+    })
+    .await
 }
 
 fn retention_cutoff(

@@ -5,6 +5,7 @@ mod sample;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
@@ -41,21 +42,28 @@ pub struct ObservationRow {
 
 #[derive(Debug)]
 pub enum ObservationError {
-    Database(tokio_postgres::Error),
+    /// Holds `TransactionError::Stale` when the daemon lease was lost; nothing was written.
+    Database(TransactionError),
     /// A batch named a session id that is not a UUID; nothing was written.
     InvalidSessionId,
 }
 
+impl From<TransactionError> for ObservationError {
+    fn from(error: TransactionError) -> Self {
+        Self::Database(error)
+    }
+}
+
 impl From<tokio_postgres::Error> for ObservationError {
     fn from(error: tokio_postgres::Error) -> Self {
-        Self::Database(error)
+        Self::Database(error.into())
     }
 }
 
 /// Record one occurrence; true only when the aggregate count incremented.
 /// An observation without a stable `source_ref` is not stored.
 pub async fn record(
-    client: &mut Client,
+    pool: &Pool,
     now: DateTime<Utc>,
     observation: &ObservationInput,
 ) -> Result<bool, ObservationError> {
@@ -65,10 +73,10 @@ pub async fn record(
     let keys = Value::from(observation.sample.keys().to_vec());
     let hash = observation.sample.hash();
     let session_id = observation.session_id.as_deref();
-    let transaction = client.transaction().await?;
-    let inserted = transaction
-        .query_opt(
-            "INSERT INTO unmodeled_observation_events (
+    pool.fenced_transaction(None, async |transaction| {
+        let inserted = transaction
+            .query_opt(
+                "INSERT INTO unmodeled_observation_events (
                 id, session_id, source, kind, name, server_name, tool_type, source_ref,
                 source_line, sample_keys, sample_hash, first_seen_at, last_seen_at
              )
@@ -77,25 +85,25 @@ pub async fn record(
              ON CONFLICT (session_id, source, kind, name, server_name, tool_type, source_ref,
                           sample_hash) DO NOTHING
              RETURNING id",
-            &[
-                &session_id,
-                &observation.source,
-                &observation.kind,
-                &observation.name,
-                &observation.server_name,
-                &observation.tool_type,
-                &observation.source_ref,
-                &observation.source_line,
-                &keys,
-                &hash,
-                &now,
-            ],
-        )
-        .await?;
-    if inserted.is_some() {
-        transaction
-            .execute(
-                "INSERT INTO unmodeled_observations (
+                &[
+                    &session_id,
+                    &observation.source,
+                    &observation.kind,
+                    &observation.name,
+                    &observation.server_name,
+                    &observation.tool_type,
+                    &observation.source_ref,
+                    &observation.source_line,
+                    &keys,
+                    &hash,
+                    &now,
+                ],
+            )
+            .await?;
+        if inserted.is_some() {
+            transaction
+                .execute(
+                    "INSERT INTO unmodeled_observations (
                     source, kind, name, server_name, tool_type, count, first_seen_at,
                     last_seen_at, example_session_id, sample_keys, sample_hash
                  )
@@ -106,70 +114,70 @@ pub async fn record(
                     example_session_id = EXCLUDED.example_session_id,
                     sample_keys = EXCLUDED.sample_keys,
                     sample_hash = EXCLUDED.sample_hash",
+                    &[
+                        &observation.source,
+                        &observation.kind,
+                        &observation.name,
+                        &observation.server_name,
+                        &observation.tool_type,
+                        &now,
+                        &session_id,
+                        &keys,
+                        &hash,
+                    ],
+                )
+                .await?;
+            return Ok(true);
+        }
+        // Separate predicates keep the NULL session on the dedup index.
+        let event_refresh = if session_id.is_some() {
+            "UPDATE unmodeled_observation_events SET last_seen_at = $1::timestamptz
+         WHERE session_id = $8::text::uuid
+           AND last_seen_at < $1::timestamptz - INTERVAL '3600 seconds'
+           AND source = $2 AND kind = $3 AND name = $4 AND server_name = $5
+           AND tool_type = $6 AND source_ref = $7 AND sample_hash = $9"
+        } else {
+            "UPDATE unmodeled_observation_events SET last_seen_at = $1::timestamptz
+         WHERE session_id IS NULL AND $8::text IS NULL
+           AND last_seen_at < $1::timestamptz - INTERVAL '3600 seconds'
+           AND source = $2 AND kind = $3 AND name = $4 AND server_name = $5
+           AND tool_type = $6 AND source_ref = $7 AND sample_hash = $9"
+        };
+        transaction
+            .execute(
+                event_refresh,
                 &[
+                    &now,
                     &observation.source,
                     &observation.kind,
                     &observation.name,
                     &observation.server_name,
                     &observation.tool_type,
-                    &now,
+                    &observation.source_ref,
                     &session_id,
-                    &keys,
                     &hash,
                 ],
             )
             .await?;
-        transaction.commit().await?;
-        return Ok(true);
-    }
-    // Separate predicates keep the NULL session on the dedup index.
-    let event_refresh = if session_id.is_some() {
-        "UPDATE unmodeled_observation_events SET last_seen_at = $1::timestamptz
-         WHERE session_id = $8::text::uuid
-           AND last_seen_at < $1::timestamptz - INTERVAL '3600 seconds'
-           AND source = $2 AND kind = $3 AND name = $4 AND server_name = $5
-           AND tool_type = $6 AND source_ref = $7 AND sample_hash = $9"
-    } else {
-        "UPDATE unmodeled_observation_events SET last_seen_at = $1::timestamptz
-         WHERE session_id IS NULL AND $8::text IS NULL
-           AND last_seen_at < $1::timestamptz - INTERVAL '3600 seconds'
-           AND source = $2 AND kind = $3 AND name = $4 AND server_name = $5
-           AND tool_type = $6 AND source_ref = $7 AND sample_hash = $9"
-    };
-    transaction
-        .execute(
-            event_refresh,
-            &[
-                &now,
-                &observation.source,
-                &observation.kind,
-                &observation.name,
-                &observation.server_name,
-                &observation.tool_type,
-                &observation.source_ref,
-                &session_id,
-                &hash,
-            ],
-        )
-        .await?;
-    transaction
-        .execute(
-            "UPDATE unmodeled_observations SET last_seen_at = $1::timestamptz
+        transaction
+            .execute(
+                "UPDATE unmodeled_observations SET last_seen_at = $1::timestamptz
              WHERE last_seen_at < $1::timestamptz - INTERVAL '3600 seconds'
                AND source = $2 AND kind = $3 AND name = $4 AND server_name = $5
                AND tool_type = $6",
-            &[
-                &now,
-                &observation.source,
-                &observation.kind,
-                &observation.name,
-                &observation.server_name,
-                &observation.tool_type,
-            ],
-        )
-        .await?;
-    transaction.commit().await?;
-    Ok(false)
+                &[
+                    &now,
+                    &observation.source,
+                    &observation.kind,
+                    &observation.name,
+                    &observation.server_name,
+                    &observation.tool_type,
+                ],
+            )
+            .await?;
+        Ok(false)
+    })
+    .await
 }
 
 /// The distinct-occurrence identity, in Python's sort order.
@@ -229,7 +237,7 @@ impl Event<'_> {
 /// the same distinct-occurrence and last-seen semantics as [`record`].
 /// Returns the number of newly stored occurrences.
 pub async fn record_many(
-    client: &mut Client,
+    pool: &Pool,
     now: DateTime<Utc>,
     observations: &[ObservationInput],
 ) -> Result<u64, ObservationError> {
@@ -270,10 +278,10 @@ pub async fn record_many(
     ordered.sort_by(|left, right| left.0.cmp(&right.0));
     let payload = Value::Array(ordered.iter().map(|(_, event)| event.payload()).collect());
 
-    let transaction = client.transaction().await?;
-    let inserted = transaction
-        .query(
-            "INSERT INTO unmodeled_observation_events (
+    pool.fenced_transaction(None, async |transaction| {
+        let inserted = transaction
+            .query(
+                "INSERT INTO unmodeled_observation_events (
                 id, session_id, source, kind, name, server_name, tool_type, source_ref,
                 source_line, sample_keys, sample_hash, first_seen_at, last_seen_at
              )
@@ -289,12 +297,12 @@ pub async fn record_many(
                           sample_hash) DO NOTHING
              RETURNING source, kind, name, server_name, tool_type, session_id::text,
                        source_ref, sample_hash",
-            &[&payload, &now],
-        )
-        .await?;
-    transaction
-        .execute(
-            "WITH incoming AS (
+                &[&payload, &now],
+            )
+            .await?;
+        transaction
+            .execute(
+                "WITH incoming AS (
                 SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
                     session_id uuid, source text, kind text, name text, server_name text,
                     tool_type text, source_ref text, sample_hash text
@@ -315,58 +323,58 @@ pub async fn record_many(
                AND event.source = x.source AND event.kind = x.kind AND event.name = x.name
                AND event.server_name = x.server_name AND event.tool_type = x.tool_type
                AND event.source_ref = x.source_ref AND event.sample_hash = x.sample_hash",
-            &[&payload, &now],
-        )
-        .await?;
+                &[&payload, &now],
+            )
+            .await?;
 
-    let mut counts: HashMap<AggregateKey, i64> = HashMap::new();
-    let mut novel: HashSet<Identity> = HashSet::new();
-    for row in &inserted {
-        let key: AggregateKey = [
-            row.try_get(0)?,
-            row.try_get(1)?,
-            row.try_get(2)?,
-            row.try_get(3)?,
-            row.try_get(4)?,
-        ];
-        let session_id: Option<String> = row.try_get(5)?;
-        *counts.entry(key.clone()).or_default() += 1;
-        let [source, kind, name, server_name, tool_type] = key;
-        novel.insert([
-            source,
-            kind,
-            name,
-            server_name,
-            tool_type,
-            session_id.unwrap_or_default(),
-            row.try_get(6)?,
-            row.try_get(7)?,
-        ]);
-    }
-    // The last novel occurrence names each aggregate's example; with none,
-    // the first occurrence only refreshes last-seen.
-    let mut aggregates: HashMap<AggregateKey, &Event<'_>> = HashMap::new();
-    for (identity, event) in &events {
-        let key = event.aggregate_key();
-        if novel.contains(identity) || !aggregates.contains_key(&key) {
-            aggregates.insert(key, event);
+        let mut counts: HashMap<AggregateKey, i64> = HashMap::new();
+        let mut novel: HashSet<Identity> = HashSet::new();
+        for row in &inserted {
+            let key: AggregateKey = [
+                row.try_get(0)?,
+                row.try_get(1)?,
+                row.try_get(2)?,
+                row.try_get(3)?,
+                row.try_get(4)?,
+            ];
+            let session_id: Option<String> = row.try_get(5)?;
+            *counts.entry(key.clone()).or_default() += 1;
+            let [source, kind, name, server_name, tool_type] = key;
+            novel.insert([
+                source,
+                kind,
+                name,
+                server_name,
+                tool_type,
+                session_id.unwrap_or_default(),
+                row.try_get(6)?,
+                row.try_get(7)?,
+            ]);
         }
-    }
-    let mut aggregates: Vec<(AggregateKey, &Event<'_>)> = aggregates.into_iter().collect();
-    aggregates.sort_by(|left, right| left.0.cmp(&right.0));
-    let aggregate_payload = Value::Array(
-        aggregates
-            .iter()
-            .map(|(key, event)| {
-                let mut row = event.payload();
-                row["count"] = Value::from(counts.get(key).copied().unwrap_or(0));
-                row
-            })
-            .collect(),
-    );
-    transaction
-        .execute(
-            "WITH incoming AS (
+        // The last novel occurrence names each aggregate's example; with none,
+        // the first occurrence only refreshes last-seen.
+        let mut aggregates: HashMap<AggregateKey, &Event<'_>> = HashMap::new();
+        for (identity, event) in &events {
+            let key = event.aggregate_key();
+            if novel.contains(identity) || !aggregates.contains_key(&key) {
+                aggregates.insert(key, event);
+            }
+        }
+        let mut aggregates: Vec<(AggregateKey, &Event<'_>)> = aggregates.into_iter().collect();
+        aggregates.sort_by(|left, right| left.0.cmp(&right.0));
+        let aggregate_payload = Value::Array(
+            aggregates
+                .iter()
+                .map(|(key, event)| {
+                    let mut row = event.payload();
+                    row["count"] = Value::from(counts.get(key).copied().unwrap_or(0));
+                    row
+                })
+                .collect(),
+        );
+        transaction
+            .execute(
+                "WITH incoming AS (
                 SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
                     source text, kind text, name text, server_name text, tool_type text,
                     count bigint, session_id uuid, sample_keys jsonb, sample_hash text
@@ -397,11 +405,12 @@ pub async fn record_many(
                     THEN EXCLUDED.sample_keys ELSE unmodeled_observations.sample_keys END,
                 sample_hash = CASE WHEN EXCLUDED.count > 0
                     THEN EXCLUDED.sample_hash ELSE unmodeled_observations.sample_hash END",
-            &[&aggregate_payload, &now],
-        )
-        .await?;
-    transaction.commit().await?;
-    Ok(inserted.len() as u64)
+                &[&aggregate_payload, &now],
+            )
+            .await?;
+        Ok(inserted.len() as u64)
+    })
+    .await
 }
 
 /// Aggregate rows sorted as a discovery worklist. An empty filter matches
