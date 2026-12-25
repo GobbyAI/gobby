@@ -28,7 +28,13 @@ async fn unstarted() -> Result<Fixture> {
 }
 
 async fn fresh() -> Result<Fixture> {
-    let fixture = Fixture::open(divergent_checkout).await?;
+    fresh_from(divergent_checkout).await
+}
+
+pub(super) async fn fresh_from(
+    checkout: impl FnOnce() -> Result<TempDir> + Send + 'static,
+) -> Result<Fixture> {
+    let fixture = Fixture::open(checkout).await?;
     fixture
         .pool
         .get()
@@ -41,7 +47,7 @@ async fn fresh() -> Result<Fixture> {
     Ok(fixture)
 }
 
-async fn start_main(fixture: &Fixture) -> Value {
+pub(super) async fn start_main(fixture: &Fixture) -> Value {
     super::super::operation::start(
         &fixture.pool,
         &fixture
@@ -69,7 +75,7 @@ async fn resolution_snapshot(fixture: &Fixture, id: &str) -> Result<Value> {
     Ok(row.get(0))
 }
 
-fn oid(root: &Path, reference: &str) -> Result<String> {
+pub(super) fn oid(root: &Path, reference: &str) -> Result<String> {
     let args = [OsString::from("rev-parse"), OsString::from(reference)];
     let output = run_git(root, &args, None, TIMEOUT)?;
     ensure!(output.status == GitExit::Code(0), "fixture ref {reference}");

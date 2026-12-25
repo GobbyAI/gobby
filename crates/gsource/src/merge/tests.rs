@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 use super::*;
 
+#[path = "tests/guard.rs"]
+mod guard;
 #[path = "tests/operations.rs"]
 mod operations;
 
@@ -79,7 +81,7 @@ impl Fixture {
         Self::open(conflict_checkout).await
     }
 
-    async fn open(checkout: fn() -> Result<TempDir>) -> Result<Self> {
+    async fn open(checkout: impl FnOnce() -> Result<TempDir> + Send + 'static) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
             let repo = checkout()?;
             let root = repo.path().canonicalize()?;

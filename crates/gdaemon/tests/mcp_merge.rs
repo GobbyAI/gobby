@@ -1318,6 +1318,108 @@ fn local_revoke_during_git_leaves_the_merge_unsettled() -> Result<()> {
     assert_merge_left_unsettled(Loss::LocalRevoke)
 }
 
+/// Starts a conflicting merge whose Git command fails after it wrote `MERGE_HEAD`, and commits
+/// `loss` before that failure.
+///
+/// Git writes `MERGE_MODE` last. A full pipe in its place holds that write, and closing the only
+/// reader fails it. A Git that has not opened the pipe yet fails on the pipe's mode instead.
+fn start_with_failing_git(gateway: &Gateway, loss: Option<Loss>) -> Result<Value> {
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let git_dir = gateway.root.join(".git");
+    let pipe = git_dir.join("MERGE_MODE");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status()?;
+    anyhow::ensure!(made.success(), "mkfifo: {made}");
+    let mut held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&pipe)?;
+    for chunk in [&[b'x'; 4096][..], b"x"] {
+        loop {
+            match held.write(chunk) {
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let args = start_args()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut db = connect_readwrite_without_grant(gateway._database.url())?;
+    std::thread::scope(|threads| {
+        let caller = threads.spawn(|| runtime.block_on(gateway.call("merge_start", &args)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !git_dir.join("MERGE_HEAD").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lost = loss.map_or(Ok(()), |loss| loss.commit_in(gateway, db.transaction()?));
+        let closed = fs::set_permissions(&pipe, fs::Permissions::from_mode(0));
+        drop(held);
+        let reply = caller.join().expect("merge caller");
+        lost?;
+        closed?;
+        Ok(reply)
+    })
+}
+
+fn assert_failed_start(gateway: &Gateway, target: &str, reply: &Value, code: &str) -> Result<()> {
+    assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(reply["error_code"], code, "{reply}");
+    assert_eq!(git(&gateway.root, &["rev-parse", "MERGE_HEAD"])?, target);
+    assert_eq!(
+        intent(gateway)?,
+        json!({"status":"pending","phase":"starting","conflicts":0})
+    );
+    Ok(())
+}
+
+fn assert_failed_git_answers(loss: Option<Loss>, code: &str) -> Result<()> {
+    let gateway = Gateway::open()?;
+    let target = incoming(&gateway, true)?;
+    let reply = start_with_failing_git(&gateway, loss)?;
+    assert_failed_start(&gateway, &target, &reply, code)
+}
+
+#[test]
+fn session_end_during_a_failing_git_command_is_unsettled() -> Result<()> {
+    assert_failed_git_answers(Some(Loss::SessionEnd), "merge_unsettled")
+}
+
+#[test]
+fn local_revoke_during_a_failing_git_command_is_unsettled() -> Result<()> {
+    assert_failed_git_answers(Some(Loss::LocalRevoke), "merge_unsettled")
+}
+
+#[test]
+fn a_failing_git_command_under_current_authority_keeps_its_answer() -> Result<()> {
+    assert_failed_git_answers(None, "git_execution_unavailable")
+}
+
+/// The merge itself succeeds here. The inspection after it finds no index.
+fn assert_failed_inspection_answers(loss: Option<Loss>, code: &str) -> Result<()> {
+    let gateway = Gateway::open()?;
+    let target = incoming(&gateway, true)?;
+    let index = gateway.root.join(".git/index");
+    let reply = start_with_git_effect(&gateway, |db| {
+        fs::rename(&index, index.with_extension("moved"))?;
+        loss.map_or(Ok(()), |loss| loss.commit_in(&gateway, db.transaction()?))
+    })?;
+    assert_failed_start(&gateway, &target, &reply, code)
+}
+
+#[test]
+fn session_end_before_a_failing_inspection_is_unsettled() -> Result<()> {
+    assert_failed_inspection_answers(Some(Loss::SessionEnd), "merge_unsettled")
+}
+
+#[test]
+fn a_failing_inspection_under_current_authority_keeps_its_answer() -> Result<()> {
+    assert_failed_inspection_answers(None, "git_execution_unavailable")
+}
+
 #[test]
 fn only_a_worktree_release_waits_for_an_admitted_merge() -> Result<()> {
     let gateway = Gateway::open()?;
