@@ -30,11 +30,11 @@ use files::{ATTACHMENT_SHA256_KEY, AttachmentRoot, StoredInboundAttachment};
 
 pub type InboundCall<'a, T> = BoxFut<'a, Result<T, SinkError>>;
 
-pub(crate) use drain::OPERATOR_QUESTION_KEY;
 pub use drain::{
     AppliedQuestion, OperatorQuestionClaim, OperatorQuestionFeedback, OperatorSessions,
     OperatorTarget, QuestionRoute,
 };
+pub(crate) use drain::{OFFLINE_NOTICE_KEY, OPERATOR_QUESTION_KEY};
 pub use telegram::TelegramInboundHandlers;
 pub use voice::{TranscribeError, Transcriber};
 

@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use gobby_comms::inbound::OperatorQuestionFeedback;
 use gobby_comms::model::CommsMessage;
+use gobby_comms::polling::InboundSink;
+use gobby_comms::telegram_http::REQUEST_TIMEOUT;
 use serde_json::json;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::support::{CHANNEL, Fixture, QuestionEffect, session};
+use super::support::{CHANNEL, Fixture, QuestionEffect, session, telegram};
 use super::{operator_calls, operator_fixture, pending_operator_row};
 
 /// The conversation's holder is offline and can resume, and the messages `labels` wait for
@@ -299,6 +301,40 @@ async fn notice_is_sent_after_the_channel_lock_is_released() {
     }
     release.notify_one();
     sending.await.unwrap().unwrap();
+}
+
+/// The client's own retries can take minutes, and a poll waits for its drain.
+#[tokio::test(start_paused = true)]
+async fn notice_that_never_finishes_ends_at_its_time_limit() {
+    let f = offline_fixture(&["first"]);
+    f.state.lock().unwrap().feedback_gate =
+        Some((Arc::new(Notify::new()), Arc::new(Notify::new())));
+    let started = tokio::time::Instant::now();
+
+    drain(&f).await;
+
+    assert_eq!(started.elapsed(), REQUEST_TIMEOUT);
+    drain(&f).await;
+    assert_eq!(notices(&f), vec![to_operator()]);
+}
+
+/// A sender cannot suppress the notice by setting the mark.
+#[tokio::test]
+async fn incoming_message_that_carries_the_mark_is_stored_without_it_and_gets_its_notice() {
+    let f = offline_fixture(&[]);
+    let mut message = telegram("supplied-mark", "operator", "private");
+    message.platform_destination = "42".into();
+    message.metadata.insert("chat_id".into(), json!("42"));
+    message.metadata.insert("offline_notice".into(), json!(1));
+
+    let handled = f.sink.handle_inbound(CHANNEL, vec![message]).await.unwrap();
+
+    assert!(!handled[0].metadata.contains_key("offline_notice"));
+    assert_eq!(notices(&f), vec![to_operator()]);
+    let state = f.state.lock().unwrap();
+    assert_eq!(state.rows.len(), 1);
+    // The drain's own mark, not the supplied value.
+    assert_eq!(state.rows[0].metadata_json["offline_notice"], true);
 }
 
 /// The mark is internal, like the other keys the sink writes: no reader of a message sees it.

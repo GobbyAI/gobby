@@ -244,8 +244,12 @@ impl InboundComms for HubInboundStore {
         conversation_id: &'a str,
         message_id: Uuid,
     ) -> InboundCall<'a, bool> {
-        self.actions
-            .claim_offline_notice(channel_id, conversation_id, message_id)
+        Box::pin(async move {
+            Ok(
+                store::claim_offline_notice(&self.pool, channel_id, conversation_id, message_id)
+                    .await?,
+            )
+        })
     }
 
     fn recover_operator_messages(&self, channel_id: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {

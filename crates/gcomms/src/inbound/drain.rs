@@ -8,11 +8,14 @@ use crate::inbound_access::operator_sender;
 use crate::model::{ChannelConfig, CommsMessage, Direction};
 use crate::polling::SinkError;
 use crate::store::StoreError;
-use crate::telegram_actions::LIVE_SESSION_STATUSES;
+use crate::telegram_actions::{LIVE_SESSION_STATUSES, conversation_key};
 use crate::telegram_fallback::{FallbackComms, FallbackSession};
+use crate::telegram_http::REQUEST_TIMEOUT;
 use crate::telegram_questions::id_text;
 
 pub(crate) const OPERATOR_QUESTION_KEY: &str = "operator_question";
+/// Marks the waiting row whose offline period the operator was told about.
+pub(crate) const OFFLINE_NOTICE_KEY: &str = "offline_notice";
 
 /// Lists live sessions for one operator project in updated-at and ID descending order.
 pub trait OperatorSessions: FallbackComms {
@@ -29,7 +32,7 @@ pub enum OperatorTarget {
     Live(Uuid),
     /// The holder is offline and can resume, so the target and the messages are kept for it.
     Offline,
-    /// The conversation has no holder, and no eligible session is live.
+    /// No session is known to be coming back for the messages.
     Nobody,
 }
 
@@ -160,20 +163,46 @@ impl HubInboundSink {
         if !channel.enabled || operator_sender(channel).is_none() {
             return Ok(());
         }
-        let _gate = self.binding_lock(channel.id).await;
-        let target = match self.comms.operator_conversation(&channel.name).await? {
-            Some(conversation) => {
-                match self
-                    .comms
-                    .reconcile_operator_target(channel, &conversation.conversation_id)
-                    .await?
-                {
-                    OperatorTarget::Live(session) => Some(session),
-                    OperatorTarget::Offline | OperatorTarget::Nobody => None,
-                }
+        let gate = self.binding_lock(channel.id).await;
+        let notice = self.drain_held(channel).await?;
+        drop(gate);
+        if let Some(row) = notice
+            && let Some(chat) = row.metadata_json.get("chat_id").and_then(id_text)
+        {
+            let thread = row.metadata_json.get("message_thread_id").and_then(id_text);
+            let send = self.comms.operator_question_feedback(
+                channel,
+                &chat,
+                thread.as_deref(),
+                OperatorQuestionFeedback::AgentOffline,
+            );
+            // A poll waits for its drain, and the client's retries can take minutes.
+            if tokio::time::timeout(REQUEST_TIMEOUT, send).await.is_err() {
+                tracing::warn!(channel_id = %channel.id, "communications offline notice timed out");
             }
-            None => None,
-        };
+        }
+        Ok(())
+    }
+
+    /// Drains under the channel's binding lock. Returns the waiting row whose offline notice
+    /// this drain claimed: the caller sends it once the lock is released.
+    async fn drain_held(&self, channel: &ChannelConfig) -> Result<Option<CommsMessage>, SinkError> {
+        let mut target = None;
+        let mut offline_conversation = None;
+        if let Some(conversation) = self.comms.operator_conversation(&channel.name).await? {
+            match self
+                .comms
+                .reconcile_operator_target(channel, &conversation.conversation_id)
+                .await?
+            {
+                OperatorTarget::Live(session) => target = Some(session),
+                OperatorTarget::Offline => {
+                    offline_conversation = Some(conversation.conversation_id);
+                }
+                OperatorTarget::Nobody => {}
+            }
+        }
+        let mut oldest_waiting = None;
         for mut row in self.comms.recover_operator_messages(channel.id).await? {
             if let Some(marker) = row.metadata_json.get(OPERATOR_QUESTION_KEY) {
                 self.dispatch_stored_claim(channel, &row, marker).await?;
@@ -192,6 +221,12 @@ impl HubInboundSink {
                 };
             if !reply {
                 let Some(session) = target else {
+                    if oldest_waiting.is_none()
+                        && offline_conversation.is_some()
+                        && conversation_key(&row.metadata_json) == offline_conversation
+                    {
+                        oldest_waiting = Some(row);
+                    }
                     continue;
                 };
                 row.session_id = Some(session);
@@ -233,7 +268,24 @@ impl HubInboundSink {
                 self.dispatch_stored_claim(channel, &stored, marker).await?;
             }
         }
-        Ok(())
+        let (Some(row), Some(conversation)) = (oldest_waiting, offline_conversation) else {
+            return Ok(None);
+        };
+        if row.metadata_json.get(OFFLINE_NOTICE_KEY).is_some() {
+            return Ok(None);
+        }
+        match self
+            .comms
+            .claim_offline_notice(channel.id, &conversation, row.id)
+            .await
+        {
+            Ok(claimed) => Ok(claimed.then_some(row)),
+            // The messages are safe without the notice, and the next drain claims it again.
+            Err(_) => {
+                tracing::warn!(channel_id = %channel.id, "communications offline notice claim failed");
+                Ok(None)
+            }
+        }
     }
 
     async fn dispatch_stored_claim(

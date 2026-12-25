@@ -7,8 +7,8 @@ use crate::model::{ChannelConfig, CommsMessage};
 use crate::telegram_formatting::py_strip;
 
 use super::{
-    ALREADY_RESOLVED, ANSWER_REMAINING, ANSWERED, CHOOSE_OTHER, Delivery, Prompt, PromptState,
-    QuestionError, TELEGRAM, TelegramQuestionController, id_text, refresh, registry,
+    AGENT_OFFLINE, ALREADY_RESOLVED, ANSWER_REMAINING, ANSWERED, CHOOSE_OTHER, Delivery, Prompt,
+    PromptState, QuestionError, TELEGRAM, TelegramQuestionController, id_text, refresh, registry,
     same_live_channel, truthy,
 };
 
@@ -219,9 +219,10 @@ impl TelegramQuestionController {
 
 fn feedback_text(feedback: Feedback) -> Option<&'static str> {
     match feedback {
+        Feedback::AgentOffline => Some(AGENT_OFFLINE),
         Feedback::AlreadyResolved => Some(ALREADY_RESOLVED),
         Feedback::ChooseOther => Some(CHOOSE_OTHER),
-        Feedback::AgentOffline | Feedback::None => None,
+        Feedback::None => None,
     }
 }
 
