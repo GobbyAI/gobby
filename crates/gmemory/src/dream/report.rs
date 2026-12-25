@@ -33,6 +33,11 @@ async fn publish_to_root(
     root: &Path,
 ) -> Result<(), DreamStoreError> {
     let content = render(store, run).await?;
+    // File publication is outside PostgreSQL. Recheck authority before recording its result.
+    store
+        .pool
+        .fenced_transaction(None, async |_| Ok::<_, DreamStoreError>(()))
+        .await?;
     let root = root.to_owned();
     let dry_run = run.dry_run;
     let day = DateTime::<Local>::from(run.created_at)
@@ -55,12 +60,19 @@ async fn publish_to_root(
         ),
     };
     let encoded = value.to_string();
-    store.pool.get().await?.execute(
-        "UPDATE memory_dream_runs SET summary =
-             (COALESCE(summary, '{}'::jsonb) - $2::text) || jsonb_build_object($3::text, $4::text::jsonb),
-             updated_at = now() WHERE id = $1 AND status = $5",
-        &[&run.id, &remove, &key, &encoded, &run.status],
-    ).await?;
+    store
+        .pool
+        .fenced_transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE memory_dream_runs SET summary =
+                (COALESCE(summary, '{}'::jsonb) - $2::text)
+                || jsonb_build_object($3::text, $4::text::jsonb),
+                updated_at = now() WHERE id = $1 AND status = $5",
+                &[&run.id, &remove, &key, &encoded, &run.status],
+            )
+            .await
+        })
+        .await?;
     let summary = run.summary.get_or_insert_with(|| json!({}));
     if let Some(summary) = summary.as_object_mut() {
         summary.remove(remove);
@@ -295,4 +307,34 @@ fn write_decision(output: &mut String, decision: &Value) {
         let _ = write!(output, " Snapshot: `{snapshot}`.");
     }
     output.push('\n');
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::fence_tests::{Fixture, PROJECT};
+
+    #[tokio::test]
+    async fn publish_to_root() {
+        let fixture = Fixture::new().await;
+        let store = DreamStore::new(fixture.pool.clone());
+        let id = store
+            .start_child(Some(PROJECT), false, &json!({}))
+            .await
+            .unwrap();
+        store
+            .finish_run(id, super::super::RunEnding::Completed, &json!({}), None)
+            .await
+            .unwrap();
+        let root = std::env::temp_dir().join(id.to_string());
+        fs::create_dir(&root).unwrap();
+        let summary = fixture
+            .check("SELECT summary::text FROM memory_dream_runs", async || {
+                let mut run = store.get(id).await.unwrap().unwrap();
+                let _ = super::publish_to_root(&store, &mut run, &root).await;
+            })
+            .await;
+        assert!(summary.contains("report_path"));
+        fs::remove_dir_all(root).unwrap();
+    }
 }
