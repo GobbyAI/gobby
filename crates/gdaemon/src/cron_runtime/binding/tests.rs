@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
+use gobby_core::family::LeaseState;
 use gobby_cron::admission::ManualAdmission;
 use gobby_cron::model::{CronJob, RunStatus};
 use gobby_cron::runs::Runs;
@@ -348,6 +349,14 @@ async fn handler_lease(
     worker: watch::Receiver<Option<ExchangeClient>>,
     handlers: Option<Arc<crate::cron_runtime::NativeCronHandlers>>,
 ) -> Result<(Arc<CronLease>, Arc<CronSettings>)> {
+    let binding = worker_binding(fixture, worker)?.with_native_handlers(Vec::new(), handlers);
+    recovered_lease(machine, binding).await
+}
+
+fn worker_binding(
+    fixture: &cron_fixture::TestDb,
+    worker: watch::Receiver<Option<ExchangeClient>>,
+) -> Result<CronBinding> {
     let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
         fixture.url().parse()?,
         tokio_postgres::NoTls,
@@ -359,20 +368,26 @@ async fn handler_lease(
         check_interval_seconds: 1,
         cleanup_after_days: 7,
     };
-    let binding = CronBinding::new(
+    Ok(CronBinding::new(
         pool,
         move || Ok(settings()),
         |_, _, _| async { panic!("action bypassed the domain worker") },
         |_| async {},
     )
-    .with_domain_worker(worker)
-    .with_native_handlers(Vec::new(), handlers);
+    .with_domain_worker(worker))
+}
+
+async fn recovered_lease(
+    machine: Uuid,
+    binding: CronBinding,
+) -> Result<(Arc<CronLease>, Arc<CronSettings>)> {
+    let settings = Arc::new((binding.capture)()?);
     let runtime = CronRuntime {
         scheduler: Scheduler::new(machine, Uuid::new_v4()),
     };
     let lease = CronLease::new(Arc::new(binding), runtime, false);
     lease.recover().await?;
-    Ok((lease, Arc::new(settings())))
+    Ok((lease, settings))
 }
 
 async fn request(peer: &mut tokio::net::UnixStream, op: &str) -> Result<Value> {
@@ -490,6 +505,15 @@ async fn agent_reply_loss_reconciles_before_the_next_firing() -> Result<()> {
 
 #[tokio::test]
 async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()> {
+    pipeline_timeout_case(false).await
+}
+
+#[tokio::test]
+async fn late_pipeline_failure_cannot_change_a_run_after_lease_loss() -> Result<()> {
+    pipeline_timeout_case(true).await
+}
+
+async fn pipeline_timeout_case(lose_lease: bool) -> Result<()> {
     let Some(fixture) = cron_fixture::TestDb::open().await? else {
         return Ok(());
     };
@@ -515,7 +539,9 @@ async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()>
     let (retire, _retiring) = mpsc::unbounded_channel();
     let (driver, exchange, mut peer) = worker_link(1, retire)?;
     let (_publish, worker) = watch::channel(Some(exchange));
-    let (lease, settings) = native_lease(&fixture, machine, worker).await?;
+    let (authority, state) = watch::channel(LeaseState::Active);
+    let binding = worker_binding(&fixture, worker)?.with_authority(state);
+    let (lease, settings) = recovered_lease(machine, binding).await?;
     lease.tick(settings).await?;
 
     let start = request(&mut peer, "cron.pipeline_dispatch").await?;
@@ -572,13 +598,25 @@ async fn bound_pipeline_timeout_updates_the_exact_dispatched_run() -> Result<()>
             "error": error,
         })
     );
+    if lose_lease {
+        authority.send_replace(LeaseState::Lost);
+    }
     reply(&mut peer, &failure, Value::Null).await?;
     let release = request(&mut peer, "cron.action_release").await?;
     reply(&mut peer, &release, Value::Null).await?;
 
-    let failed = Runs::get(db, project, run).await?.context("failed run")?;
-    assert_eq!(failed.status, RunStatus::Failed);
-    assert_eq!(failed.error.as_deref(), Some(error));
+    let final_run = Runs::get(db, project, run).await?.context("pipeline run")?;
+    if lose_lease {
+        assert_eq!(final_run.status, RunStatus::Dispatched);
+        assert_eq!(final_run.error, dispatched.error);
+        assert_eq!(
+            final_run.pipeline_execution_id,
+            dispatched.pipeline_execution_id
+        );
+    } else {
+        assert_eq!(final_run.status, RunStatus::Failed);
+        assert_eq!(final_run.error.as_deref(), Some(error));
+    }
     lease.stop(LEASE_LOSS_BOUND).await;
     driver.drain().await;
     Ok(())
