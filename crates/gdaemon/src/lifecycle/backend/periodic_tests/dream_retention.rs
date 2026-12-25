@@ -187,9 +187,14 @@ async fn seed(db: &Client) -> Result<()> {
                 $1::timestamptz - age * interval '1 day'
            FROM (VALUES ('delete-old', 'delete', 31), ('delete-cutoff', 'delete', 30),
                         ('review-old', 'review', 91), ('review-cutoff', 'review', 90),
-                        ('review-in-window', 'review', 31), ('restored', 'delete', NULL),
+                        ('review-in-window', 'review', 31), ('restored', 'delete', 31),
                         ('live', NULL, NULL)) AS rows(label, action, age)",
         &[&anchor()],
+    )
+    .await?;
+    db.execute(
+        "UPDATE memories SET deleted_at = NULL, dream_action = NULL WHERE content = 'restored'",
+        &[],
     )
     .await?;
     db.execute(
@@ -336,7 +341,7 @@ impl std::io::Write for LogWriter {
     }
 }
 
-async fn assert_retention(scenario: Scenario) -> Result<()> {
+async fn check_retention(scenario: Scenario) -> Result<usize> {
     let home = tempfile::tempdir()?;
     let fence = WriteFence::new(TOKEN, 1);
     let lazy = family(home.path(), LAZY_URL, &fence)?;
@@ -476,13 +481,14 @@ async fn assert_retention(scenario: Scenario) -> Result<()> {
                              WHERE source_kind = 'memory' AND is_tombstone ORDER BY source_id";
     let tombstones = labels(&db, TOMBSTONES).await?;
     assert_eq!(tombstones.iter().cloned().collect::<BTreeSet<_>>(), removed);
-    assert_eq!(
-        lock(&stores.vector_requests)
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>(),
-        removed
-    );
+    let vector_requests: BTreeSet<_> = lock(&stores.vector_requests).iter().cloned().collect();
+    if lose_lease {
+        // Looking up vector targets is fenced. The committed delete's tombstone
+        // remains available for replay by the new owner.
+        assert!(vector_requests.is_empty());
+    } else {
+        assert_eq!(vector_requests, removed);
+    }
     if matches!(scenario, Scenario::GraphFailure) {
         assert_eq!(stores.graph_ids()?, before);
     } else {
@@ -523,27 +529,31 @@ async fn assert_retention(scenario: Scenario) -> Result<()> {
     assert_eq!(labels(&db, TOMBSTONES).await?, tombstones);
     drop(db);
     driver.await??;
-    Ok(())
+    Ok(removed.len())
 }
 
 // Oracle: worker/periodic/sessions.py:171–204. Both actions have independent
 // grace windows and neither cleanup depends on memory.dream.enabled.
 #[tokio::test]
 async fn dream_hidden_purge_matches_python() -> Result<()> {
-    assert_retention(Scenario::Normal).await
+    assert_eq!(check_retention(Scenario::Normal).await?, 2);
+    Ok(())
 }
 
 #[tokio::test]
 async fn one_purge_failure_does_not_stop_review_or_history_prune() -> Result<()> {
-    assert_retention(Scenario::DeleteAndVectorFailure).await
+    assert_eq!(check_retention(Scenario::DeleteAndVectorFailure).await?, 1);
+    Ok(())
 }
 
 #[tokio::test]
 async fn graph_outage_preserves_committed_purges_and_does_not_stop_retention() -> Result<()> {
-    assert_retention(Scenario::GraphFailure).await
+    assert_eq!(check_retention(Scenario::GraphFailure).await?, 2);
+    Ok(())
 }
 
 #[tokio::test]
 async fn lease_loss_between_actions_leaves_review_and_history_untouched() -> Result<()> {
-    assert_retention(Scenario::LeaseLostAfterDelete).await
+    assert_eq!(check_retention(Scenario::LeaseLostAfterDelete).await?, 1);
+    Ok(())
 }
