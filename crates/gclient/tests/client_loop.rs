@@ -132,17 +132,16 @@ async fn wait_for_websocket_requests(mock: &MockDaemon, kind: &str, expected: us
         let seen: Vec<_> = mock
             .requests()
             .into_iter()
-            .filter(|request| request.method == "WS")
-            .filter_map(|request| request.body)
-            .map(|body| {
-                (
-                    body.get("type").cloned(),
-                    body.get("terminal_id").cloned(),
-                    body.get("attachment_id").cloned(),
-                )
+            .map(|request| {
+                let field = |name| {
+                    let value = request.body.as_ref().and_then(|body| body.get(name));
+                    value.and_then(Value::as_str).unwrap_or_default().to_owned()
+                };
+                let fields = ["type", "op", "terminal_id", "attachment_id"].map(field);
+                format!("{} {} {}", request.method, request.target, fields.join(" "))
             })
             .collect();
-        panic!("timed out waiting for {expected} {kind} requests; saw {actual}; ws={seen:?}")
+        panic!("timed out waiting for {expected} {kind} requests; saw {actual}; requests={seen:#?}")
     });
 }
 
