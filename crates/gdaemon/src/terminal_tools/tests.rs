@@ -38,9 +38,9 @@ mod replay;
 const USER: &str = "26000000-0000-4000-8000-000000000001";
 const MACHINE: &str = "26000000-0000-4000-8000-000000000002";
 const PROJECT: &str = "26000000-0000-4000-8000-000000000003";
-const CALLER: &str = "26000000-0000-4000-8000-000000000004";
-const TARGET: &str = "26000000-0000-4000-8000-000000000005";
-const TERMINAL: &str = "26000000-0000-4000-8000-000000000006";
+pub(crate) const CALLER: &str = "26000000-0000-4000-8000-000000000004";
+pub(crate) const TARGET: &str = "26000000-0000-4000-8000-000000000005";
+pub(crate) const TERMINAL: &str = "26000000-0000-4000-8000-000000000006";
 /// How long the fixture waits for the scripted worker's reply: every script answers at once
 /// except a wedged one, which this bound ends.
 const WORKER_REPLY_BUDGET: Duration = Duration::from_secs(2);
@@ -279,6 +279,26 @@ fn pool_for(run: &RunDatabase) -> Result<Arc<Pool>> {
             acquire_timeout: Duration::from_secs(5),
         },
     )?))
+}
+
+pub(crate) fn with_bound_terminal<F, Fut>(run_test: F) -> Result<()>
+where
+    F: FnOnce(Arc<Pool>, ToolContext) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let key = api_key_format::generate();
+    let Some(run) = database(&key, State::LiveTerminal)? else {
+        eprintln!("{}", gobby_test_support::full_daemon::SKIP_LINE);
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = pool_for(&run)?;
+        let caller = verified_context(Arc::clone(&pool), &key).await?;
+        run_test(pool, caller).await
+    })
 }
 
 #[test]

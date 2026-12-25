@@ -91,6 +91,14 @@ pub struct WorkerLink {
 #[cfg(not(unix))]
 pub struct WorkerLink;
 
+#[cfg(all(unix, test))]
+impl WorkerLink {
+    pub(crate) fn test_pair() -> io::Result<(Self, tokio::net::UnixStream)> {
+        let (stream, peer) = tokio::net::UnixStream::pair()?;
+        Ok((Self { stream }, peer))
+    }
+}
+
 #[cfg(unix)]
 impl AsRawFd for WorkerLink {
     fn as_raw_fd(&self) -> RawFd {

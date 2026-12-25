@@ -871,4 +871,4 @@ fn indeterminate(detail: Option<&str>) -> Value {
 
 #[cfg(test)]
 #[path = "terminal_tools/tests.rs"]
-mod tests;
+pub(crate) mod tests;

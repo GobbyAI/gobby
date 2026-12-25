@@ -38,6 +38,9 @@ use crate::wake_host::{
 };
 use crate::websocket::broker::BroadcastBroker;
 
+#[cfg(test)]
+mod composer_ledger_tests;
+
 const TARGET: &str = "gobby.hooks";
 
 /// The most shutdown waits for the allow audit to drain. The audit stops sooner at its own
