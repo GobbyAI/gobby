@@ -262,6 +262,34 @@ fn activated(hub: &Hub, delivery: &Delivery) -> Result<String> {
     Ok(Value::Object(outcome.response).to_string())
 }
 
+#[test]
+fn session_start_resolves_the_reported_model_in_its_provider_catalog() -> Result<()> {
+    for (reported, expected) in [
+        ("unknown-model", "unknown-model"),
+        ("unknown", "original-model"),
+        (" fixturealias ", "fixture-model-1"),
+    ] {
+        let hub = start_hub()?;
+        let cli = Cli::own()?;
+        cli.stores(&hub, "claude", CANONICAL, EXTERNAL, "active")?;
+        sql(
+            &hub,
+            &format!(
+                r#"UPDATE sessions SET model = 'original-model' WHERE id = '{CANONICAL}';
+                   INSERT INTO provider_model_capabilities
+                     (provider, canonical_model, display_name, aliases, generation, provenance)
+                   VALUES ('claude', 'fixture-model-1', 'Fixture', '["fixturealias"]', 1, '{{}}')"#
+            ),
+        )?;
+        answer(
+            &hub,
+            &start(&hub, cli, "startup", json!({"model": reported})),
+        )?;
+        assert_eq!(session(&hub, CANONICAL)?["model"], expected, "{reported}");
+    }
+    Ok(())
+}
+
 /// The transcript Claude writes for `EXTERNAL` in the project.
 fn claude_transcript(hub: &Hub) -> Result<PathBuf> {
     let project: String = hub
