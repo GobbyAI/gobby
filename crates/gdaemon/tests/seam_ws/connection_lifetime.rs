@@ -51,6 +51,14 @@ fn no_period() -> ChannelTiming {
     }
 }
 
+/// The limit lies well past a short outage of two periods, also on a loaded host.
+fn outage_timing() -> ChannelTiming {
+    ChannelTiming {
+        idle_timeout: Duration::from_secs(3),
+        ..channel_timing()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Answer {
     Known,
@@ -652,7 +660,8 @@ async fn frames_behind_a_running_handler_are_dropped() {
     }
 }
 
-const BATCHES: usize = 12;
+/// Few enough to queue well before the writer gives up on a client that reads nothing.
+const BATCHES: usize = 5;
 const FRAMES: usize = 64;
 
 /// A socket with far more output queued than the socket buffers hold, none of it read.
@@ -679,7 +688,11 @@ async fn a_client_that_stopped_reading_is_ended_too() {
         let (mut fixture, mut open) = backlogged(mode).await;
         fixture.keys.forget(1);
         fixture.call(LOGOUT).await;
-        fixture.settled(&mut open, "client reads nothing").await;
+        // Sooner than the writer gives up on the client by itself.
+        let settled = fixture.settled(&mut open, "client reads nothing");
+        tokio::time::timeout(Duration::from_secs(1), settled)
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}: the end waited for the client"));
     }
 }
 
@@ -730,7 +743,7 @@ async fn a_live_key_outlasts_many_checks() {
 async fn an_outage_is_tolerated_up_to_its_limit() {
     for mode in MODES {
         for outage in [Answer::Failing, Answer::Silent] {
-            let timing = channel_timing();
+            let timing = outage_timing();
             let mut fixture = Setup::new(mode, timing).start().await;
             let mut open = fixture.open(&bearer(1), false).await;
             fixture.keys.answer(outage);
@@ -764,7 +777,7 @@ async fn confined_alive(open: &mut Open, context: &str) {
 #[tokio::test]
 async fn an_unreadable_run_check_is_an_outage_and_not_the_end_of_the_run() {
     for mode in MODES {
-        let timing = channel_timing();
+        let timing = outage_timing();
         let mut fixture = Setup::new(mode, timing).start().await;
         let token = fixture.confined_login(SESSION);
         let mut open = fixture.open(&login(&token), true).await;
@@ -1042,7 +1055,7 @@ async fn a_login_outlasts_a_short_database_outage_and_not_a_long_one() {
         return;
     };
     for mode in MODES {
-        let timing = channel_timing();
+        let timing = outage_timing();
         rows.login("outage-login", "1 hour").await;
         let mut fixture = rows.setup(mode, timing).start().await;
         let mut open = fixture.open(&login("outage-login"), false).await;
