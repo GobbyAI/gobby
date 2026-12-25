@@ -404,6 +404,64 @@ impl GatewayHarness {
         parse_response(&raw)
     }
 
+    /// One `method` request to `/mcp` through the front door with exactly `headers`, the
+    /// credential among them. `None` when the answer is not whole within `wait`; an open
+    /// stream answers with its status and headers as soon as they are there.
+    pub fn mcp_exchange(
+        &self,
+        method: &str,
+        headers: &[(&'static str, String)],
+        body: Option<&Value>,
+        wait: Duration,
+    ) -> Option<(u16, Vec<(String, String)>, String)> {
+        let deadline = Instant::now() + wait;
+        let front_door = self.daemon.front_door();
+        let authority = front_door
+            .strip_prefix("http://")
+            .expect("the front door is plain HTTP")
+            .trim_end_matches('/');
+        let payload = body.map(Value::to_string).unwrap_or_default();
+        let lines: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        let request = format!(
+            "{method} /mcp HTTP/1.1\r\nhost: {authority}\r\ncontent-type: application/json\r\n\
+             accept: application/json, text/event-stream\r\nmcp-protocol-version: {PROTOCOL}\r\n\
+             {lines}content-length: {}\r\nconnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let mut stream = TcpStream::connect(authority).expect("connect to the front door");
+        stream
+            .write_all(request.as_bytes())
+            .expect("write the request");
+        let mut raw = Vec::new();
+        let mut chunk = [0; 4096];
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())?;
+            stream.set_read_timeout(Some(left)).expect("a read timeout");
+            match stream.read(&mut chunk) {
+                Ok(0) => return Some(parse_response(&raw)),
+                Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    return None;
+                }
+                Err(error) => panic!("read the {method} /mcp response: {error}"),
+            }
+            if method == "GET" && raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                let answer = parse_response(&raw);
+                if header(&answer.1, "content-length").is_none() {
+                    return Some(answer);
+                }
+            }
+        }
+    }
+
     /// Adds the fixture stdio server through the MCP add route, which connects it before it
     /// answers. The front door is ready before the backend, so the add is retried while it
     /// answers 503. Every attempt, retries and reads included, ends by [`BACKEND_READY`].

@@ -1,0 +1,233 @@
+//! `/mcp` requests that name a session, sent by several callers through the full daemon.
+
+use std::time::Instant;
+
+use gobby_core::api_key_format;
+
+use super::*;
+use crate::common::gw2_harness::{RECORDING_SERVER, RECORDING_TOOL, seed_recording_server};
+
+/// How long one answer may take. No call here is held longer than [`HELD`].
+const WAIT: Duration = Duration::from_secs(30);
+/// How long the held call waits for the other request to answer or to reach the tool.
+const HELD: Duration = Duration::from_secs(10);
+/// A session id the backend never issued.
+const UNISSUED: &str = "4a0000000000400080000000000000f1";
+
+type Credential = Vec<(&'static str, String)>;
+type Answer = Option<(u16, Vec<(String, String)>, String)>;
+
+fn harness() -> GatewayHarness {
+    GatewayHarness::start(HarnessOptions {
+        configure: Some(Box::new(|context| {
+            seed_recording_server(context)?;
+            seed_session(context, OWN_SESSION, SEED_MACHINE_ID, SEED_PROJECT_ID)
+        })),
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: true,
+        connect_fixture: false,
+    })
+}
+
+fn bearer(key: &str) -> Credential {
+    vec![("authorization", format!("Bearer {key}"))]
+}
+
+/// A live API key of `user` on `machine`.
+fn plant_key(harness: &GatewayHarness, user: &str, machine: &str) -> Credential {
+    let key = api_key_format::generate();
+    harness.execute(
+        "INSERT INTO api_keys (id, user_id, machine_id, key_hash, key_hint, label)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3, $4, 'fixture')",
+        &[
+            &user,
+            &machine,
+            &api_key_format::hash(&key),
+            &api_key_format::hint(&key),
+        ],
+    );
+    bearer(&key)
+}
+
+/// One `method` request in `session` under `credential`; a POST carries `body`.
+fn send(
+    harness: &GatewayHarness,
+    credential: &Credential,
+    session: &str,
+    method: &str,
+    body: &Value,
+) -> Answer {
+    let mut headers = credential.clone();
+    headers.push(("mcp-session-id", session.to_owned()));
+    let answer = harness.mcp_exchange(method, &headers, (method == "POST").then_some(body), WAIT);
+    // The date is the one header that differs between two equal answers.
+    answer.map(|(status, mut headers, body)| {
+        headers.retain(|(name, _)| name != "date");
+        headers.sort();
+        (status, headers, body)
+    })
+}
+
+fn ping() -> Value {
+    json!({"jsonrpc": "2.0", "id": 5, "method": "ping"})
+}
+
+fn status(answer: &Answer) -> Option<u16> {
+    answer.as_ref().map(|(status, _, _)| *status)
+}
+
+/// The session a break-glass `initialize` opens.
+fn break_glass_session(harness: &GatewayHarness, credential: &Credential) -> String {
+    let initialize = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "gw2-harness", "version": "1"},
+        },
+    });
+    let (status, headers, body) = harness
+        .mcp_exchange("POST", credential, Some(&initialize), WAIT)
+        .expect("the initialize answers");
+    assert_eq!(status, 200, "initialize answered {body}");
+    headers
+        .into_iter()
+        .find_map(|(name, value)| (name == "mcp-session-id").then_some(value))
+        .expect("initialize names a session")
+}
+
+/// Each caller's POST, GET and DELETE in a session the operator opened, against the
+/// backend's own answer to a session it never issued, then the operator's next request.
+#[test]
+fn each_caller_and_method_in_an_open_session() {
+    let harness = harness();
+    seed_other_user(&harness);
+    let operator = bearer(&harness.operator_key());
+    let operator_user = operator_identity(&harness).user_id;
+    let second = plant_key(&harness, OTHER_USER, OTHER_MACHINE);
+    let same_user = plant_key(&harness, &operator_user, SEED_MACHINE_ID);
+    let break_glass: Credential = vec![("x-gobby-break-glass", harness.break_glass())];
+
+    let mut differing = Vec::new();
+    for (caller, credential, method) in [
+        ("second user", &second, "POST"),
+        ("second user", &second, "GET"),
+        ("second user", &second, "DELETE"),
+        ("break-glass", &break_glass, "POST"),
+    ] {
+        let session = harness.mcp_session();
+        let expected = send(&harness, credential, UNISSUED, method, &ping());
+        assert_eq!(status(&expected), Some(404), "the backend's own answer");
+        let answered = send(&harness, credential, &session, method, &ping());
+        let after = status(&send(&harness, &operator, &session, "POST", &ping()));
+        if answered != expected || after != Some(200) {
+            differing.push(format!(
+                "{caller} {method}: answered {answered:?}, the operator's next ping {after:?}"
+            ));
+        }
+    }
+
+    // Requests that are answered as before.
+    let session = harness.mcp_session();
+    let agent = harness.agent_session(SEED_PROJECT_ID).headers();
+    let unowned = break_glass_session(&harness, &break_glass);
+    let unchanged = [
+        ("operator", &operator, &session),
+        ("same user, another key", &same_user, &session),
+        ("agent token", &agent, &session),
+        ("second user, session without an entry", &second, &unowned),
+    ]
+    .map(|(caller, credential, session)| {
+        let answered = send(&harness, credential, session, "POST", &ping());
+        (caller, status(&answered))
+    });
+    harness.teardown();
+    assert_eq!(
+        unchanged,
+        [
+            ("operator", Some(200)),
+            ("same user, another key", Some(200)),
+            ("agent token", Some(401)),
+            ("second user, session without an entry", Some(200)),
+        ]
+    );
+    assert!(differing.is_empty(), "{}", differing.join("\n"));
+}
+
+/// Two requests in one session with one request id, the first still running: the first
+/// caller gets its own result, and the second caller gets the answer to an unissued session.
+#[test]
+fn a_running_calls_request_id_sent_again_by_a_second_caller() {
+    let harness = harness();
+    seed_other_user(&harness);
+    // Another key of the user who opened the session, so the backend runs the first call.
+    let operator_user = operator_identity(&harness).user_id;
+    let same_user = plant_key(&harness, &operator_user, SEED_MACHINE_ID);
+    let second = plant_key(&harness, OTHER_USER, OTHER_MACHINE);
+    let session = harness.mcp_session();
+    let call = |payload: &str| {
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "call_tool", "arguments": {
+                "server_name": RECORDING_SERVER,
+                "tool_name": RECORDING_TOOL,
+                "arguments": {"payload": payload},
+                "session_id": OWN_SESSION,
+            }},
+        })
+    };
+    let expected = send(&harness, &second, UNISSUED, "POST", &call("second payload"));
+    assert_eq!(status(&expected), Some(404), "the backend's own answer");
+
+    let handled = harness.recorded_calls().len();
+    let (first, repeated) = std::thread::scope(|scope| {
+        // Dropped before the scope joins the calls, on a failed assertion too.
+        let held = harness.hold_recording_tool();
+        let first = scope.spawn(|| {
+            send(
+                &harness,
+                &same_user,
+                &session,
+                "POST",
+                &call("first payload"),
+            )
+        });
+        while harness.recorded_calls().len() == handled {
+            assert!(
+                !first.is_finished(),
+                "the call ended before its tool received it: {:?}",
+                first.join()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let repeated =
+            scope.spawn(|| send(&harness, &second, &session, "POST", &call("second payload")));
+        let limit = Instant::now() + HELD;
+        while !repeated.is_finished()
+            && harness.recorded_calls().len() == handled + 1
+            && Instant::now() < limit
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(held);
+        (
+            first.join().expect("the first request ends"),
+            repeated.join().expect("the second request ends"),
+        )
+    });
+    harness.teardown();
+
+    let holds_first = |answer: &Answer| {
+        answer
+            .as_ref()
+            .is_some_and(|(status, _, body)| *status == 200 && body.contains("first payload"))
+    };
+    assert_eq!(
+        (
+            holds_first(&first),
+            holds_first(&repeated),
+            repeated == expected
+        ),
+        (true, false, true),
+        "the first caller got {first:?}\nthe second caller got {repeated:?}"
+    );
+}

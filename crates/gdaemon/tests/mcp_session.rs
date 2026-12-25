@@ -1979,6 +1979,114 @@ fn a_class_a_initialize_creates_an_entry_only_through_the_native_mount() {
     });
 }
 
+/// Names a fixed key of `user-2` for any well-formed key.
+struct SecondUser;
+
+impl KeyResolver for SecondUser {
+    fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async {
+            Ok(Some(KeyIdentity {
+                user_id: "user-2".into(),
+                ..key_identity("key-9")
+            }))
+        })
+    }
+}
+
+/// What each caller's request in an open session answers, how many requests reach the
+/// backend for it, and that the entry stays open.
+#[tokio::test]
+async fn requests_in_a_session_by_caller_through_the_native_mount() {
+    let key = bearer_key();
+    let bearer = ("authorization", key.as_str());
+    let break_glass = ("x-gobby-break-glass", BREAK_GLASS);
+    let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+    let first = || Arc::new(FixedKey("key-1")) as Arc<dyn KeyResolver>;
+    let another = || Arc::new(FixedKey("key-2")) as Arc<dyn KeyResolver>;
+    let second = || Arc::new(SecondUser) as Arc<dyn KeyResolver>;
+    let mut observed = Vec::new();
+    for (label, method, resolver, credential, entry) in [
+        ("second user", Method::POST, second(), bearer, true),
+        ("second user", Method::GET, second(), bearer, true),
+        ("second user", Method::DELETE, second(), bearer, true),
+        ("break-glass", Method::POST, first(), break_glass, true),
+        ("same user", Method::POST, first(), bearer, true),
+        ("another key", Method::POST, another(), bearer, true),
+        ("no entry", Method::POST, second(), bearer, false),
+    ] {
+        let doors = Doors::new().await;
+        let sessions = doors.sessions();
+        if entry {
+            open(&sessions, SESSION, api_key_owner("key-1")).expect("an open entry");
+        }
+        let body = (method == Method::POST).then_some(&ping);
+        let pairs = [
+            credential,
+            ("mcp-session-id", SESSION),
+            ("mcp-protocol-version", PROTOCOL),
+        ];
+        let door = doors.door(GatewayMount::Native, resolver);
+        let (status, _) = send(&door, request(method.clone(), &pairs, body)).await;
+        let open = state_of(&sessions, SESSION).map(|(state, _)| state == EntryState::Open);
+        observed.push((label, method, status, doors.take_received(), open));
+    }
+    assert_eq!(
+        observed,
+        vec![
+            ("second user", Method::POST, 404, 0, Some(true)),
+            ("second user", Method::GET, 404, 0, Some(true)),
+            ("second user", Method::DELETE, 404, 0, Some(true)),
+            ("break-glass", Method::POST, 404, 0, Some(true)),
+            ("same user", Method::POST, 200, 1, Some(true)),
+            ("another key", Method::POST, 200, 1, Some(true)),
+            ("no entry", Method::POST, 200, 1, None),
+        ]
+    );
+}
+
+/// A class A cookie of the user whose API key opened the session relays.
+#[test]
+fn a_class_a_request_in_a_session_its_users_key_opened_relays() {
+    // A fixed fixture value with no secret in it.
+    let token = "class-a-session-fixture-".repeat(3);
+    let run = class_a_database(&token);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-session-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let verifier = Arc::new(SessionCookieVerifier::new(Arc::new(pool)));
+        let doors = Doors::new().await;
+        let owner = OwnerKey::ApiKey {
+            user_id: CLASS_A_USER.into(),
+            machine_id: "machine-1".into(),
+            key_id: "key-1".into(),
+        };
+        open(&doors.sessions(), SESSION, owner).expect("an open entry");
+        let cookie = format!("gobby_session={token}");
+        let pairs = [
+            ("cookie", cookie.as_str()),
+            ("mcp-session-id", SESSION),
+            ("mcp-protocol-version", PROTOCOL),
+        ];
+        let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+        let key = Arc::new(FixedKey("key-1"));
+        let door = doors.door_with(GatewayMount::Native, key, Some(verifier));
+        let (status, _) = send(&door, request(Method::POST, &pairs, Some(&ping))).await;
+        assert_eq!((status, doors.take_received()), (200, 1));
+    });
+}
+
 /// A relayed 404 for a session drops its entry; a relayed 200 keeps it.
 #[tokio::test]
 async fn a_relayed_404_for_a_session_drops_its_entry_through_the_native_mount() {
