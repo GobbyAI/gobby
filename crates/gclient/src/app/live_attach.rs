@@ -520,6 +520,9 @@ async fn request_direct_attachment(
     terminal_id: &str,
     request_id: &str,
 ) -> Result<(Value, String), FrameError> {
+    if !FrameDelivery::Auto.allows(Transport::Direct) {
+        return Err(FrameError::DirectUnavailable);
+    }
     let reply = daemon
         .send(json!({
             "type": "terminal_attach",

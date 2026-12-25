@@ -9,6 +9,8 @@
 //! the plan's fixed JSON encoding. Everything a row creates lives under the hub's or the row's
 //! temporary folder, which is removed when the row ends, whether it passes or fails.
 
+#![cfg(unix)]
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write as _;

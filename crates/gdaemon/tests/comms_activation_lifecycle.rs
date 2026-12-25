@@ -163,7 +163,7 @@ impl ChannelAdapter for ProbeAdapter {
         &'a self,
         _: &'a OutboundMessage,
         _: &'a OutboundAttachment,
-        _: &'a Path,
+        _: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         panic!("lifecycle fixture must not send files")
     }

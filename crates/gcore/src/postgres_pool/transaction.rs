@@ -1,16 +1,12 @@
 //! The transaction boundary: one checkout, its commit outcome, and the
 //! advisory locks and after-commit callbacks that belong to it.
 //!
-//! A checkout guard owns the pooled connection. It is armed from the checkout,
-//! so a transaction dropped mid-statement never lends its busy connection
-//! again, and disarmed only when the rollback succeeds, the
-//! commit succeeds, or `COMMIT` returns a definite server rejection; dropped
-//! armed, it detaches the connection from the pool and closes it. A failed
-//! `ROLLBACK` is therefore never logged or returned: its connection is
-//! discarded and the caller gets the closure's own error.
+//! The checkout guard detaches a connection from the pool if the transaction
+//! is dropped before commit or rollback settles the connection's state.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use tokio::time::Instant;
 use tokio_postgres::error::{DbError, Severity, SqlState};
@@ -23,17 +19,28 @@ use super::{Pool, PoolError};
 use crate::write_fence::{self, StaleAuthority, WriteFence};
 
 mod bounded_scope;
+mod open;
+#[cfg(feature = "bounded-scope-park")]
+pub mod park;
 
-pub use bounded_scope::BoundedScope;
+pub use bounded_scope::{Armed, BoundedError, BoundedScope, Origin, Refusal, Stage};
+use open::{Terms, run_callbacks};
 
 /// A synchronous after-commit callback. One that needs database work signals
 /// an async task (a channel send or `Notify`) instead of blocking a worker.
 type Callback = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
+struct Finalization<E> {
+    cleanup: Duration,
+    rollback_unconfirmed: fn(E) -> E,
+}
+
 const SAVEPOINT_NAME: &str = "gobby_scoped_savepoint";
 const LOCK_BOUND: &[&str] = &["lock_timeout"];
 const STATEMENT_BOUNDS: &[&str] = &["lock_timeout", "statement_timeout"];
 const ADVISORY_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtext($1))";
+// Once a write is rejected, give ROLLBACK one bounded round trip to reuse the checkout.
+const ROLLBACK_CLEANUP: Duration = Duration::from_secs(1);
 
 /// The simple query that sets each of `settings`, for the rest of the transaction, to the time
 /// left until `deadline`: at least 1ms, since 0 turns a timeout off. The value is a computed
@@ -82,6 +89,10 @@ pub enum TransactionError {
     Server(#[from] tokio_postgres::Error),
     #[error("the PostgreSQL COMMIT outcome was not observed")]
     IndeterminateCommit(#[source] tokio_postgres::Error),
+    #[error("the PostgreSQL COMMIT acknowledgement missed its deadline")]
+    IndeterminateCommitTimeout,
+    #[error("PostgreSQL did not acknowledge ROLLBACK")]
+    RollbackUnconfirmed(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("a statement failed inside the transaction, so it was rolled back")]
     Aborted,
     #[error("after-commit callbacks are not supported in read-only snapshots")]
@@ -313,14 +324,25 @@ impl Transaction<'_> {
         bounds: &str,
         statement: &str,
     ) -> Result<Statement, TransactionError> {
+        let (bounded, prepared) = self.prepare_staged(bounds, statement).await;
+        bounded?;
+        prepared
+    }
+
+    /// [`Self::prepare_bounded`]'s two results apart: the bounds' setter, then the statement.
+    async fn prepare_staged(
+        &self,
+        bounds: &str,
+        statement: &str,
+    ) -> (
+        Result<(), TransactionError>,
+        Result<Statement, TransactionError>,
+    ) {
         let (bounded, prepared) = tokio::join!(
             self.inner.batch_execute(bounds),
             self.inner.prepare_cached(statement),
         );
-        let bounded = self.record(bounded);
-        let prepared = self.record(prepared);
-        bounded?;
-        prepared
+        (self.record(bounded), self.record(prepared))
     }
 
     async fn batch(&self, statements: &str) -> Result<(), TransactionError> {
@@ -533,7 +555,7 @@ impl Pool {
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        self.transaction_inner(None, None, lock, true, async |txn| f(&*txn).await)
+        self.transaction_inner(None, None, None, lock, true, async |txn| f(&*txn).await)
             .await
     }
 
@@ -556,8 +578,10 @@ impl Pool {
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        self.transaction_inner(None, Some(deadline), lock, true, async |txn| f(&*txn).await)
-            .await
+        self.transaction_inner(None, Some(deadline), None, lock, true, async |txn| {
+            f(&*txn).await
+        })
+        .await
     }
 
     /// [`Self::transaction`] bounded by `deadline` at each await that can wait on another
@@ -587,10 +611,40 @@ impl Pool {
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        self.transaction_inner(None, Some(deadline), lock, false, async |txn| {
+        self.transaction_inner(None, Some(deadline), None, lock, false, async |txn| {
             txn.statement_deadline = Some(deadline);
             f(&*txn).await
         })
+        .await
+    }
+
+    /// Run under one absolute cutoff, including the server's COMMIT acknowledgement.
+    /// An armed pool always uses its write fence. `require_fence` also refuses dormant pools.
+    /// ROLLBACK cleanup is capped by `write_timeout`, the original full write budget.
+    pub async fn transaction_finalizing_until<T, F>(
+        &self,
+        deadline: Instant,
+        write_timeout: Duration,
+        lock: Option<&dyn LockTarget>,
+        require_fence: bool,
+        f: F,
+    ) -> anyhow::Result<T>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<T>,
+    {
+        self.transaction_inner(
+            None,
+            Some(deadline),
+            Some(Finalization {
+                cleanup: ROLLBACK_CLEANUP.min(write_timeout),
+                rollback_unconfirmed: |original: anyhow::Error| {
+                    TransactionError::RollbackUnconfirmed(original.into()).into()
+                },
+            }),
+            lock,
+            require_fence,
+            async |txn| f(&*txn).await,
+        )
         .await
     }
 
@@ -680,7 +734,7 @@ impl Pool {
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        self.transaction_inner(local, None, lock, false, async |txn| f(&*txn).await)
+        self.transaction_inner(local, None, None, lock, false, async |txn| f(&*txn).await)
             .await
     }
 
@@ -694,7 +748,8 @@ impl Pool {
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
-        self.transaction_inner(None, None, lock, false, body).await
+        self.transaction_inner(None, None, None, lock, false, body)
+            .await
     }
 
     /// The one path every guarded transaction takes. The binding is read once, so the
@@ -703,6 +758,7 @@ impl Pool {
         &self,
         local: Option<&str>,
         deadline: Option<Instant>,
+        finalization: Option<Finalization<E>>,
         lock: Option<&dyn LockTarget>,
         fence_required: bool,
         f: F,
@@ -712,20 +768,13 @@ impl Pool {
         E: From<TransactionError>,
     {
         // Bound before the checkout wait: work admitted under one binding keeps it.
-        let fence = match self.binding() {
-            Binding::Dormant if fence_required => {
-                return Err(TransactionError::Unfenced.into());
-            }
-            Binding::Dormant => None,
-            Binding::Armed(fence) => Some(fence),
-            Binding::Revoked => {
-                self.note_refused();
-                return Err(TransactionError::from(StaleAuthority::revoked()).into());
-            }
-        };
+        let fence = self.bound_fence(fence_required)?;
         // The checkout drops at the end of this block, after everything that
         // borrows it, so the callbacks run with the connection back in the pool.
         let (value, callbacks) = {
+            // A callback can return a finalization permit. On an ambiguous COMMIT,
+            // discard the checkout before releasing that permit.
+            let mut value = None;
             // Armed from its checkout: a caller may drop it mid-statement, and such a
             // connection must not go back. Only a settled COMMIT or ROLLBACK disarms it.
             let mut checkout = Checkout {
@@ -741,100 +790,19 @@ impl Pool {
             let object = checkout
                 .object
                 .insert(checked_out.map_err(TransactionError::from)?);
-            // The fence's epoch read is fresh only under READ COMMITTED, so a guarded
-            // transaction opens in it whatever the connection defaults to.
-            let mut opening = object.build_transaction();
-            if fence.is_some() {
-                opening = opening.isolation_level(IsolationLevel::ReadCommitted);
-            }
-            // BEGIN holds nothing, so ending it on the client at the deadline races no server
-            // bound; the armed checkout closes the connection.
-            let begun = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, opening.start())
-                    .await
-                    .map_err(|_| TransactionError::DeadlinePassed)?,
-                None => opening.start().await,
+            let terms = Terms {
+                local,
+                deadline,
+                finalization,
+                fence,
+                lock,
             };
-            let mut transaction = Transaction {
-                inner: begun.map_err(TransactionError::from)?,
-                failed: AtomicBool::default(),
-                locks: Mutex::default(),
-                callbacks: Mutex::default(),
-                statement_deadline: None,
-            };
-            let lock_outcome = async {
-                if let Some(local) = local {
-                    transaction.batch(local).await?;
-                }
-                // A deadline is charged after the checkout and BEGIN, at each lock wait; a
-                // spent one sends nothing more, and the rollback below ends the transaction.
-                if let Some(fence) = &fence {
-                    let checked = transaction.run_prelude(fence, deadline).await;
-                    if matches!(checked, Err(TransactionError::Stale(_))) {
-                        self.note_refused();
-                    }
-                    checked?;
-                }
-                match lock {
-                    Some(target) => transaction.acquire_lock_inner(target, deadline).await,
-                    None => Ok(()),
-                }
-            }
-            .await;
-            let outcome = match lock_outcome {
-                Ok(()) => match IN_TRANSACTION_CALLBACK.scope((), f(&mut transaction)).await {
-                    Ok(_) if transaction.failed.load(Ordering::Relaxed) => {
-                        Err(TransactionError::Aborted.into())
-                    }
-                    outcome => outcome,
-                },
-                Err(error) => Err(error.into()),
-            };
-            let Transaction {
-                inner,
-                callbacks,
-                statement_deadline,
-                ..
-            } = transaction;
-            // The last check before COMMIT: a spent statement deadline rolls back instead.
-            let outcome = match outcome {
-                Ok(_) if statement_deadline.is_some_and(|cutoff| Instant::now() >= cutoff) => {
-                    Err(TransactionError::DeadlinePassed.into())
-                }
-                outcome => outcome,
-            };
-
-            let value = match outcome {
-                Ok(value) => value,
-                Err(error) => {
-                    #[cfg(test)]
-                    self.pause_at_rollback_gate().await;
-                    if inner.rollback().await.is_ok() {
-                        checkout.armed = false;
-                    }
-                    return Err(error);
-                }
-            };
-            if let Err(error) = inner.commit().await {
-                let severity = error
-                    .as_db_error()
-                    .and_then(DbError::parsed_severity)
-                    .map(|severity| severity.to_string());
-                if is_definite_commit_rejection(error.code(), severity.as_deref()) {
-                    checkout.armed = false;
-                    return Err(TransactionError::Server(error).into());
-                }
-                return Err(TransactionError::IndeterminateCommit(error).into());
-            }
-            checkout.armed = false;
-            (value, callbacks)
+            // Boxed: nested inline, it takes deep callers past rustc's type depth limit.
+            let callbacks =
+                Box::pin(self.run_open(object, &mut checkout.armed, &mut value, terms, f)).await?;
+            (value.expect("committed callback result"), callbacks)
         };
-        let callbacks = callbacks
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        for callback in callbacks {
-            let _ = callback();
-        }
+        run_callbacks(callbacks);
         Ok(value)
     }
 
@@ -876,38 +844,5 @@ fn is_definite_commit_rejection(code: Option<&SqlState>, severity: Option<&str>)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn commit_rejection_table() {
-        let cases = [
-            (Some(SqlState::UNIQUE_VIOLATION), Some("ERROR"), true),
-            (Some(SqlState::UNIQUE_VIOLATION), Some("FATAL"), true),
-            (
-                Some(SqlState::T_R_SERIALIZATION_FAILURE),
-                Some("ERROR"),
-                true,
-            ),
-            (Some(SqlState::T_R_DEADLOCK_DETECTED), None, true),
-            (
-                Some(SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN),
-                Some("ERROR"),
-                false,
-            ),
-            (Some(SqlState::QUERY_CANCELED), Some("ERROR"), false),
-            (Some(SqlState::LOCK_NOT_AVAILABLE), Some("ERROR"), false),
-            (Some(SqlState::DIVISION_BY_ZERO), Some("ERROR"), true),
-            (Some(SqlState::ADMIN_SHUTDOWN), Some("FATAL"), false),
-            (None, None, false),
-        ];
-        for (code, severity, definite) in cases {
-            assert_eq!(
-                is_definite_commit_rejection(code.as_ref(), severity),
-                definite,
-                "{:?} at {severity:?}",
-                code.as_ref().map(SqlState::code)
-            );
-        }
-    }
-}
+#[path = "transaction/tests.rs"]
+mod tests;

@@ -54,6 +54,7 @@ const EFFECTS: &str = "_gobby_staged_effects";
 fn handles(hub: &Hub) -> Result<LaneHandles> {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Ok(LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
         user_home: hub.home.clone(),
@@ -389,6 +390,7 @@ fn help_decision(hub: &Hub, session_id: Option<Uuid>) -> Result<(HookDecision, b
             admission: &mut admission,
             ownership: None,
             session_queries: None,
+            task_queries: None,
         }))
         .map_err(|error| anyhow::anyhow!("the driver failed: {error:?}"))?;
     Ok((outcome.response.decision, inner.seen().is_some()))

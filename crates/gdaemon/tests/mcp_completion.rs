@@ -35,7 +35,6 @@ use gobby_core::mcp::{
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_core::schema::SchemaRunner;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire};
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
@@ -49,10 +48,12 @@ use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::preflight::{Preflight, Served, WorkerHandle};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::{mpsc, watch};
+
+use crate::fixture_database::migrated_database;
 
 #[path = "mcp_completion/skills_delivery.rs"]
 mod skills_delivery;
@@ -566,17 +567,9 @@ impl Hub {
         let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("DATABASE_URL names the isolated test hub");
-        let run = start_run_database(&guard).expect("start a run database");
+        let run = migrated_database(&guard).expect("start a migrated run database");
         let mut client =
             connect_readwrite_without_grant(run.url()).expect("connect the run database");
-        SchemaRunner::new(&mut client, "public")
-            .expect("a schema runner")
-            .with_catalog_lock_wait(
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            )
-            .apply()
-            .expect("apply the schema");
         client
             .batch_execute(&format!(
                 "INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'fixture-project'), \

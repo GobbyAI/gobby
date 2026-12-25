@@ -428,9 +428,12 @@ fn clearing_a_branch_preserves_a_present_linked_or_moved_checkout() {
 
     let moved = fixture.scratch().join("moved");
     fs::rename(&fixture.checkout, &moved).expect("move the fixture checkout");
-    std::os::unix::fs::symlink(&moved, &fixture.checkout).expect("a link in its place");
-    assert_eq!(refused(commit), "Checkout path is not a directory");
-    fs::remove_file(&fixture.checkout).expect("remove the link");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&moved, &fixture.checkout).expect("a link in its place");
+        assert_eq!(refused(commit), "Checkout path is not a directory");
+        fs::remove_file(&fixture.checkout).expect("remove the link");
+    }
 
     assert_eq!(
         refused(&"0".repeat(40)),
@@ -1310,6 +1313,7 @@ fn an_expired_witness_is_unlinked_at_the_next_locked_access() {
 /// next locked access refuses it, and so does any later access after a fresh checkout at the
 /// same path.
 #[test]
+#[cfg(unix)]
 fn an_uncertain_publication_fails_the_create_closed() {
     let fixture = Fixture::new();
     let registry = Records::default();

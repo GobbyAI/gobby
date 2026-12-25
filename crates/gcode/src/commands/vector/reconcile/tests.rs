@@ -7,6 +7,7 @@ mod serial_db;
 /// A private (0700) temp directory under the canonical temp root. macOS temp roots are
 /// symlinks (`/var` -> `/private/var`), and `no_symlinks` refuses symlinked ancestors.
 /// tempfile's default mode follows the umask (0755 here), which receipt parents refuse.
+#[cfg(unix)]
 fn canonical_tempdir() -> anyhow::Result<tempfile::TempDir> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -15,6 +16,7 @@ fn canonical_tempdir() -> anyhow::Result<tempfile::TempDir> {
         .tempdir_in(std::env::temp_dir().canonicalize()?)?)
 }
 
+#[cfg(unix)]
 #[test]
 fn apply_refuses_receipt_outside_private_location() {
     use std::os::unix::fs::PermissionsExt;

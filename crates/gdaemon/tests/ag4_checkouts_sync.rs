@@ -765,21 +765,25 @@ async fn sync_clone(fixture: &Fixture) -> Value {
         .await
 }
 
+#[cfg(unix)]
 fn spawn_sync(fixture: &Arc<Fixture>) -> tokio::task::JoinHandle<Value> {
     let fixture = Arc::clone(fixture);
     tokio::spawn(async move { sync_clone(&fixture).await })
 }
 
+#[cfg(unix)]
 fn sync_in_progress() -> Value {
     json!({"result": {"success": false, "id": CLONE.to_string(), "error_code": "clone_sync_in_progress"}})
 }
 
+#[cfg(unix)]
 fn synced() -> Value {
     json!({"result": {"message": format!("Synced clone {CLONE} (pull)")}})
 }
 
 /// Make the clone's fetches wait: Git runs the clone's own upload-pack command, which marks
 /// `started` and serves only once `release` exists.
+#[cfg(unix)]
 fn hold_clone_fetch(fixture: &Fixture) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let root = fixture.root.to_str().context("fixture root")?;
@@ -802,6 +806,7 @@ fn hold_clone_fetch(fixture: &Fixture) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 async fn wait_for_fetch(fixture: &Fixture) -> Result<()> {
     let started = fixture.root.join("started");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -815,6 +820,7 @@ async fn wait_for_fetch(fixture: &Fixture) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn release_fetch(fixture: &Fixture) -> Result<()> {
     Ok(std::fs::write(fixture.root.join("release"), b"")?)
 }
@@ -851,6 +857,7 @@ async fn sync_clone_takes_over_an_unheld_mark() -> Result<()> {
 /// One sync holds a clone at a time: a second sync while the first runs Git is refused and
 /// the row stays `syncing`. No pool connection is held across Git: both of the pool's two
 /// connections answer while it runs.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_clone_refuses_a_second_sync_while_git_runs() -> Result<()> {
     let fixture = Arc::new(Fixture::open(Base::Advanced).await?);
@@ -872,6 +879,7 @@ async fn sync_clone_refuses_a_second_sync_while_git_runs() -> Result<()> {
 
 /// A request dropped while its sync runs Git leaves the sync running: the clone stays held
 /// until Git ends, then is handed back `active` and released, and the next sync succeeds.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_clone_cancelled_during_git_releases_the_clone_when_git_ends() -> Result<()> {
     let fixture = Arc::new(Fixture::open(Base::Advanced).await?);
@@ -897,6 +905,7 @@ async fn sync_clone_cancelled_during_git_releases_the_clone_when_git_ends() -> R
 
 /// Any other writer of the clone's status during Git wins: the sync records nothing, answers
 /// `clone_sync_unsettled`, and the row keeps the other writer's status.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_clone_yields_to_a_status_written_during_git() -> Result<()> {
     for status in ["deleting", "stale", "merged"] {

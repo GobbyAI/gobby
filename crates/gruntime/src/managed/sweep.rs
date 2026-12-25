@@ -17,7 +17,7 @@ use gobby_core::write_fence::WriteFence;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use super::bootstrap::execution_root;
+use super::bootstrap::{execution_root, require_private_files};
 use super::credential::{IssueRequest, ManagedCredential, ManagedCredentials, OwnerKind};
 use super::retry::{OwnedGrantSigning, detached};
 use super::rotation::{GRANT_FILE, NoProbe, RotationContext, RotationError, hub_failure};
@@ -80,25 +80,29 @@ pub async fn rotate_due_on_hub(
         Some(fence) => pool.with_fence(fence.clone()),
         None => pool,
     });
-    let deployment_token = deployment_token(home);
-    let signing = read_fence(&pool, &deployment_token)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::error!(
-                target: "gobby.runtime",
-                "Managed credential rotation has no grant signing context: {error}"
-            );
-            None
-        })
-        .filter(|fence| !fence.secret.is_empty())
-        .map(|fence| OwnedGrantSigning {
-            deployment_token,
-            fencing_epoch: fence.epoch,
-            signing_secret: fence.secret,
-            signing_key: read_capability_signing_key(home)
-                .ok()
-                .map(|key| key.as_bytes().to_vec()),
-        });
+    let signing = if cfg!(unix) {
+        let deployment_token = deployment_token(home);
+        read_fence(&pool, &deployment_token)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::error!(
+                    target: "gobby.runtime",
+                    "Managed credential rotation has no grant signing context: {error}"
+                );
+                None
+            })
+            .filter(|fence| !fence.secret.is_empty())
+            .map(|fence| OwnedGrantSigning {
+                deployment_token,
+                fencing_epoch: fence.epoch,
+                signing_secret: fence.secret,
+                signing_key: read_capability_signing_key(home)
+                    .ok()
+                    .map(|key| key.as_bytes().to_vec()),
+            })
+    } else {
+        None
+    };
     let credentials =
         ManagedCredentials::new(pool, hub.render(), machine_id, managed_runtime_root(home));
     Ok(rotate_due(Arc::new(credentials), signing).await?)
@@ -111,35 +115,37 @@ impl ManagedCredentials {
         let mut credentials = Vec::new();
         // A cold drain removes every live binding, so ordinary rotation cannot discover these
         // runs. They are reissued through the same guarded issuance.
-        let recoverable = self
-            .candidates(&format!(
-                "SELECT managed_execution_id, session_id, agent_run_id \
-                 FROM {auth}.recoverable_agent_principals($1)"
-            ))
-            .await?;
-        for row in recoverable {
-            let execution: Uuid = row.try_get(0).map_err(hub_failure)?;
-            if !execution_root(&self.runtime_root, execution)
-                .join(GRANT_FILE)
-                .exists()
-            {
-                continue;
-            }
-            let request = IssueRequest {
-                managed_execution_id: execution,
-                owner_kind: OwnerKind::AgentRun,
-                session_id: row.try_get(1).map_err(hub_failure)?,
-                agent_run_id: Some(row.try_get(2).map_err(hub_failure)?),
-                expires_at: SystemTime::now() + SWEPT_LIFETIME,
-                requested_project_path: None,
-            };
-            match self.issue_attempt(request, Some(context)).await? {
-                Ok(credential) => credentials.push(credential),
-                Err(error) => {
-                    tracing::error!(
-                        target: "gobby.runtime",
-                        "Managed credential recovery failed for {execution}: {error}"
-                    );
+        if cfg!(unix) {
+            let recoverable = self
+                .candidates(&format!(
+                    "SELECT managed_execution_id, session_id, agent_run_id \
+                     FROM {auth}.recoverable_agent_principals($1)"
+                ))
+                .await?;
+            for row in recoverable {
+                let execution: Uuid = row.try_get(0).map_err(hub_failure)?;
+                if !execution_root(&self.runtime_root, execution)
+                    .join(GRANT_FILE)
+                    .exists()
+                {
+                    continue;
+                }
+                let request = IssueRequest {
+                    managed_execution_id: execution,
+                    owner_kind: OwnerKind::AgentRun,
+                    session_id: row.try_get(1).map_err(hub_failure)?,
+                    agent_run_id: Some(row.try_get(2).map_err(hub_failure)?),
+                    expires_at: SystemTime::now() + SWEPT_LIFETIME,
+                    requested_project_path: None,
+                };
+                match self.issue_attempt(request, Some(context)).await? {
+                    Ok(credential) => credentials.push(credential),
+                    Err(error) => {
+                        tracing::error!(
+                            target: "gobby.runtime",
+                            "Managed credential recovery failed for {execution}: {error}"
+                        );
+                    }
                 }
             }
         }
@@ -151,6 +157,9 @@ impl ManagedCredentials {
         )
         .await
         .map_err(hub_failure)?;
+        // Retire old generations on every platform. Recovery and successor minting require
+        // private files, so refusing those operations must not bypass the predecessor drain.
+        require_private_files()?;
         let due = self
             .candidates(&format!(
                 "SELECT managed_execution_id, credential_generation \

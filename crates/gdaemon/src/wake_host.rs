@@ -21,6 +21,7 @@ mod production;
 mod reconcile;
 mod record;
 mod state;
+mod subscription;
 mod terminal;
 mod web_chat;
 
@@ -28,6 +29,7 @@ pub use production::{
     LedgerProbe, SeatForeground, SlotRoute, TranscriptTurn, focus_observer, load_ledger,
 };
 pub use reconcile::{Armed, PolicySnapshot, RestartPolicy};
+pub(crate) use subscription::ComposerFeed;
 use terminal::PaneIdentity;
 pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
 pub use web_chat::NativeWebChatWake;

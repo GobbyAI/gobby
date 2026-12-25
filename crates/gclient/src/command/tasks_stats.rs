@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 
 use super::listing::{click_error, click_usage, split_option};
 use super::{escape_terminal_text, OperatorClient, OperatorOutput};
+use crate::command::option_suggestion::no_such_option;
 use crate::command::CommandError;
 
 const STATS_TOOL: &[&str] = &["api", "mcp", "gobby-tasks-ops", "tools", "get_task_stats"];
@@ -74,7 +75,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             }
             break;
         }
-        let (flag, attached) = split_option(argument, &["-p"]);
+        let (flag, attached) = split_option(argument);
         match flag {
             "--project" | "-p" => {
                 options.project = Some(attached.or_else(|| arguments.next()).ok_or_else(|| {
@@ -88,8 +89,9 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             }
             "--json" => options.json = true,
             "--help" => return Err(help()),
-            _ if flag.starts_with('-') => {
-                return Err(usage(&format!("No such option '{flag}'.")));
+            _ if flag.starts_with('-') && flag != "-" => {
+                let long_options = &["--help", "--json", "--project"];
+                return Err(usage(&no_such_option(flag, long_options)));
             }
             _ => return Err(usage(&format!("Got unexpected extra argument ({flag})"))),
         }

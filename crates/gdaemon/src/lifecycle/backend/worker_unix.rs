@@ -199,6 +199,7 @@ impl BackendSupervisor {
                     exited = &mut leader_exit => {
                         exited?;
                         fenced = true;
+                        // Keep the heartbeat through admission retirement as well as group reap.
                         let end = self.end_exited_worker(&mut backend);
                         break (pulse.through(None, end).await?, false, None);
                     }
@@ -384,11 +385,22 @@ impl BackendSupervisor {
     }
 
     /// Ends a worker whose leader exited on its own. Its admission and generation end at the
-    /// observed exit, before the group wait; `wait_and_sweep` gives members leaving on their own
+    /// observed exit, alongside the group wait; `wait_and_sweep` gives members leaving on their own
     /// the bounded wait before the kill and reaps the leader last, exit 78 included.
     pub(super) async fn end_exited_worker(&self, backend: &mut BackendChild) -> Result<ExitStatus> {
-        self.fence_exited_worker();
-        backend.wait_and_sweep().await
+        let retire = async {
+            if let Some(driver) = self.recovery_driver() {
+                driver
+                    .note_child_exited_after_commits(
+                        &**shared(),
+                        Instant::now() + budget::TEARDOWN_END,
+                    )
+                    .await;
+            }
+            self.end_generation();
+        };
+        let ((), status) = tokio::join!(retire, backend.wait_and_sweep());
+        status
     }
 
     /// Call only after an exit status was read for the round's child.

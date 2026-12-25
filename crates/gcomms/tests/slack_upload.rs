@@ -130,9 +130,8 @@ async fn send_file(
         content_type: "text/plain".into(),
         platform_url: None,
     };
-    adapter
-        .send_attachment(&message, &attachment, &root.join("test.txt"))
-        .await
+    let bytes = std::fs::read(root.join("test.txt")).expect("the fixture file");
+    adapter.send_attachment(&message, &attachment, &bytes).await
 }
 
 fn fixture(name: &str) -> Value {

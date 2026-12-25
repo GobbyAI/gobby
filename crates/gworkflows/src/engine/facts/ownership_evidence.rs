@@ -1,6 +1,7 @@
 //! Git and ledger evidence shared by the staged-commit and dirty-edit facts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
 use gobby_core::git_child::{GitChildError, GitExit, GitOutput};
@@ -102,6 +103,71 @@ async fn run_operation_git(
     reads.git(root, &argv, TIMEOUT).await
 }
 
+async fn rebase_in_progress(reads: &dyn FactReads, root: &str) -> Inspection<bool> {
+    let state = run_operation_git(
+        reads,
+        root,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "--git-path",
+            "rebase-merge",
+            "--git-path",
+            "rebase-apply",
+        ],
+    )
+    .await;
+    let output = match state {
+        Ok(output) if output.status == GitExit::Code(0) => output,
+        result => {
+            return Err(unavailable(format!(
+                "git rebase metadata probe failed: {}",
+                git_failure(&result)
+            )));
+        }
+    };
+    let text = std::str::from_utf8(&output.stdout)
+        .map_err(|_| unavailable("git returned non-UTF-8 operation paths"))?;
+    let mut lines = text.split_terminator('\n');
+    let (Some(admin), Some(common), Some(merge), Some(apply), None) = (
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+        lines.next(),
+    ) else {
+        return Err(unavailable("git returned malformed rebase metadata paths"));
+    };
+    let valid_dir = |value: &str| {
+        Path::new(value).is_absolute()
+            && !value.contains('\0')
+            && !value
+                .split(std::path::is_separator)
+                .any(|part| matches!(part, "." | ".."))
+    };
+    let admin_path = Path::new(admin);
+    // Rebase state belongs to this checkout's admin directory, including in linked
+    // worktrees that share the common directory with other checkouts.
+    if !valid_dir(admin)
+        || !valid_dir(common)
+        || admin_path.join("rebase-merge").as_os_str() != merge
+        || admin_path.join("rebase-apply").as_os_str() != apply
+    {
+        return Err(unavailable("git returned malformed rebase metadata paths"));
+    }
+    let kinds = reads.path_kinds(Some(admin), &[merge, apply]).await?;
+    if kinds.len() != 2
+        || kinds
+            .iter()
+            .any(|kind| !matches!(kind, PathKind::Dir | PathKind::Missing))
+    {
+        return Err(unavailable("cannot inspect rebase state directories"));
+    }
+    Ok(kinds.contains(&PathKind::Dir))
+}
+
 pub(super) async fn operation_paths(reads: &dyn FactReads, root: &str) -> Inspection<Paths> {
     let mut paths = Paths::new();
     let mut in_progress = false;
@@ -134,33 +200,8 @@ pub(super) async fn operation_paths(reads: &dyn FactReads, root: &str) -> Inspec
         paths.extend(git_paths(reads, root, args).await?);
     }
     let mut refs = vec!["CHERRY_PICK_HEAD", "REVERT_HEAD"];
-    let state = run_operation_git(
-        reads,
-        root,
-        &[
-            "rev-parse",
-            "--git-path",
-            "rebase-merge",
-            "--git-path",
-            "rebase-apply",
-        ],
-    )
-    .await;
-    if let Ok(output) = state
-        && output.status == GitExit::Code(0)
-    {
-        let text = std::str::from_utf8(&output.stdout)
-            .map_err(|_| unavailable("git returned non-UTF-8 operation paths"))?;
-        let candidates: Vec<_> = text.lines().collect();
-        if !candidates.is_empty() {
-            let kinds = reads.path_kinds(Some(root), &candidates).await?;
-            if kinds.len() != candidates.len() || kinds.contains(&PathKind::Outside) {
-                return Err(unavailable("cannot inspect rebase state directories"));
-            }
-            if kinds.iter().any(|kind| *kind != PathKind::Missing) {
-                refs.push("REBASE_HEAD");
-            }
-        }
+    if rebase_in_progress(reads, root).await? {
+        refs.push("REBASE_HEAD");
     }
     for reference in refs {
         if present(reference).await {

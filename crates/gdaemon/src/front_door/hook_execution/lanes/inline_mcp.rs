@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use gobby_core::admission::InProcessDispatchError;
+use gobby_core::admission::{AgentClaims, InProcessDispatchError};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
@@ -24,7 +24,9 @@ use gobby_workflows::engine::shown_items::{RECORD_VARIABLES, ShownItems};
 use serde_json::{Map, Value};
 
 use crate::mcp::dispatch::InstalledScope;
-use crate::mcp::in_process::call_for_hook_session;
+use crate::mcp::in_process::{
+    DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall, call_for_hook_session,
+};
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
@@ -39,11 +41,61 @@ const CACHED_TOOLS: [(&str, &str); 4] = [
     ("gobby-review-learning", "recall_review_lessons_for_files"),
     ("gobby-skills", "list_hubs"),
 ];
-/// How long a hook waits for a cached call, which goes on without it (mcp_injections.py:42).
-const INLINE_WAIT: Duration = Duration::from_secs(10);
-/// How long a cached call may run (mcp_injections.py:43).
-const CACHED_CALL_LIMIT: Duration = Duration::from_secs(30);
 const NO_CALLER: &str = "the hook has no session to call as";
+
+tokio::task_local! {
+    /// Present only while the admitted hook door evaluates its pass. A tokenless local hook
+    /// has an empty claim value. Other users of the rule driver have no value in scope.
+    pub(super) static VERIFIED_INLINE_AGENT: Option<AgentClaims>;
+}
+
+#[derive(Clone, Copy)]
+struct InlineLimits {
+    wait: Duration,
+    shared: Duration,
+    credential_ttl: i64,
+}
+
+impl Default for InlineLimits {
+    fn default() -> Self {
+        Self {
+            wait: Duration::from_secs(10),
+            shared: Duration::from_secs(30),
+            credential_ttl: DEFAULT_CREDENTIAL_TTL,
+        }
+    }
+}
+
+impl InlineLimits {
+    fn read(values: &Map<String, Value>) -> Result<Self, &'static str> {
+        let defaults = Self::default();
+        let duration = |key, default, max| match values.get(key) {
+            None => Ok(default),
+            Some(value) => value
+                .as_f64()
+                .filter(|value| *value > 0.0 && *value <= max)
+                .and_then(|value| Duration::try_from_secs_f64(value).ok())
+                .ok_or(key),
+        };
+        const TTL: &str = "hooks.inline_mcp_credential_ttl_seconds";
+        let credential_ttl = match values.get(TTL) {
+            None => defaults.credential_ttl,
+            Some(value) => value
+                .as_i64()
+                .filter(|value| (1..=60).contains(value))
+                .ok_or(TTL)?,
+        };
+        Ok(Self {
+            wait: duration("hooks.inline_mcp_wait_seconds", defaults.wait, 30.0)?,
+            shared: duration(
+                "hooks.inline_mcp_shared_timeout_seconds",
+                defaults.shared,
+                120.0,
+            )?,
+            credential_ttl,
+        })
+    }
+}
 
 /// Runs the tool calls one delivery's rules make, as the session that delivery is bound to. It
 /// alone fills the arguments and names the caller, and no rule judges the calls it runs.
@@ -55,6 +107,9 @@ pub(in crate::front_door) struct BoundCalls {
     scope: Arc<InstalledScope>,
     /// The row the calls run as. Absent, every call fails.
     session: Option<SessionBinding>,
+    agent: Option<AgentClaims>,
+    limits: Result<InlineLimits, &'static str>,
+    proxy_enabled: bool,
     prompt: Option<String>,
     project_path: Option<String>,
 }
@@ -66,11 +121,15 @@ impl BoundCalls {
         scope: Arc<InstalledScope>,
         delivery: &InlineMcpDelivery,
     ) -> Self {
+        let verified_hook = VERIFIED_INLINE_AGENT.try_with(Clone::clone);
         Self {
             pool,
             tools,
             scope,
             session: caller(delivery),
+            proxy_enabled: verified_hook.is_ok(),
+            agent: verified_hook.ok().flatten(),
+            limits: Ok(InlineLimits::default()),
             prompt: delivery.prompt.clone(),
             project_path: delivery.project_path.clone(),
         }
@@ -88,21 +147,28 @@ impl BoundCalls {
         let Some(session) = &self.session else {
             return Err(BoundCallError::NoResult(NO_CALLER));
         };
+        let limits = self.limits.map_err(BoundCallError::NoResult)?;
         let out_of_time = || BoundCallError::NoResult("the call ran out of time");
         // A timeout polls its call once before it looks at the clock.
         if timeout.is_some_and(|limit| limit.is_zero()) {
             return Err(out_of_time());
         }
-        let arguments = self.filled(session, arguments);
+        let filled = self.filled(session, arguments);
         let call = call_for_hook_session(
             &self.pool,
             &self.tools,
             session,
             (server, tool),
-            arguments,
+            filled,
             (
                 &self.scope,
                 tokio::time::Instant::now() + scope_budget(timeout),
+                self.proxy_enabled.then_some(HookProxyCall {
+                    agent: self.agent.as_ref(),
+                    rule_arguments: Some(arguments),
+                    timeout,
+                    credential_ttl: limits.credential_ttl,
+                }),
             ),
         );
         let answer = match timeout {
@@ -168,12 +234,21 @@ pub(in crate::front_door) fn caller(delivery: &InlineMcpDelivery) -> Option<Sess
 /// The fixed text of a call that got no answer. It never quotes the tool or the backend.
 fn refusal(error: &InProcessDispatchError) -> &'static str {
     match error {
+        InProcessDispatchError::Refused {
+            code: HOOK_NO_CALLER,
+            ..
+        } => NO_CALLER,
         InProcessDispatchError::SeamUnavailable => "the tool is not available to this hook",
         InProcessDispatchError::ArgumentsRefused(_) => "the call's arguments were refused",
         InProcessDispatchError::Unauthorized | InProcessDispatchError::Refused { .. } => {
             "the hook's session may not make this call"
         }
-        _ => "the call failed",
+        InProcessDispatchError::Timeout => "the call ran out of time",
+        InProcessDispatchError::DispatchUnknown => "the call may have run but its answer was lost",
+        InProcessDispatchError::Status { .. } => "the compatibility endpoint refused the call",
+        InProcessDispatchError::TooLarge => "the call or its answer exceeded its size limit",
+        InProcessDispatchError::Decode => "the call's answer could not be decoded",
+        InProcessDispatchError::NoOutboundForm => "the call has no compatible credential",
     }
 }
 
@@ -202,6 +277,11 @@ pub(in crate::front_door) struct InlineMcpPort {
 }
 
 impl InlineMcpPort {
+    pub(in crate::front_door) fn with_config(mut self, values: &Map<String, Value>) -> Self {
+        self.calls.limits = InlineLimits::read(values);
+        self
+    }
+
     pub(in crate::front_door) fn new(
         pool: Arc<Pool>,
         tools: NativeToolsSlot,
@@ -246,12 +326,20 @@ impl InlineMcpPort {
     /// its own task when this hook stops waiting (mcp_injections.py:130-226).
     async fn shared(&self, call: &InlineMcpCall) -> InlineMcpOutcome {
         let Some(session) = &self.calls.session else {
+            warn_failed(call, &BoundCallError::NoResult(NO_CALLER));
             return InlineMcpOutcome::Failed(NO_CALLER.to_owned());
+        };
+        let limits = match self.calls.limits {
+            Ok(limits) => limits,
+            Err(key) => {
+                warn_failed(call, &BoundCallError::NoResult(key));
+                return InlineMcpOutcome::Failed(key.to_owned());
+            }
         };
         let key = CallKey::new(session.session_id, call);
         let wait = own_limit(call)
             .filter(|own| !own.is_zero())
-            .map_or(INLINE_WAIT, |own| own.min(INLINE_WAIT));
+            .map_or(limits.wait, |own| own.min(limits.wait));
         let running = match self.results.lookup(&key, Instant::now() + wait) {
             Lookup::Filled(result) => return InlineMcpOutcome::Succeeded(result),
             Lookup::Running(running) => running,
@@ -259,13 +347,13 @@ impl InlineMcpPort {
                 let (calls, call) = (self.calls.clone(), call.clone());
                 // The call's writes keep the write fence binding its hook entered with.
                 tokio::spawn(FenceCapture::carry(async move {
-                    let limit = Some(CACHED_CALL_LIMIT);
+                    let limit = Some(limits.shared);
                     let answer = calls
                         .call(&call.server, &call.tool, &call.arguments, limit)
                         .await;
                     match answer {
                         Ok(result) => run.fill(result),
-                        Err(_) => warn_failed(&call),
+                        Err(error) => warn_failed(&call, &error),
                     }
                 }));
                 running
@@ -290,22 +378,29 @@ impl InlineMcp for InlineMcpPort {
                 return self.shared(call).await;
             }
             let left = self.deadline.saturating_duration_since(Instant::now());
-            let limit = own_limit(call).map_or(left, |own| own.min(left));
+            let cap = self
+                .calls
+                .limits
+                .map_or(left, |limits| left.min(limits.wait));
+            let limit = own_limit(call).map_or(cap, |own| own.min(cap));
             let answer = self
                 .calls
                 .call(&call.server, &call.tool, &call.arguments, Some(limit))
                 .await;
             let error = match answer {
                 Ok(result) => return InlineMcpOutcome::Succeeded(result),
-                Err(BoundCallError::Reported(answer)) => answer
+                Err(error) => error,
+            };
+            warn_failed(call, &error);
+            let reason = match error {
+                BoundCallError::Reported(answer) => answer
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_owned(),
-                Err(BoundCallError::NoResult(reason)) => reason.to_owned(),
+                BoundCallError::NoResult(reason) => reason.to_owned(),
             };
-            warn_failed(call);
-            InlineMcpOutcome::Failed(error)
+            InlineMcpOutcome::Failed(reason)
         })
     }
 
@@ -358,13 +453,18 @@ fn own_limit(call: &InlineMcpCall) -> Option<Duration> {
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
 }
 
-/// The tool's own error stays out of the log.
-fn warn_failed(call: &InlineMcpCall) {
+fn warn_failed(call: &InlineMcpCall, error: &BoundCallError) {
+    let (variant, reason) = match error {
+        BoundCallError::Reported(_) => ("Reported", "the tool reported a failure"),
+        BoundCallError::NoResult(reason) => ("NoResult", *reason),
+    };
     tracing::warn!(
         target: "gobby.hooks",
         server = %call.server,
         tool = %call.tool,
         rule = %call.rule_name,
+        variant,
+        reason,
         "inline tool call failed"
     );
 }

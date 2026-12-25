@@ -1,6 +1,7 @@
 mod support;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -15,15 +16,15 @@ use gobby_tasks::family::TasksFamily;
 use gobby_tasks::write::create::{NewTask, create_task};
 use gobby_tasks::write::crud::{DeleteMode, Deleted, TaskPatch, Updated, delete_task, update_task};
 use gobby_tasks::write::dependencies::{DependencyType, add_dependency, remove_dependency};
+#[cfg(unix)]
 use gobby_tasks::write::update::{UpdateCheck, update_checked};
 use gobby_tasks::write::{ProtectionRefusal, WriteError, protection_refusal};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
-use support::{
-    BLOCKED, BLOCKED_CHILD, BLOCKER, CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT,
-    with_database_url,
-};
+#[cfg(unix)]
+use support::FOREIGN_PROJECT;
+use support::{BLOCKED, BLOCKED_CHILD, BLOCKER, CHILD, FOREIGN, PROJECT, ROOT, with_database_url};
 
 macro_rules! recording {
     ($name:literal) => {
@@ -679,6 +680,7 @@ impl Checkout {
     }
 
     /// Leaves one project update recovery entry pending, and returns its directory.
+    #[cfg(unix)]
     fn pend_recovery(&self) -> Result<PathBuf> {
         let recovery = self.0.join(".gobby/.project-update-recovery");
         fs::create_dir(&recovery)?;
@@ -800,6 +802,7 @@ async fn assert_policy_unavailable(client: &Client, pool: &Pool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn seam_policy_refuses_pending_recovery() -> Result<()> {
     with_write_database(async |client, pool| {
@@ -815,6 +818,7 @@ fn seam_policy_refuses_pending_recovery() -> Result<()> {
 
 /// CHILD's own project has a readable policy; its parent is FOREIGN, whose project has a
 /// recovery entry pending. Returns both checkouts and the recovery directory.
+#[cfg(unix)]
 async fn seed_ancestor_recovery(client: &Client) -> Result<([Checkout; 2], PathBuf)> {
     let own = Checkout::create(client, "{}").await?;
     let ancestor = Checkout::create_for(client, FOREIGN_PROJECT, "{}").await?;
@@ -828,6 +832,7 @@ async fn seed_ancestor_recovery(client: &Client) -> Result<([Checkout; 2], PathB
     Ok(([own, ancestor], recovery))
 }
 
+#[cfg(unix)]
 fn assert_pending_recovery<T: std::fmt::Debug>(result: &Result<T, WriteError>) {
     assert!(
         matches!(result, Err(WriteError::PolicyUnavailable(cause)) if cause.contains("PendingRecovery")),
@@ -835,6 +840,7 @@ fn assert_pending_recovery<T: std::fmt::Debug>(result: &Result<T, WriteError>) {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn seam_policy_refuses_pending_recovery_in_an_ancestors_project() -> Result<()> {
     with_write_database(async |client, pool| {
@@ -849,6 +855,7 @@ fn seam_policy_refuses_pending_recovery_in_an_ancestors_project() -> Result<()> 
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn seam_update_refuses_pending_recovery_in_an_ancestors_project() -> Result<()> {
     with_write_database(async |client, pool| {

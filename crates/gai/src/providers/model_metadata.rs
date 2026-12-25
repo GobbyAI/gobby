@@ -10,9 +10,10 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::capabilities::coverage::CoverageAudit;
-use crate::host::{AiHost, HostRequest, HostTimeouts};
+use crate::host::{AiHost, HostRequest, HostResponse, HostTimeouts, TransportError};
 
-const REGISTRY_URL: &str = "https://openrouter.ai/api/v1/models";
+/// The public catalog endpoint used without provider credentials.
+pub const REGISTRY_URL: &str = "https://openrouter.ai/api/v1/models";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const INSERT: &str = "
@@ -50,7 +51,16 @@ pub async fn refresh_model_metadata(
     host: &dyn AiHost,
     auditor: Option<&dyn CoverageAudit>,
 ) -> bool {
-    let Some(payload) = fetch_payload(host).await else {
+    refresh_model_metadata_with(pool, async |request| host.send(request).await, auditor).await
+}
+
+/// Refresh using a sender dedicated to the public registry.
+pub async fn refresh_model_metadata_with(
+    pool: &Pool,
+    send: impl AsyncFnOnce(HostRequest) -> Result<HostResponse, TransportError>,
+    auditor: Option<&dyn CoverageAudit>,
+) -> bool {
+    let Some(payload) = fetch_payload(send).await else {
         tracing::warn!("Model metadata fetch failed; retaining cached metadata");
         return false;
     };
@@ -76,9 +86,12 @@ pub async fn refresh_model_metadata(
     true
 }
 
-async fn fetch_payload(host: &dyn AiHost) -> Option<Value> {
-    let response = timeout(FETCH_TIMEOUT, async {
-        host.send(HostRequest {
+async fn fetch_payload(
+    send: impl AsyncFnOnce(HostRequest) -> Result<HostResponse, TransportError>,
+) -> Option<Value> {
+    let response = timeout(
+        FETCH_TIMEOUT,
+        send(HostRequest {
             method: Method::GET,
             url: REGISTRY_URL.into(),
             headers: Default::default(),
@@ -87,9 +100,8 @@ async fn fetch_payload(host: &dyn AiHost) -> Option<Value> {
                 connect: FETCH_TIMEOUT,
                 read: FETCH_TIMEOUT,
             },
-        })
-        .await
-    })
+        }),
+    )
     .await
     .ok()?
     .ok()?;

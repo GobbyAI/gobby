@@ -22,7 +22,24 @@ use gobby_sessions::open_tool_errors::normalize_open_tool_error_records;
 use serde_json::{Map, Value};
 
 mod persistence;
-pub use persistence::track_tool_outcome;
+pub use persistence::{
+    track_executed_gateway_outcome, track_pre_dispatch_failure, track_tool_outcome,
+};
+
+/// The original gateway call's identity, shared by pre-dispatch and executed outcomes.
+pub fn gateway_identity(
+    server: &str,
+    tool: &str,
+    arguments: &Map<String, Value>,
+) -> OpenToolErrorIdentity {
+    OpenToolErrorIdentity {
+        tool: bounded_identity(&format!("{server}/{tool}")),
+        target: extract_target_key(
+            &Map::from_iter([("tool_name".into(), Value::String(tool.to_owned()))]),
+            arguments,
+        ),
+    }
+}
 
 /// tool_error_tracker.py:26, `_COMMAND_PREFIX_CHARS`.
 const COMMAND_PREFIX_CHARS: usize = 80;

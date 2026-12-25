@@ -30,7 +30,9 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,14 +50,16 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 
+#[cfg(unix)]
+use super::PROBE_RUN_DATABASE_URL;
 use super::backend::WsHop;
 use super::corpus::parse_case;
 use super::corpus_pilot::V3_KEY_ORDER;
 use super::differential::{DifferentialError, Extras, run_leg};
 use super::large_body::{LARGE_BODY_BYTES, expand, placeholder};
 use super::{
-    Case, DriverError, Observation, PROBE_RUN_DATABASE_URL, Replay, TEXT_FIN, Transports, classify,
-    expand_token, expanded, frame, no_waivers, observe, open_window, v3_case,
+    Case, DriverError, Observation, Replay, TEXT_FIN, Transports, classify, expand_token, expanded,
+    frame, no_waivers, observe, open_window, v3_case,
 };
 use crate::common::TIMEOUT;
 
@@ -69,6 +73,7 @@ const CLIENT_LEG_REFUSAL: &str = "client leg changed the invocation frames";
 /// The daemon the entry-point tests name, so their CLI case runs its entry point instead of being
 /// answered from its recording. Nothing listens there, and the help case never dials it. Its port
 /// is not one the probes print, so the run's port alias leaves their output alone.
+#[cfg(unix)]
 const PROBE_DAEMON_URL: &str = "http://127.0.0.1:9";
 
 /// Flips the first byte of each client chunk: a rewrite that keeps the length of the bytes.
@@ -79,6 +84,7 @@ fn flip_first_byte(bytes: &mut [u8]) {
 }
 
 /// An executable `gobby` stand-in whose only output is `text` and a zero exit.
+#[cfg(unix)]
 fn probe_script(dir: &Path, text: &str) -> PathBuf {
     let path = dir.join("gobby-probe");
     std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{text}'\n")).expect("write probe");
@@ -185,6 +191,7 @@ async fn a_ws_client_leg_without_a_hop_is_the_invocation() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_cli_case_observes_the_stdout_of_its_entry_point() {
     let (_, case) = v3_case("cli_schema_help.json");
     let dir = tempfile::tempdir().expect("probe dir");
@@ -207,6 +214,7 @@ async fn a_cli_case_observes_the_stdout_of_its_entry_point() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_missing_cli_entry_point_is_a_typed_error_naming_the_case_and_the_path() {
     // An unsynced checkout has no `.venv`, so the entry point a CLI case runs is absent.
     let (_, case) = v3_case("cli_schema_help.json");
@@ -240,6 +248,7 @@ async fn a_missing_cli_entry_point_is_a_typed_error_naming_the_case_and_the_path
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn an_entry_point_whose_interpreter_is_gone_is_a_typed_error_naming_the_interpreter() {
     // A venv whose interpreter was removed keeps its entry point, whose `#!` line names it.
     let (_, case) = v3_case("cli_schema_help.json");
@@ -268,6 +277,7 @@ async fn an_entry_point_whose_interpreter_is_gone_is_a_typed_error_naming_the_in
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn an_entry_point_whose_bare_name_interpreter_is_gone_names_that_interpreter() {
     // A `#!` line with a relative interpreter name resolves against the working directory, where
     // no file of that name exists, so the spawn fails and the error names the interpreter.
@@ -302,6 +312,7 @@ async fn an_entry_point_whose_bare_name_interpreter_is_gone_names_that_interpret
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn the_debug_form_of_a_missing_entry_point_carries_the_sync_hint() {
     // The replay loops report a failed observation with `{:?}` or `expect`, which print Debug.
     let (_, case) = v3_case("cli_schema_help.json");
@@ -327,6 +338,7 @@ async fn the_debug_form_of_a_missing_entry_point_carries_the_sync_hint() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn the_replayed_cli_runs_with_test_protection_set() {
     let (_, case) = v3_case("cli_schema_help.json");
     let dir = tempfile::tempdir().expect("probe dir");
@@ -737,7 +749,7 @@ async fn large_body_leg(case: &Case) -> (Result<Observation, DifferentialError>,
 
 /// The leg of the large-body case sends the expanded request body byte for byte and observes the
 /// echoed generated text as its placeholder again.
-async fn assert_large_body_leg(platform: bool) {
+async fn large_body_leg_description(platform: bool) -> String {
     let case = large_body_case(platform);
     let request = case.request.clone().expect("a request");
     let sent =
@@ -756,10 +768,15 @@ async fn assert_large_body_leg(platform: bool) {
         sent.len()
     );
     let leg = leg.expect("the proxy leg");
-    let description = leg.response["body"]["description"]
+    leg.response["body"]["description"]
         .as_str()
         .unwrap_or_default()
-        .to_owned();
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_large_body_differential_leg_sends_the_generated_text_and_observes_its_placeholder() {
+    let description = large_body_leg_description(false).await;
     assert!(
         description == placeholder(LARGE_BODY_BYTES),
         "the leg's observed description is {} characters, not its placeholder",
@@ -768,12 +785,12 @@ async fn assert_large_body_leg(platform: bool) {
 }
 
 #[tokio::test]
-async fn a_large_body_differential_leg_sends_the_generated_text_and_observes_its_placeholder() {
-    assert_large_body_leg(false).await;
-}
-
-#[tokio::test]
 async fn a_large_body_platform_differential_leg_sends_the_generated_text_and_observes_its_placeholder()
  {
-    assert_large_body_leg(true).await;
+    let description = large_body_leg_description(true).await;
+    assert!(
+        description == placeholder(LARGE_BODY_BYTES),
+        "the leg's observed description is {} characters, not its placeholder",
+        description.len()
+    );
 }

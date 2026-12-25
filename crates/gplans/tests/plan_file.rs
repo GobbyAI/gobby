@@ -40,8 +40,8 @@ fn fixture() -> Result<Fixture> {
 }
 
 fn refusal(root: &Path, plan: &Path) -> String {
-    match read_plan_file(root, plan) {
-        Ok(bytes) => format!("read {} bytes", bytes.len()),
+    match read_plan_file(root, plan, PLAN.len() as u64) {
+        Ok(read) => format!("read {} bytes", read.bytes.len()),
         Err(outcome) => format!("{outcome:?}"),
     }
 }
@@ -63,15 +63,35 @@ fn failure(text: &str) -> Value {
 #[test]
 fn reads_a_relative_plan_inside_the_checkout() -> Result<()> {
     let fixture = fixture()?;
-    let bytes = read_plan_file(&fixture.root, Path::new("docs/plan.md"));
+    let bytes = read_plan_file(&fixture.root, Path::new("docs/plan.md"), PLAN.len() as u64)
+        .map(|read| read.bytes);
     assert_eq!(bytes.ok().as_deref(), Some(PLAN));
+    Ok(())
+}
+
+#[test]
+fn accepts_exact_limit_and_rejects_one_byte_more() -> Result<()> {
+    let fixture = fixture()?;
+    let path = Path::new("docs/plan.md");
+    let limit = PLAN.len() as u64;
+    let exact = read_plan_file(&fixture.root, path, limit).ok();
+    assert_eq!(exact.as_ref().map(|read| read.bytes.as_slice()), Some(PLAN));
+    assert!(matches!(
+        read_plan_file(&fixture.root, path, limit - 1),
+        Err(PlanFileOutcome::TooLarge)
+    ));
     Ok(())
 }
 
 #[test]
 fn reads_an_absolute_plan_inside_the_checkout() -> Result<()> {
     let fixture = fixture()?;
-    let bytes = read_plan_file(&fixture.root, &fixture.root.join("docs/plan.md"));
+    let bytes = read_plan_file(
+        &fixture.root,
+        &fixture.root.join("docs/plan.md"),
+        PLAN.len() as u64,
+    )
+    .map(|read| read.bytes);
     assert_eq!(bytes.ok().as_deref(), Some(PLAN));
     Ok(())
 }
@@ -86,7 +106,8 @@ fn reads_a_plan_whose_name_is_not_utf8() -> Result<()> {
     let fixture = fixture()?;
     let name = OsStr::from_bytes(b"docs/plan-\xff.md");
     fs::write(fixture.root.join(name), PLAN)?;
-    let bytes = read_plan_file(&fixture.root, Path::new(name));
+    let bytes =
+        read_plan_file(&fixture.root, Path::new(name), PLAN.len() as u64).map(|read| read.bytes);
     assert_eq!(bytes.ok().as_deref(), Some(PLAN));
     Ok(())
 }

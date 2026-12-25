@@ -6,6 +6,7 @@
 //! backend, `down` against `common::refused_addr`, which refuses connections at once.
 
 use super::common;
+use super::http_replay::Door;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -471,7 +472,18 @@ async fn replay_in_declared_backend_state(
         BTreeMap::new()
     } else {
         let backend = parity(family_field(manifest, family, "parity"));
-        BTreeMap::from([(family.to_owned(), backend)])
+        // A proxy family forwards every request unchanged, so the live family whose prefix
+        // owns the request path is proxied with it, whatever its compiled default (#27132).
+        let owner = (backend == RouteBackend::Proxy)
+            .then(|| {
+                Door::compiled().path_owner(case["request"]["path"].as_str().expect("request path"))
+            })
+            .flatten();
+        [Some(family), owner]
+            .into_iter()
+            .flatten()
+            .map(|name| (name.to_owned(), backend))
+            .collect()
     };
     let front_door = start_front_door(backend_addr, routes).await;
 
@@ -660,16 +672,8 @@ fn search_run_database(
     let url = database_url_for_tests().expect("DATABASE_URL must name the isolated test hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("isolated test hub");
-    let run = gobby_test_support::database::start_run_database(&guard).expect("start run database");
+    let run = crate::fixture_database::migrated_database(&guard).expect("start run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect run database");
-    gobby_core::schema::SchemaRunner::new(&mut client, "public")
-        .expect("schema runner")
-        .with_catalog_lock_wait(
-            gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            gobby_core::schema::SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-        )
-        .apply()
-        .expect("apply schema");
     for (home, active_values) in [
         (home, json!({"code_index.graph_enabled": false})),
         (disabled_home, json!({"code_index.enabled": false})),

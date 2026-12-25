@@ -10,6 +10,7 @@ use super::{HookMutationScope, HookRows, RowEffect};
 use crate::model::SessionRow;
 use crate::mutate::{blocking_references, delete_row_in};
 use crate::store::SELECT_SESSIONS;
+use crate::variables::HAS_UNCLAIMED_EDITS;
 
 pub enum CompactRecovery {
     Recovered(String),
@@ -211,10 +212,14 @@ pub(super) async fn retained(tx: &Transaction<'_>, id: Uuid) -> Result<bool, Tra
     if !blocking_references(tx, id).await?.is_empty()
         || tx
             .query_one(
-                "SELECT EXISTS (SELECT 1 FROM memories WHERE source_session_id = $1)
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM memories WHERE source_session_id = $1)
                      OR EXISTS (SELECT 1 FROM pending_interactions WHERE session_id = $1)
                      OR EXISTS (SELECT 1 FROM inter_session_messages
-                                WHERE from_session = $1 OR to_session = $1)",
+                                WHERE from_session = $1 OR to_session = $1)
+                     OR EXISTS (SELECT 1 FROM session_variables sv
+                                WHERE sv.session_id = $1 AND {HAS_UNCLAIMED_EDITS})"
+                ),
                 &[&id],
             )
             .await?

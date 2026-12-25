@@ -25,16 +25,22 @@ use super::{BackendSupervisor, SupervisorExit};
 use crate::cron_runtime::{CronBinding, CronLease, CronRuntime};
 use crate::lifecycle::ownership::{OwnerKey, OwnerSelection};
 use crate::lifecycle::stop::budget::{StopBudget, T1_JOBS, T2_LEASE, T3_GUARD, T4_SERVICES};
+#[cfg(unix)]
 use crate::lifecycle::worker_channel::WorkerAttachment;
-use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
+#[cfg(unix)]
+use crate::lifecycle::worker_exchange::retire_applies;
+use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire};
 use crate::lifecycle::worker_handshake::RunnerMode;
-use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
+#[cfg(unix)]
+use crate::lifecycle::worker_ops::StopFlag;
+use crate::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
+#[cfg(unix)]
+use crate::periodic::Attachment;
 use crate::periodic::driver::{DRAIN_BOUND, LEASE_LOSS_BOUND, NATIVE_STOP_BOUND};
 use crate::periodic::natives::{self, CohortPolicy, NativeContext, NativeEntry};
 use crate::periodic::registry::CohortRefusal;
 use crate::periodic::{
-    self, AdmissionDeps, Attachment, DriverHandle, GroupSpec, NativeStep, Registry, SegmentSpec,
-    agent_monitor,
+    self, AdmissionDeps, DriverHandle, GroupSpec, NativeStep, Registry, SegmentSpec, agent_monitor,
 };
 use crate::serve::ServingRegistration;
 
@@ -689,6 +695,7 @@ impl BackendSupervisor {
     /// publishes its client, and attaches the generation to the periodic driver with this
     /// spawn's succeeded recovery slots and the runs they held. A child that serves no worker
     /// attaches nothing.
+    #[cfg(unix)]
     pub(super) fn attach_generation(&self, worker: WorkerAttachment, flag: StopFlag) {
         let WorkerAttachment {
             link, mut session, ..
@@ -757,6 +764,7 @@ impl BackendSupervisor {
     }
 
     /// Whether `retire` names the attached generation. Any other Retire is stale.
+    #[cfg(unix)]
     pub(super) fn retire_is_current(&self, retire: Retire) -> bool {
         let attached = lock(&self.lease_work.attached)
             .as_ref()
@@ -767,6 +775,7 @@ impl BackendSupervisor {
     /// Sends a stopping worker no further frame: the attached exchange takes no new request
     /// and answers every unbegun one `Closed`, so the periodic groups and any admission still
     /// waiting end without writing. The link stays open, so the worker finishes its own stop.
+    #[cfg(unix)]
     pub(super) fn stop_generation_frames(&self) {
         if let Some(exchange) = lock(&self.lease_work.attached).as_ref() {
             exchange.stop_admission();
@@ -775,6 +784,7 @@ impl BackendSupervisor {
 
     /// Ends the attached generation once its worker is gone or being replaced: the watch reads
     /// `None`, the periodic driver detaches it, and its exchange driver retires as it drops.
+    #[cfg(unix)]
     pub(super) fn end_generation(&self) {
         let Some(exchange) = self.take_for_stop() else {
             return;
@@ -787,6 +797,7 @@ impl BackendSupervisor {
     /// and leaves both client watches published, so a call during the stop meets the fence.
     /// A Retire for the taken generation is stale from here on, and so is a lifecycle claim
     /// admitted under it.
+    #[cfg(unix)]
     pub(super) fn take_for_stop(&self) -> Option<ExchangeDriver> {
         self.stop.retire_admission();
         if let Some(cron) = lock(&self.lease_work.cron_lease).as_ref() {
@@ -797,6 +808,7 @@ impl BackendSupervisor {
 
     /// Ends a generation taken by [`Self::take_for_stop`] once its worker is reaped: both
     /// watches read `None` and the periodic driver detaches it.
+    #[cfg(unix)]
     pub(super) fn end_taken_generation(&self, generation: u64) {
         self.lease_work.exchange.send_replace(None);
         self.lease_work.ops.send_replace(None);

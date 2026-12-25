@@ -126,6 +126,7 @@ struct NativeStartLifecycle<'a> {
     predecessor: Option<StartRow>,
     input: NativeStartInputs<'a>,
     terminal: &'a dyn StartTerminalEffects,
+    binding: Option<(Uuid, HookMutationScope)>,
 }
 
 struct ClearClaims<'a>(&'a Pool);
@@ -149,8 +150,20 @@ pub async fn materialize_native_session_start(
     scope: &LifecycleScope,
     admission: StartDisposition,
     rows: &NativeStartRows<'_>,
+    input: NativeStartInputs<'_>,
+    terminal: &dyn StartTerminalEffects,
+) -> Result<MaterializedStart, HandlerError> {
+    materialize_with_binding(event, scope, admission, rows, input, terminal, None).await
+}
+
+pub(crate) async fn materialize_with_binding(
+    event: &mut HookEvent,
+    scope: &LifecycleScope,
+    admission: StartDisposition,
+    rows: &NativeStartRows<'_>,
     mut input: NativeStartInputs<'_>,
     terminal: &dyn StartTerminalEffects,
+    binding: Option<(Uuid, HookMutationScope)>,
 ) -> Result<MaterializedStart, HandlerError> {
     if !rows.rows.is_local_session_start(scope.machine) {
         return Ok(MaterializedStart::Refuse(
@@ -191,6 +204,7 @@ pub async fn materialize_native_session_start(
         predecessor,
         input,
         terminal,
+        binding,
     };
     materialize_session_start(event, scope, admission, &ports).await
 }
@@ -218,7 +232,7 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
         write: SessionStartWrite<'a>,
         transcript: Option<&'a str>,
     ) -> BoxFut<'a, Result<StartWrite, HandlerError>> {
-        Box::pin(self.rows.start_write(
+        Box::pin(self.rows.start_write_with_binding(
             event,
             scope,
             write,
@@ -226,6 +240,7 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
             HookRegistration {
                 ..self.input.registration
             },
+            self.binding,
         ))
     }
 
@@ -299,6 +314,9 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
                 }
                 ExpireStaleTerminal => return Err(unavailable()),
                 ExpireRegisteredParent => {
+                    if self.binding.is_some() {
+                        return Ok(());
+                    }
                     let RegistrationParent::Explicit(Some(parent)) =
                         &self.input.registration.parent
                     else {
@@ -579,6 +597,19 @@ impl NativeStartRows<'_> {
         transcript: Option<&str>,
         registration: HookRegistration<'_>,
     ) -> Result<StartWrite, HandlerError> {
+        self.start_write_with_binding(event, scope, request, transcript, registration, None)
+            .await
+    }
+
+    async fn start_write_with_binding(
+        &self,
+        event: &HookEvent,
+        scope: &LifecycleScope,
+        request: SessionStartWrite<'_>,
+        transcript: Option<&str>,
+        registration: HookRegistration<'_>,
+        binding: Option<(Uuid, HookMutationScope)>,
+    ) -> Result<StartWrite, HandlerError> {
         let answer = |id: Option<Uuid>| id.map_or(StartWrite::Unavailable, StartWrite::Row);
         if event.event_type != HookEventType::SessionStart
             || event
@@ -594,6 +625,27 @@ impl NativeStartRows<'_> {
             return Ok(StartWrite::Unavailable);
         }
         let source = event.source.as_str();
+        if let Some(binding) = binding {
+            // A detached delivery can refresh only its admitted row. The other start
+            // dispositions require a live proof of the caller.
+            if !matches!(request, SessionStartWrite::Register { .. }) {
+                return Ok(StartWrite::Unavailable);
+            }
+            let result = self
+                .rows
+                .register_bound_session(
+                    HookRegistration {
+                        external_id: observed,
+                        source,
+                        transcript_path: transcript,
+                        ..registration
+                    },
+                    binding,
+                )
+                .await
+                .map_err(|_| unavailable())?;
+            return result.map(StartWrite::Row).ok_or_else(unavailable);
+        }
         match request {
             SessionStartWrite::Register { .. } => self
                 .rows

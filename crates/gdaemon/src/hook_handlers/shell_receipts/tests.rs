@@ -368,8 +368,21 @@ async fn registered_receipts_persist_and_overlap_only_on_the_bound_machine() -> 
         .register(root, "caller", &before, binding, 650.0)
         .await?;
     let caller_vars = variables(&pool, OWNER).await?;
+    // Each registration carries its own token: the one a settlement reads back. The rest of the
+    // receipt is exact.
+    let admitted = Store::current_registration(&caller.read().await?, "caller")
+        .ok_or_else(|| anyhow::anyhow!("a settlement reads no registration token"))?;
+    anyhow::ensure!(
+        Uuid::parse_str(&admitted).is_ok(),
+        "the registration token is no UUID: {admitted}"
+    );
+    let mut receipt = caller_vars["worktree_shell_calls"]["caller"].clone();
+    let registration = receipt
+        .as_object_mut()
+        .and_then(|receipt| receipt.remove("registration"));
+    assert_eq!(registration, Some(json!(admitted)));
     assert_eq!(
-        caller_vars["worktree_shell_calls"]["caller"],
+        receipt,
         json!({"root": root, "started_at": 650.0, "attributable": true, "overlapped": true,
             "dirty": {"a.txt": "digest"}, "task_started_at": 30.0}),
         "the admitted worktree receipt must exist and hold the recorded overlap"

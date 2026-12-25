@@ -2,23 +2,30 @@
 //! (`tests/contracts/test_cli_text_aliases.py`) through the shared vector file, and through a
 //! replayed CLI case whose run prints its own home, daemon port and ids.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+#[cfg(unix)]
 use super::corpus::parse_case;
 use super::text_alias::{
     TextAliasError, account_uid, alias_external_argv, alias_response, alias_texts, run_text,
     with_run_database,
 };
-use super::{PROBE_RUN_DATABASE_URL, read_value, v3_case};
-use super::{Replay, Transports, classify, contracts_dir, no_waivers, observe, open_window};
+#[cfg(unix)]
+use super::{
+    PROBE_RUN_DATABASE_URL, Replay, Transports, classify, no_waivers, observe, open_window, v3_case,
+};
+use super::{contracts_dir, read_value};
 
 /// The number of vectors in `cli_text_alias_vectors.json`.
 const VECTOR_COUNT: usize = 20;
 
 /// A loopback daemon URL away from the operator's ports. The probe never dials it.
+#[cfg(unix)]
 const TARGET_URL: &str = "http://127.0.0.1:39118";
 
 fn texts(value: &Value) -> Vec<String> {
@@ -255,6 +262,7 @@ fn a_cli_response_aliases_stdout_then_stderr_as_one_unit_and_keeps_its_exit() {
 
 /// Writes an executable `gobby` stand-in under `dir` that prints its home, its daemon URL and a
 /// fixed id on stdout, and the id again on stderr, using shell builtins only.
+#[cfg(unix)]
 fn run_text_probe(dir: &Path) -> PathBuf {
     let path = dir.join("gobby-run-text-probe");
     std::fs::write(
@@ -273,6 +281,7 @@ fn run_text_probe(dir: &Path) -> PathBuf {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_replayed_cli_case_matches_a_recording_whose_home_daemon_port_and_ids_are_aliased() {
     let (mut value, _) = v3_case("cli_schema_help.json");
     value["response"] = json!({

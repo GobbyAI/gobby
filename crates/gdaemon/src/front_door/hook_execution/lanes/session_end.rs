@@ -5,18 +5,26 @@
 
 use std::sync::Arc;
 
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use anyhow::anyhow;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use gobby_agents::runs::completion::CompletionDelivery;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use gobby_agents::session_end_decision::SessionEndAction;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use gobby_agents::termination::{EndedRunAction, EndedRunOutcome};
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use gobby_core::postgres_pool::Pool;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use gobby_sessions::hook_rows::HookMutationScope;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::processor::Processor;
 
 use super::LaneHandles;
 use crate::hook_handlers::composer::end_ports::{EndDecision, EndServices};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use crate::hook_session_end::{
     RowEndedRun, SessionEndReleases, SessionEndTermination, terminate_session_end_run,
 };
@@ -60,6 +68,7 @@ pub(super) fn end_services(handles: &LaneHandles) -> Arc<dyn EndServices + Send 
 /// read in the same pass after Python's four guards; `attested_turns` is 0 for a run of this
 /// machine and the child's turn generation for a node's run. Python flushes no transcript
 /// here, so neither does this. A run that cannot be decided is an error and ends nothing.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) async fn complete_dead_run(
     handles: &LaneHandles,
     delivery: &dyn CompletionDelivery,
@@ -118,6 +127,7 @@ pub(crate) async fn complete_dead_run(
 
 /// Whether `run`'s session still names it, in `scope`, and the run names that session as its
 /// child or names none yet (spawn records the child after launch). `None` when the run is gone.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 async fn still_bound(
     pool: &Pool,
     run: &RowEndedRun,

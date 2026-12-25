@@ -5,11 +5,14 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use gobby_code::node::hub::job_maintenance::ReconcileOutcome;
 use gobby_codeindex::jobs::breaker::{BreakerLimits, BreakerState, Monotonic, SyncCircuitBreaker};
@@ -751,6 +754,8 @@ fn step_reports_a_failed_pass_and_still_waits_the_interval() {
 
 // --- the `gcode index` child (gcode_gateway.py:429-444) ---
 
+// These fixtures execute a chmod'd POSIX shell script as gcode.
+#[cfg(unix)]
 fn fake_gcode(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("gcode");
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake gcode");
@@ -758,6 +763,7 @@ fn fake_gcode(dir: &Path, body: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn reindex(body: &str, timeout: Duration) -> Reindex {
     let dir = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
@@ -787,6 +793,7 @@ fn installed_reindexer_runs_the_managed_gcode() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn reindex_runs_python_argv_with_the_launch_environment() {
     let dir = TempDir::new().unwrap();
@@ -819,6 +826,7 @@ printf 'marker=%s\n' "$MAINT_MARKER" >> "$MAINT_RECORD""#;
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn exit_three_is_a_busy_index_lock() {
     let outcome = reindex(
@@ -830,6 +838,7 @@ fn exit_three_is_a_busy_index_lock() {
 }
 
 /// Python raises the config error from the command's stderr before it reads exit 3.
+#[cfg(unix)]
 #[test]
 fn unreachable_daemon_config_wins_over_any_exit_status() {
     for exit in [1, 3] {
@@ -847,6 +856,7 @@ fn unreachable_daemon_config_wins_over_any_exit_status() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_project_gcode_does_not_know_is_project_not_found() {
     let outcome = reindex(
@@ -857,6 +867,7 @@ fn a_project_gcode_does_not_know_is_project_not_found() {
     assert_eq!(failure_kind(&outcome), FailureKind::ProjectNotFound);
 }
 
+#[cfg(unix)]
 #[test]
 fn any_other_failed_exit_is_a_command_failure_without_its_credentials() {
     let outcome = reindex(
@@ -876,6 +887,7 @@ fn any_other_failed_exit_is_a_command_failure_without_its_credentials() {
     assert!(!failure.detail.contains("hunter2"), "{}", failure.detail);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_reindex_past_its_timeout_is_stopped_as_a_timeout() {
     let started = Instant::now();
@@ -903,4 +915,52 @@ fn a_missing_binary_is_unavailable() {
     );
 
     assert_eq!(failure_kind(&outcome), FailureKind::Unavailable);
+}
+
+#[test]
+fn maintenance_dispatches_enrichment_after_active_project_reindex() {
+    let h = Harness::new();
+    let root = h.active(P1, "a");
+    h.add(P2, None, (true, false));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let reindex_log = Arc::clone(&h.log);
+    let job = h.job().with_enrichment(move |_, project_id, project_root| {
+        assert!(
+            reindex_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| { event == &format!("reindex a grant={P1} 600s") })
+        );
+        captured
+            .lock()
+            .unwrap()
+            .push((project_id.to_owned(), project_root.to_owned()));
+    });
+
+    let report = job.pass(&ctx(), &settings()).expect("maintenance pass");
+
+    assert_eq!(report.reindexed, [P1]);
+    assert_eq!(*events.lock().unwrap(), [(P1.to_owned(), root)]);
+}
+
+#[test]
+fn enrichment_skips_purged_projects_and_runs_after_other_reindex_failures() {
+    let h = Harness::new();
+    let purged = h.active(P1, "a");
+    let timed_out = h.active(P2, "b");
+    h.result(&purged, failed(FailureKind::ProjectNotFound));
+    h.result(&timed_out, failed(FailureKind::Timeout));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let job = h.job().with_enrichment(move |_, project, _| {
+        captured.lock().unwrap().push(project.to_owned());
+    });
+
+    let report = job.pass(&ctx(), &settings()).unwrap();
+
+    assert_eq!(report.purged, [P1]);
+    assert_eq!(report.failed, [P2]);
+    assert_eq!(*events.lock().unwrap(), [P2]);
 }

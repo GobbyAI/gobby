@@ -47,7 +47,7 @@ use crate::hook_deferred_activation::StartupAdmission;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_dispatch_composition::LaneHookOwners;
 use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
-use crate::hook_rule_queries::HookRuleSessionQueries;
+use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
 
 /// The help routing of a delivery that carries no prompt: the deferred start consults routing
 /// only for a prompt, so nothing here is ever asked.
@@ -325,12 +325,15 @@ impl RuleDriver for HeldEffects<'_> {
                 )
                 .await;
             }
-            // The pass's session helpers read the hub's rows within the resolved project.
+            // The pass's session and task helpers read the hub's rows within the resolved
+            // project.
             let definitions = hook_definition_reads(Arc::clone(self.pool));
             let mut helpers = HookRuleHelperQueries::new(
                 HookRuleSessionQueries::new(self.pool, ProjectScope::Confined(self.project)),
                 definitions(),
             );
+            let mut tasks =
+                HookRuleTaskQueries::new(self.pool, ProjectScope::Confined(self.project));
             let supports_model_context = hook_supports_model_context(
                 input.event.source.as_str(),
                 input.event.event_type.as_str(),
@@ -362,6 +365,7 @@ impl RuleDriver for HeldEffects<'_> {
                         admission: &mut *admission,
                         ownership,
                         session_queries: Some(&mut helpers),
+                        task_queries: Some(&mut tasks),
                     },
                     budget,
                 )

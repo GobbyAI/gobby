@@ -6,6 +6,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use gobby_core::config::embedding_keys;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 
@@ -174,7 +175,7 @@ pub(crate) async fn embedding_status(State(state): State<Arc<AiState>>) -> Respo
     let model = fields.map(|(model, _, _)| model);
     let dim = fields.map(|(_, _, dim)| dim);
     let api_base_configured = fields.is_some_and(|(_, configured, _)| configured);
-    let api_key_configured = config.is_some_and(|c| c.has_secret_value("ai.embeddings.api_key"));
+    let api_key_configured = config.is_some_and(|c| c.has_secret_value(embedding_keys::AI_API_KEY));
     let endpoint = config.map(endpoint);
     let mut metadata = serde_json::Map::new();
     if let Some(dim) = binding.metadata.get("dim") {

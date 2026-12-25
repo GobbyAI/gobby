@@ -124,7 +124,10 @@ async fn apply_locked(
         }
     }
     if call.failed && changes.is_empty() {
-        return Ok(StepCompletion::default());
+        return Ok(StepCompletion {
+            processed: true,
+            ..StepCompletion::default()
+        });
     }
 
     let mut path = vec![step.name.as_str()];
@@ -165,7 +168,10 @@ async fn apply_locked(
 
     let entered = (path.len() > 1).then_some(step.name.as_str());
     if entered.is_none() && changes.is_empty() {
-        return Ok(StepCompletion::default());
+        return Ok(StepCompletion {
+            processed: true,
+            ..StepCompletion::default()
+        });
     }
     if !compare_and_update_step(txn, session_id, &stored, entered, &step_variables).await? {
         tracing::debug!(%session_id, "Step completion lost its instance version");
@@ -190,7 +196,11 @@ async fn apply_locked(
         .await
         .map_err(notice_error)?;
     }
-    Ok(StepCompletion { changes, notice })
+    Ok(StepCompletion {
+        changes,
+        notice,
+        processed: true,
+    })
 }
 
 pub(super) async fn pending_notices(

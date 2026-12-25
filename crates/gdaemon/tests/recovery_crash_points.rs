@@ -53,6 +53,7 @@ const STABILITY_GAP: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(100);
 /// The slots whose outcome the later slots consume.
 const BARRIER_SLOTS: [&str; 2] = ["hook_inbox_drain", "hook_barrier_classification"];
+const DRAIN_SLOT: &str = BARRIER_SLOTS[0];
 const READY_SLOT: &str = "recovery_ready";
 /// A case killed around a stop once the order has ended: before any SIGTERM, or after gdaemon's
 /// SIGTERM where the worker parked in Python's shutdown sequence.
@@ -326,6 +327,22 @@ fn seed_step(
 ) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
     move |context| {
         let key = python_seed(context)?;
+        // These crash points wrap Python's drain. Keep the original fault matrix on that owner.
+        if leg == Leg::Rust
+            && point_step(&case) == DRAIN_SLOT
+            && matches!(point_kind(&case), "kill" | "raise")
+        {
+            let path = context.home.join("bootstrap.yaml");
+            let text = std::fs::read_to_string(&path)
+                .map_err(|error| format!("read fixture bootstrap: {error}"))?;
+            let yaml = gobby_runtime::yaml::load(&text)
+                .map_err(|_| "parse fixture bootstrap".to_owned())?;
+            let mut bootstrap: Value = serde_json::from_str(&gobby_runtime::json::dumps(&yaml))
+                .map_err(|_| "convert fixture bootstrap to JSON".to_owned())?;
+            bootstrap["front_door"]["routes"]["hooks"] = json!("proxy");
+            std::fs::write(path, bootstrap.to_string())
+                .map_err(|error| format!("pin the Python hook drain: {error}"))?;
+        }
         std::fs::write(context.home.join(CASE_FILE), case.to_string())
             .map_err(|error| format!("write the case: {error}"))?;
         let output = run_seed_script("seed", context.database_url, context.home, leg)?;
@@ -666,6 +683,109 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         seams,
         failures,
     })
+}
+
+#[test]
+fn native_hook_drain_failure_keeps_residue_for_the_replacement() -> anyhow::Result<()> {
+    if test_hub().is_none() {
+        return Ok(());
+    }
+    let mut case = cases()
+        .into_iter()
+        .find(|case| name(case) == "barrier-residue-replayed")
+        .expect("the recorded pre-bind residue fixture exists");
+    case["point"] = json!({"kind": "none", "step": null});
+    let envelopes = case["seed"]["envelopes"]
+        .as_array_mut()
+        .expect("the recorded fixture has inbox envelopes");
+    let residue = envelopes[0].clone();
+    for (label, hook_type) in [
+        ("stale-tool", "PreToolUse"),
+        ("stale-permission", "PermissionRequest"),
+    ] {
+        let mut decision = residue.clone();
+        decision["label"] = json!(label);
+        decision["hook_type"] = json!(hook_type);
+        envelopes.push(decision);
+    }
+    let seeded = Arc::new(Mutex::new(Seeded::default()));
+    let seed = seed_step(case, Leg::Rust, Arc::clone(&seeded));
+    let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .backend_script(BOOTSTRAP)
+        .ready_on_file(BOOTED)
+        .serve_binary(&rust_serve())
+        .seed(move |context| {
+            let key = seed(context)?;
+            let ledger = context.home.join("hooks/inbox/processed");
+            // A plain file at the ledger's directory makes the native marker lookup fail.
+            std::fs::remove_dir(&ledger)
+                .and_then(|()| std::fs::write(&ledger, []))
+                .map_err(|error| format!("obstruct the fixture ledger: {error}"))?;
+            Ok(key)
+        })
+        .start()?;
+    let home = home_of(&daemon);
+    let ready = home.join(READY);
+    assert!(
+        wait_until(RECOVERY_WAIT, || ready.is_file()),
+        "the first worker reports readiness"
+    );
+    let first: Value = serde_json::from_slice(&std::fs::read(&ready)?)?;
+    // The drain is the sole failed recovery slot. Its failure also prevents monitor admission.
+    assert_eq!(
+        first["failed_steps"],
+        json!([DRAIN_SLOT, "periodic_monitor_not_admittable"])
+    );
+    assert!(first["pid"].is_u64());
+    assert!(
+        home.join("hooks/inbox/.drain.lock").is_file(),
+        "the native drain ran"
+    );
+    let database_url = seeded
+        .lock()
+        .expect("the seed completed")
+        .database_url
+        .clone();
+    let snapshot = || run_seed_script("snapshot", &database_url, &home, Leg::Rust);
+    assert_eq!(
+        snapshot().map_err(anyhow::Error::msg)?["inbox"]["pending"],
+        json!(["residue", "stale-permission", "stale-tool"])
+    );
+
+    std::fs::remove_file(home.join("hooks/inbox/processed"))?;
+    assert!(
+        wait_until(RECOVERY_WAIT, || {
+            let Ok(bytes) = std::fs::read(&ready) else {
+                return false;
+            };
+            let Ok(replacement) = serde_json::from_slice::<Value>(&bytes) else {
+                return false;
+            };
+            if !replacement["pid"].is_u64()
+                || replacement["pid"] == first["pid"]
+                || replacement["failed_steps"] != json!([])
+            {
+                return false;
+            }
+            let url = format!("{}/api/health", daemon.front_door());
+            agent()
+                .get(&url)
+                .call()
+                .ok()
+                .and_then(|response| response.into_string().ok())
+                .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+                .is_some_and(|body| body["gdaemon"]["admission"]["state"] == "open")
+        }),
+        "the replacement worker completes recovery and opens admission"
+    );
+    // A successful dispatch produces a processed marker. Expired decisions disappear
+    // without one, while the adjacent ordinary envelope is processed by the same drain.
+    assert_eq!(
+        snapshot().map_err(anyhow::Error::msg)?["inbox"],
+        json!({"pending": [], "processed": {"residue": "processed"}, "quarantined": {}})
+    );
+    assert!(!daemon.teardown()?.processes_alive_at_drop);
+    Ok(())
 }
 
 /// Replays one case's recorded end state on `leg`; returns the failures, prefixed by the case.

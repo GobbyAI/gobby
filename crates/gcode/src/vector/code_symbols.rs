@@ -6,6 +6,7 @@ mod prune;
 mod qdrant;
 mod repository;
 mod search;
+pub(crate) mod store;
 mod types;
 mod vector_text;
 
@@ -26,6 +27,7 @@ pub use search::semantic_search;
 #[cfg(test)]
 pub(crate) use search::semantic_search_with_source;
 pub(crate) use search::{audited_semantic_search, has_pending_pinned_projection};
+pub(crate) use store::store_from_context;
 pub use types::{
     CodeSymbolVectorLifecycleAction, CodeSymbolVectorLifecycleOutput, CodeSymbolVectorPayload,
     CodeSymbolVectorSearchHit, CodeSymbolVectorSearchRequest, VectorLifecycleError,

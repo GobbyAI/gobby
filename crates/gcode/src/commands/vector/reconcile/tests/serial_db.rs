@@ -1,22 +1,33 @@
 use super::super::{
-    Inventory, MissingClass, MissingGroup, OrphanClass, ReconcileReceipt, apply,
-    apply_with_persist, inventory, inventory_digest, repair_missing_pins,
-    reset_synced_missing_versions,
+    Inventory, MissingClass, MissingGroup, OrphanClass, inventory, inventory_digest,
+    repair_missing_pins, reset_synced_missing_versions,
 };
-use super::canonical_tempdir;
-use crate::config::{
-    CODE_SYMBOL_COLLECTION_PREFIX, CodeVectorSettings, Context, ProjectIndexScope, QdrantConfig,
-};
+use crate::config::{CodeVectorSettings, Context, ProjectIndexScope, QdrantConfig};
 use crate::db;
-use crate::index_lock::{IndexLockPolicy, lease_project_lock};
 use crate::models::{CODE_INDEX_UUID_NAMESPACE, Symbol};
-use crate::vector::code_symbols;
 use crate::vector::code_symbols::tests::spawn_http_responses;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use uuid::Uuid;
+
+// Apply writes an owner-only Unix receipt, so the apply tests and their helpers are
+// Unix-only. The dry-run and repair tests write no receipt and stay portable.
+#[cfg(unix)]
+use super::super::{ReconcileReceipt, apply, apply_with_persist};
+#[cfg(unix)]
+use super::canonical_tempdir;
+#[cfg(unix)]
+use crate::config::CODE_SYMBOL_COLLECTION_PREFIX;
+#[cfg(unix)]
+use crate::index_lock::{IndexLockPolicy, lease_project_lock};
+#[cfg(unix)]
+use crate::vector::code_symbols;
+#[cfg(unix)]
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::path::Path;
 
 /// A project with seeded PostgreSQL versions, symbols and machine references.
 struct Fixture {
@@ -455,6 +466,7 @@ fn seed_reset_and_orphan(fixture: &mut Fixture) -> anyhow::Result<(Vec<(String, 
     Ok((orphan_points(1), version))
 }
 
+#[cfg(unix)]
 fn dry_run(fixture: &Fixture, points: Vec<(String, Value)>) -> anyhow::Result<Inventory> {
     let (url, handle) = spawn_http_responses(vec![scroll_page(points)]);
     let report = inventory(&fixture.context(url))?;
@@ -462,6 +474,7 @@ fn dry_run(fixture: &Fixture, points: Vec<(String, Value)>) -> anyhow::Result<In
     Ok(report)
 }
 
+#[cfg(unix)]
 fn delete_ok() -> (u16, Value) {
     (
         200,
@@ -469,6 +482,7 @@ fn delete_ok() -> (u16, Value) {
     )
 }
 
+#[cfg(unix)]
 fn delete_failed() -> (u16, Value) {
     (
         500,
@@ -483,6 +497,7 @@ fn delete_requests(requests: &[String]) -> Vec<&String> {
         .collect()
 }
 
+#[cfg(unix)]
 /// Point IDs named by one `/points/delete` request.
 fn deleted_ids(request: &str) -> Vec<String> {
     let body = request
@@ -498,17 +513,20 @@ fn deleted_ids(request: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn receipt_on_disk(path: &Path) -> ReconcileReceipt {
     let text = std::fs::read_to_string(path).expect("receipt is on disk");
     serde_json::from_str(&text).expect("receipt parses")
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum WriteFailure {
     BeforeRecord,
     AfterRecord,
 }
 
+#[cfg(unix)]
 /// Receipt writer double. Write numbers are 1-based and count every receipt write.
 #[derive(Default)]
 struct Recorder {
@@ -517,6 +535,7 @@ struct Recorder {
     recorded: Vec<ReconcileReceipt>,
 }
 
+#[cfg(unix)]
 impl Recorder {
     fn failing(write: usize, failure: WriteFailure) -> Self {
         Self {
@@ -546,6 +565,7 @@ impl Recorder {
     }
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -645,6 +665,7 @@ fn apply_deletes_only_disowned_ids_and_writes_receipt() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -692,6 +713,7 @@ fn apply_is_busy_without_mutation_when_lease_is_held() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -756,6 +778,7 @@ fn apply_refuses_when_inventory_changes_under_lease() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -891,6 +914,7 @@ fn pin_repair_without_pins_never_scrolls_the_overlay() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -949,6 +973,7 @@ fn apply_resets_only_synced_missing_versions() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -986,6 +1011,7 @@ fn apply_makes_no_mutation_when_initial_receipt_write_fails() -> anyhow::Result<
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -1039,6 +1065,7 @@ fn apply_refuses_foreign_receipt_before_mutation() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -1079,6 +1106,7 @@ fn apply_reset_survives_adoption_of_retained_version() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -1134,6 +1162,7 @@ fn apply_stops_before_deletes_when_reset_receipt_write_fails() -> anyhow::Result
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -1183,6 +1212,7 @@ fn apply_stops_after_first_batch_when_receipt_write_fails() -> anyhow::Result<()
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"
@@ -1227,6 +1257,7 @@ fn apply_exits_nonzero_when_final_receipt_write_fails() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg_attr(
     not(gcode_postgres_tests),
     ignore = "requires isolated PostgreSQL test database"

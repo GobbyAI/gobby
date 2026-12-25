@@ -616,6 +616,7 @@ async fn execute_recorded_after_tool(
     ))));
     let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
     extensions.insert(LaneHandles {
+        comms_mirror_read: None,
         hub: HUB,
         ..fixture_handles(Arc::clone(pool), publisher)
     });
@@ -669,6 +670,7 @@ async fn execute_recorded_after_tool(
             key_machine: None,
             agent_run: false,
             replayed: false,
+            interaction_authority: None,
             peer: None,
             scope: EpochScope::Local,
             hub: Some(HUB),

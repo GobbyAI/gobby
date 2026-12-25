@@ -28,7 +28,6 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Request};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, LauncherScope};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::auth::KeyIdentity;
 use gobby_daemon::front_door::internal_call::VerifiedCredential;
 use gobby_daemon::mcp::authority::{
@@ -38,6 +37,8 @@ use gobby_daemon::mcp::authority::{
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value as Json, json};
+
+use crate::fixture_database::migrated_database;
 
 const FIXTURE: &str = include_str!("../../../tests/fixtures/gw2_caller_equivalence.json");
 const SESSION: &str = "4f100000-0000-4000-8000-0000000000c1";
@@ -51,29 +52,21 @@ fn run_database(fixture: &Json, schema: bool) -> RunDatabase {
     let url = database_url_for_tests().expect("DATABASE_URL names the isolated test hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
-    let run = start_run_database(&guard).expect("start a run database");
-    if schema {
-        let mut client =
-            connect_readwrite_without_grant(run.url()).expect("connect the run database");
-        SchemaRunner::new(&mut client, "public")
-            .expect("a schema runner")
-            .with_catalog_lock_wait(
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            )
-            .apply()
-            .expect("apply the schema");
-        let owner = text(&fixture["owner_user_id"]);
-        let machine = text(&fixture["owned_machine_id"]);
-        client
-            .batch_execute(&format!(
-                "INSERT INTO users (id, email, name, password_hash) \
-                 VALUES ('{owner}', 'caller-equivalence@example.test', 'Synthetic', 'synthetic'); \
-                 INSERT INTO machines (id, hostname, owner_user_id) \
-                 VALUES ('{machine}', 'synthetic-host', '{owner}');"
-            ))
-            .expect("seed the owner and its machine");
+    if !schema {
+        return start_run_database(&guard).expect("start a run database");
     }
+    let run = migrated_database(&guard).expect("start a migrated run database");
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    let owner = text(&fixture["owner_user_id"]);
+    let machine = text(&fixture["owned_machine_id"]);
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash) \
+             VALUES ('{owner}', 'caller-equivalence@example.test', 'Synthetic', 'synthetic'); \
+             INSERT INTO machines (id, hostname, owner_user_id) \
+             VALUES ('{machine}', 'synthetic-host', '{owner}');"
+        ))
+        .expect("seed the owner and its machine");
     run
 }
 

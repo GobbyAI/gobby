@@ -518,6 +518,10 @@ pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
     ) {
         return Ok(execute(Some(true)));
     }
+    // `date` sets the clock from `-s`, `--set` or a bare operand; only display forms are reads.
+    if cmd == "date" && parts.iter().skip(1).all(|part| date_display_word(part)) {
+        return Ok(execute(Some(true)));
+    }
     // Delegate mode prints file scope and review rules; its only write is ocr's own
     // update-check stamp under its home directory.
     if cmd == "ocr"
@@ -665,6 +669,15 @@ pub(crate) fn classify_base_command<B: NodeCheckoutBackend>(
         return classify_sed_segment(parts, cwd, raw_parts, base_cwd, inputs);
     }
     classify_file_command(&cmd, parts, cwd, base_cwd, inputs.reads)
+}
+
+/// A `date` word that only chooses how the current time prints.
+fn date_display_word(word: &str) -> bool {
+    matches!(word, "-u" | "--utc" | "--universal" | "-R" | "--rfc-email")
+        || word.starts_with('+')
+        || word.starts_with("-I")
+        || word.starts_with("--iso-8601")
+        || word.starts_with("--rfc-3339=")
 }
 
 fn classify_source_read(

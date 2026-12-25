@@ -8,6 +8,7 @@ use gobby_templates::AgentDefinitionPin;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefinitionBindingRequest {
     pub session_id: String,
+    pub machine_id: String,
     pub project_id: String,
     pub seq_num: i32,
     pub definition: Option<AgentDefinitionPin>,

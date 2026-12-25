@@ -22,6 +22,7 @@ use super::{missing_value, no_value, nonempty, option_parts, stdout, usage, SHOW
 use crate::command::operator::{
     escape_terminal_text, Fetched, OperatorClient, OperatorOutput, OperatorReply,
 };
+use crate::command::option_suggestion::no_such_option;
 
 const SYNTAX: &str = "Usage: gobby sessions restore [OPTIONS] [SESSION_REF]";
 const COMMAND: &str = "sessions restore";
@@ -377,7 +378,10 @@ fn parse(arguments: &[String]) -> Result<Parsed<'_>, OperatorOutput> {
                         .ok_or_else(|| missing_value(flag))?,
                 );
             }
-            (flag, _) => return Err(invalid(&format!("No such option '{flag}'."))),
+            (flag, _) => {
+                let long_options = ["--all", "--help", "--json", "--path"];
+                return Err(invalid(&no_such_option(flag, &long_options)));
+            }
         }
     }
     if help {

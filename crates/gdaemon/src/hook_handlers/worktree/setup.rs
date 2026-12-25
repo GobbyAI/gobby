@@ -14,12 +14,12 @@ use std::time::{Duration, Instant};
 
 use gobby_core::child::{
     BASE_ENV_ALLOW, CancelSignal, Capture, ChildError, ChildSpec, EnvPolicy, LeaderExit,
-    LookupMode, ProviderEnvironment, RunOutcome, RunSpec, resolve_executable, run,
+    LookupMode, ProviderEnvironment, RunOutcome, RunSpec, resolve_executable, run, run_blocking,
 };
 use gobby_core::version_pins::MANAGED_BIN_VERSION_PINS;
 use regex::Regex;
 
-use super::WorktreeFailure;
+use super::{WorktreeFailure, blocking};
 
 /// The longest version probe; a pin's own timeout may be shorter.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -88,6 +88,10 @@ pub struct ProviderHookSetup<I> {
 impl<I: ProviderHookInstaller> ProviderHookSetup<I> {
     /// Installs the provider's project hooks in `path`. True only when the installer succeeded.
     pub async fn install(&self, path: &Path) -> bool {
+        self.install_with_owner(path, false).await
+    }
+
+    pub(crate) async fn install_with_owner(&self, path: &Path, owned: bool) -> bool {
         let Some(provider) = self.provider.clone() else {
             tracing::debug!("worktree: no provider, so no provider hooks to install");
             return false;
@@ -98,7 +102,15 @@ impl<I: ProviderHookInstaller> ProviderHookSetup<I> {
             mode: InstallMode::Project,
         };
         let installer = Arc::clone(&self.installer);
-        match tokio::task::spawn_blocking(move || installer.install(&request)).await {
+        let run = move || installer.install(&request);
+        let installed = if owned {
+            let installed = blocking(run);
+            tokio::task::yield_now().await;
+            Ok(installed)
+        } else {
+            tokio::task::spawn_blocking(run).await
+        };
+        match installed {
             Ok(Ok(installed)) => {
                 let outside = installed
                     .written
@@ -234,7 +246,20 @@ impl IndexPin {
         let deadline = now
             .checked_add(timeout)
             .unwrap_or(now + IndexPin::DEFAULT_TIMEOUT);
-        match run(spec, deadline, CancelSignal::new()).await {
+        let outcome = if let Some(replay_deadline) =
+            crate::front_door::hook_execution::replay::replay_deadline()
+        {
+            if now >= replay_deadline {
+                return Ok(Ended::TimedOut);
+            }
+            // The pin child can write, so the replay owns its stop and reap as well.
+            let outcome = blocking(|| run_blocking(spec, deadline.min(replay_deadline)));
+            tokio::task::yield_now().await;
+            outcome
+        } else {
+            run(spec, deadline, CancelSignal::new()).await
+        };
+        match outcome {
             RunOutcome::Exited { code, capture, .. } => Ok(Ended::Exited(code, capture.stdout)),
             RunOutcome::TimedOut { .. } => Ok(Ended::TimedOut),
             RunOutcome::Signaled { signal, .. } => {

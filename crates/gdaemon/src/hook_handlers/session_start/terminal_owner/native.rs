@@ -1,4 +1,5 @@
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use gobby_core::domain_error::DomainError;

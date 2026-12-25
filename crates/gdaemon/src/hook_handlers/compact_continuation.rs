@@ -11,7 +11,9 @@ use gobby_core::{
 };
 use gobby_sessions::{
     compact_continuation::{
-        SameTerminal, TakenMarker, restore_marker, take_marker, take_marker_for_attempt,
+        CompactSeat, SameTerminal, TakenMarker, complete_compact_continuation,
+        confirmed_compact_wait, resolve_compact_seat, restore_marker, take_marker,
+        take_marker_for_attempt,
     },
     hook_rows::HookMutationScope,
 };
@@ -133,6 +135,7 @@ pub struct ContinuationJob {
     delivery: Arc<dyn Delivery>,
     target: Target,
     marker: Arc<TakenMarker>,
+    confirmed_attempt: Option<String>,
 }
 
 impl Owner {
@@ -213,6 +216,42 @@ impl Owner {
         } else {
             proof
         };
+        let hook_session = target.session_id;
+        let resolved;
+        let target = match resolve_compact_seat(
+            &self.pool,
+            target.scope,
+            target.session_id,
+            (target.source.as_str(), &target.external_id),
+            proof,
+        )
+        .await
+        .map_err(ContinuationError::Storage)?
+        {
+            CompactSeat::Bound => target,
+            CompactSeat::VerifiedOwner { session, external } => {
+                resolved = Target {
+                    session_id: session,
+                    external_id: external,
+                    ..target.clone()
+                };
+                &resolved
+            }
+            CompactSeat::Refused => return Ok(Scheduled::NoMarker),
+        };
+        let confirmed_attempt = match current_attempt(&self.pool, target.session_id).await? {
+            Some((attempt, true)) => Some(attempt),
+            Some((_, false)) => return Ok(Scheduled::NoMarker),
+            None => None,
+        };
+        if target.session_id != hook_session && confirmed_attempt.is_none() {
+            return Ok(Scheduled::NoMarker);
+        }
+        if let (Some(current), Some(expected)) = (confirmed_attempt.as_deref(), attempt_id)
+            && current != expected
+        {
+            return Ok(Scheduled::NoMarker);
+        }
         // A staged watcher already holds the receipt. Replaying its boundary
         // could notify a newer waiter on the same terminal.
         if attempt_id.is_none()
@@ -220,6 +259,7 @@ impl Owner {
         {
             tracing::warn!(session_id = %target.session_id, %error, "compact boundary notification failed");
         }
+        let attempt_id = attempt_id.or(confirmed_attempt.as_deref());
         let marker = match attempt_id {
             Some(attempt_id) => {
                 take_marker_for_attempt(
@@ -269,6 +309,7 @@ impl Owner {
             delivery: self.delivery.clone(),
             target: target.clone(),
             marker: marker.clone(),
+            confirmed_attempt,
         };
         if let Err(error) = self.scheduler.enqueue(job) {
             restore_marker(&self.pool, target.scope, &marker)
@@ -282,6 +323,23 @@ impl Owner {
 
 impl ContinuationJob {
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Effect<()> {
+        if let Some(attempt) = self.confirmed_attempt.as_deref() {
+            match current_attempt(&self.pool, self.target.session_id).await {
+                Ok(Some((current, true))) if current == attempt => {}
+                Ok(Some((current, false))) if current == attempt => {
+                    return restore_marker(&self.pool, self.target.scope, &self.marker)
+                        .await
+                        .map_err(ContinuationError::Storage);
+                }
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    restore_marker(&self.pool, self.target.scope, &self.marker)
+                        .await
+                        .map_err(ContinuationError::Storage)?;
+                    return Err(error);
+                }
+            }
+        }
         let is_agy = self.target.source == SessionSource::Agy;
         let prompt = if is_agy {
             AGY_PROMPT
@@ -308,6 +366,11 @@ impl ContinuationJob {
                 .map_err(ContinuationError::Storage);
         }
         if matches!(outcome, Some(Ok(TypedDelivery::ConfirmedBeforeAgent))) {
+            if let Some(attempt) = self.confirmed_attempt.as_deref() {
+                complete_compact_continuation(&self.pool, self.target.session_id, attempt)
+                    .await
+                    .map_err(ContinuationError::Storage)?;
+            }
             return Ok(());
         }
         if is_agy && !matches!(outcome, Some(Ok(TypedDelivery::NotSent))) {
@@ -341,6 +404,24 @@ impl ContinuationJob {
         }
         Ok(())
     }
+}
+
+async fn current_attempt(pool: &Pool, receiver: Uuid) -> Effect<Option<(String, bool)>> {
+    pool.read_snapshot(async |tx| {
+        let Some((_, attempt)) = confirmed_compact_wait(tx, receiver).await? else {
+            return Ok(None);
+        };
+        let awaiting_handoff = tx
+            .query_opt(
+                "SELECT 1 FROM sessions WHERE id = $1 AND status = 'awaiting_handoff'",
+                &[&receiver],
+            )
+            .await?
+            .is_some();
+        Ok(Some((attempt, awaiting_handoff)))
+    })
+    .await
+    .map_err(ContinuationError::Storage)
 }
 
 macro_rules! guided_compact {

@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::cli_native::{
-    NativeCliTarget, NativeRun, carries, launch_native_cli, observe_native_cli,
-};
+#[cfg(unix)]
+use super::cli_native::observe_native_cli;
+use super::cli_native::{NativeCliTarget, NativeRun, carries, launch_native_cli};
 use super::cli_observe::observe_cli;
 use super::corpus::{Case, parse_case};
 use super::corpus_pilot::V3_KEY_ORDER;
@@ -17,7 +17,9 @@ use super::{
     v3_case,
 };
 
+#[cfg(unix)]
 const NATIVE_MODE: &str = "GOBBY_TEST_S5_NATIVE_CLI";
+#[cfg(unix)]
 const BINARY_ENV: &str = "GOBBY_TEST_GCLIENT_BIN";
 const LOOPBACK_TARGET: &str = "http://127.0.0.1:39121";
 const FIXTURE_KEY: &str = "s5-synthetic-fixture-key-sentinel";
@@ -74,6 +76,7 @@ fn run_native(
     })
 }
 
+#[cfg(unix)]
 fn native_binary() -> Option<PathBuf> {
     if std::env::var_os(NATIVE_MODE).as_deref() != Some("1".as_ref()) {
         return None;
@@ -132,6 +135,7 @@ fn row_slot(added: Value) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn fixture_key_is_private(run: &Run, target: &TestTarget) {
     let observation = &run.observation;
     for value in [
@@ -155,6 +159,7 @@ fn fixture_key_is_private(run: &Run, target: &TestTarget) {
     assert!(!evidence.contains(target.fixture_key));
 }
 
+#[cfg(unix)]
 fn assert_sealed_launch(run: &Run, target: &TestTarget) {
     assert_eq!(run.witness.as_deref(), Some(target.binary.as_path()));
     let home = run
@@ -215,6 +220,7 @@ fn native_cli_requires_a_run_witness() {
 }
 
 #[test]
+#[cfg(unix)]
 fn native_cli_runs_checkout_gclient() {
     let Some(binary) = native_binary() else {
         return;
@@ -253,6 +259,7 @@ fn native_cli_does_not_fallback_when_artifact_is_missing() {
     };
     let case = cli_case(&["help", "send-keys"], output(""), json!([]), json!([]));
     let result = run_native(&case, &open_window(), Some(&target));
+    #[cfg(unix)]
     assert!(
         matches!(
             result,
@@ -260,6 +267,15 @@ fn native_cli_does_not_fallback_when_artifact_is_missing() {
         ),
         "a missing checkout artifact must be a typed failure before a fallback launches"
     );
+    #[cfg(not(unix))]
+    {
+        let Err(error) = result else {
+            panic!("an unsupported native launch must never use the recording");
+        };
+        assert!(matches!(error, DriverError::UnsupportedSealedCli));
+        assert_eq!(error.to_string(), "sealed live CLI replay requires Unix");
+        assert_eq!(format!("{error:?}"), "UnsupportedSealedCli");
+    }
 }
 
 fn make_target(binary: &Path, endpoint: &str, database: &str) -> TestTarget {
@@ -272,6 +288,7 @@ fn make_target(binary: &Path, endpoint: &str, database: &str) -> TestTarget {
 }
 
 #[test]
+#[cfg(unix)]
 fn native_cli_rejects_foreign_endpoint_and_authority_overrides() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -360,6 +377,7 @@ fn native_cli_rejects_foreign_endpoint_and_authority_overrides() {
     );
 }
 
+#[cfg(unix)]
 fn setup_effect_table(database: &str) {
     postgres::Client::connect(database, postgres::NoTls)
         .expect("connect to isolated run database")
@@ -368,6 +386,7 @@ fn setup_effect_table(database: &str) {
 }
 
 #[test]
+#[cfg(unix)]
 fn native_cli_does_not_echo_expected_file_or_row_changes() {
     let Some(binary) = native_binary() else {
         return;
@@ -416,6 +435,7 @@ fn native_cli_does_not_echo_expected_file_or_row_changes() {
 }
 
 #[test]
+#[cfg(unix)]
 fn native_cli_declared_channel_without_live_collector_fails_closed() {
     let Some(binary) = native_binary() else {
         return;
@@ -437,8 +457,10 @@ fn native_cli_declared_channel_without_live_collector_fails_closed() {
         Err(DriverError::Shape(ref detail)) if detail.contains("no live capture") && detail.contains("stub_calls")
     ));
 }
+#[cfg(unix)]
 type FixtureSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
+#[cfg(unix)]
 async fn receive_fixture_message(socket: &mut FixtureSocket) -> Value {
     use futures_util::StreamExt as _;
 
@@ -451,6 +473,7 @@ async fn receive_fixture_message(socket: &mut FixtureSocket) -> Value {
     serde_json::from_str(&payload).expect("fixture JSON message")
 }
 
+#[cfg(unix)]
 fn apply_fixture_effects(cwd: PathBuf, temp_parent: &Path, port: u16, database: &str) {
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
@@ -497,6 +520,7 @@ fn apply_fixture_effects(cwd: PathBuf, temp_parent: &Path, port: u16, database: 
     assert_eq!(inserted, 1);
 }
 
+#[cfg(unix)]
 async fn fixture_peer(listener: tokio::net::TcpListener, database: String) -> usize {
     use futures_util::{SinkExt as _, StreamExt as _};
     use tokio_tungstenite::tungstenite::{
@@ -582,7 +606,8 @@ async fn fixture_peer(listener: tokio::net::TcpListener, database: String) -> us
     1
 }
 
-fn run_connected(binary: &Path, false_argv: bool) {
+#[cfg(unix)]
+fn run_connected(binary: &Path, false_argv: bool) -> Result<Replay, DriverError> {
     let db =
         crate::fixture_database::empty_database().expect("native CLI requires the isolated hub");
     setup_effect_table(db.url());
@@ -644,34 +669,35 @@ fn run_connected(binary: &Path, false_argv: bool) {
             run.observation.side_effects[0],
             json!([{"change": "created", "path": FILE}])
         );
-        let verdict = classify(&case, &no_waivers(), &run.observation, &window);
         if false_argv {
             assert_eq!(run.observation.side_effects[1], json!([]));
-            assert!(
-                matches!(&verdict, Ok(Replay::Diff {pointer}) if pointer.contains("side_effects")),
-                "{verdict:?}"
-            );
-        } else {
-            assert!(matches!(verdict, Ok(Replay::Match)), "{verdict:?}");
         }
         assert_sealed_launch(&run, &target);
-    });
+        classify(&case, &no_waivers(), &run.observation, &window)
+    })
 }
 
 #[test]
+#[cfg(unix)]
 fn native_cli_observes_both_effects_after_one_real_request() {
     let Some(binary) = native_binary() else {
         return;
     };
-    run_connected(&binary, false);
+    let verdict = run_connected(&binary, false);
+    assert!(matches!(verdict, Ok(Replay::Match)), "{verdict:?}");
 }
 
 #[test]
+#[cfg(unix)]
 fn native_external_argv_is_observed_from_the_child_stub_log() {
     let Some(binary) = native_binary() else {
         return;
     };
-    run_connected(&binary, true);
+    let verdict = run_connected(&binary, true);
+    assert!(
+        matches!(&verdict, Ok(Replay::Diff {pointer}) if pointer.contains("side_effects")),
+        "{verdict:?}"
+    );
 }
 
 #[test]

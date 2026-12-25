@@ -34,6 +34,7 @@ use gobby_memory::mcp::mem2_tools::Mem2Tools;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::watch};
 
+#[cfg(unix)]
 use crate::common::channel::{ChannelDb, channel_database};
 use crate::common::fixture_args::fixture_args;
 use crate::fixture_database::ready_database;
@@ -45,6 +46,7 @@ use crate::http_replay::{
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 #[path = "mem2_dispatch_gateway/compare_effect.rs"]
+#[cfg(unix)]
 mod compare_effect;
 
 const MEMORY_CASES: [&str; 18] = [
@@ -248,6 +250,7 @@ async fn memory_tools_require_verified_caller_context() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn verified_memory_search_dispatch_matches_python() {
     channel_database(async |database| {
         let (_backend, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
@@ -345,6 +348,7 @@ async fn default_memory_gateway_replays_python_corpus() {
 
 /// The replies to one gateway call per `(tool, arguments)` from the verified dispatch caller,
 /// with every Memory tool routed to one backend.
+#[cfg(unix)]
 struct Served {
     memory: Arc<Mem2Tools>,
     replies: Vec<Value>,
@@ -354,6 +358,7 @@ struct Served {
 
 /// Gateway authority reads the channel schema. Memory reads `store` when given, otherwise
 /// the same channel schema.
+#[cfg(unix)]
 async fn serve(
     database: &ChannelDb,
     store: Option<Arc<Pool>>,
@@ -439,6 +444,7 @@ async fn serve(
 /// Python relay, and answers what the same dispatch answers directly for the dispatch
 /// project, success and failure carriers alike.
 #[tokio::test]
+#[cfg(unix)]
 async fn all_memory_tools_dispatch_natively_for_the_verified_caller() {
     channel_database(async |database| {
         let calls = [
@@ -500,6 +506,7 @@ async fn all_memory_tools_dispatch_natively_for_the_verified_caller() {
 /// (`tests/contracts/v3/seeds/memory_mcp_get_related_memories_ok.sql`) in the dispatch project.
 /// The Memory store is a migrated run database; the channel schema holds only gateway authority.
 #[tokio::test]
+#[cfg(unix)]
 async fn verified_memory_related_dispatch_matches_python() {
     let run = tokio::task::spawn_blocking(ready_database)
         .await
@@ -564,6 +571,7 @@ async fn verified_memory_related_dispatch_matches_python() {
 /// A Memory mutation routed to Compare runs once, in Python. Only read-only tools get a
 /// native shadow, so the native dispatch never runs.
 #[tokio::test]
+#[cfg(unix)]
 async fn compared_memory_mutations_run_python_once() {
     channel_database(async |database| {
         let calls = [

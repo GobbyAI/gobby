@@ -4,6 +4,8 @@
 //! (src/gobby/storage/sessions/_terminal_revival.py), a recorded difference. Shells and CLIs are
 //! real processes on pseudo-terminals.
 
+#![cfg(unix)]
+
 use std::io::{self, BufRead, BufReader};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
@@ -20,7 +22,7 @@ use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::mutate::StatusSink;
 use serde_json::{Value, json};
 
-use super::saved_results::claims;
+use super::claims;
 use super::{
     Built, Delivery, EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder, SESSION, allow, binding,
     codex_port, hub_tool_call, node, run, uuid,

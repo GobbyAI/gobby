@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -509,11 +512,24 @@ fn declared(corpus: &Value, divergence: &DeclaredDivergence) -> Result<(u16, Val
 
 /// Reader-I/O probe: a transcript the daemon user cannot open. A route that opens it
 /// fails; one that refuses first never meets it. Stat stays possible and is not observed.
-fn unreadable(home: &FixtureHome, name: &str) -> Result<PathBuf> {
+fn deny_read(path: &Path) -> Result<Option<File>> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000))?;
+        Ok(None)
+    }
+    #[cfg(windows)]
+    {
+        let lock = File::options().read(true).share_mode(0).open(path)?;
+        Ok(Some(lock))
+    }
+}
+
+fn unreadable(home: &FixtureHome, name: &str) -> Result<(PathBuf, Option<File>)> {
     let path = home.transcript(name);
     write_lines(&path, [user_line(0, TIMESTAMP, "Synthetic unreadable.")])?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
-    Ok(path)
+    let lock = deny_read(&path)?;
+    Ok((path, lock))
 }
 
 fn readable(home: &FixtureHome, name: &str) -> Result<PathBuf> {
@@ -607,7 +623,7 @@ fn messages_without_local_identity_refuse_before_reader_io() -> Result<()> {
     let unavailable = declared(&corpus, &UNAVAILABLE_LOCAL)?;
     let (missing_local, control) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let probe = unreadable(&home, "remote.jsonl")?;
+        let (probe, _read_denial) = unreadable(&home, "remote.jsonl")?;
         seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
         seed_owned(
             &pool,
@@ -659,7 +675,7 @@ fn messages_confined_foreign_project_returns_not_found() -> Result<()> {
     let (foreign, foreign_remote, control, unknown, open) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
         let live = readable(&home, "foreign.jsonl")?;
-        let probe = unreadable(&home, "foreign-remote.jsonl")?;
+        let (probe, _read_denial) = unreadable(&home, "foreign-remote.jsonl")?;
         let own = readable(&home, "same.jsonl")?;
         // Python serves this readable hub-local transcript to the confined caller.
         seed_owned(
@@ -741,7 +757,7 @@ fn message_read_checks_scope_before_reader_io() -> Result<()> {
     let malformed = corpus["mcp_search_messages.malformed_cursor"]["request"]["arguments"].clone();
     let (actual, control) = with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let probe = unreadable(&home, "probe.jsonl")?;
+        let (probe, _read_denial) = unreadable(&home, "probe.jsonl")?;
         let live = readable(&home, "live.jsonl")?;
         let local = MACHINE.to_string();
         let project = PROJECT.to_string();
@@ -870,7 +886,7 @@ fn message_reads_take_the_shared_permit() -> Result<()> {
         let open = read().await?;
         host.permits().close();
         let closed = read().await?;
-        fs::set_permissions(&live, fs::Permissions::from_mode(0o000))?;
+        let _read_denial = deny_read(&live)?;
         Ok((open, closed, read().await?))
     })?;
     let summary = |(status, messages, search): &(u16, Value, Value)| {
@@ -893,12 +909,13 @@ fn message_reads_take_the_shared_permit() -> Result<()> {
 /// reads as missing on every surface, so the archive answers when there is one.
 #[test]
 fn message_reads_take_live_transcripts_only_from_their_folders() -> Result<()> {
-    let answers = with_session("active", async |pool| {
+    with_session("active", async |pool| {
         let home = FixtureHome::new()?;
         let outside = home.0.join("outside");
         fs::create_dir(&outside)?;
         let direct = outside.join("live.jsonl");
         write_lines(&direct, [user_line(0, TIMESTAMP, "Synthetic outside.")])?;
+        #[cfg(unix)]
         symlink(&outside, home.transcript("linked"))?;
         let inside = readable(&home, "live.jsonl")?;
         seed_session(&pool, HTTP_ID, 10, &inside, TIMESTAMP).await?;
@@ -921,28 +938,25 @@ fn message_reads_take_live_transcripts_only_from_their_folders() -> Result<()> {
             let archived = answers.map(|read| read.to_string().contains("Synthetic archived."));
             Ok((status, counts, archived))
         };
-        let linked = home.transcript("linked/live.jsonl");
+        let outside_paths = [
+            direct,
+            #[cfg(unix)]
+            home.transcript("linked/live.jsonl"),
+        ];
+        let every = |count: u64, archived| (200, [(); 3].map(|()| json!(count)), [archived; 3]);
         let control = read(&inside).await?;
-        let missing = [read(&direct).await?, read(&linked).await?];
+        assert_eq!(control, every(2, false));
+        for path in &outside_paths {
+            assert_eq!(read(path).await?, every(0, false), "{}", path.display());
+        }
         let archived = home.0.join("archived.jsonl");
         write_lines(&archived, [user_line(0, TIMESTAMP, "Synthetic archived.")])?;
         archive(&home, HTTP_ID, &archived)?;
-        Ok((
-            control,
-            missing,
-            [read(&direct).await?, read(&linked).await?],
-        ))
-    })?;
-    let every = |count: u64, archived| (200, [(); 3].map(|()| json!(count)), [archived; 3]);
-    assert_eq!(
-        answers,
-        (
-            every(2, false),
-            [(); 2].map(|()| every(0, false)),
-            [(); 2].map(|()| every(1, true)),
-        )
-    );
-    Ok(())
+        for path in &outside_paths {
+            assert_eq!(read(path).await?, every(1, true), "{}", path.display());
+        }
+        Ok(())
+    })
 }
 
 /// A doubled owner channel: it records each forwarded read and answers it with the scripted
@@ -1041,7 +1055,7 @@ fn remote_unavailable(session: &str) -> Result<String> {
 fn messages_serve_a_remote_owner() -> Result<()> {
     with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let probe = unreadable(&home, "remote.jsonl")?;
+        let (probe, _read_denial) = unreadable(&home, "remote.jsonl")?;
         seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
         let pool = Arc::new(pool);
         let owner_body = json!({"messages": [{"id": "owner-1", "content": "Owner reply."}],
@@ -1107,7 +1121,7 @@ fn messages_serve_a_remote_owner() -> Result<()> {
 fn messages_refuse_an_unreachable_owner() -> Result<()> {
     with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let probe = unreadable(&home, "remote.jsonl")?;
+        let (probe, _read_denial) = unreadable(&home, "remote.jsonl")?;
         seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
         let pool = Arc::new(pool);
         let unavailable = (503, json!({"detail": remote_unavailable(OWNER_ID)?}));
@@ -1141,7 +1155,7 @@ fn messages_refuse_an_unreachable_owner() -> Result<()> {
 fn session_commits_serve_a_remote_owner() -> Result<()> {
     with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let probe = unreadable(&home, "remote.jsonl")?;
+        let (probe, _read_denial) = unreadable(&home, "remote.jsonl")?;
         seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
         let pool = Arc::new(pool);
         let owner_result = json!({"success": true, "session_id": OWNER_ID,
@@ -1176,7 +1190,7 @@ fn session_commits_serve_a_remote_owner() -> Result<()> {
 fn session_commits_refuse_an_unreachable_owner() -> Result<()> {
     with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let probe = unreadable(&home, "remote.jsonl")?;
+        let (probe, _read_denial) = unreadable(&home, "remote.jsonl")?;
         seed_owned(&pool, OWNER_ID, 10, REMOTE, &PROJECT.to_string(), &probe).await?;
         let pool = Arc::new(pool);
         let unavailable = json!({"success": false, "error": remote_unavailable(OWNER_ID)?});
@@ -1213,7 +1227,7 @@ fn session_commits_refuse_an_unreachable_owner() -> Result<()> {
 fn session_commits_refuse_a_foreign_project_owner() -> Result<()> {
     with_session("active", async |pool| {
         let home = FixtureHome::new()?;
-        let probe = unreadable(&home, "foreign-remote.jsonl")?;
+        let (probe, _read_denial) = unreadable(&home, "foreign-remote.jsonl")?;
         seed_owned(
             &pool,
             FOREIGN_REMOTE_ID,

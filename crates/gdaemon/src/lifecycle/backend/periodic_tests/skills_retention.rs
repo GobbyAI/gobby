@@ -6,9 +6,9 @@ use anyhow::Result;
 use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::periodic::{AttemptContext, NativeStop};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::schema::SchemaRunner;
+use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
-use gobby_test_support::database::start_run_database;
+use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::json;
 use tokio::sync::watch;
@@ -29,15 +29,17 @@ async fn native_skills_retention_uses_captured_cutoffs_and_purges_one_batch() ->
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let run = tokio::task::spawn_blocking(move || -> Result<_> {
-        let run = start_run_database(&guard)?;
-        let mut db = connect_readwrite_without_grant(run.url())?;
-        SchemaRunner::new(&mut db, "public")?
-            .with_catalog_lock_wait(
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-                SchemaRunner::TEST_CATALOG_LOCK_DEADLINE,
-            )
-            .apply()?;
-        Ok(run)
+        let identity = schema_identity();
+        Ok(start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )?)
     })
     .await??;
     let (db, connection) = tokio_postgres::connect(run.url(), NoTls).await?;

@@ -18,6 +18,7 @@ use gobby_core::family::{
 };
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
+use gobby_ingress::family::HOOKS_FAMILY;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -150,7 +151,8 @@ async fn prepare_from(
             ),
         );
     }
-    let parts = ContextParts {
+    let activation = activation_plan(&inputs.families, &inputs.routes);
+    let mut parts = ContextParts {
         publisher: inputs.publisher,
         backend: inputs.backend,
         lease: inputs.lease,
@@ -163,6 +165,12 @@ async fn prepare_from(
         startup: inputs.startup,
         extensions: inputs.extensions,
     };
+    if let Some(hooks) = activation
+        .iter()
+        .find(|entry| entry.family.name() == HOOKS_FAMILY)
+    {
+        crate::closure_evaluator::install(&mut parts.extensions, hooks.backend);
+    }
     #[cfg(unix)]
     let parts = crate::serve::install_mcp_runtime(parts).await;
     let ctx = FamilyContext::new(parts);
@@ -170,7 +178,6 @@ async fn prepare_from(
     bind_terminal_transcripts(&ctx);
     #[cfg(not(unix))]
     gobby_workflows::registry::bind_export_home(&ctx);
-    let activation = activation_plan(&inputs.families, &inputs.routes);
     let report = start_families(&activation, &ctx, FAMILY_STOP_BUDGET).await?;
     for failure in report.ordinary {
         start_warning(

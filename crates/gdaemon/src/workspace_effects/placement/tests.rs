@@ -20,6 +20,9 @@ mod coexistence;
 #[cfg(unix)]
 #[path = "tests/startup_restore.rs"]
 mod startup_restore;
+#[cfg(windows)]
+#[path = "tests/startup_restore_windows.rs"]
+mod startup_restore_windows;
 
 const USER: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);

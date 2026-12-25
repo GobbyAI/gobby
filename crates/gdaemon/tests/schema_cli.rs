@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -167,11 +168,13 @@ fn schema_child_runs_in_a_private_directory_outside_any_project_with_only_the_al
 
 /// A Gobby project, with its marker, and a directory inside it that a symlink in a second
 /// directory names; no project lies on the symlink's lexical parents.
+#[cfg(unix)]
 struct AliasedProjectDir {
     project: TempDir,
     aliases: TempDir,
 }
 
+#[cfg(unix)]
 impl AliasedProjectDir {
     fn new() -> Result<Self> {
         let project = TempDir::new().context("a temporary project")?;
@@ -199,6 +202,7 @@ impl AliasedProjectDir {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn outside_project_guard_refuses_a_project_reached_through_a_symlink_alias() -> Result<()> {
     let fixture = AliasedProjectDir::new()?;
@@ -220,6 +224,7 @@ fn outside_project_guard_refuses_a_project_reached_through_a_symlink_alias() -> 
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn isolated_builder_refuses_a_working_directory_under_a_project_reached_through_a_symlink_alias()
 -> Result<()> {
@@ -236,6 +241,7 @@ fn isolated_builder_refuses_a_working_directory_under_a_project_reached_through_
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn isolated_builder_runs_the_child_at_the_physical_path_of_an_aliased_root() -> Result<()> {
     let root = TempDir::new().context("a temporary root")?;

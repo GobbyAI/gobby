@@ -134,7 +134,11 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     };
     if envelope.response_capability != RESPONSE_CAPABILITY {
         tracing::warn!(target: LOG, "rejecting hook below hook-response capability floor");
-        return answered(answer::graceful("hook-response capability below floor"));
+        return answered(answer::graceful(
+            &envelope.source,
+            &envelope.hook_type,
+            "hook-response capability below floor",
+        ));
     }
     let hub = read_machine_id_from_home(context.home());
     let caller = context.caller(&parts);
@@ -162,6 +166,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     };
 
     let hook_type = envelope.hook_type.clone();
+    let source = envelope.source.clone();
     let critical = envelope.critical;
     let ledger = Ledger::new(context.home().join("hooks/inbox"));
     let mut pending = match envelope_id {
@@ -180,7 +185,12 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             Ok(Taken::Duplicate { status, reason }) => return answer::duplicate(&status, reason),
             Err(error) => {
                 tracing::warn!(target: LOG, "hook envelope claim failed: {error}");
-                return answered(answer::exception(&hook_type, critical, &error.to_string()));
+                return answered(answer::exception_before_adapter(
+                    &source,
+                    &hook_type,
+                    critical,
+                    &error.to_string(),
+                ));
             }
         },
     };
@@ -216,6 +226,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             Some(slot) => Some(slot),
             None => {
                 pending.release().await;
+                tracing::warn!(target: LOG, stage = "session_admission", "retrying hook after adapter timeout");
                 return answer::retry("adapter_timeout");
             }
         },
@@ -246,9 +257,12 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             .ok()
             .and_then(|id| uuid::Uuid::parse_str(id).ok()),
         deadline: deadline.into_std(),
+        interaction_authority: parts.extensions.get().cloned(),
         admission: Box::new(AdmissionHandle::of(slot.as_ref())),
     };
-    let execution = async move { port.execute(delivery).await };
+    use crate::adapter_execution::{HTTP_OPEN_ADMISSION, OpenHookAdmission};
+    let open = parts.extensions.get::<OpenHookAdmission>().copied();
+    let execution = HTTP_OPEN_ADMISSION.scope(open, async move { port.execute(delivery).await });
     let Some((_renewal, result)) = run(&mut pending, renewal, slot, execution, deadline).await
     else {
         // The late finalizer releases a refused worker's claim.
@@ -256,10 +270,10 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             tracing::warn!(target: LOG, "retrying hook after its authority ended");
             return answer::retry(AUTHORITY_ENDED);
         }
-        tracing::warn!(target: LOG, "retrying hook after adapter timeout");
+        tracing::warn!(target: LOG, stage = "worker_deadline", "retrying hook after adapter timeout");
         return answer::retry("adapter_timeout");
     };
-    settle(result, pending, critical, live.is_some()).await
+    settle(result, pending, &source, critical, live.is_some()).await
 }
 
 /// What a worker ends with. The claim's renewal comes back with the result, so it outlives the
@@ -402,6 +416,7 @@ impl Drop for Pending {
 async fn settle(
     result: Result<AdapterOutcome, AdapterExecutionError>,
     mut pending: Pending,
+    source: &str,
     critical: bool,
     live: bool,
 ) -> Response<Body> {
@@ -460,8 +475,8 @@ async fn settle(
             pending.release().await;
             answer::backpressure("daemon_not_ready")
         }
-        Err(AdapterExecutionError::EvaluationTimedOut { message }) => {
-            tracing::warn!(target: LOG, "retrying hook after rule evaluation timeout: {message}");
+        Err(AdapterExecutionError::EvaluationTimedOut { .. }) => {
+            tracing::warn!(target: LOG, stage = "rule_deadline", "retrying hook after rule evaluation timeout");
             pending.release().await;
             answer::retry("adapter_timeout")
         }
@@ -481,7 +496,7 @@ async fn settle(
             | AdapterExecutionError::Failed { message },
         ) => {
             tracing::warn!(target: LOG, "hook execution failed: {message}");
-            let failure = answer::exception(&pending.hook_type, critical, &message);
+            let failure = answer::exception(source, &pending.hook_type, critical, &message);
             processed(&mut pending, failure, None).await
         }
     }
@@ -571,7 +586,7 @@ fn python_str(value: &Value) -> String {
     }
 }
 
-fn adapter_timeout(context: &FamilyContext) -> Duration {
+pub fn adapter_timeout(context: &FamilyContext) -> Duration {
     let seconds = context
         .config_epoch()
         .active_values

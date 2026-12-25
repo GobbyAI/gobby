@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -81,10 +80,7 @@ async fn stop_foreign_paths_and_clean_releases_match_python() {
                 json!({"code": git.status, "stdout": git.stdout}),
             ));
         }
-        let reads = FakeReads {
-            name: &case.name,
-            steps: Mutex::new(steps),
-        };
+        let reads = FakeReads::scripted(&case.name, steps);
         let (paths, mut releases) =
             foreign_owned_dirty_paths(&reads, &case.session_id, &case.project_path).await;
         assert_eq!(

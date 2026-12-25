@@ -137,6 +137,15 @@ async fn serve_phase(
     ) else {
         return Ok(request);
     };
+    if let Some(refusal) = super::worker_admission::hooks_refusal(
+        state,
+        family.name(),
+        request.method(),
+        request.uri().path(),
+        request.headers(),
+    ) {
+        return Err(Box::new(refusal));
+    }
     if !peer_admitted(claim.peer, peer.ip()) {
         return Err(Box::new(internal_api::not_found()));
     }

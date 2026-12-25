@@ -32,9 +32,9 @@ use super::{CleanLedgerRelease, FactReads};
 use crate::condition::HelperError;
 use crate::condition::helpers::paths::PathHost;
 use crate::condition::helpers::sessions::HelperQueries;
-use crate::condition::rule_queries::AgentDefinitions;
+use crate::condition::rule_queries::{AgentDefinitions, TaskQueries};
 use crate::definitions::RuleTriggerEvent;
-use crate::event::{HookDecision, HookEvent, HookEventType, SessionSource};
+use crate::event::{HookEvent, HookEventType, SessionSource};
 use crate::matching::selectors::Selection;
 use crate::seams::{
     CheckoutReads, LocalCheckout, NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest,
@@ -45,6 +45,7 @@ mod base_merge;
 mod base_merge_authority;
 mod command_scope;
 mod evaluation;
+pub use evaluation::{RuleAuditBatch, SuppressionAudit};
 mod hub_store;
 mod ownership;
 mod path_host;
@@ -337,6 +338,29 @@ pub trait DriverStore: Send + Sync {
     ) -> BoxFut<'a, ()> {
         Box::pin(async {})
     }
+
+    /// Record the audits and real-rule metrics from one admitted delivery.
+    fn audit_rules<'a>(&'a self, batch: RuleAuditBatch<'a>) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let Some(session) = batch.session_id else {
+                return;
+            };
+            for suppression in batch.suppressions {
+                self.audit_suppression(
+                    session,
+                    &suppression.step,
+                    batch.suppression_tool,
+                    suppression.rule_name,
+                    &suppression.reason,
+                )
+                .await;
+            }
+            if !batch.blocks.is_empty() {
+                self.audit(session, batch.step, batch.tool, batch.blocks)
+                    .await;
+            }
+        })
+    }
 }
 
 /// Opens a separate mutable definition reader for each pass.
@@ -447,6 +471,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             admission,
             ownership,
             session_queries,
+            task_queries,
         } = input;
         // Dropped with this future: on completion, error, the caller's deadline or cancel.
         let _release = Release(admission);
@@ -528,6 +553,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         .await?;
         let inline_path = resolved_path.helper.clone();
         let published = resolved_path.helper.clone();
+        let project_path = resolved_path.helper.clone();
         let commands = self.command_host.as_ref().and_then(|host| {
             Some(host.scope(
                 event,
@@ -592,6 +618,7 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let mut runner = Runner {
             driver: self,
             hook_type: event.event_type.as_str(),
+            session_source: event.source.as_str(),
             metadata: &prepared.metadata,
             classes: tool_classes,
             project,
@@ -611,6 +638,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             path_host: paths,
             session_queries: session_queries
                 .map(|queries| queries as &mut (dyn HelperQueries + Send)),
+            task_queries: task_queries.map(|queries| queries as &mut (dyn TaskQueries + Send)),
+            project_path,
             release_bounds: config.release_bounds,
             variables_loaded: loaded,
             inline_mcp: self.open_inline_mcp.as_ref().and_then(|open| {
@@ -634,37 +663,15 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let wire = event.event_type.as_str();
         let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
         runner
-            .record_rule_audits(&mut outcome, event, session_id, latency_ms)
+            .record_rule_audits(
+                &mut outcome,
+                event,
+                session_id,
+                latency_ms,
+                &snapshot,
+                budget.map_or(deadline, |budget| budget.instant(deadline)),
+            )
             .await;
-        if let Some(id) = session_id
-            && outcome.response.decision == HookDecision::Block
-        {
-            let step = outcome
-                .eager_changes
-                .get("current_step")
-                .or(runner.audit_step.as_ref())
-                .or_else(|| snapshot.get("current_step"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|step| !step.is_empty())
-                .unwrap_or("-");
-            let tool_name = if runner.blocked_tool.is_empty() {
-                "-"
-            } else {
-                runner.blocked_tool.as_str()
-            };
-            let reason = outcome.response.reason.as_deref();
-            let rows = match runner.refused_rule {
-                // A refusal's text can name another rule, so the row takes the check's own name.
-                Some(rule_name) => vec![BlockAuditRow {
-                    rule_name,
-                    condition: None,
-                    reason: reason.unwrap_or_default(),
-                }],
-                None => block_audit_rows(&runner.gates, reason),
-            };
-            self.store.audit(id, step, tool_name, &rows).await;
-        }
         // hooks.py:827-843: persist keys new or changed against the snapshot, never staged ones.
         let staged: Vec<String> = match &outcome.staged_effects.session_variables {
             Some(Value::Object(updates)) => updates.keys().cloned().collect(),
@@ -755,6 +762,8 @@ struct Runner<'d, S, T> {
     driver: &'d NativeRuleDriver<S, T>,
     /// The hook's own event type, which every rule of the pass reads (evaluation.py:580).
     hook_type: &'static str,
+    /// The admitting adapter's session source (`HookEvent.source`), read as `source`.
+    session_source: &'static str,
     metadata: &'d Map<String, Value>,
     classes: &'d ToolClassPolicy,
     project: PassProject,
@@ -777,6 +786,10 @@ struct Runner<'d, S, T> {
     path_host: Option<path_host::DeliveryPaths>,
     /// The delivery's session reads, when its caller supplied them.
     session_queries: Option<&'d mut (dyn HelperQueries + Send)>,
+    /// The delivery's task reads, when its caller supplied them.
+    task_queries: Option<&'d mut (dyn TaskQueries + Send)>,
+    /// The checkout path this driver resolved, which every pass reads as `project_path`.
+    project_path: Option<String>,
     /// The configured release bounds, cut to the deadline before each owner's release.
     release_bounds: ReleaseBounds,
     /// The session's variables loaded; a degraded load reconciles nothing (hooks.py:721).

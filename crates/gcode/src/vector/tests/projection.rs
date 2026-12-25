@@ -1,6 +1,7 @@
 use crate::config::{CodeVectorSettings, EmbeddingConfig, QdrantConfig};
 use crate::integration_test_support::http::spawn_http_responses;
 use crate::models::Symbol;
+use crate::vector::code_symbols::store::CodeSymbolVectorStore;
 use crate::vector::code_symbols::{
     CodeSymbolVectorLifecycle, RebuiltSymbol, VECTOR_DISTANCE_COSINE, VectorLifecycleError,
 };
@@ -150,12 +151,15 @@ fn clear_and_rebuild_delete_project_and_upsert_current_symbols() {
             json!({"result": {"operation_id": 2, "status": "completed"}}),
         ),
     ]);
+    let qdrant = QdrantConfig {
+        url: Some(qdrant_url),
+        api_key: None,
+    };
+    let store = CodeSymbolVectorStore::new("project-1".to_string(), qdrant.clone(), Some(3))
+        .expect("store");
     let mut lifecycle = CodeSymbolVectorLifecycle::new(
         "project-1".to_string(),
-        QdrantConfig {
-            url: Some(qdrant_url),
-            api_key: None,
-        },
+        qdrant,
         EmbeddingConfig {
             api_base: format!("{embedding_url}/v1"),
             model: "embed-small".to_string(),
@@ -168,7 +172,7 @@ fn clear_and_rebuild_delete_project_and_upsert_current_symbols() {
     .expect("lifecycle")
     .with_project_root(root.path().to_path_buf());
 
-    let cleared = lifecycle.clear_project_vectors().expect("clear");
+    let cleared = store.clear_project_vectors().expect("clear");
     let mut embedded = Vec::new();
     let rebuilt = lifecycle
         .rebuild_symbols(
@@ -217,12 +221,15 @@ fn incompatible_existing_collection_errors_without_migration() {
             json!({"result": {"config": {"params": {"vectors": {"size": 4, "distance": "Dot"}}}}}),
         ),
     ]);
+    let qdrant = QdrantConfig {
+        url: Some(qdrant_url),
+        api_key: None,
+    };
+    let store = CodeSymbolVectorStore::new("project-1".to_string(), qdrant.clone(), Some(3))
+        .expect("store");
     let mut lifecycle = CodeSymbolVectorLifecycle::new(
         "project-1".to_string(),
-        QdrantConfig {
-            url: Some(qdrant_url),
-            api_key: None,
-        },
+        qdrant,
         EmbeddingConfig {
             api_base: "http://127.0.0.1:9/v1".to_string(),
             model: "unused".to_string(),
@@ -248,7 +255,7 @@ fn incompatible_existing_collection_errors_without_migration() {
         } if distance == "Dot"
     ));
 
-    let err = lifecycle
+    let err = store
         .clear_project_vectors()
         .expect_err("incompatible clear must fail before delete");
     assert!(matches!(

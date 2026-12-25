@@ -1,5 +1,7 @@
 use super::*;
 
+// The fixture links a sibling checkout with a Unix symlink.
+#[cfg(unix)]
 #[test]
 #[serial_test::serial(serial_db, serial_env)]
 fn managed_main_checkout_reads_sibling_commands_without_refresh_writes() {

@@ -10,6 +10,7 @@
 //! share one `ActivityPulse` the row can read. The handles come from the shared `lane_handles`
 //! helper, updated in place, so no new `LaneHandles` literal is added.
 
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -38,10 +39,10 @@ use gobby_workflows::event::HookResponse;
 use postgres::types::ToSql;
 use serde_json::{Value, json};
 
-use crate::hook_execution::saved_results::claims;
+use crate::hook_execution::claims;
 use crate::hook_execution::{
     Checkouts, Delivery, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT, Recorder, SESSION,
-    admitted, allow, claude_render_for, hub_tool_call, lane_handles, node, run, uuid,
+    admitted, allow, claude_render_for, hub_tool_call, lane_handles, node, run, unverified, uuid,
 };
 
 /// The session a node owns in the remote-scope rows.
@@ -66,6 +67,16 @@ fn door<D: RuleDriver + 'static>(
     pass: &Arc<D>,
     pulse: &ActivityPulse,
 ) -> Result<HookExecution> {
+    let handles = lane_handles(&hub.pool, &hub.transcripts, &hub.home, uuid(HUB)?);
+    Ok(door_with_handles(hub, pass, pulse, handles))
+}
+
+fn door_with_handles<D: RuleDriver + 'static>(
+    hub: &Hub,
+    pass: &Arc<D>,
+    pulse: &ActivityPulse,
+    handles: LaneHandles,
+) -> HookExecution {
     let mut extensions = ContextExtensions::new();
     extensions.insert(RulePass {
         driver: Arc::clone(pass) as Arc<dyn RuleDriver>,
@@ -76,13 +87,13 @@ fn door<D: RuleDriver + 'static>(
     extensions.insert(CwdMarkerCheckouts(Checkouts::new(admitted)));
     extensions.insert(pulse.clone());
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
-    let handles = lane_handles(&hub.pool, &hub.transcripts, &hub.home, uuid(HUB)?);
     extensions.insert(LaneHandles {
+        comms_mirror_read: None,
         config: config.clone(),
         activity: Arc::new(pulse.clone()),
         ..handles
     });
-    Ok(HookExecution::new(FamilyContext::new(ContextParts {
+    HookExecution::new(FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
         lease: None,
@@ -94,7 +105,7 @@ fn door<D: RuleDriver + 'static>(
         config_publisher,
         startup: None,
         extensions,
-    })))
+    }))
 }
 
 /// Runs `delivery` once through a fresh door, with an allowing pass and `pulse`.
@@ -141,6 +152,73 @@ fn status(hub: &Hub, session: &str) -> Result<Option<String>> {
         "SELECT status FROM sessions WHERE id = $1::text::uuid",
         &[&session],
     )
+}
+
+fn post_invocation_attention(hub: &Hub, scope: EpochScope, machine: &str) -> Delivery {
+    let delivery = Delivery::claude(
+        "PostInvocation",
+        scope,
+        json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [hub.project_dir],
+            "machine_id": machine,
+            "executionNum": 1,
+            "attention_metadata": {"text": "Waiting for feedback", "ttl_ms": 60_000},
+        }),
+    )
+    .source("agy")
+    .header(SESSION);
+    match scope {
+        EpochScope::Local => delivery.hub_key(),
+        EpochScope::Remote(_) => delivery,
+    }
+}
+
+fn after_agent_hub() -> Result<Hub> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+    set_status(&hub, SESSION, "active")?;
+    Ok(hub)
+}
+
+fn after_agent_attention(hub: &Hub, delivery: &Delivery) -> Result<Option<String>> {
+    let handles = lane_handles(&hub.pool, &hub.transcripts, &hub.home, uuid(HUB)?);
+    let attention = Arc::clone(&handles.attention);
+    let door = door_with_handles(
+        hub,
+        &Recorder::new(allow),
+        &ActivityPulse::default(),
+        handles,
+    );
+    let outcome = run(&door, delivery)?;
+    if matches!(delivery.scope, EpochScope::Local) {
+        ok(outcome)?;
+    } else {
+        assert_eq!(outcome, unverified(), "a node cannot claim a hub session");
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    Ok(runtime
+        .block_on(attention.get_metadata(&format!("session:{SESSION}")))
+        .map(|metadata| metadata.text))
+}
+
+#[test]
+fn an_admitted_agy_post_invocation_applies_attention_without_ending_the_turn() -> Result<()> {
+    let hub = after_agent_hub()?;
+    let delivery = post_invocation_attention(&hub, EpochScope::Local, HUB);
+    let report = after_agent_attention(&hub, &delivery)?;
+    assert_eq!(report.as_deref(), Some("Waiting for feedback"));
+    assert_eq!(status(&hub, SESSION)?.as_deref(), Some("active"));
+    Ok(())
+}
+
+#[test]
+fn an_agy_post_invocation_cannot_apply_attention_to_a_hub_session_from_a_node() -> Result<()> {
+    let hub = after_agent_hub()?;
+    let delivery = post_invocation_attention(&hub, node()?, NODE);
+    assert_eq!(after_agent_attention(&hub, &delivery)?, None);
+    assert_eq!(status(&hub, SESSION)?.as_deref(), Some("active"));
+    Ok(())
 }
 
 /// Ages every machine's `last_seen` past the ingress refresh window (register.rs:39-70).
@@ -420,7 +498,9 @@ fn a_claimed_task_session_event_reaches_rules_with_task_context() -> Result<()> 
 fn claude_root(hub: &Hub) -> Result<PathBuf> {
     let root = hub.home.join(".claude/projects");
     std::fs::create_dir_all(&root)?;
+    #[cfg(unix)]
     std::fs::set_permissions(hub.home.join(".claude"), PermissionsExt::from_mode(0o700))?;
+    #[cfg(unix)]
     std::fs::set_permissions(&root, PermissionsExt::from_mode(0o700))?;
     Ok(root)
 }
@@ -436,8 +516,10 @@ fn escaped(cwd: &str) -> String {
 fn write_transcript(path: &Path) -> Result<()> {
     let parent = path.parent().context("a transcript has a folder")?;
     std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
     std::fs::set_permissions(parent, PermissionsExt::from_mode(0o700))?;
     std::fs::write(path, "{\"type\":\"user\"}\n")?;
+    #[cfg(unix)]
     std::fs::set_permissions(path, PermissionsExt::from_mode(0o600))?;
     Ok(())
 }
@@ -535,6 +617,7 @@ fn a_local_tool_hook_records_the_moved_in_root_transcript() -> Result<()> {
     set_status(&hub, SESSION, "active")?;
     let brain = hub.home.join(".gemini/antigravity-cli/brain");
     std::fs::create_dir_all(&brain)?;
+    #[cfg(unix)]
     for folder in [
         ".gemini",
         ".gemini/antigravity-cli",
@@ -615,6 +698,7 @@ fn an_outside_root_transcript_leaves_the_stored_path_unchanged() -> Result<()> {
 /// refused before any read or row update: the stored path stays as seeded (Rust
 /// raw_read.rs:285-320 confines the resolved path; paths.rs:110-120 `confine`).
 #[test]
+#[cfg(unix)]
 fn a_path_resolving_outside_the_roots_leaves_the_stored_path_unchanged() -> Result<()> {
     let hub = active_hub()?;
     let root = claude_root(&hub)?;

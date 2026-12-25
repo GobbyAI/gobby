@@ -1,13 +1,16 @@
 //! Real-network admission and frame parity for the worker-independent mode.
 
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::FutureExt;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::admission::cookie::SessionCookieVerifier;
 use gobby_daemon::websocket::transport::{NativeWs, Settings};
+#[cfg(unix)]
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
@@ -16,6 +19,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
 use crate::admission_cookie::{USER as COOKIE_USER, insert_session, run_database};
+#[cfg(unix)]
 use crate::admission_local::{BREAK_GLASS, CredentialHome};
 use crate::http_replay::corpus::parse_case;
 use crate::native_ws_transport::{
@@ -30,6 +34,7 @@ const EXPIRED_COOKIE: &str = "fixture-expired-session";
 const SESSION: &str = "40000000-0000-4000-8000-000000000001";
 const PROJECT: &str = "40000000-0000-4000-8000-000000000002";
 const MACHINE: &str = "40000000-0000-4000-8000-000000000003";
+#[cfg(unix)]
 const SIGNING_KEY: [u8; 32] = [41; 32];
 
 fn machine_key() -> String {
@@ -107,7 +112,10 @@ struct EntryFixture {
     events: mpsc::UnboundedReceiver<BridgeEvent>,
     sender: mpsc::UnboundedSender<BridgeEvent>,
     testing_cookie: String,
+    #[cfg(unix)]
     home: CredentialHome,
+    #[cfg(not(unix))]
+    home: tempfile::TempDir,
 }
 
 impl EntryFixture {
@@ -123,12 +131,16 @@ impl EntryFixture {
             address,
         )
         .with_leg_free(settings);
+        #[cfg(unix)]
         let home = CredentialHome::new(BREAK_GLASS);
+        #[cfg(not(unix))]
+        let home = tempfile::tempdir().expect("a temporary fixture home");
         std::fs::write(
             home.path().join("bootstrap.yaml"),
             format!("api_key: {}\n", machine_key()),
         )
         .expect("write the fixture bootstrap");
+        #[cfg(unix)]
         write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write fixture signing key");
         let browser_testing = Arc::new(BrowserTestingRegistry::new());
         let token = browser_testing.mint(
@@ -215,7 +227,9 @@ impl EntryFixture {
             "cookie" => vec![("cookie", format!("gobby_session={LIVE_COOKIE}"))],
             "expired_cookie" => vec![("cookie", format!("gobby_session={EXPIRED_COOKIE}"))],
             "testing_cookie" => vec![("cookie", self.testing_cookie.clone())],
+            #[cfg(unix)]
             "break_glass" => vec![("x-gobby-break-glass", BREAK_GLASS.into())],
+            #[cfg(unix)]
             "agent_token" => {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -408,6 +422,10 @@ async fn native_admission_matches_python_transport_matrix() {
     let rows: BTreeMap<String, RecordedEntry> =
         serde_json::from_str(TRANSPORT).expect("recorded entry matrix");
     for (case, row) in rows {
+        #[cfg(not(unix))]
+        if matches!(row.credential.as_str(), "break_glass" | "agent_token") {
+            continue;
+        }
         let address = match (row.entry.as_str(), case.as_str()) {
             ("direct", _) => direct,
             ("browser", "testing_cookie_non_loopback_peer") => remote,

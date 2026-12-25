@@ -1,6 +1,6 @@
 //! The provider transaction shared with Python and local-context publications.
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde_json::{Map, Value, json};
 
 use super::collectors::{CapabilityModel, ReasoningSupport, SourceSpec};
@@ -60,8 +60,33 @@ pub(super) async fn publish(
     observed_at: &str,
     seed: bool,
 ) -> Option<()> {
-    let mut client = pool.get().await.ok()?;
-    let tx = client.transaction().await.ok()?;
+    pool.transaction(None, async |tx| {
+        publish_rows(
+            tx,
+            provider,
+            models,
+            sources,
+            failed_optional_sources,
+            observed_at,
+            seed,
+        )
+        .await
+        .ok_or(TransactionError::Aborted)
+    })
+    .await
+    .ok()
+}
+
+/// `None` rolls the whole snapshot back.
+async fn publish_rows(
+    tx: &Transaction<'_>,
+    provider: &str,
+    models: &[CapabilityModel],
+    sources: &[SourceSpec],
+    failed_optional_sources: &[&str],
+    observed_at: &str,
+    seed: bool,
+) -> Option<()> {
     let lock = format!("gobby:provider-capability:{provider}");
     tx.query_one(LOCK_SQL, &[&lock]).await.ok()?;
     if seed
@@ -71,7 +96,7 @@ pub(super) async fn publish(
             .ok()?
             .get::<_, bool>(0)
     {
-        return tx.commit().await.ok();
+        return Some(());
     }
     let previous: i64 = tx
         .query_one(GENERATION_SQL, &[&provider])
@@ -147,7 +172,7 @@ pub(super) async fn publish(
             last_attempt_at=EXCLUDED.last_attempt_at,last_success_at=EXCLUDED.last_success_at,last_error=EXCLUDED.last_error",
             &[&provider,&source.key,&source.url,&source.required,&generation,&state,&attempts,&at,&last_success,&error]).await.ok()?;
     }
-    tx.commit().await.ok()
+    Some(())
 }
 
 pub(super) async fn record_failure(
@@ -155,8 +180,20 @@ pub(super) async fn record_failure(
     provider: &str,
     sources: &[&SourceSpec],
 ) -> Option<()> {
-    let mut client = pool.get().await.ok()?;
-    let tx = client.transaction().await.ok()?;
+    pool.transaction(None, async |tx| {
+        record_failure_rows(tx, provider, sources)
+            .await
+            .ok_or(TransactionError::Aborted)
+    })
+    .await
+    .ok()
+}
+
+async fn record_failure_rows(
+    tx: &Transaction<'_>,
+    provider: &str,
+    sources: &[&SourceSpec],
+) -> Option<()> {
     let lock = format!("gobby:provider-capability:{provider}");
     tx.query_one(LOCK_SQL, &[&lock]).await.ok()?;
     let has_models: bool = tx
@@ -181,5 +218,5 @@ pub(super) async fn record_failure(
             state=EXCLUDED.state,attempts=provider_capability_refresh_state.attempts+1,last_attempt_at=EXCLUDED.last_attempt_at,last_error=EXCLUDED.last_error",
             &[&provider,&source.key,&source.url,&source.required,&generation,&state,&FIXED_FAILURE]).await.ok()?;
     }
-    tx.commit().await.ok()
+    Some(())
 }

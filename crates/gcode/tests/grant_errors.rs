@@ -57,6 +57,7 @@ fn isolated_gcode_with_env(
         .env_remove("GOBBY_AGENT_API_TOKEN")
         .env_remove("GOBBY_AGENT_RUN_ID")
         .env_remove("GOBBY_MANAGED_EXECUTION_ID")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (key, value) in extra {
@@ -422,6 +423,39 @@ fn project_name_lookup_authenticated() {
         *dsn_hits.lock().expect("hits"),
         0,
         "name lookup must precede every datastore touch"
+    );
+}
+
+#[test]
+fn global_prune_refuses_noninteractive_stdin_without_force() {
+    let home = tempfile::tempdir().expect("home");
+    let cwd = tempfile::tempdir().expect("cwd");
+    write_home(home.path());
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind isolated daemon listener");
+    let daemon_url = format!("http://{}", listener.local_addr().expect("daemon address"));
+    let (hits, done) = spawn_accept_counter(listener);
+    let output = isolated_gcode_with_env(
+        home.path(),
+        cwd.path(),
+        &["prune", "--format", "text"],
+        &[("GOBBY_DAEMON_URL", &daemon_url)],
+    );
+
+    done.join().expect("daemon accept counter finished");
+    assert_eq!(
+        *hits.lock().expect("daemon hits"),
+        0,
+        "non-interactive global prune without --force must not contact the daemon"
+    );
+    assert!(
+        !output.status.success(),
+        "global prune must refuse the request"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--force"),
+        "missing --force guidance: {stderr}"
     );
 }
 

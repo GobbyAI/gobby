@@ -149,6 +149,52 @@ fn text(value: Option<&Value>) -> Option<&str> {
     }
 }
 
+fn event_dict(event_data: &Value) -> Option<&Dict> {
+    match event_data {
+        Value::Dict(dict) if !dict.is_empty() => Some(dict),
+        _ => None,
+    }
+}
+
+/// The call's `tool_input`, or the event's nested one when that is empty.
+fn write_payload<'v>(tool_input: &'v Value, event: Option<&'v Dict>) -> Option<&'v Dict> {
+    let payload = match tool_input {
+        Value::Dict(dict) => Some(dict),
+        _ => None,
+    };
+    if payload.is_none_or(Dict::is_empty)
+        && let Some(Value::Dict(nested)) = event.and_then(|event| field(event, "tool_input"))
+    {
+        return Some(nested);
+    }
+    payload
+}
+
+/// Whether the call is a shell command with no structured write. Such a call projects no pins,
+/// and Python answers so before it resolves any checkout
+/// (condition_helpers_definition_pins.py:442-459).
+pub(super) fn is_shell_only(tool_input: &Value, event_data: &Value) -> bool {
+    let event = event_dict(event_data);
+    let payload = write_payload(tool_input, event);
+    let entry = |key: &str| payload.and_then(|payload| field(payload, key));
+    let shell = ["command", "cmd"]
+        .iter()
+        .any(|key| text(entry(key)).is_some());
+    let structured = [
+        "content",
+        "edits",
+        "changes",
+        "patch",
+        "old_string",
+        "old_str",
+        "old_text",
+    ]
+    .iter()
+    .any(|key| entry(key).is_some());
+    let bash = event.is_some_and(|event| text(field(event, "tool_name")) == Some("Bash"));
+    !structured && (bash || shell)
+}
+
 /// `projected_definition_pins(tool_input, root, event_data, names=...)`. `root` is the checkout
 /// the call targets; `catalog` is read only when a source is projected.
 pub fn projected_definition_pins(
@@ -161,38 +207,12 @@ pub fn projected_definition_pins(
     let Some(root) = root.map(normalize) else {
         return Some(Vec::new());
     };
-    let event = match event_data {
-        Value::Dict(dict) if !dict.is_empty() => Some(dict),
-        _ => None,
-    };
-    let empty = Dict::new();
-    let mut payload = match tool_input {
-        Value::Dict(dict) => dict,
-        _ => &empty,
-    };
-    if payload.is_empty()
-        && let Some(Value::Dict(nested)) = event.and_then(|event| field(event, "tool_input"))
-    {
-        payload = nested;
-    }
-    let shell = ["command", "cmd"]
-        .iter()
-        .any(|key| text(field(payload, key)).is_some());
-    let structured = [
-        "content",
-        "edits",
-        "changes",
-        "patch",
-        "old_string",
-        "old_str",
-        "old_text",
-    ]
-    .iter()
-    .any(|key| field(payload, key).is_some());
-    let bash = event.is_some_and(|event| text(field(event, "tool_name")) == Some("Bash"));
-    if !structured && (bash || shell) {
+    if is_shell_only(tool_input, event_data) {
         return Some(Vec::new());
     }
+    let event = event_dict(event_data);
+    let empty = Dict::new();
+    let payload = write_payload(tool_input, event).unwrap_or(&empty);
     let mut sources = Sources::default();
     let mut failures = Vec::new();
     let mut handled: Vec<String> = Vec::new();

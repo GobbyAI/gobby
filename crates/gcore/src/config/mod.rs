@@ -8,6 +8,7 @@ pub mod context_delivery;
 mod daemon_source;
 mod effective_value;
 mod machine_config;
+pub mod plan_file_limit;
 pub mod regex_cap;
 mod resolve;
 mod runtime_contract;

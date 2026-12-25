@@ -16,4 +16,4 @@ pub mod tool;
 pub mod worktree;
 
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;

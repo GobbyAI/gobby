@@ -8,24 +8,40 @@
 //! Errors carry no path content or payload: the grant names the scoped DSN and the datastore
 //! secrets, and the envelope holds the capability token.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::io;
+#[cfg(unix)]
+use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use gobby_core::grant::GrantBundle;
+#[cfg(unix)]
 use gobby_core::grant::presentation::sign_grant;
-use gobby_core::grant::{GrantBundle, GrantDeployment, PostgresCapability, PrincipalKind};
+#[cfg(unix)]
+use gobby_core::grant::{GrantDeployment, PostgresCapability, PrincipalKind};
+#[cfg(unix)]
 use gobby_core::json::{CANONICAL, Json, dumps};
+#[cfg(unix)]
 use serde_json::Value;
 use uuid::Uuid;
 
+#[cfg(unix)]
 use super::bootstrap::{make_directory, replace_private_file};
+#[cfg(unix)]
 use super::capability::{AGENT_TOKEN_MAX_TTL_SECONDS, issue_grant_capability, unix_seconds};
 
+#[cfg(unix)]
 const GRANT_FILE: &str = "grant.json";
 
 /// Python's refusals in `rewrite_managed_grant_file` and `_issue_grant_capability`, with their
@@ -111,6 +127,7 @@ pub struct GrantRewrite<'a> {
 /// native `GrantBundle` has no `managed_api_token` field, so Python's fallback to
 /// `grant.managed_api_token` (launch.py:44-45) is the caller's: the token read from an envelope
 /// is passed here.
+#[cfg(unix)]
 pub fn write_grant_file(
     path: &Path,
     grant: &GrantBundle,
@@ -142,6 +159,7 @@ pub fn write_grant_file(
 /// Python's order: the open file's mode is checked before it is parsed (launch.py:82-83), the
 /// principal's execution before anything is built (:85-86), the key only for an envelope with a
 /// token (:108-111), and the file is replaced only after every check passed.
+#[cfg(unix)]
 pub fn rewrite_managed_grant_file(
     path: &Path,
     rewrite: &GrantRewrite<'_>,
@@ -195,6 +213,7 @@ pub fn rewrite_managed_grant_file(
 /// matching the grant's principal, and the child's environment overlay. The token is minted
 /// first, and the environment's paths are read as text before the write, so a refused
 /// principal or a path that is not UTF-8 leaves the filesystem untouched.
+#[cfg(unix)]
 pub fn materialize_managed_launch(
     request: &LaunchRequest<'_>,
 ) -> Result<ManagedLaunch, LaunchError> {
@@ -239,6 +258,7 @@ pub fn materialize_managed_launch(
 /// string token, empty included, is a token (Python tests `is not None`); null or absent is
 /// none; any other value, like any invalid grant, is malformed. The checksum is not verified,
 /// as Python's model validation does not verify it.
+#[cfg(unix)]
 fn parse_envelope(raw: &[u8]) -> Result<(GrantBundle, Option<String>), LaunchError> {
     let mut envelope: Value = serde_json::from_slice(raw).map_err(|_| LaunchError::Malformed)?;
     let token = match envelope
@@ -258,6 +278,7 @@ fn parse_envelope(raw: &[u8]) -> Result<(GrantBundle, Option<String>), LaunchErr
 /// `..` drops the last resolved name, and a name that cannot be read is kept as written, so the
 /// existing prefix of a missing path resolves. A link met again while it is being resolved is a
 /// loop and is kept as written.
+#[cfg(unix)]
 pub(super) fn resolve(path: &Path) -> Result<PathBuf, LaunchError> {
     /// A name still to resolve, or the end of a link's target, which caches the link.
     enum Part {
@@ -327,12 +348,48 @@ pub(super) fn resolve(path: &Path) -> Result<PathBuf, LaunchError> {
 }
 
 /// `str(path)` for an environment value; a path that is not UTF-8 is refused.
+#[cfg(unix)]
 fn path_text(path: &Path) -> Result<String, LaunchError> {
     path.to_str()
         .map(str::to_owned)
         .ok_or(LaunchError::Io(io::ErrorKind::InvalidData))
 }
 
+#[cfg(unix)]
 fn io_error(error: io::Error) -> LaunchError {
     LaunchError::Io(error.kind())
+}
+
+/// Refuse to write a managed grant when private file publication is unavailable.
+#[cfg(not(unix))]
+pub fn write_grant_file(
+    _path: &Path,
+    _grant: &GrantBundle,
+    _managed_api_token: Option<&str>,
+) -> Result<PathBuf, LaunchError> {
+    Err(LaunchError::Io(io::ErrorKind::Unsupported))
+}
+
+/// Refuse to read or rewrite a grant when its private permissions cannot be verified.
+#[cfg(not(unix))]
+pub fn rewrite_managed_grant_file(
+    _path: &Path,
+    _rewrite: &GrantRewrite<'_>,
+    _signing_key: Option<&[u8]>,
+    _now: SystemTime,
+) -> Result<PathBuf, LaunchError> {
+    Err(LaunchError::Io(io::ErrorKind::Unsupported))
+}
+
+/// Refuse to materialize a launch grant when private file publication is unavailable.
+#[cfg(not(unix))]
+pub fn materialize_managed_launch(
+    _request: &LaunchRequest<'_>,
+) -> Result<ManagedLaunch, LaunchError> {
+    Err(LaunchError::Io(io::ErrorKind::Unsupported))
+}
+
+#[cfg(not(unix))]
+pub(super) fn resolve(_path: &Path) -> Result<PathBuf, LaunchError> {
+    Err(LaunchError::Io(io::ErrorKind::Unsupported))
 }

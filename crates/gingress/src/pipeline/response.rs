@@ -175,19 +175,24 @@ fn apply_rule_fields(response: &mut HookResponse, rule: HookResponse) {
     }
 }
 
-/// Record one adapter translation diagnostic.
+/// Record one adapter translation diagnostic: its count and a debug line.
 pub fn record_adapter_degradation(telemetry: &Telemetry, degradation: AdapterDegradation<'_>) {
-    let kind = match degradation.kind {
-        AdapterDegradationKind::DroppedField => "dropped_field",
-        AdapterDegradationKind::ReroutedField => "rerouted_field",
-        AdapterDegradationKind::ContextPaged => "context_paged",
-        AdapterDegradationKind::ReasonCompacted => "reason_compacted",
-        AdapterDegradationKind::EmptyBlockSentinel => "empty_block_sentinel",
-        AdapterDegradationKind::GracefulError => "graceful_error",
-    };
-    let hook_type = or_default(degradation.hook_type, "unknown");
-    let response_field = or_default(degradation.response_field, "unknown");
-    let destination_channel = or_default(degradation.destination_channel, "none");
+    count_adapter_degradation(telemetry, degradation);
+    let [kind, hook_type, response_field, destination_channel] = degradation_labels(&degradation);
+    tracing::debug!(
+        kind,
+        provider = degradation.provider,
+        hook_type,
+        response_field,
+        destination_channel,
+        detail = degradation.detail.unwrap_or_default(),
+        "adapter degradation"
+    );
+}
+
+/// Count one adapter translation diagnostic and log nothing, for callers on the delivery path.
+pub fn count_adapter_degradation(telemetry: &Telemetry, degradation: AdapterDegradation<'_>) {
+    let [kind, hook_type, response_field, destination_channel] = degradation_labels(&degradation);
     telemetry.inc_counter(
         "adapter_degradations_total",
         &[
@@ -199,15 +204,24 @@ pub fn record_adapter_degradation(telemetry: &Telemetry, degradation: AdapterDeg
         ],
         1,
     );
-    tracing::debug!(
+}
+
+/// The kind, hook type, response field and channel labels, each with its default.
+fn degradation_labels<'a>(degradation: &AdapterDegradation<'a>) -> [&'a str; 4] {
+    let kind = match degradation.kind {
+        AdapterDegradationKind::DroppedField => "dropped_field",
+        AdapterDegradationKind::ReroutedField => "rerouted_field",
+        AdapterDegradationKind::ContextPaged => "context_paged",
+        AdapterDegradationKind::ReasonCompacted => "reason_compacted",
+        AdapterDegradationKind::EmptyBlockSentinel => "empty_block_sentinel",
+        AdapterDegradationKind::GracefulError => "graceful_error",
+    };
+    [
         kind,
-        provider = degradation.provider,
-        hook_type,
-        response_field,
-        destination_channel,
-        detail = degradation.detail.unwrap_or_default(),
-        "adapter degradation"
-    );
+        or_default(degradation.hook_type, "unknown"),
+        or_default(degradation.response_field, "unknown"),
+        or_default(degradation.destination_channel, "none"),
+    ]
 }
 
 fn or_default<'a>(value: &'a str, fallback: &'a str) -> &'a str {

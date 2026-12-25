@@ -1,7 +1,66 @@
-//! What a failed readiness wait reports: bounded tails of the daemon's logs.
+//! Failure diagnostics for an isolated daemon fixture.
 
 use std::fs;
 use std::path::Path;
+
+use tempfile::TempDir;
+
+use super::FullDaemon;
+
+impl FullDaemon {
+    /// Keep this run's private root when a failing fixture unwinds through Drop.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn retain_run_root(&mut self) -> bool {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        use gobby_core::held_directory;
+
+        let Some(root) = self.root.as_mut() else {
+            return false;
+        };
+        let Ok(directory) = held_directory::open(root.path()) else {
+            return false;
+        };
+        let owner = nix::unistd::geteuid().as_raw();
+        if !directory.metadata().is_ok_and(|info| info.uid() == owner)
+            || directory
+                .set_permissions(fs::Permissions::from_mode(0o700))
+                .is_err()
+            || !directory
+                .metadata()
+                .is_ok_and(|info| info.uid() == owner && info.mode() & 0o7777 == 0o700)
+        {
+            return false;
+        }
+        // macOS ACLs can grant access independently of the verified mode.
+        #[cfg(target_os = "macos")]
+        if !matches!(held_directory::has_extended_acl(&directory), Ok(false)) {
+            return false;
+        }
+        if !held_directory::still_names(root.path(), &directory) {
+            return false;
+        }
+        root.disable_cleanup(true);
+        true
+    }
+
+    /// Keep ordinary cleanup on platforms without a verified privacy check.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn retain_run_root(&mut self) -> bool {
+        false
+    }
+}
+
+pub(super) fn cleanup_run_root(root: TempDir, keep: bool) -> bool {
+    if keep {
+        let _kept = root.keep();
+        return false;
+    }
+    let path = root.path().to_path_buf();
+    drop(root);
+    path.symlink_metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
 
 /// The most lines a readiness failure shows from each log.
 const TAIL_LINES: usize = 40;

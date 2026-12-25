@@ -2,11 +2,12 @@
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path};
 
+use super::super::held_folder::admit_replace_target;
 use super::super::sys::{self, DIRECTORY_FLAGS, TEMP_FLAGS};
 use super::super::{FilesHomeError, Hooks, Untrusted};
 use super::{refuse_component, refuse_leaf};
@@ -131,6 +132,75 @@ impl Folder {
 
     pub(in crate::files_home) fn remove(&self, name: &OsStr) -> Result<(), FilesHomeError> {
         Ok(sys::unlink_at(self.0.as_raw_fd(), &entry_name(name)?, 0)?)
+    }
+
+    pub(in crate::files_home) fn rename_folder_new_into(
+        &self,
+        from: &OsStr,
+        folder: &Self,
+        to: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        let source = self.folder(from)?;
+        self.rename_new_into(from, folder, to)?;
+        let moved = folder.folder(to)?;
+        if sys::identity(&sys::fstat(source.0.as_fd())?)
+            != sys::identity(&sys::fstat(moved.0.as_fd())?)
+        {
+            return Err(FilesHomeError::IdentityChanged);
+        }
+        Ok(())
+    }
+
+    pub(in crate::files_home) fn replace_file(
+        &self,
+        name: &OsStr,
+        content: &[u8],
+    ) -> Result<(), FilesHomeError> {
+        let target = entry_name(name)?;
+        admit_replace_target(self.open(name))?;
+        let temporary = format!(".workspace-{}.tmp", uuid::Uuid::new_v4().simple());
+        let stage = OsStr::new(&temporary);
+        let stage_name = entry_name(stage)?;
+        let fd = self.0.as_raw_fd();
+        let mut file = self.create(stage)?;
+        let identity = sys::identity(&sys::fstat(file.as_fd())?);
+        let still_staged = || {
+            let named = self.open(stage)?;
+            Ok::<bool, FilesHomeError>(sys::identity(&sys::fstat(named.as_fd())?) == identity)
+        };
+        let published = (|| {
+            file.write_all(content)?;
+            file.sync_all()?;
+            admit_replace_target(self.open(name))?;
+            if !still_staged()? {
+                return Err(FilesHomeError::IdentityChanged);
+            }
+            // A rename replaces the entry itself, so it never writes through a swapped link.
+            sys::rename_at(fd, &stage_name, fd, &target)?;
+            Ok::<(), FilesHomeError>(())
+        })();
+        if let Err(cause) = published {
+            if !still_staged().unwrap_or(false) {
+                return Err(cause);
+            }
+            return match self.remove(stage) {
+                Ok(()) => Err(cause),
+                Err(cleanup) => Err(FilesHomeError::StageCleanup {
+                    cause: Box::new(cause),
+                    cleanup: Box::new(cleanup),
+                }),
+            };
+        }
+        self.sync()?;
+        let named = self.open(name)?;
+        if sys::identity(&sys::fstat(named.as_fd())?) != identity {
+            return Err(FilesHomeError::Replaced);
+        }
+        Ok(())
+    }
+
+    pub(in crate::files_home) fn sync(&self) -> Result<(), FilesHomeError> {
+        Ok(sys::sync_directory(&self.0)?)
     }
 
     /// Unix has no descriptor-bound rmdir, so `name` is removed only where no other principal

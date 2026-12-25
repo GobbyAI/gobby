@@ -25,6 +25,7 @@
           "https://localhost:*"
         ],
         "daemon_health_check_interval": 10.0,
+        "http_body_drain_timeout_ms": 1000,
         "max_active_agents": 20,
         "mcp_allowed_hosts": [],
         "runtime_grant_lifetime_seconds": 3600,
@@ -283,6 +284,9 @@
         },
         "codex_hook_observations": {
           "pending_bytes": 16777216,
+          "pending_record_retries": 2,
+          "pending_record_retry_interval_ms": 200,
+          "rollout_reader_max_entries": 64,
           "tail_bytes": 1048576
         },
         "communications": {
@@ -331,6 +335,7 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_share": 2,
           "pool_max_size": "auto",
           "pool_recycle_timeout_ms": 1000
         },
@@ -641,6 +646,15 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "grok_pending_message_selection": 16,
+          "inline_mcp_credential_ttl_seconds": 30,
+          "inline_mcp_shared_timeout_seconds": 30.0,
+          "inline_mcp_wait_seconds": 10.0,
+          "pending_message_context_budget": 6500,
+          "pending_message_inline_limit": 2000,
+          "pre_dispatch_error_deadline_ms": 5000,
+          "pre_dispatch_error_queue_capacity": 256,
+          "pre_dispatch_error_writers": 4,
           "provider_timeout": 120
         },
         "import_mcp_server": {
@@ -1199,6 +1213,7 @@
           "https://localhost:*"
         ],
         "daemon_health_check_interval": 10.0,
+        "http_body_drain_timeout_ms": 1000,
         "max_active_agents": 20,
         "mcp_allowed_hosts": [],
         "runtime_grant_lifetime_seconds": 3600,
@@ -1457,6 +1472,9 @@
         },
         "codex_hook_observations": {
           "pending_bytes": 16777216,
+          "pending_record_retries": 2,
+          "pending_record_retry_interval_ms": 200,
+          "rollout_reader_max_entries": 64,
           "tail_bytes": 1048576
         },
         "communications": {
@@ -1505,6 +1523,7 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_share": 2,
           "pool_max_size": "auto",
           "pool_recycle_timeout_ms": 1000
         },
@@ -1815,6 +1834,15 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "grok_pending_message_selection": 16,
+          "inline_mcp_credential_ttl_seconds": 30,
+          "inline_mcp_shared_timeout_seconds": 30.0,
+          "inline_mcp_wait_seconds": 10.0,
+          "pending_message_context_budget": 6500,
+          "pending_message_inline_limit": 2000,
+          "pre_dispatch_error_deadline_ms": 5000,
+          "pre_dispatch_error_queue_capacity": 256,
+          "pre_dispatch_error_writers": 4,
           "provider_timeout": 120
         },
         "import_mcp_server": {

@@ -17,14 +17,20 @@ use gobby_core::postgres_pool::{Pool, PoolError, TransactionError};
 use gobby_core::redaction::redact_and_bound;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
-use tokio::sync::Notify;
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::adapter::{AdapterError, ChannelAdapter, SecretLookup};
 use crate::model::{ChannelConfig, python_isoformat};
-use crate::polling::PollingManager;
+use crate::polling::{InboundSink, PollingManager};
 use crate::store::{self, StoreError};
+
+mod retire;
+
+pub use retire::{Admission, Gate, gateway_scope};
+use retire::{Outcome, Retirement, retire, retire_all, settled};
 
 /// The longest stored `init_error`, in characters (`lifecycle.py:157`).
 pub const INIT_ERROR_MAX_CHARS: usize = 512;
@@ -65,6 +71,23 @@ pub trait AdapterFactory: Send + Sync {
     fn published<'a>(&'a self, _channel: &'a ChannelConfig) -> BoxFut<'a, ()> {
         Box::pin(async {})
     }
+
+    /// The job for this exact connected adapter, run while its generation is published.
+    /// `gate` is that generation's admission gate.
+    fn runner(
+        &self,
+        _adapter: &Arc<dyn ChannelAdapter>,
+        _channel: &ChannelConfig,
+        _gate: &Arc<Gate>,
+    ) -> Option<BoxFut<'static, ()>> {
+        None
+    }
+
+    /// The factory's sink for runner-delivered writes, bound once at composition. The
+    /// default binds nothing.
+    fn bind_sink(&self, _sink: Arc<dyn InboundSink>) -> Result<(), AdapterError> {
+        Ok(())
+    }
 }
 
 /// The activation retry's backoff (`src/gobby/communications/polling.py:19-20`).
@@ -104,10 +127,12 @@ pub enum ActivationError {
     Superseded,
 }
 
-/// A connected channel.
+/// A connected channel, its job and its generation's admission gate.
 struct Active {
     channel: ChannelConfig,
     adapter: Arc<dyn ChannelAdapter>,
+    job: Option<JoinHandle<()>>,
+    gate: Arc<Gate>,
 }
 
 /// A pending activation retry (Python's `_InitRetry` and its task).
@@ -143,6 +168,9 @@ struct State {
     retries: HashMap<String, Retry>,
     next_retry_id: u64,
     next_connect_id: u64,
+    /// Retired generations per name, each kept until a section observes it `Done`.
+    retiring: HashMap<String, Vec<Retirement>>,
+    next_retirement: u64,
 }
 
 impl State {
@@ -212,38 +240,63 @@ impl Drop for ConnectAttempt<'_> {
     }
 }
 
+/// A connected, unpublished adapter with its unspawned job and open gate. Dropped while armed,
+/// it retires the adapter (its job never ran) and leaves its barrier under the name.
+struct Connected<'a> {
+    runtime: &'a ChannelRuntime,
+    name: &'a str,
+    handle: Handle,
+    active: Option<Active>,
+    runner: Option<BoxFut<'static, ()>>,
+}
+
+impl Connected<'_> {
+    fn retire(&mut self) -> Option<watch::Receiver<Outcome>> {
+        drop(self.runner.take());
+        let (active, runtime) = (self.active.take()?, self.runtime);
+        Some(retire(
+            &mut runtime.state(),
+            &self.handle,
+            self.name,
+            active,
+        ))
+    }
+}
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        drop(self.retire());
+    }
+}
+
 /// A channel published but not yet polling. Dropped while armed (a dropped caller or a
-/// panic in the hook), it retires its own entry and disconnects the adapter.
+/// panic in the hook), it retires its own entry through the common retirement.
 struct Published<'a> {
     runtime: &'a ChannelRuntime,
     name: &'a str,
+    handle: Handle,
     adapter: Option<Arc<dyn ChannelAdapter>>,
 }
 
 impl Published<'_> {
-    /// Removes the active entry only while it is still this adapter.
-    fn retire(&self, state: &mut State) -> bool {
-        let ours = self.adapter.as_ref().is_some_and(|adapter| {
-            state
-                .active
-                .get(self.name)
-                .is_some_and(|active| Arc::ptr_eq(&active.adapter, adapter))
-        });
-        if ours {
-            state.active.remove(self.name);
-        }
-        ours
+    /// Retires the active entry only while it is still this adapter; disarms either way.
+    fn retire(&mut self, state: &mut State) -> Option<watch::Receiver<Outcome>> {
+        let adapter = self.adapter.take()?;
+        let ours = |active: &Active| Arc::ptr_eq(&active.adapter, &adapter);
+        state
+            .active
+            .get(self.name)
+            .is_some_and(ours)
+            .then_some(())?;
+        let active = state.active.remove(self.name)?;
+        Some(retire(state, &self.handle, self.name, active))
     }
 }
 
 impl Drop for Published<'_> {
     fn drop(&mut self) {
-        let retired = self.retire(&mut self.runtime.state());
-        if let Some(adapter) = self.adapter.take().filter(|_| retired)
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(async move { drop(adapter.disconnect().await) });
-        }
+        let runtime = self.runtime;
+        drop(self.retire(&mut runtime.state()));
     }
 }
 
@@ -416,51 +469,56 @@ impl ChannelRuntime {
                 Err(ActivationError::Superseded)
             };
         }
-        let transition = self.inner.transition.lock().await;
-        let (still_live, retired) = {
-            let mut state = self.state();
-            let still_live = live(&state);
-            let retired = if still_live {
-                state.active.remove(&channel.name)
-            } else {
-                None
-            };
-            (still_live, retired)
+        let handle = Handle::current();
+        let gate = Gate::new();
+        let mut connected = Connected {
+            runtime: self,
+            name: &channel.name,
+            handle: handle.clone(),
+            active: Some(Active {
+                channel: selected.clone().into_owned(),
+                adapter: Arc::clone(&adapter),
+                job: None,
+                gate: Arc::clone(&gate),
+            }),
+            runner: None,
         };
-        if still_live {
+        // Armed before the hook, so an unwind from it still retires this generation (A18 H3).
+        connected.runner = self.inner.factory.runner(&adapter, &selected, &gate);
+        let transition = self.inner.transition.lock().await;
+        // Polls start only under the transition lock, so none restarts before the removal.
+        if live(&self.state()) {
             self.inner.polling.stop_polling(&channel.name).await;
         }
-        if let Some(retired) = retired {
-            drop(retired.adapter.disconnect().await);
-        }
+        let still_live = {
+            let mut state = self.state();
+            let still_live = live(&state);
+            if still_live && let Some(active) = state.active.remove(&channel.name) {
+                drop(retire(&mut state, &handle, &channel.name, active));
+            }
+            still_live
+        };
         let should_poll = crate::inbound_access::should_poll(adapter.as_ref(), &webhook_base_url);
         let interval = channel
             .config_json
             .get("poll_interval")
             .and_then(Value::as_f64)
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
-        let published = still_live && {
-            let mut state = self.state();
-            live(&state) && {
-                state.active.insert(
-                    channel.name.clone(),
-                    Active {
-                        channel: selected.clone().into_owned(),
-                        adapter: Arc::clone(&adapter),
-                    },
-                );
-                state.init_errors.remove(&channel.name);
-                true
-            }
-        };
+        let published = still_live
+            && self
+                .insert_after_barriers(&channel.name, &live, &mut connected)
+                .await?;
         drop(transition);
         if !published {
-            drop(adapter.disconnect().await);
+            if let Some(outcome) = connected.retire() {
+                settled(outcome).await;
+            }
             return Err(ActivationError::Superseded);
         }
         let mut guard = Published {
             runtime: self,
             name: &channel.name,
+            handle,
             adapter: Some(Arc::clone(&adapter)),
         };
         let hook = self.inner.factory.published(&selected);
@@ -483,16 +541,15 @@ impl ChannelRuntime {
                     interval,
                 );
             }
-            let retired = !still_live && guard.retire(&mut state);
-            guard.adapter = None;
             if still_live {
+                guard.adapter = None;
                 return Ok(());
             }
-            retired
+            guard.retire(&mut state)
         };
         drop(transition);
-        if retired {
-            drop(adapter.disconnect().await);
+        if let Some(outcome) = retired {
+            settled(outcome).await;
         }
         Err(ActivationError::Superseded)
     }
@@ -607,7 +664,9 @@ impl ChannelRuntime {
     /// superseded either way.
     pub async fn deactivate(&self, name: &str, channel: Option<&ChannelConfig>) {
         let transition = self.inner.transition.lock().await;
-        let (retry, active) = {
+        self.inner.polling.stop_polling(name).await;
+        let handle = Handle::current();
+        let (retry, retired) = {
             let mut state = self.state();
             let retry = state.retries.remove(name);
             let superseded = channel
@@ -621,11 +680,14 @@ impl ChannelRuntime {
             state.selected.remove(name);
             state.connecting.remove(name);
             state.init_errors.remove(name);
-            (retry, state.active.remove(name))
+            let active = state.active.remove(name);
+            (
+                retry,
+                active.map(|active| retire(&mut state, &handle, name, active)),
+            )
         };
-        self.inner.polling.stop_polling(name).await;
-        if let Some(active) = active {
-            drop(active.adapter.disconnect().await);
+        if let Some(outcome) = retired {
+            settled(outcome).await;
         }
         drop(transition);
         if let Some(retry) = retry {
@@ -637,19 +699,19 @@ impl ChannelRuntime {
     /// state (Python's `stop`).
     pub async fn stop(&self) {
         let transition = self.inner.transition.lock().await;
-        let (retries, active) = {
+        self.inner.polling.stop_all().await;
+        let handle = Handle::current();
+        let (retries, outcomes) = {
             let mut state = self.state();
             state.stopping = true;
             state.selected.clear();
             state.connecting.clear();
             state.init_errors.clear();
             let retries: Vec<Retry> = state.retries.drain().map(|(_, retry)| retry).collect();
-            let active: Vec<Active> = state.active.drain().map(|(_, active)| active).collect();
-            (retries, active)
+            (retries, retire_all(&mut state, &handle))
         };
-        self.inner.polling.stop_all().await;
-        for active in active {
-            drop(active.adapter.disconnect().await);
+        for outcome in outcomes {
+            settled(outcome).await;
         }
         drop(transition);
         for retry in retries {

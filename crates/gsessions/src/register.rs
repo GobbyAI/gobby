@@ -113,6 +113,7 @@ pub(crate) enum MissingTranscript {
 
 #[derive(Default)]
 pub(crate) struct RegistrationDetails<'a> {
+    pub bound_session: Option<Uuid>,
     pub reuse_any_project: bool,
     pub set_parent: bool,
     pub terminal_context: Option<&'a Map<String, Value>>,
@@ -132,6 +133,8 @@ pub(crate) enum RegisterError {
     },
     #[error("the session row disappeared during registration")]
     Disappeared,
+    #[error("the bound hook session changed before registration")]
+    BindingChanged,
     #[error(transparent)]
     Storage(#[from] TransactionError),
 }
@@ -226,6 +229,54 @@ pub(crate) async fn register_with_details(
     details: &RegistrationDetails<'_>,
 ) -> Result<Registered, RegisterError> {
     let now = Utc::now();
+    let lock = SessionLock::Registration {
+        external_id: registration.external_id,
+        source: registration.source,
+        session_type: TERMINAL,
+    };
+    if let Some(session) = details.bound_session {
+        tx.acquire_lock(&lock).await?;
+        let statement = format!(
+            "{SELECT_SESSIONS} WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3
+             AND s.external_id = $4 AND s.source = $5 AND s.session_type = $6 FOR UPDATE OF s"
+        );
+        let row: SessionRow = tx
+            .query_opt_as(
+                &statement,
+                &[
+                    &session,
+                    &registration.machine_id,
+                    &registration.project_id,
+                    &registration.external_id,
+                    &registration.source,
+                    &TERMINAL,
+                ],
+            )
+            .await?
+            .ok_or(RegisterError::BindingChanged)?;
+        let row = if row.transcript_path.is_none()
+            && let Some(transcript) = registration.transcript_path
+            && !row
+                .status
+                .as_deref()
+                .is_some_and(|status| crate::lineage::TERMINAL_STATUSES.contains(&status))
+        {
+            tx.execute(
+                "UPDATE sessions SET transcript_path = $2, updated_at = $3 WHERE id = $1",
+                &[&row.id, &transcript, &now],
+            )
+            .await?;
+            session_row(tx, row.id)
+                .await?
+                .ok_or(RegisterError::Disappeared)?
+        } else {
+            row
+        };
+        return Ok(Registered {
+            row,
+            event: "session_updated",
+        });
+    }
     let known = tx
         .query_opt(
             "SELECT 1 FROM machines WHERE id = $1",
@@ -244,12 +295,7 @@ pub(crate) async fn register_with_details(
     if registration.parent_session_id == Some(system_session_id(registration.machine_id)) {
         restore_system_session(tx, registration.machine_id).await?;
     }
-    tx.acquire_lock(&SessionLock::Registration {
-        external_id: registration.external_id,
-        source: registration.source,
-        session_type: TERMINAL,
-    })
-    .await?;
+    tx.acquire_lock(&lock).await?;
     refuse_foreign_owner(tx, registration).await?;
 
     let mut existing = find(tx, registration, Some(registration.project_id)).await?;
@@ -568,7 +614,8 @@ pub(crate) async fn revive_registered(
     revive_terminal(pool, session, false, None, &sink).await
 }
 
-pub(crate) fn past_revival_horizon(session: &SessionRow, now: DateTime<Utc>) -> bool {
+/// Whether an expired terminal is too old for automatic revival.
+pub fn past_revival_horizon(session: &SessionRow, now: DateTime<Utc>) -> bool {
     session.session_type == TERMINAL
         && session.status.as_deref() == Some("expired")
         && session.updated_at < now - chrono::Duration::hours(24)

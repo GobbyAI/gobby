@@ -13,6 +13,7 @@ use crate::expiry::{HandoffCandidate, ReleasedTerminals};
 use crate::model::session_ref_text;
 use crate::mutate::{StatusSink, dispatch_after_commit};
 use crate::register::{LIVE_STATUSES, recorded_process_runs, same_process};
+use crate::variables::HAS_UNCLAIMED_EDITS;
 
 /// One owned step of the hourly expiry pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +49,22 @@ impl ExpiryStep {
             Self::PruneEmpty => "prune-empty-sessions",
         }
     }
+
+    /// Whether the step expires sessions, so each one gets its own transaction.
+    pub const fn expires_sessions(self) -> bool {
+        matches!(
+            self,
+            Self::OrphanedHandoffs | Self::StaleSessions | Self::EmptySessions
+        )
+    }
+}
+
+/// The one session a transaction of an expiring step may change.
+#[derive(Clone, Copy, Debug)]
+pub struct DueSession<'a> {
+    pub id: Uuid,
+    /// Every session [`due_sessions`] selected with it.
+    pub selected: &'a [Uuid],
 }
 
 /// The configured thresholds, and the machine whose processes this daemon can see.
@@ -67,11 +84,43 @@ pub(crate) const CHANGED: &str =
 const WAITING: &str = "status = 'awaiting_handoff' AND source <> 'system'
     AND updated_at < NOW() - INTERVAL '30 minutes'";
 
-/// Runs one step in the caller's transaction and returns how many rows it changed. Each
-/// session's effects go to `sink` after the commit.
+/// A live session with no activity for `$2` hours. `$1` is [`LIVE_STATUSES`].
+const STALE: &str = "status = ANY($1) AND source <> 'system'
+    AND last_activity < NOW() - ($2::float8 * INTERVAL '1 hour')";
+
+/// A live session without messages or activity for two hours. `$1` is [`LIVE_STATUSES`].
+const EMPTY: &str = "status = ANY($1) AND source <> 'system' AND COALESCE(message_count, 0) = 0
+    AND last_activity < NOW() - INTERVAL '2 hours'";
+
+/// The sessions an expiring step may be due to expire, read without locks. Each one's own
+/// transaction decides, with the step's whole condition.
+pub async fn due_sessions(
+    tx: &Transaction<'_>,
+    step: ExpiryStep,
+    settings: &ExpirySettings,
+) -> Result<Vec<Uuid>, TransactionError> {
+    let select = |due: &str| format!("SELECT id FROM sessions WHERE {due} ORDER BY id");
+    let live = LIVE_STATUSES.as_slice();
+    let rows = match step {
+        ExpiryStep::OrphanedHandoffs => tx.query(&select(WAITING), &[]).await?,
+        ExpiryStep::StaleSessions => {
+            tx.query(&select(STALE), &[&live, &settings.stale_hours])
+                .await?
+        }
+        ExpiryStep::EmptySessions => tx.query(&select(EMPTY), &[&live]).await?,
+        ExpiryStep::IdleInactive | ExpiryStep::ExpiredVariables | ExpiryStep::PruneEmpty => {
+            Vec::new()
+        }
+    };
+    rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
+}
+
+/// Runs one step in the caller's transaction and returns how many rows it changed. An expiring
+/// step changes only `due` when given. Each session's effects go to `sink` after the commit.
 pub async fn run_expiry_step(
     tx: &Transaction<'_>,
     step: ExpiryStep,
+    due: Option<DueSession<'_>>,
     settings: &ExpirySettings,
     terminals: &dyn ReleasedTerminals,
     sink: &StatusSink,
@@ -85,14 +134,14 @@ pub async fn run_expiry_step(
             Some(now),
         ),
         ExpiryStep::OrphanedHandoffs => (
-            expire_orphaned_handoffs(tx, terminals).await?,
+            expire_orphaned_handoffs(tx, terminals, due).await?,
             "expired",
             "",
             None,
         ),
         ExpiryStep::ExpiredVariables => return delete_expired_variables(tx, now).await,
-        ExpiryStep::StaleSessions => (expire_stale(tx, settings).await?, "expired", "", None),
-        ExpiryStep::EmptySessions => (expire_empty(tx).await?, "expired", "", None),
+        ExpiryStep::StaleSessions => (expire_stale(tx, settings, due).await?, "expired", "", None),
+        ExpiryStep::EmptySessions => (expire_empty(tx, due).await?, "expired", "", None),
         ExpiryStep::PruneEmpty => (
             prune_empty(tx).await?,
             "deleted",
@@ -164,7 +213,9 @@ async fn idle_inactive(tx: &Transaction<'_>, minutes: f64) -> Result<Vec<Row>, T
 async fn expire_orphaned_handoffs(
     tx: &Transaction<'_>,
     terminals: &dyn ReleasedTerminals,
+    due: Option<DueSession<'_>>,
 ) -> Result<Vec<Row>, TransactionError> {
+    let only = due.map(|due| due.id);
     // The lock keeps each candidate as it was until the update below.
     let rows = tx
         .query(
@@ -173,9 +224,10 @@ async fn expire_orphaned_handoffs(
                  FROM sessions
                  WHERE {WAITING} AND session_type = 'terminal'
                    AND NULLIF(terminal_context ->> 'gobby_terminal_id', '') IS NOT NULL
+                   AND ($1::uuid IS NULL OR id = $1)
                  ORDER BY id FOR UPDATE"
             ),
-            &[],
+            &[&only],
         )
         .await?;
     let candidates = rows
@@ -207,19 +259,22 @@ async fn expire_orphaned_handoffs(
                AND (session_type IS DISTINCT FROM 'terminal'
                     OR NULLIF(terminal_context ->> 'gobby_terminal_id', '') IS NULL
                     OR id = ANY($1))
+               AND ($2::uuid IS NULL OR id = $2)
              {CHANGED}"
         ),
-        &[&released],
+        &[&released, &only],
     )
     .await
 }
 
 /// This machine's live sessions that are the one session of a CLI that still runs. A quiet
 /// CLI has not ended, so its session is not stale. Where two live sessions name one process,
-/// nothing says which of them the CLI holds, so neither is spared.
+/// nothing says which of them the CLI holds, so neither is spared. The sessions `selected`
+/// with this one still count after they expired, or the last of them would be spared.
 async fn held_by_a_running_cli(
     tx: &Transaction<'_>,
     machine_id: Option<Uuid>,
+    selected: &[Uuid],
 ) -> Result<Vec<Uuid>, TransactionError> {
     let Some(machine_id) = machine_id else {
         return Ok(Vec::new());
@@ -228,9 +283,9 @@ async fn held_by_a_running_cli(
     for row in tx
         .query(
             "SELECT id, terminal_context FROM sessions
-             WHERE machine_id = $1 AND status = ANY($2)
+             WHERE machine_id = $1 AND (status = ANY($2) OR id = ANY($3))
                AND terminal_context ->> 'parent_pid' IS NOT NULL",
-            &[&machine_id, &LIVE_STATUSES.as_slice()],
+            &[&machine_id, &LIVE_STATUSES.as_slice(), &selected],
         )
         .await?
     {
@@ -254,29 +309,37 @@ async fn held_by_a_running_cli(
 async fn expire_stale(
     tx: &Transaction<'_>,
     settings: &ExpirySettings,
+    due: Option<DueSession<'_>>,
 ) -> Result<Vec<Row>, TransactionError> {
-    let held = held_by_a_running_cli(tx, settings.machine_id).await?;
+    let selected = due.map_or(&[][..], |due| due.selected);
+    let held = held_by_a_running_cli(tx, settings.machine_id, selected).await?;
     tx.query(
         &format!(
             "UPDATE sessions SET status = 'expired', updated_at = CURRENT_TIMESTAMP
-             WHERE status = ANY($1) AND source <> 'system' AND NOT (id = ANY($2))
-               AND last_activity < NOW() - ($3::float8 * INTERVAL '1 hour')
+             WHERE {STALE} AND NOT (id = ANY($3)) AND ($4::uuid IS NULL OR id = $4)
              {CHANGED}"
         ),
-        &[&LIVE_STATUSES.as_slice(), &held, &settings.stale_hours],
+        &[
+            &LIVE_STATUSES.as_slice(),
+            &settings.stale_hours,
+            &held,
+            &due.map(|due| due.id),
+        ],
     )
     .await
 }
 
-async fn expire_empty(tx: &Transaction<'_>) -> Result<Vec<Row>, TransactionError> {
+async fn expire_empty(
+    tx: &Transaction<'_>,
+    due: Option<DueSession<'_>>,
+) -> Result<Vec<Row>, TransactionError> {
     tx.query(
         &format!(
             "UPDATE sessions SET status = 'expired', updated_at = CURRENT_TIMESTAMP
-             WHERE status = ANY($1) AND source <> 'system' AND COALESCE(message_count, 0) = 0
-               AND last_activity < NOW() - INTERVAL '2 hours'
+             WHERE {EMPTY} AND ($2::uuid IS NULL OR id = $2)
              {CHANGED}"
         ),
-        &[&LIVE_STATUSES.as_slice()],
+        &[&LIVE_STATUSES.as_slice(), &due.map(|due| due.id)],
     )
     .await
 }
@@ -298,10 +361,8 @@ async fn prune_empty(tx: &Transaction<'_>) -> Result<Vec<Row>, TransactionError>
     } else {
         ""
     };
-    tx.query(
-        &format!(
-            "DELETE FROM sessions
-             WHERE status = 'expired' AND source <> 'system' AND COALESCE(message_count, 0) = 0
+    let eligible = format!(
+        "status = 'expired' AND source <> 'system' AND COALESCE(message_count, 0) = 0
                AND transcript_path IS NULL AND updated_at < NOW() - INTERVAL '1 hour'
                AND NOT EXISTS (SELECT 1 FROM sessions ref WHERE ref.parent_session_id = sessions.id)
                AND NOT EXISTS (SELECT 1 FROM tasks ref
@@ -315,10 +376,27 @@ async fn prune_empty(tx: &Transaction<'_>) -> Result<Vec<Row>, TransactionError>
                       OR ref.claimed_session_id = sessions.id)
                AND NOT EXISTS (SELECT 1 FROM workflow_audit_log ref
                    WHERE ref.session_id = sessions.id)
-               {approvals}
-             {CHANGED}"
-        ),
-        &[],
+               AND NOT EXISTS (SELECT 1 FROM session_variables sv
+                   WHERE sv.session_id = sessions.id AND {HAS_UNCLAIMED_EDITS})
+               {approvals}"
+    );
+    // Edit writers lock the session before updating its ledger. Skip held rows and
+    // recheck eligibility with a fresh snapshot after acquiring our own locks.
+    let locked_ids = tx
+        .query(
+            &format!("SELECT id FROM sessions WHERE {eligible} ORDER BY id FOR UPDATE SKIP LOCKED"),
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.try_get::<_, Uuid>(0))
+        .collect::<Result<Vec<_>, _>>()?;
+    if locked_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    tx.query(
+        &format!("DELETE FROM sessions WHERE id = ANY($1) AND {eligible} {CHANGED}"),
+        &[&locked_ids],
     )
     .await
 }

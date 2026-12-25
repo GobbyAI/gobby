@@ -379,6 +379,36 @@ fn replay_all(cases: &[Recorded]) -> Result<()> {
 }
 
 #[test]
+fn close_replays_pythons_recorded_rows() -> Result<()> {
+    let mut replayed = Vec::new();
+    for case in [
+        recorded!("tasks_http_close_no_body", seeded),
+        recorded!("tasks_http_close_reason", seeded),
+        recorded!("tasks_http_close_sessionless_default", seeded),
+        recorded!("tasks_http_close_ancestor_auto_close", seeded),
+        recorded!("tasks_http_close_epic_ancestor", seeded),
+        recorded!("tasks_http_close_missing"),
+        recorded!("tasks_http_close_reason_121_chars", seeded),
+    ] {
+        let mut differences = Vec::new();
+        let result = with_relations(async |client, pool, url| {
+            replay(&client, &url, &pool, &case, &mut differences).await
+        });
+        if let Err(error) = result {
+            differences.push(format!("{error:#}"));
+        }
+        replayed.push((case.name, differences));
+    }
+    assert!(
+        replayed
+            .iter()
+            .all(|(_, differences)| differences.is_empty()),
+        "recorded close mismatches: {replayed:#?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn create_replays_pythons_recorded_rows() -> Result<()> {
     replay_all(&[
         recorded!("tasks_http_create_minimal"),

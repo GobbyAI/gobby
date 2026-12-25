@@ -308,6 +308,9 @@ where
             Arc::clone(&auth),
             form,
         );
+        if let Some(admission) = &admission {
+            extensions.insert(admission.clone());
+        }
         extensions.insert(gobby_sessions::activity_pulse::ActivityPulse::default());
         extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
             home.to_owned(),
@@ -367,6 +370,7 @@ where
             pool: Arc::clone(&pool),
             services: &mut extensions,
             composer_release,
+            #[cfg(unix)]
             worker_ops: supervisor.worker_ops(),
         };
         let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
@@ -379,6 +383,9 @@ where
             mcp::serve_policy(policy_worker()),
             &mut extensions,
         );
+        let reader = reader.with_native_gateway(
+            extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
+        );
         let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(
             registry,
@@ -386,9 +393,10 @@ where
             Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
         )
         .with_leases(mcp::runtime::shared_hub_leases(Arc::clone(&pool)))
-        .with_post_dispatch(mcp::serve_completion(
-            policy_worker(),
-            Arc::clone(&pool),
+        .with_post_dispatch(Arc::new(
+            mcp::completion::Completion::new(policy_worker(), Arc::clone(&pool)).with_native_after(
+                extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
+            ),
         ))
         .with_proxy(mcp::serve_proxy(
             policy_worker(),
@@ -489,6 +497,12 @@ where
             &bootstrap,
             mount,
         )?;
+        super::code_index_edit::install_for_native(
+            &mut extensions,
+            bootstrap.mode,
+            families,
+            &bootstrap.front_door.routes,
+        );
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {

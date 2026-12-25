@@ -7,7 +7,9 @@
 //! resolved context to the held directory. Every file an admitted command reads is opened below the
 //! held descriptor, refusing a link on the way and any file that is not regular.
 
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::path::{Component, Path};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 

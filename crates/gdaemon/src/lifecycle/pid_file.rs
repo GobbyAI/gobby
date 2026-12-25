@@ -215,6 +215,7 @@ fn bounded_pid(pid_file: &Path) -> Option<u32> {
     text.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
 }
 
+#[cfg(unix)]
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -845,7 +846,6 @@ pub fn cancel_service_reservation(pid_file: &Path) -> io::Result<ProbeState> {
     Ok(ProbeState::Absent)
 }
 
-#[cfg(unix)]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

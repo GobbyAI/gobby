@@ -10,6 +10,7 @@ pub(crate) mod prompts;
 pub(crate) mod reads;
 pub(crate) mod writer;
 
+pub(crate) use maintenance::dream_vectors;
 #[doc(hidden)]
 pub use maintenance::{GraphQueue, MaintenanceCoordination};
 

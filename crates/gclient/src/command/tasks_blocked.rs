@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use super::listing::{click_error, click_usage, split_option};
 use super::{escape_terminal_text, get_task, OperatorClient, OperatorOutput, TaskLookup};
+use crate::command::option_suggestion::no_such_option;
 use crate::command::CommandError;
 
 const LIST_PATH: &[&str] = &["api", "operator", "tasks", "list"];
@@ -51,7 +52,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             }
             break;
         }
-        let (flag, attached) = split_option(argument, &["-n", "-p"]);
+        let (flag, attached) = split_option(argument);
         let mut value = || {
             attached
                 .or_else(|| arguments.next())
@@ -74,8 +75,9 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             }
             "--json" => options.json = true,
             "--help" => return Err(help()),
-            _ if flag.starts_with('-') => {
-                return Err(usage(&format!("No such option '{flag}'.")));
+            _ if flag.starts_with('-') && flag != "-" => {
+                let long_options = &["--help", "--json", "--limit", "--project"];
+                return Err(usage(&no_such_option(flag, long_options)));
             }
             _ => return Err(usage(&format!("Got unexpected extra argument ({flag})"))),
         }

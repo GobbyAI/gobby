@@ -12,9 +12,12 @@ use gobby_core::{
     postgres_pool::{Pool, Transaction},
     route_family::BoxFut,
 };
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use serde_json::Value;
+use uuid::Uuid;
 
+use crate::handlers::agent::grok_pending::owner::is_mailbox_component;
 use crate::pipeline::{
     DispatchError,
     receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest},
@@ -28,6 +31,57 @@ pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 /// A `prepared` receipt younger than this still has its acknowledgement in flight
 /// (`HOOK_RECEIPT_REDELIVERY_GRACE`), so the next delivery does not presume it lost.
 const REDELIVERY_GRACE: TimeDelta = TimeDelta::seconds(15);
+
+#[derive(Clone, Copy)]
+enum ReceiptAuthority<'a> {
+    Verified(&'a VerifiedSession),
+    Replay(Uuid, HookMutationScope),
+    Mailbox(
+        Uuid,
+        HookMutationScope,
+        &'a (dyn Fn() -> bool + Send + Sync),
+    ),
+}
+
+#[derive(Debug)]
+struct ReplayScopeChanged;
+
+impl std::fmt::Display for ReplayScopeChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the bound hook session changed before receipt preparation")
+    }
+}
+
+impl std::error::Error for ReplayScopeChanged {}
+
+impl ReceiptAuthority<'_> {
+    fn session(self) -> Uuid {
+        match self {
+            Self::Verified(identity) => identity.session_id(),
+            Self::Replay(session, _) | Self::Mailbox(session, ..) => session,
+        }
+    }
+
+    async fn lock(self, tx: &Transaction<'_>) -> anyhow::Result<bool> {
+        match self {
+            Self::Verified(identity) => identity.lock_matching_row(tx).await,
+            Self::Replay(session, scope) | Self::Mailbox(session, scope, _) => {
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM sessions WHERE id = $1 AND machine_id = $2
+                     AND project_id = $3 FOR UPDATE",
+                        &[&session, &scope.machine_id, &scope.project_id],
+                    )
+                    .await?
+                    .is_none()
+                {
+                    return Err(ReplayScopeChanged.into());
+                }
+                Ok(true)
+            }
+        }
+    }
+}
 
 /// Prepares delivery receipts in the hub's `hook_receipt_effects` and
 /// `hook_force_continue_budgets` tables.
@@ -50,31 +104,39 @@ impl HubReceiptPreparation {
         let Some(identity) = identity else {
             return Ok(None);
         };
-        self.prepare_request(request, Some(identity)).await
+        self.prepare_request(request, Some(ReceiptAuthority::Verified(identity)))
+            .await
+            .map(|(receipt, _)| receipt)
     }
 
     async fn prepare_request(
         &self,
         request: ReceiptRequest<'_>,
-        verified: Option<&VerifiedSession>,
-    ) -> Result<Option<PreparedReceipt>, DispatchError> {
+        authority: Option<ReceiptAuthority<'_>>,
+    ) -> Result<(Option<PreparedReceipt>, bool), DispatchError> {
         let Some(session_id) = receipt_session_id(request.session_id) else {
-            return Ok(None);
+            return Ok((None, false));
         };
-        if let Some(identity) = verified
+        if let Some(identity) = authority
             && (request.scope != EpochScope::Local
                 || request.envelope_id.is_empty()
-                || session_id != identity.session_id().to_string())
+                || session_id != identity.session().to_string())
         {
-            return Ok(None);
+            if matches!(identity, ReceiptAuthority::Replay(..)) {
+                return Err(DispatchError::CallerScopeRefused);
+            }
+            return Ok((None, false));
         }
 
         let now = (self.clock)();
         let stored = match self
-            .carry_forward(&session_id, request.envelope_id, now, verified)
+            .carry_forward(&session_id, request.envelope_id, now, authority)
             .await
         {
             Ok(stored) => stored,
+            Err(error) if error.is::<ReplayScopeChanged>() => {
+                return Err(DispatchError::CallerScopeRefused);
+            }
             Err(_) => {
                 tracing::warn!(
                     envelope_id = request.envelope_id,
@@ -91,18 +153,11 @@ impl HubReceiptPreparation {
             && !carried
             && request.execution_num.is_none()
         {
-            return Ok(None);
+            return Ok((None, false));
         }
-        self.prepare_receipt(
-            &session_id,
-            request.envelope_id,
-            payload.as_deref(),
-            request.execution_num,
-            now,
-            verified,
-        )
-        .await
-        .map_err(store_error)
+        self.prepare_receipt(&session_id, request, payload.as_deref(), now, authority)
+            .await
+            .map_err(store_error)
     }
 
     /// `release_and_reprepare_for_session`: in its own transaction, move the session's
@@ -112,7 +167,7 @@ impl HubReceiptPreparation {
         session_id: &str,
         envelope_id: &str,
         now: DateTime<Utc>,
-        verified: Option<&VerifiedSession>,
+        authority: Option<ReceiptAuthority<'_>>,
     ) -> anyhow::Result<Option<String>> {
         if envelope_id.starts_with("live-") {
             return Ok(None);
@@ -121,8 +176,8 @@ impl HubReceiptPreparation {
         let grace = timestamp(now - REDELIVERY_GRACE);
         self.pool
             .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
-                if let Some(identity) = verified
-                    && !identity.lock_matching_row(txn).await?
+                if let Some(identity) = authority
+                    && !identity.lock(txn).await?
                 {
                     return Ok(None);
                 }
@@ -184,21 +239,54 @@ impl HubReceiptPreparation {
     async fn prepare_receipt(
         &self,
         session_id: &str,
-        envelope_id: &str,
+        request: ReceiptRequest<'_>,
         payload: Option<&str>,
-        execution_num: Option<i64>,
         now: DateTime<Utc>,
-        verified: Option<&VerifiedSession>,
-    ) -> anyhow::Result<Option<PreparedReceipt>> {
-        let execution = execution_num.map(i32::try_from).transpose()?;
+        authority: Option<ReceiptAuthority<'_>>,
+    ) -> anyhow::Result<(Option<PreparedReceipt>, bool)> {
+        let envelope_id = request.envelope_id;
+        let execution = request.execution_num.map(i32::try_from).transpose()?;
         let at = timestamp(now);
         self.pool
             .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
-                if let Some(identity) = verified
-                    && !identity.lock_matching_row(txn).await?
+                if let Some(identity) = authority
+                    && !identity.lock(txn).await?
                 {
-                    return Ok(None);
+                    return Ok((None, false));
                 }
+                let mut without_mailbox = None;
+                let mut mailbox_accepted = false;
+                if let Some(ReceiptAuthority::Mailbox(_, _, open)) = authority {
+                    let mut effects = stored_effects(payload.unwrap_or("{}"))?;
+                    let message_ids = effects
+                        .pending_message_ids
+                        .as_ref()
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>();
+                    let conflict = txn
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM hook_receipt_effects
+                         WHERE session_id = $1::text::uuid AND current_envelope_id <> $2
+                           AND state IN ('prepared', 'released')
+                           AND (staged_payload -> 'pending_message_ids') ?| $3::text[])",
+                            &[&session_id, &envelope_id, &message_ids],
+                        )
+                        .await?
+                        .try_get::<_, bool>(0)?;
+                    mailbox_accepted = !conflict && !message_ids.is_empty() && open();
+                    if !mailbox_accepted {
+                        clear_mailbox_effects(&mut effects);
+                        without_mailbox = Some(
+                            (effects != StagedEffects::default())
+                                .then(|| serde_json::to_string(&effects))
+                                .transpose()?,
+                        );
+                    }
+                }
+                let payload = without_mailbox.as_ref().map_or(payload, Option::as_deref);
                 let existing = txn
                     .query_opt(
                         "SELECT receipt_id::text, original_envelope_id, delivery_generation, state,
@@ -248,7 +336,11 @@ impl HubReceiptPreparation {
                             .transpose()?,
                         None => None,
                     };
-                    return receipt(receipt_id, existing.try_get(1)?, generation, count).map(Some);
+                    let prepared = receipt(receipt_id, existing.try_get(1)?, generation, count)?;
+                    return Ok((Some(prepared), mailbox_accepted && state == "prepared"));
+                }
+                if request.skip_empty_receipt && payload.is_none() && execution.is_none() {
+                    return Ok((None, false));
                 }
                 let count = match execution {
                     Some(execution) => Some(
@@ -278,7 +370,8 @@ impl HubReceiptPreparation {
                         &[&envelope_id, &session_id, &payload.unwrap_or("{}"), &at],
                     )
                     .await?;
-                receipt(inserted.try_get(0)?, envelope_id.to_owned(), 1, count).map(Some)
+                let prepared = receipt(inserted.try_get(0)?, envelope_id.to_owned(), 1, count)?;
+                Ok((Some(prepared), mailbox_accepted))
             })
             .await
     }
@@ -289,7 +382,35 @@ impl ReceiptPreparation for HubReceiptPreparation {
         &'a self,
         request: ReceiptRequest<'a>,
     ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
-        Box::pin(self.prepare_request(request, None))
+        Box::pin(async move {
+            self.prepare_request(request, None)
+                .await
+                .map(|(receipt, _)| receipt)
+        })
+    }
+
+    fn prepare_replay<'a>(
+        &'a self,
+        request: ReceiptRequest<'a>,
+        (session, scope): (Uuid, HookMutationScope),
+    ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
+        Box::pin(async move {
+            self.prepare_request(request, Some(ReceiptAuthority::Replay(session, scope)))
+                .await
+                .map(|(receipt, _)| receipt)
+        })
+    }
+
+    fn prepare_mailbox<'a>(
+        &'a self,
+        request: ReceiptRequest<'a>,
+        (session, scope): (Uuid, HookMutationScope),
+        open: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> BoxFut<'a, Result<(Option<PreparedReceipt>, bool), DispatchError>> {
+        Box::pin(self.prepare_request(
+            request,
+            Some(ReceiptAuthority::Mailbox(session, scope, open)),
+        ))
     }
 }
 
@@ -319,8 +440,7 @@ fn staged_payload(stored: Option<&str>, staged: &StagedEffects) -> anyhow::Resul
     let payload = match stored {
         Some(stored) => {
             let mut carried = stored_effects(stored)?;
-            carried.pending_message_ids = None;
-            carried.pending_message_session_id = None;
+            clear_mailbox_effects(&mut carried);
             carried.step_transition_notice_ids.clear();
             serde_json::to_string(&carried.merge(staged))?
         }
@@ -328,6 +448,21 @@ fn staged_payload(stored: Option<&str>, staged: &StagedEffects) -> anyhow::Resul
         None => serde_json::to_string(staged)?,
     };
     Ok(Some(payload))
+}
+
+fn clear_mailbox_effects(effects: &mut StagedEffects) {
+    effects.pending_message_ids = None;
+    effects.pending_message_session_id = None;
+    if let Some(ids) = effects
+        .grok_context_ids
+        .as_mut()
+        .and_then(Value::as_array_mut)
+    {
+        ids.retain(|id| !id.as_str().is_some_and(is_mailbox_component));
+        if ids.is_empty() {
+            effects.grok_context_ids = None;
+        }
+    }
 }
 
 /// A stored payload read as `_payload_dict` (`hook_receipts.py:56-80`) reads it: an object
@@ -358,6 +493,9 @@ fn receipt(
 }
 
 fn store_error(error: anyhow::Error) -> DispatchError {
+    if error.is::<ReplayScopeChanged>() {
+        return DispatchError::CallerScopeRefused;
+    }
     DispatchError::Handler(HandlerError::Handler {
         message: format!("hook receipt store: {error:#}"),
     })

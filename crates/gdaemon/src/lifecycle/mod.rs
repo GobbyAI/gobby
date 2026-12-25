@@ -29,9 +29,7 @@ pub(crate) mod test_channel;
 
 #[cfg(any(unix, windows))]
 pub mod backend;
-#[cfg(unix)]
 pub mod services;
 #[cfg(any(unix, windows))]
 pub mod start_proof;
-#[cfg(unix)]
 pub mod worker_phases;

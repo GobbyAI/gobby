@@ -267,10 +267,8 @@ async fn sends_mms_with_python_wire_shape() {
         sms.connect(&config(service), &Secrets)
             .await
             .expect("connected");
-        let dir = tempfile::tempdir().expect("scratch directory");
-        let nonexistent = dir.path().join("absent.png");
         let result = sms
-            .send_attachment(&outbound(body), &attachment(url), &nonexistent)
+            .send_attachment(&outbound(body), &attachment(url), b"unsent local bytes")
             .await;
         if case.get("error").is_some() {
             let error = result.expect_err("missing media URL");
@@ -279,7 +277,6 @@ async fn sends_mms_with_python_wire_shape() {
         } else {
             assert_eq!(json!(result.expect("MMS send")), case["return"], "{name}");
         }
-        assert!(!nonexistent.exists());
         assert_wire(&fake.finish(), &case);
     }
 
@@ -296,7 +293,7 @@ async fn sends_mms_with_python_wire_shape() {
         .send_attachment(
             &outbound(""),
             &attachment(Some(MEDIA_URL)),
-            Path::new("absent.png"),
+            b"unsent local bytes",
         )
         .await
         .expect_err("MMS provider rejection");

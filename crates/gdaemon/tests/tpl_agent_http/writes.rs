@@ -13,6 +13,8 @@
 //! holds answers 500, and a definition id that is not a UUID answers 500. A caller that is not
 //! the operator is refused before any body is read (approved ruling 2, widened in `57cb245d`).
 
+#![cfg(unix)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

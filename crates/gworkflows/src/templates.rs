@@ -388,6 +388,26 @@ impl Templates {
         source: &str,
         context: impl FnOnce() -> minijinja::Value,
     ) -> Result<String, RenderError> {
+        match self.render_rule_checked(source, context) {
+            Err(RenderError::Template(kind)) => {
+                tracing::warn!(
+                    target: "gobby.workflows.templates",
+                    kind = %kind,
+                    "failed to render template"
+                );
+                Ok(source.to_owned())
+            }
+            result => result,
+        }
+    }
+
+    /// As `render_rule`, with the fallback case returned as `RenderError::Template` carrying
+    /// only the MiniJinja error kind, so the rule pass can log it under the rule's name.
+    fn render_rule_checked(
+        &self,
+        source: &str,
+        context: impl FnOnce() -> minijinja::Value,
+    ) -> Result<String, RenderError> {
         if !source.contains("{{") && !source.contains("{%") {
             return Ok(source.to_owned());
         }
@@ -402,12 +422,7 @@ impl Templates {
                 "{detail}: resend the call with its complete arguments as a JSON object."
             )),
             Some(sandbox::Marker::HelperUnavailable(_)) | None => {
-                tracing::warn!(
-                    target: "gobby.workflows.templates",
-                    kind = ?error.kind(),
-                    "failed to render template"
-                );
-                Ok(source.to_owned())
+                Err(RenderError::Template(format!("{:?}", error.kind())))
             }
         }
     }

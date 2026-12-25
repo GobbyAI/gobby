@@ -1,6 +1,7 @@
 //! Replay the recorded Python DELETE cases through the native history door.
 
 use std::fs::{self, DirBuilder, File};
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -62,10 +63,11 @@ async fn seed_attachments(db: &Fixture, files: &Path) -> Result<()> {
     assert_eq!(seeds.len(), 2);
     for (locator, data) in seeds {
         let path = files.join(locator);
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path.parent().context("recorded attachment directory")?)?;
+        let mut directory = DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        directory.mode(0o700);
+        directory.create(path.parent().context("recorded attachment directory")?)?;
         fs::write(path, data.as_str().context("recorded attachment bytes")?)?;
     }
     Ok(())
@@ -77,7 +79,10 @@ async fn replay_delete(recording: &str, sql: &str, with_attachments: bool) -> Re
     };
     let home = tempfile::tempdir()?;
     let files = home.path().join("files");
-    DirBuilder::new().mode(0o700).create(&files)?;
+    let directory = &mut DirBuilder::new();
+    #[cfg(unix)]
+    directory.mode(0o700);
+    directory.create(&files)?;
     if with_attachments {
         seed_attachments(&db, &files).await?;
     }

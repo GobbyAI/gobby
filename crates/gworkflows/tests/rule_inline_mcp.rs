@@ -7,6 +7,9 @@ pub mod driver_cases;
 pub mod lifecycle_fixtures;
 #[path = "support/lifecycle_rewrite.rs"]
 pub mod lifecycle_rewrite;
+#[path = "support/step_state_fixtures.rs"]
+pub mod step_state_fixtures;
+mod support;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -562,6 +565,53 @@ async fn a_reserved_success_variable_from_an_ordinary_rule_writes_nothing() {
     );
 }
 
+/// An inline call's success variable may not be an edit ledger, whichever way it is delivered.
+#[tokio::test]
+async fn an_ordinary_inline_call_cannot_write_the_edit_ledgers() {
+    let mut written = Vec::new();
+    for name in [
+        "task_edited_checkout_hashes",
+        "task_edited_checkout_times",
+        "task_live_edit_starts",
+        "task_edited_file_times",
+        "task_edited_file_checkouts_history",
+        "task_edited_file_checkouts_history_started_at",
+        "session_edited_files",
+        "task_edited_files",
+        "fixture_probe_ok",
+    ] {
+        for delivery in [json!({}), json!({"delivery": "on_receipt"})] {
+            let port = Arc::new(ScriptedMcp {
+                outcomes: vec![("probe", InlineMcpOutcome::Succeeded(json!({"count": 2})))],
+                ..Default::default()
+            });
+            let mut extra = json!({"inject_result": true, "success_variable": name});
+            extra
+                .as_object_mut()
+                .unwrap()
+                .extend(delivery.as_object().unwrap().clone());
+            let rows = vec![rule(1, "fixture-inline", json!([call("probe", extra)]))];
+
+            let outcome = run(rows, Some(port.clone())).await;
+
+            assert_eq!(port.dispatched().len(), 1, "{name}");
+            if outcome.eager_changes.contains_key(name)
+                || outcome.receipt_variables.contains_key(name)
+            {
+                written.push((name, delivery));
+            }
+        }
+    }
+    // Only the control, by both deliveries.
+    assert_eq!(
+        written,
+        [
+            ("fixture_probe_ok", json!({})),
+            ("fixture_probe_ok", json!({"delivery": "on_receipt"})),
+        ]
+    );
+}
+
 /// Late delivery at the lifecycle: only after the final allow, on a hook with model context,
 /// once, and never in the block-only replay (mcp_injections.py:267-301, core.py:641, 750).
 mod late {
@@ -1005,6 +1055,56 @@ mod driver_port {
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn a_rule_with_two_gates_writes_one_block_metric() {
+        use gobby_workflows::engine::native_driver::HubDriverStore;
+
+        let Some(db) = crate::support::migrated_database() else {
+            return;
+        };
+        crate::step_state_fixtures::seed_step_fixture(db.url(), SESSION);
+        let pool = crate::support::fixture_pool(db.url());
+        let port = Arc::new(ScriptedMcp {
+            outcomes: vec![("guard", InlineMcpOutcome::Succeeded(json!("fixture")))],
+            ..Default::default()
+        });
+        let effects = json!([
+            call("guard", json!({"block_on_success": true, "inject_result": true})),
+            {"type": "block", "reason": "Fixture deferred block"},
+        ]);
+        let lent = Arc::clone(&port);
+        let driver = driver_cases::subject_with_store(
+            vec![rule(1, "fixture-multi-gate", effects)],
+            Arc::new(Probe::default()),
+            Arc::new(subject(Seams::default())),
+            HubDriverStore::new(&pool),
+        )
+        .with_inline_mcp(move |_| Some(Box::new(SharedMcp(Arc::clone(&lent)))));
+        crate::support::fixture_runtime().block_on(async {
+            let outcome = deliver_through(&driver, PassProject::GlobalOnly, soon(), None).await;
+            assert_eq!(outcome.response.decision, HookDecision::Block);
+            assert_eq!(port.dispatched().len(), 1);
+            let client = pool.get().await.expect("fixture client");
+            let audit = client
+                .query_one(
+                    "SELECT count(*) FROM workflow_audit_log WHERE rule_id = 'fixture-multi-gate'",
+                    &[],
+                )
+                .await
+                .expect("read the two audited gates");
+            assert_eq!(audit.get::<_, i64>(0), 2);
+            let metric = client
+                .query_one(
+                    "SELECT count(*) FROM metrics_events WHERE event_type = 'rule_eval' \
+                     AND result = 'block' AND name = 'fixture-multi-gate'",
+                    &[],
+                )
+                .await
+                .expect("read the blocked rule metrics");
+            assert_eq!(metric.get::<_, i64>(0), 1, "one metric for both gates");
+        });
     }
 
     #[tokio::test]

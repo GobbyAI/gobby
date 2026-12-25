@@ -129,6 +129,7 @@ fn pool(database: &RunDatabase) -> anyhow::Result<Arc<Pool>> {
 fn handles(pool: Arc<Pool>, homes: &Homes) -> LaneHandles {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     LaneHandles {
+        comms_mirror_read: None,
         transcripts: Arc::new(
             TranscriptHost::new(Arc::clone(&pool), homes.home.clone())
                 .with_user_home(homes.user_home.clone()),

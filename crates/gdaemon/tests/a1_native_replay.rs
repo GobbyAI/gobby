@@ -1755,7 +1755,7 @@ fn config_waivers_and_known_bad_rows_parse() {
     let waivers = WaiverManifest::parse(source).expect("config waiver manifest");
     let raw: Value = serde_json::from_str(source).expect("config waiver JSON");
     let entries = raw["waivers"].as_array().expect("waiver entries");
-    assert_eq!(entries.len(), 24);
+    assert_eq!(entries.len(), 25);
     let surfaces: BTreeSet<String> = owned_cases()
         .into_iter()
         .filter_map(|case| case.ledger_key)
@@ -1764,7 +1764,13 @@ fn config_waivers_and_known_bad_rows_parse() {
         let id = entry["id"].as_str().expect("waiver id");
         let waiver = waivers.get(id).expect("parsed waiver");
         assert!(surfaces.contains(&waiver.surface), "{}", waiver.surface);
-        assert_eq!(waiver.decision, "#25968");
+        // The per-key field-limits waiver is #27173's decision (fix list r4 addendum 2).
+        let decision = if id == "a1-config.per-key.field-limits" {
+            "#27173"
+        } else {
+            "#25968"
+        };
+        assert_eq!(waiver.decision, decision, "{id}");
     }
 
     let known_bad: Value = serde_json::from_str(include_str!(

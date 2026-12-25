@@ -48,6 +48,7 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::{FAMILIES, activation_plan};
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+#[cfg(unix)]
 use gobby_test_support::credentials::write_capability_signing_key;
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -59,11 +60,13 @@ use tokio::runtime::Runtime;
 
 use super::login::{stand_in_digest, stand_in_hash};
 use super::sign_in_consume::{INVALID_LINK, session_token};
+#[cfg(unix)]
+use super::sign_in_mint::write_break_glass;
 use super::sign_in_mint::{
     Answer, BREAK_GLASS, Fixture, INTERNAL_ERROR_BODY, LISTENER, LOCAL_MACHINE, LOCAL_USER,
     LOOPBACK_ORIGIN, MANAGED_MACHINE, MANAGED_USER, NO_DATABASE_BODY, NO_PRINCIPAL, Outcome,
     PROJECT, RUN, SESSION, SIGNING_KEY, STAMP_KEY, TestClock, outcome, plain_answer, refused,
-    run_token, runtime, sha256_hex, write_break_glass,
+    run_token, runtime, sha256_hex,
 };
 use crate::common;
 
@@ -452,8 +455,11 @@ impl Daemon {
     fn new(setup: Setup<'_>) -> Self {
         let runtime = runtime();
         let home = tempfile::tempdir().expect("a Gobby home");
-        write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
-        write_break_glass(home.path());
+        #[cfg(unix)]
+        {
+            write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
+            write_break_glass(home.path());
+        }
         std::fs::write(home.path().join("machine_id"), LOCAL_MACHINE).expect("write machine_id");
         let bootstrap_path = home.path().join("bootstrap.yaml");
         // Only a daemon with TLS may bind beyond loopback.
@@ -1163,8 +1169,10 @@ fn native_mint_and_consume_one_authority() {
     };
     let daemon = Daemon::new(Setup::native(Some(fx.run.url())));
     for (label, mint, class_b) in [
+        #[cfg(unix)]
         ("managed", sign_in_link().managed_run(), true),
         ("operator", sign_in_link().api_key(), false),
+        #[cfg(unix)]
         ("break-glass", sign_in_link().break_glass(), false),
     ] {
         let link = daemon.link(label, &mint);
@@ -1621,7 +1629,9 @@ fn sign_in_without_a_hub() {
         daemon.send(&sign_in(&"a".repeat(43))),
         daemon.send(&sign_in_link()),
         daemon.send(&sign_in_link().cookie("unknown")),
+        #[cfg(unix)]
         daemon.send(&sign_in_link().managed_run()),
+        #[cfg(unix)]
         daemon.send(&sign_in_link().break_glass()),
     ];
     let no_database = || native(plain_answer(503, NO_DATABASE_BODY));
@@ -1635,7 +1645,9 @@ fn sign_in_without_a_hub() {
             invalid_link(),
             no_principal(),
             no_principal(),
+            #[cfg(unix)]
             no_principal(),
+            #[cfg(unix)]
             no_database(),
         ]
     );

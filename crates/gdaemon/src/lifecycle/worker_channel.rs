@@ -10,8 +10,11 @@
 use std::fmt;
 use std::io;
 
+#[cfg(unix)]
 use super::worker_exchange::StopFlag;
-use super::worker_handshake::{ChannelError, StartFence, WorkerChannel, WorkerSession};
+#[cfg(unix)]
+use super::worker_handshake::StartFence;
+use super::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 
 #[cfg(unix)]
 use std::io::Write as _;
@@ -28,6 +31,7 @@ use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 /// Pre-Ready exchanges use the same reservation fence as the attached generation.
+#[cfg(unix)]
 pub(crate) struct FencedChannel<'a, C> {
     inner: &'a mut C,
     stop: StopFlag,
@@ -35,6 +39,7 @@ pub(crate) struct FencedChannel<'a, C> {
     interrupted: StopFlag,
 }
 
+#[cfg(unix)]
 impl<'a, C> FencedChannel<'a, C> {
     pub(crate) fn new(inner: &'a mut C, stop: StopFlag) -> Self {
         Self {
@@ -50,6 +55,7 @@ impl<'a, C> FencedChannel<'a, C> {
     }
 }
 
+#[cfg(unix)]
 impl<C: WorkerChannel> WorkerChannel for FencedChannel<'_, C> {
     fn start_fence(&self) -> Option<StartFence> {
         if self.interrupted.is_set() {

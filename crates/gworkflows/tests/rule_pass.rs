@@ -650,6 +650,63 @@ async fn caller_metadata_reaches_observational_rule() {
 }
 
 #[tokio::test]
+async fn a_tool_rule_can_guard_on_boolean_cli_origin() {
+    let guard = "event.metadata.get('_cli_internal_request') is not True";
+    for event in ["before_tool", "after_tool", "turn_start"] {
+        let mut repo = Repository::new(vec![row(
+            1,
+            "fixture-origin-observer",
+            10,
+            None,
+            json!({"event": event, "when": if event == "turn_start" { "True" } else { guard },
+                "effects": [{"type": "set_variable", "variable": "origin_observed", "value": true}]}),
+        )]);
+        let mut driver = subject();
+        for marker in [
+            None,
+            Some(json!(false)),
+            Some(json!("true")),
+            Some(json!(true)),
+        ] {
+            let applies = event == "turn_start" || marker != Some(json!(true));
+            let metadata = marker
+                .into_iter()
+                .map(|value| ("_cli_internal_request".into(), value))
+                .collect();
+            let input = PassInput {
+                event: RuleTriggerEvent::from_wire(event).unwrap(),
+                metadata,
+                ..PassInput::default()
+            };
+            let result = driver.evaluate(&mut repo, &input).await.unwrap();
+            assert_eq!(
+                result.eager_changes.get("origin_observed"),
+                applies.then_some(&json!(true)),
+                "{event}: {:?}",
+                input.metadata,
+            );
+        }
+    }
+    let guarded = json!({"event": "before_tool", "when": guard,
+        "effects": [{"type": "block", "reason": "Guarded deny"}]});
+    let unrelated = json!({"event": "before_tool",
+        "effects": [{"type": "block", "reason": "Unrelated deny"}]});
+    let mut repo = Repository::new(vec![
+        row(1, "fixture-guarded-deny", 10, None, guarded),
+        row(2, "fixture-unrelated-deny", 20, None, unrelated),
+    ]);
+    let input = PassInput {
+        event: RuleTriggerEvent::from_wire("before_tool").unwrap(),
+        metadata: Map::from_iter([("_cli_internal_request".into(), json!(true))]),
+        ..PassInput::default()
+    };
+    let result = subject().evaluate(&mut repo, &input).await.unwrap();
+    assert_eq!(result.outcome, Outcome::Block);
+    let reason = result.response.reason.as_deref().unwrap();
+    assert!(reason.contains("Unrelated deny") && !reason.contains("Guarded deny"));
+}
+
+#[tokio::test]
 async fn invalid_policy_diagnostic_names_rule_and_reason() {
     let mut definition = block("Malformed sample configuration");
     definition["effects"][0]["command_pattern"] = json!("(");
@@ -928,6 +985,69 @@ async fn an_ordinary_rule_cannot_write_turn_end_state() {
             {"type": "set_variable", "variable": "_found_work_gate_armed_at", "value": "fixture"},
             {"type": "set_variable", "variable": "fixture_permitted", "value": true}
         ]}),
+    )]);
+
+    let result = subject()
+        .evaluate(&mut repo, &PassInput::default())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        Value::Object(result.eager_changes),
+        json!({"fixture_permitted": true})
+    );
+}
+
+/// Only a rule from an installed source may write the project policy.
+#[tokio::test]
+async fn only_an_installed_rule_writes_the_project_policy() {
+    for (source, written) in [
+        ("installed", json!({"project_policy": {"fixture": true}})),
+        ("fixture-other", json!({})),
+    ] {
+        let mut rule = row(
+            1,
+            "fixture-policy",
+            10,
+            None,
+            json!({"event": "before_tool", "effects": [
+                {"type": "set_variable", "variable": "project_policy", "value": {"fixture": true}}
+            ]}),
+        );
+        rule.source = source.to_owned();
+
+        let result = subject()
+            .evaluate(&mut Repository::new(vec![rule]), &PassInput::default())
+            .await
+            .unwrap();
+
+        assert_eq!(Value::Object(result.eager_changes), written, "{source}");
+    }
+}
+
+/// An ordinary rule may not write the ledgers that decide who owns an edit.
+#[tokio::test]
+async fn an_ordinary_rule_cannot_write_the_edit_ledgers() {
+    let mut effects: Vec<_> = [
+        "task_edited_checkout_hashes",
+        "task_edited_checkout_times",
+        "task_live_edit_starts",
+        "task_edited_file_times",
+        "task_edited_file_checkouts_history",
+        "task_edited_file_checkouts_history_started_at",
+        "session_edited_files",
+        "task_edited_files",
+    ]
+    .iter()
+    .map(|name| json!({"type": "set_variable", "variable": name, "value": {}}))
+    .collect();
+    effects.push(json!({"type": "set_variable", "variable": "fixture_permitted", "value": true}));
+    let mut repo = Repository::new(vec![row(
+        1,
+        "fixture-edit-ledgers",
+        10,
+        None,
+        json!({"event": "before_tool", "effects": effects}),
     )]);
 
     let result = subject()

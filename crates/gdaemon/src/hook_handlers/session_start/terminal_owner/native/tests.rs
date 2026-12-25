@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -380,12 +382,14 @@ fn unavailable_locked_proof_preserves_matching_binding_and_context() -> anyhow::
 }
 
 /// A live CLI with its own session and controlling terminal, as a pane's shell runs.
+#[cfg(unix)]
 struct PaneCli {
     child: std::process::Child,
     _controller: std::os::fd::OwnedFd,
     host_stamp: f64,
 }
 
+#[cfg(unix)]
 impl PaneCli {
     fn spawn() -> anyhow::Result<Self> {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -439,6 +443,7 @@ impl PaneCli {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PaneCli {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -472,6 +477,7 @@ fn expired(row: &StartRow) -> StartRow {
 /// nothing. Only the separate entry point for a row the start accepted may bind it (plan
 /// 5376/5377, K3). The active control binds the same pane.
 #[test]
+#[cfg(unix)]
 fn verified_pane_binds_nothing_to_an_unaccepted_expired_row() -> anyhow::Result<()> {
     with_binding(State::Pending, None, false, async |store, row, _| {
         let cli = PaneCli::spawn()?;
@@ -698,11 +704,11 @@ fn a_committed_rebind_announces_the_cleared_pane_once() -> anyhow::Result<()> {
             })
             .await?;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            announced.try_recv().is_err(),
-            "only the committed clear is announced, once"
-        );
+        drop(store);
+        let next = tokio::time::timeout(Duration::from_secs(5), announced.recv())
+            .await
+            .expect("the announcement channel closes after dropping the store");
+        assert_eq!(next, None, "only the committed clear is announced, once");
         Ok(())
     })
 }

@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
 use gobby_core::hook_ledger::EpochScope;
@@ -15,6 +16,7 @@ use gobby_workflows::condition::helpers::read_path_patterns::HostEnvironment;
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
 use gobby_workflows::engine::pass::DeferredProxyHook;
+use postgres::fallible_iterator::FallibleIterator;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -265,6 +267,149 @@ fn rule_pass_reads_dirty_ownership_in_the_admitted_checkout() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn rule_pass_reads_live_owners_once_per_before_tool() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let owner = "2ef96b1d-b810-48ca-88ab-a1db929e26d4";
+    let task = "2ef96b1d-b810-48ca-88ab-a1db929e26d5";
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(owner, "fixture-edit-owner", HUB, "claude", PROJECT)?;
+    let root = Path::new(&hub.project_dir).canonicalize()?;
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested)?;
+    for (checkout, path) in [(&root, "first.txt"), (&nested, "second.txt")] {
+        ensure!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(checkout)
+                .status()?
+                .success(),
+            "initialize fixture checkout"
+        );
+        std::fs::write(checkout.join(path), "staged")?;
+        ensure!(
+            Command::new("git")
+                .args(["add", "--", path])
+                .current_dir(checkout)
+                .status()?
+                .success(),
+            "stage fixture path"
+        );
+        std::fs::write(checkout.join(path), "dirty")?;
+    }
+    std::fs::write(root.join("mine.txt"), "hello\n")?;
+    let root = root.to_str().expect("UTF-8 fixture root");
+    let nested = nested.to_str().expect("UTF-8 fixture root");
+    let current = json!({
+        "active_task_id": task,
+        "claimed_tasks": {(task): "#1"},
+        "session_dirty_files": ["mine.txt"],
+        "session_unclaimed_edits": {(root): {"mine.txt": {
+            "digest": "ce013625030ba8dba906f756967f9e9ca394464a"
+        }}}
+    });
+    let foreign = json!({
+        "session_dirty_files": ["first.txt", "second.txt"],
+        "session_dirty_file_checkouts": {(root): ["first.txt"], (nested): ["second.txt"]}
+    });
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3)",
+        &[&HUB, &PROJECT, &root],
+    )?;
+    admin.execute(
+        "UPDATE sessions SET status = 'active', seq_num = 721 WHERE id = $1::text::uuid",
+        &[&owner],
+    )?;
+    admin.execute(
+        "INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+         VALUES ($1::text::uuid, $2::text::uuid, 'Fixture claim', 1, $3::text::uuid)",
+        &[&task, &PROJECT, &SESSION],
+    )?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::jsonb), ($3::text::uuid, $4::jsonb)",
+        &[&SESSION, &current, &owner, &foreign],
+    )?;
+    // Exactly one eligible foreign session and one ownership default. Observe the
+    // statement through the default it reads, including reads on different pool clients.
+    admin.batch_execute(
+        "
+        INSERT INTO session_variable_defaults (id, name, default_value)
+        VALUES (gen_random_uuid(), 'session_dirty_files', '[]');
+        ALTER TABLE session_variable_defaults RENAME TO fixture_variable_defaults;
+        CREATE FUNCTION fixture_count_owner_read(value jsonb) RETURNS jsonb
+        LANGUAGE plpgsql VOLATILE AS $$
+        BEGIN
+            IF position('s.id IS DISTINCT FROM' in current_query()) > 0 THEN
+                PERFORM pg_notify('fixture_owner_read', gen_random_uuid()::text);
+            END IF;
+            RETURN value;
+        END;
+        $$;
+        CREATE VIEW session_variable_defaults AS
+        SELECT id, project_id, name, description, enabled, enabled_pinned,
+               fixture_count_owner_read(default_value) AS default_value, source,
+               tags, deleted_at, created_at, updated_at
+        FROM fixture_variable_defaults;
+        LISTEN fixture_owner_read;
+    ",
+    )?;
+    seed_rule(
+        &hub,
+        "fixture-count-live-owners",
+        10,
+        json!({"event": "before_tool", "when": "foreign_staged_commit_conflict",
+            "effects": [{"type": "block", "reason": "{{ foreign_staged_commit_conflict }}"}]}),
+    )?;
+
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let mut observations = Vec::new();
+    for (case, command) in [
+        (
+            "staged and matching unclaimed",
+            "git commit -- first.txt mine.txt",
+        ),
+        (
+            "multiple roots",
+            "git commit -- first.txt && git -C nested commit -- second.txt",
+        ),
+    ] {
+        let mut payload = tool("Bash", &hub);
+        payload["tool_input"] = json!({"command": command});
+        let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, payload).header(SESSION);
+        let outcome = run(&port, &delivery)?
+            .map_err(|error| anyhow!("the ownership policy was unavailable: {error:?}"))?;
+        assert!(outcome.evaluated);
+        assert_permission(&outcome.response, true, format_args!("{case}"));
+        let reason = &outcome.response["hookSpecificOutput"]["permissionDecisionReason"];
+        let reason = reason.as_str().expect("ownership refusal reason");
+        assert!(reason.contains("first.txt"), "{case}: {reason}");
+        if case == "multiple roots" {
+            assert!(reason.contains("second.txt"), "{case}: {reason}");
+        }
+        let count = admin
+            .notifications()
+            .timeout_iter(Duration::from_millis(100))
+            .count()?;
+        observations.push((case, count));
+        // The second delivery isolates the multi-root path without the unclaimed case.
+        admin.execute(
+            "UPDATE session_variables SET variables = '{}'::jsonb WHERE session_id = $1::text::uuid",
+            &[&SESSION],
+        )?;
+    }
+    assert_eq!(
+        observations,
+        [("staged and matching unclaimed", 1), ("multiple roots", 1)]
+    );
     Ok(())
 }
 

@@ -17,6 +17,7 @@ fn shell_call(root: &Path, tree: &Value) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn git_call(call_id: &str, tree: &Value) -> Value {
     json!({
         "call_id": call_id, "pending": true, "started_at": 1.0, "before": null,
@@ -26,6 +27,7 @@ fn git_call(call_id: &str, tree: &Value) -> Value {
 }
 
 /// Binds the session to this process's parent, so its owner is proved live.
+#[cfg(unix)]
 async fn seed_owner(fixture: &Fixture) -> anyhow::Result<()> {
     fixture
         .sql(&format!(
@@ -41,6 +43,7 @@ fn receipts(fixture: &Fixture) -> ShellReceiptOwner<NoLedger> {
 }
 
 /// A repository in the middle of a merge.
+#[cfg(unix)]
 fn merging_repo(root: &Path) -> anyhow::Result<()> {
     tagged_repo(root)?;
     let head = std::fs::read(root.join(".git/refs/heads/trunk"))?;
@@ -53,6 +56,7 @@ fn merging_repo(root: &Path) -> anyhow::Result<()> {
 /// Git-read identity and no pending call. The unregistered one is left with neither, under any
 /// key that names it.
 #[test]
+#[cfg(unix)]
 fn a_stopped_git_call_runs_no_git_in_an_unregistered_folder() -> anyhow::Result<()> {
     run(async |fixture| {
         let known = fixture.homes.user_home.join("known");
@@ -96,6 +100,7 @@ fn a_stopped_git_call_runs_no_git_in_an_unregistered_folder() -> anyhow::Result<
 
 /// It would otherwise stay in flight for every other session, with no time limit.
 #[test]
+#[cfg(unix)]
 fn a_stopped_shell_call_settles_in_an_unregistered_checkout() -> anyhow::Result<()> {
     run(async |fixture| {
         let root = fixture.homes.user_home.join("unregistered");
@@ -122,6 +127,7 @@ fn a_stopped_shell_call_settles_in_an_unregistered_checkout() -> anyhow::Result<
 }
 
 #[test]
+#[cfg(unix)]
 fn settling_the_same_owner_twice_changes_nothing() -> anyhow::Result<()> {
     run(async |fixture| {
         let root = fixture.homes.user_home.join("checkout");
@@ -150,6 +156,7 @@ fn settling_the_same_owner_twice_changes_nothing() -> anyhow::Result<()> {
 }
 
 /// Registers `root` as an active worktree of the fixture project.
+#[cfg(unix)]
 async fn register_worktree(fixture: &Fixture, root: &Path) -> anyhow::Result<()> {
     let root = root.canonicalize()?;
     fixture
@@ -170,8 +177,10 @@ async fn register_worktree(fixture: &Fixture, root: &Path) -> anyhow::Result<()>
 }
 
 /// Refuses the credit for one checkout.
+#[cfg(unix)]
 struct RefusingLedger(std::path::PathBuf);
 
+#[cfg(unix)]
 impl ShellWriteLedger for RefusingLedger {
     async fn claimed_paths(
         &self,
@@ -198,6 +207,7 @@ impl ShellWriteLedger for RefusingLedger {
 
 /// The refused call is the first one settled, and its write rolls back, so it still waits.
 #[test]
+#[cfg(unix)]
 fn one_call_that_cannot_settle_does_not_stop_the_others() -> anyhow::Result<()> {
     run(async |fixture| {
         let tree = gone_tree()?;

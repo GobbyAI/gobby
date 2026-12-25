@@ -10,6 +10,7 @@ pub(crate) use snapshot::{DecisionEndpoint, DecisionWire};
 use std::collections::BTreeMap;
 use std::fmt;
 
+use gobby_core::config::embedding_keys;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::config::{ActiveState, active_state};
@@ -17,8 +18,6 @@ use gobby_runtime::json::Json;
 use gobby_runtime::secrets::{SecretError, SecretStore};
 
 use snapshot::{Reference, field, text, unsigned};
-
-const EMBEDDING_API_KEY: &str = "ai.embeddings.api_key";
 
 /// Where the AI family reads sealed and named secrets.
 pub trait SecretSource: Send + Sync {
@@ -221,7 +220,9 @@ impl AiConfigSnapshot {
         Ok(EmbeddingBinding {
             model: model.to_owned(),
             api_base: text(field(embeddings, "api_base")).map(str::to_owned),
-            api_key: self.secret_value(EMBEDDING_API_KEY, secrets).await?,
+            api_key: self
+                .secret_value(embedding_keys::AI_API_KEY, secrets)
+                .await?,
             dim,
             query_prefix: text(field(embeddings, "query_prefix")).map(str::to_owned),
         })

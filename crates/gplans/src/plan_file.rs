@@ -22,16 +22,24 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use gobby_core::checkout_paths::{PathError, Target};
+use gobby_core::git_checkout::CheckoutIdentity;
 
 use crate::checkout::{PlanPathError, normalize_plan_path};
 use crate::plan_answer::PlanFileOutcome;
+
+/// Plan bytes and the Git identity observed from the same held checkout directory, if available.
+pub struct PlanFileRead {
+    pub bytes: Vec<u8>,
+    pub checkout: Option<CheckoutIdentity>,
+}
 
 /// Read the plan file at `plan_path`, relative to `checkout_root` or absolute, from inside that
 /// checkout. A refusal is the answer outcome that ends validation.
 pub fn read_plan_file(
     checkout_root: &Path,
     plan_path: &Path,
-) -> Result<Vec<u8>, PlanFileOutcome<'static>> {
+    max_bytes: u64,
+) -> Result<PlanFileRead, PlanFileOutcome<'static>> {
     // Held before the check, as a directory and without following its last component, so a root
     // swapped in between fails the identity test below.
     let held = Target::resolve(checkout_root, "").and_then(|target| target.root());
@@ -56,14 +64,29 @@ pub fn read_plan_file(
         return Err(PlanFileOutcome::Unreadable);
     }
     let relative = contained(&root, plan_path).ok_or(PlanFileOutcome::OutsideCheckout)?;
-    let mut file = Target::below(&OwnedFd::from(held), &relative)
+    let checkout = CheckoutIdentity::observe(checkout_root, &held).ok();
+    let file = Target::below(&OwnedFd::from(held), &relative)
         .and_then(Target::open_file)
         .map_err(refused)?;
+    let bytes = read_bounded(file, max_bytes)?;
+    let checkout = checkout.filter(CheckoutIdentity::is_current);
+    Ok(PlanFileRead { bytes, checkout })
+}
+
+fn read_bounded(file: File, max_bytes: u64) -> Result<Vec<u8>, PlanFileOutcome<'static>> {
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|_| PlanFileOutcome::Unreadable)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(PlanFileOutcome::TooLarge);
+    }
     Ok(bytes)
 }
+
+#[cfg(test)]
+#[path = "plan_file/tests.rs"]
+mod tests;
 
 /// The requested components below `root`, with `.` and `..` collapsed by spelling alone, as the
 /// check collapses them; `None` when they leave the root.

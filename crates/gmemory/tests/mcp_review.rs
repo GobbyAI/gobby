@@ -38,12 +38,15 @@ const RECALL_FAULT_SEED: &str = include_str!(
 );
 /// Synthetic rows with the answers Python's tool gave over them.
 const RECALL_ORACLE: &str = include_str!("fixtures/mem4/recall_by_class.json");
+#[cfg(unix)]
 const FILES_SUCCESS: &str =
     include_str!("../../../tests/contracts/v3/memory_mcp_recall_review_lessons_for_files_ok.json");
+#[cfg(unix)]
 const FILES_FAULT_SEED: &str = include_str!(
     "../../../tests/contracts/v3/seeds/memory_mcp_recall_review_lessons_for_files_internal_error.sql"
 );
 /// Synthetic rows and file layout with the answers Python's tool gave over them.
+#[cfg(unix)]
 const FILES_ORACLE: &str = include_str!("fixtures/mem4/recall_for_files.json");
 const CONTEXT_SUCCESS: &str =
     include_str!("../../../tests/contracts/v3/memory_mcp_recall_review_context_ok.json");
@@ -371,6 +374,7 @@ async fn recall_review_lessons_by_class_matches_python() {
 }
 
 /// Builds the file layout the oracle was recorded over, outside every project checkout.
+#[cfg(unix)]
 fn touched_file_layout() -> std::path::PathBuf {
     use std::{fs, os::unix::fs::symlink};
     let stamp = std::time::SystemTime::now()
@@ -389,6 +393,7 @@ fn touched_file_layout() -> std::path::PathBuf {
     root
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn recall_review_lessons_for_files_matches_python() {
     const TOOL: &str = "recall_review_lessons_for_files";

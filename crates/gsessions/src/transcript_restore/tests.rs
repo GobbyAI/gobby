@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use gobby_core::files_home::held_folder::HeldFolder;
 
-use super::{
-    PublishOps, RestoreError, StdPublishOps, Target, rename_unsupported, restore_transcript,
-};
+#[cfg(unix)]
+use super::Target;
+use super::{PublishOps, RestoreError, StdPublishOps, rename_unsupported, restore_transcript};
 use crate::transcripts::gzip_seek::write_blocked_gzip;
 
 #[path = "tests/archive_corpus.rs"]

@@ -29,6 +29,7 @@ use gobby_daemon::startup::StartForm;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[cfg(unix)]
 use crate::admin_lifecycle::support::{Script, context, key, native_door, peer, ports, state};
 use crate::cron_fixture::{TestDb, fixed_now};
 
@@ -59,6 +60,7 @@ async fn seed_machines(db: &TestDb) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 async fn protection_service(db: &TestDb, now: DateTime<Utc>) -> Result<ProtectedService> {
     let client = Arc::new(db.connect().await?);
     Ok(ProtectedService(Arc::new(move || {
@@ -69,6 +71,7 @@ async fn protection_service(db: &TestDb, now: DateTime<Utc>) -> Result<Protected
     })))
 }
 
+#[cfg(unix)]
 fn stop_door(home: &std::path::Path, protected: ProtectedService) -> (FrontDoor, StopRequests) {
     let (stop, requests) = StopControl::new();
     let mut bindings = ports(Arc::new(Script::default()), stop);
@@ -78,6 +81,7 @@ fn stop_door(home: &std::path::Path, protected: ProtectedService) -> (FrontDoor,
     (native_door(state, FAMILIES), requests)
 }
 
+#[cfg(unix)]
 fn admin_request(method: Method, path: &str) -> Result<Request<Body>> {
     Ok(Request::builder()
         .method(method)
@@ -225,6 +229,7 @@ async fn protected_query_fails_closed_on_invalid_action_timeout() -> Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn protected_get_uses_the_native_query_and_existing_admission() -> Result<()> {
     let Some(db) = TestDb::open().await? else {
@@ -258,6 +263,7 @@ async fn protected_get_uses_the_native_query_and_existing_admission() -> Result<
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn restart_guard_honors_wait_and_force() -> Result<()> {
     let Some(db) = TestDb::open().await? else {
@@ -302,6 +308,7 @@ async fn restart_guard_honors_wait_and_force() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn forced_stop_requeues_protected_run_about_a_minute_after_restart() -> Result<()> {
     let Some(db) = TestDb::open().await? else {
@@ -402,6 +409,7 @@ async fn forced_stop_requeues_protected_run_about_a_minute_after_restart() -> Re
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn temporary_count_route_is_absent() -> Result<()> {
     const REMOVED: &str = "/api/admin/cron/active-run-count";

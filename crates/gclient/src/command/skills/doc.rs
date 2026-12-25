@@ -116,7 +116,14 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Option<Options<'
                     output = Some(value);
                 }
             }
-            _ => return Err(unknown_option(arg, USAGE, COMMAND)),
+            _ => {
+                return Err(unknown_option(
+                    arg,
+                    &["--format", "--help", "--output"],
+                    USAGE,
+                    COMMAND,
+                ))
+            }
         }
     }
     if help {

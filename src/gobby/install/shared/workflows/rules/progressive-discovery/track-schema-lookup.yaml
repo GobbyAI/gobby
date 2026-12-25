@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.1.0"
 tags: [progressive-discovery, enforcement, mcp, gobby, default]
 
 rules:
@@ -8,7 +8,8 @@ rules:
     enabled: true
     priority: 20
     when: >
-      (event.data.get('mcp_tool') == 'get_tool_schema'
+      event.metadata.get('_cli_internal_request') is not True
+      and (event.data.get('mcp_tool') == 'get_tool_schema'
        or event.data.get('tool_name') in ('get_tool_schema', 'mcp__gobby__get_tool_schema'))
       and schema_lease_key(tool_input)
       and schema_lease_key(tool_input) not in variables.get('unlocked_tools', [])

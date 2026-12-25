@@ -205,19 +205,19 @@ async fn settle(
     let edit = ports.is_edit_tool(&tool_name.to_lowercase()) || canonical_edit;
     let pending = flag(&event.data, "_verification_pending");
 
-    let job_tree = if bash {
+    let (job_tree, shell_recorded) = if bash {
         let tree = ports.receipt_job_tree(event, session_id).await?;
-        // edit_attribution.py:268-269: the session id alone, never the error, command or paths.
-        if ports
+        let recorded = ports
             .record_worktree_shell_writes(event, session_id, tree.as_deref())
             .await
-            .is_err()
-        {
+            .is_ok();
+        // edit_attribution.py:268-269: the session id alone, never the error, command or paths.
+        if !recorded {
             tracing::warn!(session_id, "Failed to attribute worktree shell writes");
         }
-        tree
+        (tree, recorded)
     } else {
-        None
+        (None, false)
     };
     if !failed && !pending && edit {
         logged(
@@ -227,7 +227,7 @@ async fn settle(
                 .await,
         );
     }
-    if bash {
+    if shell_recorded {
         // edit_attribution.py:176-177: the session id alone, never the error, command or paths.
         if ports
             .adopt_shell_writes(event, session_id, job_tree.as_deref())
@@ -236,7 +236,7 @@ async fn settle(
         {
             tracing::warn!(session_id, "Failed to adopt shell writes to claimed tasks");
         }
-    } else if edit {
+    } else if !bash && edit {
         ports.release_worktree_edit_calls(event, session_id).await?;
     }
 

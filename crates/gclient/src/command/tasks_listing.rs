@@ -9,12 +9,38 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{escape_terminal_text, not_found, OperatorClient, OperatorOutput};
+use crate::command::option_suggestion::no_such_option;
 use crate::command::CommandError;
 
 #[path = "tasks_list_render.rs"]
 mod render;
 
 const LIST_PATH: &[&str] = &["api", "operator", "tasks", "list"];
+/// The long options Click knows for `tasks list` and `tasks ready`, for its suggestion.
+const LIST_LONG_OPTIONS: &[&str] = &[
+    "--active",
+    "--blocked",
+    "--claimed",
+    "--closed",
+    "--escalated",
+    "--group",
+    "--help",
+    "--json",
+    "--limit",
+    "--project",
+    "--ready",
+    "--state",
+    "--unclaimed",
+];
+const READY_LONG_OPTIONS: &[&str] = &[
+    "--flat",
+    "--help",
+    "--json",
+    "--limit",
+    "--priority",
+    "--project",
+    "--type",
+];
 const STATES: &[&str] = &[
     "blocked",
     "closed",
@@ -122,7 +148,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             }
             break;
         }
-        let (flag, attached) = split_option(argument, &["-p", "-l"]);
+        let (flag, attached) = split_option(argument);
         let mut value = || {
             attached
                 .or_else(|| arguments.next())
@@ -163,8 +189,9 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
                     "--blocked" => &mut options.blocked,
                     "--json" => &mut options.json,
                     "--help" if attached.is_none() => return Err(help()),
-                    _ if flag.starts_with('-') => {
-                        return Err(usage(&format!("No such option '{flag}'.")))
+                    "--help" => return Err(click_error("Option '--help' does not take a value.")),
+                    _ if flag.starts_with('-') && flag != "-" => {
+                        return Err(usage(&no_such_option(flag, LIST_LONG_OPTIONS)))
                     }
                     _ => return Err(usage(&format!("Got unexpected extra argument ({flag})"))),
                 };
@@ -197,7 +224,7 @@ fn parse_ready(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             }
             break;
         }
-        let (flag, attached) = split_option(argument, &["-n", "-p", "-t"]);
+        let (flag, attached) = split_option(argument);
         let mut value = || {
             attached
                 .or_else(|| arguments.next())
@@ -230,8 +257,8 @@ fn parse_ready(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
                     "Option '{flag}' does not take a value."
                 )));
             }
-            _ if flag.starts_with('-') => {
-                return Err(ready_usage(&format!("No such option '{flag}'.")));
+            _ if flag.starts_with('-') && flag != "-" => {
+                return Err(ready_usage(&no_such_option(flag, READY_LONG_OPTIONS)));
             }
             _ => {
                 return Err(ready_usage(&format!(
@@ -243,24 +270,21 @@ fn parse_ready(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
     Ok(options)
 }
 
-pub(super) fn split_option<'a>(
-    argument: &'a str,
-    short_flags: &[&'a str],
-) -> (&'a str, Option<&'a str>) {
+/// An option's name and its attached value. Click reads a short cluster's first letter as the
+/// option and the rest as its value; a word without a leading `-` comes back whole.
+pub(super) fn split_option(argument: &str) -> (&str, Option<&str>) {
     if argument.starts_with("--") {
         return argument
             .split_once('=')
             .map_or((argument, None), |(flag, value)| (flag, Some(value)));
     }
-    for &flag in short_flags {
-        if let Some(value) = argument
-            .strip_prefix(flag)
-            .filter(|value| !value.is_empty())
-        {
-            return (flag, Some(value));
-        }
+    if !argument.starts_with('-') {
+        return (argument, None);
     }
-    (argument, None)
+    match argument.char_indices().nth(2) {
+        Some((end, _)) => (&argument[..end], Some(&argument[end..])),
+        None => (argument, None),
+    }
 }
 
 fn check_filters(options: &Options<'_>) -> Result<(), OperatorOutput> {

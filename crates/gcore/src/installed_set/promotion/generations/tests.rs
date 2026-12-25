@@ -546,3 +546,80 @@ fn capture_skips_linked_generations_and_keeps_external_prune_targets_intact() {
     );
     assert!(manifest.is_file());
 }
+
+#[test]
+fn list_generations_without_a_store_lists_none() {
+    let bin = tempfile::tempdir().unwrap();
+
+    assert_eq!(super::list_generations(bin.path()).unwrap(), Vec::new());
+}
+
+#[test]
+fn list_generations_reads_each_manifest_oldest_first() {
+    let bin = tempfile::tempdir().unwrap();
+    install_fixture(bin.path(), "gdaemon", b"first daemon");
+    std::fs::write(
+        bin.path().join(".gdaemon-release-identity.json"),
+        json!({"version": "1.0.1", "source_identity": "synthetic source"}).to_string(),
+    )
+    .unwrap();
+    let first = retain_outgoing(bin.path(), &["gdaemon"], now())
+        .unwrap()
+        .unwrap();
+    install_fixture(bin.path(), "gdaemon", b"second daemon");
+    let second = retain_outgoing(bin.path(), &["gdaemon"], now() + Duration::from_secs(60))
+        .unwrap()
+        .unwrap();
+
+    let listed = super::list_generations(bin.path()).unwrap();
+
+    let summary: Vec<_> = listed
+        .iter()
+        .map(|generation| {
+            (
+                generation.id.as_str(),
+                generation.seq,
+                generation.created_at.clone(),
+                generation.members["gdaemon"]["sha256"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                first.as_str(),
+                1,
+                json!("2030-01-01T00:00:00+00:00"),
+                json!(fixture_digest(b"first daemon")),
+            ),
+            (
+                second.as_str(),
+                2,
+                json!("2030-01-01T00:01:00+00:00"),
+                json!(fixture_digest(b"second daemon")),
+            ),
+        ]
+    );
+    assert_eq!(listed[0].members["gdaemon"]["version"], json!("1.0.1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn list_generations_skips_a_linked_generation_directory() {
+    let bin = tempfile::tempdir().unwrap();
+    install_fixture(bin.path(), "gdaemon", b"kept daemon");
+    let kept = retain_outgoing(bin.path(), &["gdaemon"], now())
+        .unwrap()
+        .unwrap();
+    let store = bin.path().join("generations");
+    std::os::unix::fs::symlink(store.join(&kept), store.join("000009-linked")).unwrap();
+
+    let ids: Vec<_> = super::list_generations(bin.path())
+        .unwrap()
+        .into_iter()
+        .map(|generation| generation.id)
+        .collect();
+
+    assert_eq!(ids, vec![kept]);
+}

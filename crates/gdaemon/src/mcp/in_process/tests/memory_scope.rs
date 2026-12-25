@@ -604,7 +604,7 @@ async fn an_inline_evaluation_past_the_call_deadline_makes_no_call() {
         &session,
         (MEMORY, "create_memory"),
         arguments(),
-        (&installed, tokio::time::Instant::now() + BUDGET),
+        (&installed, tokio::time::Instant::now() + BUDGET, None),
     )
     .await;
     assert!(
@@ -627,7 +627,7 @@ async fn an_inline_evaluation_past_the_call_deadline_makes_no_call() {
             &session,
             (MEMORY, "create_memory"),
             arguments(),
-            (&installed, deadline),
+            (&installed, deadline, None),
         ),
     )
     .await

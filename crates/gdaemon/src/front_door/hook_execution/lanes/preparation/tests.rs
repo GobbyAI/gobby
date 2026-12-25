@@ -49,6 +49,7 @@ pub(crate) fn handles(pool: Arc<Pool>, publisher: Arc<dyn FramePublisher>) -> La
     let home = PathBuf::from("/nonexistent/synthetic-l9-home");
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     LaneHandles {
+        comms_mirror_read: None,
         transcripts: Arc::new(TranscriptHost::new(Arc::clone(&pool), home.clone())),
         stop: StopControl::new().0,
         attention: Arc::new(AttentionStore::new(

@@ -57,18 +57,23 @@
 //! stays direct. A replay scripts no provider reply, so its edge is a closed one the run owns, and
 //! a child that reached a provider host through it fails its case closed, naming both.
 
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
+#[cfg(unix)]
 use gobby_test_support::hub_guard::{
     HARNESS_DATABASE_PREFIX, check_derived_url_with_env, run_database_pid,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::json;
 
 #[path = "cli_observe/archive.rs"]
 mod archive;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "cli_observe/bootstrap_tests.rs"]
 mod bootstrap_tests;
 #[path = "cli_observe/cwd.rs"]
@@ -76,9 +81,10 @@ mod cwd;
 #[cfg(test)]
 #[path = "cli_observe/cwd_tests.rs"]
 mod cwd_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "cli_observe/env_tests.rs"]
 mod env_tests;
+#[cfg(unix)]
 #[path = "cli_observe/files.rs"]
 mod files;
 #[path = "cli_observe/live.rs"]
@@ -86,25 +92,41 @@ mod live;
 #[cfg(test)]
 #[path = "cli_observe/live_tests.rs"]
 mod live_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "cli_observe/sealed_home_tests.rs"]
 mod sealed_home_tests;
 
+#[cfg(unix)]
 use super::cli_sandbox::{
-    ChildRelay, CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
+    ChildRelay, CliEdge, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
     invocation_timeout, run_with_timeout, sealed_envelope_key, stub_path, uninstall_case_home,
     write_machine_id, write_private,
 };
+#[cfg(unix)]
 use super::cli_send_policy::{
     POLICY_PATH, RESET_SERVICE_START_KEY, SendRoots, case_document, check_cli_send, load_cli_policy,
 };
 use super::corpus::Case;
+use super::db_delta::Row;
 use super::differential::Observation;
 use super::normalize::Window;
+#[cfg(unix)]
 use super::text_alias::{alias_external_argv, alias_response, run_text, with_run_database};
 use super::{
     DriverError, Transports, expanded, recorded_response, self_db_delta, self_side_effects, shape,
 };
+
+/// A CLI child's output, captured side effects and launch witness.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CliRun {
+    pub response: Value,
+    #[cfg(unix)]
+    pub timed_out: bool,
+    pub external_argv: Vec<Value>,
+    pub file_effects: Vec<(usize, Value)>,
+    pub db_snapshots: Vec<(Vec<Row>, Vec<Row>)>,
+    pub witness: Option<RunWitness>,
+}
 
 /// The operator daemon's ports (HTTP, WebSocket, UI), which no replay may name: the Python
 /// recorder's `OPERATOR_PORTS`.
@@ -115,6 +137,7 @@ const OPERATOR_DAEMON_PORTS: [u16; 3] = [60_887, 60_888, 60_889];
 const LOOPBACK_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
 
 /// The run database a replay target names: none.
+#[cfg(unix)]
 pub(super) const NO_RUN_DATABASE: &str = "";
 
 /// Observe a CLI case: the run against the named daemon, or the recording when none is named.
@@ -218,6 +241,7 @@ fn daemon_endpoint(url: &str) -> Result<(&str, u16), DriverError> {
 /// `_check_run_database` does, before the sealed bootstrap names it or a snapshot dials it. The
 /// guard reads an empty env, because the CLI child's env is built from nothing. A refusal never
 /// shows the URL, which holds the hub credentials.
+#[cfg(unix)]
 fn check_run_database(database_url: &str) -> Result<(), String> {
     let config: postgres::Config = database_url
         .parse()
@@ -232,6 +256,7 @@ fn check_run_database(database_url: &str) -> Result<(), String> {
 
 /// The CLI entry point, resolved once before the run: a missing file is a typed error that names
 /// the case, the path and the command that creates it.
+#[cfg(unix)]
 fn resolved_binary(case: &Case, binary: &Path) -> Result<PathBuf, DriverError> {
     binary
         .canonicalize()
@@ -248,6 +273,7 @@ fn resolved_binary(case: &Case, binary: &Path) -> Result<PathBuf, DriverError> {
 /// checked against `cwd`, the child's working directory, where the kernel resolves it, and is
 /// named as the `#!` line spells it. `None` when neither is found absent; a not-found spawn then
 /// names `binary`.
+#[cfg(unix)]
 fn missing_entry_point(binary: &Path, cwd: &Path) -> Option<PathBuf> {
     if !binary.exists() {
         return Some(binary.to_path_buf());
@@ -265,6 +291,7 @@ fn missing_entry_point(binary: &Path, cwd: &Path) -> Option<PathBuf> {
 /// Run the case as [`run_sealed_with_database`] does, with its child's provider calls routed
 /// through `edge`. Any provider hit of the child's without a scripted reply fails the case; one the
 /// daemon sends through the same edge while the child runs does not.
+#[cfg(unix)]
 pub(super) fn run_sealed_through(
     case: &Case,
     binary: &Path,
@@ -283,6 +310,7 @@ pub(super) fn run_sealed_through(
 /// The child's provider calls go through a [`ClosedEdge`] the run owns, since a replay scripts no
 /// provider reply: a child that reached any provider host, whatever its exit, fails the case
 /// closed with a shape error naming the case and the hosts.
+#[cfg(unix)]
 pub(super) fn run_sealed_with_database(
     case: &Case,
     binary: &Path,
@@ -292,8 +320,19 @@ pub(super) fn run_sealed_with_database(
     sealed(case, binary, url, database_url, None, None, None)
 }
 
+#[cfg(not(unix))]
+pub(super) fn run_sealed_with_database(
+    _: &Case,
+    _: &Path,
+    _: &str,
+    _: Option<&str>,
+) -> Result<CliRun, DriverError> {
+    Err(DriverError::UnsupportedSealedCli)
+}
+
 /// Run `case` as [`run_sealed_with_database`] does, with the target daemon's operator key staged
 /// as the sealed bootstrap's `api_key`, as the Python recorder stages its run's credential.
+#[cfg(unix)]
 pub(super) fn run_sealed_native(
     case: &Case,
     binary: &Path,
@@ -312,10 +351,22 @@ pub(super) fn run_sealed_native(
     )
 }
 
+#[cfg(not(unix))]
+pub(super) fn run_sealed_native(
+    _: &Case,
+    _: &Path,
+    _: &str,
+    _: &str,
+    _: &str,
+) -> Result<CliRun, DriverError> {
+    Err(DriverError::UnsupportedSealedCli)
+}
+
 /// Run the case as [`run_sealed_with_database`] does, with the replay target daemon's envelope key
 /// file `envelope_key`, which the sealed home holds as its own owner-only `.secret_kek` copy, so
 /// the CLI unwraps the secret store's data key its daemon wrapped. A key path that is a link, is
 /// no regular file or lies under the account's home is refused before anything is written.
+#[cfg(unix)]
 pub(super) fn run_sealed_with_envelope(
     case: &Case,
     binary: &Path,
@@ -336,13 +387,16 @@ pub(super) fn run_sealed_with_envelope(
 
 /// The `bind_host` every sealed bootstrap names, the value the shared sealed bootstrap file pins,
 /// whatever loopback host the daemon URL names.
+#[cfg(unix)]
 const SEALED_BIND_HOST: &str = "127.0.0.1";
 
 /// The envelope key file a home's secret store loads.
+#[cfg(unix)]
 const ENVELOPE_KEY_NAME: &str = ".secret_kek";
 
 /// The `bootstrap.yaml` text of a sealed home: each key the shared sealed bootstrap file pins,
 /// its values written as YAML double-quoted scalars so no path or URL can change their shape.
+#[cfg(unix)]
 fn sealed_bootstrap(
     port: u16,
     files_home: &Path,
@@ -363,6 +417,7 @@ fn sealed_bootstrap(
 
 /// The sealed run, through `edge` when given, else through a closed edge of its own, with the
 /// home holding `envelope_key` as its own `.secret_kek` when one is given.
+#[cfg(unix)]
 fn sealed(
     case: &Case,
     binary: &Path,

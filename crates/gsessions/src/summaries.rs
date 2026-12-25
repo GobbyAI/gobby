@@ -272,7 +272,10 @@ enum SourceError {
 }
 
 /// Python's `_generate_session_summary_core` after the route's lookups.
-async fn run_core(deps: &SummaryDeps, session: &SessionRow) -> Result<CoreResult, CoreFailure> {
+pub(crate) async fn run_core(
+    deps: &SummaryDeps,
+    session: &SessionRow,
+) -> Result<CoreResult, CoreFailure> {
     let git = DaemonGit::new();
     let generated = match delivered_handoff_summary(deps, &git, session).await? {
         Some(generated) => generated,

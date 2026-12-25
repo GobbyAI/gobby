@@ -72,6 +72,7 @@ BOOTED = "recovery-booted"
 BOOTS = "recovery-boots.jsonl"
 PARK = "recovery-park.json"
 PARKED = "recovery-parked"
+BACK_PARK_ARM = "recovery-arm-back-park.json"
 RAISED = "recovery-raised"
 LOOKUP_FAILED = "recovery-lookup-failed"
 READY = "recovery-ready.json"
@@ -104,6 +105,9 @@ DRAIN_LOG = "recovery-drain.jsonl"
 FRAMES = "recovery-frames.jsonl"
 RELEASE = "recovery-release"
 REQUESTS = "recovery-requests.jsonl"
+REPLACEMENT_ARM = "recovery-arm-replacement"
+REPLACEMENT_PARKED = "recovery-replacement-parked"
+REPLACEMENT_RELEASE = "recovery-release-replacement"
 ROUTES_TARGET = ("gobby.servers._app_routes", "register_routes")
 HOOKS = "recovery-hooks.jsonl"
 STOP_HOOK_TARGET = ("gobby.hooks.event_handlers._agent", "AgentEventHandlerMixin.handle_stop")
@@ -526,7 +530,9 @@ def _released(home: Path, release: bool) -> bool:
     return release and (home / RELEASE).exists()
 
 
-def _drain_park(home: Path, mode: str, release: bool) -> Callable[[Any], Any]:
+def _drain_park(
+    home: Path, mode: str, release: bool, *, on_park: Callable[[], None] | None = None
+) -> Callable[[Any], Any]:
     """Park the first call: ``block`` sleeps on the calling thread, ``yield`` on the event loop.
 
     With ``release`` the parked call goes on to the original once ``recovery-release`` exists;
@@ -538,7 +544,10 @@ def _drain_park(home: Path, mode: str, release: bool) -> Callable[[Any], Any]:
         if not first[0]:
             return False
         first[0] = False
-        _signal(home, PARKED)
+        if on_park is None:
+            _signal(home, PARKED)
+        else:
+            on_park()
         return True
 
     def wrap(original: Any) -> Any:
@@ -571,9 +580,9 @@ def _drain_park(home: Path, mode: str, release: bool) -> Callable[[Any], Any]:
 
 
 def _park_notice_wake(
-    home: Path, mode: str, release: bool, stop_aware: bool
+    home: Path, mode: str, release: bool, stop_aware: bool, on_park: Callable[[], None]
 ) -> Callable[[Any], Any]:
-    """Park the native BACK wake frame with either cooperative or delayed shutdown."""
+    """Park the fixture-driven BACK wake inside a poll with cooperative or delayed shutdown."""
     from gobby.worker.gate import current_owner
     from gobby.worker.lifecycle_ops import _until_shutdown
 
@@ -581,7 +590,7 @@ def _park_notice_wake(
         async def submit(*args: Any, **kwargs: Any) -> Any:
             return original(*args, **kwargs)
 
-        parked = _drain_park(home, mode, release)(submit)
+        parked = _drain_park(home, mode, release, on_park=on_park)(submit)
 
         @functools.wraps(original)
         async def notice_wake(*args: Any, **kwargs: Any) -> Any:
@@ -594,6 +603,46 @@ def _park_notice_wake(
             return reply
 
         return notice_wake
+
+    return wrap
+
+
+def _drive_back_park(
+    home: Path, mode: str, release: bool, stop_aware: bool
+) -> Callable[[Any], Any]:
+    """Enter the notice park from a live poll after the test arms this generation."""
+    from gobby.worker.mailbox import submit_notice_wakes
+
+    arm = home / BACK_PARK_ARM
+
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        async def poll(*args: Any, **kwargs: Any) -> Any:
+            reply = await original(*args, **kwargs)
+            try:
+                directive = json.loads(arm.read_text(encoding="utf-8"))
+                arm.unlink()
+            except FileNotFoundError:
+                return reply
+            match directive:
+                case {"attempt": str(attempt), "listener": str(listener)}:
+                    pass
+                case _:
+                    raise ValueError("invalid BACK park arm")
+
+            def entered() -> None:
+                (home / PARKED).write_text(
+                    json.dumps({"attempt": attempt, "carrier": "periodic.poll"}),
+                    encoding="utf-8",
+                )
+
+            parked = _park_notice_wake(home, mode, release, stop_aware, entered)(
+                submit_notice_wakes
+            )
+            await parked(session_ids=(listener,))
+            return reply
+
+        return poll
 
     return wrap
 
@@ -758,6 +807,27 @@ class _RequestLog:
         await self.app(scope, receive, send)
 
 
+def _park_replacement(home: Path) -> Callable[[Any], Any]:
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        async def parked(*args: Any, **kwargs: Any) -> Any:
+            arm = home / REPLACEMENT_ARM
+            if arm.exists():
+                arm.unlink()
+                _signal(home, REPLACEMENT_PARKED)
+                try:
+                    async with asyncio.timeout(90.0):
+                        while not (home / REPLACEMENT_RELEASE).exists():
+                            await asyncio.sleep(0.1)
+                except TimeoutError as exc:
+                    raise RuntimeError("replacement start_op park exceeded 90 seconds") from exc
+            return await original(*args, **kwargs)
+
+        return parked
+
+    return wrap
+
+
 def install_drain(home: Path, drain: dict[str, Any]) -> None:
     """Record the stop's signal, shutdown entry, clean exit and frames; park one drain point."""
     atexit.register(_drain_event, home, "exit")
@@ -780,6 +850,8 @@ def install_drain(home: Path, drain: dict[str, Any]) -> None:
     requests = drain.get("requests")
     if requests is not None:
         replace(*ROUTES_TARGET, _record_requests(home, str(requests)))
+    if drain.get("park_replacement") is True:
+        replace(*DRAIN_TARGETS["start_op"], _park_replacement(home))
     park = drain.get("park")
     if park is None:
         return
@@ -790,9 +862,9 @@ def install_drain(home: Path, drain: dict[str, Any]) -> None:
     release = park.get("release") is True
     if step in ("back_notice", "notice_op"):
         replace(
-            "gobby.worker.mailbox",
-            "submit_notice_wakes",
-            _park_notice_wake(home, mode, release, stop_aware=step == "back_notice"),
+            "gobby.worker.periodic.runtime",
+            "periodic_poll",
+            _drive_back_park(home, mode, release, stop_aware=step == "back_notice"),
         )
         return
     if step not in DRAIN_TARGETS:

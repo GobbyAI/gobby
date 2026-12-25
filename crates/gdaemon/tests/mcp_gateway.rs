@@ -31,12 +31,15 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Method, Request, Response};
 use bytes::Bytes;
-use gobby_core::admission::{AgentClaims, InternalCall, InternalCallError, OutboundRequest};
+#[cfg(unix)]
+use gobby_core::admission::AgentClaims;
+use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
 use gobby_core::family::{
     BackendStatus, ConfigEpoch, Extensions as ContextExtensions, FamilyContext,
 };
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::route_family::BoxFut;
+#[cfg(unix)]
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::mcp::dispatch::{
@@ -46,6 +49,7 @@ use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::surface::GatewayMount;
+#[cfg(unix)]
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
@@ -65,8 +69,8 @@ use crate::http_replay::mcp_session::{
     replay_bearer, session_call_as, session_door, stub_answer, transport,
 };
 use crate::http_replay::{
-    AgentBearer, Backends, Door, Presents, Replay, Transports, classify, no_waivers, observe_on,
-    open_window, start_door_task, v3_manifest,
+    Backends, Door, Presents, Replay, Transports, classify, no_waivers, observe_on, open_window,
+    start_door_task, v3_manifest,
 };
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
@@ -196,6 +200,7 @@ struct Native {
     probes: Shared<Vec<()>>,
     _status: watch::Sender<BackendStatus>,
     /// The Gobby home holding [`SIGNING_KEY`], which the mount verifies an agent bearer with.
+    #[cfg(unix)]
     signing_home: tempfile::TempDir,
 }
 
@@ -235,7 +240,9 @@ impl Native {
                 .is_some(),
             "the native runtime holds a session table, so the mount can serve natively"
         );
+        #[cfg(unix)]
         let signing_home = tempfile::tempdir().expect("a temporary gobby home");
+        #[cfg(unix)]
         write_capability_signing_key(signing_home.path(), &SIGNING_KEY)
             .expect("write the signing key");
         Self {
@@ -244,6 +251,7 @@ impl Native {
             passes,
             probes,
             _status: status,
+            #[cfg(unix)]
             signing_home,
         }
     }
@@ -263,32 +271,38 @@ impl Native {
     /// mount's admission verifies.
     fn door_for(&self, case: &Case) -> Door {
         let credential = recorded_credential(case);
-        let presents = if credential == API_KEY_CREDENTIAL {
-            Presents::ReplayKey
-        } else if credential.starts_with(AGENT_RUN_CREDENTIAL) {
-            Presents::Agent(AgentBearer {
-                home: self.signing_home.path().to_owned(),
-                authority: Arc::new(EveryAgentLive),
-                bearer: agent_run_bearer(),
-                identity: agent_run_identity(),
-            })
-        } else {
-            Presents::AsRecorded
+        let presents = match credential.as_str() {
+            API_KEY_CREDENTIAL => Presents::ReplayKey,
+            #[cfg(unix)]
+            value if value.starts_with(AGENT_RUN_CREDENTIAL) => {
+                Presents::Agent(crate::http_replay::AgentBearer {
+                    home: self.signing_home.path().to_owned(),
+                    authority: Arc::new(EveryAgentLive),
+                    bearer: agent_run_bearer(),
+                    identity: agent_run_identity(),
+                })
+            }
+            _ => Presents::AsRecorded,
         };
         self.door(presents)
     }
 }
 
 /// The key [`agent_run_bearer`] is signed with.
+#[cfg(unix)]
 const SIGNING_KEY: [u8; 32] = [9; 32];
 
 /// The session, project and run [`agent_run_bearer`] claims.
+#[cfg(unix)]
 const AGENT_SESSION: &str = "4d000000-0000-4000-8000-000000000001";
+#[cfg(unix)]
 const AGENT_PROJECT: &str = "4d000000-0000-4000-8000-000000000002";
+#[cfg(unix)]
 const AGENT_RUN: &str = "4d000000-0000-4000-8000-000000000004";
 
 /// The identity headers the recorder sends beside an agent-run token: its run, its session
 /// and its caller project.
+#[cfg(unix)]
 fn agent_run_identity() -> Vec<(&'static str, String)> {
     vec![
         ("x-gobby-agent-run-id", AGENT_RUN.to_owned()),
@@ -298,6 +312,7 @@ fn agent_run_identity() -> Vec<(&'static str, String)> {
 }
 
 /// A well-signed agent-run bearer, live for years, as Python issues one for a run.
+#[cfg(unix)]
 fn agent_run_bearer() -> String {
     let token = mint_agent_token(
         &SIGNING_KEY,
@@ -316,8 +331,10 @@ fn agent_run_bearer() -> String {
 }
 
 /// Hub state under which every agent capability is live and no session reference resolves.
+#[cfg(unix)]
 struct EveryAgentLive;
 
+#[cfg(unix)]
 impl AgentAuthority for EveryAgentLive {
     fn is_live<'a>(
         &'a self,
@@ -461,6 +478,11 @@ async fn every_gateway_case_answers_its_recording_on_the_compiled_mount() {
 #[tokio::test]
 async fn every_gateway_case_answers_its_recording_on_the_native_mount_with_a_fixture_family() {
     let cases = gateway_cases();
+    #[cfg(not(unix))]
+    let cases: Vec<_> = cases
+        .into_iter()
+        .filter(|case| !recorded_credential(case).starts_with(AGENT_RUN_CREDENTIAL))
+        .collect();
     let native = Native::new().await;
     let differ = mismatches(&cases, |case| native.door_for(case)).await;
     assert!(
@@ -507,6 +529,7 @@ fn a_recorded_request_carries_its_body_placeholders_expanded() {
     assert_eq!(lengths, BTreeSet::from([40]));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_native_mount_refuses_each_agent_run_mcp_case_itself_and_relays_nothing() {
     let native = Native::new().await;

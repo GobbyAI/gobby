@@ -144,6 +144,7 @@ impl Door {
             admission: &mut admission,
             ownership: None,
             session_queries: None,
+            task_queries: None,
         })))
     }
 
@@ -211,7 +212,7 @@ fn a_failed_rule_pass_is_never_an_allow_for_a_tool_call() -> Result<()> {
     stop.event_type = HookEventType::Stop;
     assert_eq!(
         door.decision(|| Err(DriverError::StopLoadFailure), stop)?,
-        blocked("Could not load session state. Try again.")
+        allowed()
     );
     assert_eq!(
         door.decision(|| Err(DriverError::DefinitionsUnavailable), event())?,

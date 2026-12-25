@@ -330,28 +330,33 @@ impl<'a> HookRows<'a> {
         .await;
         match result {
             Ok(id) => Ok(id),
-            Err(error) => {
-                tracing::debug!(%error, "Failed to look up hook session ID");
+            Err(_) => {
+                tracing::debug!("Failed to look up hook session ID");
                 Ok(None)
             }
         }
     }
 
     pub async fn recover_session(&self, query: HookExternalSession<'_>) -> Row {
-        let mut candidates = match self
+        match self.try_recover_session(query).await {
+            Ok(row) => Ok(row),
+            Err(_) => {
+                tracing::debug!("Failed to recover hook session ID across sources");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Recover across sources and propagate storage failures to the caller.
+    /// Callers must not log the raw `DomainError`.
+    pub async fn try_recover_session(&self, query: HookExternalSession<'_>) -> Row {
+        let mut candidates = self
             .query_rows(
                 "WHERE s.external_id = $1 AND ($2::uuid IS NULL OR s.project_id = $2)
                AND ($3::text IS NULL OR s.session_type = $3)",
                 &[&query.external_id, &query.project_id, &query.session_type],
             )
-            .await
-        {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::debug!(%error, "Failed to recover hook session ID across sources");
-                return Ok(None);
-            }
-        };
+            .await?;
         if let Some(first) = candidates.first()
             && query.project_id.is_none()
             && candidates

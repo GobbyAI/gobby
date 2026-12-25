@@ -31,6 +31,7 @@ use gobby_ingress::sessions::lookup::BoundSession;
 use gobby_ingress::sessions::preparation::PreparationOwner;
 use gobby_sessions::StatusWorker;
 use gobby_sessions::activity_pulse::ActivityPulse;
+use gobby_sessions::compact_continuation::SameTerminal;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::AutomaticTerminalRepair;
@@ -49,7 +50,7 @@ use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
 use crate::hook_edit_owners::IndexNotification;
-use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget};
+use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget, pre_compact_with_proof};
 use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::end_ports::EndServices;
 use crate::hook_handlers::composer::provider_recovery::{RecoveryJobs, WakeBinding};
@@ -70,6 +71,8 @@ mod hold_open;
 mod inline_mcp;
 mod observation;
 mod preparation;
+#[cfg(test)]
+pub(crate) use preparation::tests::handles as fixture_lane_handles;
 mod project_reads;
 mod prompt;
 mod queued_calls;
@@ -89,6 +92,7 @@ pub use composition::DeliveryOwners;
 pub(super) use composition::DoorPass;
 pub use inline_mcp::BoundCallError;
 pub(in crate::front_door) use inline_mcp::InlineMcpPort;
+pub(super) use observation::HubSessionRefs;
 pub use observation::{DoorLifecycle, ObservationLane};
 #[cfg(test)]
 pub(crate) use preparation::tests::handles as fixture_handles;
@@ -96,6 +100,7 @@ pub(super) use project_reads::resolve_project;
 pub use prompt::catalog::installed_catalog;
 pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) use session_end::complete_dead_run;
 use session_start::StartLane;
 pub use tool::LaneToolServices;
@@ -108,6 +113,8 @@ pub use worktree::WorktreeLane;
 /// once into [`Lanes::build`]. Each comes from serve's own handles; none is re-read from disk.
 #[derive(Clone)]
 pub struct LaneHandles {
+    /// The published native transcript attachment reader when communications owns it.
+    pub comms_mirror_read: Option<Arc<dyn gobby_core::comms_mirror_read::CommsMirrorRead>>,
     /// The serve pool.
     pub pool: Arc<Pool>,
     /// The Gobby home.
@@ -262,6 +269,9 @@ pub trait Interactions: Send + Sync {
         session: Uuid,
         source: &'a str,
         interaction: Interaction<'a>,
+        authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+        deadline: tokio::time::Instant,
+        write_timeout: std::time::Duration,
     ) -> BoxFut<'a, anyhow::Result<Value>>;
     fn terminal_question<'a>(
         &'a self,
@@ -287,12 +297,29 @@ pub trait CompactionPart: Send + Sync {
 /// One delivery's compaction owners.
 pub trait CompactionDelivery: Send + Sync {
     fn ports(&self) -> CompactionPorts<'_>;
+
+    /// Execute PRE_COMPACT with the same-seat proof admitted for this delivery.
+    fn pre_compact<'a>(
+        &'a self,
+        event: &'a mut HookEvent,
+        proof: Option<&'a dyn SameTerminal>,
+    ) -> BoxFut<'a, Result<HookResponse, HandlerError>> {
+        Box::pin(async move { pre_compact_with_proof(event, &self.ports(), proof).await })
+    }
 }
 
 /// Starts a session's boundary summaries in the background. An error means none was started; the
 /// caller logs it and the hook goes on (_agent.py:210-216).
 pub trait SummaryScheduler: Send + Sync {
     fn schedule(&self, target: CompactionTarget) -> Result<(), HandlerError>;
+
+    fn generate_owned(&self, _target: CompactionTarget) -> BoxFut<'_, Result<(), HandlerError>> {
+        Box::pin(async {
+            Err(HandlerError::SeamUnavailable {
+                message: "The owned summary service is not bound".into(),
+            })
+        })
+    }
 }
 
 /// Loads the help routing for one delivery. A failed read answers routing that leaves every
@@ -309,6 +336,8 @@ pub struct HoldInput<'a> {
     pub source: &'a str,
     pub payload: &'a Value,
     pub result: &'a Map<String, Value>,
+    pub authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+    pub write_timeout: std::time::Duration,
     pub translate: &'a (dyn Fn(HookResponse) -> Map<String, Value> + Sync),
 }
 

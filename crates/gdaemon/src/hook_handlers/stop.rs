@@ -63,7 +63,6 @@ pub trait StopPorts: Send + Sync {
     fn admitted_session(&self) -> Option<Uuid>;
     fn has_turn_lifecycle(&self) -> bool;
     fn suppress_stop_status(&self, session: Uuid) -> bool;
-    fn mirror_targets(&self, session: Uuid) -> MirrorTargets;
     fn apply_stop_debug_echo(&self, response: &mut HookResponse);
 
     fn complete_turn<'a>(
@@ -130,15 +129,12 @@ pub async fn stop(
     if let Some(session) = ports.admitted_session() {
         let disposition = event.lifecycle.turn_disposition;
         if disposition == TurnDisposition::Completed {
-            let targets = ports.mirror_targets(session);
-            if targets.telegram || targets.voice {
-                let expected = event
-                    .data
-                    .get("last_assistant_message")
-                    .and_then(Value::as_str);
-                if ports.complete_turn(session, expected).await.is_err() {
-                    tracing::warn!(%session, "failed to mirror completed hook turn");
-                }
+            let expected = event
+                .data
+                .get("last_assistant_message")
+                .and_then(Value::as_str);
+            if ports.complete_turn(session, expected).await.is_err() {
+                tracing::warn!(%session, "failed to mirror completed hook turn");
             }
         }
         if disposition != TurnDisposition::Unknown && !ports.suppress_stop_status(session) {

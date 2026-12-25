@@ -110,10 +110,12 @@ impl fmt::Debug for StagedCandidate {
 /// A kept exec stage is swept once older than this. macOS Gatekeeper scans an exec'd path
 /// after the process starts; a path gone before that scan crashed syspolicyd (ENOENT in
 /// `staticValidate`). The longest observed lag was seconds, so an hour is a wide margin.
+#[cfg(unix)]
 pub(super) const STAGE_SWEEP_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Stage directory prefixes this module creates under the bin directory, before the
 /// 32-digit lowercase hex suffix.
+#[cfg(unix)]
 fn stage_prefixes() -> impl Iterator<Item = String> {
     SET_MEMBERS
         .into_iter()
@@ -122,6 +124,7 @@ fn stage_prefixes() -> impl Iterator<Item = String> {
         .chain([".gobby-restore-".to_owned()])
 }
 
+#[cfg(unix)]
 fn is_stage_name(name: &str) -> bool {
     stage_prefixes().any(|prefix| {
         name.strip_prefix(&prefix).is_some_and(|suffix| {
@@ -171,7 +174,8 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
             .is_ok_and(|age| age > STAGE_SWEEP_AGE);
         if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
             && stat.st_uid == owner
-            && u32::from(stat.st_mode) & 0o777 == 0o700
+            && Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO)
+                == Mode::RWXU
             && old
         {
             stale.push(bin_dir.join(name));
@@ -215,12 +219,14 @@ pub(super) struct StagingDirectory {
 impl StagingDirectory {
     pub(super) fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
         let path = parent.join(format!(".{prefix}-{}", uuid::Uuid::new_v4().simple()));
-        let mut create = DirBuilder::new();
+        let create = DirBuilder::new();
         #[cfg(unix)]
-        {
+        let create = {
             use std::os::unix::fs::DirBuilderExt as _;
+            let mut create = create;
             create.mode(0o700);
-        }
+            create
+        };
         create.create(&path)?;
         Ok(Self { path, kept: false })
     }

@@ -9,6 +9,7 @@ use gobby_ingress::{
     pipeline::{DispatchError, receipt::ReceiptRequest},
     sessions::cli_claim::ProvenCli,
 };
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::{
     engine::{driver::DriverError, receipt_effects::StagedEffects},
     event::HookResponse,
@@ -45,6 +46,7 @@ pub(in crate::front_door::hook_execution) struct AdmittedHookDelivery {
     replay: KeylessBeginReplay,
     caller: DeliveryCaller,
     receipt_id: Option<String>,
+    pub(super) mutation_scope: Option<(Uuid, HookMutationScope)>,
 }
 
 impl AdmittedHookDelivery {
@@ -57,6 +59,7 @@ impl AdmittedHookDelivery {
             replay: KeylessBeginReplay { enqueued_at: None },
             caller: DeliveryCaller::new(None, None),
             receipt_id: None,
+            mutation_scope: None,
         }
     }
 
@@ -74,6 +77,7 @@ impl AdmittedHookDelivery {
             },
             caller: adapter.caller.clone(),
             receipt_id: None,
+            mutation_scope: None,
         };
         // Receipts address the live decision when present, while replay consumers always
         // receive the canonical spool key. No receipt ID was projected for a non-object body.

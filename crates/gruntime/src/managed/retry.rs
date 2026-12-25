@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use gobby_core::postgres_pool::FenceCapture;
 
+use super::bootstrap::require_private_files;
 use super::credential::{CredentialError, ManagedCredential, ManagedCredentials};
 use super::rotation::{GrantSigning, NoProbe, ReuseRequest, RotationContext, RotationError};
 
@@ -54,6 +55,7 @@ pub async fn issue_managed_with_retry(
     expires_at: SystemTime,
     signing: Option<OwnedGrantSigning>,
 ) -> Result<ManagedCredential, RotationError> {
+    require_private_files()?;
     detached(async move {
         let context = RotationContext {
             signing: signing.as_ref().map(OwnedGrantSigning::borrowed),

@@ -30,6 +30,9 @@ async fn lock_committed_close(
 /// The work runs in its own task: a caller that goes away can neither stop it between two
 /// plans nor, while a plan's row commits, make the file move back. It carries the request's
 /// write fence, so it never writes under a later lease.
+///
+/// The archive's no-follow moves exist only on Linux and Apple platforms. Elsewhere no plan is
+/// archived, and one warning per close gives the count of closed tasks left unchecked.
 pub(crate) async fn archive_closed_plans(
     pool: Arc<Pool>,
     tasks: Vec<String>,
@@ -42,7 +45,17 @@ pub(crate) async fn archive_closed_plans(
             plan::archive_terminal_plan(&pool, task, &stamp, &machine).await;
         }
         #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-        drop((pool, tasks, stamp, machine));
+        {
+            if !tasks.is_empty() {
+                tracing::warn!(
+                    target: "gobby.tasks",
+                    "plan archiving is unavailable on this platform: {} closed tasks were not \
+                     checked for a plan",
+                    tasks.len()
+                );
+            }
+            drop((pool, stamp, machine));
+        }
     }));
     if archive.await.is_err() {
         tracing::warn!(target: "gobby.tasks", "the plan archive stopped early");

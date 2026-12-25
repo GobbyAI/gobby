@@ -217,9 +217,7 @@ async fn uploads_discord_multipart() {
         Reply::json(&json!({"id": "unexpected"})),
     ]);
     let adapter = connected(&fake).await;
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("test.txt");
-    std::fs::write(&file, "hello").unwrap();
+    let file = b"hello";
     let attachment = OutboundAttachment {
         filename: "test.txt".into(),
         content_type: "text/plain".into(),
@@ -227,7 +225,7 @@ async fn uploads_discord_multipart() {
     };
     for (index, caption) in ["Upload", ""].into_iter().enumerate() {
         let id = adapter
-            .send_attachment(&outbound(caption, "text"), &attachment, &file)
+            .send_attachment(&outbound(caption, "text"), &attachment, file)
             .await
             .unwrap();
         assert_eq!(id.as_deref(), fixture["ids"][4 + index].as_str());
@@ -243,7 +241,7 @@ async fn uploads_discord_multipart() {
         };
         assert!(
             adapter
-                .send_attachment(&outbound("", "text"), &invalid, &file)
+                .send_attachment(&outbound("", "text"), &invalid, file)
                 .await
                 .is_err()
         );

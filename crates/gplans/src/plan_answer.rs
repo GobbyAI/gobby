@@ -29,6 +29,7 @@ pub enum PlanFileOutcome<'a> {
     NotFound,
     /// The plan file exists, but reading it failed.
     Unreadable,
+    TooLarge,
     /// The plan path leads outside the project checkout, whether or not a file is there.
     OutsideCheckout,
     /// The plan path passes through a symlink under the checkout root.
@@ -78,6 +79,10 @@ fn raw_answer(plan_path: &Path, outcome: &PlanFileOutcome<'_>) -> Value {
         ),
         PlanFileOutcome::Unreadable => failure(
             vec!["Plan file is not contract-conforming: the plan file cannot be read".to_owned()],
+            Vec::new(),
+        ),
+        PlanFileOutcome::TooLarge => failure(
+            vec!["Plan file exceeds the configured byte limit".to_owned()],
             Vec::new(),
         ),
         PlanFileOutcome::OutsideCheckout => failure(

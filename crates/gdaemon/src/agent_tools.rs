@@ -23,7 +23,6 @@ mod assignment;
 mod attachment_facts;
 pub(crate) mod attachment_wakes;
 mod attachments;
-#[cfg(unix)]
 pub(crate) mod daemon_notices;
 
 pub use assignment::install_assignment_notifier;

@@ -11,6 +11,11 @@ with no edit; the tests compare the checked-in bytes.
 Python's validation message is ``str(ValidationError)``. gruntime answers the
 ``ConfigMutations._validation_detail`` form instead; those cases carry the
 parity-waiver id that names the difference.
+
+Python's per-key path validates the registry's bare field type, so it stores a
+value the DaemonConfig field's own limits (ge, le, gt, ...) refuse. gruntime
+refuses it. Each such case keeps Python's ``stored`` answer and adds the refusal
+those limits derive, under the one-way field-limits waiver id.
 """
 
 from __future__ import annotations
@@ -90,6 +95,7 @@ from gobby.config.voice import OpenAICompatibleAudioBindingConfig, VoiceConfig
 from gobby.llm.sdk_utils import minimum_additional_context_limit
 from gobby.storage.config_mutations import ConfigMutations, ConfigValidationError
 from gobby.telemetry.config import TelemetrySettings
+from scripts.generate_runtime_config_contract import _validated_annotation
 
 pytestmark = pytest.mark.unit
 
@@ -99,6 +105,7 @@ CORPUS_PATH = FIXTURES / "config_validation_corpus.json"
 CASEFOLD_PATH = FIXTURES / "casefold_python.json"
 CARRIER_PATH = REPOSITORY_ROOT / "crates" / "gruntime" / "assets" / "runtime_config_validation.json"
 DETAIL_WAIVER = "a1-config.patch.validation-detail"
+FIELD_LIMIT_WAIVER = "a1-config.per-key.field-limits"
 PROBE_SEGMENT = "probe"
 BRANCHES = {"json-or-python": "json_schema", "lax-or-strict": "strict_schema"}
 SKIPPED_NODE_KEYS = frozenset({"metadata", "serialization", "config", "function"})
@@ -1877,6 +1884,14 @@ def _answer(key: str, text: str) -> dict[str, object]:
             case["error"] = str(exc)
         return case
     case["stored"] = json.dumps(stored)
+    limited = _validated_annotation(spec)
+    if limited is not spec.annotation:
+        try:
+            TypeAdapter(limited).validate_python(json.loads(text))
+        except ValidationError as exc:
+            prefix = f"Invalid value for configuration key {key!r}: "
+            case["error"] = prefix + ConfigMutations._validation_detail(exc)
+            case["waiver"] = FIELD_LIMIT_WAIVER
     return case
 
 

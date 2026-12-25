@@ -1500,6 +1500,7 @@ async fn the_after_phase_sends_the_scope_and_skips_an_oversized_result() {
                 after_error: None,
                 tracked: true,
                 refused: None,
+                direct_completion: false,
             }),
             Err(PreflightError::TooLarge),
             2,

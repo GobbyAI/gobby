@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::database_concurrency::PostgresCapacity;
-use gobby_core::database_concurrency::pool_budget::StoredKeys;
+use gobby_core::database_concurrency::pool_budget::{DEFAULT_POOL_SHARE, StoredKeys};
 use gobby_core::postgres_pool::{Pool, PoolSettings, RECYCLE_TIMEOUT_KEY, default_recycle_timeout};
 use gobby_daemon::native_pools::{
-    apply_recycle_timeout, build_serve, build_set, read_budget_inputs,
+    PoolOutcome, apply_recycle_timeout, build_serve, build_set, outcome_for, read_budget_inputs,
+    resolve_outcome,
 };
 use gobby_test_support::hub_guard::TEST_HUB_PORTS;
 use tokio_postgres::NoTls;
@@ -57,14 +58,8 @@ async fn reads_capacity_and_keys_from_the_hub() -> Result<()> {
         ))
         .await?;
     let separator = if url.contains('?') { '&' } else { '?' };
-    let pool = Pool::build(
-        &format!("{url}{separator}options=-csearch_path%3D{schema}"),
-        PoolSettings {
-            max_size: 2,
-            application_name: "gobby-gdaemon-pool-budget-test".into(),
-            acquire_timeout: Duration::from_secs(5),
-        },
-    )?;
+    let pool_url = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    let pool = build_serve(&pool_url)?;
 
     let outcome = async {
         let expected = hub_capacity(&admin).await?;
@@ -91,7 +86,96 @@ async fn reads_capacity_and_keys_from_the_hub() -> Result<()> {
                 pool_max_size: Some("72".into()),
                 executor_max_workers: Some("16".into()),
                 coverage_max_concurrency: Some("\"auto\"".into()),
+                native_pool_share: None,
             }
+        );
+
+        // Pin sufficient and short budgets independently of the test hub's capacity.
+        let capacity = |max_connections| PostgresCapacity {
+            max_connections,
+            superuser_reserved_connections: 3,
+            reserved_connections: 0,
+        };
+        let summarize = |outcome| match outcome {
+            PoolOutcome::Ready(budget) => Ok((budget.share, budget.native_budget, budget.degraded)),
+            PoolOutcome::Refused { message } => Err(message),
+            PoolOutcome::Degraded { reason } => Err(reason.into()),
+        };
+        let default_budgets = [123, 113, 107]
+            .map(|maximum| summarize(outcome_for(Ok((keys.clone(), capacity(maximum))), 8)));
+        assert_eq!(
+            default_budgets,
+            [
+                Ok((2, 8, None)),
+                Ok((2, 8, None)),
+                Ok((2, 0, Some("database_pool"))),
+            ],
+        );
+
+        let share_key = "database_concurrency.native_pool_share";
+        admin
+            .execute(
+                &format!("INSERT INTO {schema}.config_store(key, value) VALUES ($1, '3')"),
+                &[&share_key],
+            )
+            .await?;
+        let (raised, _) = read_budget_inputs(&pool).await?;
+        let raised_budgets = [123, 113]
+            .map(|maximum| summarize(outcome_for(Ok((raised.clone(), capacity(maximum))), 8)));
+
+        // Remove the fixed aggregate budget before starting against the actual hub.
+        admin
+            .execute(
+                &format!("DELETE FROM {schema}.config_store WHERE key <> $1"),
+                &[&share_key],
+            )
+            .await?;
+        let startup = resolve_outcome(&pool, 8).await;
+        let serve_size = pool.status().max_size;
+        let PoolOutcome::Ready(budget) = &startup else {
+            anyhow::bail!("the raised share must resolve: {startup:?}");
+        };
+        let owner = build_set(&pool_url, true, None, budget.share)?;
+        let follower = build_set(&pool_url, false, None, budget.share)?;
+        let lease_sizes = (
+            owner.active.status().max_size,
+            owner
+                .terminal_writes
+                .context("owner writes pool")?
+                .status()
+                .max_size,
+            owner
+                .terminal_authority
+                .context("owner authority pool")?
+                .status()
+                .max_size,
+            follower.active.status().max_size,
+            follower.terminal_writes.is_none(),
+            follower.terminal_authority.is_none(),
+        );
+
+        admin
+            .execute(
+                &format!("UPDATE {schema}.config_store SET value = '1' WHERE key = $1"),
+                &[&share_key],
+            )
+            .await?;
+        let refused = summarize(resolve_outcome(&pool, 8).await);
+        assert_eq!(
+            (
+                raised_budgets,
+                summarize(startup).map(|(share, _, _)| share),
+                serve_size,
+                lease_sizes,
+                refused,
+            ),
+            (
+                [Ok((3, 12, None)), Ok((3, 8, Some("database_pool")))],
+                Ok(3),
+                3,
+                (3, 3, 3, 3, true, true),
+                Err("Input should be greater than or equal to 2".into()),
+            ),
         );
         Ok::<(), anyhow::Error>(())
     };
@@ -147,7 +231,7 @@ async fn concurrent_checkouts_fit_the_share() -> Result<()> {
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "the pool share test requires the protected isolated test hub"
     );
-    let set = build_set(&url, true, None)?;
+    let set = build_set(&url, true, None, DEFAULT_POOL_SHARE)?;
     let writes = set
         .terminal_writes
         .context("an owner builds the terminal writes pool")?;

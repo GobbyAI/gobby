@@ -360,9 +360,9 @@ locates sources.
 spawned descendant claimed or closed; `escalated` refs the active owner session after
 `send_message`; `filed-task` refs the `#N` rung-3 task this session created with
 `needs-decision`, `needs-planning`, or `clean-window`. Intake rejects any other
-disposition, a missing disposition, or a missing ref. Entries render under Notes, and
-`get_handoff` arms the reading session's found-work gate when an entry is not marked
-`fixed`, so the deferral is held to the ladder at the next stop.
+disposition, a missing disposition, or a missing ref. Entries render under Notes.
+When an entry is marked `escalated` or `filed-task`, `get_handoff` records the
+continuation boundary for workflow rules that inspect unclaimed findings.
 
 Prune cumulative history and superseded detail first. If necessary live detail still
 cannot fit, create or update a session-scoped Markdown working-context file in your agent workspace folder and add
@@ -415,8 +415,8 @@ in progress; `escalated` includes the active owner session reference after
 `send_message`; `filed-task` is rung 3 only and includes the `#N` task this session
 created with `needs-decision`, `needs-planning`, or `clean-window`, whose description explains why
 rungs 1 and 2 do not apply. Unlabeled or unclaimed filings and every other defect
-disposition are shirked found work. Intake rejects invalid claims, the stop gate
-blocks unclaimed filings, and the nightly digest flags them.
+disposition are shirked found work. Intake rejects invalid claims, and the nightly
+digest flags them.
 
 ```python
 call_tool("gobby-sessions", "feedback", {
@@ -440,11 +440,7 @@ call_tool("gobby-sessions", "set_handoff", {
 })
 ```
 
-When the session-feedback survey applies and this epoch has no response,
-call `feedback(observations=[])` if there is nothing to report, or submit up to
-three observations. Successful submission satisfies the epoch gate without marking
-feedback human-reviewed. Then call `set_handoff`; staging retries do not require
-resubmission.
+Use `gobby-sessions:feedback` to send up to three voluntary observations.
 
 Context pressure is configured under `context_handoff`. Windows below
 `small_window_tokens` use the ratio thresholds; standard windows below

@@ -81,6 +81,7 @@ impl Repository {
     }
 
     /// A repository whose own config names a clean filter that leaves a marker when it runs.
+    #[cfg(unix)]
     fn filtered() -> anyhow::Result<Self> {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -124,10 +125,12 @@ impl Repository {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn marker(&self) -> PathBuf {
         self.home.join("filter-ran")
     }
 
+    #[cfg(unix)]
     fn filter_ran(&self) -> bool {
         self.marker().exists()
     }
@@ -347,17 +350,26 @@ fn pending(previous: Value) -> Value {
 
 #[test]
 fn beginning_in_unregistered_folders_runs_no_git_and_claims_nothing() -> anyhow::Result<()> {
+    #[cfg(unix)]
     let filtered = Repository::filtered()?;
     let broken = Repository::broken()?;
     run(async |pool| {
-        let begun = begin(&pool, CALL, &[&filtered.root]).await;
-        assert!(
-            !filtered.filter_ran(),
-            "Git ran the filter of an unregistered folder"
-        );
-        assert_eq!(begun, Ok(()));
+        #[cfg(unix)]
+        {
+            let begun = begin(&pool, CALL, &[&filtered.root]).await;
+            assert!(
+                !filtered.filter_ran(),
+                "Git ran the filter of an unregistered folder"
+            );
+            assert_eq!(begun, Ok(()));
+        }
         // Every root is unregistered, and the command still runs.
-        let begun = begin(&pool, NEXT, &[&filtered.root, &broken.root]).await;
+        let roots: &[&str] = &[
+            #[cfg(unix)]
+            &filtered.root,
+            &broken.root,
+        ];
+        let begun = begin(&pool, NEXT, roots).await;
         assert_eq!(begun, Ok(()), "Git ran in an unregistered folder");
         assert_eq!(entries(&pool).await?, json!({}));
         Ok(())
@@ -366,22 +378,29 @@ fn beginning_in_unregistered_folders_runs_no_git_and_claims_nothing() -> anyhow:
 
 #[test]
 fn finishing_in_unregistered_folders_drops_their_claims_without_git() -> anyhow::Result<()> {
-    let filtered = Repository::filtered()?;
-    filtered.start_merge()?;
+    #[cfg(unix)]
+    let filtered = {
+        let repository = Repository::filtered()?;
+        repository.start_merge()?;
+        repository
+    };
     let broken = Repository::broken()?;
     run(async |pool| {
         let previous = json!({
             "call_id": "toolu_earlier", "started_at": 1.0, "identity": "earlier", "hashes": {},
         });
-        store(&pool, &json!({&filtered.root: pending(previous.clone())})).await?;
-        let finished = finish(&pool, CALL).await;
-        assert!(
-            !filtered.filter_ran(),
-            "Git ran the filter of an unregistered folder"
-        );
-        assert_eq!(finished, Ok(()));
-        // The previous operation is not restored: nothing can prove it in this folder any more.
-        assert_eq!(entries(&pool).await?, json!({}));
+        #[cfg(unix)]
+        {
+            store(&pool, &json!({&filtered.root: pending(previous.clone())})).await?;
+            let finished = finish(&pool, CALL).await;
+            assert!(
+                !filtered.filter_ran(),
+                "Git ran the filter of an unregistered folder"
+            );
+            assert_eq!(finished, Ok(()));
+            // The previous operation is not restored: nothing can prove it in this folder any more.
+            assert_eq!(entries(&pool).await?, json!({}));
+        }
 
         store(&pool, &json!({&broken.root: pending(previous)})).await?;
         let finished = finish(&pool, CALL).await;
@@ -392,6 +411,7 @@ fn finishing_in_unregistered_folders_drops_their_claims_without_git() -> anyhow:
 }
 
 #[test]
+#[cfg(unix)]
 fn beginning_never_runs_the_checkouts_own_filter() -> anyhow::Result<()> {
     let repository = Repository::filtered()?;
     run(async |pool| {
@@ -409,6 +429,7 @@ fn beginning_never_runs_the_checkouts_own_filter() -> anyhow::Result<()> {
 }
 
 #[test]
+#[cfg(unix)]
 fn finishing_never_runs_the_checkouts_own_filter() -> anyhow::Result<()> {
     let repository = Repository::filtered()?;
     repository.start_merge()?;
@@ -533,11 +554,15 @@ fn an_unproven_claim_never_continues_the_operation_it_follows() -> anyhow::Resul
 #[test]
 fn a_call_over_several_folders_claims_only_the_registered_one() -> anyhow::Result<()> {
     let registered = Repository::new()?;
+    #[cfg(unix)]
     let unregistered = Repository::filtered()?;
+    #[cfg(not(unix))]
+    let unregistered = Repository::broken()?;
     run(async |pool| {
         register_checkout(&pool, &registered.root).await?;
         let begun = begin(&pool, CALL, &[&unregistered.root, &registered.root]).await;
         assert_eq!(begun, Ok(()));
+        #[cfg(unix)]
         assert!(
             !unregistered.filter_ran(),
             "Git ran the filter of an unregistered folder"
@@ -589,7 +614,10 @@ fn a_clone_out_of_scope_or_inactive_is_unregistered() -> anyhow::Result<()> {
 
 #[test]
 fn a_failed_registration_read_refuses_both_steps_without_git() -> anyhow::Result<()> {
+    #[cfg(unix)]
     let repository = Repository::filtered()?;
+    #[cfg(not(unix))]
+    let repository = Repository::new()?;
     repository.start_merge()?;
     run(async |pool| {
         register_checkout(&pool, &repository.root).await?;
@@ -604,6 +632,7 @@ fn a_failed_registration_read_refuses_both_steps_without_git() -> anyhow::Result
             fixture.commit().await?;
         }
         let begun = begin(&pool, CALL, &[&repository.root]).await;
+        #[cfg(unix)]
         assert!(!repository.filter_ran(), "begin ran Git without an answer");
         assert_eq!(begun, Err(GitOperationError::Unavailable));
         assert_eq!(entries(&pool).await?, json!({}));
@@ -611,6 +640,7 @@ fn a_failed_registration_read_refuses_both_steps_without_git() -> anyhow::Result
         let claimed = json!({&repository.root: pending(Value::Null)});
         store(&pool, &claimed).await?;
         let finished = finish(&pool, CALL).await;
+        #[cfg(unix)]
         assert!(!repository.filter_ran(), "finish ran Git without an answer");
         assert_eq!(finished, Err(GitOperationError::Unavailable));
         assert_eq!(entries(&pool).await?, claimed);

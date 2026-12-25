@@ -254,6 +254,12 @@ fn remove_local(
     request: &LocalWorkspaceRemove,
     build_root: impl FnOnce(&Path) -> anyhow::Result<PathBuf>,
 ) -> LocalRemoveOutcome {
+    if !RemovalLock::supported() {
+        return refused(
+            "Checkout removal requires a supported lock and file identity proof",
+            "unsupported_platform",
+        );
+    }
     let kind = if request.mode == WorkspaceMode::Worktree {
         "worktrees"
     } else {
@@ -532,6 +538,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             "worktree_branch_mismatch",
         );
     }
+    #[cfg(unix)]
     let mut generated = Vec::new();
     let mut force_tree = request.force;
 
@@ -556,6 +563,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
                 continue;
             }
 
+            #[cfg(unix)]
             if request.surface == LocalRemovalSurface::Recovery
                 && let Some(path) = entry.strip_prefix("?? ")
                 && crate::tree_adoption::generated_status_path(
@@ -571,6 +579,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
             return dirty(request.mode);
         }
     }
+    #[cfg(unix)]
     for path in generated {
         if let Err(error) = clear_generated(&request.path, Path::new(&path)) {
             return incomplete(
@@ -619,6 +628,7 @@ fn remove_worktree(request: &LocalWorkspaceRemove) -> LocalRemoveOutcome {
 
 /// Remove only the admitted relative entry, using no-follow directory descriptors for every
 /// component. A directory entry is removed as a directory; every other entry is unlinked.
+#[cfg(unix)]
 fn clear_generated(root: &Path, relative: &Path) -> rustix::io::Result<()> {
     use rustix::fs::{Mode, OFlags, open, openat};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -637,6 +647,7 @@ fn clear_generated(root: &Path, relative: &Path) -> rustix::io::Result<()> {
     Err(rustix::io::Errno::INVAL)
 }
 
+#[cfg(unix)]
 fn clear_entry<P: rustix::path::Arg + Copy>(
     parent: &rustix::fd::OwnedFd,
     name: P,

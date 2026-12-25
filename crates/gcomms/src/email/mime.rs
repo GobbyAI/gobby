@@ -1,15 +1,9 @@
 //! Input policy and MIME construction for outbound email.
 
-use std::path::Path;
-use std::time::Duration;
-
 use lettre::Message;
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailboxes, MessageBuilder, MultiPart, SinglePart};
 use serde_json::{Map, Value};
-use tokio::fs::{File, symlink_metadata};
-use tokio::io::AsyncReadExt;
-use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::Connection;
@@ -22,7 +16,6 @@ const MAX_BODY_BYTES: usize = MAX_BODY_CHARACTERS * 4;
 const MAX_HEADER_VALUE_BYTES: usize = 998;
 /// Use the RFC 5321 §4.5.3.1.8 interoperability minimum as the To limit.
 const MAX_RECIPIENTS: usize = 100;
-const ATTACHMENT_PREPARATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) fn validate_body(body: &str) -> Result<(), AdapterError> {
     if body.len() > MAX_BODY_BYTES || body.chars().count() > MAX_BODY_CHARACTERS {
@@ -157,34 +150,14 @@ pub(super) fn with_attachment(
         .map_err(|_| invalid_mime())
 }
 
-pub(super) async fn read_attachment(path: &Path, cap: u64) -> Result<Vec<u8>, AdapterError> {
-    let read_failure = || AdapterError::Platform("email attachment could not be read".to_owned());
-    timeout(ATTACHMENT_PREPARATION_TIMEOUT, async {
-        // The production caller must bind this path to the admitted object before activation.
-        let entry = symlink_metadata(path).await.map_err(|_| read_failure())?;
-        if !entry.is_file() {
-            return Err(read_failure());
-        }
-        let mut file = File::open(path).await.map_err(|_| read_failure())?;
-        if !file.metadata().await.map_err(|_| read_failure())?.is_file() {
-            return Err(read_failure());
-        }
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(cap)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|_| read_failure())?;
-        let mut overflow = [0];
-        if file.read(&mut overflow).await.map_err(|_| read_failure())? != 0 {
-            return Err(AdapterError::Config(
-                "email attachment exceeds the installed size limit".to_owned(),
-            ));
-        }
-        Ok(bytes)
-    })
-    .await
-    .map_err(|_| AdapterError::Transient("email attachment preparation timed out".to_owned()))?
+/// The admitted bytes for the MIME part, refused when they pass the installed cap.
+pub(super) fn bounded_attachment(bytes: &[u8], cap: u64) -> Result<Vec<u8>, AdapterError> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
+        return Err(AdapterError::Config(
+            "email attachment exceeds the installed size limit".to_owned(),
+        ));
+    }
+    Ok(bytes.to_vec())
 }
 
 fn plain_alternative(html: &str) -> String {

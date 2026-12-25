@@ -1,5 +1,6 @@
 //! Dormant bridge to the native SessionStart read and startup-mark owners.
 
+use chrono::Utc;
 use gobby_agents::spawned_clear::{ClearedSession, SpawnedClear, schedule_spawned_clear};
 use gobby_core::{domain_error::DomainError, postgres_pool::Pool};
 use gobby_ingress::{
@@ -9,6 +10,7 @@ use gobby_ingress::{
 use gobby_sessions::{
     hook_rows::{CompactSelection, HookExternalSession, HookRows},
     model::SessionRow,
+    register::past_revival_horizon,
     variables::stored_variables,
 };
 use gobby_workflows::engine::driver::PassProject;
@@ -312,8 +314,9 @@ impl NativeStartAdmission<'_> {
             return Ok(CompactMatch::None);
         };
         let explicit = event.data.get("source").and_then(Value::as_str) == Some("compact");
-        let marked =
-            row.status.as_deref() == Some("expired") && self.has_compact_marker(row.id).await;
+        let marked = row.status.as_deref() == Some("expired")
+            && !past_revival_horizon(&row, Utc::now())
+            && self.has_compact_marker(row.id).await;
         if !explicit && !marked && row.status.as_deref() != Some("awaiting_handoff") {
             return Ok(CompactMatch::None);
         }

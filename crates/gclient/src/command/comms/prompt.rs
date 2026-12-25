@@ -3,8 +3,10 @@
 //! Prompts block the calling thread. Every verb asks all its questions before it sends a
 //! request, so no request is in flight while one waits.
 
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, IsTerminal, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 
 use super::super::operator::{escape_terminal_text, OperatorOutput};
@@ -15,7 +17,11 @@ pub enum Stop {
     /// Input ended, or the user interrupted: Click's `Aborted!`.
     Aborted,
     /// A terminal whose echo could not be turned off, so a hidden answer was never read.
+    #[cfg(unix)]
     EchoStuck,
+    /// Hidden terminal input is unavailable on Windows.
+    #[cfg(windows)]
+    HiddenInputUnavailable,
 }
 
 impl From<Stop> for OperatorOutput {
@@ -26,9 +32,16 @@ impl From<Stop> for OperatorOutput {
                 stderr: "Aborted!\n".into(),
                 ..Self::default()
             },
+            #[cfg(unix)]
             Stop::EchoStuck => Self {
                 exit: 1,
                 stdout: "Error: Cannot turn off terminal echo.\n".into(),
+                ..Self::default()
+            },
+            #[cfg(windows)]
+            Stop::HiddenInputUnavailable => Self {
+                exit: 1,
+                stderr: "Hidden terminal input is unavailable on Windows.\n".into(),
                 ..Self::default()
             },
         }
@@ -39,7 +52,11 @@ enum Input {
     /// A pipe or a file: answers are read a line at a time, as they are.
     Lines(Box<dyn BufRead + Send>),
     /// A terminal. Hidden answers are read a byte at a time with echo off.
+    #[cfg(unix)]
     Terminal(File),
+    /// The Windows console supports ordinary input only.
+    #[cfg(windows)]
+    Terminal(Box<dyn BufRead + Send>),
 }
 
 /// Where prompts read their answers, and where the text before each prompt is shown.
@@ -58,7 +75,14 @@ impl Console {
     pub fn stdin() -> io::Result<Self> {
         let stdin = io::stdin();
         let input = if stdin.is_terminal() {
-            Input::Terminal(File::from(stdin.as_fd().try_clone_to_owned()?))
+            #[cfg(unix)]
+            {
+                Input::Terminal(File::from(stdin.as_fd().try_clone_to_owned()?))
+            }
+            #[cfg(windows)]
+            {
+                Input::Terminal(Box::new(BufReader::new(stdin)))
+            }
         } else {
             Input::Lines(Box::new(BufReader::new(stdin)))
         };
@@ -75,10 +99,18 @@ impl Console {
     }
 
     /// Answers read from a terminal, with the shown text kept: the terminal tests' console.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn terminal(file: File) -> Self {
         Self {
             input: Input::Terminal(file),
+            shown: Some(String::new()),
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn terminal(reader: impl BufRead + Send + 'static) -> Self {
+        Self {
+            input: Input::Terminal(Box::new(reader)),
             shown: Some(String::new()),
         }
     }
@@ -130,11 +162,14 @@ impl Console {
                     self.show(&prompt);
                     self.line()
                 }
+                #[cfg(unix)]
                 Input::Terminal(file) => {
                     let quiet = Quiet::new(file.try_clone().map_err(|_| Stop::EchoStuck)?)?;
                     self.show(&prompt);
                     quiet.read()
                 }
+                #[cfg(windows)]
+                Input::Terminal(_) => return Err(Stop::HiddenInputUnavailable),
             };
             self.show("\n");
             let answer = answer?.ok_or(Stop::Aborted)?;
@@ -206,7 +241,18 @@ impl Console {
                     return Ok(None);
                 }
             }
+            #[cfg(windows)]
+            Input::Terminal(reader) => {
+                if reader
+                    .read_until(b'\n', &mut bytes)
+                    .map_err(|_| Stop::Aborted)?
+                    == 0
+                {
+                    return Ok(None);
+                }
+            }
             // The terminal's line discipline edits the line, and a read returns at most one.
+            #[cfg(unix)]
             Input::Terminal(file) => loop {
                 let mut byte = [0];
                 match file.read(&mut byte) {
@@ -237,11 +283,13 @@ impl Console {
 
 /// A terminal with echo, line editing and signal keys off. Dropping it restores the saved
 /// settings, so every return path of a hidden read gives the terminal back as it was.
+#[cfg(unix)]
 struct Quiet {
     file: File,
     saved: libc::termios,
 }
 
+#[cfg(unix)]
 impl Quiet {
     /// Turn echo off, or refuse before anything is read when it stays on.
     fn new(file: File) -> Result<Self, Stop> {
@@ -304,6 +352,7 @@ impl Quiet {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Quiet {
     fn drop(&mut self) {
         // SAFETY: the descriptor is still open, and `saved` came from tcgetattr on it.
@@ -318,6 +367,7 @@ impl Drop for Quiet {
 }
 
 /// The terminal's settings, or `None` when it has none.
+#[cfg(unix)]
 fn settings(fd: RawFd) -> Option<libc::termios> {
     let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: `fd` is open for the call, and tcgetattr fills the value when it succeeds.

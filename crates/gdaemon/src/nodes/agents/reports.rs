@@ -1,29 +1,33 @@
 //! Node reports: the hub's view of this node's accepted runs, live agents and exits.
-use super::{
-    launch::now_ms,
-    state::{ExitRecord, RunPhase, WorkspaceRecord},
-    workspace,
-};
+#[cfg(unix)]
+use super::state::{ExitRecord, RunPhase, WorkspaceRecord};
+use super::{launch::now_ms, workspace};
+use crate::{heartbeat::HeartbeatHost, state::NodeServices};
+#[cfg(unix)]
 use crate::{
-    heartbeat::HeartbeatHost,
     node_commands::{CONTRACT_VERSION, ReportAgent, ReportBody},
     nodes::hooks::drain,
-    state::NodeServices,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
+#[cfg(unix)]
+use anyhow::{Context, bail};
+#[cfg(unix)]
 use axum::{body::to_bytes, http::StatusCode};
+#[cfg(unix)]
 use serde::Deserialize;
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::Arc,
-    time::Duration,
-};
+#[cfg(unix)]
+use std::collections::{BTreeSet, HashMap};
+use std::{sync::Arc, time::Duration};
 
+#[cfg(unix)]
 const REPORT: &str = "/api/nodes/report";
+#[cfg(unix)]
 const MAX_PAGE: usize = 1000;
+#[cfg(unix)]
 const REPORT_DEADLINE: Duration = Duration::from_secs(10);
 const JOB_INTERVAL: Duration = Duration::from_secs(30);
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 struct Conflict {
     code: String,
@@ -31,6 +35,7 @@ struct Conflict {
 }
 
 /// Posts one report. `report_lock` serializes callers, so a report never overtakes an older one.
+#[cfg(unix)]
 pub async fn report_once(node: &NodeServices) -> Result<()> {
     let agents = &node.agents;
     let _turn = agents.report_lock.lock().await;
@@ -143,6 +148,15 @@ pub async fn report_once(node: &NodeServices) -> Result<()> {
         }
     }
     bail!("report hub returned {status}")
+}
+
+#[cfg(windows)]
+pub async fn report_once(_node: &NodeServices) -> Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "node agent reports require a terminal host inventory",
+    )
+    .into())
 }
 
 /// Reports once at start, then once per wake: a state commit, the 30-second job, or a stale

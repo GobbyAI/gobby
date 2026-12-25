@@ -3,9 +3,9 @@
 //!
 //! This lives apart from `backend.rs` to keep that file under the 1,000-line ceiling.
 
-use super::BackendSupervisor;
 #[cfg(unix)]
-use super::{SupervisorExit, shutdown_signal};
+use super::shutdown_signal;
+use super::{BackendSupervisor, SupervisorExit};
 use crate::lease::standby::RECOVERY_TIMEOUT;
 #[cfg(unix)]
 use crate::lifecycle::shutdown_intent::ExitReadHold;
@@ -16,10 +16,10 @@ use crate::lifecycle::worker_handshake::RunnerMode;
 use anyhow::Result;
 use std::{future::Future, pin::Pin, pin::pin, time::Duration};
 #[cfg(unix)]
-use tokio::time::sleep_until;
+use tokio::time::{Instant, sleep_until};
 use tokio::{
     sync::watch,
-    time::{Instant, Interval, MissedTickBehavior, interval},
+    time::{Interval, MissedTickBehavior, interval},
 };
 
 /// Longest a supervised heartbeat waits for the lease lock. While a lifetime is open the only

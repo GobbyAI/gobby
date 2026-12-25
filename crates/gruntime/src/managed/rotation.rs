@@ -46,6 +46,7 @@ use uuid::Uuid;
 
 use super::bootstrap::{
     Bootstrap, execution_root, materialize_bootstrap, python_equals_int, replace_private_file,
+    require_private_files,
 };
 use super::credential::{
     CredentialError, Failure, HubOutage, IssueRequest, ManagedCredential, ManagedCredentials,
@@ -326,6 +327,7 @@ impl ManagedCredentials {
         expires_at: SystemTime,
         context: &RotationContext<'_>,
     ) -> Result<ManagedCredential, RotationError> {
+        require_private_files()?;
         let issued_at = SystemTime::now();
         let expires_at = validate_expiry(issued_at, expires_at)?;
         self.heartbeat().await?;
@@ -375,6 +377,7 @@ impl ManagedCredentials {
         confirm: Option<&BindingState>,
         context: &RotationContext<'_>,
     ) -> Result<Option<ManagedCredential>, RotationError> {
+        require_private_files()?;
         if !self.rotation_owner_is_live(managed_execution_id).await? {
             return Ok(None);
         }
@@ -574,6 +577,7 @@ impl ManagedCredentials {
         owner: &Owner,
         probe: &dyn RotationProbe,
     ) -> Result<Option<ManagedCredential>, RotationError> {
+        require_private_files()?;
         let now = SystemTime::now();
         let bindings = self.binding_states(execution).await?;
         let draining = bindings.iter().any(|binding| {
@@ -672,6 +676,7 @@ impl ManagedCredentials {
         expires_at: SystemTime,
         context: &RotationContext<'_>,
     ) -> Result<ManagedCredential, RotationError> {
+        require_private_files()?;
         let execution = request.managed_execution_id;
         if self.live_binding_generation(execution).await?.is_none() {
             return Ok(self

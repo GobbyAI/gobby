@@ -1,9 +1,10 @@
 //! Ordinary synthetic backup and report contracts. No production home or database.
 mod support;
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -36,12 +37,14 @@ impl Scratch {
     fn new() -> Result<Self> {
         // One directory per test: tests in this binary run in parallel in one process.
         let path = std::env::temp_dir().join(format!("gobby-write-ops-{}", Uuid::new_v4()));
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder.create(&path)?;
         Ok(Self(path))
     }
@@ -477,6 +480,7 @@ fn restore_refuses_when_no_sequence_number_remains() -> Result<()> {
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn restore_admits_only_a_private_regular_backup_file() -> Result<()> {
     with_database_url(async |client, url| {

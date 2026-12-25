@@ -44,6 +44,7 @@ enum Reply {
     /// A marked archive body under a chosen status.
     Status(u16, Vec<u8>),
     /// A marked 200 that sends half its body and then never finishes.
+    #[cfg(unix)]
     Stalled(Vec<u8>),
     /// A JSON answer from the restore-all route; `marked` adds the batch header.
     Batch(u16, Value, bool),
@@ -57,7 +58,16 @@ impl Reply {
                 let length = body.len();
                 (*status, "application/json", "", body, length)
             }
+            #[cfg(unix)]
             Self::Raced(bytes, _) | Self::Stalled(bytes) => (
+                200,
+                "application/x-ndjson",
+                "x-gobby-transcript-source: archive\r\n",
+                bytes.clone(),
+                bytes.len(),
+            ),
+            #[cfg(not(unix))]
+            Self::Raced(bytes, _) => (
                 200,
                 "application/x-ndjson",
                 "x-gobby-transcript-source: archive\r\n",
@@ -145,6 +155,7 @@ impl RawDaemon {
                     std::fs::write(path, "theirs\n").expect("racing writer");
                 }
                 let wire = reply.wire();
+                #[cfg(unix)]
                 if let Reply::Stalled(bytes) = &reply {
                     let sent = wire.len() - bytes.len() / 2;
                     let _ = stream.write_all(&wire[..sent]).await;
@@ -412,13 +423,14 @@ async fn restore_path_refuses_an_existing_file_before_any_download() {
     let out = tempfile::tempdir().expect("out root");
     let existing = out.path().join("existing.jsonl");
     std::fs::write(&existing, "keep\n").expect("existing file");
-    let mut targets = vec![existing.clone()];
     #[cfg(unix)]
-    {
+    let targets = {
         let linked = out.path().join("linked.jsonl");
         std::os::unix::fs::symlink(&existing, &linked).expect("symlink to a file");
-        targets.push(linked);
-    }
+        [existing.clone(), linked]
+    };
+    #[cfg(windows)]
+    let targets = [existing.clone()];
     for target in targets {
         let daemon = RawDaemon::start(vec![row(Value::Null), archived(b"new\n")]).await;
         let cwd = project_dir();

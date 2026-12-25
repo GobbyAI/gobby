@@ -219,6 +219,16 @@ impl DreamStore {
 
     /// The startup owner calls this before serving requests or admitting new runs.
     pub async fn reconcile_interrupted_runs(&self) -> Result<Vec<Uuid>, DreamStoreError> {
+        self.interrupt_active_runs(false).await
+    }
+
+    /// [`Self::reconcile_interrupted_runs`] for daemon recovery: each change also needs a pool
+    /// armed with the current write fence, so a daemon that lost its lease changes no run.
+    pub(crate) async fn reconcile_orphaned_runs(&self) -> Result<Vec<Uuid>, DreamStoreError> {
+        self.interrupt_active_runs(true).await
+    }
+
+    async fn interrupt_active_runs(&self, fenced: bool) -> Result<Vec<Uuid>, DreamStoreError> {
         let rows = self
             .pool
             .get()
@@ -232,30 +242,15 @@ impl DreamStore {
         let mut reconciled = Vec::with_capacity(rows.len());
         for row in rows {
             let id: Uuid = row.try_get(0)?;
-            let changed = self
-                .pool
-                .transaction(None, async |tx| {
-                    let Some(run) = lock_run(tx, id).await? else {
-                        return Ok::<_, DreamStoreError>(false);
-                    };
-                    if !matches!(run.status.as_str(), "running" | "started") {
-                        return Ok(false);
-                    }
-                    let restart_pending =
-                        run.status == "running" && run.options["aggregate"] == true && !run.dry_run;
-                    finish_run_row(
-                        tx,
-                        run,
-                        RunEnding::Interrupted,
-                        (None, None),
-                        Some(INTERRUPTED_RESTART_ERROR),
-                        completed_at,
-                        restart_pending,
-                    )
-                    .await?;
-                    Ok(true)
-                })
-                .await?;
+            let changed = if fenced {
+                self.pool
+                    .fenced_transaction(None, async |tx| interrupt_run(tx, id, completed_at).await)
+                    .await?
+            } else {
+                self.pool
+                    .transaction(None, async |tx| interrupt_run(tx, id, completed_at).await)
+                    .await?
+            };
             if changed {
                 reconciled.push(id);
             }
@@ -304,23 +299,44 @@ impl DreamStore {
 
     /// Remove aged terminal rows and their dependent evidence by cascade.
     pub async fn prune_runs(&self, older_than_days: i32) -> Result<u64, DreamStoreError> {
+        self.prune_run_history(older_than_days, None).await
+    }
+
+    /// Prune terminal history using the admitted native attempt's clock and write fence.
+    pub async fn prune_runs_at(
+        &self,
+        older_than_days: i32,
+        anchor: SystemTime,
+    ) -> Result<u64, DreamStoreError> {
+        self.prune_run_history(older_than_days, Some(anchor)).await
+    }
+
+    async fn prune_run_history(
+        &self,
+        older_than_days: i32,
+        anchor: Option<SystemTime>,
+    ) -> Result<u64, DreamStoreError> {
         if older_than_days <= 0 {
             return Err(DreamStoreError::InvalidRetention);
         }
         let days = f64::from(older_than_days);
-        self.pool
-            .transaction(None, async |tx| {
-                Ok(tx
-                    .execute(
-                        "DELETE FROM memory_dream_runs WHERE status IN (
-                             'completed', 'failed', 'interrupted', 'partial',
-                             'reverted', 'revert_failed', 'revert_forfeited'
-                         ) AND created_at < now() - ($1::double precision * interval '1 day')",
-                        &[&days],
-                    )
-                    .await?)
-            })
-            .await
+        let prune = async |tx: &Transaction<'_>| {
+            Ok(tx
+                .execute(
+                    "DELETE FROM memory_dream_runs WHERE status IN (
+                         'completed', 'failed', 'interrupted', 'partial',
+                         'reverted', 'revert_failed', 'revert_forfeited'
+                     ) AND created_at < COALESCE($2::timestamptz, now())
+                         - ($1::double precision * interval '1 day')",
+                    &[&days, &anchor],
+                )
+                .await?)
+        };
+        if anchor.is_some() {
+            self.pool.fenced_transaction(None, prune).await
+        } else {
+            self.pool.transaction(None, prune).await
+        }
     }
 
     async fn active_run(&self) -> Result<Option<DreamRun>, DreamStoreError> {
@@ -387,6 +403,33 @@ impl DreamStore {
 
 fn truth_scope(project_id: Option<Uuid>) -> String {
     project_id.map_or_else(|| PLATFORM_TRUTH_SCOPE.to_owned(), |id| id.to_string())
+}
+
+/// Interrupt one run if it is still active, and answer whether it was.
+async fn interrupt_run(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    completed_at: SystemTime,
+) -> Result<bool, DreamStoreError> {
+    let Some(run) = lock_run(tx, id).await? else {
+        return Ok(false);
+    };
+    if !matches!(run.status.as_str(), "running" | "started") {
+        return Ok(false);
+    }
+    let restart_pending =
+        run.status == "running" && run.options["aggregate"] == true && !run.dry_run;
+    finish_run_row(
+        tx,
+        run,
+        RunEnding::Interrupted,
+        (None, None),
+        Some(INTERRUPTED_RESTART_ERROR),
+        completed_at,
+        restart_pending,
+    )
+    .await?;
+    Ok(true)
 }
 
 async fn lock_run(tx: &Transaction<'_>, id: Uuid) -> Result<Option<DreamRun>, DreamStoreError> {

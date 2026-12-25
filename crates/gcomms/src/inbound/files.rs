@@ -37,8 +37,9 @@ pub struct AttachmentRecord {
 pub enum AttachmentError {
     #[error("attachment refused")]
     Refused,
+    /// The OS errno when an I/O error carried one.
     #[error("attachment unavailable")]
-    Failed,
+    Failed(Option<i32>),
 }
 
 #[cfg(unix)]
@@ -127,7 +128,7 @@ mod tests {
         assert!(
             matches!(
                 verify_snapshot_locator(&root, staging_name, &staging, file_name, &snapshot),
-                Err(AttachmentError::Failed)
+                Err(AttachmentError::Failed(_))
             ),
             "a staging link must refuse before inspecting the leaf even when it leads to the original file"
         );

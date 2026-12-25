@@ -30,6 +30,15 @@ const BATCH_ID: &str = "imap_batch_id";
 const UID_VALIDITY: &str = "imap_uidvalidity";
 const UID: &str = "imap_uid";
 
+/// Takes the poll receipt off a message's metadata. It names one poll of one mailbox, so it
+/// is never stored.
+pub(crate) fn take_receipt(metadata: &mut Map<String, Value>) -> Map<String, Value> {
+    [BATCH_ID, UID_VALIDITY, UID]
+        .into_iter()
+        .filter_map(|key| metadata.remove_entry(key))
+        .collect()
+}
+
 #[derive(Default)]
 pub(super) struct PollState {
     uidvalidity: Option<u32>,

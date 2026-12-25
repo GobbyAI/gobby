@@ -21,16 +21,12 @@ use std::sync::Arc;
 
 use gobby_core::admission::InternalCall;
 use gobby_core::family::FamilyContext;
-#[cfg(unix)]
 use gobby_core::postgres_pool::Pool;
-#[cfg(unix)]
 use gobby_core::route_family::BoxFut;
-#[cfg(unix)]
 use gobby_core::session_variables::append_unlocked_tool;
 use gobby_core::tailscale;
 use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
-#[cfg(unix)]
 use uuid::Uuid;
 
 use crate::startup::diagnostics::StartupDiagnostics;
@@ -38,7 +34,6 @@ use crate::startup::diagnostics::StartupDiagnostics;
 use super::cancel::Registry;
 use super::guards::{Exposure, ExposureMode, HostPolicy, listener_hosts};
 use super::intercept::NativeTools;
-#[cfg(unix)]
 use super::leases::{LeaseError, LeaseStore, Leases};
 use super::session::{EffectBarrier, SessionTable};
 use super::surface::GatewayMount;
@@ -54,15 +49,12 @@ pub fn tailscale_node_name() -> NodeNameRead {
 }
 
 /// The listener uses the process's serve pool for lease writes.
-#[cfg(unix)]
 pub(crate) fn shared_hub_leases(pool: Arc<Pool>) -> Arc<Leases> {
     Arc::new(Leases::new(Arc::new(SharedHubLeases(pool))))
 }
 
-#[cfg(unix)]
 struct SharedHubLeases(Arc<Pool>);
 
-#[cfg(unix)]
 impl LeaseStore for SharedHubLeases {
     fn append<'a>(
         &'a self,

@@ -377,6 +377,7 @@ fn update_task_lists_declared_targets_missing_from_the_checkout() -> Result<()> 
         root.file("present/file.md")?;
         root.file("present/dir/inner.txt")?;
         // Python's `Path.exists` follows the link, so a dangling one is missing.
+        #[cfg(unix)]
         std::os::unix::fs::symlink(root.0.join("nowhere.md"), root.0.join("dangling.md"))?;
         root.register_root(&client).await?;
         let registry = targets_registry(&url)?;

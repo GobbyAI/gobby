@@ -3,9 +3,12 @@
 
 use crate::mock_daemon;
 
+#[cfg(unix)]
 use crate as client;
+#[cfg(unix)]
 #[path = "../../../tests/mock_daemon/draw.rs"]
 mod draw;
+#[cfg(unix)]
 #[path = "../../../tests/mock_daemon/host.rs"]
 mod host;
 
@@ -178,10 +181,12 @@ async fn key(
         .expect("key");
 }
 
+#[cfg(unix)]
 async fn observation_window() {
     sleep(Duration::from_millis(800)).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_held_terminal_create_keeps_direct_loop_frames_input_and_ticks_live_then_places() {
     let mock = MockDaemon::start("local-token").await;

@@ -1,5 +1,4 @@
-// Publication and runtime preparation are supported on Unix only until S16 proves native
-// Windows path handling, so off Unix only the refusal test runs and the fixtures go unused.
+// Unix publication and runtime fixtures. Native Windows cache coverage lives in materialize_windows.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use std::fs;
@@ -1044,7 +1043,7 @@ async fn runtime_failure_warnings_redact_secrets_and_mark_a_blank_cut() -> Resul
 }
 
 /// Off Unix both publication entry points are refused before any effect, until S16.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[test]
 fn publication_is_refused_without_effects_off_unix() -> Result<()> {
     let fixture = Fixture::new()?;

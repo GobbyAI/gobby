@@ -13,6 +13,7 @@ use super::{
     escape_terminal_multiline, escape_terminal_text, get_task, OperatorClient, OperatorOutput,
     TaskLookup,
 };
+use crate::command::option_suggestion::no_such_option;
 use crate::command::CommandError;
 
 const READY_TOOL: &[&str] = &["api", "mcp", "gobby-tasks", "tools", "list_ready_tasks"];
@@ -76,7 +77,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             only_positionals = true;
             continue;
         }
-        let (flag, attached) = split_option(argument, &["-t"]);
+        let (flag, attached) = split_option(argument);
         match flag {
             "--type" | "-t" => {
                 options.task_type =
@@ -92,7 +93,10 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
             "--no-prefer-subtasks" => options.prefer_subtasks = false,
             "--json" => options.json = true,
             "--help" => return Err(help()),
-            _ => return Err(usage(&format!("No such option '{flag}'."))),
+            _ => {
+                let long_options = &["--help", "--json", "--no-prefer-subtasks", "--type"];
+                return Err(usage(&no_such_option(flag, long_options)));
+            }
         }
     }
     if let Some(extra) = extra {

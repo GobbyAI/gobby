@@ -3,7 +3,6 @@
 use std::fmt;
 use std::marker::PhantomData;
 use std::net::IpAddr;
-use std::path::Path;
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
@@ -75,18 +74,13 @@ pub(super) async fn send(
     upload_origin: &UploadOrigin,
     message: &OutboundMessage,
     attachment: &OutboundAttachment,
-    file: &Path,
+    bytes: &[u8],
 ) -> Result<Option<String>, AdapterError> {
     let destination = destination(message)?;
     let content_type = HeaderValue::from_str(&attachment.content_type)
         .map_err(|_| AdapterError::Config("Slack attachment content type is invalid".into()))?;
-    // The caller supplies an admitted file path. The activation gate binds that path to the
-    // admitted file identity before enabling this dormant adapter.
-    let bytes = Chunk::from(
-        tokio::fs::read(file)
-            .await
-            .map_err(|_| AdapterError::Platform("could not read Slack attachment".into()))?,
-    );
+    // The allocation's length and the upload body both come from the admitted bytes.
+    let bytes = Chunk::from(bytes.to_vec());
     let length = bytes.len().to_string();
     let allocation = post_form(
         api,

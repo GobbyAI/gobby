@@ -23,6 +23,7 @@
 //!   config fetch nor a child grant.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -33,6 +34,12 @@ pub use gobby_code::node::hub::job_trigger::TriggerError;
 use gobby_code::node::hub::job_trigger::{batch_path, log_line, log_root, overlay_project_id};
 
 use super::child::redact;
+
+#[cfg(windows)]
+#[path = "trigger/windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::{FileVersion, file_version, same_file_version};
 
 /// First retry delay after a failed or busy batch (Python's `retry_base_seconds`).
 pub const RETRY_BASE: Duration = Duration::from_secs(1);
@@ -55,8 +62,10 @@ pub type RunResult = Result<Vec<PathBuf>, TriggerError>;
 
 /// Python's `_file_version`: the device, inode, size, and modification and change times in
 /// nanoseconds. `None` for a file that cannot be read.
+#[cfg(unix)]
 type FileVersion = Option<(u64, u64, u64, i128, i128)>;
 
+#[cfg(unix)]
 fn file_version(root: &Path, file: &Path) -> FileVersion {
     let stat = std::fs::metadata(root.join(file)).ok()?;
     let nanos = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
@@ -67,6 +76,11 @@ fn file_version(root: &Path, file: &Path) -> FileVersion {
         nanos(stat.mtime(), stat.mtime_nsec()),
         nanos(stat.ctime(), stat.ctime_nsec()),
     ))
+}
+
+#[cfg(unix)]
+fn same_file_version(before: &FileVersion, after: &FileVersion) -> bool {
+    before == after
 }
 
 /// What a refused root looked like. The root stays suspended while it still looks so.
@@ -92,8 +106,15 @@ impl Suspension {
     /// Whether a notice for `file` changes nothing the refusal rested on.
     fn holds(&self, root: &Path, file: &Path) -> bool {
         self.overlay_id == overlay_project_id(root)
-            && self.markers == marker_versions(root)
-            && self.files.get(file) == Some(&file_version(root, file))
+            && self
+                .markers
+                .iter()
+                .zip(marker_versions(root))
+                .all(|(before, after)| same_file_version(before, &after))
+            && self
+                .files
+                .get(file)
+                .is_some_and(|before| same_file_version(before, &file_version(root, file)))
     }
 }
 

@@ -1,8 +1,9 @@
 //! Dormant worktree status tools: abandon, reactivate, mark merged and set note.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::checkout_gate::{Gate, Principal, Refusal, admit, failure, resolve};
+use crate::checkout_git::merge_proof;
 use crate::checkout_queries::qualified;
 use crate::deletion::Kind;
 use chrono::{DateTime, SubsecRound, Utc};
@@ -10,7 +11,6 @@ use gobby_core::{
     capabilities::holds_capability,
     domain_error::DomainError,
     family::FamilyContext,
-    git_checkout::Checkout,
     postgres_pool::{Pool, Transaction, TransactionError},
 };
 use gobby_templates::{DefinitionUnread, enabled_definition};
@@ -275,22 +275,13 @@ async fn update(
 /// Whether Git shows the branch merged into its base, or `None` with no project checkout on
 /// this machine, where Python has no Git manager.
 async fn git_merged(merge: &Merge) -> Option<bool> {
-    let repo = merge.repo.as_ref()?;
-    let path = merge.path.as_ref().map(PathBuf::from);
-    let cwd = match &path {
-        Some(path) if tokio::fs::try_exists(path).await.unwrap_or(false) => path,
-        _ => repo,
-    };
-    Some(match Checkout::open(cwd).await {
-        Ok(checkout) => checkout
-            .is_ancestor(
-                &qualified(&merge.branch),
-                &qualified(merge.base.as_deref().unwrap_or_default()),
-            )
-            .await
-            .unwrap_or(false),
-        Err(_) => false,
-    })
+    merge_proof(
+        merge.repo.as_deref()?,
+        merge.path.as_deref().map(Path::new),
+        &qualified(&merge.branch),
+        &qualified(merge.base.as_deref().unwrap_or_default()),
+    )
+    .await
 }
 
 /// Python's `_caller_may_write_notes`: a session on this machine whose enabled definition

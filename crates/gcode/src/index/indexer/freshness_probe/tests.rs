@@ -316,6 +316,7 @@ fn newer_ctime_routes_indexed_file_through_full_classification() {
 
 /// The relative paths the indexer records for `root`: its own discovery,
 /// keyed exactly as the probe keys them.
+#[cfg(unix)]
 fn indexer_paths(root: &Path, extra_excludes: &[String]) -> Vec<String> {
     let excludes = effective_excludes(extra_excludes);
     let (candidates, content_only) =
@@ -331,6 +332,7 @@ fn indexer_paths(root: &Path, extra_excludes: &[String]) -> Vec<String> {
 
 /// The indexer's verdict: its discovery no longer matches what was recorded,
 /// or a file it would read was modified after the threshold.
+#[cfg(unix)]
 fn indexer_sees_change(
     root: &Path,
     last: SystemTime,
@@ -350,6 +352,7 @@ fn indexer_sees_change(
     modified || discovered != recorded
 }
 
+#[cfg(unix)]
 struct AgreementCase {
     name: &'static str,
     /// Extra excludes in force when the index was recorded.
@@ -360,6 +363,7 @@ struct AgreementCase {
     expected: bool,
 }
 
+#[cfg(unix)]
 fn owned(excludes: &[&str]) -> Vec<String> {
     excludes
         .iter()

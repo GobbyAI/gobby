@@ -13,7 +13,10 @@ use gobby_core::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::store::{MemoryStore, Result, StoreError};
+use crate::{
+    dream::DreamStoredVectors,
+    store::{MemoryStore, Result, StoreError},
+};
 
 const COLLECTION: &str = "memories";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,6 +52,11 @@ impl Vectors {
             generation,
             collection,
         }))
+    }
+
+    /// Search the captured collection for dream evidence.
+    pub(super) fn into_dream(self, timeout: Duration) -> DreamStoredVectors {
+        DreamStoredVectors::new(self.config, self.collection, timeout)
     }
 
     pub(super) fn profile(&self) -> (&str, &str, u32, i64) {

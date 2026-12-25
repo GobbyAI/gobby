@@ -3,16 +3,19 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write as _};
 use std::os::windows::io::OwnedHandle;
 use std::path::{Component, Path};
 
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
 };
-use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ADD_FILE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+};
 
 use super::super::FilesHomeError;
+use super::super::held_folder::admit_replace_target;
 use super::super::windows_grammar::split_root;
 use super::nt::{self, DIRECTORY_ACCESS, SHARE_ALL};
 use super::refuse_leaf;
@@ -131,6 +134,73 @@ impl Folder {
 
     pub(in crate::files_home) fn remove(&self, name: &OsStr) -> Result<(), FilesHomeError> {
         Ok(nt::delete(&self.deletable(&entry_name(name)?)?)?)
+    }
+
+    pub(in crate::files_home) fn rename_folder_new_into(
+        &self,
+        from: &OsStr,
+        folder: &Self,
+        to: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        let (from, to) = (entry_name(from)?, entry_name(to)?);
+        let source = nt::open_at(
+            &self.0,
+            &from,
+            DIRECTORY_ACCESS | DELETE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )?;
+        let source = Self::admit(source)?;
+        Ok(nt::rename(&source.0, Some(&folder.0), &to, false)?)
+    }
+
+    pub(in crate::files_home) fn replace_file(
+        &self,
+        name: &OsStr,
+        content: &[u8],
+    ) -> Result<(), FilesHomeError> {
+        let target = entry_name(name)?;
+        admit_replace_target(self.open(name))?;
+        let stage = format!(".workspace-{}.tmp", uuid::Uuid::new_v4().simple());
+        let file = nt::open_at(
+            &self.0,
+            &entry_name(OsStr::new(&stage))?,
+            FILE_GENERIC_WRITE | DELETE,
+            0,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+        )?;
+        let mut file = File::from(file);
+        let published = (|| {
+            file.write_all(content)?;
+            file.sync_all()?;
+            admit_replace_target(self.open(name))?;
+            nt::rename(&file, Some(&self.0), &target, true)?;
+            Ok::<(), FilesHomeError>(())
+        })();
+        if let Err(cause) = published {
+            return match nt::delete(&file) {
+                Ok(()) => Err(cause),
+                Err(cleanup) => Err(FilesHomeError::StageCleanup {
+                    cause: Box::new(cause),
+                    cleanup: Box::new(cleanup.into()),
+                }),
+            };
+        }
+        self.sync()
+    }
+
+    pub(in crate::files_home) fn sync(&self) -> Result<(), FilesHomeError> {
+        let directory = nt::open_at(
+            &self.0,
+            &[],
+            FILE_ADD_FILE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )?;
+        Ok(nt::flush(&directory)?)
     }
 
     /// Deletes `folder` through its own handle, never by name, so a swap can't redirect it. The

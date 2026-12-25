@@ -12,6 +12,7 @@ use std::time::SystemTime;
 
 use uuid::Uuid;
 
+use super::bootstrap::require_private_files;
 use super::credential::{
     Failure, ManagedCredential, ManagedCredentials, auth_schema, validate_expiry,
 };
@@ -50,6 +51,7 @@ pub async fn renew_maintenance(
     expires_at: SystemTime,
     signing: OwnedGrantSigning,
 ) -> Result<(ManagedCredential, Option<Uuid>), RotationError> {
+    require_private_files()?;
     detached(async move {
         let context = RotationContext {
             signing: Some(signing.borrowed()),

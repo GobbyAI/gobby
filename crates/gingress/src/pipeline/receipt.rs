@@ -1,7 +1,9 @@
 //! Admitted delivery receipt preparation; storage and adapter filtering are owner ports.
 
 use gobby_core::{hook_ledger::EpochScope, route_family::BoxFut};
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
+use uuid::Uuid;
 
 use super::DispatchError;
 
@@ -34,6 +36,26 @@ pub trait ReceiptPreparation: Send + Sync {
         &'a self,
         request: ReceiptRequest<'a>,
     ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>>;
+
+    /// Prepare a detached receipt while the admitted session still owns its original scope.
+    fn prepare_replay<'a>(
+        &'a self,
+        _request: ReceiptRequest<'a>,
+        _binding: (Uuid, HookMutationScope),
+    ) -> BoxFut<'a, Result<Option<PreparedReceipt>, DispatchError>> {
+        Box::pin(async { Err(DispatchError::SeamUnavailable) })
+    }
+
+    /// Stage mailbox effects under live, checked session ownership. The flag says
+    /// whether the response can expose the candidate mailbox context.
+    fn prepare_mailbox<'a>(
+        &'a self,
+        _request: ReceiptRequest<'a>,
+        _binding: (Uuid, HookMutationScope),
+        _open: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> BoxFut<'a, Result<(Option<PreparedReceipt>, bool), DispatchError>> {
+        Box::pin(async { Ok((None, false)) })
+    }
 }
 
 /// Dormant binding. The delivery remains usable without a durable receipt.

@@ -4,6 +4,8 @@
 
 #[path = "hooks_policy/allow_audit.rs"]
 mod allow_audit;
+#[path = "hooks_policy/direct_completion.rs"]
+mod direct_completion;
 #[path = "hooks_policy/flip_lifecycle.rs"]
 mod flip_lifecycle;
 #[path = "hooks_policy/gateway_activation.rs"]
@@ -28,6 +30,8 @@ mod observer_host;
 mod proxy_block_audit;
 #[path = "hooks_policy/queued_calls.rs"]
 mod queued_calls;
+#[path = "hooks_policy/run_successor.rs"]
+mod run_successor;
 #[path = "hooks_policy/runtime_state.rs"]
 mod runtime_state;
 #[path = "hooks_policy/step_helper_reads.rs"]
@@ -37,9 +41,14 @@ mod terminal_denial_recheck;
 #[path = "hooks_policy/tool_classes.rs"]
 pub(crate) mod tool_classes;
 
-use std::collections::{BTreeSet, HashMap};
+#[cfg(unix)]
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -57,13 +66,15 @@ use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, Too
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+#[cfg(unix)]
+use gobby_daemon::front_door::hook_execution::UnboundCheckoutBackend;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, Lanes};
 use gobby_daemon::front_door::hook_execution::{
-    CwdMarkerCheckouts, ReceiptStore, RulePass, UnboundCheckoutBackend, receipt_store,
-    session_codex_observations,
+    CwdMarkerCheckouts, ReceiptStore, RulePass, receipt_store, session_codex_observations,
 };
 use gobby_daemon::front_door::hook_runtime::helper_queries::HookRuleHelperQueries;
 use gobby_daemon::front_door::hook_runtime::observer_host::ObserverHost;
+#[cfg(unix)]
 use gobby_daemon::front_door::hook_runtime::path_host::{HubPathFacts, path_host};
 use gobby_daemon::front_door::hook_runtime::policy::{
     PendingToolContexts, PolicySeams, RegisteredTools, UnboundActivation, adapter_execution,
@@ -84,11 +95,14 @@ use gobby_sessions::StatusWorker;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
 use gobby_sessions::ports::ProjectScope;
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
+#[cfg(unix)]
 use gobby_workflows::condition::helpers::{self, read_path_patterns::HostEnvironment};
+#[cfg(unix)]
 use gobby_workflows::condition::regex_specs::NativeCompiler;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, DefinitionRecord, InvalidDefinition, QueryFuture, SessionQueries, SessionRole,
 };
+#[cfg(unix)]
 use gobby_workflows::condition::value::Value as Native;
 use gobby_workflows::condition::{Args, HelperError, HelperFuture};
 use gobby_workflows::engine::driver::DriverError;
@@ -97,7 +111,9 @@ use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
 use gobby_workflows::engine::pass::{DeferredProxyHook, HelperContext, HelperHost};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::SessionSource;
+#[cfg(unix)]
 use gobby_workflows::normalize::PROVIDER_USER_DIRECTORIES;
+#[cfg(unix)]
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
@@ -1037,6 +1053,7 @@ fn rule_pass_reads_session_helpers_from_the_hub() -> Result<()> {
 }
 
 /// A fixture RTK: version 0.45.0 with the rewrite contract, and scripted rewrites.
+#[cfg(unix)]
 const FIXTURE_RTK: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo "rtk 0.45.0"; exit 0; fi
 if [ "$1" = rewrite ] && [ "$2" = --help ]; then echo "Raw command to rewrite"; exit 0; fi
@@ -1054,6 +1071,7 @@ esac
 "#;
 
 #[test]
+#[cfg(unix)]
 fn native_proxy_hooks_rewrite_through_rtk() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;

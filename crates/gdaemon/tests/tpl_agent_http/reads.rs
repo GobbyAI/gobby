@@ -16,6 +16,8 @@
 //! the agent model pins against Python's oracle; the recorded catalog cases replay the
 //! complete documents against Python.
 
+#![cfg(unix)]
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;

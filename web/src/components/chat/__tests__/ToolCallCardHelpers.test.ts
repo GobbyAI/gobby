@@ -382,7 +382,7 @@ describe("extractResultContent", () => {
           success: false,
           result: {
             success: false,
-            error: "Rule enforced by Gobby: [consecutive-tool-block]",
+            error: "Rule enforced by Gobby: [sample-retry-rule]",
             error_code: "TOOL_BLOCKED",
           },
         },
@@ -393,7 +393,7 @@ describe("extractResultContent", () => {
 
     expect(extractResultContent(result)).toEqual({
       success: false,
-      error: "Rule enforced by Gobby: [consecutive-tool-block]",
+      error: "Rule enforced by Gobby: [sample-retry-rule]",
       error_code: "TOOL_BLOCKED",
     });
   });

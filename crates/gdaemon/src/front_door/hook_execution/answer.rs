@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::route_family::BoxFut;
-use gobby_ingress::adapter_execution::{AdapterExecutionError, AnswerHold};
-use gobby_ingress::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
+use gobby_ingress::adapter_execution::{AdapterExecutionError, AnswerHold, InteractionAuthority};
+use gobby_ingress::sessions::lookup::{BindingOrigin, BindingRow, BoundSession, bind_lookup_row};
 use gobby_sessions::model::SessionRow;
 use gobby_workflows::event::{HookEvent, HookResponse};
 use serde_json::{Map, Value, json};
@@ -22,6 +22,8 @@ pub(super) struct LaneHold {
     pub scope: EpochScope,
     pub row: SessionRow,
     pub translator: Arc<Translator>,
+    pub authority: Option<InteractionAuthority>,
+    pub write_timeout: std::time::Duration,
 }
 
 impl AnswerHold for LaneHold {
@@ -44,6 +46,8 @@ impl AnswerHold for LaneHold {
                     source: &envelope.source,
                     payload: &payload,
                     result: response,
+                    authority: self.authority.as_ref(),
+                    write_timeout: self.write_timeout,
                     translate: &|answer| {
                         self.translator
                             .render_answer(answer)
@@ -67,15 +71,14 @@ impl AnswerHold for LaneHold {
     }
 }
 
-/// Sends a hook that ran to its end to the feed, within its session's admission.
-pub(super) async fn broadcast(
-    lanes: &Lanes,
+/// `row` as the session admitted for this delivery, or `None` when another machine owns it.
+/// The event keeps the metadata the dispatcher gave it.
+pub(super) fn bound_session(
     scope: EpochScope,
     hub: Uuid,
     row: Option<&SessionRow>,
     event: &HookEvent,
-    exported: &HookResponse,
-) {
+) -> Option<BoundSession> {
     let binding = row.map(|row| BindingRow {
         id: row.id.to_string(),
         machine_id: Some(row.machine_id.to_string()),
@@ -85,13 +88,25 @@ pub(super) async fn broadcast(
         session_type: row.session_type.clone(),
         terminal_context: row.terminal_context.clone(),
     });
-    let bound = bind_lookup_row(
+    bind_lookup_row(
         &mut event.clone(),
         scope,
         &hub.to_string(),
         binding,
         BindingOrigin::Ordinary,
-    );
+    )
+}
+
+/// Sends a hook that ran to its end to the feed, within its session's admission.
+pub(super) async fn broadcast(
+    lanes: &Lanes,
+    scope: EpochScope,
+    hub: Uuid,
+    row: Option<&SessionRow>,
+    event: &HookEvent,
+    exported: &HookResponse,
+) {
+    let bound = bound_session(scope, hub, row, event);
     lanes
         .broadcast()
         .broadcast(&scope, bound.as_ref().zip(row), event, exported)

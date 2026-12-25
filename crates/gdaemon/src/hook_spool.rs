@@ -3,21 +3,31 @@
 //!
 //! `boundary` callbacks mark the I/O points where a test may race a producer
 //! replacement; production passes a no-op.
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
+#[cfg(unix)]
+use anyhow::{Context, bail};
 use gobby_core::durable_file::FileLock;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::json;
+#[cfg(unix)]
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    fs::OpenOptions,
+    io::{Read, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
-    sync::Arc,
     time::SystemTime,
 };
+use std::{
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
+#[cfg(unix)]
 pub(crate) const MAX_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn directory(path: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
@@ -28,6 +38,7 @@ pub(crate) fn directory(path: &Path) -> io::Result<impl Iterator<Item = io::Resu
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn hook_paths(inbox: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in directory(inbox)? {
@@ -41,15 +52,22 @@ pub(crate) fn hook_paths(inbox: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths.into_iter().map(|(_, path)| path).collect())
 }
 
+#[cfg(windows)]
+pub(crate) fn hook_paths(_inbox: &Path) -> io::Result<Vec<PathBuf>> {
+    Err(unsupported_spool())
+}
+
 #[derive(Clone)]
 pub(crate) struct SpoolIdentity {
     // Keep the inode alive so an atomic replacement cannot reuse its identity.
+    #[cfg(unix)]
     file: Arc<File>,
     // A cancelled async pass must not let recovery steal a blocking worker's claim.
     pub(crate) _drain_lock: Option<Arc<FileLock>>,
 }
 
 impl SpoolIdentity {
+    #[cfg(unix)]
     pub(crate) fn matches(&self, path: &Path) -> io::Result<bool> {
         let original = self.file.metadata()?;
         match fs::symlink_metadata(path) {
@@ -59,6 +77,11 @@ impl SpoolIdentity {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn matches(&self, _path: &Path) -> io::Result<bool> {
+        Err(unsupported_spool())
     }
 
     pub(crate) async fn is_current(&self, path: &Path) -> Result<bool> {
@@ -75,6 +98,7 @@ pub(crate) fn read_envelope(path: &Path) -> Result<(Value, f64, SpoolIdentity)> 
 
 /// The file's bytes, age and identity, before any parse, so a caller can quarantine
 /// exactly the file it could not parse.
+#[cfg(unix)]
 pub(crate) fn read_bytes(path: &Path) -> Result<(Vec<u8>, f64, SpoolIdentity)> {
     let file = OpenOptions::new()
         .read(true)
@@ -103,6 +127,11 @@ pub(crate) fn read_bytes(path: &Path) -> Result<(Vec<u8>, f64, SpoolIdentity)> {
             _drain_lock: None,
         },
     ))
+}
+
+#[cfg(windows)]
+pub(crate) fn read_bytes(_path: &Path) -> Result<(Vec<u8>, f64, SpoolIdentity)> {
+    Err(unsupported_spool().into())
 }
 
 pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -138,6 +167,7 @@ pub(crate) async fn unlink(
     .await??)
 }
 
+#[cfg(unix)]
 pub(crate) async fn quarantine(
     path: &Path,
     reason: &'static str,
@@ -177,15 +207,28 @@ pub(crate) async fn quarantine(
     .await?
 }
 
+#[cfg(windows)]
+pub(crate) async fn quarantine(
+    _path: &Path,
+    _reason: &'static str,
+    _identity: &SpoolIdentity,
+    _boundary: fn(&Path, &'static str),
+) -> Result<bool> {
+    Err(unsupported_spool().into())
+}
+
+#[cfg(unix)]
 const DRAIN_CLAIMS: &str = ".drain-claims";
 
 /// A private pathname that producers never replace. Drop retains unsent data.
 pub(crate) struct DrainClaim {
+    #[cfg(unix)]
     original: PathBuf,
     pub(crate) path: PathBuf,
 }
 
 impl DrainClaim {
+    #[cfg(unix)]
     pub(crate) fn take(original: &Path, identity: &SpoolIdentity) -> io::Result<Option<Self>> {
         let directory = original
             .parent()
@@ -235,6 +278,12 @@ impl DrainClaim {
         Ok(Some(claim))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn take(_original: &Path, _identity: &SpoolIdentity) -> io::Result<Option<Self>> {
+        Err(unsupported_spool())
+    }
+
+    #[cfg(unix)]
     fn restore(&self) -> io::Result<()> {
         // link is an atomic no-replace publication. A newer producer wins.
         match fs::hard_link(&self.path, &self.original) {
@@ -267,6 +316,7 @@ impl DrainClaim {
     }
 }
 
+#[cfg(unix)]
 impl Drop for DrainClaim {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
@@ -280,6 +330,7 @@ impl Drop for DrainClaim {
 }
 
 /// Takes the pass lock without blocking, then restores claims a crashed pass left.
+#[cfg(unix)]
 pub(crate) fn prepare_drain(inbox: &Path) -> io::Result<Option<FileLock>> {
     fs::create_dir_all(inbox)?;
     let lock = OpenOptions::new()
@@ -318,4 +369,23 @@ pub(crate) fn prepare_drain(inbox: &Path) -> io::Result<Option<FileLock>> {
         claim.restore()?;
     }
     Ok(Some(lock))
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare_drain(_inbox: &Path) -> io::Result<Option<FileLock>> {
+    Err(unsupported_spool())
+}
+
+pub(crate) fn require_drain_provider() -> io::Result<()> {
+    if cfg!(windows) {
+        return Err(unsupported_spool());
+    }
+    Ok(())
+}
+
+fn unsupported_spool() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "hook spool drain requires POSIX file ownership and locking",
+    )
 }

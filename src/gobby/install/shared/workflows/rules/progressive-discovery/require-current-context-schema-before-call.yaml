@@ -1,4 +1,4 @@
-version: "1.1.0"
+version: "1.2.0"
 tags: [progressive-discovery, enforcement, mcp, gobby, default]
 
 rules:
@@ -7,7 +7,7 @@ rules:
     event: before_tool
     enabled: true
     priority: 22
-    when: "event.data.get('tool_name') in ('call_tool', 'mcp__gobby__call_tool') and variables.get('enforce_tool_schema_check') and not is_discovery_tool(tool_input.get('tool_name')) and not is_operator_tool(tool_input.get('tool_name')) and not is_argumentless_proxy_tool(tool_input) and not is_tool_unlocked(tool_input) and source != 'pipeline'"
+    when: "event.metadata.get('_cli_internal_request') is not True and event.data.get('tool_name') in ('call_tool', 'mcp__gobby__call_tool') and variables.get('enforce_tool_schema_check') and not is_discovery_tool(tool_input.get('tool_name')) and not is_operator_tool(tool_input.get('tool_name')) and not is_argumentless_proxy_tool(tool_input) and not is_tool_unlocked(tool_input) and source != 'pipeline'"
     effects:
       - type: block
         # A proxied call's blocked-tool identity is its server:tool lease key. The

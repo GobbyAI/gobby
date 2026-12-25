@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use gobby_agents::attention::AttentionStore;
 use gobby_core::admission::{AgentClaims, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
@@ -34,6 +35,7 @@ use gobby_daemon::front_door::hook_execution::{
 };
 use gobby_daemon::front_door::hook_runtime::policy::{SessionActivation, UnboundActivation};
 use gobby_daemon::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -559,6 +561,10 @@ struct Parts<D = Recorder> {
     activation: bool,
     /// The workspace reader serve inserts, which pane label announcements publish through.
     workspaces: Option<WorkspaceRead>,
+    /// The stop control the lanes read; `None` keeps one with no stop reserved.
+    stop: Option<StopControl>,
+    /// The attention store the lanes write; `None` keeps one that publishes nowhere.
+    attention: Option<Arc<AttentionStore>>,
 }
 
 impl<D> Parts<D> {
@@ -582,6 +588,8 @@ impl<D> Parts<D> {
             status: None,
             activation: false,
             workspaces: None,
+            stop: None,
+            attention: None,
         }
     }
 }
@@ -653,8 +661,15 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     }
     if let Some(handles) = handles {
         let status = parts.status.unwrap_or_else(|| Arc::clone(&handles.status));
+        let stop = parts.stop.unwrap_or_else(|| handles.stop.clone());
+        let attention = parts
+            .attention
+            .unwrap_or_else(|| Arc::clone(&handles.attention));
         let handles = LaneHandles {
+            comms_mirror_read: None,
             status,
+            stop,
+            attention,
             config: config.clone(),
             publisher: Arc::new(BroadcastBrokerPublisher::new(parts.broker.clone())),
             broker: parts.broker,
@@ -808,6 +823,7 @@ impl Delivery {
             key_machine: self.key_machine.clone(),
             agent_run: self.agent_run,
             replayed: false,
+            interaction_authority: None,
             peer: self.peer.clone(),
             scope: self.scope,
             hub: self.hub,
@@ -964,9 +980,24 @@ fn a_saved_result_notice_is_not_read_back_from_disk() -> Result<()> {
     Ok(())
 }
 
+/// The claims of a session token minted on `machine`.
+fn claims(session: &str, machine: &str) -> AgentClaims {
+    AgentClaims {
+        kind: "session".to_owned(),
+        session_id: session.to_owned(),
+        project_id: PROJECT.to_owned(),
+        machine_id: machine.to_owned(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    }
+}
+
 /// Reading a saved result back. Claude's notice names a slash path, so these run on Unix.
 #[cfg(unix)]
 mod saved_results {
+    use anyhow::bail;
     use std::os::unix::fs::symlink;
 
     use gobby_daemon::front_door::hook_execution::claude_projects_root;
@@ -1011,20 +1042,6 @@ mod saved_results {
         let hub = Hub::new(Some(HUB))?;
         hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
         Ok(hub)
-    }
-
-    /// The claims of a session token minted on `machine`.
-    pub(super) fn claims(session: &str, machine: &str) -> AgentClaims {
-        AgentClaims {
-            kind: "session".to_owned(),
-            session_id: session.to_owned(),
-            project_id: PROJECT.to_owned(),
-            machine_id: machine.to_owned(),
-            agent_run_id: None,
-            managed_execution_id: None,
-            iat: 0,
-            exp: i64::MAX,
-        }
     }
 
     fn own_session() -> String {
@@ -1501,12 +1518,12 @@ mod saved_results {
 
 /// Grok cuts a large MCP result short in the hook and names the file that holds all of it
 /// (Python's `_spilled_mcp_output`, grok.py:44-60).
+#[cfg(unix)]
 mod grok_overflow {
     use std::os::unix::fs::symlink;
 
     use gobby_daemon::front_door::hook_execution::grok_sessions_root;
 
-    use super::saved_results::claims;
     use super::*;
 
     const SESSIONS: &str = ".grok/sessions";
@@ -2223,6 +2240,7 @@ fn an_unparseable_project_id_fails() -> Result<()> {
 enum Failing {
     Retries,
     Continues,
+    ContinuesWithStateLoadAudit,
     /// Blocks for this reason, with one audit row under this rule id and tool name.
     Blocks(&'static str, &'static str, &'static str),
 }
@@ -2242,10 +2260,8 @@ fn taken_audit_rows(hub: &Hub) -> Result<Vec<[Option<String>; 8]>> {
         .collect())
 }
 
-/// Python's answer to each rule pass failure (rule_evaluator.py:185-203, workflows/hooks.py:385-405):
-/// a timeout is retried except on Stop and StopFailure, any other failure blocks a tool
-/// decision, unread session variables block Stop, and every other hook continues. A block
-/// is audited under the bound session.
+/// Rule-pass failures follow Python's policy except that a Stop state-load failure continues
+/// with an allow audit row. Blocked decisions are audited under the bound session.
 #[test]
 fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
     const SAFETY: &str = "hook-before-tool-safety";
@@ -2337,11 +2353,7 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
             stop,
             stop_load,
             true,
-            Failing::Blocks(
-                "Could not load session state. Try again.",
-                "variable-load-failure",
-                "-",
-            ),
+            Failing::ContinuesWithStateLoadAudit,
         ),
         (
             "stop failure deadline",
@@ -2408,6 +2420,23 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
                 Vec::new(),
             ),
             Failing::Continues => (name, answered(HookResponse::default()), Vec::new()),
+            Failing::ContinuesWithStateLoadAudit => (
+                name,
+                answered(HookResponse::default()),
+                vec![
+                    [
+                        SESSION,
+                        "-",
+                        "rule_eval",
+                        "variable-load-failure",
+                        "allow",
+                        "-",
+                        "-",
+                        "Could not load session state. Continuing the turn end.",
+                    ]
+                    .map(|column| Some(column.to_owned())),
+                ],
+            ),
             Failing::Blocks(reason, rule, tool_name) => (
                 name,
                 answered(HookResponse {
@@ -2508,11 +2537,16 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             "decision": {"behavior": "deny", "message": DENY_REASON},
         },
     });
+    // The graceful answer renders in the provider's grammar: Claude's PreToolUse has a context
+    // channel, so the message is its additionalContext (hook_responses.py:57-68).
     let proceeds = json!({
         "continue": true,
-        "systemMessage": "Gobby hook error (non-fatal): cannot carry context without a readable \
-                          queue: response.context (page 1/2), response.context (page 2/2). Tool \
-                          execution will proceed normally.",
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": "Gobby hook error (non-fatal): additionalContext queue unavailable; \
+                                  parts not carried labels=['response.context (page 1/2)', \
+                                  'response.context (page 2/2)']. Tool execution will proceed normally.",
+        },
     });
 
     let claude_tool = ("claude", "pre-tool-use", "PreToolUse");
@@ -3907,14 +3941,14 @@ mod agy {
         json!({"injectSteps": [{"ephemeralMessage": DENY_REASON}]})
     }
 
-    /// The failure of an answer whose `contributors` contexts need two pages in all.
-    fn uncarried(contributors: &str) -> Answer {
+    /// The failure of an answer whose context needs two pages.
+    fn uncarried() -> Answer {
         Err(AdapterExecutionError::Failed {
-            message: format!("cannot carry context without a readable queue: {contributors}"),
+            message: "additionalContext queue unavailable; parts not carried \
+                      labels=['response.context (page 1/2)', 'response.context (page 2/2)']"
+                .to_owned(),
         })
     }
-
-    const TWO_PAGES: &str = "response.context (page 1/2), response.context (page 2/2)";
 
     fn turn_context() -> Result<DriverOutcome, DriverError> {
         carrying(allow(), "Turn context.".to_owned())
@@ -4216,18 +4250,8 @@ mod agy {
                 denied,
                 Ok((receipted(forced()), false)),
             ),
-            (
-                "allowed turn end",
-                "PostInvocation",
-                allowed,
-                uncarried(TWO_PAGES),
-            ),
-            (
-                "denied turn start",
-                "PreInvocation",
-                denied,
-                uncarried(TWO_PAGES),
-            ),
+            ("allowed turn end", "PostInvocation", allowed, uncarried()),
+            ("denied turn start", "PreInvocation", denied, uncarried()),
         ] {
             let receipts = Receipts::new(|| counted(1));
             let delivery = agy(&hub, hook_type, json!({"executionNum": 7}));
@@ -4753,6 +4777,8 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         status: None,
         activation: false,
         workspaces: None,
+        stop: None,
+        attention: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",

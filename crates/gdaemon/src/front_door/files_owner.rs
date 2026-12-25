@@ -1,14 +1,12 @@
 //! The node's hub as the files owner the Projects family relays attachments to.
 
 use axum::body::Body;
-#[cfg(unix)]
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response};
 use gobby_core::local_token::read_daemon_auth_headers;
 use gobby_core::route_family::BoxFut;
 use gobby_projects::files_owner::{FilesOwner, HistoryDeleteError, PreparedHistoryDelete};
 
-#[cfg(unix)]
 use super::admission::{browser::constant_time_eq, local::presents_machine_bearer};
 use super::relay::HubRelay;
 
@@ -63,13 +61,11 @@ impl FilesOwner for HubRelay {
 }
 
 /// The selected owner headers for a history request with a verified machine bearer.
-#[cfg(unix)]
 pub(super) struct VerifiedHistoryOwner<'a> {
     relay: &'a HubRelay,
     credentials: HeaderMap,
 }
 
-#[cfg(unix)]
 impl<'a> VerifiedHistoryOwner<'a> {
     pub(super) async fn verify(relay: &'a HubRelay, inbound: &HeaderMap) -> Option<Self> {
         let authorization = inbound.get_all(AUTHORIZATION);
@@ -91,7 +87,6 @@ impl<'a> VerifiedHistoryOwner<'a> {
     }
 }
 
-#[cfg(unix)]
 impl FilesOwner for VerifiedHistoryOwner<'_> {
     fn forward(&self, request: Request<Body>) -> BoxFut<'_, Response<Body>> {
         Box::pin(self.relay.forward(request))
@@ -111,7 +106,6 @@ impl FilesOwner for VerifiedHistoryOwner<'_> {
 
 /// Whether a node serves the attachment relay: only where its route map makes the Projects
 /// family Native. Otherwise attachment requests take the plain hub relay.
-#[cfg(unix)]
 pub(crate) fn serves_attachments(
     routes: &std::collections::BTreeMap<String, gobby_core::bootstrap::RouteBackend>,
 ) -> bool {

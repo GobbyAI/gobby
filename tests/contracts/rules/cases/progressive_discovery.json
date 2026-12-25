@@ -10,12 +10,12 @@
       "family": null,
       "observer": null,
       "transition": null,
-      "engine_skip_group": "progressive-discovery",
       "rules": [
         {
           "name": "synthetic-discovery-group",
           "event": "before_tool",
-          "group": "progressive-discovery",
+          "group": "synthetic-observation-group",
+          "when": "event.metadata.get('_cli_internal_request') is not True",
           "effects": [
             {
               "type": "observe",
@@ -127,9 +127,6 @@
           }
         ],
         "response": {},
-        "skipped_groups": [
-          "progressive-discovery"
-        ],
         "passes": [
           {
             "outcome_class": "allow",
@@ -197,10 +194,7 @@
                   "rule": "synthetic-ungrouped"
                 }
               ]
-            },
-            "skipped_groups": [
-              "progressive-discovery"
-            ]
+            }
           }
         ]
       }
@@ -213,13 +207,13 @@
       "family": null,
       "observer": null,
       "transition": null,
-      "engine_skip_group": "progressive-discovery",
       "pairs_with": "synthetic-cli-internal-before",
       "rules": [
         {
           "name": "synthetic-discovery-group",
           "event": "before_tool",
-          "group": "progressive-discovery",
+          "group": "synthetic-observation-group",
+          "when": "event.metadata.get('_cli_internal_request') is not True",
           "effects": [
             {
               "type": "observe",
@@ -451,13 +445,13 @@
       "family": null,
       "observer": null,
       "transition": null,
-      "engine_skip_group": "progressive-discovery",
       "pairs_with": "synthetic-cli-internal-before",
       "rules": [
         {
           "name": "synthetic-discovery-group",
           "event": "before_tool",
-          "group": "progressive-discovery",
+          "group": "synthetic-observation-group",
+          "when": "event.metadata.get('_cli_internal_request') is not True",
           "effects": [
             {
               "type": "observe",
@@ -691,13 +685,13 @@
       "family": null,
       "observer": null,
       "transition": null,
-      "engine_skip_group": "progressive-discovery",
       "pairs_with": "synthetic-cli-internal-before",
       "rules": [
         {
           "name": "synthetic-discovery-group",
           "event": "before_tool",
-          "group": "progressive-discovery",
+          "group": "synthetic-observation-group",
+          "when": "event.metadata.get('_cli_internal_request') is not True",
           "effects": [
             {
               "type": "observe",
@@ -933,12 +927,12 @@
       "family": null,
       "observer": null,
       "transition": null,
-      "engine_skip_group": "progressive-discovery",
       "rules": [
         {
           "name": "synthetic-discovery-group-after",
           "event": "after_tool",
-          "group": "progressive-discovery",
+          "group": "synthetic-observation-group",
+          "when": "event.metadata.get('_cli_internal_request') is not True",
           "effects": [
             {
               "type": "observe",
@@ -1057,9 +1051,6 @@
           }
         ],
         "response": {},
-        "skipped_groups": [
-          "progressive-discovery"
-        ],
         "passes": [
           {
             "outcome_class": "allow",
@@ -1134,10 +1125,7 @@
                   "rule": "synthetic-ungrouped-after"
                 }
               ]
-            },
-            "skipped_groups": [
-              "progressive-discovery"
-            ]
+            }
           }
         ]
       }
@@ -1150,13 +1138,13 @@
       "family": null,
       "observer": null,
       "transition": null,
-      "engine_skip_group": "progressive-discovery",
       "pairs_with": "synthetic-cli-internal-after",
       "rules": [
         {
           "name": "synthetic-discovery-group-after",
           "event": "after_tool",
-          "group": "progressive-discovery",
+          "group": "synthetic-observation-group",
+          "when": "event.metadata.get('_cli_internal_request') is not True",
           "effects": [
             {
               "type": "observe",
@@ -1402,13 +1390,13 @@
       "family": null,
       "observer": null,
       "transition": null,
-      "engine_skip_group": "progressive-discovery",
       "pairs_with": "synthetic-cli-internal-after",
       "rules": [
         {
           "name": "synthetic-discovery-group-after",
           "event": "after_tool",
-          "group": "progressive-discovery",
+          "group": "synthetic-observation-group",
+          "when": "event.metadata.get('_cli_internal_request') is not True",
           "effects": [
             {
               "type": "observe",
@@ -1656,12 +1644,11 @@
       "family": null,
       "observer": null,
       "transition": null,
-      "engine_skip_group": "progressive-discovery",
       "rules": [
         {
           "name": "synthetic-discovery-group-agent",
           "event": "before_agent",
-          "group": "progressive-discovery",
+          "group": "synthetic-observation-group",
           "effects": [
             {
               "type": "observe",

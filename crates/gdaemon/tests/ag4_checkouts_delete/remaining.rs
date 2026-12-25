@@ -217,7 +217,47 @@ async fn another_request_answers_while_large_tree_removal_is_pending() -> Result
     );
     assert_eq!(probe.expect("probe answer")["already_deleted"], true);
     let result = removal.await;
-    assert_eq!(result["event"]["event_type"], "worktree_deleted");
+    assert!(
+        result["event"]["event_type"] == "worktree_deleted",
+        "expected worktree_deleted: event_present={} event_type_present={} \
+         already_deleted={:?} success={:?} remote_machine_present={} \
+         domain_error={:?} error_class={:?} error_kind={} git_deleted={:?} checkout_exists={}",
+        result.get("event").is_some(),
+        result["event"].get("event_type").is_some(),
+        result["already_deleted"].as_bool(),
+        result["success"].as_bool(),
+        result.get("machine_id").is_some(),
+        result["isError"].as_bool(),
+        gobby_core::domain_error::DomainErrorClass::ALL
+            .iter()
+            .map(|class| class.as_str())
+            .find(|class| result["structuredContent"]["class"].as_str() == Some(*class)),
+        match (result["error_code"].as_str(), result["error"].as_str()) {
+            (Some("cargo_target_cleanup_failed"), Some(error)) if error.starts_with(
+                "Git worktree files were deleted, but Cargo target cleanup failed: agent_build.build_root is invalid:"
+            ) => "cargo_target_build_root_failed",
+            (Some("worktree_removal_incomplete"), Some("Git worktree removal failed")) =>
+                "git_worktree_remove_failed",
+            (Some("worktree_removal_incomplete"), Some("Git branch deletion failed")) =>
+                "git_branch_delete_failed",
+            (
+                Some("worktree_removal_incomplete"),
+                Some("Checkout removal could not be finalized because its reservation changed"),
+            ) => "reservation_changed",
+            (
+                Some(code @ ("cargo_target_cleanup_failed" | "checkout_path_invalid"
+                | "worktree_branch_mismatch" | "worktree_generated_cleanup_failed"
+                | "worktree_in_use" | "worktree_removal_in_progress" | "worktree_removal_incomplete"
+                | "worktree_removal_lock_failed" | "worktree_removal_unverified"
+                | "worktree_status_unavailable")), _,
+            ) => code,
+            (Some(_), _) => "other_code",
+            (None, Some(_)) => "uncoded_error",
+            (None, None) => "none",
+        },
+        result["git_deleted"].as_bool(),
+        fixture.checkout.exists(),
+    );
     fixture.assert_deleted().await
 }
 

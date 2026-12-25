@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use super::operator::{
     escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply,
 };
+use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 mod prompt;
@@ -281,7 +282,7 @@ impl Spec {
             });
         };
         if is_option(name) {
-            self.check_option(name, &[])?;
+            self.check_option(name, &[], None)?;
             return Err(self.printed_help());
         }
         Ok((name, rest))
@@ -331,7 +332,7 @@ impl Spec {
             {
                 value = Some(given);
             } else if is_option(word) {
-                self.check_option(word, flags)?;
+                self.check_option(word, flags, valued)?;
                 if word == "--help" {
                     help = true;
                 } else {
@@ -360,9 +361,14 @@ impl Spec {
         Err(self.usage_error(&format!("Got unexpected extra {noun} ({extra})")))
     }
 
-    /// `--help` and `flags` are the only options. Click reports a short cluster by its first
-    /// letter.
-    fn check_option(&self, word: &str, flags: &[&str]) -> Result<(), OperatorOutput> {
+    /// `--help` and `flags` are the only options without a value; `valued` only joins the
+    /// suggestion's candidates. Click reports a short cluster by its first letter.
+    fn check_option(
+        &self,
+        word: &str,
+        flags: &[&str],
+        valued: Option<&str>,
+    ) -> Result<(), OperatorOutput> {
         let known = |name: &str| name == "--help" || flags.contains(&name);
         if known(word) {
             return Ok(());
@@ -382,7 +388,12 @@ impl Spec {
                 ..OperatorOutput::default()
             });
         }
-        Err(self.usage_error(&format!("No such option '{name}'.")))
+        let long_options: Vec<&str> = std::iter::once("--help")
+            .chain(flags.iter().copied())
+            .chain(valued)
+            .filter(|option| option.starts_with("--"))
+            .collect();
+        Err(self.usage_error(&no_such_option(name, &long_options)))
     }
 
     fn no_such_command(&self, name: &str) -> OperatorOutput {

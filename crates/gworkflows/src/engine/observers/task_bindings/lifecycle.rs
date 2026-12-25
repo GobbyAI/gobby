@@ -1,9 +1,9 @@
 //! Dormant start and completion for native task-tool bindings.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 
 use chrono::{DateTime, NaiveDateTime};
-use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
 use gobby_sessions::execution_chain::{
     DIRECT_EXEC_NAMES, FUNCTIONS_EXEC_NAMES, WAIT_NAMES, decoded_exec_results,
@@ -188,10 +188,34 @@ pub async fn complete(
     event: &HookEvent,
 ) -> Result<(), SessionVariableError> {
     pool.transaction(None, async |txn| {
-        mutate_in(txn, session_id, &[BINDINGS], false, |variables| {
-            ((), complete_in(variables, event))
-        })
-        .await
+        complete_binding(txn, session_id, event).await
+    })
+    .await
+}
+
+/// Complete an AfterTool binding within the shell receipt's remaining database budget.
+pub async fn complete_until(
+    pool: &Pool,
+    session_id: Uuid,
+    event: &HookEvent,
+    cutoff: Instant,
+) -> Result<(), SessionVariableError> {
+    if Instant::now() >= cutoff {
+        return Err(TransactionError::DeadlinePassed.into());
+    }
+    pool.transaction_until(cutoff.into(), None, async |txn| {
+        complete_binding(txn, session_id, event).await
+    })
+    .await
+}
+
+async fn complete_binding(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    event: &HookEvent,
+) -> Result<(), SessionVariableError> {
+    mutate_in(txn, session_id, &[BINDINGS], false, |variables| {
+        ((), complete_in(variables, event))
     })
     .await
 }

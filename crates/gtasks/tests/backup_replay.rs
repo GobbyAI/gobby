@@ -3,6 +3,7 @@
 //! same file and destination (recorded by `scripts/port/record_backup_replay.py`). Synthetic
 //! literals only; each row runs on a fresh migrated database on the isolated test hub, and only
 //! the ignored recording row writes a fixture.
+#![cfg(unix)]
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},

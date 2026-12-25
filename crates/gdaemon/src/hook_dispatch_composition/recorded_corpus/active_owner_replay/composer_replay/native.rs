@@ -45,7 +45,11 @@ use crate::{
     },
     hook_process_liveness::SystemLiveness,
 };
-use gobby_core::{hook_ledger::Ledger, process_identity::process_birth_identity};
+use gobby_core::{
+    comms_mirror_read::{CommsMirrorRead, Read, TranscriptDelivery, Unbound},
+    hook_ledger::Ledger,
+    process_identity::process_birth_identity,
+};
 use gobby_ingress::sessions::{
     cli_claim::{ClaimDecision, Claimant, StartupPin, decide_cli_claim},
     coordinator::StartupKey,
@@ -58,6 +62,23 @@ use gobby_sessions::{
     mutate::StatusSink,
     processor::Processor,
 };
+
+// The recorded replay has no transcript mirror targets.
+struct ReplayMirrorRead;
+
+impl CommsMirrorRead for ReplayMirrorRead {
+    fn has_transcript_mirror_attachment<'a>(&'a self, _session_id: &'a str) -> Read<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn transcript_delivery<'a>(
+        &'a self,
+        session_id: &'a str,
+        message_id: &'a str,
+    ) -> Read<'a, Option<TranscriptDelivery>> {
+        Unbound.transcript_delivery(session_id, message_id)
+    }
+}
 
 pub(in super::super) struct ReplayNative<'a> {
     pub composition: &'a HookDispatchComposition<'a>,
@@ -225,7 +246,7 @@ impl ReplayNative<'_> {
                 external_id: binding.external_id.to_owned(),
             }),
             jobs: Arc::downgrade(&jobs),
-            mirror_targets: Default::default(),
+            comms_mirror_read: Some(Arc::new(ReplayMirrorRead)),
             suppress_status: false,
             debug_echo: false,
             now: Utc::now(),

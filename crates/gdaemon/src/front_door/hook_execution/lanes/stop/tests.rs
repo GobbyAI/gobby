@@ -50,6 +50,9 @@ use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::wake_host::NativeWebChatWake;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
+#[cfg(unix)]
+mod mirror_targets;
+
 const HUB: Uuid = Uuid::from_u128(0x5709_0000_0000_4000_8000_0000_0000_0001);
 const USER: Uuid = Uuid::from_u128(0x5709_0000_0000_4000_8000_0000_0000_0002);
 const PROJECT: Uuid = Uuid::from_u128(0x5709_0000_0000_4000_8000_0000_0000_0003);
@@ -294,6 +297,7 @@ fn run(admin: &str, case: impl AsyncFnOnce(Fixture) -> anyhow::Result<()>) -> an
 fn handles(pool: Arc<Pool>, home: PathBuf, user_home: PathBuf) -> LaneHandles {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     LaneHandles {
+        comms_mirror_read: None,
         transcripts: Arc::new(
             TranscriptHost::new(Arc::clone(&pool), home.clone()).with_user_home(user_home.clone()),
         ),
@@ -446,7 +450,7 @@ fn ports(runtime: Arc<StopRuntime>, external_id: &str) -> NativeStop {
             external_id: external_id.into(),
         }),
         jobs: Weak::new(),
-        mirror_targets: Default::default(),
+        comms_mirror_read: None,
         suppress_status: false,
         debug_echo: false,
         now: DateTime::UNIX_EPOCH,

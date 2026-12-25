@@ -154,6 +154,14 @@ pub struct InternalCaller {
 }
 
 impl InternalCaller {
+    pub(crate) fn capability_home(&self) -> Option<&std::path::Path> {
+        self.state
+            .auth
+            .bootstrap_path
+            .parent()
+            .filter(|path| path.is_absolute())
+    }
+
     /// The internal caller sending to `state`'s backend target.
     pub fn new(state: FrontDoorState) -> Self {
         Self { state }

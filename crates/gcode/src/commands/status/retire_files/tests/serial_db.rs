@@ -4,10 +4,12 @@ use gobby_core::falkor::GraphClient;
 use serde_json::json;
 
 /// The isolated graph store and the loopback vector store a projection test reaches.
+#[cfg(unix)]
 type IsolatedProjections = (FalkorConfig, reqwest::Url);
 
 /// The projection endpoints, or `Ok(None)` when either is unconfigured and the test skips. The
 /// graph store comes from the isolated-store helper, which refuses the live store's address.
+#[cfg(unix)]
 fn isolated_projections() -> anyhow::Result<Option<IsolatedProjections>> {
     let Some(graph) = isolated_graph_config(&|name| std::env::var(name).ok())? else {
         return Ok(None);
@@ -36,6 +38,7 @@ struct Fixture {
     manifest: Manifest,
     _directory: tempfile::TempDir,
     manifest_path: std::path::PathBuf,
+    #[cfg(unix)]
     receipt_path: std::path::PathBuf,
     kept_id: String,
     kept_symbol: String,
@@ -127,6 +130,7 @@ impl Fixture {
             manifest,
             _directory: directory,
             manifest_path: parent.join("manifest.json"),
+            #[cfg(unix)]
             receipt_path: parent.join("receipt.json"),
             kept_id,
             kept_symbol,
@@ -155,6 +159,7 @@ impl Fixture {
             .get(0))
     }
 
+    #[cfg(unix)]
     fn enable_isolated_projections(
         &mut self,
         (graph, vector_url): IsolatedProjections,
@@ -190,6 +195,7 @@ impl Fixture {
         ))
     }
 
+    #[cfg(unix)]
     fn seed_projections(&self) -> anyhow::Result<()> {
         let mut graph = self.graph()?;
         let retired = &self.manifest.files[0].versions[0];
@@ -405,6 +411,8 @@ fn exact_retirement_refuses_foreign_identity_and_checkout() -> anyhow::Result<()
     Ok(())
 }
 
+// Unix-only: run() reads the owner-only manifest, which non-Unix targets refuse.
+#[cfg(unix)]
 #[test]
 fn exact_retirement_uses_shared_gc_lock_without_readonly_writes() -> anyhow::Result<()> {
     let mut fixture = Fixture::new()?;
@@ -559,6 +567,8 @@ fn exact_retirement_admits_registered_synthetic_worktree_without_fake_checkout()
     Ok(())
 }
 
+// Unix-only: run() reads the owner-only manifest, which non-Unix targets refuse.
+#[cfg(unix)]
 #[test]
 #[serial_test::serial(serial_db)]
 fn exact_retirement_roundtrip_retries_interrupted_sql_deletion() -> anyhow::Result<()> {
@@ -772,6 +782,8 @@ fn exact_retirement_roundtrip_retries_interrupted_sql_deletion() -> anyhow::Resu
     Ok(())
 }
 
+// Unix-only: run() reads the owner-only manifest, which non-Unix targets refuse.
+#[cfg(unix)]
 #[test]
 #[serial_test::serial(serial_db)]
 fn exact_retirement_tombstone_requires_empty_facts_and_removed_selector() -> anyhow::Result<()> {
@@ -890,6 +902,8 @@ fn exact_retirement_tombstone_requires_empty_facts_and_removed_selector() -> any
     Ok(())
 }
 
+// Unix-only: run() reads the owner-only manifest, which non-Unix targets refuse.
+#[cfg(unix)]
 #[test]
 #[serial_test::serial(serial_db)]
 fn exact_retirement_batches_preserve_unknown_edge_admission() -> anyhow::Result<()> {

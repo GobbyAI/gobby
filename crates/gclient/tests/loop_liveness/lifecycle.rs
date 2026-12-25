@@ -72,6 +72,7 @@ async fn assert_progress_while_held(probe: &LivenessProbe<'_>, terminal: &str, r
     );
 }
 
+#[cfg(unix)]
 async fn assert_direct_progress_while_held(
     probe: &LivenessProbe<'_>,
     host: &DirectHost,
@@ -115,6 +116,7 @@ async fn assert_direct_progress_while_held(
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn split_right_with_a_held_workspace_op_keeps_the_window_live() {
     let mock = MockDaemon::start("local-token").await;
     mock.queue_owned_terminal_id(FIRST_SHELL);
@@ -286,6 +288,7 @@ async fn two_new_tabs_before_the_first_create_lands_place_both() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_held_adoption_step_keeps_the_window_live_and_rolls_back_on_refusal() {
     let mock = MockDaemon::start("local-token").await;
     mock.refuse_workspace_op_at("pane.split", 1, "busy", "adoption split refused");

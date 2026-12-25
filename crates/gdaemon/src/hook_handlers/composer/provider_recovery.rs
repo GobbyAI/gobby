@@ -1,4 +1,8 @@
-use std::{future::Future, sync::Mutex, time::Duration};
+use std::{
+    future::Future,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use gobby_agents::turn::provider_failure::current_provider_failure;
 use gobby_core::postgres_pool::Pool;
@@ -6,7 +10,7 @@ use gobby_sessions::hook_rows::HookMutationScope;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::hook_handlers::stop::RecoveryAttempt;
+use crate::hook_handlers::{shell_receipts::check_settlement_cutoff, stop::RecoveryAttempt};
 
 #[derive(Clone, Copy)]
 pub struct WakeBinding<'a> {
@@ -42,30 +46,55 @@ pub(super) async fn recovery_admitted(
 }
 
 pub(super) async fn still_admitted(pool: &Pool, binding: WakeBinding<'_>) -> anyhow::Result<bool> {
-    let row = pool
-        .get()
-        .await?
-        .query_opt(
-            "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
-             AND source = $4 AND external_id = $5",
-            &[
-                &binding.session,
-                &binding.scope.machine_id,
-                &binding.scope.project_id,
-                &binding.source,
-                &binding.external_id,
-            ],
-        )
-        .await?;
+    still_admitted_until(pool, binding, None).await
+}
+
+pub(super) async fn still_admitted_until(
+    pool: &Pool,
+    binding: WakeBinding<'_>,
+    cutoff: Option<Instant>,
+) -> anyhow::Result<bool> {
+    let sql = "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
+             AND source = $4 AND external_id = $5";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 5] = [
+        &binding.session,
+        &binding.scope.machine_id,
+        &binding.scope.project_id,
+        &binding.source,
+        &binding.external_id,
+    ];
+    check_settlement_cutoff(cutoff)?;
+    let row = match cutoff {
+        Some(cutoff) => {
+            pool.transaction_until(cutoff.into(), None, async |txn| {
+                Ok::<_, anyhow::Error>(txn.query_opt(sql, &params).await?)
+            })
+            .await?
+        }
+        None => pool.get().await?.query_opt(sql, &params).await?,
+    };
     Ok(row.is_some())
 }
 
 /// Owns delayed recovery work and closes admission before cancelling it.
-pub struct RecoveryJobs(Mutex<Option<JoinSet<()>>>);
+pub struct RecoveryJobs {
+    jobs: Mutex<Option<JoinSet<()>>>,
+    #[cfg(test)]
+    scheduled: std::sync::atomic::AtomicUsize,
+}
 
 impl RecoveryJobs {
     pub fn new() -> Self {
-        Self(Mutex::new(Some(JoinSet::new())))
+        Self {
+            jobs: Mutex::new(Some(JoinSet::new())),
+            #[cfg(test)]
+            scheduled: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scheduled_jobs(&self) -> usize {
+        self.scheduled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn schedule(
@@ -74,7 +103,7 @@ impl RecoveryJobs {
         job: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
         let mut owner = self
-            .0
+            .jobs
             .lock()
             .map_err(|_| anyhow::anyhow!("provider recovery owner failed"))?;
         let tasks = owner
@@ -90,12 +119,30 @@ impl RecoveryJobs {
             tokio::time::sleep_until(deadline).await;
             job.await;
         });
+        #[cfg(test)]
+        self.scheduled
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn join_test_jobs(&self) -> anyhow::Result<()> {
+        let tasks = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("test job owner was poisoned"))?
+            .take();
+        if let Some(mut tasks) = tasks {
+            while let Some(result) = tasks.join_next().await {
+                result?;
+            }
+        }
         Ok(())
     }
 
     pub async fn shutdown(&self) {
         let tasks = self
-            .0
+            .jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();

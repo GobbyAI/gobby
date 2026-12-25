@@ -709,6 +709,7 @@ fn the_lanes_turns_slot_is_the_worker_composer() -> Result<()> {
     let hub = Hub::new()?;
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let handles = LaneHandles {
+        comms_mirror_read: None,
         pool: Arc::clone(&hub.pool),
         home: hub.home.path().to_path_buf(),
         user_home: hub.home.path().to_path_buf(),

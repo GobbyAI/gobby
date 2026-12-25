@@ -1,5 +1,7 @@
 //! Registry contracts driven through the production front door with isolated state.
 
+#![cfg(unix)]
+
 mod validation;
 
 use anyhow::{Context, Result};
@@ -483,6 +485,89 @@ async fn http_reserved_rule_delete_requires_operator() -> Result<()> {
     assert!(revisions.through_fence().await?.is_empty());
     expect_rule_delete(&fixture, &mut revisions, &before, id).await?;
     assert!(fixture.frames().is_empty());
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+/// Writes the global template a user rule's export left behind, which the next
+/// user-template sync would restore the rule from.
+fn global_template(fixture: &Fixture) -> Result<std::path::PathBuf> {
+    let rules = fixture.home().join("workflows/rules");
+    std::fs::create_dir_all(&rules)?;
+    let path = rules.join(format!("{PROBE}.yaml"));
+    std::fs::write(
+        &path,
+        "rules:\n  synthetic-registry-probe:\n    event: before_tool\n",
+    )?;
+    Ok(path)
+}
+
+#[tokio::test]
+async fn http_user_rule_delete_removes_global_template() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(&fixture, PROBE, None, true, "user", &definition("user")).await?;
+    let template = global_template(&fixture)?;
+    let before = stored(&fixture).await?;
+    let id = before["rules"][0]["id"]
+        .as_str()
+        .context("seeded rule id")?;
+    let mut revisions = fixture.watch_revisions().await?;
+    expect_rule_delete(&fixture, &mut revisions, &before, id).await?;
+    assert!(
+        !template.exists(),
+        "a deleted user rule keeps no global template"
+    );
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_non_user_rule_delete_keeps_global_template() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(
+        &fixture,
+        PROBE,
+        None,
+        true,
+        "synthetic-group",
+        &definition("synthetic-group"),
+    )
+    .await?;
+    let template = global_template(&fixture)?;
+    let before = stored(&fixture).await?;
+    let id = before["rules"][0]["id"]
+        .as_str()
+        .context("seeded rule id")?;
+    let mut revisions = fixture.watch_revisions().await?;
+    expect_rule_delete(&fixture, &mut revisions, &before, id).await?;
+    assert!(template.exists(), "only a user rule's template is removed");
+    assert_eq!(fixture.relays(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_refused_user_rule_delete_keeps_global_template() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    seed(&fixture, PROBE, None, true, "user", &definition("user")).await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE rule_definitions SET tags = '[\"user\", \"gobby\"]'::jsonb WHERE name = $1",
+            &[&PROBE],
+        )
+        .await?;
+    let template = global_template(&fixture)?;
+    let before = stored(&fixture).await?;
+    let mut revisions = fixture.watch_revisions().await?;
+    let refused = fixture
+        .send(Method::DELETE, DETAIL, &Value::Null, None)
+        .await?;
+    status(&refused, 403, "a bundled rule needs force");
+    assert_eq!(stored(&fixture).await?, before);
+    assert!(revisions.through_fence().await?.is_empty());
+    assert!(template.exists(), "a refused delete removes no template");
     assert_eq!(fixture.relays(), 0);
     Ok(())
 }
@@ -1497,6 +1582,45 @@ async fn rules_browser_write_and_mcp_rows_refuse_at_door() -> Result<()> {
         assert!(reply.body.to_string().contains("browser_authority_refused"));
     }
     assert_eq!(fixture.relays(), 0);
+    assert_eq!(stored(&fixture).await?, before);
+    Ok(())
+}
+
+/// A rule whose effect sets an edit ledger is refused when it is written, and stores nothing.
+#[tokio::test]
+async fn mcp_rule_update_refuses_an_edit_ledger_writer() -> Result<()> {
+    let fixture = fixture_with_mcp_rule(&definition("synthetic-group")).await?;
+    let before = stored(&fixture).await?;
+    let mut mismatches = Vec::new();
+    for name in [
+        "task_edited_checkout_hashes",
+        "task_edited_checkout_times",
+        "task_live_edit_starts",
+        "task_edited_file_times",
+        "task_edited_file_checkouts_history",
+        "task_edited_file_checkouts_history_started_at",
+        "session_edited_files",
+        "task_edited_files",
+    ] {
+        let mut body = reserved_definition();
+        body["effects"][0]["variable"] = json!(name);
+        let reply = fixture
+            .registry
+            .call(
+                SERVER,
+                "update_rule",
+                session_caller(),
+                json!({"name": PROBE, "definition": body}),
+            )
+            .await?;
+        let expected = json!({"success": false, "error": format!(
+            "Rule effects cannot write reserved workflow variable '{name}'"
+        )});
+        if reply != expected {
+            mismatches.push(format!("{name}: {reply}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert_eq!(stored(&fixture).await?, before);
     Ok(())
 }

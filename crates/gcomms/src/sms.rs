@@ -203,7 +203,7 @@ impl ChannelAdapter for SmsAdapter {
         &'a self,
         message: &'a OutboundMessage,
         attachment: &'a OutboundAttachment,
-        _file: &'a Path,
+        _bytes: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async move {
             let connection = self.connected()?;

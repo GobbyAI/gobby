@@ -624,6 +624,9 @@ impl CallEntry {
         };
         // Only a call bound for a Native target is rewritten; Python rewrites its own.
         let pool = self.metrics_pool.as_ref().filter(|_| native);
+        if native {
+            context.preserve_failure_identity(&canonical);
+        }
         super::session_argument::rewrite(pool, &*policy, &context, &mut canonical.arguments).await;
         let (canonical, target) = if pass_runs {
             let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
@@ -762,9 +765,6 @@ impl CallEntry {
                     intent: intent.map(str::to_owned),
                     bound,
                 };
-                if let Some(budget) = &context.request_budget {
-                    budget.dispatched(&leg.call.server, &leg.call.tool);
-                }
                 RestAnswer::plain(self.native(context, leg, running).await)
             }
         }
@@ -784,6 +784,29 @@ impl CallEntry {
         let work = async move {
             let _running = running;
             let (session_id, project_id) = intercept::handler_pair(&context);
+            let finish = Finish {
+                served: leg.served,
+                context: &context,
+                caller: &leg.caller,
+                fin: &leg.call,
+                dispatched_pair: DispatchedPair {
+                    session_id: session_id.as_deref(),
+                    project_id: project_id.as_deref(),
+                },
+                enforce: leg.enforce,
+                offload: leg.offload,
+                cli_internal: leg.cli_internal,
+                intent: leg.intent.as_deref(),
+                form: ResultForm::Plain,
+            };
+            let hook = &**tools.post_dispatch();
+            let armed = match hook.arm_native(&finish).await {
+                Ok(armed) => armed,
+                Err(refusal) => return refusal,
+            };
+            if let Some(budget) = &context.request_budget {
+                budget.dispatched(&leg.call.server, &leg.call.tool);
+            }
             let tool_context = ToolContext {
                 session_id: session_id.clone(),
                 project_id: project_id.clone(),
@@ -808,22 +831,7 @@ impl CallEntry {
             .await;
             let result = match invoked {
                 Invoked::Dispatched(result) => {
-                    let finish = Finish {
-                        served: leg.served,
-                        context: &context,
-                        caller: &leg.caller,
-                        fin: &leg.call,
-                        dispatched_pair: DispatchedPair {
-                            session_id: session_id.as_deref(),
-                            project_id: project_id.as_deref(),
-                        },
-                        enforce: leg.enforce,
-                        offload: leg.offload,
-                        cli_internal: leg.cli_internal,
-                        intent: leg.intent.as_deref(),
-                        form: ResultForm::Plain,
-                    };
-                    completion::finish(&**tools.post_dispatch(), finish, result).await
+                    completion::finish_native(hook, finish, result, armed).await
                 }
                 Invoked::Refused(refusal) => refusal,
             };

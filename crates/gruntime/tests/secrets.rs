@@ -1,20 +1,30 @@
 //! Secret envelope and credential sealing against Python's committed vector and
 //! the isolated PostgreSQL test hub.
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::panic::AssertUnwindSafe;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(unix)]
 use base64::Engine as _;
+#[cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
+#[cfg(unix)]
 use fernet::Fernet;
 use futures_util::FutureExt;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_runtime::secrets::{SecretError, SecretStore, publish_private_file};
+#[cfg(unix)]
+use gobby_runtime::secrets::publish_private_file;
+use gobby_runtime::secrets::{SecretError, SecretStore};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -54,6 +64,7 @@ impl TestDb {
         Ok(row.try_get(0)?)
     }
 
+    #[cfg(unix)]
     async fn seed_key_file_row(&self, wrapped_dek: &str) -> Result<()> {
         self.admin
             .execute(
@@ -204,6 +215,7 @@ fn text_i64(value: &Value, name: &str) -> Result<i64> {
         .with_context(|| format!("vector field `{name}` must be an integer"))
 }
 
+#[cfg(unix)]
 fn write_kek(home: &Path, kek: &str) -> Result<()> {
     let path = home.join(".secret_kek");
     fs::write(&path, kek)?;
@@ -211,6 +223,7 @@ fn write_kek(home: &Path, kek: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn count_temp_files(home: &Path) -> Result<usize> {
     let mut count = 0;
     for entry in fs::read_dir(home)? {
@@ -223,6 +236,7 @@ fn count_temp_files(home: &Path) -> Result<usize> {
     Ok(count)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn opens_python_sealed_vector() -> Result<()> {
     let vector = vector()?;
@@ -253,6 +267,7 @@ async fn opens_python_sealed_vector() -> Result<()> {
 #[tokio::test]
 async fn unwraps_both_postures() -> Result<()> {
     let vector = vector()?;
+    #[cfg(unix)]
     database_case(async |db| {
         let home = TempDir::new()?;
         write_kek(home.path(), text(&vector, "kek")?)?;
@@ -306,6 +321,7 @@ async fn unwraps_both_postures() -> Result<()> {
     .await
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_envelope_initialization_converges() -> Result<()> {
     database_case(async |db| {
@@ -374,6 +390,7 @@ async fn concurrent_envelope_initialization_converges() -> Result<()> {
     .await
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn open_rejects_wrong_aad_and_truncation() -> Result<()> {
     let vector = vector()?;
@@ -464,6 +481,7 @@ fn revoked_pool(url: &str) -> Result<Arc<Pool>> {
     Ok(pool)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stored_secret_opens_before_a_lease_lifetime() -> Result<()> {
     let vector = vector()?;
@@ -520,6 +538,7 @@ async fn no_key_material_is_created_before_a_lease_lifetime() -> Result<()> {
     .await
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn decrypts_envelope_stamped_ahead_of_the_local_clock() -> Result<()> {
     let vector = vector()?;
@@ -549,6 +568,7 @@ async fn decrypts_envelope_stamped_ahead_of_the_local_clock() -> Result<()> {
 
 /// The committed Rust half of the vector stays openable by the current store;
 /// `tests/storage/test_secret_seal_vector.py` opens the same token from Python.
+#[cfg(unix)]
 #[tokio::test]
 async fn opens_rust_sealed_vector() -> Result<()> {
     let vector = vector()?;

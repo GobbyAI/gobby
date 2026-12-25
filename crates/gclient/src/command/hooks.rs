@@ -9,8 +9,10 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::option_suggestion::no_such_option;
 
 mod project;
+mod run;
 
 #[cfg(test)]
 #[path = "../../tests/hooks_verb.rs"]
@@ -115,7 +117,13 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
             Some(word) => word,
             None => return misused(HELP, "Missing command."),
         },
-        Some(word) if is_option(word) => return misused(HELP, &no_such_option(option_name(word))),
+        Some(word) if is_option(word) => {
+            let error = match option_name(word) {
+                "--help" => ParseError::Bare("Option '--help' does not take a value.".into()),
+                option => ParseError::Usage(no_such_option(option, &["--help"])),
+            };
+            return parse_failure(HELP, error);
+        }
         Some(word) => word,
     };
     let rest: Vec<&str> = words.collect();
@@ -126,6 +134,7 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
             let env = |name: &str| std::env::var(name).ok();
             project::status(&rest, cwd, client, &env).await
         }
+        "run" => run::run(&rest, cwd, &run::Host::current()).await,
         "enable" => project::enable(&rest, cwd),
         "disable" => project::disable(&rest, cwd),
         other => misused(HELP, &format!("No such command '{other}'.")),
@@ -377,7 +386,15 @@ fn parse<'a>(
                 }
                 "json" if takes_json => parsed.json = true,
                 "help" => parsed.help = true,
-                _ => return Err(ParseError::Usage(no_such_option(&option))),
+                _ => {
+                    let known = [
+                        Some("--help"),
+                        takes_json.then_some("--json"),
+                        takes_source.then_some("--source"),
+                    ];
+                    let long_options: Vec<&str> = known.into_iter().flatten().collect();
+                    return Err(ParseError::Usage(no_such_option(&option, &long_options)));
+                }
             }
         } else {
             // A short-option cluster: `-s` takes the rest of the word, or else the next word.
@@ -386,7 +403,10 @@ fn parse<'a>(
                 continue;
             };
             if letter != 's' || !takes_source {
-                return Err(ParseError::Usage(no_such_option(&format!("-{letter}"))));
+                return Err(ParseError::Usage(no_such_option(
+                    &format!("-{letter}"),
+                    &[],
+                )));
             }
             let attached = &cluster[1..];
             let value = if attached.is_empty() {
@@ -416,10 +436,6 @@ fn option_name(word: &str) -> &str {
 
 fn requires_argument(option: &str) -> ParseError {
     ParseError::Bare(format!("Option '{option}' requires an argument."))
-}
-
-fn no_such_option(option: &str) -> String {
-    format!("No such option '{option}'.")
 }
 
 fn extra_arguments(extra: &[&str]) -> String {

@@ -135,8 +135,11 @@ def boundary(
         tags=["default"],
         definition_json={
             "event": "before_tool",
-            "group": "progressive-discovery",
-            "when": "tool_input.get('server_name') == 'gobby-boundary' and 'gobby-boundary:echo' not in variables.get('unlocked_tools', [])",
+            "when": (
+                "event.metadata.get('_cli_internal_request') is not True and "
+                "tool_input.get('server_name') == 'gobby-boundary' and "
+                "'gobby-boundary:echo' not in variables.get('unlocked_tools', [])"
+            ),
             "effects": [{"type": "block", "reason": "Fetch the echo schema first"}],
         },
         priority=1,
@@ -339,7 +342,9 @@ def test_unmarked_agent_call_obeys_workflow_rules(boundary: Boundary, route: str
 
 @pytest.mark.parametrize("boundary", ["agent"], indirect=True)
 @pytest.mark.parametrize("route", ["/api/mcp/tools/call", f"/api/mcp/{SERVER}/tools/echo"])
-def test_cli_internal_agent_call_skips_only_discovery(boundary: Boundary, route: str) -> None:
+def test_cli_internal_agent_call_exempts_only_the_guarded_schema_gate(
+    boundary: Boundary, route: str
+) -> None:
     boundary.headers["X-Gobby-CLI-Internal"] = "1"
     allowed = boundary.call(route, {"value": "hello"})
     assert allowed["success"] is True

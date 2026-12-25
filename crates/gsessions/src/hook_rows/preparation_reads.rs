@@ -1,3 +1,4 @@
+use chrono::Utc;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Map, Value};
@@ -5,7 +6,7 @@ use uuid::Uuid;
 
 use super::{HookExternalSession, HookRows, Row, cacheable, recovery_score};
 use crate::model::{SessionRow, terminal_context};
-use crate::register::same_process;
+use crate::register::{past_revival_horizon, same_process};
 use crate::store::session_row;
 
 const MAX_COMPACT_CONTINUATION_CANDIDATES: i64 = 250;
@@ -167,7 +168,7 @@ pub(super) async fn compact_selection_in(
         )
         .await?;
     let mut newest = true;
-    let mut selected: Option<Uuid> = None;
+    let mut selected = None;
     let mut conflicting = Vec::new();
     for row in &rows {
         let stored: Option<Value> = row.try_get("terminal_context")?;
@@ -176,27 +177,38 @@ pub(super) async fn compact_selection_in(
         }
         let status: Option<&str> = row.try_get("status")?;
         let marker: Option<&str> = row.try_get("compact_marker")?;
-        // An expired mark is usable only until this CLI moves to a newer session.
-        if status == Some("awaiting_handoff")
-            || (newest && status == Some("expired") && marker == Some("compact"))
-        {
-            let id = row.try_get("id")?;
-            if let Some(first) = selected {
-                if conflicting.is_empty() {
-                    conflicting.push(first);
-                }
-                conflicting.push(id);
-            } else {
-                selected = Some(id);
-            }
-        }
+        let marked_expired = newest && status == Some("expired") && marker == Some("compact");
         newest = false;
+        if status != Some("awaiting_handoff") && !marked_expired {
+            continue;
+        }
+        let id: Uuid = row.try_get("id")?;
+        let checked_row = if marked_expired {
+            let Some(row) = session_row(tx, id).await? else {
+                continue;
+            };
+            if past_revival_horizon(&row, Utc::now()) {
+                continue;
+            }
+            Some(row)
+        } else {
+            None
+        };
+        if let Some((first, _)) = &selected {
+            if conflicting.is_empty() {
+                conflicting.push(*first);
+            }
+            conflicting.push(id);
+        } else {
+            selected = Some((id, checked_row));
+        }
     }
     if !conflicting.is_empty() {
         return Ok(CompactSelection::Ambiguous(conflicting));
     }
     match selected {
-        Some(id) => Ok(session_row(tx, id)
+        Some((_, Some(row))) => Ok(CompactSelection::Candidate(Box::new(row))),
+        Some((id, None)) => Ok(session_row(tx, id)
             .await?
             .map_or(CompactSelection::Miss, |row| {
                 CompactSelection::Candidate(Box::new(row))

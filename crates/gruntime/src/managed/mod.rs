@@ -2,6 +2,7 @@
 //! managed launch grant.
 
 mod bootstrap;
+#[cfg(unix)]
 mod capability;
 mod credential;
 mod fromisoformat;

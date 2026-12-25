@@ -24,8 +24,7 @@ pub fn serve_policy<C: WorkerChannel + Send + 'static>(
     Some(Arc::new(Preflight::new(worker)))
 }
 
-/// The post-dispatch hook bound by the production gateway constructor: the completion
-/// pipeline over the worker exchange and the hub pool.
+/// The worker-backed completion pipeline for compatibility dispatch.
 pub fn serve_completion<C: WorkerChannel + Send + 'static>(
     worker: WorkerHandle<C>,
     pool: Arc<Pool>,
@@ -86,6 +85,8 @@ mod py_text;
 pub mod registry;
 pub mod registry_hook;
 mod request_budget;
+#[cfg(test)]
+pub(crate) use request_budget::assert_known_cutoff_wire;
 pub mod resolve;
 pub mod rest;
 pub(crate) mod rest_shapes;

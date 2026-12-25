@@ -169,6 +169,7 @@ async fn native_post() -> StatusCode {
 /// What the stub Python backend answers for each request.
 fn python_answer(method: &Method, path: &str) -> (StatusCode, &'static str, &'static str) {
     match (method.as_str(), path) {
+        #[cfg(unix)]
         ("GET", "/api/attention/roster") => (StatusCode::OK, JSON, attention::PROXIED_ROSTER),
         ("GET", "/cmp/differs") => (StatusCode::OK, JSON, r#"{"a":1,"b":[1,"proxied-value"]}"#),
         ("GET", "/cmp/text") => (StatusCode::OK, TEXT, r#"{"a":1,"b":2}"#),

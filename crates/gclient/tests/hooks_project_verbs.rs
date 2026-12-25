@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -93,6 +94,7 @@ impl Tree {
 
     fn write_marker(&self, text: &str) {
         fs::write(self.marker(), text).expect("project.json");
+        #[cfg(unix)]
         fs::set_permissions(self.marker(), fs::Permissions::from_mode(0o644)).expect("mode");
     }
 
@@ -368,48 +370,52 @@ async fn enable_and_disable_refuse_unsafe_markers() {
         );
     };
 
-    // A symlinked marker: the write would land outside the checkout.
-    let tree = Tree::new();
-    let outside = tree.root.join("outside.json");
-    fs::write(&outside, r#"{"a": 1}"#).expect("outside");
-    std::os::unix::fs::symlink(&outside, tree.marker()).expect("symlink");
-    for verb in ["disable", "enable"] {
-        let output = run_in(&tree.project, &[verb.to_owned()]).await;
+    #[cfg(unix)]
+    {
+        // A symlinked marker: the write would land outside the checkout.
+        let tree = Tree::new();
+        let outside = tree.root.join("outside.json");
+        fs::write(&outside, r#"{"a": 1}"#).expect("outside");
+        std::os::unix::fs::symlink(&outside, tree.marker()).expect("symlink");
+        for verb in ["disable", "enable"] {
+            let output = run_in(&tree.project, &[verb.to_owned()]).await;
+            refuse(
+                &output,
+                format!(
+                    "Failed to update project.json: Project metadata at {} is a symbolic link\n",
+                    tree.marker().display()
+                ),
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&outside).expect("outside"),
+            r#"{"a": 1}"#
+        );
+
+        // A hard-linked marker.
+        let tree = Tree::new();
+        tree.write_marker(r#"{"a": 1}"#);
+        fs::hard_link(tree.marker(), tree.root.join("twin.json")).expect("hard link");
+        let output = run_in(&tree.project, &["disable".to_owned()]).await;
         refuse(
             &output,
             format!(
-                "Failed to update project.json: Project metadata at {} is a symbolic link\n",
+                "Failed to update project.json: Project metadata at {} has more than one hard link\n",
                 tree.marker().display()
             ),
         );
+        assert_eq!(
+            fs::read_to_string(tree.marker()).expect("marker"),
+            r#"{"a": 1}"#
+        );
     }
-    assert_eq!(
-        fs::read_to_string(&outside).expect("outside"),
-        r#"{"a": 1}"#
-    );
-
-    // A hard-linked marker.
-    let tree = Tree::new();
-    tree.write_marker(r#"{"a": 1}"#);
-    fs::hard_link(tree.marker(), tree.root.join("twin.json")).expect("hard link");
-    let output = run_in(&tree.project, &["disable".to_owned()]).await;
-    refuse(
-        &output,
-        format!(
-            "Failed to update project.json: Project metadata at {} has more than one hard link\n",
-            tree.marker().display()
-        ),
-    );
-    assert_eq!(
-        fs::read_to_string(tree.marker()).expect("marker"),
-        r#"{"a": 1}"#
-    );
 
     // An interrupted update awaiting recovery.
     let tree = Tree::new();
     tree.write_marker(r#"{"hooks_disabled": true}"#);
     let recovery = tree.project.join(".gobby").join(".project-update-recovery");
     fs::create_dir(&recovery).expect("recovery dir");
+    #[cfg(unix)]
     fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700)).expect("recovery mode");
     fs::write(recovery.join("journal"), "{}").expect("recovery entry");
     let output = run_in(&tree.project, &["enable".to_owned()]).await;
@@ -480,6 +486,7 @@ async fn enable_and_disable_replay_the_recorded_goldens() {
 
 /// gcore publishes only into a `.gobby` writable by its owner alone, where Python writes into
 /// any. The refusal names the reason and leaves the marker unchanged (a recorded difference).
+#[cfg(unix)]
 #[tokio::test]
 async fn enable_and_disable_refuse_a_shared_gobby_dir() {
     let tree = Tree::new();

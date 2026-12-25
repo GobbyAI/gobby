@@ -479,7 +479,7 @@ async fn non_turn_end_events_answer_defaults_without_reading() {
 }
 
 #[tokio::test]
-async fn unbound_or_unlent_turn_ends_keep_the_conservative_unknown() {
+async fn unlent_turn_ends_keep_the_conservative_unknown_and_unbound_ones_read_the_defaults() {
     let reads = Candidates::open(&[]);
     let mut rules = witness_rules();
     rules.push(block_rule());
@@ -491,8 +491,18 @@ async fn unbound_or_unlent_turn_ends_keep_the_conservative_unknown() {
         Some(reads.host()),
     )
     .await;
-    assert_eq!(unbound.response.decision, HookDecision::Block);
-    assert!(!unbound.eager_changes.contains_key(CLEAR_WITNESS));
+    // A turn end with no session reads the found-work defaults (hooks.py:747-752): the
+    // bound False fires the clear witness, and no session means no read.
+    assert_eq!(
+        unbound.response.decision,
+        HookDecision::Allow,
+        "an unbound turn end reads the defaults (hooks.py:747-752)",
+    );
+    assert_eq!(
+        unbound.eager_changes.get(CLEAR_WITNESS),
+        Some(&json!(true)),
+        "the default unclaimed_found_work is a bound False (hooks.py:747-752)",
+    );
     assert!(reads.calls().is_empty());
 
     for kind in TURN_ENDS {

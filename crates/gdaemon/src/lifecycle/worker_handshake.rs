@@ -164,7 +164,7 @@ impl GenerationSource {
     }
 
     /// The number of generations drawn so far.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn issued(&self) -> u64 {
         self.0.load(Ordering::Relaxed).saturating_sub(1)
     }
@@ -241,6 +241,7 @@ impl WorkerSession {
         self.owner_proof.as_ref()
     }
 
+    #[cfg(unix)]
     pub(crate) fn take_owner_proof(&mut self) -> Option<super::ownership::OwnerProof> {
         self.owner_proof.take()
     }

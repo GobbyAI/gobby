@@ -1,120 +1,162 @@
-use std::fs;
-use std::io::{self, Read};
-use std::os::fd::OwnedFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use gobby_core::checkout_paths::{Child, PathError, Target, children};
+#[cfg(any(unix, windows))]
+use std::path::PathBuf;
+
+#[cfg(any(unix, windows))]
 use gobby_templates::decode_definition_yaml;
+#[cfg(any(unix, windows))]
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{ImportFile, ImportIssue, ImportKind, ImportPlan, ScanState};
+#[cfg(any(unix, windows))]
+use super::{
+    ImportFile, ImportKind,
+    read_provider::{Directory, Root},
+};
+use super::{ImportIssue, ImportPlan, ScanState};
 
+#[cfg(any(unix, windows))]
 const DIRECTORIES: [&str; 4] = ["rules", "agents", "pipelines", "variables"];
 
 pub(super) fn scan(root: &Path, project_id: Option<Uuid>) -> ImportPlan {
-    let mut plan = ImportPlan {
+    #[cfg(unix)]
+    {
+        scan_held(&Root::open(root), project_id)
+    }
+    #[cfg(windows)]
+    {
+        match Root::open(root) {
+            Ok(root) => scan_held(&root, project_id),
+            Err(message) => unavailable(
+                project_id,
+                Some(ImportIssue {
+                    path: root.to_path_buf(),
+                    message: message.into(),
+                }),
+            ),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = root;
+        unavailable(project_id, None)
+    }
+}
+
+fn unavailable(project_id: Option<Uuid>, issue: Option<ImportIssue>) -> ImportPlan {
+    ImportPlan {
         project_id,
         state: ScanState::Unavailable,
         files: Vec::new(),
-        issues: Vec::new(),
-    };
-    let checkout_config = if project_id.is_some() { ".gobby" } else { "" };
-    match directory(root, checkout_config) {
-        Ok(Some(_)) => plan.state = ScanState::Complete,
+        issues: issue.into_iter().collect(),
+    }
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn scan_held(root: &Root, project_id: Option<Uuid>) -> ImportPlan {
+    let mut plan = unavailable(project_id, None);
+    let config = Path::new(if project_id.is_some() { ".gobby" } else { "" });
+    let admitted_config = match root.directory(config, false) {
+        Ok(Some(directory)) => directory,
         Ok(None) => return plan,
         Err(error) => {
-            issue(
-                &mut plan,
-                PathBuf::from(checkout_config),
-                path_message(&error),
-            );
+            issue(&mut plan, config.into(), error);
             return plan;
         }
-    }
-    let workflows = if project_id.is_some() {
-        ".gobby/workflows"
-    } else {
-        "workflows"
     };
-    let workflows_present = match directory(root, workflows) {
-        Ok(selected) => selected.is_some(),
+    plan.state = ScanState::Complete;
+    let workflows = config.join("workflows");
+    let admitted_workflows = match root.directory(&workflows, false) {
+        Ok(selected) => selected,
         Err(error) => {
-            issue(&mut plan, PathBuf::from(workflows), path_message(&error));
+            issue(&mut plan, workflows, error);
             return plan;
         }
     };
-    if workflows_present {
+    #[cfg(windows)]
+    let mut kinds = Vec::new();
+    if admitted_workflows.is_some() {
         for kind in DIRECTORIES {
-            let path = Path::new(workflows).join(kind);
-            if let Err(message) = scan_directory(root, &path, &mut plan) {
-                issue(&mut plan, path, message);
+            let path = workflows.join(kind);
+            match root.directory(&path, true) {
+                Ok(Some(directory)) => {
+                    if let Err(message) = scan_directory(root, &directory, &path, &mut plan) {
+                        issue(&mut plan, path.clone(), message);
+                    }
+                    #[cfg(windows)]
+                    kinds.push((path, Some(directory)));
+                }
+                Ok(None) => {
+                    #[cfg(windows)]
+                    kinds.push((path, None));
+                }
+                Err(message) => issue(&mut plan, path, message),
             }
         }
     }
-    if plan.state == ScanState::Complete && !matches!(directory(root, checkout_config), Ok(Some(_)))
-    {
-        issue(
-            &mut plan,
-            PathBuf::from(checkout_config),
-            "Workflow root became unavailable",
-        );
+    #[cfg(windows)]
+    if plan.state == ScanState::Complete {
+        for (path, before) in kinds {
+            if !directory_unchanged(root, &path, true, before.as_ref()) {
+                issue(
+                    &mut plan,
+                    path,
+                    "Workflow kind directory changed during scan",
+                );
+            }
+        }
     }
     if plan.state == ScanState::Complete
-        && !directory(root, workflows).is_ok_and(|selected| selected.is_some() == workflows_present)
+        && !root.directory(config, false).is_ok_and(|after| {
+            after.is_some_and(|after| Root::same_directory(&admitted_config, &after))
+        })
+    {
+        issue(&mut plan, config.into(), "Workflow root became unavailable");
+    }
+    if plan.state == ScanState::Complete
+        && !directory_unchanged(root, &workflows, false, admitted_workflows.as_ref())
     {
         issue(
             &mut plan,
-            PathBuf::from(workflows),
+            workflows,
             "Workflow directory changed during scan",
         );
     }
     plan
 }
 
-fn directory(root: &Path, path: &str) -> Result<Option<OwnedFd>, PathError> {
-    match Target::resolve(root, path).and_then(Target::directory) {
-        Ok(directory) => Ok(Some(directory)),
-        // Target maps several filesystem errors to Missing. Only a confirmed absent
-        // entry permits retirement on an empty scan.
-        Err(PathError::Missing)
-            if fs::symlink_metadata(root.join(path))
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+#[cfg(any(unix, windows))]
+fn directory_unchanged(
+    root: &Root,
+    path: &Path,
+    skip_file: bool,
+    before: Option<&Directory>,
+) -> bool {
+    root.directory(path, skip_file)
+        .is_ok_and(|after| match (before, after) {
+            (None, None) => true,
+            (Some(before), Some(after)) => Root::same_directory(before, &after),
+            _ => false,
+        })
 }
 
-fn scan_directory(root: &Path, path: &Path, plan: &mut ImportPlan) -> Result<(), &'static str> {
-    let requested = path.to_str().ok_or("Invalid workflow path")?;
-    let directory = match directory(root, requested) {
-        Ok(Some(directory)) => directory,
-        Ok(None) => return Ok(()),
-        // Python skips a kind path that is not a directory. Only an ambiguous Missing is
-        // classified, and only a confined regular file found through the held descriptors is
-        // skipped; Outside, Denied and every other refusal keep the scan incomplete.
-        Err(PathError::Missing)
-            if Target::resolve(root, requested)
-                .and_then(Target::file)
-                .is_ok() =>
-        {
-            return Ok(());
-        }
-        Err(error) => return Err(path_message(&error)),
-    };
-    let mut entries = children(&directory).map_err(|_| "Could not list workflow directory")?;
-    entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    for entry in entries {
-        let relative = path.join(&entry.name);
+#[cfg(any(unix, windows))]
+fn scan_directory(
+    root: &Root,
+    directory: &Directory,
+    path: &Path,
+    plan: &mut ImportPlan,
+) -> Result<(), &'static str> {
+    for entry in root.entries(directory)? {
+        let relative = path.join(Root::name(&entry));
         if !matches!(
             relative.extension().and_then(|ext| ext.to_str()),
             Some("yml" | "yaml")
         ) {
             continue;
         }
-        match read_file(root, &relative, &entry) {
+        match read_file(root.read_yaml(directory, &relative, &entry), &relative) {
             Ok(Some(file)) => plan.files.push(file),
             Ok(None) => {}
             Err(message) => issue(plan, relative, message),
@@ -123,27 +165,14 @@ fn scan_directory(root: &Path, path: &Path, plan: &mut ImportPlan) -> Result<(),
     Ok(())
 }
 
-fn read_file(root: &Path, path: &Path, entry: &Child) -> Result<Option<ImportFile>, &'static str> {
-    let requested = path.to_str().ok_or("Invalid workflow path")?;
-    let target = Target::resolve(root, requested).map_err(|error| path_message(&error))?;
-    if entry.is_dir() {
+#[cfg(any(unix, windows))]
+fn read_file(
+    text: Result<Option<String>, &'static str>,
+    path: &Path,
+) -> Result<Option<ImportFile>, &'static str> {
+    let Some(text) = text? else {
         return Ok(None);
-    }
-    let mut file = match target.open_file() {
-        Ok(file) => file,
-        // Python skips a dangling YAML link. Native skips one only when the listed name is itself
-        // a link and a confined resolution of it proves its leaf absent below a held parent.
-        // Every other refusal keeps the scan incomplete and retirement blocked.
-        Err(PathError::Missing)
-            if entry.is_link() && Target::resolve(root, requested).is_ok_and(Target::is_absent) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(path_message(&error)),
     };
-    let mut text = String::new();
-    file.read_to_string(&mut text)
-        .map_err(|_| "Could not read workflow YAML")?;
     let body = decode_definition_yaml(&text).map_err(|_| "Invalid workflow YAML")?;
     let (kind, names) = inventory(&body)?;
     Ok(Some(ImportFile {
@@ -154,6 +183,7 @@ fn read_file(root: &Path, path: &Path, entry: &Child) -> Result<Option<ImportFil
     }))
 }
 
+#[cfg(any(unix, windows))]
 fn inventory(body: &Value) -> Result<(ImportKind, Vec<String>), &'static str> {
     if body.get("name").is_none()
         && let Some(rules) = body.get("rules").and_then(Value::as_object)
@@ -187,18 +217,11 @@ fn inventory(body: &Value) -> Result<(ImportKind, Vec<String>), &'static str> {
     Ok((kind, vec![name.to_owned()]))
 }
 
+#[cfg(any(unix, windows))]
 fn issue(plan: &mut ImportPlan, path: PathBuf, message: &'static str) {
     plan.state = ScanState::Incomplete;
     plan.issues.push(ImportIssue {
         path,
         message: message.to_owned(),
     });
-}
-
-fn path_message(error: &PathError) -> &'static str {
-    match error {
-        PathError::Outside => "Workflow path escapes the trusted root or changed during resolution",
-        PathError::Missing => "Workflow path unavailable",
-        PathError::Denied | PathError::Unopened(_) => "Could not open workflow path",
-    }
 }

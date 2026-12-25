@@ -81,7 +81,7 @@ fn license_notice_workspace_and_frame_source() {
             copied.push(path.display().to_string());
         }
         sources.push_str(&text);
-        if path.ends_with("frame_source.rs") {
+        if path.ends_with("frame_source/direct.rs") {
             continue;
         }
         if text.contains("UnixStream::connect") || text.contains("UnixStream::connect_addr") {

@@ -8,13 +8,17 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::FamilyContext;
-use gobby_core::family::lifecycle::{ActivationEntry, SpawnKind, StartFailure, run_after_healthy};
+use gobby_core::family::lifecycle::{ActivationEntry, SpawnKind};
+#[cfg(unix)]
+use gobby_core::family::lifecycle::{StartFailure, run_after_healthy};
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot, Registration, StepTiming};
 use gobby_core::startup_step::StepOutcome;
 
 use super::SlotSpec;
 use crate::front_door::FrontDoorState;
-use crate::front_door::worker_admission::{AdmissionHandle, AdmissionWriter};
+#[cfg(unix)]
+use crate::front_door::worker_admission::AdmissionHandle;
+use crate::front_door::worker_admission::AdmissionWriter;
 use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::ownership::{OwnerKey, OwnerSelection, OwnerSnapshot};
 use crate::startup::progress::StartupProgress;
@@ -24,7 +28,7 @@ mod order;
 
 pub use order::reclassify_fenced_runs;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use order::has_no_work;
 
 /// Runs the recovery order for each spawn of one supervisor process.
@@ -192,6 +196,7 @@ impl RecoveryDriver {
         self
     }
 
+    #[cfg(unix)]
     pub(crate) fn admission_for_round(&self) -> Option<(AdmissionHandle, u64)> {
         self.admission
             .as_ref()
@@ -204,6 +209,7 @@ impl RecoveryDriver {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn worker_serving(&self) {
         if let Some(writer) = &self.admission {
             writer.worker_serving(self.round().n);
@@ -216,6 +222,25 @@ impl RecoveryDriver {
         }
     }
 
+    pub(crate) async fn reset_admission_after_commits(&self, deadline: tokio::time::Instant) {
+        if let Some(writer) = &self.admission {
+            writer.reset_after_commits(self.round().n, deadline).await;
+        }
+    }
+
+    pub(crate) fn close_interaction_finalization(&self) {
+        if let Some(writer) = &self.admission {
+            writer.close_interaction_finalization(self.round().n);
+        }
+    }
+
+    pub(crate) fn commit_stop(&self) {
+        if let Some(writer) = &self.admission {
+            writer.commit_stop();
+        }
+    }
+
+    #[cfg(unix)]
     pub(crate) fn startup_entries(
         &self,
         session: &crate::lifecycle::worker_handshake::WorkerSession,
@@ -242,6 +267,7 @@ impl RecoveryDriver {
     }
 
     /// Runs the proven activation hooks after a generation completes recovery cleanly.
+    #[cfg(unix)]
     pub(crate) async fn run_after_healthy(
         &self,
         entries: &[ActivationEntry<FrontDoorState>],
@@ -324,8 +350,18 @@ impl RecoveryDriver {
         row.pending();
     }
 
+    pub(crate) async fn note_child_exited_after_commits(
+        &self,
+        row: &dyn RecoveryRow,
+        deadline: tokio::time::Instant,
+    ) {
+        self.reset_admission_after_commits(deadline).await;
+        row.pending();
+    }
+
     /// The stored round's worker was reaped: an exit status was read for it. A caller that
     /// only dropped the child, without reaping it, never calls this.
+    #[cfg(unix)]
     pub(crate) fn note_worker_reaped(&self) {
         if let Some(writer) = &self.admission {
             writer.worker_exited(self.round().n);

@@ -1,8 +1,12 @@
 //! The native steps bound before admission at each lease's start.
 
 mod comms_retention;
+pub(crate) mod dream_retention;
 mod hook_retention;
+mod model_metadata;
+mod provider_capabilities;
 mod skills_retention;
+mod workflow_audit_retention;
 
 use std::io;
 use std::sync::Arc;
@@ -14,6 +18,8 @@ use gobby_core::family::{ConfigEpoch, FamilyContext};
 pub use gobby_core::periodic::NativeContext;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 
+#[cfg(not(windows))]
+use crate::hook_inbox_drain::periodic as hook_inbox;
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
 use crate::periodic::run_recovery;
@@ -299,7 +305,8 @@ fn chat_attachment_sweep(context: &NativeContext<'_>) -> io::Result<Arc<dyn Nati
     let family = context
         .family
         .ok_or_else(|| io::Error::other("the family context is unavailable"))?;
-    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
+    let share = crate::native_pools::lease_pool_share(family.budget());
+    let pool = crate::native_pools::build_set(context.database_url, false, context.fence, share)
         .map_err(io::Error::other)?
         .active;
     if context.fence.is_none() {
@@ -459,6 +466,14 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cut(CLAIM_SWEEP_CUT, claim_sweep::cut_active),
     NativeEntry::existing(
+        workflow_audit_retention::GROUP,
+        workflow_audit_retention::STEP,
+        Some("hooks"),
+        true,
+        workflow_audit_retention::step,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
         LOOP_PROGRESS_CLEANUP,
         LOOP_PROGRESS_CLEANUP,
         Some("sessions"),
@@ -485,8 +500,34 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         hook_retention::retire_effects,
     )
     .cut(hook_retention::CUT, hook_retention::cut_active),
+    NativeEntry::existing(
+        "session-expire",
+        hook_retention::PRUNE_STARTUP_MARKS,
+        Some("hooks"),
+        true,
+        hook_retention::startup_marks,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
     expiry(sessions_jobs::empty_sessions, "expire-empty-sessions"),
     expiry(sessions_jobs::prune_empty, "prune-empty-sessions"),
+    NativeEntry::existing(
+        dream_retention::GROUP,
+        dream_retention::PURGE,
+        Some(dream_retention::FAMILY),
+        true,
+        dream_retention::purge,
+    )
+    .cohort(dream_retention::COHORT)
+    .cut(dream_retention::CUT, dream_retention::cut_active),
+    NativeEntry::existing(
+        dream_retention::GROUP,
+        dream_retention::PRUNE,
+        Some(dream_retention::FAMILY),
+        true,
+        dream_retention::prune,
+    )
+    .cohort(dream_retention::COHORT)
+    .cut(dream_retention::CUT, dream_retention::cut_active),
     NativeEntry::existing(
         "session-expire",
         DEFINITION_PURGE,
@@ -529,6 +570,36 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         hook_retention::receipt_retention,
     )
     .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
+    NativeEntry::existing(
+        hook_inbox::DRAIN,
+        hook_inbox::DRAIN,
+        Some("hooks"),
+        true,
+        hook_inbox::drain,
+    )
+    .atomic_row()
+    .cadence(hook_inbox::cadence)
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
+    NativeEntry::existing(
+        hook_inbox::DRAIN,
+        hook_inbox::PRUNE,
+        Some("hooks"),
+        true,
+        hook_inbox::prune,
+    )
+    .atomic_row()
+    .cut(hook_retention::CUT, hook_retention::cut_active),
+    #[cfg(not(windows))]
+    NativeEntry::existing(
+        hook_inbox::QUARANTINE,
+        hook_inbox::QUARANTINE,
+        Some("hooks"),
+        false,
+        hook_inbox::quarantine,
+    )
+    .cut(hook_retention::CUT, hook_retention::cut_active),
     NativeEntry::existing(
         comms_retention::GROUP,
         comms_retention::MESSAGES,
@@ -547,6 +618,44 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cohort(comms_retention::COHORT)
     .cut(comms_retention::CUT, comms_retention::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::FETCH,
+        Some("ai"),
+        true,
+        model_metadata::refresh,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::REPLACE,
+        Some("ai"),
+        true,
+        model_metadata::completion,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::AUDIT,
+        Some("ai"),
+        true,
+        model_metadata::completion,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
+    NativeEntry::existing(
+        provider_capabilities::STEP,
+        provider_capabilities::STEP,
+        Some("ai"),
+        true,
+        provider_capabilities::step,
+    )
+    .cut(
+        provider_capabilities::CUT,
+        provider_capabilities::cut_active,
+    ),
     NativeEntry::existing(
         code_index::MAINTENANCE_GROUP,
         code_index::MAINTENANCE_STEP,
@@ -751,5 +860,47 @@ mod chat_attachment_cleanup_tests {
             .map(|entry| (entry.hub_only, entry.spec.is_none()))
             .collect();
         assert_eq!(overlays, [(true, true)]);
+    }
+}
+
+#[cfg(test)]
+mod capability_refresh_tests {
+    use super::registered;
+    use crate::periodic::registry::SegmentSpec;
+    use crate::periodic::steps::groups;
+    use std::time::Duration;
+
+    #[test]
+    fn capability_refresh_takes_the_existing_worker_slot_at_the_ai_cut() {
+        const STEP: &str = "provider-capability-refresh";
+        let worker_groups = groups();
+        let worker = worker_groups
+            .iter()
+            .find(|group| group.group == STEP)
+            .expect("worker schedules capability refresh before the AI cut");
+        assert_eq!(worker.cadence.first_run, Duration::ZERO);
+        assert!(worker.hub_only);
+        assert_eq!(
+            worker.segments,
+            [SegmentSpec::Python {
+                steps: vec![STEP.to_owned()],
+            }]
+        );
+
+        let overlay: Vec<_> = registered().filter(|entry| entry.step == STEP).collect();
+        let [native] = overlay.as_slice() else {
+            panic!(
+                "expected one native capability refresh owner, got {}",
+                overlay.len()
+            );
+        };
+        assert_eq!(native.group, worker.group);
+        assert!(
+            native.spec.is_none(),
+            "the overlay must reuse the worker cadence"
+        );
+        assert!(native.hub_only);
+        assert_eq!(native.family, Some("ai"));
+        assert_eq!(native.cut.as_ref().map(|cut| cut.id), Some("CP-WAVE1-CUT"));
     }
 }

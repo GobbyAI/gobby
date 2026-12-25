@@ -23,7 +23,9 @@ use gobby_core::bootstrap::parse_hub_database_bootstrap;
 use gobby_core::session_credential::SESSION_SELECTOR_HEADERS;
 
 use super::browser::constant_time_eq;
-use super::cookie::{bearer_token, latin1, py_strip};
+#[cfg(unix)]
+use super::cookie::py_strip;
+use super::cookie::{bearer_token, latin1};
 
 /// The deadline on reading the bootstrap file for the machine key.
 const MACHINE_KEY_READ_TIMEOUT: Duration = Duration::from_secs(5);

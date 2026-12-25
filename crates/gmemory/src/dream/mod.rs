@@ -3,6 +3,7 @@
 mod actions;
 mod aggregate;
 mod apply;
+mod binding;
 mod decisions;
 mod journal;
 mod nightly;
@@ -11,13 +12,16 @@ mod orchestrator;
 mod plan;
 mod planner;
 mod purge;
+pub(crate) mod recovery;
 mod related;
 mod report;
 mod revert;
 pub(crate) mod service;
 mod store;
+mod truth_digest;
 
 pub use apply::{AppliedAction, DreamApplyError};
+pub use binding::ServiceDreamPlanner;
 pub use decisions::{DecisionDraft, DecisionStatus};
 pub use nightly::NightlyDreamError;
 pub use orchestrator::{
@@ -31,3 +35,4 @@ pub use related::{DreamStoredVectors, DreamVectorHits, DreamVectors, related_key
 pub(crate) use related::{RelatedFailure, older as related_older};
 pub use service::{DreamRunRequest, DreamServiceConfig, DreamServiceError, MemoryDreamService};
 pub use store::{ActiveRun, Admission, DreamRun, DreamStore, DreamStoreError, RunEnding};
+pub use truth_digest::current_truth_digest;

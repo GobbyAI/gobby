@@ -242,9 +242,8 @@ impl Call<'_> {
             super::resolve::select(self.tools.table(), &mut read.server, &read.tool, !direct);
         // A Native entry passes its own policy; any other passes the Proxy backend's
         // resolving policy, and relays whole when no Proxy backend is bound.
-        let pool = self
-            .metrics_pool
-            .filter(|_| matches!(selected, Dispatch::Native(_)));
+        let native = matches!(selected, Dispatch::Native(_));
+        let pool = self.metrics_pool.filter(|_| native);
         let policy = match selected {
             Dispatch::Native(policy) => {
                 let registered = self.tools.registry().tool(&read.server, &read.tool);
@@ -299,6 +298,9 @@ impl Call<'_> {
             server: raw,
             ..call.clone()
         };
+        if native {
+            context.preserve_failure_identity(&call);
+        }
         super::session_argument::rewrite(pool, &*policy, &context, &mut call.arguments).await;
         let proxy = self.tools.proxy().filter(|_| !direct);
         let routed = policy_route(
@@ -412,6 +414,26 @@ impl Call<'_> {
                 }
                 _ => {
                     let pair = handler_pair(&context);
+                    let finish = Finish {
+                        served: Served::Mcp,
+                        context: &context,
+                        caller: &caller,
+                        fin: &call,
+                        dispatched_pair: DispatchedPair {
+                            session_id: pair.0.as_deref(),
+                            project_id: pair.1.as_deref(),
+                        },
+                        enforce: true,
+                        offload: true,
+                        cli_internal: false,
+                        intent: read.intent.as_deref(),
+                        form: ResultForm::Plain,
+                    };
+                    let hook = &**tools.post_dispatch();
+                    let armed = match hook.arm_native(&finish).await {
+                        Ok(armed) => armed,
+                        Err(refusal) => return McpAnswer::Shaped(refusal),
+                    };
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
                         project_id: pair.1.clone(),
@@ -433,22 +455,7 @@ impl Call<'_> {
                     let (invoked, handler_reply) = dispatched.await;
                     let result = match invoked {
                         Invoked::Dispatched(result) => {
-                            let finish = Finish {
-                                served: Served::Mcp,
-                                context: &context,
-                                caller: &caller,
-                                fin: &call,
-                                dispatched_pair: DispatchedPair {
-                                    session_id: pair.0.as_deref(),
-                                    project_id: pair.1.as_deref(),
-                                },
-                                enforce: true,
-                                offload: true,
-                                cli_internal: false,
-                                intent: read.intent.as_deref(),
-                                form: ResultForm::Plain,
-                            };
-                            completion::finish(&**tools.post_dispatch(), finish, result).await
+                            completion::finish_native(hook, finish, result, armed).await
                         }
                         Invoked::Refused(refusal) => refusal,
                     };
@@ -531,6 +538,44 @@ pub(super) async fn policy_route(
         .policy_not_after
         .get_or_init(|| context.policy_deadline(policy.deadline()));
     let decided = tokio::time::timeout_at(not_after, policy.before(context, &call)).await;
+    if let Some(attempt) = context.failure_attempt.get() {
+        use crate::front_door::hook_runtime::pre_dispatch_failure::FailureKind;
+
+        let failure = match &decided {
+            Ok(Ok(PolicyOutcome::Deny(_))) => attempt
+                .evaluation_error
+                .get()
+                .copied()
+                .map(FailureKind::Evaluation),
+            Err(_) => Some(FailureKind::Elapsed),
+            _ => None,
+        };
+        if let Some(kind) = failure {
+            let payload = match decided {
+                Ok(Ok(PolicyOutcome::Deny(payload))) => payload,
+                _ => call_tool::failure("policy evaluation unavailable"),
+            };
+            let elapsed = matches!(kind, FailureKind::Elapsed);
+            let receipt = attempt.offer(kind);
+            if let Some(budget) = &context.request_budget {
+                budget.publish_reply(&payload, false);
+            }
+            let reply_at = if elapsed {
+                not_after
+            } else {
+                context
+                    .request_budget
+                    .as_ref()
+                    .and_then(|budget| budget.deadline())
+                    .unwrap_or_else(|| attempt.writer.reply_wait_limit())
+            };
+            return Err(attempt
+                .writer
+                .settle_reply(receipt, reply_at, payload)
+                .await);
+        }
+        attempt.receipt.take();
+    }
     let native =
         |server: &str, tool: &str| matches!(table.dispatch(server, tool), Dispatch::Native(_));
     match decided {

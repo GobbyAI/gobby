@@ -5,8 +5,11 @@
 //! `tests/contracts/cli_cwd_fixtures.json`. Each probe is a POSIX `sh` script that uses only
 //! shell builtins, so it runs whatever `PATH` the observer gives it.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::{Value, json};
@@ -17,10 +20,13 @@ use super::super::cli_send_policy::{
     ARCHIVE_KEY, PLAN_KEY, POLICY_PATH, SendRoots, check_cli_send, load_cli_policy,
 };
 use super::super::corpus::{Case, parse_case};
-use super::super::{PROBE_RUN_DATABASE_URL, Transports, observe, open_window, v3_case};
+use super::super::v3_case;
+#[cfg(unix)]
+use super::super::{PROBE_RUN_DATABASE_URL, Transports, observe, open_window};
 use super::cwd::{CWD_FIXTURES_PATH, archive_fixture, case_cwd, git_fixture, plan_fixture};
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
+#[cfg(unix)]
 const TARGET_URL: &str = "http://127.0.0.1:39119";
 
 fn fixtures() -> Value {
@@ -29,6 +35,7 @@ fn fixtures() -> Value {
 }
 
 /// Writes an executable `gobby` stand-in named `name` under `dir` with `body` as its script.
+#[cfg(unix)]
 fn probe(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write probe");
@@ -36,6 +43,7 @@ fn probe(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn transports_for(gobby: PathBuf) -> Transports {
     let mut transports = Transports::recorded();
     transports.gobby = gobby;
@@ -52,6 +60,7 @@ fn case_with_cwd(cwd: Value) -> Case {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_declared_transcript_archive_has_the_shared_gzip_bytes() {
     let mut case = case_with_cwd(json!("scratch"));
     let Some(invocation) = case.invocation.as_mut() else {
@@ -87,6 +96,7 @@ fn a_declared_transcript_archive_has_the_shared_gzip_bytes() {
 }
 
 #[test]
+#[cfg(unix)]
 fn invalid_transcript_archive_variants_are_refused() {
     let mut case = case_with_cwd(json!("scratch"));
     let dir = tempfile::tempdir().expect("probe directory");
@@ -113,7 +123,42 @@ fn invalid_transcript_archive_variants_are_refused() {
     }
 }
 
+#[test]
+fn transcript_fixture_stages_the_shared_gzip_and_refuses_invalid_variants() {
+    let home = tempfile::tempdir().expect("fixture home");
+    for variant in [
+        json!("not-listed"),
+        json!("../outside"),
+        json!(3),
+        Value::Null,
+    ] {
+        let invocation = json!({"transcript_archive": variant});
+        let error = super::cwd::stage_transcript_archive(home.path(), &invocation)
+            .expect_err("invalid transcript fixture");
+        assert!(error.contains("transcript_archive") && error.contains("variant"));
+    }
+    assert!(
+        home.path()
+            .read_dir()
+            .expect("fixture home entries")
+            .next()
+            .is_none()
+    );
+    let name = "cli-fixture-transcript";
+    super::cwd::stage_transcript_archive(home.path(), &json!({"transcript_archive": name}))
+        .expect("stage transcript fixture");
+    let spec = &fixtures()["transcript_archive"];
+    let directory = spec["dir"].as_str().expect("fixture directory");
+    let gzip = std::fs::read(home.path().join(directory).join(format!("{name}.jsonl.gz")))
+        .expect("fixture gzip bytes");
+    let expected = spec["variants"][name]["sha256"]
+        .as_str()
+        .expect("fixture digest");
+    assert_eq!(format!("{:x}", Sha256::digest(gzip)), expected);
+}
+
 /// The archive directory the shared fixture file names under the sealed home.
+#[cfg(unix)]
 fn transcript_dir(home: &Path) -> PathBuf {
     let dir = fixtures()["transcript_archive"]["dir"]
         .as_str()
@@ -122,12 +167,14 @@ fn transcript_dir(home: &Path) -> PathBuf {
     home.join(dir)
 }
 
+#[cfg(unix)]
 fn stage_transcript(home: &Path) -> Result<(), String> {
     let invocation = json!({"transcript_archive": "cli-fixture-transcript"});
     super::cwd::stage_transcript_archive(home, &invocation)
 }
 
 #[test]
+#[cfg(unix)]
 fn a_transcript_archive_directory_symlink_is_refused() {
     let home = tempfile::tempdir().expect("sealed home");
     let outside = tempfile::tempdir().expect("outside directory");
@@ -145,6 +192,7 @@ fn a_transcript_archive_directory_symlink_is_refused() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_transcript_archive_file_symlink_is_refused() {
     let home = tempfile::tempdir().expect("sealed home");
     let outside = tempfile::tempdir().expect("outside directory");
@@ -163,6 +211,7 @@ fn a_transcript_archive_file_symlink_is_refused() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_declared_aged_build_folder_has_the_shared_bytes_and_times() {
     let mut case = case_with_cwd(json!("scratch"));
     case.invocation.as_mut().expect("CLI invocation")["aged_build_cache"] =
@@ -204,6 +253,54 @@ fn invalid_aged_build_variants_are_refused() {
         assert!(
             detail.contains("aged_build_cache") && detail.contains("variant"),
             "{detail}"
+        );
+    }
+}
+
+#[test]
+fn aged_build_fixture_stages_the_shared_bytes_and_times_and_refuses_invalid_variants() {
+    let home = tempfile::tempdir().expect("fixture home");
+    for variant in [
+        json!("not-listed"),
+        json!("../outside"),
+        json!(3),
+        Value::Null,
+    ] {
+        let invocation = json!({"aged_build_cache": variant});
+        let error = super::cwd::stage_aged_build_cache(home.path(), &invocation)
+            .expect_err("invalid cache fixture");
+        assert!(error.contains("aged_build_cache") && error.contains("variant"));
+    }
+    assert!(
+        home.path()
+            .read_dir()
+            .expect("fixture home entries")
+            .next()
+            .is_none()
+    );
+    let name = "cli-fixture-stale";
+    super::cwd::stage_aged_build_cache(home.path(), &json!({"aged_build_cache": name}))
+        .expect("stage cache fixture");
+    let spec = &fixtures()["aged_build_cache"];
+    let variant = &spec["variants"][name];
+    let folder = home
+        .path()
+        .join(spec["dir"].as_str().expect("fixture directory"))
+        .join(name);
+    let file = folder.join(variant["file"].as_str().expect("fixture filename"));
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("fixture bytes"),
+        variant["text"].as_str().expect("fixture text")
+    );
+    let expected = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(spec["mtime"].as_u64().expect("fixture mtime"));
+    for path in [&file, &folder] {
+        assert_eq!(
+            path.metadata()
+                .expect("fixture metadata")
+                .modified()
+                .expect("fixture mtime"),
+            expected
         );
     }
 }
@@ -341,6 +438,7 @@ fn the_git_fixture_is_a_fresh_repo_under_the_home_at_the_shared_head() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_git_cwd_case_runs_in_its_fresh_fixture_repo_under_the_sealed_home() {
     let case = case_with_cwd(json!("git"));
     let dir = tempfile::tempdir().expect("probe dir");
@@ -370,6 +468,7 @@ async fn a_git_cwd_case_runs_in_its_fresh_fixture_repo_under_the_sealed_home() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_project_cwd_case_is_refused_by_a_replay_with_no_family_project() {
     let case = case_with_cwd(json!("project"));
     let dir = tempfile::tempdir().expect("probe dir");
@@ -396,6 +495,7 @@ async fn a_project_cwd_case_is_refused_by_a_replay_with_no_family_project() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_checkout_cwd_without_a_seeded_checkout_is_refused() {
     let case = case_with_cwd(json!("checkout"));
     let dir = tempfile::tempdir().expect("probe dir");
@@ -413,6 +513,29 @@ fn a_checkout_cwd_without_a_seeded_checkout_is_refused() {
 }
 
 #[test]
+#[cfg(not(unix))]
+fn a_checkout_link_fixture_is_refused_before_staging_the_checkout() {
+    let mut case = case_with_cwd(json!("checkout"));
+    case.cli_seed = vec![
+        json!({"project": {}}),
+        json!({"symlink": {"path": "nested/link", "target": "fixture.txt"}}),
+    ];
+    let home = tempfile::tempdir().expect("home");
+    let checkout = tempfile::tempdir().expect("checkout");
+    let refused = case_cwd(&case, home.path(), checkout.path()).expect_err("Unix link fixture");
+    assert!(refused.contains("checkout link fixtures require Unix"));
+    assert!(
+        checkout
+            .path()
+            .read_dir()
+            .expect("checkout entries")
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn a_real_cli_reads_the_replay_seed_from_its_checkout() {
     let (mut value, _) = v3_case("cli_schema_help.json");
     value["ledger_key"] = json!("CLI gobby skills validate");
@@ -486,6 +609,33 @@ fn replay_pins_the_checkout_marker_bytes_and_mtime() {
     );
 }
 
+#[test]
+fn the_last_ordinary_checkout_seed_sets_the_bytes_and_mtime() {
+    let mut case = case_with_cwd(json!("checkout"));
+    let mtime = "2026-01-02T03:04:05Z";
+    case.cli_seed = vec![
+        json!({"project": {}}),
+        json!({"file": {"path": "nested/seed", "text": "previous contents", "mtime": "2026-01-01T00:00:00Z"}}),
+        json!({"file": {"path": "nested/seed", "text": "last", "mtime": mtime}}),
+    ];
+    let home = tempfile::tempdir().expect("home");
+    let checkout = tempfile::tempdir().expect("checkout");
+    let cwd = case_cwd(&case, home.path(), checkout.path()).expect("seeded cwd");
+    let file = cwd.join("nested/seed");
+    assert_eq!(std::fs::read_to_string(&file).expect("seed bytes"), "last");
+    let expected =
+        time::OffsetDateTime::parse(mtime, &time::format_description::well_known::Rfc3339)
+            .expect("expected mtime");
+    assert_eq!(
+        file.metadata()
+            .expect("seed metadata")
+            .modified()
+            .expect("seed mtime"),
+        std::time::SystemTime::from(expected)
+    );
+}
+
+#[cfg(unix)]
 fn directory_vectors() -> Value {
     serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -494,6 +644,7 @@ fn directory_vectors() -> Value {
     .expect("directory capture vectors")
 }
 
+#[cfg(unix)]
 async fn observe_directory_probe(vectors: &Value, effects: Vec<Value>) -> Vec<Value> {
     let mut case = case_with_cwd(json!("git"));
     case.side_effects = effects;
@@ -514,6 +665,7 @@ async fn observe_directory_probe(vectors: &Value, effects: Vec<Value>) -> Vec<Va
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn live_cli_replay_captures_directory_presence_and_skips_symlinks() {
     let vectors = directory_vectors();
     let rows = vectors["effects"].as_array().expect("capture vectors");
@@ -530,6 +682,7 @@ async fn live_cli_replay_captures_directory_presence_and_skips_symlinks() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn live_cli_replay_preserves_existing_cli_file_effects() {
     let vectors = directory_vectors();
     let effects: Vec<_> = vectors["existing_cases"]
@@ -689,6 +842,7 @@ fn an_archive_cwd_is_refused_when_the_sealed_home_holds_a_daemon_pid_file() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn the_sealed_cli_child_runs_under_test_protection_marked_with_its_sealed_home() {
     // Under test protection with the isolated-home marker naming the sealed home, the CLI's
     // daemon stop reads pid files only under that home and signals a pid only while it holds
@@ -720,6 +874,7 @@ async fn the_sealed_cli_child_runs_under_test_protection_marked_with_its_sealed_
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn an_archive_cwd_case_runs_beside_its_archive_and_aliases_the_archive_path() {
     let case = case_with_cwd(json!("archive"));
     let file = archive_spec()["file"]
@@ -905,6 +1060,7 @@ fn a_plan_variant_outside_the_fixture_file_or_the_plan_cwd_is_refused() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_plan_cwd_case_runs_beside_its_plan_file_in_its_own_project() {
     let case = case_with_cwd(json!("plan"));
     let file = plan_spec()["file"]

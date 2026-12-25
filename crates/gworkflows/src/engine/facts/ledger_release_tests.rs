@@ -405,6 +405,7 @@ fn clean_ledger_root_matches_python() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn clean_ledger_root_resolves_links_before_parents() {
     let scratch = tempfile::tempdir().expect("scratch directory");

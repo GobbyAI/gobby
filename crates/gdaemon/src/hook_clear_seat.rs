@@ -1,9 +1,11 @@
 //! Dormant read-only resolution for Codex clear-successor seats.
 
+#[cfg(unix)]
+use std::path::Component;
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -17,6 +19,7 @@ use gobby_ingress::{
     },
 };
 use gobby_workflows::event::SessionSource;
+#[cfg(unix)]
 use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
 use serde_json::Value;
 use uuid::Uuid;
@@ -178,6 +181,9 @@ impl<'a> HubClearSeat<'a> {
         marks: &dyn StartupRegistration,
         processes: &[SeatProcess<'_>],
     ) -> Result<ClearSeatOutcome, DispatchError> {
+        if cfg!(windows) {
+            return Err(DispatchError::SeamUnavailable);
+        }
         let owners = HubSeatOwners::new(self.pool, self.hub_machine);
         resolve_clear_seat(self.hub_machine, request, marks, &owners, self, processes).await
     }
@@ -281,6 +287,7 @@ pub fn read_rollout_origin(roots: &[PathBuf], path: &Path, thread_id: &str) -> O
     (!originator.is_empty()).then(|| originator.to_owned())
 }
 
+#[cfg(unix)]
 fn open_rollout(path: &Path) -> Option<File> {
     let mut components = path.components();
     if components.next()? != Component::RootDir {
@@ -303,6 +310,11 @@ fn open_rollout(path: &Path) -> Option<File> {
     let stat = fstat(&file).ok()?;
     (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_nlink == 1)
         .then(|| File::from(file))
+}
+
+#[cfg(windows)]
+fn open_rollout(_path: &Path) -> Option<File> {
+    None
 }
 
 #[cfg(test)]

@@ -38,7 +38,7 @@ const TERMINAL: &str = "4d5e6f70-8192-4a3b-9c4d-5e6f70819203";
 const WEBHOOK_REASON: &str = "a webhook said no";
 
 pub(super) type Reply = fn() -> Result<DriverOutcome, DriverError>;
-type WebhookReply = fn() -> Result<Option<HookResponse>, DispatchError>;
+pub(super) type WebhookReply = fn() -> Result<Option<HookResponse>, DispatchError>;
 
 /// Runs Git in `repo`.
 pub(super) fn git(repo: &Path, args: &[&str]) -> Result<()> {
@@ -329,7 +329,7 @@ fn a_failed_edit_records_nothing() -> Result<()> {
 
 /// A webhook lane whose blocking webhook answers its reply.
 #[derive(Clone)]
-struct Blocking(WebhookReply);
+pub(super) struct Blocking(pub(super) WebhookReply);
 
 impl Webhooks for Blocking {
     fn blocking<'a>(
@@ -375,7 +375,7 @@ impl LaneOverrides for Blocking {
     }
 }
 
-fn webhook_block() -> Result<Option<HookResponse>, DispatchError> {
+pub(super) fn webhook_block() -> Result<Option<HookResponse>, DispatchError> {
     Ok(Some(HookResponse {
         decision: HookDecision::Deny,
         reason: Some(WEBHOOK_REASON.to_owned()),

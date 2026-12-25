@@ -48,7 +48,7 @@ impl Templates {
             .filter(|name| scope.has_function(name))
             .collect::<Vec<_>>();
         if names.is_empty() {
-            return self.render_rule(source, || {
+            return self.render_rule_checked(source, || {
                 sandbox::context_with_bindings(&context, unavailable)
             });
         }
@@ -63,7 +63,7 @@ impl Templates {
             if sender.is_closed() {
                 return Err(RenderError::DeadlineExceeded);
             }
-            templates.render_rule(&source, || {
+            templates.render_rule_checked(&source, || {
                 let bindings = names.iter().map(|name| {
                     let sender = sender.clone();
                     let call_name: Arc<str> = Arc::from(name.as_str());
@@ -100,6 +100,6 @@ impl Templates {
         }
         render
             .await
-            .map_err(|error| RenderError::Template(error.to_string()))?
+            .map_err(|_| RenderError::Template("JoinError".into()))?
     }
 }

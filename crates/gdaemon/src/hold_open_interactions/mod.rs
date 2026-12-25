@@ -43,6 +43,23 @@ pub mod startup;
 pub mod store;
 
 pub use binding::{Bound, NativeInteractions, bind};
+
+#[derive(Clone)]
+pub(crate) enum IngressAuthority {
+    Worker(crate::front_door::worker_admission::LegFence),
+    Native(gobby_core::postgres_pool::FenceCapture),
+}
+
+#[derive(Debug)]
+pub(crate) struct HoldAuthorityUnavailable;
+
+impl std::fmt::Display for HoldAuthorityUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Hold-open approval authority is unavailable.")
+    }
+}
+
+impl std::error::Error for HoldAuthorityUnavailable {}
 pub use publish::{ConnectionFrames, ConversationLookup, PendingToolFrames, pending_tool_frame};
 pub use store::{Held, NewInteraction, PendingContext, PendingInteractionStore, wait_resolution};
 

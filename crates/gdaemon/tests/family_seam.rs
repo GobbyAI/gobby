@@ -1731,11 +1731,48 @@ fn serve_binds_the_production_codex_observations_once() {
 
     assert_eq!(serve.matches("session_codex_observations(").count(), 0);
     assert_eq!(serve.matches("hook_door::install(").count(), 1);
-    assert_eq!(door.matches("hook_extensions(").count(), 1);
+    assert_eq!(door.matches("hook_extensions_with_backend(").count(), 1);
     assert_eq!(
         composition.matches("session_codex_observations(").count(),
         1
     );
+    // The once-only bind lives where the door composes: one insert of the observations port.
+    assert_eq!(
+        composition
+            .matches("extensions.insert(session_codex_observations(")
+            .count(),
+        1
+    );
+}
+
+/// The door's rule pass lends the hub's path facts, so path-helper conditions evaluate
+/// instead of failing closed as an unavailable reader. The composition is the only
+/// production construction of the policy seams.
+#[test]
+fn the_door_composition_lends_the_hub_path_facts() {
+    let composition = production_text(include_str!(
+        "../src/front_door/hook_runtime/hook_extensions.rs"
+    ));
+    assert_eq!(composition.matches("PolicySeams {").count(), 1);
+    assert_eq!(
+        composition.matches("hub_paths: None").count(),
+        0,
+        "the production seams lend no path host"
+    );
+    assert_eq!(
+        composition.matches("HubPathFacts::from_process()").count(),
+        1,
+        "the production seams read the hub's path facts once"
+    );
+}
+
+/// A normal host resolves its path facts. Absent facts keep the seams without a host, which
+/// fails path helpers closed.
+#[cfg(unix)]
+#[test]
+fn a_normal_host_resolves_its_path_facts() {
+    use gobby_daemon::front_door::hook_runtime::path_host::HubPathFacts;
+    assert!(HubPathFacts::from_process().is_some());
 }
 
 #[test]

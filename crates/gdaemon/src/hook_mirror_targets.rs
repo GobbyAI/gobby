@@ -1,5 +1,4 @@
-//! Which listeners take a session's completed turn. Dormant: an owner calls it later, once
-//! for a completed turn, and hands the value to the Stop ports.
+//! Which listeners take a session's completed turn.
 
 use gobby_core::{comms_mirror_read::CommsMirrorRead, voice::AttachedVoice};
 use uuid::Uuid;

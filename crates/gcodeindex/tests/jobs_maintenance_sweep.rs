@@ -6,11 +6,14 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime};
 
 use gobby_code::node::hub::job_maintenance::ReconcileOutcome;
 use gobby_codeindex::jobs::breaker::{BreakerLimits, BreakerState, Monotonic, SyncCircuitBreaker};
@@ -1032,6 +1035,8 @@ fn an_adoption_error_stops_the_pass() {
 
 // --- the sweep's `gcode` children (gcode_gateway.py:313-348, :380-407) ---
 
+// These fixtures execute a chmod'd POSIX shell script as gcode.
+#[cfg(unix)]
 fn fake_gcode(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("gcode");
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake gcode");
@@ -1039,6 +1044,7 @@ fn fake_gcode(dir: &Path, body: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 #[test]
 fn orphan_graph_deadline_retains_authority_and_retries() {
     let harness = Harness::new();
@@ -1118,6 +1124,7 @@ fn synthetic_graph_clear(
 }
 
 /// A fake `gcode` that records its argv and the launch's marker, then runs `then`.
+#[cfg(unix)]
 fn recording(dir: &Path, then: &str) -> (GcodeCliSweepCommands, ProviderEnvironment) {
     let body = format!(
         r#"printf '%s\n' "$@" > "$SWEEP_RECORD"
@@ -1134,6 +1141,7 @@ printf 'marker=%s\n' "$SWEEP_MARKER" >> "$SWEEP_RECORD"
     (GcodeCliSweepCommands::new(fake_gcode(dir, &body)), env)
 }
 
+#[cfg(unix)]
 fn recorded(dir: &Path) -> Vec<String> {
     fs::read_to_string(dir.join("record"))
         .unwrap()
@@ -1142,6 +1150,7 @@ fn recorded(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 const CLEARED: &str = r#"echo '{"success":true,"action":"clear"}'"#;
 
 #[test]
@@ -1158,6 +1167,7 @@ fn installed_sweep_commands_run_the_managed_gcode() {
     assert_eq!(VECTOR_TIMEOUT, Duration::from_secs(120));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_graph_clear_is_orphan_only_with_its_value_in_flag_form() {
     let dir = TempDir::new().unwrap();
@@ -1180,6 +1190,7 @@ fn the_graph_clear_is_orphan_only_with_its_value_in_flag_form() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_vector_clear_drops_the_collection_orphan_only_with_its_value_in_flag_form() {
     let dir = TempDir::new().unwrap();
@@ -1203,6 +1214,7 @@ fn the_vector_clear_drops_the_collection_orphan_only_with_its_value_in_flag_form
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_graph_listing_passes_its_root_or_id_as_one_flag_form_argument() {
     let dir = TempDir::new().unwrap();
@@ -1242,6 +1254,7 @@ fn a_graph_listing_passes_its_root_or_id_as_one_flag_form_argument() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_clear_reporting_failure_on_success_exit_is_a_failure() {
     let dir = TempDir::new().unwrap();
@@ -1258,6 +1271,7 @@ fn a_clear_reporting_failure_on_success_exit_is_a_failure() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_clear_refused_because_the_project_came_back_alive_is_no_longer_orphaned() {
     let dir = TempDir::new().unwrap();
@@ -1279,6 +1293,7 @@ exit 1"#
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_refused_orphan_check_is_a_failure_without_its_credentials() {
     let dir = TempDir::new().unwrap();
@@ -1299,6 +1314,7 @@ exit 1"#
     assert!(!failure.detail.contains("hunter2"), "{}", failure.detail);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_listing_without_a_string_list_of_project_ids_is_a_failure() {
     for then in [

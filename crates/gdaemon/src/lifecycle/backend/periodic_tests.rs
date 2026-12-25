@@ -13,10 +13,14 @@
 mod code_index_registration;
 #[path = "periodic_tests/cron_ownership.rs"]
 mod cron_ownership;
+#[path = "periodic_tests/dream_retention.rs"]
+mod dream_retention;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
 #[path = "periodic_tests/unhealthy_runs.rs"]
 mod unhealthy_runs;
+#[path = "periodic_tests/workflow_audit_retention.rs"]
+mod workflow_audit_retention;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1822,6 +1826,9 @@ mod stop_tests;
 #[path = "periodic_tests/construct.rs"]
 mod construct;
 
+#[path = "periodic_tests/prune_startup_marks.rs"]
+mod prune_startup_marks;
+
 // The daemon's own lease, read from the bootstrap file under its home.
 
 /// A worker port whose `periodic.schedule` builds every op group of `groups` with one Python
@@ -2362,6 +2369,36 @@ fn missing_cohort_member_keeps_all_python() {
             );
         }
     }
+}
+
+#[test]
+fn partial_model_metadata_cohort_leaves_all_slots_with_the_worker() {
+    let group = "model-metadata-refresh";
+    let row = crate::periodic::steps::groups()
+        .into_iter()
+        .find(|row| row.group == group)
+        .unwrap();
+    let registry = Registry::new(vec![row.clone()]);
+    let entries: Vec<_> = crate::periodic::natives::NATIVE_STEPS
+        .iter()
+        .copied()
+        .filter(|entry| entry.group == group && entry.step != "fetch-models")
+        .collect();
+    assert_eq!(entries.len(), 2, "stage the two non-writing slots only");
+    super::bind_natives(
+        &registry,
+        &entries,
+        &unused(),
+        &BTreeSet::from(["ai"]),
+        true,
+    );
+
+    assert!(registry.bound_natives().is_empty());
+    assert_eq!(registry.groups(), [row]);
+    assert_eq!(
+        registry.statuses().refused_bindings,
+        [format!("{group}:cohort_incomplete")],
+    );
 }
 
 #[test]

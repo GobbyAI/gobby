@@ -265,7 +265,6 @@ pub fn production_registry(deps: &mut ServeDeps<'_>) -> Result<ToolRegistry, Reg
     ToolRegistry::new(production_families(deps))
 }
 
-#[cfg(unix)]
 pub(crate) fn registry_with_broker(
     deps: &mut ServeDeps<'_>,
     broker: crate::websocket::broker::BroadcastBroker,

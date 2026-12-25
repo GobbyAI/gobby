@@ -93,7 +93,18 @@ pub(crate) const NOTHING: Counts = Counts {
     handled: 0,
 };
 
+pub(crate) const SIX_CALLER_CONTEXTS: Counts = Counts {
+    asked: 6,
+    contexts: 6,
+    ..NOTHING
+};
+
 impl Counts {
+    pub(crate) fn with_policy_passes(mut self, passes: usize) -> Self {
+        self.ops = passes;
+        self
+    }
+
     /// One admitted call. The all-Proxy mount uses neither the op nor the endpoint.
     fn admitted(native_mount: bool) -> Self {
         let gateway = usize::from(native_mount);
@@ -622,7 +633,7 @@ fn a_break_glass_call_relays_whole_with_no_policy_op() {
 /// An agent's CLI-internal call skips the discovery rules only. An unmarked call and a
 /// wrapper's call meet them, the wrapper's even when it also claims to be CLI-internal.
 #[test]
-fn an_agents_cli_internal_call_skips_only_the_discovery_rules() {
+fn an_agents_cli_internal_call_exempts_only_the_guarded_schema_gate() {
     const GATE: &str = "fixture-schema-gate";
     const OTHER_RULE: &str = "fixture-refuse-payload";
     const REFUSED_PAYLOAD: &str = "refused by another rule";
@@ -644,9 +655,9 @@ fn an_agents_cli_internal_call_skips_only_the_discovery_rules() {
             GATE,
             json!({
                 "event": "before_tool",
-                "group": "progressive-discovery",
                 "when": format!(
-                    "tool_input.get('server_name') == '{RECORDING_SERVER}' and \
+                    "event.metadata.get('_cli_internal_request') is not True and \
+                     tool_input.get('server_name') == '{RECORDING_SERVER}' and \
                      '{RECORDING_SERVER}:{RECORDING_TOOL}' not in \
                      variables.get('unlocked_tools', [])"
                 ),

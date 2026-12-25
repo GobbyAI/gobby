@@ -1,7 +1,8 @@
 //! Dormant settlement of receipts for one admitted hook session.
 
+#[cfg(unix)]
+use std::fs::File;
 use std::{
-    fs::File,
     io::Read,
     path::{Component, Path},
 };
@@ -14,6 +15,7 @@ use gobby_ingress::{
     pipeline::DispatchError, receipt_settlement::acknowledge_locked, sessions::lookup::BoundSession,
 };
 use gobby_sessions::hook_rows::HookMutationScope;
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags, open, openat};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -54,7 +56,7 @@ pub(crate) async fn settle_session_receipts(
     let inbox = inbox.to_owned();
     let confirmed = tokio::task::spawn_blocking(move || confirmed_receipts(&inbox, prepared))
         .await
-        .map_err(settlement_unavailable)?;
+        .map_err(settlement_unavailable)??;
     let lock = SessionVariableMutation { session_id: id };
     for receipt in confirmed {
         let result = pool
@@ -98,15 +100,37 @@ async fn prepared_receipts(
         .collect()
 }
 
-fn confirmed_receipts(inbox: &Path, prepared: Vec<PreparedReceipt>) -> Vec<PreparedReceipt> {
+fn confirmed_receipts(
+    inbox: &Path,
+    prepared: Vec<PreparedReceipt>,
+) -> Result<Vec<PreparedReceipt>, DispatchError> {
+    #[cfg(unix)]
     let Ok(directory) = open(
         inbox,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    prepared
+    #[cfg(windows)]
+    let directory = gobby_core::files_home::held_folder::HeldFolder::hold(inbox)
+        .map_err(settlement_unavailable)?;
+
+    #[cfg(unix)]
+    let open_carrier = |name: &str| {
+        openat(
+            &directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()
+        .map(File::from)
+    };
+    #[cfg(windows)]
+    let open_carrier = |name: &str| directory.open(std::ffi::OsStr::new(name)).ok();
+
+    Ok(prepared
         .into_iter()
         .filter(|receipt| {
             let carrier = receipt.carrier.as_str();
@@ -119,15 +143,9 @@ fn confirmed_receipts(inbox: &Path, prepared: Vec<PreparedReceipt>) -> Vec<Prepa
             {
                 return false;
             }
-            let Ok(leaf) = openat(
-                &directory,
-                format!("{carrier}.json").as_str(),
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) else {
+            let Some(file) = open_carrier(&format!("{carrier}.json")) else {
                 return false;
             };
-            let file = File::from(leaf);
             if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
                 return false;
             }
@@ -148,7 +166,7 @@ fn confirmed_receipts(inbox: &Path, prepared: Vec<PreparedReceipt>) -> Vec<Prepa
                     && ack.delivery_generation == receipt.generation
             })
         })
-        .collect()
+        .collect())
 }
 
 async fn settle_in(

@@ -495,8 +495,11 @@ def test_only_runner_imports_worker() -> None:
         "gobby.worker.gate",
         "_start_code_index_tasks",
     )
-    assert code_index_import in hits
-    outside = [hit for hit in hits if hit != code_index_import and not _may_import_worker(hit[0])]
+    # Cron startup reads the native-owned handler exclusions from the worker gate.
+    cron_init_import = ("src/gobby/runner_init/cron.py", "gobby.worker.gate", "<module>")
+    allowed_imports = {code_index_import, cron_init_import}
+    assert allowed_imports.issubset(hits)
+    outside = [hit for hit in hits if hit not in allowed_imports and not _may_import_worker(hit[0])]
     assert outside == []
     runner_hits = {(module, scope) for rel, module, scope in hits if rel == "src/gobby/runner.py"}
     assert runner_hits == {

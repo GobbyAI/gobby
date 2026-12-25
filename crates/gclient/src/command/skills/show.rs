@@ -79,7 +79,7 @@ fn parse<'a>(
             }
             "--help" => help = true,
             "--json" => json = true,
-            _ => return Err(unknown_option(arg, USAGE, COMMAND)),
+            _ => return Err(unknown_option(arg, &["--help", "--json"], USAGE, COMMAND)),
         }
     }
     if help {

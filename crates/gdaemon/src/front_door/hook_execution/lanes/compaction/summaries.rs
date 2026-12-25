@@ -1,7 +1,8 @@
-//! Schedules a boundary summary beside the hook, which never waits for it. The summary keeps the
-//! write fence its hook was admitted under, so a lease that moved on refuses its write.
+//! A live hook schedules its boundary summary under its write fence. A detached replay
+//! owns the summary generation inside its deadline.
 
 use gobby_core::postgres_pool::FenceCapture;
+use gobby_core::route_family::BoxFut;
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::SessionServices;
 use gobby_sessions::hook_summary::HookSummaryOutcome;
@@ -50,5 +51,20 @@ impl CompactionSummaries for Summaries {
 impl SummaryScheduler for Summaries {
     fn schedule(&self, target: CompactionTarget) -> Result<(), HandlerError> {
         self.start(target)
+    }
+
+    fn generate_owned(&self, target: CompactionTarget) -> BoxFut<'_, Result<(), HandlerError>> {
+        Box::pin(async move {
+            let services = (self.services)().ok_or_else(|| HandlerError::SeamUnavailable {
+                message: "The session services are not bound".into(),
+            })?;
+            let outcome = services
+                .generate_owned_hook_summary(target.id, target.scope)
+                .await;
+            if outcome != HookSummaryOutcome::Stored {
+                tracing::warn!(session = %target.id, ?outcome, "no hook summary was stored");
+            }
+            Ok(())
+        })
     }
 }

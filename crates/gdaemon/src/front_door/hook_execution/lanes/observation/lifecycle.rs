@@ -233,6 +233,7 @@ impl LifecyclePort for DoorLifecycle {
                 key_machine: None,
                 agent_run: false,
                 replayed: false,
+                interaction_authority: None,
                 peer: None,
                 scope: EpochScope::Local,
                 hub: Some(self.hub),

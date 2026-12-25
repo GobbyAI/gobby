@@ -4,7 +4,9 @@ use super::mock_daemon;
 
 use mock_daemon::MockDaemon;
 
+#[cfg(unix)]
 use crossterm::event::{KeyCode, KeyModifiers};
+#[cfg(unix)]
 use gobby_client::app::run_live_loop;
 use gobby_client::daemon::{
     Answer, Daemon, DaemonError, EventReceiver, Generation, KillOutcome, LiveDaemon, Page,
@@ -14,24 +16,36 @@ use gobby_client::daemon::{
 use gobby_client::teardown::{
     shutdown, ModeBackend, RecordingBackend, ShutdownWorkspace, TerminalGuard,
 };
+#[cfg(unix)]
 use gobby_client::ui::Chrome;
+#[cfg(unix)]
 use gobby_client::Workspace;
+#[cfg(unix)]
 use gobby_terminal::input::TerminalKey;
+#[cfg(unix)]
 use gobby_terminal::raw_input::RawInputEvent;
-use ratatui::backend::TestBackend;
-use ratatui::Terminal;
+#[cfg(unix)]
+use ratatui::{backend::TestBackend, Terminal};
 use serde_json::{json, Value};
 use std::future::pending;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use tokio::sync::mpsc;
-use tokio::time::{timeout, timeout_at, Duration, Instant};
+#[cfg(unix)]
+use tokio::time::{timeout, timeout_at};
+use tokio::time::{Duration, Instant};
+#[cfg(unix)]
 use tracing::instrument::WithSubscriber;
+#[cfg(unix)]
 use tracing::{Event, Subscriber};
+#[cfg(unix)]
 use tracing_subscriber::layer::Context as LayerContext;
+#[cfg(unix)]
 use tracing_subscriber::prelude::*;
+#[cfg(unix)]
 use tracing_subscriber::Layer;
 
 static PROCESS_SIGNAL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -40,6 +54,7 @@ static PROCESS_SIGNAL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::co
 /// `project` and give the workspace a Gobby home, so the loop projects that
 /// tab instead of spawning a shell. Keep the returned home alive for the
 /// loop's lifetime.
+#[cfg(unix)]
 fn pin_tab(
     mock: &MockDaemon,
     workspace: &mut Workspace<LiveDaemon>,
@@ -705,13 +720,16 @@ impl ModeBackend for TraceModeBackend {
 }
 
 #[derive(Clone)]
+#[cfg(unix)]
 struct LifecycleLayer(Arc<Mutex<Vec<String>>>);
 
 #[derive(Default)]
+#[cfg(unix)]
 struct LifecycleVisitor {
     stage: Option<String>,
 }
 
+#[cfg(unix)]
 impl tracing::field::Visit for LifecycleVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "lifecycle_stage" {
@@ -726,6 +744,7 @@ impl tracing::field::Visit for LifecycleVisitor {
     }
 }
 
+#[cfg(unix)]
 impl<S> Layer<S> for LifecycleLayer
 where
     S: Subscriber,
@@ -740,6 +759,7 @@ where
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(unix)]
 enum LiveShutdownStall {
     Detach,
     ReconnectJoin,
@@ -748,11 +768,13 @@ enum LiveShutdownStall {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(unix)]
 enum LiveShutdownTrigger {
     Quit,
     Sigterm,
 }
 
+#[cfg(unix)]
 impl LiveShutdownTrigger {
     fn reason(self) -> &'static str {
         match self {
@@ -762,6 +784,7 @@ impl LiveShutdownTrigger {
     }
 }
 
+#[cfg(unix)]
 impl LiveShutdownStall {
     fn close_stage(self) -> Option<&'static str> {
         match self {
@@ -773,6 +796,7 @@ impl LiveShutdownStall {
     }
 }
 
+#[cfg(unix)]
 async fn wait_for_live_readiness(mock: &MockDaemon, terminal_id: &str) {
     // Readiness is separate from the bounded input and shutdown assertions.
     mock.wait_for_request(|request| {
@@ -786,6 +810,7 @@ async fn wait_for_live_readiness(mock: &MockDaemon, terminal_id: &str) {
     .await;
 }
 
+#[cfg(unix)]
 async fn wait_for_trace_stage(trace: &Arc<Mutex<Vec<String>>>, stage: &str) {
     timeout(Duration::from_secs(1), async {
         loop {
@@ -799,6 +824,7 @@ async fn wait_for_trace_stage(trace: &Arc<Mutex<Vec<String>>>, stage: &str) {
     .unwrap_or_else(|_| panic!("timed out waiting for the {stage} trace"));
 }
 
+#[cfg(unix)]
 async fn send_key(input: &mpsc::Sender<RawInputEvent>, code: KeyCode, modifiers: KeyModifiers) {
     input
         .send(RawInputEvent::Key(TerminalKey::new(code, modifiers)))
@@ -806,6 +832,7 @@ async fn send_key(input: &mpsc::Sender<RawInputEvent>, code: KeyCode, modifiers:
         .expect("live loop input");
 }
 
+#[cfg(unix)]
 async fn send_process_signal(signal: &str) {
     // Awaited, not blocking: a synchronous wait here would park the test's
     // single-threaded runtime while the signal is delivered.
@@ -818,6 +845,7 @@ async fn send_process_signal(signal: &str) {
     assert!(status.success(), "kill {signal} failed: {status}");
 }
 
+#[cfg(unix)]
 async fn assert_live_shutdown_stall(trigger: LiveShutdownTrigger, stall: LiveShutdownStall) {
     let mock = MockDaemon::start("shutdown-token").await;
     mock.use_unique_attachment_ids();
@@ -982,6 +1010,7 @@ async fn assert_live_shutdown_stall(trigger: LiveShutdownTrigger, stall: LiveShu
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(unix)]
 enum LiveExitCause {
     Quit,
     Sigint,
@@ -990,6 +1019,7 @@ enum LiveExitCause {
     QuitDuringDaemonLoss,
 }
 
+#[cfg(unix)]
 impl LiveExitCause {
     fn reason(self) -> &'static str {
         match self {
@@ -1000,6 +1030,7 @@ impl LiveExitCause {
     }
 }
 
+#[cfg(unix)]
 async fn assert_live_exit_trace(cause: LiveExitCause, trace: Arc<Mutex<Vec<String>>>) {
     let mock = MockDaemon::start("exit-token").await;
     mock.use_unique_attachment_ids();
@@ -1161,6 +1192,7 @@ async fn graceful_exit_releases_and_detaches_within_deadline() {
         ]
     );
 
+    #[cfg(unix)]
     for trigger in [LiveShutdownTrigger::Quit, LiveShutdownTrigger::Sigterm] {
         for stall in [
             LiveShutdownStall::Detach,
@@ -1261,6 +1293,7 @@ async fn live_daemon_expired_close_latches_before_returning() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn every_exit_cause_uses_one_shutdown_seam() {
     let _signal_test = PROCESS_SIGNAL_TEST_LOCK.lock().await;
     let trace = Arc::new(Mutex::new(Vec::new()));

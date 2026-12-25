@@ -1,3 +1,4 @@
+use crate::wake_host::LedgerProbe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
@@ -48,6 +49,7 @@ impl ComposerRelease for BoundRelease {
 
 struct Fixture {
     _home: tempfile::TempDir,
+    _feed: ComposerFeed,
     registration: ToolRegistry,
     release: Arc<BoundRelease>,
     wake: TerminalHandles,
@@ -103,6 +105,7 @@ impl Fixture {
             extensions,
         });
         let handles = LaneHandles {
+            comms_mirror_read: None,
             pool: Arc::clone(&pool),
             home: path.clone(),
             user_home: path.clone(),
@@ -127,9 +130,12 @@ impl Fixture {
                 |_| Box::pin(async {}),
             )),
         };
-        let wake = terminal_handles(&context, &handles, Weak::new()).context("wake handles")?;
+        let mut feed = None;
+        let wake = terminal_handles(&context, &handles, Weak::new(), &mut feed)
+            .context("wake handles")?;
         Ok(Self {
             _home: home,
+            _feed: feed.context("composer feed")?,
             registration,
             release,
             wake,

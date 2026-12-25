@@ -7,6 +7,24 @@ fn rejects_unregistered_machine_key() {
 }
 
 #[test]
+fn plan_file_limit_is_dormant_until_python_config_readers_are_withdrawn() {
+    use crate::config::{is_registered_runtime_key, plan_file_limit, public_config_schema};
+
+    assert!(!is_registered_runtime_key(plan_file_limit::KEY));
+    assert!(
+        public_config_schema()["properties"]
+            .get(plan_file_limit::KEY)
+            .is_none()
+    );
+    assert_eq!(plan_file_limit::effective(None), plan_file_limit::DEFAULT);
+    assert_eq!(plan_file_limit::effective(Some(&serde_json::json!(1))), 1);
+    assert_eq!(
+        plan_file_limit::effective(Some(&serde_json::json!(plan_file_limit::MAXIMUM + 1))),
+        plan_file_limit::DEFAULT
+    );
+}
+
+#[test]
 fn retired_init_activity_grace_key_is_unregistered() {
     use crate::config::is_registered_runtime_key;
 

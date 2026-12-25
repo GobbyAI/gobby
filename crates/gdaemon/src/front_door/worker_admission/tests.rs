@@ -18,6 +18,8 @@ use gobby_core::recovery_step::RecoverySlot;
 mod auth_order;
 #[path = "fence.rs"]
 mod fence;
+#[path = "native_hooks.rs"]
+mod native_hooks;
 
 struct Worker {
     state: FrontDoorState,
@@ -1199,4 +1201,89 @@ async fn python_worker_without_an_admission_watch_can_forward_writes() {
         StatusCode::OK
     );
     assert_eq!(worker.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unbound_leg_cannot_finalize_after_its_generation_retires() {
+    let (writer, admission) = AdmissionWriter::new();
+    let generation = 1;
+    writer.reset(generation);
+    assert_eq!(admission.snapshot().state, AdmissionState::Unbound);
+    let old_leg = super::worker_admission::LegFence::capture(&admission);
+
+    writer.bound(generation);
+    assert_eq!(admission.snapshot().state, AdmissionState::Pending);
+    writer.reset(generation);
+    writer.bound(generation);
+    assert_eq!(admission.snapshot().generation, generation);
+    assert_eq!(admission.snapshot().state, AdmissionState::Unbound);
+    assert!(
+        matches!(
+            futures_util::poll!(std::pin::pin!(admission.wait_open(generation))),
+            Poll::Ready(Err(super::worker_admission::Superseded)),
+        ),
+        "the watch reports same-generation retirement instead of waiting for open"
+    );
+    writer.carry_set(generation, true, None);
+    assert!(!writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+    assert!(!writer.worker_serving(generation));
+    assert!(!old_leg.allows_interaction());
+
+    open(&writer, generation + 1);
+    assert!(super::worker_admission::LegFence::capture(&admission).allows_interaction());
+    assert!(!old_leg.allows_interaction());
+}
+
+#[tokio::test]
+async fn new_generation_reset_latches_the_open_generation() {
+    let after_reset = reset_latches_open_generation(2).await;
+    assert_eq!(after_reset.generation, 2);
+    assert_eq!(after_reset.state, AdmissionState::Unbound);
+}
+
+#[tokio::test]
+async fn same_generation_reset_latches_the_open_generation() {
+    let after_reset = reset_latches_open_generation(1).await;
+    assert_eq!(after_reset.generation, 1);
+    assert_eq!(after_reset.state, AdmissionState::Unbound);
+}
+
+async fn reset_latches_open_generation(next_generation: u64) -> super::worker_admission::Admission {
+    let (writer, admission) = AdmissionWriter::new();
+    let generation = 1;
+    let bound = std::time::Duration::from_secs(5);
+    open(&writer, generation);
+    let old_leg = super::worker_admission::LegFence::capture(&admission);
+    assert!(old_leg.allows_interaction());
+    let guard = admission.lock_interaction_finalization().await;
+    let reset = writer.reset_after_commits(next_generation, tokio::time::Instant::now() + bound);
+    tokio::pin!(reset);
+    assert_eq!(futures_util::poll!(&mut reset), Poll::Pending);
+
+    let during_reset = admission.snapshot();
+    assert_eq!(during_reset.generation, generation);
+    assert_eq!(during_reset.state, AdmissionState::Open);
+    assert!(during_reset.opened_worker_live);
+    assert!(
+        !old_leg.allows_interaction(),
+        "reset latches the old leg before publishing"
+    );
+    drop(guard);
+
+    tokio::time::timeout(bound, reset)
+        .await
+        .expect("reset publishes after the guard is released");
+    assert!(
+        tokio::time::timeout(bound, admission.wait_open(generation))
+            .await
+            .expect("the watch resolves after retirement")
+            .is_err()
+    );
+    let after_reset = admission.snapshot();
+
+    if next_generation != generation {
+        open(&writer, next_generation);
+        assert!(super::worker_admission::LegFence::capture(&admission).allows_interaction());
+    }
+    after_reset
 }

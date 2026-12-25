@@ -17,7 +17,9 @@ use uuid::Uuid;
 use super::acp::{self, AcpProvider};
 use super::capabilities::provider_capabilities;
 use super::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
-use super::degradation::{ContextEffect, ContextError, ContextPiece, page_context};
+use super::degradation::{
+    AdapterDegradation, ContextEffect, ContextError, ContextPiece, page_context,
+};
 use super::help_routing::HelpRouting;
 use super::system_message_has_session_banner;
 use crate::envelope::{AdapterDelivery, truthy};
@@ -92,6 +94,7 @@ impl From<io::Error> for AgyError {
 fn render_unqueued(
     hook_type: &str,
     response: &HookResponse,
+    record: &dyn Fn(AdapterDegradation<'_>),
 ) -> Result<Map<String, Value>, ContextError> {
     contract::render(
         hook_type,
@@ -99,7 +102,7 @@ fn render_unqueued(
         &mut |parts: &[ContextPart]| {
             page_context(parts, None, ADDITIONAL_CONTEXT_LIMIT, |_| Ok(()))
         },
-        &|_| {},
+        record,
     )
 }
 
@@ -162,6 +165,7 @@ pub struct AgyAdapter<'a> {
     origin: EpochScope,
     admission: AgyAdmission,
     help: &'a dyn HelpRouting,
+    recorder: Option<&'a dyn Fn(AdapterDegradation<'_>)>,
 }
 
 impl<'a> AgyAdapter<'a> {
@@ -172,6 +176,22 @@ impl<'a> AgyAdapter<'a> {
             origin,
             admission,
             help,
+            recorder: None,
+        }
+    }
+
+    /// Attach the caller-owned diagnostic sink without taking a logging dependency.
+    pub fn with_degradation_recorder(
+        mut self,
+        recorder: &'a dyn Fn(AdapterDegradation<'_>),
+    ) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    fn record(&self, degradation: AdapterDegradation<'_>) {
+        if let Some(recorder) = self.recorder {
+            recorder(degradation);
         }
     }
 
@@ -286,7 +306,9 @@ impl<'a> AgyAdapter<'a> {
         hook_type: &str,
         response: HookResponse,
     ) -> Result<Map<String, Value>, ContextError> {
-        render_unqueued(hook_type, &response)
+        render_unqueued(hook_type, &response, &|degradation| {
+            self.record(degradation)
+        })
     }
 
     /// The response for callers holding the session's carried context queue. `pending` is
@@ -307,7 +329,7 @@ impl<'a> AgyAdapter<'a> {
             &mut |parts: &[ContextPart]| {
                 page_context(parts, pending.take().flatten(), limit, &mut effect)
             },
-            &|_| {},
+            &|degradation| self.record(degradation),
         )
     }
 
@@ -329,7 +351,7 @@ impl<'a> AgyAdapter<'a> {
         };
         let hook = render_hook(delivery);
         let render = |response: HookResponse| -> Result<Value, AgyError> {
-            match render_unqueued(hook, &response) {
+            match render_unqueued(hook, &response, &|degradation| self.record(degradation)) {
                 Ok(rendered) => Ok(Value::Object(rendered)),
                 Err(cause) => Err(AgyError::Context {
                     response: Box::new(response),
@@ -567,7 +589,7 @@ mod force_continue_tests {
             ..Default::default()
         };
         assert_eq!(
-            render_unqueued("PostInvocation", &typed_response).unwrap(),
+            render_unqueued("PostInvocation", &typed_response, &|_| {}).unwrap(),
             response()
         );
 
@@ -577,7 +599,7 @@ mod force_continue_tests {
         let mut expected = response();
         expected.remove("terminationBehavior");
         assert_eq!(
-            render_unqueued("PostInvocation", &typed_response).unwrap(),
+            render_unqueued("PostInvocation", &typed_response, &|_| {}).unwrap(),
             expected
         );
 
@@ -585,7 +607,7 @@ mod force_continue_tests {
             .metadata
             .insert(FORCE_CONTINUE_BUDGET.into(), json!(1));
         assert_eq!(
-            render_unqueued("PostInvocation", &typed_response).unwrap(),
+            render_unqueued("PostInvocation", &typed_response, &|_| {}).unwrap(),
             response()
         );
     }

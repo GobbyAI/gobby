@@ -3,25 +3,23 @@
 use std::fs::File;
 use std::io;
 use std::mem::{offset_of, size_of};
-use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::os::windows::io::AsRawHandle as _;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, LocalFree,
-};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-    GetTokenInformation, INHERIT_ONLY_ACE, IsValidAcl, IsValidSid, IsWellKnownSid,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SID, TOKEN_QUERY, TOKEN_USER,
-    TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinLocalSystemSid,
+    INHERIT_ONLY_ACE, IsValidAcl, IsValidSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID,
+    SID, TOKEN_USER, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES,
     FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+use crate::windows_security::{SecurityDescriptor, process_user};
 
 const MUTATE: u32 = GENERIC_ALL
     | GENERIC_WRITE
@@ -33,15 +31,6 @@ const MUTATE: u32 = GENERIC_ALL
     | FILE_WRITE_EA
     | WRITE_DAC
     | WRITE_OWNER;
-
-struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
-
-impl Drop for SecurityDescriptor {
-    fn drop(&mut self) {
-        // SAFETY: GetSecurityInfo returned this allocation for the caller to free.
-        unsafe { LocalFree(self.0) };
-    }
-}
 
 pub(super) fn require_private_writer(directory: &File) -> io::Result<()> {
     let mut descriptor = ptr::null_mut();
@@ -82,49 +71,6 @@ pub(super) fn require_private_writer(directory: &File) -> io::Result<()> {
         check_ace(dacl, index, owner)?;
     }
     Ok(())
-}
-
-fn process_user() -> io::Result<Vec<usize>> {
-    let mut raw_token = ptr::null_mut();
-    // SAFETY: this call borrows the current-process pseudohandle and fills raw_token.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: OpenProcessToken succeeded and returned an owned handle.
-    let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
-    let mut size = 0;
-    // SAFETY: a null buffer with length zero queries the required size.
-    unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            ptr::null_mut(),
-            0,
-            &mut size,
-        )
-    };
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
-        || (size as usize) < size_of::<TOKEN_USER>()
-    {
-        return Err(error);
-    }
-    let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-    let mut written = 0;
-    // SAFETY: buffer has the size requested by Windows and TOKEN_USER alignment.
-    let ok = unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            size,
-            &mut written,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(buffer)
 }
 
 fn check_ace(dacl: *const ACL, index: u32, owner: PSID) -> io::Result<()> {

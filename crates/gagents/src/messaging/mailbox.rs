@@ -1,5 +1,6 @@
 //! Shared mailbox row model and transactional storage.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -81,6 +82,25 @@ pub struct WakeOutcome {
     pub session_id: Uuid,
     pub delivered: bool,
     pub details: Value,
+}
+
+/// A committed notice row and whether mailbox delivery already satisfied its wake.
+pub struct NoticeRecipient {
+    pub message_id: Uuid,
+    pub session_id: Uuid,
+    pub mailbox_consumed: bool,
+}
+
+/// The parts of a notice send that remain known if its dispatch wait is cancelled.
+#[derive(Default)]
+pub struct NoticeWakeProgress {
+    recipients: Vec<NoticeRecipient>,
+}
+
+impl NoticeWakeProgress {
+    pub fn recipients(&self) -> &[NoticeRecipient] {
+        &self.recipients
+    }
 }
 
 /// The committed wake dispatch port, backed by the worker until terminal takeover.
@@ -180,10 +200,7 @@ impl Mailbox {
     }
 
     pub async fn pending(&self, session_id: Uuid) -> Result<Vec<Message>, DomainError> {
-        self.pool
-            .transaction(None, async |tx| pending_in(tx, session_id).await)
-            .await
-            .map_err(DomainError::internal)
+        read_pending(&self.pool, session_id).await
     }
 
     pub async fn pending_count(&self, session_id: Uuid) -> Result<u64, DomainError> {
@@ -488,6 +505,17 @@ impl Mailbox {
         attachment: Option<&AttachmentDraft<'_>>,
         back_fence: Option<BackFence<'_>>,
     ) -> Result<Option<Vec<WakeOutcome>>, DomainError> {
+        self.persist_and_dispatch_observed(messages, attachment, back_fence, None)
+            .await
+    }
+
+    pub(crate) async fn persist_and_dispatch_observed(
+        &self,
+        messages: &[Message],
+        attachment: Option<&AttachmentDraft<'_>>,
+        back_fence: Option<BackFence<'_>>,
+        mut notice: Option<&mut NoticeWakeProgress>,
+    ) -> Result<Option<Vec<WakeOutcome>>, DomainError> {
         let persisted = self
             .pool
             .transaction(None, async |tx| {
@@ -535,7 +563,21 @@ impl Mailbox {
             })
             .await;
         match persisted {
-            Ok(()) => self.dispatch_mailbox_wakes(messages).await.map(Some),
+            Ok(()) => {
+                if let Some(progress) = notice.as_deref_mut() {
+                    progress.recipients = messages
+                        .iter()
+                        .map(|message| NoticeRecipient {
+                            message_id: message.id,
+                            session_id: message.to_session,
+                            mailbox_consumed: false,
+                        })
+                        .collect();
+                }
+                self.dispatch_mailbox_wakes_observed(messages, notice)
+                    .await
+                    .map(Some)
+            }
             Err(PersistError::BackSuperseded) => Ok(None),
             Err(PersistError::Database(error)) => Err(DomainError::internal(error)),
         }
@@ -545,6 +587,14 @@ impl Mailbox {
     pub async fn dispatch_mailbox_wakes(
         &self,
         messages: &[Message],
+    ) -> Result<Vec<WakeOutcome>, DomainError> {
+        self.dispatch_mailbox_wakes_observed(messages, None).await
+    }
+
+    async fn dispatch_mailbox_wakes_observed(
+        &self,
+        messages: &[Message],
+        notice: Option<&mut NoticeWakeProgress>,
     ) -> Result<Vec<WakeOutcome>, DomainError> {
         if messages.is_empty() {
             return Ok(Vec::new());
@@ -564,6 +614,12 @@ impl Mailbox {
             })
             .await
             .map_err(DomainError::internal)?;
+        if let Some(progress) = notice {
+            let owed_ids: HashSet<_> = owed.iter().map(|message| message.id).collect();
+            for recipient in &mut progress.recipients {
+                recipient.mailbox_consumed = !owed_ids.contains(&recipient.message_id);
+            }
+        }
         if owed.is_empty() {
             return Ok(Vec::new());
         }
@@ -672,6 +728,32 @@ pub(crate) async fn get_in(
         &[&id],
     )
     .await
+}
+
+/// Read the recipient's pending mailbox without acknowledging its messages.
+pub async fn read_pending(pool: &Pool, session_id: Uuid) -> Result<Vec<Message>, DomainError> {
+    pool.transaction(None, async |tx| pending_in(tx, session_id).await)
+        .await
+        .map_err(DomainError::internal)
+}
+
+/// Return the supplied IDs that still belong to the recipient's pending mailbox.
+pub async fn pending_ids_in(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<Uuid>, TransactionError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = tx
+        .query(
+            "SELECT id FROM inter_session_messages
+             WHERE to_session = $1 AND delivered_at IS NULL AND id = ANY($2::uuid[])",
+            &[&session_id, &ids],
+        )
+        .await?;
+    Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 
 /// Pending mailbox in send order, with ID breaking equal timestamps.

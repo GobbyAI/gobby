@@ -160,7 +160,16 @@ impl BackendSupervisor {
             self.cut_on_exit(exit);
             // Clear the worker's readiness before draining the lease's periodic and exchange work.
             if let Some(driver) = self.recovery_driver() {
-                driver.note_child_exited(&**shared());
+                pulse
+                    .through(
+                        exit,
+                        driver.note_child_exited_after_commits(
+                            &**shared(),
+                            tokio::time::Instant::now()
+                                + crate::lifecycle::stop::budget::TEARDOWN_END,
+                        ),
+                    )
+                    .await;
             }
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
             let cut_end = pulse.through(exit, self.end_lease_work(exit)).await;

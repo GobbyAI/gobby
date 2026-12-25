@@ -3,20 +3,19 @@ use std::num::ParseIntError;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gobby_core::config::{ConfigSource, DaemonServedConfig};
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 use gobby_core::postgres::has_unrecognized_ssl_mode;
 use gobby_core::postgres::{TlsFallback, connect_readwrite_without_grant_reporting_tls_fallback};
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 use gobby_core::postgres_pool::Pool;
 
 use super::readiness::{ReadinessConfig, RedactedSecret};
 
-#[cfg(any(unix, test))]
 const TARGET: &str = "gobby.daemon";
 
 #[derive(PartialEq, Eq)]
 enum Diagnostic {
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     UnrecognizedSslMode,
     TlsFallback(TlsFallback),
     TailscaleNodeNameUnavailable,
@@ -41,7 +40,7 @@ impl StartupDiagnostics {
         self.record(Diagnostic::TailscaleNodeNameUnavailable);
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     pub(crate) fn build_serve_pool(&self, url: &str) -> anyhow::Result<Pool> {
         let pool = crate::native_pools::build_serve(url)?;
         if has_unrecognized_ssl_mode(url) {
@@ -83,12 +82,12 @@ impl StartupDiagnostics {
         }
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) fn emit(&self) {
         let pending =
             std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
         for diagnostic in pending {
             match diagnostic {
+                #[cfg(any(unix, windows, test))]
                 Diagnostic::UnrecognizedSslMode => tracing::debug!(
                     target: TARGET,
                     "unrecognized PostgreSQL sslmode value `<redacted>`; using parser default"

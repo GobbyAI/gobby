@@ -41,6 +41,12 @@ const KEYS: [&str; 6] = [
     FALKOR_PASSWORD_KEY,
     FALKOR_GRAPH_KEY,
 ];
+const NATIVE_FAILURE_KEYS: [&str; 3] = {
+    use crate::front_door::hook_runtime::pre_dispatch_failure::{
+        DEADLINE_KEY, QUEUE_CAPACITY_KEY, WRITERS_KEY,
+    };
+    [WRITERS_KEY, QUEUE_CAPACITY_KEY, DEADLINE_KEY]
+};
 const DEFAULT_FALKOR_HOST: &str = "127.0.0.1";
 const DEFAULT_GRAPH: &str = "gobby_kg";
 const SECRET_REFERENCE_PREFIX: &str = "$secret:";
@@ -250,6 +256,7 @@ pub struct StoredConfigReader {
     pool: Arc<Pool>,
     secrets: SecretStore,
     diagnostics: Option<super::diagnostics::StartupDiagnostics>,
+    native_gateway: Option<Arc<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>>,
 }
 
 impl StoredConfigReader {
@@ -258,10 +265,19 @@ impl StoredConfigReader {
             pool,
             secrets,
             diagnostics: None,
+            native_gateway: None,
         }
     }
 
-    #[cfg(unix)]
+    pub(crate) fn with_native_gateway(
+        mut self,
+        gateway: Option<Arc<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>>,
+    ) -> Self {
+        self.native_gateway = gateway;
+        self
+    }
+
+    #[cfg(any(unix, windows))]
     pub(crate) fn with_startup_diagnostics(
         mut self,
         diagnostics: super::diagnostics::StartupDiagnostics,
@@ -286,7 +302,11 @@ impl StoredConfigReader {
             .transpose()?;
         let query = "SELECT key, value FROM config_store WHERE key = ANY($1)";
         let mut rows = BTreeMap::new();
-        for row in transaction.query(query, &[&KEYS.as_slice()]).await? {
+        let mut keys = KEYS.to_vec();
+        if self.native_gateway.is_some() {
+            keys.extend(NATIVE_FAILURE_KEYS);
+        }
+        for row in transaction.query(query, &[&keys]).await? {
             rows.insert(row.try_get("key")?, row.try_get("value")?);
         }
         transaction.commit().await?;
@@ -338,6 +358,21 @@ impl ReadinessConfigReader for StoredConfigReader {
             "Configuration revision is outside the safe domain: {revision}"
         );
         let test_mode = stored_test_mode(rows.remove(TEST_MODE_KEY).as_deref());
+        let writer_settings = if self.native_gateway.is_some() {
+            use crate::front_door::hook_runtime::pre_dispatch_failure::FailureWriterSettings;
+
+            let invalid = |key| anyhow!("Invalid Native pre-dispatch writer setting {key}");
+            let mut settings = serde_json::Map::new();
+            for key in NATIVE_FAILURE_KEYS {
+                if let Some(raw) = rows.remove(key) {
+                    let value = serde_json::from_str(&raw).map_err(|_| invalid(key))?;
+                    settings.insert(key.to_owned(), value);
+                }
+            }
+            Some(FailureWriterSettings::from_values(&settings).map_err(invalid)?)
+        } else {
+            None
+        };
         let mut decoded: BTreeMap<String, Option<String>> = rows
             .iter()
             .map(|(key, raw)| (key.clone(), decode_config_value(raw)))
@@ -349,6 +384,15 @@ impl ReadinessConfigReader for StoredConfigReader {
             check_present_values(&decoded).map_err(|text| anyhow!(text))?;
             self.password(decoded.remove(FALKOR_PASSWORD_KEY)).await?
         };
+        if let Some(gateway) = &self.native_gateway
+            && let Some(settings) = writer_settings
+            && gateway.failure_writer.get().is_none()
+        {
+            use crate::front_door::hook_runtime::pre_dispatch_failure::FailureWriter;
+
+            let writer = FailureWriter::new(Arc::clone(&self.pool), settings)?;
+            let _ = gateway.failure_writer.set(Arc::new(writer));
+        }
         let values = decoded
             .into_iter()
             .filter_map(|(key, value)| value.map(|value| (key, value)))
@@ -382,18 +426,27 @@ impl fmt::Debug for ProbeError {
 
 /// The fixed text for a probe or read error's class, never its Display chain.
 pub fn postgres_error_class(error: &ProbeError) -> String {
-    let class = match error {
-        ProbeError::Database(source) => match source.code() {
-            Some(code) => return format!("SQLSTATE {}", code.code()),
-            None if source.is_closed() => "connection closed",
-            None => "database error",
-        },
-        ProbeError::Pool(PoolError::Unavailable { .. }) => "pool unavailable",
-        ProbeError::Pool(PoolError::RuntimeRoleUnavailable { .. }) => "runtime role unavailable",
-        ProbeError::Pool(PoolError::AcquireTimeout) => "pool timeout",
-        ProbeError::Pool(_) => "pool error",
-    };
-    class.to_owned()
+    match error {
+        ProbeError::Database(error) => database_error_class(error),
+        ProbeError::Pool(error) => pool_error_class(error).to_owned(),
+    }
+}
+
+pub(crate) fn database_error_class(error: &deadpool_postgres::tokio_postgres::Error) -> String {
+    match error.code() {
+        Some(code) => format!("SQLSTATE {}", code.code()),
+        None if error.is_closed() => "connection closed".into(),
+        None => "database error".into(),
+    }
+}
+
+pub(crate) fn pool_error_class(error: &PoolError) -> &'static str {
+    match error {
+        PoolError::Unavailable { .. } => "pool unavailable",
+        PoolError::RuntimeRoleUnavailable { .. } => "runtime role unavailable",
+        PoolError::AcquireTimeout => "pool timeout",
+        _ => "pool error",
+    }
 }
 
 /// One attempt's probes.

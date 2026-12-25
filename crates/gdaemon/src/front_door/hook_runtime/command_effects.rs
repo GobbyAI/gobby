@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-pub(super) fn command_host(
+pub(crate) fn command_host(
     pool: Arc<Pool>,
     home: PathBuf,
     mut environment: ProviderEnvironment,
@@ -43,11 +43,12 @@ pub(super) fn command_host(
     Arc::new(Host {
         materializer: ScriptMaterializer::new(registry, home, children),
         mailbox: Mailbox::new(Arc::clone(&pool), Arc::new(NoWake)),
-        pool,
         runner: Arc::new(runner::Runner {
             environment,
             watchdog,
+            pool: Arc::clone(&pool),
         }),
+        pool,
     })
 }
 

@@ -409,6 +409,7 @@ fn a_failed_index_pin_undoes_the_create() -> Result<()> {
 /// Pin 4: a checkout whose branch moves while it is created is removed, and its branch is kept
 /// where it moved to (ruling 509b140c). A post-checkout hook in the repository moves it.
 #[test]
+#[cfg(unix)]
 fn a_checkout_that_moves_during_create_is_removed_and_its_branch_kept() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 

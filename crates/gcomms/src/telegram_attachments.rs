@@ -34,13 +34,14 @@ const UNSAFE_FILE_PATH: &str =
 /// Numbers each download's temporary file, so two downloads never share one.
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// Sends `file` as a photo, a voice note or a document, its caption the message's first
-/// labeled chunk; any further chunks follow as messages. The media message's id.
+/// Sends `bytes` as a photo, a voice note or a document, its caption the message's first
+/// labeled chunk; any further chunks follow as messages. The media message's id. Each retry
+/// builds its part from the same slice; nothing is reopened.
 pub(crate) async fn send_attachment(
     http: &TelegramHttp,
     message: &OutboundMessage,
     attachment: &OutboundAttachment,
-    file: &Path,
+    bytes: &[u8],
 ) -> Result<Option<String>, AdapterError> {
     let chat_id = message.platform_destination.as_str();
     if chat_id.is_empty() {
@@ -48,12 +49,6 @@ pub(crate) async fn send_attachment(
             "No platform_destination provided in message metadata for telegram",
         ));
     }
-    let bytes = tokio::fs::read(file).await.map_err(|error| {
-        AdapterError::Platform(format!(
-            "could not read the attachment file: {}",
-            error.kind()
-        ))
-    })?;
     let metadata = &message.metadata;
     let content_type = attachment.content_type.as_str();
     let voice = content_type == "audio/ogg" && metadata.get("voice_note") == Some(&json!(true));
@@ -85,7 +80,7 @@ pub(crate) async fn send_attachment(
     let filename = form_filename(&attachment.filename);
     // A form is consumed by its request, so each attempt builds its own.
     let form = || -> Result<Form, TelegramHttpError> {
-        let part = Part::bytes(bytes.clone())
+        let part = Part::bytes(bytes.to_vec())
             .file_name(filename.clone())
             .mime_str(content_type)
             .map_err(|_| TelegramHttpError::Failed)?;

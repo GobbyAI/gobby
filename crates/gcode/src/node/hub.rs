@@ -21,6 +21,15 @@ pub mod family_invalidate;
 pub mod family_lifecycle;
 pub mod family_search;
 pub mod graph_views;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Decision state is used when community label policy is wired"
+    )
+)]
+pub(crate) mod job_labels;
+pub use job_labels::{LabelReport, label_project};
 pub mod job_maintenance;
 pub mod job_prune;
 pub mod job_reconcile;

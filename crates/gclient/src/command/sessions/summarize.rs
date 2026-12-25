@@ -18,6 +18,7 @@ use super::{
     choice, list_rows, missing_value, no_value, nonempty, option_parts, stdout, usage, SHOW_PATH,
 };
 use crate::command::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use crate::command::option_suggestion::no_such_option;
 
 const SYNTAX: &str = "Usage: gobby sessions summarize [OPTIONS] [NOTES_ARG]";
 const COMMAND: &str = "sessions summarize";
@@ -119,7 +120,10 @@ fn parse(arguments: &[String]) -> Result<Request<'_>, OperatorOutput> {
             "--output" => &mut output,
             "--path" => &mut path,
             "--notes" => &mut notes,
-            _ => return Err(invalid(&format!("No such option '{flag}'."))),
+            _ => {
+                let long_options = ["--help", "--notes", "--output", "--path", "--session-id"];
+                return Err(invalid(&no_such_option(flag, &long_options)));
+            }
         };
         let value = attached
             .or_else(|| remaining.next())

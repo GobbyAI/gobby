@@ -64,7 +64,9 @@ fn hold_tool(interactions: &Arc<NativeInteractions>) -> tokio::task::JoinHandle<
             name: "Bash",
             arguments: &arguments,
         };
-        interactions.resolve(SESSION, "claude", tool).await
+        interactions
+            .resolve_with(SESSION, "claude", tool, None)
+            .await
     })
 }
 
@@ -156,7 +158,9 @@ async fn serial_db_held_question_is_stored_and_answered_unpublished() -> Result<
         let question = Interaction::Question {
             question: &question,
         };
-        interactions.resolve(SESSION, "codex", question).await
+        interactions
+            .resolve_with(SESSION, "codex", question, None)
+            .await
     });
     let id = pending_id(&db).await?;
     assert_eq!(

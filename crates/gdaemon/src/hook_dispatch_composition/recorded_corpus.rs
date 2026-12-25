@@ -2086,6 +2086,7 @@ impl DeferredMaterialization for GrokReplayActivation<'_> {
                     admission: &mut Release,
                     ownership: None,
                     session_queries: None,
+                    task_queries: None,
                 })
                 .await
                 .expect("evaluate the synthetic Grok SessionStart");

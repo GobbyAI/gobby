@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use super::{PassBinding, failed};
 
-/// The hub reads resolution runs on. A failed session read answers `None`, as Python's
-/// do; the checkout read and the cwd read fail closed.
+/// The hub reads resolution runs on. A failed session read warns and answers `None`,
+/// preserving Python's fallback. The checkout read and the cwd read fail closed.
 pub(super) struct BindingReads<'a> {
     pub(super) rows: &'a HookRows<'a>,
     pub(super) pool: &'a Pool,
@@ -28,7 +28,7 @@ impl HookProjectReads for BindingReads<'_> {
     fn session<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Option<OwnedRow>> {
         Box::pin(async move {
             let id = Uuid::parse_str(session_id).ok()?;
-            owned(self.rows.get(id).await.ok().flatten())
+            owned(binding_read(self.rows.get(id).await, "session"))
         })
     }
 
@@ -53,7 +53,7 @@ impl HookProjectReads for BindingReads<'_> {
                 .rows
                 .find_active_by_external_id(external_id, source, "terminal")
                 .await;
-            owned(row.ok().flatten())
+            owned(binding_read(row, "active_session"))
         })
     }
 
@@ -65,14 +65,14 @@ impl HookProjectReads for BindingReads<'_> {
         Box::pin(async move {
             let row = self
                 .rows
-                .recover_session(HookExternalSession {
+                .try_recover_session(HookExternalSession {
                     external_id,
                     source,
                     project_id: None,
                     session_type: Some("terminal"),
                 })
                 .await;
-            owned(row.ok().flatten())
+            owned(binding_read(row, "recover_session"))
         })
     }
 
@@ -92,6 +92,16 @@ impl HookProjectReads for BindingReads<'_> {
     fn cwd_project(&self, cwd: &str) -> Result<CwdMarker, ProjectError> {
         project_json_marker(Path::new(cwd))
             .ok_or_else(|| ProjectError::NoProjectJson(cwd.to_owned()))
+    }
+}
+
+fn binding_read<T, E>(result: Result<Option<T>, E>, path: &'static str) -> Option<T> {
+    match result {
+        Ok(row) => row,
+        Err(_) => {
+            tracing::warn!(target: "gobby.hooks", parent: None, "hook binding read failed: {path}");
+            None
+        }
     }
 }
 
@@ -141,7 +151,7 @@ pub(super) async fn trusted_row(
     if scope != EpochScope::Local {
         return None;
     }
-    let row = rows.get(session).await.ok().flatten()?;
+    let row = binding_read(rows.get(session).await, "trusted_row")?;
     (row.machine_id == machine && row.source == source.as_str()).then_some(row)
 }
 
@@ -155,7 +165,7 @@ pub(super) async fn bound_session(
     source: SessionSource,
 ) -> Option<SessionRow> {
     let id = Uuid::parse_str(id?).ok()?;
-    let row = rows.get(id).await.ok().flatten()?;
+    let row = binding_read(rows.get(id).await, "bound_session")?;
     (row.machine_id == machine && row.external_id == external_id && row.source == source.as_str())
         .then_some(row)
 }
@@ -166,7 +176,8 @@ pub(super) async fn proven_row(
     id: Option<&str>,
     machine: Uuid,
 ) -> Option<SessionRow> {
-    let row = rows.get(Uuid::parse_str(id?).ok()?).await.ok().flatten()?;
+    let id = Uuid::parse_str(id?).ok()?;
+    let row = binding_read(rows.get(id).await, "proven_row")?;
     (row.machine_id == machine).then_some(row)
 }
 
@@ -211,7 +222,7 @@ pub(super) async fn refuse_missing_claude_node_session(
         project_id: Some(project),
         session_type: Some("terminal"),
     };
-    let lookup_error = |error| failed(format!("could not look up hook session: {error}"));
+    let lookup_error = |_| failed("could not look up hook session");
     if binding
         .rows
         .find_by_external_id(query)

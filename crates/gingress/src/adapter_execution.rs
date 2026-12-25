@@ -19,6 +19,40 @@ use uuid::Uuid;
 
 use crate::envelope::{AdapterDelivery, Envelope};
 
+/// Process-local proof supplied by the native route owner. Ingress only carries it.
+#[derive(Clone)]
+pub struct InteractionAuthority(Arc<dyn std::any::Any + Send + Sync>);
+
+impl InteractionAuthority {
+    pub fn new<T: Send + Sync + 'static>(proof: T) -> Self {
+        Self(Arc::new(proof))
+    }
+
+    pub fn proof<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+/// Set by the Native HTTP gate only when the generation was Open at admission.
+#[derive(Clone, Copy)]
+pub enum OpenHookAdmission {
+    Ungated,
+    Generation(u64),
+}
+
+tokio::task_local! {
+    pub(crate) static HTTP_OPEN_ADMISSION: Option<OpenHookAdmission>;
+}
+
+impl OpenHookAdmission {
+    pub fn current() -> Option<Self> {
+        HTTP_OPEN_ADMISSION
+            .try_with(|admission| *admission)
+            .ok()
+            .flatten()
+    }
+}
+
 /// One admitted delivery, owned so its execution can outlive the request.
 pub struct AdmittedDelivery {
     pub envelope: Envelope,
@@ -55,6 +89,7 @@ pub struct AdmittedDelivery {
     pub hub: Option<Uuid>,
     /// The caller's adapter deadline, which the rule pass must finish before.
     pub deadline: Instant,
+    pub interaction_authority: Option<InteractionAuthority>,
     /// The session's admission, for the rule pass to give up before an external wait
     /// (Python's `release_session_admission_for_external_wait`). Releasing is idempotent,
     /// and the worker's end releases whatever is still held.

@@ -3,7 +3,6 @@
 //! A recording [`AttachmentSend`] for the attachment tool and route tests, and the recorded
 //! rows the contract cases answer.
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use gobby_comms::attachment_send::{
@@ -11,20 +10,14 @@ use gobby_comms::attachment_send::{
 };
 use serde_json::{Map, Value, json};
 
-/// What one send saw while it ran: the request, the file's bytes, and the permission bits of
-/// the file and of its directory, read during the call.
+/// The fixed cap the fake answers ([`AttachmentSend::max_bytes`]).
+pub const FAKE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What one send saw: the request and the bytes it carried.
 #[derive(Debug, Clone)]
 pub struct Seen {
     pub request: AttachmentSendRequest,
     pub bytes: Option<Vec<u8>>,
-    pub file_mode: Option<u32>,
-    pub dir_mode: Option<u32>,
-}
-
-impl Seen {
-    pub fn file(&self) -> &PathBuf {
-        &self.request.file
-    }
 }
 
 /// Answers every send with one outcome and records what each send saw.
@@ -61,31 +54,20 @@ impl FakeSend {
     }
 }
 
-#[cfg(unix)]
-fn mode(path: &std::path::Path) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .ok()
-        .map(|metadata| metadata.permissions().mode() & 0o777)
-}
-
-#[cfg(not(unix))]
-fn mode(_path: &std::path::Path) -> Option<u32> {
-    None
-}
-
 impl AttachmentSend for FakeSend {
     fn send_attachment<'a>(&'a self, request: &'a AttachmentSendRequest) -> AttachmentCall<'a> {
         Box::pin(async move {
             let seen = Seen {
                 request: request.clone(),
-                bytes: std::fs::read(&request.file).ok(),
-                file_mode: mode(&request.file),
-                dir_mode: request.file.parent().and_then(mode),
+                bytes: Some(request.bytes.clone()),
             };
             self.seen.lock().expect("seen lock").push(seen);
             self.outcome.lock().expect("outcome lock").clone()
         })
+    }
+
+    fn max_bytes(&self) -> Option<u64> {
+        Some(FAKE_MAX_BYTES)
     }
 }
 

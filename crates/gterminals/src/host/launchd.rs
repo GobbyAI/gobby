@@ -398,7 +398,7 @@ impl PlistDir {
             rustix::fs::fstat(&fd).map_err(|_| LaunchdError::Refused(Refusal::UnsafeDirectory))?;
         if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
             || stat.st_uid != current_uid()
-            || u32::from(stat.st_mode) & 0o077 != 0
+            || stat.st_mode & 0o077 != 0
         {
             return Err(LaunchdError::Refused(Refusal::UnsafeDirectory));
         }

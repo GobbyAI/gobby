@@ -69,10 +69,7 @@ fn a_sole_owner_completes_by_delivery_recorded_commit_or_marked_commit() -> Resu
     let commits = checkouts(&shared, &validated);
     with_tasks(&seed(&commits), async |pool| {
         let details = details();
-        let roots = LandingRoots {
-            shared: &shared,
-            validated: &validated,
-        };
+        let roots = landing_roots(&shared, &validated).expect("owned common directory");
         let proven = completed_plan_sections(&pool, PRIMARY, "7", &details, Some(roots))
             .await
             .expect("owners read");
@@ -104,8 +101,9 @@ fn a_sole_owner_completes_by_delivery_recorded_commit_or_marked_commit() -> Resu
             ("an empty shared root", empty, validated.as_path()),
             ("an empty validated root", shared.as_path(), empty),
         ] {
-            let roots = LandingRoots { shared, validated };
-            let failed = completed_plan_sections(&pool, PRIMARY, "7", &details, Some(roots))
+            let roots = landing_roots(shared, validated);
+            assert!(roots.is_none(), "{name} supplies no roots");
+            let failed = completed_plan_sections(&pool, PRIMARY, "7", &details, roots)
                 .await
                 .expect("owners read");
             assert_eq!(
@@ -114,6 +112,54 @@ fn a_sole_owner_completes_by_delivery_recorded_commit_or_marked_commit() -> Resu
                 "{name} proves nothing"
             );
         }
+        Ok(())
+    })
+}
+
+fn landing_roots(shared: &Path, validated: &Path) -> Option<LandingRoots> {
+    let checkout = gobby_core::git_checkout::CheckoutIdentity::at_path(validated).ok()?;
+    LandingRoots::verify(shared, checkout)
+}
+
+#[test]
+fn changed_identity_between_read_and_proof_cannot_complete() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let shared = root.join("shared");
+    let validated = root.join("validated");
+    let commits = checkouts(&shared, &validated);
+    let replacement = root.join("replacement");
+    git(
+        &root,
+        &[
+            "clone",
+            "--quiet",
+            "--no-local",
+            shared.to_str().expect("fixture path"),
+            replacement.to_str().expect("fixture path"),
+        ],
+    );
+    std::fs::write(shared.join("plan.md"), b"plan bytes")?;
+    let read = gobby_plans::plan_file::read_plan_file(&shared, Path::new("plan.md"), 10)
+        .expect("sealed plan read");
+    assert_eq!(read.bytes, b"plan bytes");
+    let observed = read.checkout.expect("read captured checkout identity");
+    let roots = LandingRoots::verify(&shared, observed.clone()).expect("owned before swap");
+
+    std::fs::rename(shared.join(".git"), root.join("original-metadata"))?;
+    std::fs::rename(replacement.join(".git"), shared.join(".git"))?;
+    assert!(LandingRoots::verify(&shared, observed).is_none());
+    assert!(
+        landing_roots(&shared, &shared).is_some(),
+        "new metadata is a real checkout"
+    );
+
+    with_tasks(&seed(&commits), async |pool| {
+        let details = details();
+        let completion = completed_plan_sections(&pool, PRIMARY, "7", &details, Some(roots))
+            .await
+            .expect("owners read");
+        assert_eq!(completion.completed, BTreeSet::from(["A3"]));
         Ok(())
     })
 }

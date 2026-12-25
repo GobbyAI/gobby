@@ -199,13 +199,14 @@ pub trait ChannelAdapter: Send + Sync {
         })
     }
 
-    /// Sends the stored file at `file`, described by `attachment`, with a message; the
-    /// platform's message id when it returns one.
+    /// Sends `bytes`, the admitted file described by `attachment`, with a message; the
+    /// platform's message id when it returns one. No path reaches the adapter, so nothing
+    /// reopens the source.
     fn send_attachment<'a>(
         &'a self,
         message: &'a OutboundMessage,
         attachment: &'a OutboundAttachment,
-        file: &'a Path,
+        bytes: &'a [u8],
     ) -> AdapterCall<'a, Option<String>>;
 
     /// Downloads an inbound message's file into `into` and says what it stored.

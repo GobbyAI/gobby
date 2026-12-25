@@ -98,8 +98,8 @@ pub mod task_checkout_probe;
 pub mod task_session_activity;
 #[cfg(unix)]
 mod terminal_tools;
-#[cfg(unix)]
 pub mod transcript_mirror_ops;
+#[cfg(unix)]
 pub mod tree_adoption;
 pub mod ui_serving;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

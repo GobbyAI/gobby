@@ -259,6 +259,7 @@ pub(crate) mod hub {
         }
 
         /// Terminates the case's own lease session, found by its exact, per-instance name.
+        #[cfg(unix)]
         pub(crate) async fn terminate_own_lease_session(&self, lease_name: &str) -> Result<i32> {
             ensure!(
                 lease_name.starts_with(crate::lease::APPLICATION_PREFIX),

@@ -354,6 +354,7 @@ fn origin_mismatch_keeps_live_link() {
     let exchange = Exchange::new(fx.door());
     let on = |host: &'static str| Call::local().host(Some(host.as_bytes()));
     let operator_token = exchange.mint(&operator());
+    #[cfg(unix)]
     let managed_token = exchange.mint(&Call::run());
     for (label, call) in [
         ("localhost", on("localhost:60887")),
@@ -362,7 +363,11 @@ fn origin_mismatch_keeps_live_link() {
         ("no port", on("127.0.0.1")),
         ("https", Call::local().over_tls()),
     ] {
-        for token in [&operator_token, &managed_token] {
+        for token in [
+            &operator_token,
+            #[cfg(unix)]
+            &managed_token,
+        ] {
             assert_eq!(
                 exchange.consume(&call, token),
                 refused(401, INVALID_LINK),
@@ -372,6 +377,7 @@ fn origin_mismatch_keeps_live_link() {
         }
     }
     exchange.signed_in("the operator's link on its origin", &operator_token);
+    #[cfg(unix)]
     exchange.signed_in("the managed link on its origin", &managed_token);
 
     let mixed_case = operator().host(Some(b"LocalHost:60887"));
@@ -403,6 +409,7 @@ fn expired_401() {
     let exchange = Exchange::new(fx.door());
     let in_time = exchange.mint(&operator());
     let late = exchange.mint(&operator());
+    #[cfg(unix)]
     let late_managed = exchange.mint(&Call::run());
     exchange
         .door
@@ -410,7 +417,11 @@ fn expired_401() {
         .advance(LINK_TTL - Duration::from_nanos(1));
     exchange.signed_in("one tick before the deadline", &in_time);
     exchange.door.clock.advance(Duration::from_nanos(1));
-    for (label, token) in [("an operator's", &late), ("a managed", &late_managed)] {
+    for (label, token) in [
+        ("an operator's", &late),
+        #[cfg(unix)]
+        ("a managed", &late_managed),
+    ] {
         assert_eq!(
             exchange.consume(&Call::local(), token),
             refused(401, INVALID_LINK),
@@ -423,6 +434,7 @@ fn expired_401() {
 /// A consume drops every expired link, as a mint does: a managed caller's bearer does not stay in
 /// memory until the next mint. A live link is kept. Python sweeps only on mint
 /// (`src/gobby/servers/routes/browser_sign_in.py:154-155`), which no answer shows.
+#[cfg(unix)]
 #[test]
 fn consume_drops_the_other_expired_links() {
     let Some(fx) = Fixture::open() else {
@@ -452,7 +464,11 @@ fn same_origin_replay_401() {
         return;
     };
     let exchange = Exchange::new(fx.door());
-    for (label, call) in [("an operator's", operator()), ("a managed", Call::run())] {
+    for (label, call) in [
+        ("an operator's", operator()),
+        #[cfg(unix)]
+        ("a managed", Call::run()),
+    ] {
         let token = exchange.mint(&call);
         exchange.signed_in(label, &token);
         assert!(!exchange.pending(&token), "{label} link is burned");
@@ -487,6 +503,7 @@ fn same_origin_replay_401() {
 /// another one, and a kept header that no longer binds the capability gives none: verification
 /// read the first of a repeated header and the link kept the last (`:139-143`). The link is burned
 /// either way.
+#[cfg(unix)]
 #[test]
 fn managed_principal_changed_401() {
     let Some(mut fx) = Fixture::open() else {
@@ -529,6 +546,7 @@ fn managed_principal_changed_401() {
 /// answers (`src/gobby/servers/routes/browser_sign_in.py:206-211`,
 /// `tests/servers/routes/test_browser_sign_in.py:196-217`). One that dies between that check and
 /// the second read of its claims is `Run expired` (`:212-216`).
+#[cfg(unix)]
 #[test]
 fn managed_run_expired_401() {
     let Some(mut fx) = Fixture::open() else {
@@ -597,6 +615,7 @@ fn managed_run_expired_401() {
 /// (`src/gobby/servers/routes/browser_sign_in.py:81-90`, `:206-211`), and nothing the consuming
 /// request presents stands in for it: the replay has the kept headers alone (`:196-205`), and they
 /// hold neither break-glass nor a stamp.
+#[cfg(unix)]
 #[test]
 fn machine_ownership_lost_401() {
     let Some(mut fx) = Fixture::open() else {
@@ -655,15 +674,19 @@ fn operator_row_3600_and_select() {
     let exchange = Exchange::new(fx.door());
     let oldest = exchange.fill_registry();
     let (logs, _subscriber) = Logs::capture();
-    for (label, minter, browser) in [
+    let rows = [
         ("the stamp", operator(), Call::local()),
+        #[cfg(unix)]
         ("break-glass", Call::break_glass(), Call::local()),
+        #[cfg(unix)]
         (
             "the stamp, opened beside a managed bearer",
             operator(),
             Call::run(),
         ),
-    ] {
+    ];
+    let row_count = rows.len();
+    for (label, minter, browser) in rows {
         fx.execute(&format!(
             "UPDATE machines SET owner_user_id = '{LOCAL_USER}' WHERE id = '{LOCAL_MACHINE}'"
         ));
@@ -701,7 +724,7 @@ fn operator_row_3600_and_select() {
             "{label}: the expired row is cleaned up"
         );
     }
-    assert_eq!(fx.cookies().len(), 3, "one row for each link");
+    assert_eq!(fx.cookies().len(), row_count, "one row for each link");
     assert!(
         exchange.registry.get(&oldest).is_some(),
         "the registry is untouched"
@@ -713,6 +736,7 @@ fn operator_row_3600_and_select() {
 /// and gives a registry session confined to the capability's claims
 /// (`:218-221`, `src/gobby/servers/browser_sessions.py:35-59`). No `auth_sessions` row is written
 /// and none is cleaned up, even when the browser presents an operator's credentials.
+#[cfg(unix)]
 #[test]
 fn managed_registry_mint_no_row() {
     let Some(mut fx) = Fixture::open() else {
@@ -800,6 +824,7 @@ fn cookie_envelope_http_and_https() {
     let exchange = Exchange::new(fx.door());
     for (label, minter, managed) in [
         ("an operator", operator(), false),
+        #[cfg(unix)]
         ("a run", Call::run(), true),
     ] {
         let token = exchange.mint(&minter);
@@ -848,7 +873,11 @@ fn refusals_write_nothing_set_no_cookie() {
     };
 
     let browser = Call::local().with("cookie", &format!("gobby_session={EXPIRED_COOKIE_TOKEN}"));
-    for (label, minter) in [("an operator's link", operator()), ("a run's", Call::run())] {
+    for (label, minter) in [
+        ("an operator's link", operator()),
+        #[cfg(unix)]
+        ("a run's", Call::run()),
+    ] {
         let token = exchange.mint(&minter);
         let foreign = browser.clone().with("origin", "http://foreign.example");
         check(
@@ -892,24 +921,27 @@ fn refusals_write_nothing_set_no_cookie() {
             );
         }
     }
-    let token = exchange.mint(&Call::run());
-    fx.execute(&format!(
-        "UPDATE agent_runs SET status = 'success' WHERE id = '{RUN}'"
-    ));
-    check(
-        &mut fx,
-        "an ended run",
-        exchange.consume(&browser, &token),
-        refused(401, NOT_AUTHORIZED),
-    );
+    #[cfg(unix)]
+    {
+        let token = exchange.mint(&Call::run());
+        fx.execute(&format!(
+            "UPDATE agent_runs SET status = 'success' WHERE id = '{RUN}'"
+        ));
+        check(
+            &mut fx,
+            "an ended run",
+            exchange.consume(&browser, &token),
+            refused(401, NOT_AUTHORIZED),
+        );
 
-    let managed = exchange.mint(&Call::session());
-    exchange.signed_in("a live session", &managed);
-    assert!(
-        exchange.registry.get(&oldest).is_none(),
-        "a registry session evicts the oldest"
-    );
-    assert_eq!(fx.cookies(), planted, "a registry session has no row");
+        let managed = exchange.mint(&Call::session());
+        exchange.signed_in("a live session", &managed);
+        assert!(
+            exchange.registry.get(&oldest).is_none(),
+            "a registry session evicts the oldest"
+        );
+        assert_eq!(fx.cookies(), planted, "a registry session has no row");
+    }
     let token = exchange.mint(&operator());
     let session = exchange.signed_in("an operator", &token);
     let mut rows = vec![sha256_hex(COOKIE_TOKEN), sha256_hex(&session)];
@@ -936,6 +968,7 @@ fn lock_not_held_across_db() {
     let exchange = Exchange::new(fx.door());
     for (label, minter, lock) in [
         ("an operator's insert", operator(), AUTH_SESSIONS_LOCK),
+        #[cfg(unix)]
         ("a managed caller's machine", Call::run(), MACHINES_LOCK),
     ] {
         let unlocked = exchange.mint(&minter);
@@ -984,6 +1017,7 @@ fn lock_not_held_across_db() {
 /// So each statement that waits for a lock waits as long as the lock is held, then the link opens.
 #[test]
 fn statements_wait_for_locks_without_a_bound() {
+    #[cfg(unix)]
     const AGENT_RUNS: &str = "LOCK TABLE agent_runs IN ACCESS EXCLUSIVE MODE";
     const EXPIRED_ROWS: &str = "SELECT id FROM auth_sessions WHERE expires_at < now() FOR UPDATE";
     let Some(mut fx) = Fixture::open() else {
@@ -998,7 +1032,9 @@ fn statements_wait_for_locks_without_a_bound() {
             EXPIRED_ROWS,
             true,
         ),
+        #[cfg(unix)]
         ("a run's liveness", Call::run(), AGENT_RUNS, false),
+        #[cfg(unix)]
         (
             "a managed caller's machine",
             Call::run(),
@@ -1076,10 +1112,13 @@ fn database_failures_take_the_global_answers_and_burn_the_link() {
     fx.execute("ALTER TABLE auth_sessions RENAME TO auth_sessions_moved");
     failed(&exchange, "no auth_sessions table", &token);
     fx.execute("ALTER TABLE auth_sessions_moved RENAME TO auth_sessions");
-    let token = exchange.mint(&Call::run());
-    fx.execute("ALTER TABLE machines RENAME TO machines_moved");
-    failed(&exchange, "no machines table", &token);
-    fx.execute("ALTER TABLE machines_moved RENAME TO machines");
+    #[cfg(unix)]
+    {
+        let token = exchange.mint(&Call::run());
+        fx.execute("ALTER TABLE machines RENAME TO machines_moved");
+        failed(&exchange, "no machines table", &token);
+        fx.execute("ALTER TABLE machines_moved RENAME TO machines");
+    }
     assert!(fx.cookies().is_empty(), "no row was written");
 }
 
@@ -1104,6 +1143,7 @@ fn audit_line_names_the_principal_and_no_secret() {
             ),
             true,
         ),
+        #[cfg(unix)]
         (
             "break-glass",
             Call::break_glass(),
@@ -1113,6 +1153,7 @@ fn audit_line_names_the_principal_and_no_secret() {
             ),
             true,
         ),
+        #[cfg(unix)]
         (
             "a run",
             Call::run(),

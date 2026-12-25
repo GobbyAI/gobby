@@ -56,6 +56,7 @@ fn lanes(fixture: &Fixture, overrides: Option<Arc<dyn LaneOverrides>>) -> Lanes 
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Lanes::build(
         LaneHandles {
+            comms_mirror_read: None,
             pool: Arc::clone(&fixture.pool),
             home: fixture.root.clone(),
             user_home: fixture.root.clone(),

@@ -71,9 +71,8 @@ from the current context epoch. Do not copy previous handoffs, logs, or complete
   a spawned descendant claimed or closed; `escalated` refs the active owner session
   after `send_message`; `filed-task` refs the `#N` rung-3 task this session created
   with `needs-decision`, `needs-planning`, or `clean-window`. Entries render under
-  Notes. A consumed handoff with an entry not marked `fixed` arms the continuing
-  session's found-work gate. A finding with no disposition belongs in the ladder,
-  not the handoff.
+  Notes. Give each finding a disposition through the found-work ladder before
+  adding it to the handoff.
 
 Never copy earlier reflections into a new handoff: this inflates apparent recurrence
 for future daily friction synthesis. Record a new occurrence only when friction
@@ -103,8 +102,8 @@ Prepare notes while writes are permitted, before hard context-pressure gates blo
 them. If permissions prevent preserving necessary context, surface the conflict
 before compaction; do not bypass permissions or silently truncate content.
 
-For example, record "The schema lookup required a feedback submission; source
-inspection let me finish diagnosis" as this epoch's resolved friction. Next epoch,
+For example, record "The schema lookup required the handoff reference, which I
+loaded before retrying" as this epoch's resolved friction. Next epoch,
 omit that observation unless it actually recurs. Carry "Integration validation is
 blocked on the test service; rerun when available" in `blockers` while unresolved.
 Reference an older active decision as "Keep the 10K cap; rationale in task #22309"
@@ -120,12 +119,9 @@ git, or plans.
 
 ## Submit and continue
 
-When the configured feedback survey applies, submit the epoch's feedback first.
-If there is nothing to report, use `feedback(observations=[])`. Do not submit a
-duplicate acknowledgment for the same epoch or call it human-reviewed. Actionable
-defects follow the found-work ladder; feedback is not a substitute for fixing or
-handing work to its active owner. Interactive sessions call `set_handoff` last.
-Spawned agents submit feedback first and call `end_agent_run` as their last call.
+Interactive sessions call `set_handoff` last. Spawned agents call
+`end_agent_run` last. Use `gobby-sessions:feedback` for voluntary feedback and
+follow the found-work ladder for actionable defects.
 
 `set_handoff` always compacts in place and accepts no `clear_session` selector.
 After closing a task, continue in place or start a fresh default session with
@@ -139,8 +135,7 @@ open requires `blockers` and reports `incomplete` to the parent.
 After a terminal result reports `handoff_staged` and `delivery_pending`, yield.
 Delivery starts after successful tool completion; staged success is not proof
 the provider boundary finished. A failed delivery restores the previous state
-and provides retry guidance. Retry `set_handoff` after correcting that failure;
-a staging retry does not require duplicate feedback.
+and provides retry guidance. Retry `set_handoff` after correcting that failure.
 
 On continuation, call `get_handoff()` without lookup arguments. It atomically
 consumes the current session's pending compact marker. This call is
@@ -160,6 +155,6 @@ failed recovery marker.
 
 Guide: [Creating and reading handoffs](../../../../../../../../docs/guides/sessions.md#creating-and-reading-handoffs).
 
-_Version: 2.1.0_
+_Version: 3.0.0_
 
 _Last verified: 2026-11-17_

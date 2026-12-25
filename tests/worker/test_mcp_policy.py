@@ -45,6 +45,7 @@ from gobby.worker import mcp_policy
 from gobby.worker.decode import JsonObject
 from gobby.worker.ops import DomainOp
 from gobby.workflows.state_manager import SessionVariableManager
+from gobby.workflows.tool_context import WorkflowToolContextMixin
 from tests.fixtures.isolated_checkout import install_isolated_checkout_project
 from tests.fixtures.postgres import TEST_USER_ID
 from tests.worker.test_worker_facade import invoke_bytes, ready_facade, send
@@ -760,6 +761,77 @@ async def test_a_raising_after_pass_still_tracks(world: PolicyWorld) -> None:
     assert reply.get("tracked") is True, reply
     assert len(world.handler.after) == 1
     assert world.open_errors(sid) == [f"{NOTES}/note"]
+
+
+@pytest.mark.parametrize(
+    ("source", "spawned", "outcome", "expected"),
+    [
+        pytest.param("codex", True, "processed", True, id="marked"),
+        pytest.param("codex", True, "stale", False, id="stale-write"),
+        pytest.param("pipeline", False, "processed", False, id="pipeline-source"),
+        pytest.param("unknown", False, "processed", False, id="unknown-source"),
+        pytest.param("codex", True, "raises", False, id="swallowed-after-failure"),
+        pytest.param("codex", False, "processed", False, id="non-spawned-session"),
+        pytest.param("git", True, "processed", False, id="non-cli-source"),
+    ],
+)
+async def test_the_after_reply_reports_whether_the_direct_completion_was_marked(
+    world: PolicyWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    spawned: bool,
+    outcome: str,
+    expected: bool,
+) -> None:
+    sid = str(
+        SessionManager(world.db)
+        .register(
+            external_id=f"policy-op-direct-{source}-{spawned}-{outcome}",
+            machine_id=MACHINE_ID,
+            source=source,
+            project_id=world.project_id,
+            agent_depth=0,
+        )
+        .id
+    )
+    if spawned:
+        world.db.execute("UPDATE sessions SET agent_run_id = %s WHERE id = %s", (world.run_id, sid))
+    marks = WorkflowToolContextMixin()
+    marks._initialize_tool_context_tracking()
+    monkeypatch.setattr(
+        world.handler,
+        "mark_direct_tool_completed",
+        marks.mark_direct_tool_completed,
+        raising=False,
+    )
+
+    def step_completion(event: HookEvent) -> HookResponse:
+        if outcome == "raises":
+            raise RuntimeError("synthetic after failure")
+        event.metadata["_step_after_tool_processed"] = True
+        if outcome == "stale":
+            event.metadata["_step_completion_stale"] = True
+        return _allow(event)
+
+    world.handler.after_rule = step_completion
+    identity = _identity(NOTES, "note", {"value": f"direct-{source}"})
+
+    reply = await mcp_policy.run_after(
+        world.ctx,
+        _after(
+            identity,
+            identity,
+            {"success": True, "result": "ok"},
+            authority=_api_key(),
+            session_id=sid,
+            project_id=world.project_id,
+        ),
+    )
+
+    assert reply.get("after_ran") is True, reply
+    assert "direct_completion" in reply, reply
+    assert reply["direct_completion"] is expected, reply
+    assert bool(marks._direct_tool_completions) is expected
 
 
 async def test_a_raising_tracker_keeps_after_ran_and_no_error_in_the_reply(

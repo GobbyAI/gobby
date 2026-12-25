@@ -1927,7 +1927,37 @@
           "activation": "live",
           "machineExport": false,
           "default": 16777216,
-          "description": "Maximum complete rollout size for pending shell workdir evidence"
+          "description": "Retired from use by #27188; kept until the Python config model retires. Bounds nothing"
+        },
+        "codex_hook_observations.pending_record_retries": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 2,
+          "description": "Re-reads of a rollout whose pending shell record may still be mid-write"
+        },
+        "codex_hook_observations.pending_record_retry_interval_ms": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 200,
+          "description": "Milliseconds between pending shell record re-reads"
+        },
+        "codex_hook_observations.rollout_reader_max_entries": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 64,
+          "description": "Rollouts whose verified prefix stays cached for pending shell workdir proof"
         },
         "codex_hook_observations.tail_bytes": {
           "type": "integer",
@@ -2285,6 +2315,16 @@
           "machineExport": false,
           "default": "auto",
           "description": "Blocking database worker count, or 'auto' for CPU sizing."
+        },
+        "database_concurrency.native_pool_share": {
+          "type": "integer",
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 2,
+          "description": "Maximum connections in each native PostgreSQL pool."
         },
         "database_concurrency.pool_max_size": {
           "type": [
@@ -3117,6 +3157,96 @@
           "default": 16777216,
           "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
         },
+        "hooks.grok_pending_message_selection": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16,
+          "description": "Maximum pending inter-session messages considered for one Native Grok briefing."
+        },
+        "hooks.inline_mcp_credential_ttl_seconds": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Lifetime in seconds of a per-call credential for inline MCP compatibility."
+        },
+        "hooks.inline_mcp_shared_timeout_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30.0,
+          "description": "Timeout in seconds for a shared inline MCP execution."
+        },
+        "hooks.inline_mcp_wait_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 10.0,
+          "description": "Maximum hook wait for an inline MCP call, capped by the effect's limit."
+        },
+        "hooks.pending_message_context_budget": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 6500,
+          "description": "Maximum characters of pending inter-session messages in a Native hook answer."
+        },
+        "hooks.pending_message_inline_limit": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 2000,
+          "description": "Maximum characters of a pending message body before a Native hook uses a reference."
+        },
+        "hooks.pre_dispatch_error_deadline_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 5000,
+          "description": "Milliseconds from acceptance to settlement of a failure record."
+        },
+        "hooks.pre_dispatch_error_queue_capacity": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 256,
+          "description": "Maximum pending Native pre-dispatch failure records."
+        },
+        "hooks.pre_dispatch_error_writers": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 4,
+          "description": "Concurrent writers for Native pre-dispatch failure records."
+        },
         "hooks.provider_timeout": {
           "type": "integer",
           "namespace": "hooks",
@@ -3126,6 +3256,16 @@
           "machineExport": false,
           "default": 120,
           "description": "Provider hook timeout in seconds emitted by supported installers."
+        },
+        "http_body_drain_timeout_ms": {
+          "type": "integer",
+          "namespace": "http_body_drain_timeout_ms",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 1000,
+          "description": "Milliseconds the front door waits to discard a request body its handler answered without reading, so the connection stays open for the next request. A body still arriving after this is dropped and its connection closed. Read at daemon start."
         },
         "import_mcp_server.candidates": {
           "type": [

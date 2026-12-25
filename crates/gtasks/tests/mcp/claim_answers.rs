@@ -522,6 +522,72 @@ fn claim_task_adopts_the_unchanged_edits_made_before_it() -> Result<()> {
 }
 
 #[test]
+fn claim_in_another_checkout_preserves_the_earlier_tasks_attribution() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed(&client).await?;
+        let first = claim_registry(&url, Some(Probe::bound(CHECKOUT)))?;
+        let answer = claim(&first, json!({"task_id": "#1"})).await;
+        assert_answer(&answer, &claimed(TASK, "#1"), "first claim");
+
+        let mut before = variables_of(&client, CALLER).await?;
+        before["task_live_edit_starts"] = json!({TASK: {CHECKOUT: {"kept.rs": 7.5}}});
+        before["task_edited_checkout_times"] = json!({TASK: {CHECKOUT: {"kept.rs": 8.5}}});
+        before["task_edited_file_checkouts"] = json!({TASK: {CHECKOUT: ["kept.rs"]}});
+        before["task_edited_file_checkouts_history"] = json!({TASK: {CHECKOUT: ["kept.rs"]}});
+        before["session_unclaimed_edits"] = json!({
+            OTHER_CHECKOUT: {"later.rs": {"digest": "digest-later.rs", "edited_at": 9.5}},
+        });
+        before["session_dirty_file_checkouts"] =
+            json!({CHECKOUT: ["kept.rs"], OTHER_CHECKOUT: ["later.rs"]});
+        let seeded = client
+            .execute(
+                "UPDATE session_variables SET variables = $2 WHERE session_id = $1::text::uuid",
+                &[&CALLER, &before],
+            )
+            .await?;
+        assert_eq!(seeded, 1);
+        let before = variables_of(&client, CALLER).await?;
+
+        let rebound = client
+            .execute(
+                "UPDATE project_checkouts SET root_path = $3
+                 WHERE project_id = $1::text::uuid AND machine_id = $2::text::uuid",
+                &[&PROJECT, &MACHINE, &OTHER_CHECKOUT],
+            )
+            .await?;
+        assert_eq!(rebound, 1);
+        let later = claim_registry(&url, Some(Probe::bound(OTHER_CHECKOUT)))?;
+        let answer = claim(&later, json!({"task_id": "#2"})).await;
+        assert_answer(&answer, &claimed(OTHER_TASK, "#2"), "later claim");
+        let after = variables_of(&client, CALLER).await?;
+        assert_eq!(after["active_task_id"], OTHER_TASK);
+        assert!(after["session_unclaimed_edits"].is_null());
+        assert_eq!(task_owner(&client, TASK).await?.as_deref(), Some(CALLER));
+        assert_eq!(
+            task_owner(&client, OTHER_TASK).await?.as_deref(),
+            Some(CALLER)
+        );
+        for (key, expected_later) in [
+            ("task_live_edit_starts", json!({"later.rs": 9.5})),
+            ("task_edited_checkout_times", json!({"later.rs": 9.5})),
+            ("task_edited_file_checkouts", json!(["later.rs"])),
+            ("task_edited_file_checkouts_history", json!(["later.rs"])),
+        ] {
+            assert_eq!(
+                after[key][TASK][CHECKOUT], before[key][TASK][CHECKOUT],
+                "{key}"
+            );
+            assert_eq!(
+                after[key][OTHER_TASK],
+                json!({OTHER_CHECKOUT: expected_later}),
+                "{key}"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn create_task_adopts_the_unchanged_edits_made_before_its_claim() -> Result<()> {
     with_database_url(async |url, client| {
         seed(&client).await?;

@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::endpoint_health::{
-    EndpointHealth, HealthTarget, ProbeOutcome, ProbeRefusal, ProbeSuccess,
+    EndpointHealth, HealthRow, HealthTarget, ProbeOutcome, ProbeRefusal, ProbeSuccess,
 };
 use super::list::local_provider_label;
 use crate::AiState;
@@ -90,6 +90,11 @@ impl ComposedHealth {
             forwarder: Forwarder(forwarder),
             owner,
         }
+    }
+
+    /// The owner's cached rows.
+    pub(crate) fn rows(&self) -> watch::Receiver<Vec<HealthRow>> {
+        self.owner.rows()
     }
 
     /// Stop the forwarder, then return once the owner and every in-flight probe are gone.
@@ -274,6 +279,7 @@ mod epoch_tests {
     use std::path::PathBuf;
     use std::task::{Context, Poll, Waker};
 
+    use gobby_core::config::embedding_keys;
     use gobby_runtime::config::ActiveState;
     use gobby_runtime::secrets::SecretError;
     use serde_json::json;
@@ -335,8 +341,8 @@ mod epoch_tests {
     fn snapshot(revision: i64) -> Arc<AiConfigSnapshot> {
         let document = serde_json::from_value(json!({
             "active_values": {
-                "ai.embeddings.model": "synthetic-embed",
-                "ai.embeddings.dim": 2,
+                (embedding_keys::AI_MODEL): "synthetic-embed",
+                (embedding_keys::AI_DIM): 2,
                 "ai.generation.endpoints.synthetic.protocol": "openai-compatible",
                 "ai.generation.endpoints.synthetic.api_base": "http://127.0.0.1:9/v1",
                 "ai.generation.endpoints.synthetic.model": "synthetic-model",
@@ -499,8 +505,8 @@ mod epoch_tests {
     async fn clear_with_pending_probe_keeps_early_result_unpublished() {
         let document = serde_json::from_value(json!({
             "active_values": {
-                "ai.embeddings.model": "synthetic-embed",
-                "ai.embeddings.dim": 2,
+                (embedding_keys::AI_MODEL): "synthetic-embed",
+                (embedding_keys::AI_DIM): 2,
                 "ai.generation.endpoints.early.protocol": "openai-compatible",
                 "ai.generation.endpoints.early.api_base": "http://127.0.0.1:9/v1",
                 "ai.generation.endpoints.early.model": "early-model",
@@ -623,8 +629,8 @@ mod epoch_tests {
     fn sealed_snapshot(revision: i64) -> Arc<AiConfigSnapshot> {
         let document = serde_json::from_value(json!({
             "active_values": {
-                "ai.embeddings.model": "synthetic-embed",
-                "ai.embeddings.dim": 2,
+                (embedding_keys::AI_MODEL): "synthetic-embed",
+                (embedding_keys::AI_DIM): 2,
                 "ai.generation.endpoints.synthetic.protocol": "openai-compatible",
                 "ai.generation.endpoints.synthetic.api_base": "http://127.0.0.1:9/v1",
                 "ai.generation.endpoints.synthetic.model": "synthetic-model",

@@ -15,8 +15,8 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use fakes::{FakeSend, large_body, slack_rows, slack_sent};
 use gobby_comms::attachment_send::http::{
-    ATTACHMENT_PATH, AttachmentRoute, BAD_FILENAME, DELIVERY_FAILED, TEMP_DIR_PREFIX,
-    attachment_router, bare_filename,
+    ATTACHMENT_PATH, AttachmentRoute, BAD_FILENAME, DELIVERY_FAILED, attachment_router,
+    bare_filename,
 };
 use gobby_comms::attachment_send::{
     ATTACHMENT_CAP_KEY, AttachmentOutcome, AttachmentSend, MANAGER_UNAVAILABLE, SendError,
@@ -362,9 +362,9 @@ async fn a_failed_body_read_answers_400() -> Result<()> {
     Ok(())
 }
 
-/// The recorded success: 200 with the full rows, the content written under a private
-/// `gobby-comms-*` temp dir as the bare filename, sent as `text/plain` with the caption and no
-/// session or metadata, and the temp dir gone after the answer.
+/// The recorded success: 200 with the full rows, the content's bytes carried in the request
+/// under the bare filename (no file is written, L6), sent as `text/plain` with the caption and
+/// no session or metadata.
 #[tokio::test]
 async fn recorded_success_answers_the_full_rows() -> Result<()> {
     let recorded = case(SUCCESS)?;
@@ -386,25 +386,6 @@ async fn recorded_success_answers_the_full_rows() -> Result<()> {
         seen.bytes.as_deref(),
         Some(&b"corpus attachment line one\n"[..])
     );
-    let file = seen.file();
-    assert_eq!(
-        file.file_name().and_then(|name| name.to_str()),
-        Some("corpus-errors.txt")
-    );
-    let dir = file.parent().context("the temp dir")?;
-    assert!(
-        dir.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with(TEMP_DIR_PREFIX)),
-        "{}",
-        dir.display()
-    );
-    if cfg!(unix) {
-        assert_eq!(seen.dir_mode, Some(0o700));
-        assert_eq!(seen.file_mode.map(|mode| mode & 0o077), Some(0));
-    }
-    assert!(!dir.exists(), "the temp dir is removed");
-    assert_eq!(TEMP_DIR_PREFIX, "gobby-comms-");
     Ok(())
 }
 
@@ -500,9 +481,9 @@ async fn failed_delivery_answers_502() -> Result<()> {
     Ok(())
 }
 
-/// Whatever the send answers, the temp dir is gone once the route has answered.
+/// Whatever the send answers, it carried the content's bytes and no file was written (L6).
 #[tokio::test]
-async fn the_temp_dir_is_removed_on_every_path() -> Result<()> {
+async fn every_path_sends_the_content_bytes() -> Result<()> {
     let (message, attachment) = slack_rows();
     let outcomes = [
         Ok(slack_sent()),
@@ -533,8 +514,6 @@ async fn the_temp_dir_is_removed_on_every_path() -> Result<()> {
             Some(&b"corpus attachment line one\n"[..]),
             "{outcome:?}"
         );
-        let dir = seen.file().parent().context("the temp dir")?.to_path_buf();
-        assert!(!dir.exists(), "{outcome:?} left {}", dir.display());
     }
     Ok(())
 }

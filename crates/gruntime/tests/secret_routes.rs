@@ -7,49 +7,71 @@
 //! Every key, home and value here is synthetic. Fernet tokens are random, so a stored
 //! value is checked by reading its plaintext back.
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use anyhow::Result;
+#[cfg(unix)]
 use axum::body::Body;
+#[cfg(unix)]
+use axum::http::Request;
+#[cfg(unix)]
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, StatusCode};
+#[cfg(unix)]
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, LauncherScope, Refusal};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::{ProxiedCheck, RouteFamily};
+#[cfg(unix)]
+use gobby_core::route_family::ProxiedCheck;
+use gobby_core::route_family::RouteFamily;
 use gobby_runtime::RuntimeFamily;
+#[cfg(unix)]
 use gobby_runtime::secret_write;
+#[cfg(unix)]
 use gobby_runtime::secrets::SecretStore;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
+#[cfg(unix)]
 use super::common::{
     TestDb, api_key_admission, call, claims, database_case, family, json_body, pool,
 };
+#[cfg(unix)]
 use super::secret_scope::python_store;
 
 const SECRETS: &str = "/api/config/secrets";
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
+#[cfg(unix)]
 const REVISION: i64 = 3;
 
+#[cfg(unix)]
 const QDRANT: &str = "databases.qdrant.api_key";
 /// The config model refuses a password with whitespace for this key, whose canonical
 /// secret is `falkordb_password`.
+#[cfg(unix)]
 const FALKOR: &str = "databases.falkordb.password";
+#[cfg(unix)]
 const EMBEDDINGS: &str = "ai.embeddings.api_key";
+#[cfg(unix)]
 const JOURNAL: &str = "ai.embeddings.switch_run";
 
+#[cfg(unix)]
 pub(super) const BAD_NAME: &str = "Invalid secret name: must start with a letter or underscore and contain only letters, digits, and underscores";
 
 /// `(key, value, source, is_secret, revision)`.
+#[cfg(unix)]
 type ConfigRow = (String, String, String, bool, i64);
 
 /// The family and a secret store over one hub and one home, so each reads what the other
 /// encrypts.
+#[cfg(unix)]
 pub(super) struct Hub {
     pub(super) family: RuntimeFamily,
     pool: Arc<Pool>,
@@ -58,6 +80,7 @@ pub(super) struct Hub {
     home: TempDir,
 }
 
+#[cfg(unix)]
 impl Hub {
     pub(super) async fn new(db: &TestDb) -> Result<Self> {
         let hub = Self::without_key_material(db).await?;
@@ -283,14 +306,17 @@ impl Hub {
     }
 }
 
+#[cfg(unix)]
 fn detail(status: StatusCode, text: impl Into<String>) -> (StatusCode, Value) {
     (status, json!({"detail": text.into()}))
 }
 
+#[cfg(unix)]
 fn internal() -> (StatusCode, Value) {
     detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
+#[cfg(unix)]
 pub(super) fn bad_category(category: &str) -> (StatusCode, Value) {
     detail(
         StatusCode::BAD_REQUEST,
@@ -301,11 +327,13 @@ pub(super) fn bad_category(category: &str) -> (StatusCode, Value) {
     )
 }
 
+#[cfg(unix)]
 fn deleted() -> (StatusCode, Value) {
     (StatusCode::OK, json!({"ok": true}))
 }
 
 /// What a save's answer says of the secret besides its id and times.
+#[cfg(unix)]
 fn saved_as(answer: &(StatusCode, Value)) -> (StatusCode, Value) {
     let (status, body) = answer;
     let secret = &body["secret"];
@@ -322,6 +350,7 @@ fn saved_as(answer: &(StatusCode, Value)) -> (StatusCode, Value) {
     )
 }
 
+#[cfg(unix)]
 fn saved(name: &str, category: &str, description: Option<&str>) -> (StatusCode, Value) {
     (
         StatusCode::OK,
@@ -337,6 +366,7 @@ fn saved(name: &str, category: &str, description: Option<&str>) -> (StatusCode, 
 }
 
 /// One caller of every class, then the requests that were not admitted.
+#[cfg(unix)]
 fn admissions() -> Vec<(&'static str, Admission)> {
     let callers = [
         (
@@ -398,6 +428,8 @@ fn admissions() -> Vec<(&'static str, Admission)> {
     admissions
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn list_is_metadata_only_with_sorted_categories() -> Result<()> {
     database_case(async |db| {
@@ -499,6 +531,8 @@ async fn list_is_metadata_only_with_sorted_categories() -> Result<()> {
     .await
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn save_rotates_secret_bound_to_existing_config_key() -> Result<()> {
     database_case(async |db| {
@@ -568,6 +602,8 @@ async fn save_rotates_secret_bound_to_existing_config_key() -> Result<()> {
     .await
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn save_validates_canonical_reference_secret() -> Result<()> {
     database_case(async |db| {
@@ -623,6 +659,8 @@ async fn save_validates_canonical_reference_secret() -> Result<()> {
 
 /// Covers database state. `failed_first_save_leaves_only_a_reusable_key_file` covers the
 /// key file.
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn save_failure_writes_nothing() -> Result<()> {
     database_case(async |db| {
@@ -677,6 +715,8 @@ async fn save_failure_writes_nothing() -> Result<()> {
 
 /// As in Python, the key file is created before the rows that need it, and stays when they
 /// roll back: another process may already use it.
+// The first save publishes a file-backed key with Unix permissions.
+#[cfg(unix)]
 #[tokio::test]
 async fn failed_first_save_leaves_only_a_reusable_key_file() -> Result<()> {
     database_case(async |db| {
@@ -724,6 +764,7 @@ async fn failed_first_save_leaves_only_a_reusable_key_file() -> Result<()> {
 
 /// Saves and deletes the embedding API key's secret, and asserts that both are refused
 /// with the generic 500 and write nothing.
+#[cfg(unix)]
 async fn assert_embedding_secret_held(hub: &Hub, case: &str) -> Result<()> {
     let before = hub.state().await?;
     for project in [Value::Null, json!(GLOBAL_PROJECT_ID)] {
@@ -739,6 +780,8 @@ async fn assert_embedding_secret_held(hub: &Hub, case: &str) -> Result<()> {
     Ok(())
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn save_refused_while_embedding_journal_active() -> Result<()> {
     database_case(async |db| {
@@ -777,6 +820,8 @@ async fn save_refused_while_embedding_journal_active() -> Result<()> {
     .await
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn save_refused_on_malformed_embedding_journal() -> Result<()> {
     database_case(async |db| {
@@ -828,6 +873,8 @@ async fn save_refused_on_malformed_embedding_journal() -> Result<()> {
     .await
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn delete_referenced_is_409() -> Result<()> {
     database_case(async |db| {
@@ -869,6 +916,8 @@ async fn delete_referenced_is_409() -> Result<()> {
     .await
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn delete_missing_is_404() -> Result<()> {
     database_case(async |db| {
@@ -914,6 +963,8 @@ async fn delete_missing_is_404() -> Result<()> {
 
 /// Python's delete reads the embedding journal's row and scans the references as text, so
 /// a config row that no save could read past does not stop it.
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn delete_removes_an_unreferenced_secret() -> Result<()> {
     database_case(async |db| {
@@ -951,6 +1002,8 @@ async fn delete_removes_an_unreferenced_secret() -> Result<()> {
     .await
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn bad_category_is_400_sorted() -> Result<()> {
     database_case(async |db| {
@@ -983,6 +1036,8 @@ async fn bad_category_is_400_sorted() -> Result<()> {
     .await
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn invalid_bodies_are_422() -> Result<()> {
     database_case(async |db| {
@@ -1036,6 +1091,7 @@ async fn invalid_bodies_are_422() -> Result<()> {
 }
 
 /// Every row but those in `project`'s scope, as [`Hub::state`] gives them.
+#[cfg(unix)]
 async fn state_outside(hub: &Hub, project: Uuid) -> Result<Vec<String>> {
     let project = project.to_string();
     let mut rows = hub.state().await?;
@@ -1043,6 +1099,8 @@ async fn state_outside(hub: &Hub, project: Uuid) -> Result<Vec<String>> {
     Ok(rows)
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn save_writes_the_given_projects_secret() -> Result<()> {
     database_case(async |db| {
@@ -1110,6 +1168,8 @@ async fn save_writes_the_given_projects_secret() -> Result<()> {
     .await
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_null_or_global_project_saves_the_global_secret() -> Result<()> {
     database_case(async |db| {
@@ -1144,6 +1204,8 @@ async fn a_null_or_global_project_saves_the_global_secret() -> Result<()> {
     .await
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn an_unusable_project_saves_nothing() -> Result<()> {
     database_case(async |db| {
@@ -1207,6 +1269,8 @@ async fn an_unusable_project_saves_nothing() -> Result<()> {
 
 /// A save names its project in the body, so admission alone keeps a caller that is confined
 /// to one project from saving any project's secret.
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn project_scoped_callers_cannot_save() -> Result<()> {
     database_case(async |db| {
@@ -1223,6 +1287,8 @@ async fn project_scoped_callers_cannot_save() -> Result<()> {
     .await
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn unreadable_bodies_write_nothing() -> Result<()> {
     database_case(async |db| {
@@ -1271,6 +1337,7 @@ async fn unreadable_bodies_write_nothing() -> Result<()> {
 }
 
 /// The id, category, description and scope of the one secret named `name`.
+#[cfg(unix)]
 async fn only_row(hub: &Hub, name: &str) -> Result<(Uuid, String, Option<String>, Uuid)> {
     let row = hub
         .admin
@@ -1287,6 +1354,8 @@ async fn only_row(hub: &Hub, name: &str) -> Result<(Uuid, String, Option<String>
     ))
 }
 
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn set_in_stores_global_secrets() -> Result<()> {
     database_case(async |db| {
@@ -1352,6 +1421,8 @@ async fn set_in_stores_global_secrets() -> Result<()> {
 /// 5.2.4: a proxied deletion is checked against the state Python left. A 200 needs the
 /// global row gone, a 409 needs it present and still referenced, a 404 needs it absent, and
 /// any other status is not checked.
+// The shared hub fixture initializes a file-backed key.
+#[cfg(unix)]
 #[tokio::test]
 async fn proxied_deletions_are_checked() -> Result<()> {
     database_case(async |db| {

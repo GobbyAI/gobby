@@ -8,12 +8,20 @@
 //! writes it, `ensure_ascii` included, so the bytes are equal. Errors carry no path content or
 //! payload: the bootstrap names the scoped DSN, which holds the role password.
 
+#[cfg(any(unix, test))]
 use std::fmt::Write as _;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Write as _};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
+use std::io;
+#[cfg(unix)]
+use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+#[cfg(any(unix, test))]
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -22,6 +30,15 @@ use super::credential::CredentialError;
 
 const BOOTSTRAP_FILE: &str = "bootstrap.json";
 const RETRY_FILE: &str = "revocation-retry.json";
+const UNSUPPORTED: &str = "private managed credential files are unsupported on this platform";
+
+pub(super) fn require_private_files() -> Result<(), CredentialError> {
+    if cfg!(unix) {
+        Ok(())
+    } else {
+        Err(CredentialError::InvalidRequest(UNSUPPORTED))
+    }
+}
 
 /// The fields `_materialize_bootstrap` writes to `<runtime_root>/<execution>/bootstrap.json`.
 /// `scoped_dsn` holds the role password, so the type has no `Debug`.
@@ -43,6 +60,7 @@ pub struct Bootstrap<'a> {
 /// renamed over `bootstrap.json`; any failure before the rename removes the temp file. The
 /// native directory sync after the rename is an addition (rulings R4 item 4, R18): the renamed
 /// file is already visible, so a failed sync is logged and the write counts as done.
+#[cfg(unix)]
 pub fn materialize_bootstrap(
     runtime_root: &Path,
     bootstrap: &Bootstrap<'_>,
@@ -74,6 +92,14 @@ pub fn materialize_bootstrap(
         );
     }
     Ok(bootstrap_path)
+}
+
+#[cfg(not(unix))]
+pub fn materialize_bootstrap(
+    _runtime_root: &Path,
+    _bootstrap: &Bootstrap<'_>,
+) -> Result<PathBuf, CredentialError> {
+    Err(CredentialError::InvalidRequest(UNSUPPORTED))
 }
 
 /// `_delete_bootstrap`: with no generation the file is removed; otherwise only a bootstrap
@@ -114,6 +140,7 @@ pub(super) fn delete_bootstrap(
 
 /// `_write_retry_record`: `revocation-retry.json` in the private execution directory, opened
 /// `O_WRONLY | O_CREAT | O_TRUNC` at 0600, synced, then set 0600.
+#[cfg(unix)]
 pub(super) fn write_retry_record(
     runtime_root: &Path,
     managed_execution_id: Uuid,
@@ -154,6 +181,17 @@ pub(super) fn write_retry_record(
     fs::set_permissions(&retry_path, Permissions::from_mode(0o600))
 }
 
+#[cfg(not(unix))]
+pub(super) fn write_retry_record(
+    _runtime_root: &Path,
+    _managed_execution_id: Uuid,
+    _generation: Option<i32>,
+    _reason: &str,
+    _failure_code: &str,
+) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 /// `_delete_retry_record`.
 pub(super) fn delete_retry_record(
     runtime_root: &Path,
@@ -169,6 +207,7 @@ pub(super) fn execution_root(runtime_root: &Path, managed_execution_id: Uuid) ->
 
 /// `_ensure_private_directory`: the runtime root (with its parents) and the execution
 /// directory, each made with mode 0700 when absent and then set to 0700.
+#[cfg(unix)]
 fn ensure_private_directory(runtime_root: &Path, execution_root: &Path) -> io::Result<()> {
     private_directory(runtime_root, true)?;
     private_directory(execution_root, false)
@@ -177,6 +216,7 @@ fn ensure_private_directory(runtime_root: &Path, execution_root: &Path) -> io::R
 /// `Path.mkdir(mode=0o700, parents=parents, exist_ok=True)` then `os.chmod(path, 0o700)`. As in
 /// pathlib, missing parents are made with the default mode, and an existing directory (a symlink
 /// to one included) is accepted.
+#[cfg(unix)]
 fn private_directory(directory: &Path, parents: bool) -> io::Result<()> {
     make_directory(directory, parents)?;
     fs::set_permissions(directory, Permissions::from_mode(0o700))
@@ -184,6 +224,7 @@ fn private_directory(directory: &Path, parents: bool) -> io::Result<()> {
 
 /// `Path.mkdir(mode=0o700, parents=parents, exist_ok=True)` alone: the mode applies (under the
 /// umask) only to a directory this call makes, and an existing one keeps its mode.
+#[cfg(unix)]
 pub(super) fn make_directory(directory: &Path, parents: bool) -> io::Result<()> {
     let mut builder = DirBuilder::new();
     builder.mode(0o700);
@@ -210,6 +251,7 @@ pub(super) fn make_directory(directory: &Path, parents: bool) -> io::Result<()> 
 /// refuses a symlink there as mkstemp's `O_NOFOLLOW` does), `fchmod(0o600)`, the bytes, `fsync`,
 /// close and `os.replace` over `target`; any failure before the rename removes the temp file.
 /// No directory sync: a caller that adds one does so after this returns.
+#[cfg(unix)]
 pub(super) fn replace_private_file(target: &Path, prefix: &str, bytes: &[u8]) -> io::Result<()> {
     let directory = target
         .parent()
@@ -228,6 +270,12 @@ pub(super) fn replace_private_file(target: &Path, prefix: &str, bytes: &[u8]) ->
 }
 
 /// `fchmod(0o600)`, the bytes, `fsync`, and close.
+#[cfg(not(unix))]
+pub(super) fn replace_private_file(_target: &Path, _prefix: &str, _bytes: &[u8]) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+#[cfg(unix)]
 fn write_synced(mut file: File, bytes: &[u8]) -> io::Result<()> {
     file.set_permissions(Permissions::from_mode(0o600))?;
     file.write_all(bytes)?;
@@ -260,6 +308,7 @@ pub(super) fn python_equals_int(value: &Value, expected: i32) -> bool {
 /// A JSON string as Python's `json.dumps` writes it with `ensure_ascii=True`: `"` and `\` and
 /// the five short control escapes, and every other character outside space to `~` as lowercase
 /// `\uXXXX` UTF-16 units.
+#[cfg(any(unix, test))]
 fn json_string(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len() + 2);
     encoded.push('"');
@@ -287,6 +336,7 @@ fn json_string(text: &str) -> String {
 
 /// Python's `datetime.isoformat()` for a UTC datetime: `YYYY-MM-DDTHH:MM:SS+00:00`, with a
 /// six-digit fraction only when the microseconds are not zero. `None` before the epoch.
+#[cfg(any(unix, test))]
 pub(super) fn isoformat(at: SystemTime) -> Option<String> {
     let since = at.duration_since(UNIX_EPOCH).ok()?;
     let seconds = since.as_secs();
@@ -321,6 +371,7 @@ pub(super) fn isoformat(at: SystemTime) -> Option<String> {
     Some(text)
 }
 
+#[cfg(unix)]
 fn issuance() -> CredentialError {
     CredentialError::Issuance
 }

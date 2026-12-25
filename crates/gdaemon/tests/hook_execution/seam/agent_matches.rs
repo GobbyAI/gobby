@@ -130,6 +130,7 @@ fn told(
         admission: &mut admission,
         ownership: None,
         session_queries: None,
+        task_queries: None,
     }));
     outcome.map_err(|error| anyhow::anyhow!("the driver failed: {error:?}"))?;
     let told = inner.0.lock().ok().context("the recorder is poisoned")?;

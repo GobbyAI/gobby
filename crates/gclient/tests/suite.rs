@@ -57,6 +57,7 @@ mod frame_source_live;
 mod held_workspace_ops;
 
 #[path = "host_upgrade_recovery.rs"]
+#[cfg(unix)]
 mod host_upgrade_recovery;
 
 #[path = "info_dialogs.rs"]

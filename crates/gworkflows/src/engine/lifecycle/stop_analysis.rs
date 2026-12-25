@@ -13,7 +13,11 @@ pub(super) async fn supply(
     state: &mut State,
     facts: &mut Map<String, Value>,
 ) {
-    if context.event.event_type != HookEventType::Stop {
+    // hooks.py:75-77 and :753-758: Python analyzes on every turn end.
+    if !matches!(
+        context.event.event_type,
+        HookEventType::AfterAgent | HookEventType::Stop
+    ) {
         return;
     }
     let (Some(session_id), Some(host)) = (context.session_id, pass.stop_analysis_host()) else {

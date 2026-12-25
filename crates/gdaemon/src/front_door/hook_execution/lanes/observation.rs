@@ -145,8 +145,8 @@ impl UsageBroadcast for HubUsage {
 
 /// Reads a session's `project#seq` reference by its id: the project name, or the project id
 /// when the name is blank, and the sequence number. It reads nothing else from the row.
-struct HubSessionRefs {
-    pool: Arc<Pool>,
+pub(in crate::front_door::hook_execution) struct HubSessionRefs {
+    pub(in crate::front_door::hook_execution) pool: Arc<Pool>,
 }
 
 impl SessionRefRead for HubSessionRefs {

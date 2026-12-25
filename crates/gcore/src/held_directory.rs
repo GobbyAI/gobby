@@ -2,6 +2,8 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsFd;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
@@ -27,6 +29,12 @@ pub fn still_names(path: &Path, directory: &File) -> bool {
             && opened.dev() == named.dev()
             && opened.ino() == named.ino()
     })
+}
+
+/// Inspect the extended ACL on an already-open directory.
+#[cfg(target_os = "macos")]
+pub fn has_extended_acl(directory: &File) -> io::Result<bool> {
+    crate::files_home::sys::has_extended_acl(directory.as_fd())
 }
 
 /// Makes `command` start in `directory`. It overrides [`Command::current_dir`], and the command

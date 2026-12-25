@@ -5,7 +5,12 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use uuid::Uuid;
 
+#[cfg(any(unix, windows))]
+pub(crate) mod read_provider;
 mod scan;
+
+#[cfg(windows)]
+pub(crate) use scan::scan_held;
 
 /// A definition kind accepted by the landed-file importer.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

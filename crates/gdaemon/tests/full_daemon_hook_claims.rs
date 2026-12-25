@@ -5,6 +5,9 @@
 //! Python-claimed one. Each of those tests prints the skip line and returns when `DATABASE_URL`
 //! is unset.
 //!
+//! The daemon runs the explicit-Proxy configuration (`front_door.routes.hooks: proxy`), because
+//! these rows are about the Python hook route, not the compiled Native default.
+//!
 //! The rows over the assembled candidates (#27008, order 5253) claim with a `claim_task` call into
 //! the dormant native Tasks assembly (#27002), bound to a start context over the daemon's
 //! database, as the verified session the gateway would hand it. The HTTP transport and its
@@ -48,6 +51,21 @@ const SIGNING_KEY: [u8; 32] = *b"hook-claims-seat-token-sign-key!";
 /// The file in the daemon home that hands the run database URL from the seed to the test.
 const DSN_FILE: &str = "hook-claims-test-dsn";
 const SEED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Pins `front_door.routes.hooks` in the run home's bootstrap to `sys.argv[2]`.
+const HOOKS_ROUTE: &str = r#"
+import sys
+from pathlib import Path
+
+from gobby.config.bootstrap_io import update_bootstrap_yaml
+
+
+def route_row(data):
+    data.setdefault("front_door", {}).setdefault("routes", {})["hooks"] = sys.argv[2]
+
+
+update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", route_row)
+"#;
 
 /// The `hooks` startup entry of the corpus manifest: the synthetic agents and rules.
 const STARTUP_SCRIPT: &str = r#"
@@ -137,6 +155,15 @@ fn run_python(
 
 fn seed_hooks(context: &SeedContext<'_>) -> Result<String, String> {
     let operator_key = python_seed(context)?;
+    // These rows' subject is the Python hook route, so hooks run in the explicit-Proxy
+    // configuration rather than the Native compiled default.
+    run_python(
+        context.python,
+        context.home,
+        context.database_url,
+        HOOKS_ROUTE,
+        "proxy",
+    )?;
     run_python(
         context.python,
         context.home,

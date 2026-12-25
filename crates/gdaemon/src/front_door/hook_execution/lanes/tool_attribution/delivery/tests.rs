@@ -392,3 +392,20 @@ fn the_fact_reads_answer_only_the_delivery_session_and_project() -> anyhow::Resu
         Ok(())
     })
 }
+
+#[test]
+fn after_tool_shell_cutoff_uses_configured_reserve() {
+    let now = Instant::now();
+    let delivery_deadline = now + Duration::from_secs(3);
+    let cutoff = |reserve: f64| {
+        let values = Map::from_iter([("hooks.blocking_call_reserve".into(), json!(reserve))]);
+        shell_settlement_cutoff(delivery_deadline, &values)
+    };
+    assert_eq!(cutoff(0.25), delivery_deadline - Duration::from_millis(250));
+    assert_eq!(cutoff(0.0), delivery_deadline);
+    assert!(cutoff(4.0) <= Instant::now());
+    assert_eq!(
+        shell_settlement_cutoff(delivery_deadline, &Map::new()),
+        delivery_deadline - Duration::from_secs(2),
+    );
+}

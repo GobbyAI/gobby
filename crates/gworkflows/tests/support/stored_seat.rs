@@ -194,16 +194,18 @@ impl SessionQueries for StoredSeat {
         unimplemented!("not an authority read")
     }
 
+    /// A workspace read: the seat has no registered task checkout.
     fn assigned_run_checkout<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
-        unimplemented!("not an authority read")
+        self.answer("checkout", None)
     }
 
+    /// A workspace read: no predecessor folder is readable.
     fn predecessor_folder_readable<'a>(
         &'a mut self,
         _: &'a str,
         _: &'a str,
     ) -> QueryFuture<'a, bool> {
-        unimplemented!("not an authority read")
+        self.answer("predecessor", false)
     }
 }
 

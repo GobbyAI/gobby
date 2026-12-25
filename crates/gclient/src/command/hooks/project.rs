@@ -52,7 +52,7 @@ Options:
 ";
 
 /// `ProjectVerificationConfig`'s standard fields, in `all_commands` order.
-const STANDARD_COMMANDS: [&str; 9] = [
+pub(super) const STANDARD_COMMANDS: [&str; 9] = [
     "unit_tests",
     "type_check",
     "lint",
@@ -64,7 +64,7 @@ const STANDARD_COMMANDS: [&str; 9] = [
     "code_review",
 ];
 /// Hook stages as `(alias, field name)`; the alias wins when both are present.
-const STAGES: [(&str, &str); 3] = [
+pub(super) const STAGES: [(&str, &str); 3] = [
     ("pre-commit", "pre_commit"),
     ("pre-push", "pre_push"),
     ("pre-merge", "pre_merge"),
@@ -262,7 +262,7 @@ async fn rtk_status(client: &OperatorClient) -> Value {
 
 /// `ProjectVerificationConfig.all_commands()`, or `None` where Python's reader returns none.
 /// Types are checked strictly; Pydantic's lax coercion is a recorded difference.
-fn verification_commands(project: &Metadata) -> Option<Vec<(String, String)>> {
+pub(super) fn verification_commands(project: &Metadata) -> Option<Vec<(String, String)>> {
     let section = project
         .get("verification")
         .filter(|section| truthy(section))?;
@@ -298,11 +298,11 @@ fn verification_commands(project: &Metadata) -> Option<Vec<(String, String)>> {
 }
 
 /// One `HookStageConfig`, with Python's defaults.
-struct Stage {
-    run: Vec<String>,
-    fail_fast: bool,
-    timeout: i64,
-    enabled: bool,
+pub(super) struct Stage {
+    pub(super) run: Vec<String>,
+    pub(super) fail_fast: bool,
+    pub(super) timeout: i64,
+    pub(super) enabled: bool,
 }
 
 impl Stage {
@@ -347,7 +347,7 @@ impl Stage {
 }
 
 /// `HooksConfig`'s three stages, or `None` where Python's reader returns none.
-fn hook_stages(project: &Metadata) -> Option<Vec<Stage>> {
+pub(super) fn hook_stages(project: &Metadata) -> Option<Vec<Stage>> {
     let section = project.get("hooks").filter(|section| truthy(section))?;
     let section = section.as_object()?;
     STAGES

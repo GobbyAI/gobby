@@ -307,6 +307,7 @@ struct WritingHold {
     pool: Arc<Pool>,
     started: Notify,
     release: Notify,
+    pause_inside_write: bool,
 }
 
 impl AnswerHold for WritingHold {
@@ -315,9 +316,25 @@ impl AnswerHold for WritingHold {
         _response: &'a Map<String, Value>,
     ) -> BoxFut<'a, Result<Option<Map<String, Value>>, AdapterExecutionError>> {
         Box::pin(async move {
-            self.started.notify_one();
-            self.release.notified().await;
-            let _ignored = write(&self.pool, "held").await;
+            if self.pause_inside_write {
+                self.pool
+                    .transaction(None, async |txn| {
+                        txn.execute(
+                            "INSERT INTO fence_carry_writes (id, epoch) VALUES ('held', 1)",
+                            &[],
+                        )
+                        .await?;
+                        self.started.notify_one();
+                        self.release.notified().await;
+                        Ok::<_, TransactionError>(())
+                    })
+                    .await
+                    .expect("the hold commits under the captured lease");
+            } else {
+                self.started.notify_one();
+                self.release.notified().await;
+                let _ignored = write(&self.pool, "held").await;
+            }
             Ok(None)
         })
     }
@@ -582,6 +599,7 @@ fn a_held_answer_under_a_risen_epoch_answers_a_retry() {
             pool: Arc::clone(&hub.pool),
             started: Notify::new(),
             release: Notify::new(),
+            pause_inside_write: false,
         });
         let hook = FencedHook::new(&hub, [Act::Held(Arc::clone(&hold))]);
         let door = Arc::new(hub.door(&home.path, &hook, 5.0));
@@ -596,6 +614,63 @@ fn a_held_answer_under_a_risen_epoch_answers_a_retry() {
 
         assert_eq!(ended(request).await, retry("authority_ended"));
         assert_eq!(marker(&home, id).await, None, "nothing is finalized");
+    });
+}
+
+#[test]
+fn a_held_write_keeps_its_captured_database_fence_until_commit() {
+    let runtime = runtime();
+    let hub = Hub::open(&runtime);
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    runtime.block_on(async {
+        let hold = Arc::new(WritingHold {
+            pool: Arc::clone(&hub.pool),
+            started: Notify::new(),
+            release: Notify::new(),
+            pause_inside_write: true,
+        });
+        let hook = FencedHook::new(&hub, [Act::Held(hold.clone())]);
+        let door = Arc::new(hub.door(&home.path, &hook, 5.0));
+        let answer = post(&door, "n-1767225600000-fence-carry-lease-order");
+        tokio::time::timeout(BOUND, hold.started.notified())
+            .await
+            .expect("the hold reached its transaction barrier");
+
+        let key = WriteFence::new(TOKEN, 1).key();
+        let mut successor = hub.admin().await;
+        let promotion = successor
+            .transaction()
+            .await
+            .expect("successor transaction");
+        let exclusive = |held: bool| if held { "available" } else { "owned by hold" };
+        let available: bool = promotion
+            .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&key])
+            .await
+            .expect("try the lease fence")
+            .get(0);
+        assert!(
+            !available,
+            "captured fence is {} before commit",
+            exclusive(available)
+        );
+        assert_eq!(hub.written().await, written(&[("1-before", 1)]));
+
+        hold.release.notify_one();
+        assert_eq!(ended(answer).await, allowed());
+        let available: bool = promotion
+            .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&key])
+            .await
+            .expect("retry the lease fence")
+            .get(0);
+        assert!(available, "successor can acquire the fence after COMMIT");
+        promotion
+            .commit()
+            .await
+            .expect("release successor's lease fence");
+        assert_eq!(
+            hub.written().await,
+            written(&[("1-before", 1), ("held", 1)])
+        );
     });
 }
 

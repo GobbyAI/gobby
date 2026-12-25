@@ -25,9 +25,9 @@ use gobby_core::recovery_step::{
 use gobby_core::route_family::BoxFut;
 use tokio::sync::OnceCell;
 
-use super::binding::StartupExpiryFailed;
+use super::PendingInteractionStore;
+use super::binding::{StartupExpiryFailed, bind_within};
 use super::{ConnectionFrames, ConversationLookup, NativeInteractions, PendingContext};
-use super::{PendingInteractionStore, bind};
 
 /// The family that owns the slot, as the cohort's owner row names it.
 pub const FAMILY: &str = "chat";
@@ -72,17 +72,25 @@ impl WebChatStart {
     /// `Ok(None)` means no conversation lookup is configured: nothing is bound, and that confers
     /// no interaction readiness. A failed expiry binds and publishes nothing (N-27031-1).
     pub async fn run(&self) -> Result<Option<&Started>, StartupExpiryFailed> {
+        self.run_within(super::store::DEFAULT_WRITE_TIMEOUT).await
+    }
+
+    async fn run_within(
+        &self,
+        write_timeout: std::time::Duration,
+    ) -> Result<Option<&Started>, StartupExpiryFailed> {
         let started = self
             .started
             .get_or_try_init(|| async {
                 // A local map: the store is published only through `bound()`, never by `bind`.
                 let mut extensions = Extensions::new();
-                let Some(bound) = bind(
+                let Some(bound) = bind_within(
                     Arc::clone(&self.pool),
                     Arc::clone(&self.connections),
                     self.lookup.clone(),
                     Arc::clone(&self.turns),
                     &mut extensions,
+                    write_timeout,
                 )
                 .await?
                 else {
@@ -98,13 +106,16 @@ impl WebChatStart {
                 }))
             })
             .await?;
-        Ok(started.as_ref())
+        Ok(started.as_ref().filter(|started| started.store.available()))
     }
 
     /// What the start built. `None` until a successful expiry completes, after a failure, and
     /// when unconfigured: a consumer serves holds only through `Some`.
     pub fn bound(&self) -> Option<&Started> {
-        self.started.get().and_then(Option::as_ref)
+        self.started
+            .get()
+            .and_then(Option::as_ref)
+            .filter(|started| started.store.available())
     }
 }
 
@@ -114,11 +125,11 @@ struct StartStep(Arc<WebChatStart>);
 impl NativeRecoveryStep for StartStep {
     fn run<'a>(
         &'a self,
-        _ctx: &'a FamilyContext,
+        ctx: &'a FamilyContext,
         _input: StepInput<'a>,
     ) -> BoxFut<'a, Result<StepOutput, HookError>> {
         Box::pin(async move {
-            match self.0.run().await {
+            match self.0.run_within(gobby_ingress::adapter_timeout(ctx)).await {
                 Ok(_) => Ok(StepOutput::Done),
                 Err(failed) => {
                     tracing::warn!("the web-chat start failed: {failed}");

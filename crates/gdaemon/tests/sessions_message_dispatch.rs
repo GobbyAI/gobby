@@ -2,6 +2,7 @@
 //! registry, with synthetic rows in an isolated hub database.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -63,6 +64,7 @@ fn with_hub<T>(test: impl AsyncFnOnce(Arc<Pool>, &Path) -> anyhow::Result<T>) ->
     std::fs::write(home.path().join("machine_id"), MACHINE)?;
     let probe = home.path().join("probe.jsonl");
     std::fs::write(&probe, "{\"type\":\"user\"}\n")?;
+    #[cfg(unix)]
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000))?;
     {
         let mut client = connect_readwrite_without_grant(database.url())?;

@@ -69,14 +69,16 @@ def _machine_id(home: Path) -> str:
     return (home / "machine_id").read_text(encoding="utf-8").strip()
 
 
-def session(home: Path, external_id: str, agent_depth: str = "0") -> dict[str, Any]:
+def session(
+    home: Path, external_id: str, agent_depth: str = "0", provider: str = "claude"
+) -> dict[str, Any]:
     from gobby.storage.sessions import SessionManager
 
     db = _database(home)
     registered = SessionManager(db).register(
         external_id=external_id,
         machine_id=_machine_id(home),
-        source="claude",
+        source=provider,
         project_id=PROJECT_ID,
         session_type="terminal",
         agent_depth=int(agent_depth),
@@ -117,6 +119,51 @@ def message_state(home: Path, message_id: str) -> dict[str, Any]:
     )
     delivered = None if row is None or row["delivered_at"] is None else row["delivered_at"]
     return {"delivered_at": None if delivered is None else delivered.isoformat()}
+
+
+def _decode_jsonb(value: Any) -> Any:
+    """Decode the serialized containers returned by the hub database."""
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def grok_briefing(home: Path, session_id: str) -> dict[str, Any]:
+    row = _database(home).fetchone(
+        "SELECT variables::jsonb -> 'grok_pending_briefing' AS briefing "
+        "FROM session_variables WHERE session_id = %s",
+        (session_id,),
+    )
+    briefing = _decode_jsonb(row["briefing"]) if row else None
+    return {"ids": [item["id"] for item in briefing or []]}
+
+
+def old_receipt(
+    home: Path, session_id: str, envelope_id: str, message_id: str = ""
+) -> dict[str, Any]:
+    import json
+    import uuid
+
+    payload: dict[str, Any] = {"session_id": session_id}
+    if message_id:
+        payload.update(pending_message_ids=[message_id], pending_message_session_id=session_id)
+    receipt_id = str(uuid.uuid4())
+    _database(home).execute(
+        "INSERT INTO hook_receipt_effects (receipt_id, session_id, original_envelope_id, "
+        "current_envelope_id, delivery_generation, state, staged_payload, transition_at, created_at) "
+        "VALUES (%s, %s, %s, %s, 1, 'prepared', %s::jsonb, now() - interval '1 minute', now())",
+        (receipt_id, session_id, envelope_id, envelope_id, json.dumps(payload)),
+    )
+    return {"receipt_id": receipt_id}
+
+
+def receipt_state(home: Path, session_id: str, envelope_id: str) -> dict[str, Any]:
+    row = _database(home).fetchone(
+        "SELECT session_id::text, state, delivery_generation, staged_payload "
+        "FROM hook_receipt_effects WHERE session_id = %s AND current_envelope_id = %s",
+        (session_id, envelope_id),
+    )
+    if row is None:
+        return {}
+    return {**row, "staged_payload": _decode_jsonb(row["staged_payload"])}
 
 
 def latest_message(home: Path, session_id: str) -> dict[str, Any]:
@@ -185,7 +232,7 @@ def config(home: Path, *assignments: str) -> dict[str, Any]:
     return {"revision": result.revision}
 
 
-def credentials(home: Path) -> dict[str, Any]:
+def credentials(home: Path, provider: str = "claude", agent_depth: str = "0") -> dict[str, Any]:
     import uuid
 
     from gobby.storage.agents import LocalAgentRunManager
@@ -204,9 +251,9 @@ def credentials(home: Path) -> dict[str, Any]:
     user_id = str(owner["owner_user_id"])
     # The session every case's hook body names, registered so its hooks reach the route.
     external_id = str(uuid.uuid4())
-    hook_session = session(home, external_id)["session_id"]
+    hook_session = session(home, external_id, agent_depth, provider)["session_id"]
     run = LocalAgentRunManager(db).create(
-        parent_session_id=hook_session, provider="claude", prompt="synthetic hook auth"
+        parent_session_id=hook_session, provider=provider, prompt="synthetic hook auth"
     )
 
     def bearer(run_id: str) -> str:
@@ -271,6 +318,9 @@ COMMANDS: dict[str, Callable[..., dict[str, Any]]] = {
     "live-wake": live_wake,
     "message": message,
     "message-state": message_state,
+    "grok-briefing": grok_briefing,
+    "old-receipt": old_receipt,
+    "receipt-state": receipt_state,
     "latest-message": latest_message,
     "channel": channel,
     "inbound-state": inbound_state,

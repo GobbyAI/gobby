@@ -1,15 +1,20 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
 use gobby_terminal::protocol::{
     read_message_async, write_message_async, ClientMessage, ServerMessage, MAX_FRAME_SIZE,
 };
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::time::Instant;
 
 use super::{HostRecovery, HostRecoveryOutcome};
-use crate::app::{Backend, Pane, PaneId, Workspace};
+#[cfg(unix)]
+use crate::app::{Backend, Pane};
+use crate::app::{PaneId, Workspace};
 use crate::daemon::LiveDaemon;
+#[cfg(unix)]
 use crate::frame_source::{AttachLocator, UnixSocketFrameSource};
 
 #[derive(Clone)]
@@ -30,10 +35,12 @@ impl Write for LogWriter {
 }
 
 /// A live direct source from a host that answers the handshake on `epoch`.
+#[cfg(unix)]
 async fn restored_source(epoch: &str) -> UnixSocketFrameSource {
     restored_source_with_host(epoch, "").await.0
 }
 
+#[cfg(unix)]
 async fn restored_source_with_host(
     epoch: &str,
     frame_socket: &str,
@@ -75,18 +82,21 @@ async fn restored_source_with_host(
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_restore_for_a_pane_that_moved_epochs_gives_up_as_stale() {
     let logs = stale_restore_logs(false).await;
     assert!(!logs.contains("frame_recovery_completed"), "{logs}");
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_restore_for_a_closed_pane_gives_up_as_stale() {
     let logs = stale_restore_logs(true).await;
     assert!(!logs.contains("frame_recovery_completed"), "{logs}");
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_restored_stream_keeps_its_host_attachment() {
     let daemon = LiveDaemon::unconnected("http://127.0.0.1:1", "test-token").unwrap();
     let mut workspace = Workspace::live(daemon);
@@ -111,6 +121,7 @@ async fn a_restored_stream_keeps_its_host_attachment() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_native_pane_types_on_its_host_while_the_daemon_is_away() {
     use crate::app::live_loop::{control::send_live_input, jobs::LoopJobs};
     use crate::daemon::Generation;
@@ -160,6 +171,7 @@ async fn a_native_pane_types_on_its_host_while_the_daemon_is_away() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn host_reconnect_capacity_defers_without_proxy_fallback() {
     use crate::app::attach::ATTACH_RETRY_BASE;
     use crate::frame_source::{PaneFrameSource, Transport};
@@ -309,6 +321,7 @@ fn closed_host_attempts_record_cancelled_and_failed_giveups() {
     }
 }
 
+#[cfg(unix)]
 async fn stale_restore_logs(closed: bool) -> String {
     let daemon = LiveDaemon::unconnected("http://127.0.0.1:1", "test-token")
         .expect("unconnected daemon handle");

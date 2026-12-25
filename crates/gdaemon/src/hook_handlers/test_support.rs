@@ -28,9 +28,24 @@ pub(super) fn event(event_type: HookEventType) -> HookEvent {
     }
 }
 
-pub(super) fn with_hook_database(
+pub(crate) fn with_hook_database(
     test: impl AsyncFnOnce(Arc<Pool>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    with_hook_database_on(&mut tokio::runtime::Builder::new_current_thread(), test)
+}
+
+pub(crate) fn with_hook_database_on<T>(
+    runtime: &mut tokio::runtime::Builder,
+    test: impl AsyncFnOnce(Arc<Pool>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    with_hook_database_on_prepared(runtime, |_| Ok(()), test)
+}
+
+pub(crate) fn with_hook_database_on_prepared<T>(
+    runtime: &mut tokio::runtime::Builder,
+    prepare: impl FnOnce(&str) -> anyhow::Result<()>,
+    test: impl AsyncFnOnce(Arc<Pool>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|key| std::env::var(key).ok(), None)?;
     anyhow::ensure!(
@@ -48,18 +63,16 @@ pub(super) fn with_hook_database(
             Ok(())
         },
     )?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let pool = Pool::build(
-                database.url(),
-                PoolSettings {
-                    max_size: 2,
-                    application_name: "gobby-gdaemon-composer-test".into(),
-                    acquire_timeout: Duration::from_secs(5),
-                },
-            )?;
-            test(Arc::new(pool)).await
-        })
+    prepare(database.url())?;
+    runtime.enable_all().build()?.block_on(async {
+        let pool = Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-composer-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        test(Arc::new(pool)).await
+    })
 }

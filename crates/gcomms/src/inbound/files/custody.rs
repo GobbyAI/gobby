@@ -114,7 +114,7 @@ impl AttachmentRoot {
                 .fetch_attachment(attachment, &path, cap)
                 .await
                 .map_err(|error| match error {
-                    AdapterError::Transient(_) => AttachmentError::Failed,
+                    AdapterError::Transient(_) => AttachmentError::Failed(None),
                     _ => AttachmentError::Refused,
                 })?;
             (staging, files, voice) = tokio::task::spawn_blocking(move || {
@@ -125,7 +125,7 @@ impl AttachmentRoot {
                 Ok::<_, AttachmentError>((staging, files, voice.or(snapshot)))
             })
             .await
-            .map_err(|_| AttachmentError::Failed)??;
+            .map_err(|_| AttachmentError::Failed(None))??;
         }
         Ok(CapturedAttachments {
             staging,
@@ -337,7 +337,7 @@ fn open_regular(directory: &File, name: &OsStr) -> Result<File, AttachmentError>
             {
                 AttachmentError::Refused
             }
-            _ => AttachmentError::Failed,
+            _ => AttachmentError::Failed(None),
         })?;
     if FileType::from_raw_mode(fs::fstat(&file).map_err(failure)?.st_mode) != FileType::RegularFile
     {
@@ -350,7 +350,7 @@ fn read_bounded(file: File, max_bytes: u64) -> Result<Vec<u8>, AttachmentError> 
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(failure)?;
+        .map_err(|error| AttachmentError::Failed(error.raw_os_error()))?;
     if bytes.len() as u64 > max_bytes {
         return Err(AttachmentError::Refused);
     }
@@ -361,7 +361,7 @@ fn refusal<T>(_: T) -> AttachmentError {
     AttachmentError::Refused
 }
 fn failure<T>(_: T) -> AttachmentError {
-    AttachmentError::Failed
+    AttachmentError::Failed(None)
 }
 
 /// An admitted regular file, kept open until consumed.
@@ -418,7 +418,9 @@ impl AdmittedFile {
             .map_err(refusal)
     }
 
+    /// At most `max_bytes` from the held handle: [`AttachmentError::Refused`] when the file
+    /// holds more, [`AttachmentError::Failed`] when the read itself fails.
     pub fn read(self, max_bytes: u64) -> Result<Vec<u8>, AttachmentError> {
-        read_bounded(self.0, max_bytes).map_err(refusal)
+        read_bounded(self.0, max_bytes)
     }
 }

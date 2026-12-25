@@ -239,11 +239,11 @@ impl ChannelAdapter for SlackAdapter {
         &'a self,
         message: &'a OutboundMessage,
         attachment: &'a OutboundAttachment,
-        file: &'a Path,
+        bytes: &'a [u8],
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async {
             let client = self.client()?;
-            upload::send(&client, &self.upload_origin, message, attachment, file).await
+            upload::send(&client, &self.upload_origin, message, attachment, bytes).await
         })
     }
 

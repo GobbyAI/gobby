@@ -1,8 +1,12 @@
 //! Python-compatible daemon secret envelope and credential sealing.
 
 use std::env;
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{ErrorKind, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -461,6 +465,7 @@ fn open_with_key(key: &[u8; 32], token: &str, aad: &[u8]) -> Result<Vec<u8>, Sec
 }
 
 /// Reads the key-file KEK, enforcing 0600 as Python's `_read_kek_file` does.
+#[cfg(unix)]
 fn read_kek_file(path: &Path) -> Result<Option<String>, SecretError> {
     let raw = match fs::read(path) {
         Ok(raw) => raw,
@@ -484,6 +489,14 @@ fn read_kek_file(path: &Path) -> Result<Option<String>, SecretError> {
     Ok(Some(key))
 }
 
+#[cfg(not(unix))]
+fn read_kek_file(_path: &Path) -> Result<Option<String>, SecretError> {
+    Err(SecretError::KeyFile(io::Error::from(
+        io::ErrorKind::Unsupported,
+    )))
+}
+
+#[cfg(unix)]
 fn kek_file_or_create(home: &Path) -> Result<String, SecretError> {
     fs::create_dir_all(home).map_err(SecretError::KeyFile)?;
     let path = home.join(KEK_FILENAME);
@@ -498,16 +511,32 @@ fn kek_file_or_create(home: &Path) -> Result<String, SecretError> {
     read_kek_file(&path)?.ok_or(SecretError::Unavailable)
 }
 
+#[cfg(not(unix))]
+fn kek_file_or_create(_home: &Path) -> Result<String, SecretError> {
+    Err(SecretError::KeyFile(io::Error::from(
+        io::ErrorKind::Unsupported,
+    )))
+}
+
 /// Publishes `data` at `path` with mode 0600 and never replaces an existing file.
 /// Returns `false` when another publisher won the link.
+#[cfg(unix)]
 pub fn publish_private_file(path: &Path, data: &[u8]) -> io::Result<bool> {
     publish_with(path, data, fsync_directory)
 }
 
+/// Refuse to publish a private file without platform-specific permission checks.
+#[cfg(not(unix))]
+pub fn publish_private_file(_path: &Path, _data: &[u8]) -> io::Result<bool> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+#[cfg(unix)]
 fn fsync_directory(directory: &Path) -> io::Result<()> {
     File::open(directory)?.sync_all()
 }
 
+#[cfg(unix)]
 fn publish_with(
     path: &Path,
     data: &[u8],
@@ -560,6 +589,7 @@ fn publish_with(
     Ok(published)
 }
 
+#[cfg(unix)]
 fn write_and_link(file: &mut File, data: &[u8], temp: &Path, path: &Path) -> io::Result<bool> {
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.write_all(data)?;
@@ -572,6 +602,6 @@ fn write_and_link(file: &mut File, data: &[u8], temp: &Path, path: &Path) -> io:
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "secrets/tests.rs"]
 mod tests;

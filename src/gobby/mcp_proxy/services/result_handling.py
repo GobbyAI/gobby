@@ -284,4 +284,6 @@ async def apply_after_tool_workflow(
             completion_data = dict(event.data)
             if "_mcp_proxy_completion_input" in event.metadata:
                 completion_data["tool_input"] = event.metadata["_mcp_proxy_completion_input"]
-            mark_completed(event.source, effective_session_id, completion_data)
+            event.metadata["_mcp_proxy_direct_completion"] = (
+                mark_completed(event.source, effective_session_id, completion_data) is True
+            )

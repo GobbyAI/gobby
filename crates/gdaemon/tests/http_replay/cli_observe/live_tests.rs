@@ -12,7 +12,9 @@
 //! names. Each probe is a POSIX `sh` script; it calls only the stubbed tools on the sealed `PATH`
 //! and absolute system paths.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 use gobby_test_support::database::{RunDatabase, start_run_database};
@@ -23,15 +25,18 @@ use serde_json::{Map, Value, json};
 
 use super::super::corpus::{Case, parse_case};
 use super::super::corpus_pilot::V3_KEY_ORDER;
+use super::super::{DriverError, v3_case};
+#[cfg(unix)]
 use super::super::{
-    DriverError, PROBE_RUN_DATABASE_URL, Replay, Transports, classify, no_waivers, observe,
-    open_window, v3_case,
+    PROBE_RUN_DATABASE_URL, Replay, Transports, classify, no_waivers, observe, open_window,
 };
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
+#[cfg(unix)]
 const TARGET_URL: &str = "http://127.0.0.1:39121";
 
 /// Writes an executable `gobby` stand-in named `name` under `dir` with `body` as its script.
+#[cfg(unix)]
 fn probe(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write probe");
@@ -39,6 +44,7 @@ fn probe(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn transports_for(gobby: PathBuf) -> Transports {
     let mut transports = Transports::recorded();
     transports.gobby = gobby;
@@ -69,11 +75,13 @@ fn quiet_case(db_delta: Value, side_effects: Value) -> Case {
 
 /// The replay of `case` run live through the probe `body`: its classification, or the driver
 /// error that stopped the run.
+#[cfg(unix)]
 async fn replay(case: &Case, body: &str) -> Result<Replay, DriverError> {
     replay_on(case, body, PROBE_RUN_DATABASE_URL).await
 }
 
 /// [`replay`] with `database_url` as the replay target's run database.
+#[cfg(unix)]
 async fn replay_on(case: &Case, body: &str, database_url: &str) -> Result<Replay, DriverError> {
     let dir = tempfile::tempdir().expect("probe dir");
     let mut transports = transports_for(probe(dir.path(), "gobby-live-probe", body));
@@ -85,6 +93,7 @@ async fn replay_on(case: &Case, body: &str, database_url: &str) -> Result<Replay
 }
 
 /// The case recording one `launchctl` call that names the account uid and the sealed home.
+#[cfg(unix)]
 fn launchctl_case() -> Case {
     quiet_case(
         json!([]),
@@ -102,6 +111,7 @@ fn launchctl_case() -> Case {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_live_cli_run_is_compared_on_the_external_argv_its_stubs_captured() {
     let case = launchctl_case();
     // The unnamed docker call is aliased with the rest and then dropped, as Python drops it.
@@ -124,6 +134,7 @@ async fn a_live_cli_run_is_compared_on_the_external_argv_its_stubs_captured() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_live_cli_run_is_compared_on_the_db_delta_of_its_run_database() {
     let (effects, _) = v3_case("config_values_patch.json");
     let case = quiet_case(effects["db_delta"].clone(), json!([]));
@@ -145,6 +156,7 @@ async fn a_live_cli_run_is_compared_on_the_db_delta_of_its_run_database() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_cli_file_capture_root_replaced_during_the_run_fails_the_case_loudly() {
     let case = quiet_case(
         json!([]),
@@ -282,6 +294,7 @@ fn a_live_snapshot_reads_each_column_in_the_python_recorders_json_form() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_live_cli_run_matches_or_differs_on_the_rows_its_run_database_holds() {
     let Some(database) = probe_database() else {
         return;
@@ -321,6 +334,7 @@ fn probe_effects(recorded: Value) -> Value {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn live_cli_captures_file_and_row_changes_from_one_child() {
     let Some(database) = probe_database() else {
         return;
@@ -390,6 +404,7 @@ fn live_file_capture_requires_an_observed_slot() {
 }
 
 #[test]
+#[cfg(unix)]
 fn the_existing_live_observer_refuses_every_operator_port() {
     let temp = tempfile::tempdir().expect("launch marker directory");
     let binary = probe(temp.path(), "launch-probe", ": > \"${0}.started\"\n");
@@ -414,4 +429,14 @@ fn the_existing_live_observer_refuses_every_operator_port() {
         failed.is_empty(),
         "operator port refusal failed: {failed:?}"
     );
+}
+
+#[test]
+#[cfg(not(unix))]
+fn the_endpoint_guard_refuses_every_operator_port() {
+    for port in [60887, 60888, 60889] {
+        let url = format!("http://127.0.0.1:{port}");
+        let error = super::daemon_endpoint(&url).expect_err("operator port");
+        assert!(matches!(error, DriverError::Shape(detail) if detail.contains("operator daemon")));
+    }
 }

@@ -19,6 +19,11 @@ from gobby.config.registry import (
     is_removed_config_store_key,
 )
 from gobby.config.tasks import load_project_task_protection_policy
+from gobby.hooks.grok_pending_context import P2P_MAX_PER_SELECTION
+from gobby.hooks.pending_messages import (
+    PENDING_MESSAGE_CONTEXT_BUDGET,
+    PENDING_MESSAGE_INLINE_LIMIT,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = REPOSITORY_ROOT / "scripts" / "generate_runtime_config_contract.py"
@@ -56,6 +61,20 @@ def _generated(flag: str) -> bytes:
 def test_checked_in_contract_matches_registry() -> None:
     """The checked-in Rust asset must equal fresh registry output byte-for-byte."""
     assert _generated("--stdout") == CONTRACT.read_bytes()
+
+
+def test_native_hook_mailbox_defaults_match_python() -> None:
+    expected = {
+        "hooks.pending_message_context_budget": PENDING_MESSAGE_CONTEXT_BUDGET,
+        "hooks.pending_message_inline_limit": PENDING_MESSAGE_INLINE_LIMIT,
+        "hooks.grok_pending_message_selection": P2P_MAX_PER_SELECTION,
+    }
+    defaults = {
+        entry["key"]: entry["default"]
+        for entry in _entries(_contract())
+        if entry.get("key") in expected
+    }
+    assert defaults == expected
 
 
 def test_spawn_cap_default_and_minimum() -> None:

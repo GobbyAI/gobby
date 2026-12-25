@@ -12,19 +12,43 @@ use gobby_agents::{
         provider_failure::{self, ProviderFailure},
     },
 };
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{
+    comms_mirror_read::{CommsMirrorRead, Unbound},
+    postgres_pool::Pool,
+    route_family::BoxFut,
+    voice::{AttachedVoice, VoiceError},
+};
 use gobby_ingress::handlers::responses::apply_debug_echo;
 use gobby_sessions::{hook_rows::HookMutationScope, mutate::StatusSink, processor::Processor};
 use gobby_workflows::event::{
     HookEvent, HookEventType, HookResponse, TurnDisposition, WaitResolution,
 };
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::provider_recovery::{RecoveryJobs, WakeBinding, recovery_admitted, still_admitted};
 use crate::hook_handlers::stop::{
-    EndTurn, FailureState, FailureTransition, MirrorTargets, RecoveryAttempt, StopPorts,
-    WakeOutcome, resume_provider_failure,
+    EndTurn, FailureState, FailureTransition, RecoveryAttempt, StopPorts, WakeOutcome,
+    resume_provider_failure,
 };
+use crate::hook_mirror_targets::resolve_mirror_targets;
+
+struct NoAttachedVoice;
+
+impl AttachedVoice for NoAttachedVoice {
+    fn is_voice_mode(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    fn feed_attached_session<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _message: &'a Map<String, Value>,
+        _complete: bool,
+    ) -> BoxFut<'a, Result<(), VoiceError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 pub trait StopTerminal: Send + Sync {
     fn queued_prompt<'a>(
@@ -75,7 +99,7 @@ pub struct NativeStop {
     pub runtime: Arc<StopRuntime>,
     pub binding: Option<StopBinding>,
     pub jobs: Weak<RecoveryJobs>,
-    pub mirror_targets: MirrorTargets,
+    pub comms_mirror_read: Option<Arc<dyn CommsMirrorRead>>,
     pub suppress_status: bool,
     pub debug_echo: bool,
     pub now: DateTime<Utc>,
@@ -108,14 +132,6 @@ impl StopPorts for NativeStop {
         self.suppress_status
     }
 
-    fn mirror_targets(&self, session: Uuid) -> MirrorTargets {
-        if self.admitted_session() == Some(session) {
-            self.mirror_targets
-        } else {
-            MirrorTargets::default()
-        }
-    }
-
     fn apply_stop_debug_echo(&self, response: &mut HookResponse) {
         apply_debug_echo(HookEventType::Stop, self.debug_echo, response);
     }
@@ -139,6 +155,15 @@ impl StopPorts for NativeStop {
                 let Some(binding) = ports.binding(session) else {
                     return;
                 };
+                if !matches!(still_admitted(&ports.runtime.pool, binding).await, Ok(true)) {
+                    return;
+                }
+                let comms = ports.comms_mirror_read.as_deref().unwrap_or(&Unbound);
+                let targets = resolve_mirror_targets(comms, &NoAttachedVoice, binding.session).await;
+                if !(targets.telegram || targets.voice) {
+                    return;
+                }
+                // The listener read can yield while the captured session binding changes.
                 if !matches!(still_admitted(&ports.runtime.pool, binding).await, Ok(true)) {
                     return;
                 }

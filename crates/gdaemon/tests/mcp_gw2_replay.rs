@@ -9,6 +9,7 @@ use gobby_test_support::full_daemon::SeedContext;
 use serde::Deserialize;
 use serde_json::Value;
 
+#[cfg(unix)]
 use crate::common::gw2_harness::{GatewayHarness, HarnessOptions, SEED_MACHINE_ID};
 use crate::http_replay::corpus::{Case, load_manifest};
 use crate::http_replay::v3_manifest;
@@ -152,6 +153,7 @@ for path in paths:
     print("GW2_REPLAY " + json.dumps(result), flush=True)
 "#;
 
+#[cfg(unix)]
 fn recorder(python: &Path, repo: &Path, home: &Path, database: &str, script: &str) -> Command {
     let mut command = Command::new(python);
     command
@@ -168,6 +170,7 @@ fn recorder(python: &Path, repo: &Path, home: &Path, database: &str, script: &st
     command
 }
 
+#[cfg(unix)]
 fn seed_startup(context: &SeedContext<'_>, group: &str) -> Result<(), String> {
     crate::common::gw2_harness::unseed_echo_server(context)?;
     let output = recorder(
@@ -190,6 +193,7 @@ fn seed_startup(context: &SeedContext<'_>, group: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(unix)]
 fn case_groups(manifest: &Path) -> BTreeMap<String, Vec<(String, PathBuf)>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for case in recorded_cases(manifest) {
@@ -208,6 +212,7 @@ fn case_groups(manifest: &Path) -> BTreeMap<String, Vec<(String, PathBuf)>> {
     groups
 }
 
+#[cfg(unix)]
 fn replay_mount(native_mount: bool) -> usize {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = gobby_test_support::full_daemon::checkout_python(&repo);
@@ -277,18 +282,21 @@ fn replay_mount(native_mount: bool) -> usize {
 }
 
 #[test]
+#[cfg(unix)]
 fn recorded_gateway_cases_replay_on_the_proxy_mount() {
     let expected = recorded_cases(&v3_manifest()).len();
     assert_eq!(replay_mount(false), expected);
 }
 
 #[test]
+#[cfg(unix)]
 fn recorded_gateway_cases_replay_on_the_native_mount_with_proxy_tools() {
     let expected = recorded_cases(&v3_manifest()).len();
     assert_eq!(replay_mount(true), expected);
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn fixture_replay_dispatches_on_the_native_table() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -397,6 +405,7 @@ async fn fixture_replay_dispatches_on_the_native_table() {
     );
 }
 
+#[cfg(unix)]
 fn native_fixture_table(
     registry: &gobby_core::mcp::ToolRegistry,
 ) -> gobby_daemon::mcp::routing::BackendTable {
@@ -411,8 +420,10 @@ fn native_fixture_table(
         .expect("the Native fixture table binds a policy")
 }
 
+#[cfg(unix)]
 struct FixturePolicy;
 
+#[cfg(unix)]
 impl gobby_daemon::mcp::dispatch::PreDispatch for FixturePolicy {
     fn deadline(&self) -> std::time::Duration {
         gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT
@@ -433,8 +444,10 @@ impl gobby_daemon::mcp::dispatch::PreDispatch for FixturePolicy {
     }
 }
 
+#[cfg(unix)]
 struct FixturePing;
 
+#[cfg(unix)]
 impl gobby_core::admission::InternalCall for FixturePing {
     fn forward<'a>(
         &'a self,

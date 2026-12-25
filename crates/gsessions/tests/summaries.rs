@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -855,6 +856,7 @@ const UNKNOWN_SESSION: &str = "1d537516-8921-57b7-8fc2-58838361b188";
 const PROVIDER_SESSION: &str = "58100000-0000-4000-9000-0000000000a1";
 const CORRUPT_SESSION: &str = "58100000-0000-4000-9000-0000000000a2";
 const UNSUPPORTED_SESSION: &str = "58100000-0000-4000-9000-0000000000a3";
+#[cfg(unix)]
 const UNREADABLE_SESSION: &str = "58100000-0000-4000-9000-0000000000a4";
 
 /// Declared divergence, held in this lane until activation (D84; ruling d7ea56dd): the waiver id
@@ -906,8 +908,11 @@ impl RouteHome {
 
 impl Drop for RouteHome {
     fn drop(&mut self) {
-        let locked = self.transcript("locked");
-        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+        #[cfg(unix)]
+        {
+            let locked = self.transcript("locked");
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -1415,28 +1420,31 @@ fn generate_summary_route_matches_python() -> Result<()> {
         let answer = post(&router, UNSUPPORTED_SESSION).await?;
         assert_divergence(&corpus, &ROUTE_SOURCE_EXCEPTION, &answer);
 
-        // 500: the transcript cannot be inspected. Python's `_summary_source_exists`
-        // propagates the PermissionError from `stat`, which the route masks as a 500.
-        let locked = home.transcript("locked");
-        fs::create_dir(&locked)?;
-        let unreadable = locked.join("unreadable.jsonl");
-        write_transcript(&unreadable)?;
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
-        seed_route_session(
-            &pool,
-            UNREADABLE_SESSION,
-            24,
-            "claude",
-            "active",
-            Some(&unreadable),
-        )
-        .await?;
-        let answer = post(&router, UNREADABLE_SESSION).await;
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
-        assert_eq!(
-            answer?,
-            recorded(&corpus, "generate_summary.internal_error", "response")
-        );
+        #[cfg(unix)]
+        {
+            // 500: the transcript cannot be inspected. Python's `_summary_source_exists`
+            // propagates the PermissionError from `stat`, which the route masks as a 500.
+            let locked = home.transcript("locked");
+            fs::create_dir(&locked)?;
+            let unreadable = locked.join("unreadable.jsonl");
+            write_transcript(&unreadable)?;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+            seed_route_session(
+                &pool,
+                UNREADABLE_SESSION,
+                24,
+                "claude",
+                "active",
+                Some(&unreadable),
+            )
+            .await?;
+            let answer = post(&router, UNREADABLE_SESSION).await;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+            assert_eq!(
+                answer?,
+                recorded(&corpus, "generate_summary.internal_error", "response")
+            );
+        }
         assert!(
             idle.calls().is_empty(),
             "no model call before the source is read"

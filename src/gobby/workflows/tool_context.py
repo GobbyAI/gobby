@@ -242,18 +242,22 @@ class WorkflowToolContextMixin:
 
     def mark_direct_tool_completed(
         self, source: SessionSource, session_id: str, data: dict[str, Any]
-    ) -> None:
-        """Record one proxy completion for the corresponding provider completion."""
+    ) -> bool:
+        """Record one proxy completion for the corresponding provider completion.
+
+        Returns whether the completion was recorded.
+        """
         if source not in _TOOL_CONTEXT_REHYDRATION_SOURCES:
-            return
+            return False
         fingerprint = self._tool_context_fingerprint(data)
         if not fingerprint:
-            return
+            return False
         cache_key = self._tool_context_session_key(source, session_id)
         with self._tool_context_lock:
             completed = self._direct_tool_completions.setdefault(cache_key, [])
             completed.append(fingerprint)
             del completed[:-_MAX_PENDING_TOOL_CONTEXTS_PER_SESSION]
+        return True
 
     def _consume_direct_tool_completion(self, event: HookEvent, session_id: str) -> None:
         fingerprint = self._tool_context_fingerprint(event.data)

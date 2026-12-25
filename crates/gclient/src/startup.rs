@@ -1,12 +1,13 @@
 //! Independent `gclient` startup: discover the daemon, probe health, then TUI.
 
-use crate::frame_source::FrameDelivery;
+use crate::frame_source::{FrameDelivery, Transport};
 use crate::prefs::{load_prefs, prefs_path, PREFS_FILE};
 use crate::teardown::{CrosstermBackend, ModeBackend, TerminalGuard};
 use crate::ui::keymap::{default_override_path, default_prefix, Keymap};
 use crate::ui::settings::ClientPrefs;
-use gobby_terminal::host::CONTROL_PROTOCOL_VERSION;
-use gobby_terminal::protocol::PROTOCOL_VERSION as FRAME_PROTOCOL_VERSION;
+use gobby_terminal::protocol::{
+    CONTROL_PROTOCOL_VERSION, PROTOCOL_VERSION as FRAME_PROTOCOL_VERSION,
+};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -120,6 +121,8 @@ struct HealthPayload {
 pub enum StartupError {
     #[error("{message}")]
     Usage { message: String },
+    #[error("Direct frame delivery is unavailable on Windows.")]
+    DirectDeliveryUnavailable,
     #[error("invalid Gobby configuration: {detail}")]
     Configuration { detail: String },
     #[error(
@@ -400,9 +403,13 @@ where
 /// The value set is closed, so this also rejects a missing value that swallowed
 /// the next flag — no separate `starts_with('-')` guard is needed.
 fn parse_frame_delivery(value: &str) -> Result<FrameDelivery, StartupError> {
-    FrameDelivery::parse(value).ok_or_else(|| StartupError::Usage {
+    let delivery = FrameDelivery::parse(value).ok_or_else(|| StartupError::Usage {
         message: FRAME_DELIVERY_USAGE.into(),
-    })
+    })?;
+    if delivery == FrameDelivery::Direct && !delivery.allows(Transport::Direct) {
+        return Err(StartupError::DirectDeliveryUnavailable);
+    }
+    Ok(delivery)
 }
 
 pub fn resolve_probe_env_at(

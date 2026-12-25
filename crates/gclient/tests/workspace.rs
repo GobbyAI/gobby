@@ -1,23 +1,30 @@
 //! 3.3.2 / 3.3.15 / 3.3.17 / 3.3.21 workspace control and attach.
 
+#[cfg(unix)]
 use super::mock_daemon;
 
+#[cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
+#[cfg(unix)]
 use base64::Engine;
 use gobby_client::app::ViewerState;
+#[cfg(unix)]
+use gobby_client::daemon::LiveDaemon;
 use gobby_client::daemon::{
-    LayoutAxis, LayoutNode, LiveDaemon, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot,
+    LayoutAxis, LayoutNode, WorkspaceEvent, WorkspaceEventKind, WorkspaceSnapshot,
 };
+#[cfg(unix)]
+use gobby_client::frame_source::UnixSocketFrameSource;
 use gobby_client::frame_source::{
     AttachLocator, FrameError, PaneFrameSource, ScriptedFrameSource, Transport,
-    UnixSocketFrameSource,
 };
 use gobby_client::ui::{render_workspace_with, Chrome};
 use gobby_client::Workspace;
 use gobby_terminal::layout::{self, TileLayout};
+#[cfg(unix)]
+use gobby_terminal::protocol::{read_message_async, write_message_async, MAX_FRAME_SIZE};
 use gobby_terminal::protocol::{
-    read_message_async, write_message, write_message_async, CellData, ClientMessage, FrameData,
-    PaneModes, ServerMessage, MAX_FRAME_SIZE,
+    write_message, CellData, ClientMessage, FrameData, PaneModes, ServerMessage,
 };
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Direction, Rect};
@@ -26,9 +33,14 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(unix)]
 use tokio::net::UnixStream;
-use tokio::time::{timeout, Duration};
+#[cfg(unix)]
+use tokio::time::timeout;
+#[cfg(unix)]
+use tokio::time::Duration;
 
+#[cfg(unix)]
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn semantic_frame(symbol: &str) -> ServerMessage {
@@ -50,6 +62,7 @@ fn semantic_frame(symbol: &str) -> ServerMessage {
     })
 }
 
+#[cfg(unix)]
 fn proxy_event(terminal_id: &str, attachment_id: &str, frame: &ServerMessage) -> serde_json::Value {
     let mut framed = Vec::new();
     write_message(&mut framed, frame).expect("encode proxy frame");
@@ -179,6 +192,7 @@ fn frame_attach_refuses_epoch_mismatch_before_attach() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn direct_frame_eof_detaches_before_reattach() {
     let mut ws = Workspace::scripted();
     let pane = ws.open_terminal("term-a", "native", "epoch-a").unwrap();
@@ -291,6 +305,7 @@ fn roster_follows_paginated_pending_live() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn direct_and_proxy_panes_run_together() {
     let mock = mock_daemon::MockDaemon::start("local-token").await;
     mock.use_unique_attachment_ids();

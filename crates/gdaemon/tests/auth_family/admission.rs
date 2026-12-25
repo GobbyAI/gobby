@@ -37,9 +37,9 @@ use gobby_daemon::front_door::admission::cookie::SessionCookieVerifier;
 use gobby_daemon::front_door::auth::{AuthState, PostgresKeyResolver};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::nodes::admission_api::HubNodeAdmission;
-use gobby_test_support::credentials::{
-    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
-};
+#[cfg(unix)]
+use gobby_test_support::credentials::write_capability_signing_key;
+use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
@@ -93,6 +93,7 @@ impl Doors {
             .expect("a run database pool")
         }));
         let home = tempfile::tempdir().expect("a Gobby home");
+        #[cfg(unix)]
         write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
         let auth = AuthState::new("admission-test-secret".to_owned(), None, PathBuf::new())
             .expect("auth state");
@@ -135,6 +136,7 @@ impl Doors {
 
     /// The admission of the agent `claims` name, with `headers` beside its bearer, that waited
     /// for `lock`. The same request is admitted with no lock held first.
+    #[cfg(unix)]
     fn agent_admission_after(
         &self,
         claims: &AgentClaims,
@@ -246,6 +248,7 @@ fn session_invalid() -> Admission {
 }
 
 /// `_session_is_live` (`src/gobby/servers/auth_service.py:694-704`) is a plain `fetchone`.
+#[cfg(unix)]
 #[test]
 fn a_session_tokens_liveness_waits_for_its_lock() {
     let Some(doors) = Doors::open() else {
@@ -260,6 +263,7 @@ fn a_session_tokens_liveness_waits_for_its_lock() {
 
 /// `_agent_run_is_live` (`src/gobby/servers/auth_service.py:706-721`) is a plain `fetchone`. The
 /// token's session has ended, so only its run admits it.
+#[cfg(unix)]
 #[test]
 fn a_run_tokens_liveness_waits_for_its_lock() {
     let Some(doors) = Doors::open() else {
@@ -275,6 +279,7 @@ fn a_run_tokens_liveness_waits_for_its_lock() {
 /// `_managed_capability_is_live` reads `managed_execution_is_login_capable` with a plain
 /// `fetchone` (`src/gobby/servers/auth_service.py:681-692`). The function reads
 /// `principal_bindings`.
+#[cfg(unix)]
 #[test]
 fn an_execution_tokens_liveness_waits_for_its_lock() {
     let Some(mut doors) = Doors::open() else {
@@ -307,6 +312,7 @@ fn an_execution_tokens_liveness_waits_for_its_lock() {
 /// `_resolve_agent_session_ref` (`src/gobby/servers/auth_service.py:723-729`) resolves the
 /// session header with plain reads. The caller is a run's, whose liveness does not read
 /// `sessions`, so only the reference waits.
+#[cfg(unix)]
 #[test]
 fn a_session_reference_waits_for_its_lock() {
     let Some(doors) = Doors::open() else {

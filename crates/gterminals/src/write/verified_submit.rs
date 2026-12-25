@@ -57,6 +57,12 @@ pub enum ComposerKey {
 pub trait VerifiedWriteGuard: Send + Sync {
     fn allows<'a>(&'a self, terminal: &'a Terminal, write: VerifiedWrite) -> BoxFuture<'a, bool>;
 
+    fn composer_ledger(
+        &self,
+    ) -> Option<Arc<tokio::sync::Mutex<crate::composer_ledger::ComposerLedger>>> {
+        None
+    }
+
     /// Observe an admitted dispatch immediately before invoking the writer.
     fn before_dispatch(&self, _write: VerifiedWrite) {}
 }
@@ -166,13 +172,14 @@ impl VerifiedSubmitLease<'_> {
         {
             return None;
         }
+        let composer = guard.and_then(|(guard, _)| guard.composer_ledger());
         let Some(hold) = self.action_hold else {
             if let Some((guard, _)) = guard
                 && !matches!(write, VerifiedWrite::Paste)
             {
                 guard.before_dispatch(write);
             }
-            return Some(runtime.write(terminal, &step).await);
+            return Some(runtime.write_with_composer(terminal, &step, composer).await);
         };
         let admitted = hold.begin_verified().ok()?;
         if let Some((guard, _)) = guard {
@@ -185,7 +192,9 @@ impl VerifiedSubmitLease<'_> {
         // mutex until the runtime returns, even if the submitter goes away.
         let task = hold.runtime().spawn(async move {
             let _lock = lock;
-            let result = runtime.write(&terminal, &step).await;
+            let result = runtime
+                .write_with_composer(&terminal, &step, composer)
+                .await;
             admitted.finish();
             result
         });

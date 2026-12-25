@@ -128,32 +128,19 @@ task the observing session claimed and closed or still has claimed in progress.
 `filed-task` is rung 3 only: the observing session created the referenced `#N` task,
 it carries `needs-decision`, `needs-planning`, or `clean-window`, and its description explains why
 rungs 1 and 2 do not apply. Unlabeled or unclaimed filings and every other defect
-disposition are shirked found work; intake validation rejects invalid ladder claims,
-the stop gate blocks unclaimed filings, and the nightly digest flags them.
+disposition are shirked found work. Intake validation rejects invalid ladder claims,
+and the nightly digest flags them.
 
-The stop gate prompts unanswered in-scope sessions after completed work: a queued
-task closure that no successful submission has covered. Submission alone satisfies
-the stop gate; it never calls for a handoff. `set_handoff` separately checks
-successful survey submission before staging, so a session that is handing off
-submits feedback first, then calls `set_handoff` last. The context-pressure gate
-permits feedback and its schema discovery. Merely receiving a survey prompt does not
-satisfy the gate.
-Daemon config `session_feedback.survey` is `gobby` (default; only exact
-`projects.name == "gobby"`), `all` (every project), or `off` (prompts off).
-Projects outside the Gobby repository receive gates only after an operator explicitly
-selects `all`. The manual feedback tool remains callable from every repository, and
-capture stays on the local machine; email and form delivery are outside this contract.
-The computed flag `_gobby_feedback_survey_active` is injected per event; epoch
-acknowledgment lives in `_gobby_feedback_epoch_submitted`. Only a context reset
-re-arms it — SessionStart with source `clear` or `compact` (Grok PostCompact
-evaluates those same `session_start(compact)` rules), or a `resume` carrying
-`pending_context_reset`. Task closure
-is not a context boundary, so one epoch is surveyed once however many tasks it
-closes. A successful submission also records the pending closure identities in
-`_gobby_feedback_surveyed_closures`, which context resets keep. A re-armed epoch whose
-pending closures were all covered is not surveyed again, so a handoff compaction
-cannot re-trigger the stop gate; a closure queued after the submission is surveyed
-in a later epoch. The re-armed epoch flag still gates `set_handoff`.
+The feedback tool accepts voluntary submissions from every repository and stores
+them locally. The context-pressure gate permits feedback and its schema discovery.
+Custom rules can read the per-event `_gobby_feedback_survey_active` flag.
+`session_feedback.survey` sets it for projects named exactly `gobby` by default,
+for all projects with `all`, or for none with `off`.
+
+The `_gobby_feedback_epoch_submitted` flag acknowledges a successful submission.
+SessionStart with source `clear` or `compact`, or `resume` with
+`pending_context_reset`, clears the flag. Grok PostCompact evaluates the same
+`session_start(compact)` rules.
 
 Context-pressure enforcement reads live `context_handoff.*` config. Windows
 strictly below `small_window_tokens` use `small_window_warn_ratio` and
@@ -319,9 +306,9 @@ No-argument `get_handoff()` checks only the caller row for an in-place compact m
 
 A successful read atomically removes the pending marker and returns persisted Markdown.
 Subsequent reads are empty. Missing, expired, malformed, or manually created boundaries
-fail open to the same empty result. A consumed handoff whose `found_work` carries an
-entry not marked `fixed` arms the reading session's found-work gate, on the compact
-row. No skill tier rides the handoff: the session-start
+fail open to the same empty result. A consumed handoff with an `escalated` or
+`filed-task` entry records the continuation boundary on the compact row for
+workflow rules that inspect unclaimed findings. No skill tier rides the handoff: the session-start
 reset empties the loaded-skills and completed-reference ledgers and the rule gates demand each skill again at its
 first use.
 The persisted Markdown remains available to UI/API session reads.
