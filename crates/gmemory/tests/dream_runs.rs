@@ -61,7 +61,7 @@ INSERT INTO prompts (id, name, content, variables, scope) VALUES
 
 /// Hides the memories table in the same commit that marks a run reverted.
 const BREAK_AFTER_REVERT: &str = r#"
-CREATE FUNCTION hide_memories() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION hide_memories() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
 BEGIN
   ALTER TABLE memories RENAME TO hidden_memories;
   RETURN NEW;
@@ -506,7 +506,8 @@ async fn a_revert_reconciles_once_after_it_commits() {
     assert!(fixture.requests.reconciles().is_empty());
 
     let result = fixture.service.revert(run.id).await.expect("revert");
-    assert_eq!(result["restored"], 1, "{result}");
+    // The kept memory's cursor stamp is restored as well.
+    assert_eq!(result["restored"], 2, "{result}");
     assert!(!fixture.older_is_hidden().await);
     assert_eq!(fixture.requests.reconciles(), ["reverted"]);
     assert_eq!(result["reconcile"]["dry_run"], false);
@@ -517,10 +518,11 @@ async fn a_revert_reconciles_once_after_it_commits() {
 
 #[tokio::test]
 async fn a_revert_that_restores_nothing_does_not_reconcile() {
-    let fixture = Fixture::new("keep", json!({})).await;
-    let run = fixture.service.run(&project(false)).await.expect("run");
+    let fixture = Fixture::new("review", json!({})).await;
+    let run = fixture.service.run(&project(true)).await.expect("dry run");
     let result = fixture.service.revert(run.id).await.expect("revert");
     assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["restored"], 0);
     assert_eq!(result["deleted_created_memories"], 0);
     assert_eq!(result.get("reconcile"), None);
     assert!(fixture.requests.reconciles().is_empty());
@@ -535,7 +537,7 @@ async fn a_revert_skips_the_reconcile_when_the_setting_is_off() {
     let fixture = Fixture::new("review", settings).await;
     let run = fixture.service.run(&project(false)).await.expect("run");
     let result = fixture.service.revert(run.id).await.expect("revert");
-    assert_eq!(result["restored"], 1, "{result}");
+    assert_eq!(result["restored"], 2, "{result}");
     assert_eq!(result.get("reconcile"), None);
     assert!(fixture.requests.reconciles().is_empty());
 }
@@ -547,7 +549,7 @@ async fn a_failed_reconcile_keeps_the_committed_revert() {
     let run = fixture.service.run(&project(false)).await.expect("run");
     let result = fixture.service.revert(run.id).await.expect("revert");
     assert_eq!(result["success"], true, "{result}");
-    assert_eq!(result["restored"], 1);
+    assert_eq!(result["restored"], 2);
     assert_eq!(result["reconcile_error"], "Memory reconciliation failed");
     let status = fixture.service.status(run.id).await.expect("read the run");
     assert_eq!(status.expect("stored run").status, "reverted");
