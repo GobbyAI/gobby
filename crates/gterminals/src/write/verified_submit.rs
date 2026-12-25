@@ -266,7 +266,7 @@ impl VerifiedSubmitLease<'_> {
                 submit: false,
             };
             coordinator
-                .persist(id, key, Origin::Daemon, Some(&digest))
+                .persist(id, key, Origin::Daemon, Some(&digest), None)
                 .await?;
             match self
                 .dispatch(
@@ -487,7 +487,7 @@ impl VerifiedSubmitLease<'_> {
         let runtime = coordinator.runtime_for(&terminal)?;
         if !resuming {
             coordinator
-                .persist(id, &action, Origin::Daemon, Some(&key_digest))
+                .persist(id, &action, Origin::Daemon, Some(&key_digest), None)
                 .await?;
         }
         let step = Step {

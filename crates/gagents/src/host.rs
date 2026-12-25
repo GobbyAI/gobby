@@ -130,7 +130,9 @@ pub enum ResponseTargetError {
 
 pub enum ResponseWrite {
     Delivered,
-    Refused { node_code: Option<String> },
+    Refused {
+        node_code: Option<String>,
+    },
     /// The daemon could not admit the write, for example after it lost its lease. Nothing was
     /// typed.
     Unavailable,

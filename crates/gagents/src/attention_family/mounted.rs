@@ -15,9 +15,7 @@ use gobby_core::route_family::{BoxFut, RouteClaim, RouteFamily};
 use gobby_terminals::ws::{TerminalHandle, TerminalLease};
 
 use super::updates::{AttentionUpdates, UpdateRoute};
-use super::{
-    AttentionFamily, CLAIMS, FAMILY_NAME, ROSTER_CLAIM, ROSTER_PATH, RosterOnly, claimed,
-};
+use super::{AttentionFamily, CLAIMS, FAMILY_NAME, ROSTER_CLAIM, ROSTER_PATH, RosterOnly, claimed};
 use crate::attention::AttentionStore;
 use crate::host::SharedAttentionHost;
 
