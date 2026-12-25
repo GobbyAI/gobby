@@ -68,13 +68,14 @@ pub(crate) async fn store_variables(
     Ok(())
 }
 
+/// Holds the session row against other writers. Foreign key checks still pass.
 pub(crate) async fn lock_session(
     tx: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<bool, TransactionError> {
     let row = tx
         .query_opt(
-            "SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE",
+            "SELECT 1 FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
             &[&session_id],
         )
         .await?;

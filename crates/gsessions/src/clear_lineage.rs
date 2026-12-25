@@ -88,8 +88,14 @@ pub async fn bind_verified_clear_successor(
     let lock = SessionVariableTransfer::new(ids);
     let previous_status = pool
         .transaction(Some(&lock), async |tx| -> Result<_, StatusMutationError> {
-            let rows =
-                session_rows(tx, SessionSelector::SessionIds(&ids), RowLock::ForUpdate).await?;
+            // A message between the two holds one row's key while it waits for the other, so no
+            // lock taken here, or later on the predecessor, may refuse a foreign key check.
+            let rows = session_rows(
+                tx,
+                SessionSelector::SessionIds(&ids),
+                RowLock::ForNoKeyUpdate,
+            )
+            .await?;
             let find = |id, external: &str| {
                 rows.iter().find(|row| {
                     row.id == id

@@ -1,3 +1,5 @@
+#[path = "hook_rows_start_lifecycle/clear_locks.rs"]
+mod clear_locks;
 #[path = "hook_rows_start_lifecycle/ghost_locks.rs"]
 mod ghost_locks;
 mod support;

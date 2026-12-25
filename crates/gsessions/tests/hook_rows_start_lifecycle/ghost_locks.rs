@@ -23,7 +23,7 @@ use super::{SCOPE, TARGET, set_up_terminal, start_target};
 /// The later rows, in the order the scan reads them.
 const FIRST: Uuid = Uuid::from_u128(0x32000000000040008000000000000081);
 const LAST: Uuid = Uuid::from_u128(0x32000000000040008000000000000082);
-const LIMIT: Duration = Duration::from_secs(20);
+pub(super) const LIMIT: Duration = Duration::from_secs(20);
 /// Well past the five seconds that either door may wait for a ghost in use.
 const PAST_BOUND: Duration = Duration::from_secs(12);
 
@@ -32,7 +32,7 @@ const OWN: i32 = 73;
 const OTHER: i32 = 74;
 
 const LEASE: &str = "ghost-locks-fixture";
-const MESSAGE: &str = "INSERT INTO inter_session_messages
+pub(super) const MESSAGE: &str = "INSERT INTO inter_session_messages
      (id, from_session, to_session, content, priority, sent_at, message_type, metadata_json)
      VALUES (gen_random_uuid(), $1, $2, 'fixture', 'normal', NOW(), 'message', NULL)";
 
@@ -85,7 +85,7 @@ fn process(pid: i32) -> Value {
 }
 
 /// Connections beside the pool under test.
-fn others(url: &str) -> Result<Pool> {
+pub(super) fn others(url: &str) -> Result<Pool> {
     Ok(Pool::build(
         url,
         PoolSettings {
@@ -97,7 +97,7 @@ fn others(url: &str) -> Result<Pool> {
 }
 
 /// Waits until `count` connections of this test's database wait for a lock.
-async fn lock_waits(observer: &Client, count: i64) -> Result<()> {
+pub(super) async fn lock_waits(observer: &Client, count: i64) -> Result<()> {
     while observer
         .query_one(
             "SELECT count(*) FROM pg_stat_activity
@@ -157,7 +157,7 @@ async fn stored(client: &Client, id: Uuid) -> Result<bool> {
         .get(0))
 }
 
-async fn messages(client: &Client) -> Result<i64> {
+pub(super) async fn messages(client: &Client) -> Result<i64> {
     Ok(client
         .query_one("SELECT count(*) FROM inter_session_messages", &[])
         .await?

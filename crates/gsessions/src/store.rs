@@ -120,8 +120,9 @@ pub enum RowLock {
     ForNoKeyUpdate,
 }
 
-/// Read rows selected by ID or agent run ID in the caller's transaction. A
-/// `ForUpdate` read holds the selected session rows until the transaction ends.
+/// Read rows selected by ID or agent run ID in the caller's transaction, oldest first. A
+/// locking read holds them until the transaction ends. It takes and returns them in ID order,
+/// as the task and handoff writers lock several sessions.
 pub async fn session_rows(
     tx: &Transaction<'_>,
     selector: SessionSelector<'_>,
@@ -131,13 +132,12 @@ pub async fn session_rows(
         SessionSelector::SessionIds(ids) => ("s.id", ids),
         SessionSelector::AgentRunIds(ids) => ("s.agent_run_id", ids),
     };
-    let lock = match lock {
-        RowLock::None => "",
-        RowLock::ForUpdate => " FOR UPDATE OF s",
-        RowLock::ForNoKeyUpdate => " FOR NO KEY UPDATE OF s",
+    let order = match lock {
+        RowLock::None => "s.created_at, s.id",
+        RowLock::ForUpdate => "s.id FOR UPDATE OF s",
+        RowLock::ForNoKeyUpdate => "s.id FOR NO KEY UPDATE OF s",
     };
-    let statement =
-        format!("{SELECT_SESSIONS} WHERE {column} = ANY($1) ORDER BY s.created_at, s.id{lock}");
+    let statement = format!("{SELECT_SESSIONS} WHERE {column} = ANY($1) ORDER BY {order}");
     tx.query_as(&statement, &[&ids]).await
 }
 
