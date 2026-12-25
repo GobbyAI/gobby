@@ -1,6 +1,7 @@
 use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
+use gobby_runtime::classifier::shlex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -202,7 +203,7 @@ fn result_type(result: &Value) -> Option<&'static str> {
 
 fn classify_shell(command: &str, result: &Value) -> ProgressKind {
     let tokens = shlex::split(command)
-        .unwrap_or_else(|| command.split_whitespace().map(str::to_owned).collect());
+        .unwrap_or_else(|_| command.split_whitespace().map(str::to_owned).collect());
     let contains = |word| tokens.iter().any(|token| token == word);
     let sequence = |left, right| {
         tokens
