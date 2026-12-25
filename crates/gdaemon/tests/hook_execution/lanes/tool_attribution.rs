@@ -544,6 +544,65 @@ fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn agy_current_write_attributes_only_an_admitted_path() -> Result<()> {
+    for (name, held) in [("held.rs", true), ("free.rs", false)] {
+        let claimed = Claimed::new("agy")?;
+        connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+            "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+             VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
+            &[&OTHER_TASK, &PROJECT, &SESSION],
+        )?;
+        claimed.hub.variables(
+            SESSION,
+            &json!({
+                "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
+                "task_selection_history": [
+                    {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
+                ],
+                "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {"held.rs": 100.0}}},
+            }),
+        )?;
+        let answer = |hook, envelope| -> Result<Map<String, Value>> {
+            let input = json!({
+                "conversationId": EXTERNAL,
+                "workspacePaths": [claimed.root],
+                "machine_id": HUB,
+                "tool_use_id": CALL,
+                "toolCall": {"name": "write_file", "args": {"Path": name, "Content": "fixture"}},
+            });
+            let delivery = Delivery::claude(hook, EpochScope::Local, input)
+                .source("agy")
+                .header(SESSION)
+                .envelope(envelope);
+            Ok(run(
+                &binding(&claimed.hub, Parts::with(&Recorder::new(allow))),
+                &delivery,
+            )?
+            .map_err(|error| anyhow::anyhow!("AGY delivery failed: {error:?}"))?
+            .response)
+        };
+
+        let pre = answer("PreToolUse", "n-1767225600000-agy-edit-pre")?;
+        if held {
+            assert_eq!(pre["decision"], "deny", "{pre:?}");
+            assert!(
+                pre["reason"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("are live-attributed to #2")),
+                "{pre:?}"
+            );
+            assert_eq!(claimed.edited()?, Value::Null);
+        } else {
+            assert_ne!(pre["decision"], "deny", "{pre:?}");
+            claimed.write(name)?;
+            answer("PostToolUse", "n-1767225600000-agy-edit-post")?;
+            assert_eq!(claimed.edited()?, json!([name]));
+        }
+    }
+    Ok(())
+}
+
 /// A native Codex shell write on the node, at `hook`.
 fn node_shell_call(hook: &str) -> Value {
     let mut call = json!({
