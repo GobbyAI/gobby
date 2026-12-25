@@ -368,7 +368,7 @@ pub(super) fn tool_start(variables: &Map<String, Value>, event: &HookEvent) -> O
     .then_some(started)
 }
 
-pub(super) fn checkout_task<'a>(
+pub(crate) fn checkout_task<'a>(
     variables: &'a Map<String, Value>,
     root: &str,
     started: f64,
