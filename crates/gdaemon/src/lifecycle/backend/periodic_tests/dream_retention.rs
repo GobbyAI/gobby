@@ -14,6 +14,7 @@ use gobby_test_support::falkor_store::isolated_falkor;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use std::time::SystemTime;
 use tokio_postgres::{Client, NoTls};
+use tracing::instrument::WithSubscriber;
 
 use crate::front_door::registry::{FAMILIES, activation_plan};
 use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey, OwnerSnapshot};
@@ -219,8 +220,16 @@ struct SecondaryStores {
     server: JoinHandle<std::io::Result<()>>,
 }
 
+#[derive(Clone, Copy)]
+enum Scenario {
+    Normal,
+    DeleteAndVectorFailure,
+    GraphFailure,
+    LeaseLostAfterDelete,
+}
+
 impl SecondaryStores {
-    async fn open(database: &RunDatabase, ids: &[String], fail_vectors: bool) -> Result<Self> {
+    async fn open(database: &RunDatabase, ids: &[String], scenario: Scenario) -> Result<Self> {
         let graph = isolated_falkor()?.context("configure the isolated Falkor fixture")?;
         assert_eq!((graph.host.as_str(), graph.port), ("127.0.0.1", 26380));
         let name = format!(
@@ -235,10 +244,14 @@ impl SecondaryStores {
         let client = GraphClient::from_config(&config, &name)
             .map_err(|_| anyhow::anyhow!("open isolated graph fixture"))?;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let graph_password = match scenario {
+            Scenario::GraphFailure => Some("invalid-dream-graph-test-credential"),
+            _ => config.password.as_deref(),
+        };
         let settings = json!({
             "databases.falkordb.host": config.host,
             "databases.falkordb.port": config.port,
-            "databases.falkordb.password": config.password,
+            "databases.falkordb.password": graph_password,
             "databases.falkordb.graph_name": name,
             "databases.qdrant.url": format!("http://{}", listener.local_addr()?),
             "memory.dream.enabled": false,
@@ -246,6 +259,7 @@ impl SecondaryStores {
         });
         let vector_requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&vector_requests);
+        let fail_vectors = matches!(scenario, Scenario::DeleteAndVectorFailure);
         let app = Router::new().route(
             "/collections/{collection}/points/delete",
             post(move |Json(body): Json<Value>| {
@@ -309,7 +323,20 @@ impl Drop for SecondaryStores {
     }
 }
 
-async fn assert_retention(fail_delete: bool) -> Result<()> {
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        lock(&self.0).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn assert_retention(scenario: Scenario) -> Result<()> {
     let home = tempfile::tempdir()?;
     let fence = WriteFence::new(TOKEN, 1);
     let lazy = family(home.path(), LAZY_URL, &fence)?;
@@ -325,14 +352,33 @@ async fn assert_retention(fail_delete: bool) -> Result<()> {
     let driver = tokio::spawn(connection);
     seed(&db).await?;
     let before = labels(&db, "SELECT id::text FROM memories ORDER BY id").await?;
-    let mut stores = SecondaryStores::open(&database, &before, fail_delete).await?;
+    let mut stores = SecondaryStores::open(&database, &before, scenario).await?;
+    let fail_delete = matches!(scenario, Scenario::DeleteAndVectorFailure);
+    let lose_lease = matches!(scenario, Scenario::LeaseLostAfterDelete);
+    let memory_sentinel = "dream-retention-private-memory-sentinel";
+    let error_sentinel = "dream-retention-private-sql-sentinel";
     if fail_delete {
+        db.execute(
+            "UPDATE memories SET content = $1 WHERE content = 'delete-old'",
+            &[&memory_sentinel],
+        )
+        .await?;
         db.batch_execute(
             "CREATE FUNCTION fixture_refuse_delete() RETURNS trigger LANGUAGE plpgsql AS $$
-               BEGIN RAISE EXCEPTION 'synthetic purge failure'; END $$;
+               BEGIN RAISE EXCEPTION 'dream-retention-private-sql-sentinel'; END $$;
              CREATE TRIGGER fixture_refuse_delete BEFORE DELETE ON memories
              FOR EACH ROW WHEN (OLD.dream_action = 'delete')
              EXECUTE FUNCTION fixture_refuse_delete();",
+        )
+        .await?;
+    }
+    if lose_lease {
+        db.batch_execute(
+            "CREATE FUNCTION fixture_change_epoch() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN UPDATE deployment_runtime SET fencing_epoch = 2; RETURN OLD; END $$;
+             CREATE TRIGGER fixture_change_epoch AFTER DELETE ON memories
+             FOR EACH ROW WHEN (OLD.dream_action = 'delete')
+             EXECUTE FUNCTION fixture_change_epoch();",
         )
         .await?;
     }
@@ -355,14 +401,40 @@ async fn assert_retention(fail_delete: bool) -> Result<()> {
         utc_anchor: anchor(),
     };
     let (_stop, stop) = watch::channel(false);
+    let logs = Arc::new(Mutex::new(Vec::new()));
     for name in STEPS {
         let step = registry
             .native(name)
             .with_context(|| format!("{name} is missing its native binding"))?;
+        let writer = Arc::clone(&logs);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || LogWriter(Arc::clone(&writer)))
+            .finish();
         let outcome = step
             .run(NativeStop(stop.clone()), Some(&attempt), None)
+            .with_subscriber(subscriber)
             .await;
-        assert!(outcome.ok, "{name}: {outcome:?}");
+        let diagnostic = format!("{outcome:?}");
+        for sentinel in [memory_sentinel, error_sentinel] {
+            assert!(
+                !diagnostic.contains(sentinel),
+                "private fixture text in step outcome"
+            );
+        }
+        assert_eq!(outcome.ok, !lose_lease, "{name} returned the wrong status");
+    }
+    if fail_delete {
+        let bytes = lock(&logs);
+        let logs = std::str::from_utf8(&bytes)?;
+        assert!(logs.contains("Dream hidden purge transaction failed"));
+        for sentinel in [memory_sentinel, error_sentinel] {
+            assert!(
+                !logs.contains(sentinel),
+                "private fixture text in purge logs"
+            );
+        }
     }
     let mut expected = vec![
         "delete-cutoff",
@@ -372,8 +444,16 @@ async fn assert_retention(fail_delete: bool) -> Result<()> {
         "review-in-window",
     ];
     if fail_delete {
-        expected.insert(1, "delete-old");
+        expected.insert(1, memory_sentinel);
     }
+    if lose_lease {
+        expected.push("review-old");
+    }
+    let history = if lose_lease {
+        vec!["active", "equal", "expired", "recent"]
+    } else {
+        vec!["active", "equal", "recent"]
+    };
     assert_eq!(
         labels(&db, "SELECT content FROM memories ORDER BY content").await?,
         expected
@@ -384,15 +464,18 @@ async fn assert_retention(fail_delete: bool) -> Result<()> {
             "SELECT options->>'label' FROM memory_dream_runs ORDER BY 1"
         )
         .await?,
-        ["active", "equal", "recent"],
+        history,
     );
     let survivors = labels(&db, "SELECT id::text FROM memories ORDER BY id").await?;
     let removed: BTreeSet<_> = before
-        .into_iter()
+        .iter()
         .filter(|id| !survivors.contains(id))
+        .cloned()
         .collect();
-    let tombstones = labels(&db, "SELECT source_id FROM embedding_projection_changes WHERE source_kind = 'memory' AND is_tombstone ORDER BY source_id").await?;
-    assert_eq!(tombstones.into_iter().collect::<BTreeSet<_>>(), removed);
+    const TOMBSTONES: &str = "SELECT source_id FROM embedding_projection_changes
+                             WHERE source_kind = 'memory' AND is_tombstone ORDER BY source_id";
+    let tombstones = labels(&db, TOMBSTONES).await?;
+    assert_eq!(tombstones.iter().cloned().collect::<BTreeSet<_>>(), removed);
     assert_eq!(
         lock(&stores.vector_requests)
             .iter()
@@ -400,7 +483,11 @@ async fn assert_retention(fail_delete: bool) -> Result<()> {
             .collect::<BTreeSet<_>>(),
         removed
     );
-    assert_eq!(stores.graph_ids()?, survivors);
+    if matches!(scenario, Scenario::GraphFailure) {
+        assert_eq!(stores.graph_ids()?, before);
+    } else {
+        assert_eq!(stores.graph_ids()?, survivors);
+    }
 
     db.execute(
         "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
@@ -431,8 +518,9 @@ async fn assert_retention(fail_delete: bool) -> Result<()> {
             "SELECT options->>'label' FROM memory_dream_runs ORDER BY 1"
         )
         .await?,
-        ["active", "equal", "recent"],
+        history,
     );
+    assert_eq!(labels(&db, TOMBSTONES).await?, tombstones);
     drop(db);
     driver.await??;
     Ok(())
@@ -442,10 +530,20 @@ async fn assert_retention(fail_delete: bool) -> Result<()> {
 // grace windows and neither cleanup depends on memory.dream.enabled.
 #[tokio::test]
 async fn dream_hidden_purge_matches_python() -> Result<()> {
-    assert_retention(false).await
+    assert_retention(Scenario::Normal).await
 }
 
 #[tokio::test]
 async fn one_purge_failure_does_not_stop_review_or_history_prune() -> Result<()> {
-    assert_retention(true).await
+    assert_retention(Scenario::DeleteAndVectorFailure).await
+}
+
+#[tokio::test]
+async fn graph_outage_preserves_committed_purges_and_does_not_stop_retention() -> Result<()> {
+    assert_retention(Scenario::GraphFailure).await
+}
+
+#[tokio::test]
+async fn lease_loss_between_actions_leaves_review_and_history_untouched() -> Result<()> {
+    assert_retention(Scenario::LeaseLostAfterDelete).await
 }
