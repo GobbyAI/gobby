@@ -957,6 +957,31 @@ async fn a_partial_write_is_indeterminate() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn wake_cannot_submit_or_repeat_text_after_an_uncertain_receipt_gap() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, terminal) = rig.seat(100).await?;
+    rig.pane.uncertain_paste.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rig.dispatch(session).await?,
+        LiveWake::Indeterminate(WakeMethod::Terminal)
+    );
+    assert_eq!(rig.ledger(terminal).await, held_wake());
+    rig.pane
+        .ledger
+        .lock()
+        .await
+        .block(&terminal.to_string(), BlockReason::Gap);
+    rig.pane.uncertain_paste.store(false, Ordering::SeqCst);
+    assert_eq!(
+        rig.dispatch(session).await?,
+        skipped("composer_unconfirmed")
+    );
+    assert_eq!(rig.pane.kinds(), [Kind::Text]);
+    assert!(rig.sent_at(session).await?.is_none());
+    Ok(())
+}
+
 /// T9: between the text and its Enter, each change refuses the Enter: no Enter is written,
 /// the composer stays held and unsubmitted, and the wake is indeterminate.
 #[tokio::test]

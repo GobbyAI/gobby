@@ -179,6 +179,8 @@ async fn terminal_write_selects_remote_machine_before_local_backend() -> anyhow:
 enum Answer {
     Reply(Value),
     ReplyThenClose(Value),
+    ReplyAfter(Duration, Value),
+    Withhold,
     Hangup,
 }
 
@@ -343,6 +345,11 @@ async fn serve(
                             close_after_reply = true;
                             reply
                         }
+                        Answer::ReplyAfter(delay, reply) => {
+                            tokio::time::sleep(delay).await;
+                            reply
+                        }
+                        Answer::Withhold => continue,
                         Answer::Hangup => return,
                     },
                 };
@@ -915,6 +922,289 @@ fn batch_ok(request: &Value) -> Answer {
         })
         .collect();
     Answer::Reply(json!({"ok": true, "results": results}))
+}
+
+#[cfg(unix)]
+async fn assert_stalled_write_recovers(kind: Kind, submit: bool, stalled_kind: &'static str) {
+    let host = FakeHost::new(move |request| {
+        if request["host_terminal_id"] == "stalled" && request["kind"] == stalled_kind {
+            Answer::ReplyAfter(Duration::from_secs(7), json!({"ok": true, "written": true}))
+        } else {
+            ok()
+        }
+    });
+    let runtime = NativeWrite::new(host.options());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(9),
+        runtime.write(
+            &row(Some("stalled"), Some(EPOCH)),
+            &step(kind, "fixture", submit),
+        ),
+    )
+    .await;
+    assert!(matches!(outcome, Ok(Ok(Delivery::Uncertain { .. }))));
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.write(
+            &row(Some("next"), Some(EPOCH)),
+            &step(Kind::Input, "fixture", false),
+        ),
+    )
+    .await
+    .expect("an unrelated terminal is no longer blocked");
+    assert_eq!(outcome, Ok(Delivery::Delivered));
+    let stalled = host.writes_to("stalled");
+    let kinds: Vec<_> = stalled.iter().map(|call| &call.request["kind"]).collect();
+    if stalled_kind == "key" {
+        assert_eq!(kinds, [&json!("text"), &json!("key")]);
+    } else {
+        assert_eq!(kinds, [&json!(stalled_kind)]);
+    }
+    let next = host.writes_to("next");
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0].connection, stalled[0].connection);
+    assert_eq!(next[0].request["operation_seq"], 1);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_write_deadline_on_submit_text_avoids_enter_and_recovers() {
+    assert_stalled_write_recovers(Kind::Text, true, "text").await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_write_deadline_on_enter_does_not_repeat_text_or_enter() {
+    assert_stalled_write_recovers(Kind::Text, true, "key").await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_write_deadline_on_single_input_recovers() {
+    assert_stalled_write_recovers(Kind::Input, false, "input").await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_batch_deadline_retires_connection_and_is_uncertain_for_every_target() {
+    let host = FakeHost::new(|request| match request["method"].as_str() {
+        Some("write_batch") => Answer::Withhold,
+        _ => ok(),
+    });
+    let runtime = NativeWrite::new(host.options());
+    let batch = runtime.batch().unwrap();
+    let results = tokio::time::timeout(
+        Duration::from_secs(8),
+        batch.write_batch(vec![
+            target("r1", row(Some("a"), Some(EPOCH)), &[(Kind::Text, "a", 0)]),
+            target("r2", row(Some("b"), Some(EPOCH)), &[(Kind::Text, "b", 0)]),
+        ]),
+    )
+    .await
+    .expect("missing reply is bounded")
+    .expect("each target has a result");
+    assert_eq!(
+        outcomes(results),
+        vec![
+            ("r1".into(), json!("uncertain")),
+            ("r2".into(), json!("uncertain"))
+        ]
+    );
+    let outcome = runtime
+        .write(
+            &row(Some("next"), Some(EPOCH)),
+            &step(Kind::Input, "x", false),
+        )
+        .await;
+    assert_eq!(outcome, Ok(Delivery::Delivered));
+    let batches = host.logged("write_batch");
+    assert_eq!(batches.len(), 1);
+    assert_ne!(batches[0].connection, host.writes_to("next")[0].connection);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_batch_scheduled_delay_extends_ack_budget() {
+    let host = FakeHost::new(|request| {
+        let Answer::Reply(reply) = batch_ok(request) else {
+            unreachable!();
+        };
+        Answer::ReplyAfter(Duration::from_millis(6_300), reply)
+    });
+    let runtime = NativeWrite::new(host.options());
+    let batch = runtime.batch().unwrap();
+    let results = tokio::time::timeout(
+        Duration::from_secs(8),
+        batch.write_batch(vec![target(
+            "scheduled",
+            row(Some("scheduled"), Some(EPOCH)),
+            &[(Kind::Text, "fixture", 750)],
+        )]),
+    )
+    .await
+    .expect("scheduled batch settled")
+    .expect("scheduled batch result");
+    assert_eq!(
+        outcomes(results),
+        vec![("scheduled".into(), json!("delivered"))]
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_write_is_independent_of_a_stalled_kill() {
+    let host = FakeHost::new(|request| {
+        if request["method"] == "kill" {
+            Answer::Withhold
+        } else {
+            ok()
+        }
+    });
+    let options = host.options();
+    let (mut control, _) = gobby_terminals::host::open_control(&options).await.unwrap();
+    let runtime = NativeWrite::new(options);
+    let mut kill = Box::pin(control.kill("held", 0));
+    tokio::select! {
+        result = &mut kill => panic!("host withheld the kill reply: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(2), async {
+            while host.logged("kill").is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => result.expect("kill reached the host"),
+    }
+    let written = tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.write(
+            &row(Some("next"), Some(EPOCH)),
+            &step(Kind::Input, "x", false),
+        ),
+    )
+    .await
+    .expect("kill cannot hold the writer's lock");
+    assert_eq!(written, Ok(Delivery::Delivered));
+    assert_ne!(
+        host.logged("kill")[0].connection,
+        host.writes_to("next")[0].connection
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn native_write_cancellation_after_dispatch_retires_connection() {
+    let host = FakeHost::new(|request| {
+        if request["host_terminal_id"] == "cancelled" {
+            Answer::Withhold
+        } else {
+            ok()
+        }
+    });
+    let runtime = NativeWrite::new(host.options());
+    let row_cancelled = row(Some("cancelled"), Some(EPOCH));
+    let payload = step(Kind::Text, "fixture", true);
+    let mut write = runtime.write(&row_cancelled, &payload);
+    tokio::select! {
+        result = &mut write => panic!("host withheld the reply: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(2), async {
+            while host.writes_to("cancelled").is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => result.expect("request reached the host"),
+    }
+    drop(write);
+    let outcome = runtime
+        .write(
+            &row(Some("next"), Some(EPOCH)),
+            &step(Kind::Input, "x", false),
+        )
+        .await;
+    assert_eq!(outcome, Ok(Delivery::Delivered));
+    let cancelled = host.writes_to("cancelled");
+    let next = host.writes_to("next");
+    assert_eq!(cancelled.len(), 1);
+    assert_ne!(cancelled[0].connection, next[0].connection);
+    assert_eq!(next[0].request["operation_seq"], 1);
+}
+
+#[cfg(unix)]
+async fn assert_control_send_failure(batch: bool, accepts_bytes: bool) -> anyhow::Result<()> {
+    use gobby_terminals::control::{
+        ControlClient, ControlError, WriteBatchOp, WriteBatchTarget, WriteKind,
+        WriteRequest as HostWriteRequest,
+    };
+    use tokio::io::{AsyncReadExt, duplex};
+
+    let (client, peer) = duplex(512);
+    let (hello_sent, ready) = tokio::sync::oneshot::channel();
+    let serve = async move {
+        let mut stream = BufReader::new(peer);
+        let mut line = String::new();
+        stream.read_line(&mut line).await?;
+        let hello: Value = serde_json::from_str(&line)?;
+        let reply = json!({"id":hello["id"],"ok":true,"protocol_version":1,
+            "host_epoch":EPOCH,"version":"fixture"});
+        stream
+            .get_mut()
+            .write_all(format!("{reply}\n").as_bytes())
+            .await?;
+        if accepts_bytes {
+            let _ = hello_sent.send(());
+            // The pipe is smaller than the request, so the peer closes mid-frame.
+            assert_eq!(stream.read_u8().await?, b'{');
+        } else {
+            drop(stream);
+            let _ = hello_sent.send(());
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let send = async move {
+        let mut client = ControlClient::new(client);
+        client.hello("fixture").await?;
+        ready.await?;
+        let data = vec![b'x'; 4096];
+        let error = if batch {
+            client
+                .write_batch(&[WriteBatchTarget {
+                    recipient_id: "one".into(),
+                    host_terminal_id: "slot".into(),
+                    operations: vec![WriteBatchOp {
+                        kind: WriteKind::Text,
+                        data,
+                        delay_ms: 0,
+                    }],
+                }])
+                .await
+        } else {
+            client
+                .write(&HostWriteRequest {
+                    host_terminal_id: "slot".into(),
+                    kind: WriteKind::Text,
+                    data,
+                    submit: Some(false),
+                })
+                .await
+        }
+        .expect_err("the incomplete exchange fails");
+        if accepts_bytes {
+            assert!(matches!(error, ControlError::Io(_)));
+        } else {
+            assert!(matches!(error, ControlError::NotSent(_)));
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(serve, send)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn control_writes_distinguish_pre_dispatch_from_partial_frame_loss() -> anyhow::Result<()> {
+    for batch in [false, true] {
+        for accepts_bytes in [false, true] {
+            assert_control_send_failure(batch, accepts_bytes).await?;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
