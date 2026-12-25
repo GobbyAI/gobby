@@ -5,6 +5,7 @@ on:
     branches: [main, "0.5.0", "0.9.0"]
     paths:
       - ".config/nextest.toml"
+      - ".github/actions/test-daemon-runtime/**"
       - ".github/actions/test-falkordb/**"
       - ".github/actions/test-postgres/**"
       - ".github/workflows/rust-ci.yml"
@@ -24,6 +25,7 @@ on:
     branches: [main, "0.9.0"]
     paths:
       - ".config/nextest.toml"
+      - ".github/actions/test-daemon-runtime/**"
       - ".github/actions/test-falkordb/**"
       - ".github/actions/test-postgres/**"
       - ".github/workflows/rust-ci.yml"
@@ -75,6 +77,9 @@ jobs:
 
       - name: Install Python interoperability dependencies
         run: uv sync --dev
+
+      - name: Install daemon test runtime
+        uses: ./.github/actions/test-daemon-runtime
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
@@ -396,6 +401,9 @@ jobs:
 
       - name: Install Python interoperability dependencies
         run: uv sync --dev
+
+      - name: Install daemon test runtime
+        uses: ./.github/actions/test-daemon-runtime
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
