@@ -24,6 +24,7 @@ from gobby.storage.terminal_locators import native_locator_key
 from gobby.storage.terminals import TerminalManager
 from gobby.terminals.composer_ledger import (
     ComposerLedger,
+    WriteReceipt,
     bind_composer_ledger,
     release_composer,
 )
@@ -458,6 +459,46 @@ async def test_operator_queue_refusal_does_not_create_a_draft(
         assert error.value.stage == "none"
         assert restart.ledger.to_state() == before
         assert not peer.operations
+        restart.assert_unlocked()
+
+
+async def test_delivered_operator_submit_confirms_paste_before_enter(
+    restart: Restart, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peer = Peer()
+    async with peer.connect() as client:
+        restart.start(client, monkeypatch)
+        terminal = next(iter(restart.seats.values()))
+        leases = restart.coordinator.lease_registry
+        await leases.attach(terminal, attachment_id="viewer", viewer="web")
+        grant = await leases.take_control(terminal, "viewer")
+        assert grant.granted
+        confirmed: list[list[str]] = []
+        confirm = restart.ledger.confirm_write
+
+        def observe_confirmation(receipt: WriteReceipt | None) -> None:
+            assert receipt is not None
+            assert receipt.entry == receipt.expected
+            confirm(receipt)
+            assert receipt.entry.human_seq == receipt.human_seq
+            confirmed.append(peer.operations.copy())
+
+        monkeypatch.setattr(restart.ledger, "confirm_write", observe_confirmation)
+        result = await restart.coordinator.write(
+            WriteRequest(
+                terminal_id=terminal,
+                action_key="operator",
+                origin="operator",
+                kind="text",
+                payload="a",
+                submit=True,
+                attachment_id="viewer",
+                expected_lease_generation=grant.lease_generation,
+            )
+        )
+        assert isinstance(result, Delivered)
+        assert confirmed == [["paste"], ["paste", "key"]]
+        assert restart.ledger.read_for_delivery(terminal).state == "empty"
         restart.assert_unlocked()
 
 
