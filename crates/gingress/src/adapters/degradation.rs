@@ -386,3 +386,31 @@ pub(super) fn present_response_fields(response: &HookResponse) -> Value {
             .collect(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ContextError;
+
+    #[test]
+    fn queue_unavailable_display_matches_python() {
+        for (labels, expected) in [
+            (
+                vec!["response.context (page 1/2)", "response.context (page 2/2)"],
+                "additionalContext queue unavailable; parts not carried \
+                 labels=['response.context (page 1/2)', 'response.context (page 2/2)']",
+            ),
+            (
+                vec![r"writer's\note"],
+                r#"additionalContext queue unavailable; parts not carried labels=["writer's\\note"]"#,
+            ),
+            (
+                vec![],
+                "additionalContext queue unavailable; parts not carried labels=[]",
+            ),
+        ] {
+            let error =
+                ContextError::QueueUnavailable(labels.into_iter().map(str::to_owned).collect());
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+}
