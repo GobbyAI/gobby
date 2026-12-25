@@ -21,6 +21,7 @@ use gobby_workflows::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::codex_thread_seat::ThreadSeat;
 use crate::front_door::hook_runtime::observer_host::ComposedObserverReads;
 use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
 use crate::hook_preparation::HookPreparationOwner;
@@ -32,6 +33,7 @@ pub struct ComposedPreparationOwner<'a> {
     receipt_inbox: Option<&'a Path>,
     automatic_terminal_repair: Option<&'a dyn AutomaticTerminalRepair>,
     proven_pane: Option<&'a ProvenPane>,
+    thread_seat: Option<ThreadSeat>,
     activity_pulse: Option<&'a ActivityPulse>,
     machine_ingress: bool,
     native_binding_reads: Option<&'a ComposedObserverReads>,
@@ -45,6 +47,7 @@ impl<'a> ComposedPreparationOwner<'a> {
             receipt_inbox: None,
             automatic_terminal_repair: None,
             proven_pane: None,
+            thread_seat: None,
             activity_pulse: None,
             machine_ingress: false,
             native_binding_reads: None,
@@ -96,6 +99,12 @@ impl<'a> ComposedPreparationOwner<'a> {
         self.proven_pane = Some(pane);
         self
     }
+
+    /// Supply what the claim decided about the TUI of a thread on a shared Codex host.
+    pub(crate) fn with_thread_seat(mut self, seat: Option<ThreadSeat>) -> Self {
+        self.thread_seat = seat;
+        self
+    }
 }
 
 impl StartupRegistration for ComposedPreparationOwner<'_> {
@@ -117,6 +126,10 @@ impl StartupRegistration for ComposedPreparationOwner<'_> {
 
     fn delete_mark<'a>(&'a self, key: StartupKey<'a>) -> BoxFut<'a, Result<(), DispatchError>> {
         self.sessions.delete_mark(key)
+    }
+
+    fn proven_parent_birth(&self) -> Option<f64> {
+        Some(self.thread_seat?.proven()?.create_time)
     }
 }
 

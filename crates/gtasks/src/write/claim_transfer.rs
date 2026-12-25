@@ -25,7 +25,7 @@
 //! The final authorization is one point in time inside the write transaction. Its locks
 //! come in this order: the claim-authority transition lock (`ClaimedTransition`), the
 //! recipient's claim lock (hand-off), the task row, the session-variable transfer lock, and
-//! the participants' session rows FOR SHARE in id order. Then an installed grant is read
+//! the participants' session rows FOR NO KEY UPDATE in id order. Then an installed grant is read
 //! fenced (its role row or table and definition held SHARE, NOWAIT), the acting session's
 //! newest active run is read, and the effect follows. The task, the participants' identity
 //! and an installed grant stay locked through commit, so a revocation committed while the
@@ -607,7 +607,7 @@ async fn parties(
 
 /// The final authorization's facts, read under the transfer's locks in order: the task row,
 /// the holder's and recipient's session-variable transfer lock, the participants' session
-/// rows FOR SHARE in id order; then [`granted`] reads the acting session's grant and last its
+/// rows FOR NO KEY UPDATE in id order; then [`granted`] reads the acting session's grant and last its
 /// newest active run. The task and every participant's identity stay locked through commit;
 /// the run is read at that point in time. A task outside the caller's project, or outside an
 /// installed authority's admitted project (`_claim_release.py:138`, `:251`), is not found, and
@@ -634,7 +634,7 @@ async fn locked_parties(
         .into_iter()
         .flatten()
         .collect();
-    let seats = seats_for_share(tx, &ids).await?;
+    let seats = locked_seats(tx, &ids).await?;
     let pick =
         |id: Option<Uuid>| id.and_then(|id| seats.iter().find(|seat| seat.id == id).cloned());
     let caller = pick(Some(caller_id)).ok_or(TransferRefusal::ClaimAuthorityRequired)?;
@@ -667,11 +667,12 @@ fn stale(task: &TaskFacts, holder_id: Option<Uuid>) -> bool {
     task.closed || holder_id.is_none() || task.owner != holder_id
 }
 
-/// The session rows of `ids`, held FOR SHARE (locked in id order) through commit.
-async fn seats_for_share(tx: &Transaction<'_>, ids: &[Uuid]) -> Result<Vec<Seat>, WriteError> {
+/// The session rows of `ids`, held FOR NO KEY UPDATE (locked in id order) through commit. The
+/// transfer may lock a party's row again later, and two upgrades of a shared lock would deadlock.
+async fn locked_seats(tx: &Transaction<'_>, ids: &[Uuid]) -> Result<Vec<Seat>, WriteError> {
     tx.query(
         "SELECT id, project_id::text, machine_id::text FROM sessions
-         WHERE id = ANY($1) ORDER BY id FOR SHARE",
+         WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
         &[&ids],
     )
     .await?

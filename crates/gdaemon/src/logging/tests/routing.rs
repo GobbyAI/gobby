@@ -111,6 +111,7 @@ fn surface_table_matches_python_namespaces() {
         ("gobby.servers.routes", Surface::Daemon),
         ("gobby.scheduler", Surface::Automation),
         ("gobby.system_automation", Surface::Automation),
+        ("gobby.workflows", Surface::Daemon),
         ("gobby.workflows.pipeline", Surface::Automation),
         ("gobby.workflows.pipeline_executor", Surface::Automation),
         ("gobby.workflows.pipeline_heartbeat", Surface::Automation),

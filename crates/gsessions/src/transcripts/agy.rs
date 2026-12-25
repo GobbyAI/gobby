@@ -122,8 +122,9 @@ impl Parser {
                     .as_deref()
                     .filter(|id| !id.is_empty())
                     .unwrap_or("unknown");
-                let raw_json = dump_json(&Value::Object(raw.clone()), gobby_core::json::PYTHON);
-                tracing::info!(target: "gobby.parser_error.agy", "[{timestamp}] line:{index} session:{session} — Unknown block type: {label}\n{raw_json}");
+                // The record can hold anything a user typed: log its type name and size only.
+                let size = dump_json(&Value::Object(raw.clone()), gobby_core::json::PYTHON).len();
+                tracing::info!(target: "gobby.parser_error.agy", "[{timestamp}] line:{index} session:{session} — Unknown block type: {label} ({size} bytes)");
                 event.records.push(TranscriptRecord::Message(message(
                     index,
                     "system",

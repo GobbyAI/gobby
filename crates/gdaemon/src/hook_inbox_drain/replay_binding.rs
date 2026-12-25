@@ -6,6 +6,7 @@ use super::{
 };
 use anyhow::Result;
 use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_ingress::replay_decision::named_run;
 use gobby_sessions::{hook_rows::HookRows, mutate::StatusSink};
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -97,8 +98,23 @@ async fn target_session(
     hub: Uuid,
     envelope: &Map<String, Value>,
 ) -> Result<Option<Uuid>> {
-    if let Some(session) = named_session(envelope).and_then(|named| Uuid::try_parse(named).ok()) {
-        return Ok(Some(session));
+    let status: StatusSink = Arc::new(|_| {});
+    let rows = HookRows::new(pool, &status, None, hub);
+    let named = named_session(envelope).and_then(|named| Uuid::try_parse(named).ok());
+    if let Some(session) = named
+        && rows.get(session).await?.is_some()
+    {
+        return Ok(named);
+    }
+    // A hook that names no stored session but its run is held to that run's child, whatever it
+    // reports.
+    if let Some(run) = named_run(envelope)
+        && let Some(run) = rows.recorded_run(run).await?
+    {
+        return Ok(Some(run.child));
+    }
+    if named.is_some() {
+        return Ok(named);
     }
     let (Some(external_id), Some(source)) = (
         provider_session_id(envelope.get("input_data")),
@@ -106,8 +122,6 @@ async fn target_session(
     ) else {
         return Ok(None);
     };
-    let status: StatusSink = Arc::new(|_| {});
-    let rows = HookRows::new(pool, &status, None, hub);
     Ok(rows
         .find_by_external_id_any_project(external_id, source, Some(TERMINAL_SESSION_TYPE), hub)
         .await?

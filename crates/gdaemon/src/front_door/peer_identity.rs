@@ -15,7 +15,7 @@ use gobby_core::admission::{
 };
 use gobby_core::postgres_pool::Pool;
 use gobby_core::process_identity::{
-    ProcessInfo, is_codex_shared_host, process_info, stable_cli_pid_with,
+    ProcessInfo, is_codex_shared_host, is_single_session_cli, process_info, stable_cli_pid_with,
 };
 
 use super::admission::CallerProof;
@@ -178,7 +178,8 @@ fn sole_owner(mut owners: Vec<u32>) -> Option<u32> {
 
 /// The CLI the socket owner's parent proves, as Python's claimant resolves it
 /// (`hooks/session_claimant.py:159-184`): none when the parent is missing or cannot be
-/// read, or is a shared host of another user.
+/// read, or is a shared host of another user. A `codex` whose arguments read empty or not at
+/// all may be a shared host, so it proves nothing either.
 fn claimant(table: &dyn ProcessTable, pid: u32) -> Option<PeerClaimant> {
     let parent_pid = table.info(pid)?.parent?;
     let parent = table.info(parent_pid)?;
@@ -189,6 +190,9 @@ fn claimant(table: &dyn ProcessTable, pid: u32) -> Option<PeerClaimant> {
         }
         let start = table.start(parent_pid)?;
         return Some(PeerClaimant::SharedHost { parent_pid, start });
+    }
+    if !is_single_session_cli(&parent) {
+        return None;
     }
     let cli_pid = stable_cli_pid_with(parent_pid, |pid| table.info(pid))?;
     let start = table.start(cli_pid)?;

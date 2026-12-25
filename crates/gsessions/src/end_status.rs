@@ -4,6 +4,7 @@
 use chrono::Utc;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::Transaction;
+use gobby_core::session_variables::SessionVariableMutation;
 use uuid::Uuid;
 
 use crate::events::StatusEffects;
@@ -43,9 +44,9 @@ pub enum EndStatusOutcome {
     NotFoundInScope,
 }
 
-/// Writes the end status of `session_id` in the caller's transaction, under its row lock, and
-/// only while the row has `scope`'s machine and project. The status is chosen from
-/// `disposition` and the locked row. The contested expiry marker is left as it is, as in
+/// Writes the end status of `session_id` in the caller's transaction, under its variable
+/// lock and then its row lock, and only while the row has `scope`'s machine and project. The
+/// status is chosen from `disposition` and the locked row. The contested expiry marker is left as it is, as in
 /// Python. The status effects go to `sink` after the transaction commits.
 pub async fn end_session_status_in(
     transaction: &Transaction<'_>,
@@ -54,6 +55,11 @@ pub async fn end_session_status_in(
     disposition: EndDisposition,
     sink: StatusSink,
 ) -> Result<EndStatusOutcome, DomainError> {
+    // A completed session can go back to waiting here, and every revive takes this lock first.
+    transaction
+        .acquire_lock(&SessionVariableMutation { session_id })
+        .await
+        .map_err(DomainError::internal)?;
     let current = session_rows(
         transaction,
         SessionSelector::SessionIds(&[session_id]),

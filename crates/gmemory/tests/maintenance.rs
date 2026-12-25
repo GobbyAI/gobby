@@ -30,6 +30,7 @@ use gobby_core::{
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_memory::mcp::mem2_tools::Mem2Tools;
 use gobby_test_support::{
@@ -71,6 +72,9 @@ const SEED: &str = "
     INSERT INTO memories (id, project_id, content, rationale)
     VALUES ('9d28e546-58b4-4d6c-a6f9-7233cbb297a2', '84422e6b-44c2-443a-a263-93ad18a93bbd',
             'A live memory awaiting its vector', 'Original rationale');";
+const DEPLOYMENT: &str = "
+    INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+    VALUES ('maintenance-fixture', 1, 'fixture');";
 const BUDGET: Duration = Duration::from_secs(20);
 const JOB_STATUS: &str = "/api/memories/graph/rebuild/status";
 const SCROLL_FIXTURE_KEY: &str = "test-scroll-key";
@@ -90,7 +94,7 @@ async fn database() -> RunDatabase {
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("connect to the isolated test hub");
         let identity = schema_identity();
-        start_migrated_run_database(
+        let database = start_migrated_run_database(
             &guard,
             identity.runner_protocol_version,
             &identity.root_hash,
@@ -100,7 +104,12 @@ async fn database() -> RunDatabase {
                 Ok(())
             },
         )
-        .expect("clone migrated database for memory maintenance")
+        .expect("clone migrated database for memory maintenance");
+        connect_readwrite_without_grant(database.url())
+            .expect("connect to the isolated database")
+            .batch_execute(DEPLOYMENT)
+            .expect("seed the current deployment");
+        database
     })
     .await
     .expect("join isolated database fixture")
@@ -124,7 +133,8 @@ async fn fixture_with_graph(
                 acquire_timeout: Duration::from_secs(2),
             },
         )
-        .expect("build isolated memory pool"),
+        .expect("build isolated memory pool")
+        .with_fence(WriteFence::new("maintenance-fixture", 1)),
     );
     let mut extensions = Extensions::new();
     let mut epoch = ConfigEpoch::unpublished();

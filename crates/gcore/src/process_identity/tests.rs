@@ -169,6 +169,27 @@ fn a_managed_or_listen_daemon_is_the_only_shared_host() {
 }
 
 #[test]
+fn a_codex_without_readable_arguments_is_no_single_session_cli() {
+    let own_server = proc("codex", Some(1), Some(&["codex", "app-server"]));
+    let tui = proc("codex", Some(1), Some(&["codex", "resume", "--no-daemon"]));
+    let unreadable_other = proc("claude", Some(1), None);
+    for process in [own_server, tui, unreadable_other] {
+        assert!(is_single_session_cli(&process), "{process:?}");
+    }
+
+    let worker = proc(
+        "codex",
+        Some(1),
+        Some(&["codex", "app-server", "--managed-daemon"]),
+    );
+    let unreadable = proc("codex", Some(1), None);
+    let empty = proc("codex", Some(1), Some(&[]));
+    for process in [worker, unreadable, empty] {
+        assert!(!is_single_session_cli(&process), "{process:?}");
+    }
+}
+
+#[test]
 fn a_test_process_parent_is_not_the_shared_host() {
     assert!(!parent_is_codex_shared_host());
 }
