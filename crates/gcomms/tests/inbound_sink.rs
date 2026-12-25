@@ -5,6 +5,8 @@
 mod captures;
 #[path = "common/hub.rs"]
 mod hub;
+#[path = "inbound_sink/offline_notice.rs"]
+mod offline_notice;
 #[path = "inbound_sink/question_drain.rs"]
 mod question_drain;
 #[path = "common/inbound_sink.rs"]

@@ -33,7 +33,7 @@ pub type InboundCall<'a, T> = BoxFut<'a, Result<T, SinkError>>;
 pub(crate) use drain::OPERATOR_QUESTION_KEY;
 pub use drain::{
     AppliedQuestion, OperatorQuestionClaim, OperatorQuestionFeedback, OperatorSessions,
-    QuestionRoute,
+    OperatorTarget, QuestionRoute,
 };
 pub use telegram::TelegramInboundHandlers;
 pub use voice::{TranscribeError, Transcriber};
@@ -123,7 +123,20 @@ pub trait InboundComms: Send + Sync {
         &'a self,
         channel: &'a ChannelConfig,
         conversation_id: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>>;
+    ) -> InboundCall<'a, OperatorTarget>;
+    /// Claims the one offline notice of the operator conversation `conversation_id`, and
+    /// reports whether this call claimed it. Only the caller that claimed it sends the notice.
+    ///
+    /// The claim must be a single conditional write. It merges the key `offline_notice` into
+    /// the `metadata_json` of the row `message_id` only while that row is still pending and no
+    /// other pending row of the same conversation carries the key. It leaves every other key
+    /// as it is, `operator_pending` above all. Of two drains at once, only one gets `true`.
+    fn claim_offline_notice<'a>(
+        &'a self,
+        channel_id: Uuid,
+        conversation_id: &'a str,
+        message_id: Uuid,
+    ) -> InboundCall<'a, bool>;
     fn recover_operator_messages(&self, channel_id: Uuid) -> InboundCall<'_, Vec<CommsMessage>>;
     fn get_message(&self, message_id: Uuid) -> InboundCall<'_, Option<CommsMessage>>;
     fn handle_operator_action<'a>(

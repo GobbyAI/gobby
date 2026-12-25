@@ -43,6 +43,7 @@ use gobby_comms::attachments::{
     BindingComms, BindingError, BindingSession, ConversationBindings, TELEGRAM_AGENT_TARGETS,
 };
 use gobby_comms::inbound::OperatorSessions;
+use gobby_comms::inbound::OperatorTarget::{self, Live, Nobody, Offline};
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::send::SendError;
 use gobby_comms::store::StoreError;
@@ -590,7 +591,7 @@ async fn operator_reconcile_keeps_live_terminal_holder_without_listing_candidate
             .reconcile_operator(&h.channel(), Some(DM), h.fake.as_ref())
             .await
             .unwrap(),
-        Some(ENDED)
+        Live(ENDED)
     );
     assert!(!h.called(&Call::LiveProjectSessions(PROJECT_ID, LIVE_SESSION_LIMIT)));
     assert!(h.writes().is_empty());
@@ -611,7 +612,7 @@ async fn operator_reconcile_keeps_holder_that_resumes_during_project_listing() {
             .reconcile_operator(&h.channel(), Some(DM), h.fake.as_ref())
             .await
             .unwrap(),
-        Some(ENDED)
+        Live(ENDED)
     );
     assert!(h.called(&Call::LiveProjectSessions(PROJECT_ID, LIVE_SESSION_LIMIT)));
     assert!(h.writes().is_empty());
@@ -632,7 +633,7 @@ async fn operator_reconcile_clears_stale_holder_and_attaches_first_eligible_cand
             .reconcile_operator(&h.channel(), Some(DM), h.fake.as_ref())
             .await
             .unwrap(),
-        Some(SECOND_CANDIDATE)
+        Live(SECOND_CANDIDATE)
     );
     assert_eq!(h.holder(DM), Some(SECOND_CANDIDATE));
     assert!(h.called(&Call::Cancel(ENDED)));
@@ -653,7 +654,7 @@ async fn operator_reconcile_distinguishes_no_conversation_no_candidate_and_store
             .reconcile_operator(&h.channel(), None, h.fake.as_ref())
             .await
             .unwrap(),
-        None
+        Nobody
     );
     assert_eq!(h.holder(DM), Some(ENDED));
     assert!(h.calls().is_empty());
@@ -671,7 +672,7 @@ async fn operator_reconcile_distinguishes_no_conversation_no_candidate_and_store
             .reconcile_operator(&h.channel(), Some(DM), h.fake.as_ref())
             .await
             .unwrap(),
-        None
+        Nobody
     );
     assert_eq!(h.holder(DM), None);
     assert!(h.called(&Call::Cancel(ENDED)));
@@ -708,7 +709,7 @@ async fn operator_reconcile_holds_binding_gate_across_project_listing() {
     );
     assert!(poll_fn(|cx| Poll::Ready(attach.as_mut().poll(cx).is_pending())).await);
     release.notify_one();
-    assert_eq!(reconcile.await.unwrap(), Some(CANDIDATE));
+    assert_eq!(reconcile.await.unwrap(), Live(CANDIDATE));
     assert!(attach.await.is_err());
     assert_eq!(h.holder(DM), Some(CANDIDATE));
 }
@@ -726,7 +727,7 @@ async fn dm_held_by_resumable() -> Harness {
 }
 
 impl Harness {
-    async fn reconcile(&self, conversation_id: &str) -> Result<Option<Uuid>, BindingError> {
+    async fn reconcile(&self, conversation_id: &str) -> Result<OperatorTarget, BindingError> {
         self.bindings
             .reconcile_operator(&self.channel(), Some(conversation_id), self.fake.as_ref())
             .await
@@ -743,13 +744,13 @@ async fn operator_target_survives_exit_drains_and_resume_without_a_new_attach() 
     let targets = h.targets();
     h.run().await;
     for _ in 0..3 {
-        assert_eq!(h.reconcile(DM).await.unwrap(), None);
+        assert_eq!(h.reconcile(DM).await.unwrap(), Offline);
         assert_eq!(h.holder(DM), Some(ENDED));
     }
 
     h.resume(PROJECT_ID);
 
-    assert_eq!(h.reconcile(DM).await.unwrap(), Some(ENDED));
+    assert_eq!(h.reconcile(DM).await.unwrap(), Live(ENDED));
     assert_eq!(h.targets(), targets);
     assert!(h.writes().is_empty());
 }
@@ -814,7 +815,8 @@ async fn operator_reconcile_and_status_fallback_agree_on_what_is_resumable() {
         let reconcile = dm_held_by_resumable().await;
         shape(&mut reconcile.world());
         let target = reconcile.reconcile(DM).await.unwrap();
-        assert_eq!(target, (!kept).then_some(CANDIDATE), "reconcile: {label}");
+        let expected_target = if kept { Offline } else { Live(CANDIDATE) };
+        assert_eq!(target, expected_target, "reconcile: {label}");
         assert_eq!(reconcile.holder(DM), Some(expected), "reconcile: {label}");
     }
 }
@@ -822,7 +824,7 @@ async fn operator_reconcile_and_status_fallback_agree_on_what_is_resumable() {
 #[tokio::test]
 async fn operator_choice_made_while_the_holder_is_offline_is_not_undone_by_its_resume() {
     let h = dm_held_by_resumable().await;
-    assert_eq!(h.reconcile(DM).await.unwrap(), None);
+    assert_eq!(h.reconcile(DM).await.unwrap(), Offline);
     h.bindings
         .switch_conversation(CHANNEL, CHANNEL_ID, DM, CANDIDATE)
         .await
@@ -830,7 +832,7 @@ async fn operator_choice_made_while_the_holder_is_offline_is_not_undone_by_its_r
 
     h.resume(PROJECT_ID);
 
-    assert_eq!(h.reconcile(DM).await.unwrap(), Some(CANDIDATE));
+    assert_eq!(h.reconcile(DM).await.unwrap(), Live(CANDIDATE));
     assert_eq!(h.targets()[DM], json!(CANDIDATE));
 }
 
@@ -840,7 +842,7 @@ async fn operator_reconcile_releases_an_unmanaged_holder_that_could_resume() {
     h.attach(GROUP, ENDED).await;
     h.end(true);
 
-    assert_eq!(h.reconcile(GROUP).await.unwrap(), None);
+    assert_eq!(h.reconcile(GROUP).await.unwrap(), Nobody);
     assert_eq!(h.holder(GROUP), None);
 }
 
@@ -859,7 +861,7 @@ async fn operator_reconcile_keeps_the_target_when_the_resumability_lookup_fails(
         h.world().failing.remove(&fail);
     }
 
-    assert_eq!(h.reconcile(DM).await.unwrap(), None);
+    assert_eq!(h.reconcile(DM).await.unwrap(), Offline);
     assert_eq!(h.holder(DM), Some(ENDED));
     assert!(h.writes().is_empty());
 }
@@ -869,17 +871,17 @@ async fn operator_reconcile_keeps_the_target_when_the_resumability_lookup_fails(
 #[tokio::test]
 async fn holder_that_resumes_in_a_project_the_channel_does_not_own_is_released() {
     let h = dm_held_by_resumable().await;
-    assert_eq!(h.reconcile(DM).await.unwrap(), None);
+    assert_eq!(h.reconcile(DM).await.unwrap(), Offline);
 
     h.resume(OTHER_PROJECT_ID);
 
     // Without an eligible seat nobody receives the messages, so they stay queued.
     h.set_live(&[]);
-    assert_eq!(h.reconcile(DM).await.unwrap(), None);
+    assert_eq!(h.reconcile(DM).await.unwrap(), Nobody);
     assert_eq!(h.holder(DM), None);
 
     h.set_live(&[CANDIDATE]);
-    assert_eq!(h.reconcile(DM).await.unwrap(), Some(CANDIDATE));
+    assert_eq!(h.reconcile(DM).await.unwrap(), Live(CANDIDATE));
 }
 
 /// The caller's copy of the channel may be older than the stored one, which decides.
@@ -902,7 +904,7 @@ async fn live_holder_is_released_when_the_stored_channel_moved_to_another_projec
         .await
         .unwrap();
 
-    assert_eq!(target, Some(OTHER));
+    assert_eq!(target, Live(OTHER));
     assert_eq!(h.holder(DM), Some(OTHER));
 }
 
@@ -925,7 +927,7 @@ async fn offline_resumable_holder_is_released_when_the_stored_channel_moved_to_a
         .await
         .unwrap();
 
-    assert_eq!(target, Some(OTHER));
+    assert_eq!(target, Live(OTHER));
     assert_eq!(h.holder(DM), Some(OTHER));
 }
 
@@ -975,7 +977,7 @@ async fn operator_choice_during_the_resumability_lookup_waits_and_then_wins() {
     assert!(poll_fn(|cx| Poll::Ready(choice.as_mut().poll(cx).is_pending())).await);
     release.notify_one();
 
-    assert_eq!(reconcile.await.unwrap(), Some(CANDIDATE));
+    assert_eq!(reconcile.await.unwrap(), Live(CANDIDATE));
     choice.await.unwrap();
     assert_eq!(h.holder(DM), Some(SECOND_CANDIDATE));
     assert_eq!(h.targets()[DM], json!(SECOND_CANDIDATE));

@@ -23,9 +23,21 @@ pub trait OperatorSessions: FallbackComms {
     ) -> BoxFut<'_, Result<Vec<FallbackSession>, StoreError>>;
 }
 
+/// Who receives the operator's waiting messages. Only [`Self::Live`] takes them now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorTarget {
+    Live(Uuid),
+    /// The holder is offline and can resume, so the target and the messages are kept for it.
+    Offline,
+    /// The conversation has no holder, and no eligible session is live.
+    Nobody,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperatorQuestionFeedback {
+    /// Never stored in a claim: the drain sends it for an [`OperatorTarget::Offline`] target.
+    AgentOffline,
     AlreadyResolved,
     ChooseOther,
     None,
@@ -151,9 +163,14 @@ impl HubInboundSink {
         let _gate = self.binding_lock(channel.id).await;
         let target = match self.comms.operator_conversation(&channel.name).await? {
             Some(conversation) => {
-                self.comms
+                match self
+                    .comms
                     .reconcile_operator_target(channel, &conversation.conversation_id)
                     .await?
+                {
+                    OperatorTarget::Live(session) => Some(session),
+                    OperatorTarget::Offline | OperatorTarget::Nobody => None,
+                }
             }
             None => None,
         };

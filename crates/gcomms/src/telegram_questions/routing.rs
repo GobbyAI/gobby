@@ -221,7 +221,7 @@ fn feedback_text(feedback: Feedback) -> Option<&'static str> {
     match feedback {
         Feedback::AlreadyResolved => Some(ALREADY_RESOLVED),
         Feedback::ChooseOther => Some(CHOOSE_OTHER),
-        Feedback::None => None,
+        Feedback::AgentOffline | Feedback::None => None,
     }
 }
 
