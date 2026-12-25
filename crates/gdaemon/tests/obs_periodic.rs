@@ -6,8 +6,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
-use gobby_obs::maintenance::{self, IterationError};
-use gobby_obs::observations::{self, ObservationInput, RedactedSample};
+use gobby_obs::maintenance::{self, IterationError, SnapshotOutcome};
+use gobby_obs::observations::{self, ObservationError, ObservationInput, RedactedSample};
 #[cfg(unix)]
 use gobby_obs::resources::ProcessUsage;
 use gobby_obs::resources::{self, ResourcePolicy, RuntimeOutput};
@@ -80,17 +80,6 @@ async fn refused_writes(loss: Loss) {
         INSERT INTO unmodeled_observations (source, kind, name, count, sample_hash)
         VALUES ('fixture', 'tool', 'expired', 1, 'old');
     "#).await;
-    let input = ObservationInput {
-        session_id: None,
-        source: "fixture".into(),
-        kind: "tool".into(),
-        name: "new".into(),
-        server_name: String::new(),
-        tool_type: String::new(),
-        source_ref: "single".into(),
-        source_line: None,
-        sample: RedactedSample::from_json(&Default::default()),
-    };
     let mut raw = pool.get().await.expect("writer checkout");
     let original = if matches!(loss, Loss::Revoked) {
         pool.revoke_fence();
@@ -107,29 +96,92 @@ async fn refused_writes(loss: Loss) {
         }
         original
     };
-    let (cleanup, archive, spans, prune, snapshot, single, batch) = original
-        .scope(async {
-            let cleanup = maintenance::cleanup_tool_metrics(&raw, now, 7).await;
-            let archive = maintenance::archive_tool_events(&raw, now, 30).await;
-            let spans = maintenance::cleanup_spans(&raw, now, 7).await;
-            let prune = maintenance::cleanup_observations(&mut raw, now, 30).await;
-            let snapshot =
-                maintenance::snapshot_metrics(&raw, now, 24, &json!({"new": true})).await;
-            let single = observations::record(&mut raw, now, &input).await;
-            let batch = observations::record_many(
-                &mut raw,
-                now,
-                &[ObservationInput {
-                    source_ref: "batch".into(),
-                    ..input
-                }],
-            )
-            .await;
-            (cleanup, archive, spans, prune, snapshot, single, batch)
-        })
-        .await;
+    let refused = original.scope(attempt_writes(&mut raw, now)).await;
+    let refused_effects = write_effects(&client).await;
+    // The current owner's binding admits the same seven writes on the same rows.
+    pool.rebind_fence(WriteFence::new(
+        "obs-fence",
+        if matches!(loss, Loss::Revoked) { 1 } else { 2 },
+    ));
+    let owned = attempt_writes(&mut raw, now).await;
+    let owned_effects = write_effects(&client).await;
     drop(raw);
     drop(pool);
+    drop(client);
+    connection
+        .await
+        .expect("connection task")
+        .expect("connection");
+    database.teardown().expect("drop OBS run database");
+    assert!(
+        refused.cleanup.is_err()
+            && refused.archive.is_err()
+            && refused.spans.is_err()
+            && refused.prune.is_err()
+            && refused.snapshot.save.is_err()
+            && refused.snapshot.trim.is_err()
+            && refused.single.is_err()
+            && refused.batch.is_err(),
+        "{refused:?}"
+    );
+    assert_eq!(refused_effects, [1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0]);
+    assert!(
+        matches!(
+            owned,
+            Writes {
+                cleanup: Ok(1),
+                archive: Ok(1),
+                spans: Ok(1),
+                prune: Ok(1),
+                snapshot: SnapshotOutcome {
+                    save: Ok(()),
+                    trim: Ok(1),
+                },
+                single: Ok(true),
+                batch: Ok(2),
+            }
+        ),
+        "{owned:?}"
+    );
+    assert_eq!(owned_effects, [0, 1, 0, 1, 0, 0, 1, 0, 0, 3, 3]);
+}
+
+#[derive(Debug)]
+struct Writes {
+    cleanup: Result<u64, IterationError>,
+    archive: Result<u64, IterationError>,
+    spans: Result<u64, IterationError>,
+    prune: Result<u64, IterationError>,
+    snapshot: SnapshotOutcome,
+    single: Result<bool, ObservationError>,
+    batch: Result<u64, ObservationError>,
+}
+
+async fn attempt_writes(raw: &mut Client, now: DateTime<Utc>) -> Writes {
+    let input = |source_ref: &str| ObservationInput {
+        session_id: None,
+        source: "fixture".into(),
+        kind: "tool".into(),
+        name: "new".into(),
+        server_name: String::new(),
+        tool_type: String::new(),
+        source_ref: source_ref.into(),
+        source_line: None,
+        sample: RedactedSample::from_json(&Default::default()),
+    };
+    Writes {
+        cleanup: maintenance::cleanup_tool_metrics(raw, now, 7).await,
+        archive: maintenance::archive_tool_events(raw, now, 30).await,
+        spans: maintenance::cleanup_spans(raw, now, 7).await,
+        prune: maintenance::cleanup_observations(raw, now, 30).await,
+        snapshot: maintenance::snapshot_metrics(raw, now, 24, &json!({"new": true})).await,
+        single: observations::record(raw, now, &input("single")).await,
+        batch: observations::record_many(raw, now, &[input("batch-1"), input("batch-2")]).await,
+    }
+}
+
+/// Row counts of every table the seven writes touch, and the new aggregate's own count.
+async fn write_effects(client: &Client) -> Vec<i64> {
     let effects = client
         .query_one(
             "SELECT (SELECT count(*) FROM tool_metrics WHERE tool_name = 'expired'),
@@ -142,33 +194,13 @@ async fn refused_writes(loss: Loss) {
                 (SELECT count(*) FROM unmodeled_observation_events WHERE name = 'expired'),
                 (SELECT count(*) FROM unmodeled_observations WHERE name = 'expired'),
                 (SELECT count(*) FROM unmodeled_observation_events WHERE name = 'new'),
-                (SELECT count(*) FROM unmodeled_observations WHERE name = 'new')",
+                (SELECT coalesce(sum(count), 0)::bigint FROM unmodeled_observations
+                 WHERE name = 'new')",
             &[],
         )
         .await
         .expect("read effects");
-    drop(client);
-    connection
-        .await
-        .expect("connection task")
-        .expect("connection");
-    database.teardown().expect("drop OBS run database");
-    let results = format!(
-        "cleanup={cleanup:?}, archive={archive:?}, spans={spans:?}, prune={prune:?}, snapshot={snapshot:?}, single={single:?}, batch={batch:?}"
-    );
-    assert!(
-        cleanup.is_err()
-            && archive.is_err()
-            && spans.is_err()
-            && prune.is_err()
-            && snapshot.save.is_err()
-            && snapshot.trim.is_err()
-            && single.is_err()
-            && batch.is_err(),
-        "{results}"
-    );
-    let counts: Vec<i64> = (0..effects.len()).map(|i| effects.get(i)).collect();
-    assert_eq!(counts, [1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0]);
+    (0..effects.len()).map(|i| effects.get(i)).collect()
 }
 
 #[tokio::test]
@@ -211,7 +243,8 @@ async fn obs_snapshot_takeover_between_save_and_trim() {
         while count(
             &client,
             "SELECT count(*) FROM pg_locks
-             WHERE relation = 'metric_snapshots'::regclass AND NOT granted",
+             WHERE relation = 'metric_snapshots'::regclass AND NOT granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
         )
         .await
             == 0
