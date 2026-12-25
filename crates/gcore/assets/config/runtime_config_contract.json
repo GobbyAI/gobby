@@ -6021,7 +6021,7 @@
       "visibility": "public"
     },
     {
-      "activation": "restart",
+      "activation": "restart_required",
       "daemonKey": true,
       "default": 6.0,
       "description": "Seconds allowed for admission and, separately, for a terminal host write acknowledgement before retiring the connection.",
