@@ -16,13 +16,15 @@ use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
+use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::event::{
-    HookEventType, SessionSource, TurnDisposition, WaitKind, WaitResolution,
+    HookDecision, HookEventType, SessionSource, TurnDisposition, WaitKind, WaitResolution,
 };
 use gobby_workflows::seams::memory::ScriptedCheckout;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
+use super::super::super::failures::failed_pass;
 #[cfg(unix)]
 use super::super::tool_attribution::LaneShellLedger;
 use super::super::{TurnComposer, composer_without_worker};
@@ -184,6 +186,50 @@ fn tool_event(kind: HookEventType, data: Value) -> HookEvent {
         metadata: Map::new(),
         lifecycle: Default::default(),
     }
+}
+
+#[test]
+fn stop_state_load_failure_continues_and_records_the_failure() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let event = tool_event(HookEventType::Stop, json!({}));
+        let response =
+            failed_pass(pool, &event, Some(SESSION), DriverError::StopLoadFailure).await?;
+        let row = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT result, reason FROM workflow_audit_log WHERE session_id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        let result: String = row.try_get("result")?;
+        let reason: String = row.try_get("reason")?;
+        assert!(reason.contains("session state"), "{reason}");
+        assert_eq!(response.decision, HookDecision::Allow);
+        assert_eq!(result, "allow");
+        Ok(())
+    })
+}
+
+#[test]
+fn turn_end_stalls_continue_while_tool_rule_pass_failures_block() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        for kind in [HookEventType::Stop, HookEventType::StopFailure] {
+            let event = tool_event(kind, json!({}));
+            let response = failed_pass(pool, &event, None, DriverError::DeadlineExceeded).await?;
+            assert_eq!(response.decision, HookDecision::Allow, "{kind:?}");
+            let response =
+                failed_pass(pool, &event, None, DriverError::DefinitionsUnavailable).await?;
+            assert_eq!(response.decision, HookDecision::Allow, "{kind:?}");
+        }
+        for kind in [HookEventType::BeforeTool, HookEventType::PermissionRequest] {
+            let event = tool_event(kind, json!({}));
+            let response =
+                failed_pass(pool, &event, None, DriverError::DefinitionsUnavailable).await?;
+            assert_eq!(response.decision, HookDecision::Block, "{kind:?}");
+        }
+        Ok(())
+    })
 }
 
 fn owner() -> WakeBinding<'static> {
