@@ -40,6 +40,7 @@ pub use owned::{OwnedChild, OwnerLoss, StdioSpec, Watchdog};
 pub use run::{
     CancelSignal, Capture, Captured, ChildError, ChildSpec, Cleanup, LeaderExit, RunOutcome,
     RunSpec, SpawnFailure, StopLadder, run, run_blocking, run_blocking_cancellable,
+    run_with_checked_stdin,
 };
 pub use staged::{LinePredicate, StageCause, StagedInput, run_staged};
 pub use watchdog::{FRAME_LIMIT, WATCHDOG_ARG, WATCHDOG_REFUSED, dispatch_watchdog};

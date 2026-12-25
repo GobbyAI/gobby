@@ -290,7 +290,37 @@ pub enum RunOutcome {
 /// Run `spec` to its end, its deadline or its cancellation. A cancel already set, or a deadline
 /// already past, launches nothing.
 pub async fn run(spec: RunSpec<'_>, deadline: Instant, cancel: CancelSignal) -> RunOutcome {
-    run_shared(spec, None, deadline, cancel).await
+    run_shared(spec, None, deadline, cancel, None).await
+}
+
+/// Require the full stdin write to succeed before reporting a zero exit as success.
+/// An unread payload that fits in the pipe buffer is indistinguishable from a read one.
+pub async fn run_with_checked_stdin(
+    spec: RunSpec<'_>,
+    deadline: Instant,
+    cancel: CancelSignal,
+) -> Result<RunOutcome, std::io::ErrorKind> {
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let outcome = run_shared(spec, None, deadline, cancel.clone(), Some(sent)).await;
+    let RunOutcome::Exited {
+        code: 0,
+        capture,
+        cleanup,
+    } = outcome
+    else {
+        return Ok(outcome);
+    };
+    tokio::select! {
+        biased;
+        result = received => {
+            result.unwrap_or(Err(std::io::ErrorKind::Other))?;
+            Ok(RunOutcome::Exited { code: 0, capture, cleanup })
+        }
+        () = cancel.cancelled() => Ok(RunOutcome::Cancelled { capture, cleanup }),
+        () = tokio::time::sleep_until(deadline.into()) => {
+            Ok(RunOutcome::TimedOut { capture, cleanup })
+        }
+    }
 }
 
 /// Resolves once the leader has exited and, unless the run returns at exit, both output
