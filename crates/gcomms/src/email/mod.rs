@@ -1,5 +1,6 @@
 //! Email adapter on the communications runtime seam.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -244,6 +245,18 @@ impl EmailAdapter {
             config,
             state: Arc::new(Mutex::new(State::default())),
         }
+    }
+
+    /// Points an integration test's OAuth token exchange at a loopback server. The address
+    /// comes only from this argument, never from channel settings.
+    pub fn for_loopback(
+        config: watch::Receiver<ConfigEpoch>,
+        token: SocketAddr,
+    ) -> Result<Self, AdapterError> {
+        let _ = (config, token);
+        Err(AdapterError::Config(
+            "email loopback token exchange is not implemented".into(),
+        ))
     }
 
     fn invalidate(&self) -> u64 {

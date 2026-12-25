@@ -57,9 +57,11 @@ pub struct DiscordLoopback {
     pub gateway: SocketAddr,
 }
 
-/// Loopback origins for test fakes. A provider left `None` builds no adapter.
+/// Loopback origins for test fakes. A provider left `None` builds no adapter, except email,
+/// which then keeps its production token exchange.
 #[derive(Clone, Debug, Default)]
 pub struct LoopbackEndpoints {
+    pub email_token: Option<SocketAddr>,
     pub slack_api: Option<String>,
     pub slack_upload: Option<String>,
     pub teams: Option<TeamsLoopback>,
@@ -122,7 +124,12 @@ impl ProviderAdapters {
 
     fn provider(&self, kind: &str) -> Result<Option<Provider>, AdapterError> {
         if kind == "email" {
-            let email = EmailAdapter::new(self.config.clone());
+            let config = self.config.clone();
+            let token = self.loopback.as_ref().and_then(|local| local.email_token);
+            let email = match token {
+                Some(token) => EmailAdapter::for_loopback(config, token)?,
+                None => EmailAdapter::new(config),
+            };
             return Ok(Some(Provider::Email(email)));
         }
         let Some(local) = &self.loopback else {
