@@ -231,13 +231,27 @@ async fn live_owners_sql_production_size_timing() -> Result<()> {
     assert_eq!(sizes.get::<_, i32>(5), 12_195_347);
     assert_eq!(sizes.get::<_, i32>(6), 12_193_495);
 
-    let params: &[&(dyn ToSql + Sync)] = &[
-        &TERMINAL_OWNER_STATUSES.as_slice(),
-        &MACHINE,
-        &SESSION,
-        &OWNER_KEYS.as_slice(),
-    ];
-    for (label, sql) in [("legacy", LEGACY_LIVE_OWNERS), ("current", LIVE_OWNERS)] {
+    // Keep the same TOAST payloads for the control. This isolates the cost of
+    // extracting, aggregating and returning the two large values.
+    let small_keys: Vec<_> = OWNER_KEYS
+        .into_iter()
+        .filter(|key| !matches!(*key, "task_edited_checkout_times" | "task_live_edit_starts"))
+        .collect();
+    for (label, sql, keys) in [
+        ("legacy", LEGACY_LIVE_OWNERS, OWNER_KEYS.as_slice()),
+        ("current", LIVE_OWNERS, OWNER_KEYS.as_slice()),
+        (
+            "same seed, small keys only",
+            LIVE_OWNERS,
+            small_keys.as_slice(),
+        ),
+    ] {
+        let params: &[&(dyn ToSql + Sync)] = &[
+            &TERMINAL_OWNER_STATUSES.as_slice(),
+            &MACHINE,
+            &SESSION,
+            &keys,
+        ];
         println!("{label} plain EXPLAIN:");
         for row in client.query(&format!("EXPLAIN {sql}"), params).await? {
             println!("{}", row.get::<_, String>(0));

@@ -19,7 +19,6 @@ use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES};
 use gobby_sessions::stop::count_active_waits;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::variables::effective_agent_role;
-use gobby_sessions::{fingerprint, git_blob_sha1};
 use gobby_tasks::detail::read_task_durable_stop_wait;
 use gobby_tasks::session_refs::{found_work_task_links, unclaimed_found_work_candidates};
 use gobby_templates::{DefinitionUnread, enabled_definition};
@@ -34,6 +33,7 @@ use gobby_workflows::seams::{CheckoutReads, LocalCheckout, NodeCheckoutBackend, 
 use gobby_workflows::seams::{local_changed_paths, local_conflicted_paths};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 mod edit_targets;
@@ -43,6 +43,7 @@ mod stop_confirmation;
 mod stop_evidence;
 
 use edit_targets::{local_edit_target, local_git_targets, node_edit_target, node_git_targets};
+use ownership::{LiveOwner, local_fingerprints, local_operation_identity, node_fingerprints};
 use stop_confirmation::ConfiguredStopConfirmation;
 #[cfg(test)]
 use stop_confirmation::StopConfirmation;
@@ -53,7 +54,6 @@ use stop_evidence::StopEvidence;
 mod tests;
 
 const MAIN_CHECKOUT_GIT_TIMEOUT: Duration = Duration::from_secs(10);
-const NODE_FINGERPRINT_READ_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Fact reads bound to one admitted hook delivery.
 pub struct HookFactReads<B> {
@@ -64,6 +64,7 @@ pub struct HookFactReads<B> {
     local_machine: Option<Uuid>,
     deadline: Instant,
     open_node: Arc<dyn Fn() -> B + Send + Sync>,
+    live_owner_snapshot: OnceCell<Result<Vec<LiveOwner>, tokio_postgres::Error>>,
     stop_evidence: Option<Arc<StopEvidence>>,
     configured_stop_confirmation: Option<ConfiguredStopConfirmation>,
     #[cfg(test)]
@@ -89,6 +90,7 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             local_machine,
             deadline,
             open_node: Arc::new(open_node),
+            live_owner_snapshot: OnceCell::new(),
             stop_evidence: None,
             configured_stop_confirmation: None,
             #[cfg(test)]
@@ -850,141 +852,9 @@ fn local_path_kind<B: NodeCheckoutBackend>(
     }
 }
 
-#[cfg(unix)]
-fn local_operation_identity(git_dir: &Path) -> Result<Option<String>, OwnershipReadError> {
-    use std::fs::OpenOptions;
-    use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-
-    for name in [
-        "rebase-merge",
-        "rebase-apply",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-    ] {
-        let path = git_dir.join(name);
-        let metadata = match path.symlink_metadata() {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(ownership_unavailable(error.to_string())),
-        };
-        let (metadata, content) = if metadata.is_dir() {
-            (metadata, String::new())
-        } else {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-                .map_err(|error| ownership_unavailable(error.to_string()))?;
-            let metadata = file
-                .metadata()
-                .map_err(|error| ownership_unavailable(error.to_string()))?;
-            if !metadata.is_file() {
-                return Err(ownership_unavailable(
-                    "operation marker is not a regular file",
-                ));
-            }
-            let mut content = String::new();
-            file.read_to_string(&mut content)
-                .map_err(|error| ownership_unavailable(error.to_string()))?;
-            (metadata, content.replace("\r\n", "\n").replace('\r', "\n"))
-        };
-        let ctime_ns =
-            i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
-        let ctime_ns =
-            i64::try_from(ctime_ns).map_err(|error| ownership_unavailable(error.to_string()))?;
-        // The Python and native readers compare the stored identity string byte for byte.
-        let identity =
-            serde_json::to_value((path, metadata.dev(), metadata.ino(), ctime_ns, content))
-                .map_err(|error| ownership_unavailable(error.to_string()))?;
-        return gobby_core::json::dumps(
-            &gobby_core::json::Json::from(&identity),
-            gobby_core::json::PYTHON,
-        )
-        .map(Some)
-        .map_err(|_| ownership_unavailable("cannot encode Git operation identity"));
-    }
-    Ok(None)
-}
-
-#[cfg(not(unix))]
-fn local_operation_identity(_: &Path) -> Result<Option<String>, OwnershipReadError> {
-    Err(ownership_unavailable(
-        "operation metadata is unavailable on this platform",
-    ))
-}
-
 fn is_checkout_relative(path: &str) -> bool {
     let mut components = Path::new(path).components().peekable();
     components.peek().is_some() && components.all(|part| matches!(part, Component::Normal(_)))
-}
-
-fn local_fingerprints<B: NodeCheckoutBackend>(
-    checkout: &mut CheckoutReads<'_, B>,
-    root: &str,
-    paths: Vec<String>,
-) -> BTreeMap<String, Read<Option<String>>> {
-    let Ok(root) = resolve_ownership_path(checkout, root, None) else {
-        return BTreeMap::new();
-    };
-    if !matches!(checkout.checkout_root(&root), Ok(Some(checkout_root)) if checkout_root == root) {
-        return BTreeMap::new();
-    }
-    paths
-        .into_iter()
-        .map(|path| {
-            let operand = Path::new(&path);
-            // Resolve the parents for confinement but leave the leaf to fingerprint, which hashes
-            // a symlink's target bytes rather than opening the file it refers to.
-            let read = match (operand.parent().and_then(Path::to_str), operand.file_name()) {
-                (Some(""), Some(name)) => fingerprint(&root.join(name)).ok(),
-                (Some(parent), Some(name)) => resolve_ownership_path(checkout, parent, Some(&root))
-                    .ok()
-                    .filter(|parent| parent.starts_with(&root))
-                    .and_then(|parent| fingerprint(&parent.join(name)).ok()),
-                _ => None,
-            };
-            (path, read.map_or(Read::Unavailable, Read::Available))
-        })
-        .collect()
-}
-
-fn node_fingerprints<B: NodeCheckoutBackend>(
-    checkout: &mut CheckoutReads<'_, B>,
-    project: Uuid,
-    root: &str,
-    paths: &[String],
-) -> BTreeMap<String, Read<Option<String>>> {
-    let Ok(facts) = checkout.path_facts(Some(root), paths, Some(NODE_FINGERPRINT_READ_LIMIT))
-    else {
-        return BTreeMap::new();
-    };
-    if facts.project_id.parse::<Uuid>() != Ok(project) {
-        return BTreeMap::new();
-    }
-    let root = Path::new(root);
-    facts
-        .files
-        .into_iter()
-        .map(|fact| {
-            // The node returns resolved file bytes. A changed path cannot prove what was stored
-            // in the checkout's original entry, which may be a symlink.
-            let read = if fact.truncated
-                || fact.checkout_root.as_deref().map(Path::new) != Some(root)
-                || Path::new(&fact.resolved) != root.join(&fact.path)
-            {
-                Read::Unavailable
-            } else {
-                match (fact.kind, fact.data) {
-                    (PathKind::Missing, None) => Read::Available(None),
-                    (PathKind::File, Some(data)) => Read::Available(Some(git_blob_sha1(&data))),
-                    _ => Read::Unavailable,
-                }
-            };
-            (fact.path, read)
-        })
-        .collect()
 }
 
 fn branch_owner(
