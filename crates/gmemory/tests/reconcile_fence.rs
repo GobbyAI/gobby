@@ -76,6 +76,13 @@ INSERT INTO memories (id, project_id, content, vector_needs_reindex) VALUES
 const CREATE_MEMORY: &str = "
 INSERT INTO memories (id, project_id, content, vector_needs_reindex) VALUES
   ('5e1f0000-0000-4000-8000-0000000000a3', '5e1f0000-0000-4000-8000-000000000001', 'Created', false);";
+/// The first orphan's memory comes back and asks for no projection of its own.
+const RESTORE_ORPHAN: &str = "
+INSERT INTO memories (id, project_id, content, vector_needs_reindex) VALUES
+  ('0bad0000-0000-4000-8000-000000000000', '5e1f0000-0000-4000-8000-000000000001', 'Restored', false);";
+const HIDE_ORPHAN: &str = "
+INSERT INTO memories (id, project_id, content, vector_needs_reindex, deleted_at) VALUES
+  ('0bad0000-0000-4000-8000-000000000000', '5e1f0000-0000-4000-8000-000000000001', 'Hidden', false, now());";
 
 struct NoPublisher;
 
@@ -90,10 +97,14 @@ impl FramePublisher for NoPublisher {
 enum Moment {
     /// The memory ids are read; the vector ids are not.
     VectorListing,
+    /// The first vector batch is confirmed; its points still exist.
+    VectorDelete,
     /// The first vector batch is deleted.
     VectorBatch,
     /// The memory ids are read; the graph node ids are not.
     GraphListing,
+    /// The first graph delete is confirmed; its nodes still exist.
+    GraphDelete,
     /// The first graph batch is deleted.
     GraphBatch,
 }
@@ -102,11 +113,14 @@ enum Moment {
 enum Change {
     Supersede,
     Revoke,
+    /// The daemon loses its lease and takes the next one, so the pool is current again.
+    Regain,
     CreateWithVector,
     CreateWithNode,
+    RestoreOrphan,
 }
 
-const LOSSES: [Change; 2] = [Change::Supersede, Change::Revoke];
+const LOSSES: [Change; 3] = [Change::Supersede, Change::Revoke, Change::Regain];
 
 struct Script {
     step: Option<(Moment, Change)>,
@@ -135,6 +149,12 @@ impl Script {
                     .await;
             }
             Change::Revoke => self.pool.revoke_fence(),
+            Change::Regain => {
+                self.execute("UPDATE deployment_runtime SET fencing_epoch = 2")
+                    .await;
+                self.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+            }
+            Change::RestoreOrphan => self.execute(RESTORE_ORPHAN).await,
             Change::CreateWithVector => {
                 self.execute(CREATE_MEMORY).await;
                 self.points
@@ -235,6 +255,7 @@ async fn delete_points(
     State(store): State<VectorStore>,
     Json(payload): Json<Value>,
 ) -> Json<Value> {
+    store.script.reach(Moment::VectorDelete).await;
     {
         let mut points = store.script.points.lock().expect("vector points");
         for id in payload["points"].as_array().expect("delete by point ID") {
@@ -324,6 +345,9 @@ async fn relay(mut client: TcpStream, script: Arc<Script>) {
                 request.extend_from_slice(&sent[..count]);
                 if names(&request, b"RETURN DISTINCT m.memory_id") {
                     script.reach(Moment::GraphListing).await;
+                }
+                if names(&request, b"DETACH DELETE") {
+                    script.reach(Moment::GraphDelete).await;
                 }
                 if store.write_all(&sent[..count]).await.is_err() {
                     return;
@@ -502,6 +526,21 @@ impl Stage {
 
     fn entities(&mut self) -> BTreeSet<String> {
         self.graph_values("MATCH (e:_Entity) RETURN e.entity_key AS value")
+    }
+
+    /// The first orphan's memory asks for a new vector and a new graph node.
+    async fn assert_restored_is_queued(&self) {
+        let connection = self.script.pool.get().await.expect("read the private pool");
+        let row = connection
+            .query_one(
+                "SELECT vector_needs_reindex, graph_processed, graph_status FROM memories
+                 WHERE content = 'Restored'",
+                &[],
+            )
+            .await
+            .expect("read the restored memory");
+        let queued: (bool, bool, String) = (row.get(0), row.get(1), row.get(2));
+        assert_eq!(queued, (true, false, "pending".to_owned()));
     }
 
     /// The step was reached, so the row did not pass because nothing happened.
@@ -685,6 +724,76 @@ async fn authority_lost_after_the_last_memory_batch_keeps_orphan_entities() {
         assert_eq!(stage.entities(), set(["kept", "loose"]), "{loss:?}");
         assert_eq!(delay, RETRY, "{loss:?}");
     }
+}
+
+/// Without orphans no delete is refused, so the check before the refill must stop the pass.
+#[tokio::test]
+async fn authority_lost_before_the_refill_embeds_nothing() {
+    for loss in LOSSES {
+        let stage = Stage::new(0, Some((Moment::VectorListing, loss))).await;
+        let delay = stage.pass().await;
+        stage.assert_changed("vector listing");
+        assert_eq!(stage.upserts(), Vec::<String>::new(), "{loss:?}");
+        assert_eq!(delay, RETRY, "{loss:?}");
+    }
+}
+
+/// Without orphans the graph sweep deletes nothing, so only the check before the entity vectors
+/// can stop the pass.
+#[tokio::test]
+async fn authority_lost_before_the_entity_vectors_writes_none() {
+    for loss in LOSSES {
+        let mut stage = Stage::new(0, Some((Moment::GraphListing, loss))).await;
+        stage
+            .graph
+            .query(
+                "MATCH (e:_Entity {entity_key: 'kept'}) REMOVE e.embedding_dim",
+                None,
+            )
+            .expect("make the kept entity need a vector");
+        let delay = stage.pass().await;
+        stage.assert_changed("graph listing");
+        let without_vector = stage.graph_values(
+            "MATCH (e:_Entity) WHERE e.embedding_dim IS NULL RETURN e.entity_key AS value",
+        );
+        assert_eq!(without_vector, set(["kept"]), "{loss:?}");
+        assert_eq!(delay, RETRY, "{loss:?}");
+    }
+}
+
+#[tokio::test]
+async fn authority_regained_during_the_pass_does_not_resume_it() {
+    let mut stage = Stage::new(2, Some((Moment::VectorListing, Change::Regain))).await;
+    let (points, nodes, entities) = (stage.points(), stage.nodes(), stage.entities());
+    let delay = stage.pass().await;
+    stage.assert_changed("vector listing");
+    assert_eq!(stage.points(), points);
+    assert_eq!(stage.upserts(), Vec::<String>::new());
+    assert_eq!(stage.nodes(), nodes);
+    assert_eq!(stage.entities(), entities);
+    assert_eq!(delay, RETRY);
+}
+
+#[tokio::test]
+async fn a_memory_restored_during_a_delete_is_queued_again() {
+    for moment in [Moment::VectorDelete, Moment::GraphDelete] {
+        let stage = Stage::new(2, Some((moment, Change::RestoreOrphan))).await;
+        let delay = stage.pass().await;
+        stage.assert_changed(&format!("{moment:?}"));
+        stage.assert_restored_is_queued().await;
+        assert_eq!(delay, DAY, "{moment:?}");
+    }
+}
+
+/// Passes before the fix as well: a hidden memory does not keep its projections.
+#[tokio::test]
+async fn a_hidden_memory_loses_its_vector_and_graph_node() {
+    let mut stage = Stage::new(2, None).await;
+    stage.script.execute(HIDE_ORPHAN).await;
+    let delay = stage.pass().await;
+    assert_eq!(stage.points(), set([KEPT, MISSING]));
+    assert_eq!(stage.nodes(), set([KEPT]));
+    assert_eq!(delay, DAY);
 }
 
 #[tokio::test]
