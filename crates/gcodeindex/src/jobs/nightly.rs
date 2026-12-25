@@ -189,14 +189,9 @@ impl Pass {
             );
         }
         let (receipt, unconfirmed) = result?;
-        if let Err(error) = self.store.record_receipt(&receipt) {
-            log::warn!(
-                "Nightly repair {} could not record the receipt for {}: {}",
-                self.run_id,
-                project.id,
-                redact(&error.to_string())
-            );
-        }
+        self.store
+            .record_receipt(&receipt)
+            .map_err(|error| format!("could not record the receipt: {error}"))?;
         if unconfirmed {
             return Err(UNCONFIRMED_CHILD.to_owned());
         }

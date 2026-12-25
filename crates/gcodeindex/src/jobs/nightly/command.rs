@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use gobby_code::node::hub::job_reconcile::ReconcileGateway;
@@ -46,11 +47,19 @@ impl<'a> ScopedGcode<'a> {
     }
 
     pub(super) fn repair(&mut self) -> Result<(), ProjectionFailure> {
-        self.execute(project_args(&["repair"], self.root, Vec::new()))
-            .map(drop)
+        // Repair needs only the exit status. Keep a bounded prefix for error classification.
+        self.execute(
+            project_args(&["repair"], self.root, Vec::new()),
+            Capture::Head(STDOUT_CAP),
+        )
+        .map(drop)
     }
 
-    fn execute(&mut self, args: Vec<OsString>) -> Result<Vec<u8>, ProjectionFailure> {
+    fn execute(
+        &mut self,
+        args: Vec<OsString>,
+        stdout: Capture,
+    ) -> Result<Vec<u8>, ProjectionFailure> {
         if self.cleanup_unconfirmed {
             return Err(ProjectionFailure::new(
                 FailureKind::Command,
@@ -64,6 +73,7 @@ impl<'a> ScopedGcode<'a> {
             self.timeout,
             self.cancel.clone(),
             args,
+            stdout,
         ));
         self.result(outcome)
     }
@@ -79,7 +89,9 @@ impl<'a> ScopedGcode<'a> {
 
     fn projection(&mut self, command: &[&str], flags: Vec<OsString>) -> Result<Value, String> {
         let args = project_args(command, self.root, flags);
-        let stdout = self.execute(args).map_err(|error| error.to_string())?;
+        let stdout = self
+            .execute(args, Capture::Uncapped)
+            .map_err(|error| error.to_string())?;
         serde_json::from_slice(&stdout)
             .map_err(|error| format!("invalid gcode JSON response: {error}"))
     }
@@ -133,6 +145,7 @@ pub(super) async fn repair_project(
         timeout,
         cancel,
         project_args(&["repair"], root, Vec::new()),
+        Capture::Head(STDOUT_CAP),
     )
     .await;
     command_result(outcome, timeout).map(drop)
@@ -160,6 +173,7 @@ async fn run_command(
     timeout: Duration,
     cancel: CancelSignal,
     args: Vec<OsString>,
+    stdout: Capture,
 ) -> RunOutcome {
     let child = ChildSpec::new(binary.as_os_str(), root)
         .args(args)
@@ -167,7 +181,7 @@ async fn run_command(
     let spec = RunSpec {
         child,
         stdin: None,
-        stdout: Capture::Head(STDOUT_CAP),
+        stdout,
         stderr: Capture::Tail(STDERR_CAP),
         leader_exit: LeaderExit::AwaitEof,
     };
@@ -175,8 +189,26 @@ async fn run_command(
 }
 
 fn scoped_env(overlay: &ProviderEnvironment) -> EnvPolicy<'static> {
+    static ALLOW: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+        BASE_ENV_ALLOW
+            .iter()
+            .copied()
+            .chain([
+                "TMPDIR",
+                "LANG",
+                "LC_ALL",
+                "TZ",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+                "REQUESTS_CA_BUNDLE",
+                "CURL_CA_BUNDLE",
+                "XDG_CONFIG_HOME",
+                "XDG_STATE_HOME",
+            ])
+            .collect()
+    });
     EnvPolicy::Clear {
-        allow: BASE_ENV_ALLOW,
+        allow: &ALLOW,
         overlay: overlay.clone(),
     }
 }
@@ -229,12 +261,6 @@ fn command_result(outcome: RunOutcome, timeout: Duration) -> Result<Vec<u8>, Pro
         return Err(ProjectionFailure::new(
             FailureKind::Command,
             redact(&format!("gcode output was lost: {error}")),
-        ));
-    }
-    if capture.stdout_total > capture.stdout.len() as u64 {
-        return Err(ProjectionFailure::new(
-            FailureKind::Command,
-            "gcode output exceeded the capture limit",
         ));
     }
     Ok(capture.stdout)
