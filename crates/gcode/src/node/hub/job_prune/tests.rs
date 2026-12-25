@@ -390,15 +390,21 @@ fn scheduled_prune_preserves_selectors_and_cleanup_ledger_on_stale_lease() {
 
 #[test]
 fn scheduled_prune_stops_after_vector_count_and_retries() {
-    check_vector_interruption(false);
+    assert_eq!(
+        check_vector_interruption(false),
+        ["count", "count", "delete"]
+    );
 }
 
 #[test]
 fn scheduled_prune_rejects_lease_rotation_after_vector_count_and_retries() {
-    check_vector_interruption(true);
+    assert_eq!(
+        check_vector_interruption(true),
+        ["count", "count", "delete"]
+    );
 }
 
-fn check_vector_interruption(revoke: bool) {
+fn check_vector_interruption(revoke: bool) -> Vec<&'static str> {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -498,7 +504,6 @@ fn check_vector_interruption(revoke: bool) {
         } else {
             assert!(first.expect("stopped pass").is_none());
         }
-        assert_eq!(requests, ["count", "count", "delete"]);
         let outcome = retry.expect("retry").expect("retry ran");
         assert!(outcome.completed.contains(&orphan.to_string()));
         let remaining: bool = conn
@@ -509,7 +514,8 @@ fn check_vector_interruption(revoke: bool) {
             .expect("read completed selector")
             .get(0);
         assert!(!remaining);
-    });
+        requests
+    })
 }
 
 #[test]
