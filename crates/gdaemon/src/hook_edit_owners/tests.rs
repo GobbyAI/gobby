@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use super::{EditReservationError, HookEditOwner, HookEditScope};
 
+mod checkout_lock;
 mod lock_order;
 
 const PROJECT: Uuid = Uuid::from_u128(20501);

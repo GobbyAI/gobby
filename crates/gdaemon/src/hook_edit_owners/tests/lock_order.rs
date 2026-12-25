@@ -12,7 +12,7 @@ const PEER: Uuid = Uuid::from_u128(20509);
 const LIMIT: Duration = Duration::from_secs(10);
 
 /// Waits until another connection waits for a lock that `blocker` holds.
-async fn blocks_another(blocker: &Transaction<'_>) -> Result<()> {
+pub(super) async fn blocks_another(blocker: &Transaction<'_>) -> Result<()> {
     while blocker
         .query_opt(
             "SELECT pid FROM pg_locks

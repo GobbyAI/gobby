@@ -39,6 +39,8 @@ use crate::hook_handlers::shell_receipts::{
 };
 use crate::hook_handlers::tool::{BeforeToolAdmission, BeforeToolPorts, BeforeToolTurn};
 
+mod owner_failures;
+
 const HUB: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0001);
 const NODE: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0002);
 const PROJECT: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0004);
