@@ -52,12 +52,11 @@ async fn delegated_operations_match_service_vectors() -> Result<()> {
                 .is_none()
         );
     }
-    let mut broken = db.connect().await?;
-    broken
-        .batch_execute("SET search_path TO pg_catalog")
+    db.client
+        .batch_execute("ALTER TABLE cron_jobs RENAME TO hidden_cron_jobs")
         .await?;
     let error = mcp::call(
-        &mut broken,
+        &db.pool,
         db.project,
         &Caller::BreakGlass,
         "get_cron_job",
@@ -65,6 +64,9 @@ async fn delegated_operations_match_service_vectors() -> Result<()> {
     )
     .await
     .expect_err("missing Cron table");
+    db.client
+        .batch_execute("ALTER TABLE hidden_cron_jobs RENAME TO cron_jobs")
+        .await?;
     assert_eq!(error.class(), DomainErrorClass::Internal);
     let rendered = [
         mcp_errors::error_result(&error).to_string(),
@@ -97,7 +99,7 @@ async fn delegated_operations_match_service_vectors() -> Result<()> {
             .as_str()
             .context("recorded MCP operation")?;
         let error = mcp::call(
-            &mut db.connect().await?,
+            &db.pool,
             case.project,
             &Caller::BreakGlass,
             tool,
@@ -157,9 +159,9 @@ async fn recorded_mcp_successes_and_agent_refusals() -> Result<()> {
             .context("recorded tool")?;
         let arguments = &case.fixture["invocation"]["arguments"];
         let manual: Option<Arc<gobby_cron::family::ManualRunner>> = if name == "run_job" {
-            let mut writer = db.connect().await?;
+            let writer = db.pool.clone();
             let mut scheduler = Scheduler::new(http::MACHINE, Uuid::new_v4());
-            scheduler.reconcile(&mut writer, fixed_now()).await?;
+            scheduler.reconcile(&writer, fixed_now()).await?;
             let state = Arc::new(Mutex::new((scheduler, writer)));
             Some(Arc::new(move |project, job| {
                 let state = Arc::clone(&state);
@@ -180,7 +182,7 @@ async fn recorded_mcp_successes_and_agent_refusals() -> Result<()> {
             None
         };
         let result = mcp::call_with_runtime(
-            &mut db.connect().await?,
+            &db.pool,
             case.project,
             &caller,
             tool,
@@ -235,15 +237,9 @@ async fn confined_browser_cannot_use_cron_mcp() -> Result<()> {
         run_id: None,
         expires_at: i64::MAX,
     });
-    let error = mcp::call(
-        &mut db.connect().await?,
-        db.project,
-        &caller,
-        "list_cron_jobs",
-        &json!({}),
-    )
-    .await
-    .expect_err("confined browser must be refused even for reads");
+    let error = mcp::call(&db.pool, db.project, &caller, "list_cron_jobs", &json!({}))
+        .await
+        .expect_err("confined browser must be refused even for reads");
     assert_eq!(error.class(), DomainErrorClass::Forbidden);
     Ok(())
 }
@@ -328,7 +324,7 @@ async fn renewal_and_runtime_grant_cannot_use_cron_mcp() -> Result<()> {
     let Some(db) = TestDb::open().await? else {
         return Ok(());
     };
-    let mut client = db.connect().await?;
+    let client = db.connect().await?;
     seed_job(
         &client,
         Uuid::new_v4(),
@@ -341,7 +337,7 @@ async fn renewal_and_runtime_grant_cannot_use_cron_mcp() -> Result<()> {
     let mut mismatches = Vec::new();
     for (caller, expected) in restricted_callers(db.project) {
         for tool in ["list_cron_jobs", "create_cron_job"] {
-            let result = mcp::call(&mut client, db.project, &caller, tool, &json!({})).await;
+            let result = mcp::call(&db.pool, db.project, &caller, tool, &json!({})).await;
             let refusal = result.as_ref().err().map(|error| {
                 let code = error.detail().and_then(|detail| detail["code"].as_str());
                 (error.class(), code)
@@ -362,10 +358,9 @@ async fn mcp_pages_and_raw_bytes_keep_continuation_contract() -> Result<()> {
     };
     let case = http::Case::http("list_fifty_five_jobs_unpaged")?;
     case.seed(&db).await?;
-    let mut db_client = db.connect().await?;
     let caller = Caller::BreakGlass;
     let first = mcp::call(
-        &mut db_client,
+        &db.pool,
         case.project,
         &caller,
         "list_cron_jobs",
@@ -379,7 +374,7 @@ async fn mcp_pages_and_raw_bytes_keep_continuation_contract() -> Result<()> {
         .as_str()
         .context("MCP page continuation")?;
     let last = mcp::call(
-        &mut db_client,
+        &db.pool,
         case.project,
         &caller,
         "list_cron_jobs",
@@ -425,9 +420,8 @@ async fn check_mcp_run_pages() -> Result<()> {
     ).await?;
     ids.sort_unstable_by(|left, right| right.cmp(left));
     let ids: Vec<_> = ids.iter().map(Uuid::to_string).collect();
-    let mut writer = db.connect().await?;
     let first = mcp::call(
-        &mut writer,
+        &db.pool,
         case.project,
         &Caller::BreakGlass,
         "list_cron_runs",
@@ -440,7 +434,7 @@ async fn check_mcp_run_pages() -> Result<()> {
         .as_str()
         .context("first history page cursor")?;
     let last = mcp::call(
-        &mut writer,
+        &db.pool,
         case.project,
         &Caller::BreakGlass,
         "list_cron_runs",
@@ -451,7 +445,7 @@ async fn check_mcp_run_pages() -> Result<()> {
     assert_run_ids(&last, &ids[50..])?;
     assert_eq!(last["next_cursor"], Value::Null);
     let invalid = mcp::call(
-        &mut writer,
+        &db.pool,
         case.project,
         &Caller::BreakGlass,
         "list_cron_runs",
@@ -567,7 +561,7 @@ async fn shell_completion_persists_capture_on_catalog() -> Result<()> {
     });
     let completion = fixture
         .scheduler
-        .finish(&mut fixture.writer, run, outcome, fixed_now())
+        .finish(&fixture.db.pool, run, outcome, fixed_now())
         .await;
     if let Err(error) = &completion {
         let row = fixture
@@ -659,7 +653,7 @@ async fn mcp_tool_reads_committed_output_with_project_scope() -> Result<()> {
     use gobby_cron::http_output::serve_stored_output;
     use gobby_cron::output_files::OutputFiles;
 
-    let Some(mut db) = TestDb::open().await? else {
+    let Some(db) = TestDb::open().await? else {
         return Ok(());
     };
     let case = http::Case::http("run_get_existing")?;
@@ -706,7 +700,7 @@ async fn mcp_tool_reads_committed_output_with_project_scope() -> Result<()> {
         ),
     ] {
         let reply = mcp::call_with_runtime(
-            &mut db.client,
+            &db.pool,
             case.project,
             &Caller::BreakGlass,
             "get_cron_run_output",
@@ -741,7 +735,7 @@ async fn mcp_tool_reads_committed_output_with_project_scope() -> Result<()> {
         ),
     ] {
         let error = mcp::call_with_runtime(
-            &mut db.client,
+            &db.pool,
             project,
             &Caller::BreakGlass,
             "get_cron_run_output",
@@ -767,7 +761,7 @@ async fn mcp_tool_reads_committed_output_with_project_scope() -> Result<()> {
     let unavailable = serve_stored_output(&db.client, case.project, run, &request, None).await;
     assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
     let unavailable = mcp::call_with_runtime(
-        &mut db.client,
+        &db.pool,
         case.project,
         &Caller::BreakGlass,
         "get_cron_run_output",

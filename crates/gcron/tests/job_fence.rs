@@ -18,25 +18,6 @@ use std::time::Duration;
 use support::{TestDb, fixed_now, seed_job};
 use uuid::Uuid;
 
-async fn armed_pool(db: &TestDb) -> Result<Arc<Pool>> {
-    let pool = Pool::build(
-        db.url(),
-        PoolSettings {
-            max_size: 2,
-            application_name: "gobby-gdaemon-cron-job-fence".into(),
-            acquire_timeout: Duration::from_secs(5),
-        },
-    )?
-    .with_fence(WriteFence::new("cron-job-fence", 1));
-    db.client
-        .batch_execute(
-            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
-             VALUES ('cron-job-fence', 1, 'fixture');",
-        )
-        .await?;
-    Ok(Arc::new(pool))
-}
-
 async fn rotate(db: &TestDb) -> Result<()> {
     assert_eq!(
         db.client
@@ -70,6 +51,11 @@ fn refused<T>(result: &Result<T, DomainError>) -> bool {
         && error.detail().is_some_and(|detail| detail["code"] == "stale_epoch"))
 }
 
+fn unavailable<T>(result: &Result<T, DomainError>) -> bool {
+    matches!(result, Err(error) if error.class() == DomainErrorClass::Unavailable
+        && error.detail().is_some_and(|detail| detail["code"] == "cron_scheduler_unavailable"))
+}
+
 #[tokio::test]
 async fn http_job_writes_refuse_rotated_epoch() -> Result<()> {
     let mut escaped = Vec::new();
@@ -85,13 +71,13 @@ async fn http_job_writes_refuse_rotated_epoch() -> Result<()> {
         let case = http::Case::http(name)?;
         case.seed(&db).await?;
         let before = snapshot(&db).await?;
-        let pool = armed_pool(&db).await?;
+        let pool = Arc::clone(&db.pool);
         rotate(&db).await?;
         let family = CronFamily::with_pool(pool);
         let reply = http::send(&family, case.request()?).await?;
         let changed = snapshot(&db).await? != before;
-        if reply.status != axum::http::StatusCode::CONFLICT
-            || reply.json()?["detail"]["code"] != "stale_epoch"
+        if reply.status != axum::http::StatusCode::SERVICE_UNAVAILABLE
+            || reply.json()?["detail"]["code"] != "cron_scheduler_unavailable"
             || changed
         {
             escaped.push((name, reply.status, changed));
@@ -136,12 +122,11 @@ async fn mcp_job_writes_refuse_rotated_epoch() -> Result<()> {
         } else {
             Caller::BreakGlass
         };
-        let pool = armed_pool(&db).await?;
+        let pool = Arc::clone(&db.pool);
         rotate(&db).await?;
-        let mut writer = pool.get().await?;
         let invocation = &case.fixture["invocation"];
         let read = mcp::call(
-            &mut writer,
+            &pool,
             case.project,
             &caller,
             "list_cron_jobs",
@@ -151,7 +136,7 @@ async fn mcp_job_writes_refuse_rotated_epoch() -> Result<()> {
         assert_eq!(read["success"], true);
         if name == "update_non_shell_token_caller" {
             let denied = mcp::call(
-                &mut writer,
+                &pool,
                 case.project,
                 &caller,
                 "delete_cron_job",
@@ -162,7 +147,7 @@ async fn mcp_job_writes_refuse_rotated_epoch() -> Result<()> {
             assert_eq!(denied.class(), DomainErrorClass::Forbidden);
         }
         let result = mcp::call(
-            &mut writer,
+            &pool,
             case.project,
             &caller,
             invocation["tool"].as_str().context("recorded tool")?,
@@ -170,10 +155,9 @@ async fn mcp_job_writes_refuse_rotated_epoch() -> Result<()> {
         )
         .await;
         let changed = snapshot(&db).await? != before;
-        if !refused(&result) || changed {
+        if !unavailable(&result) || changed {
             escaped.push((name, result.is_ok(), changed));
         }
-        drop(writer);
         drop(pool);
         db.close().await?;
     }
@@ -185,13 +169,62 @@ async fn mcp_job_writes_refuse_rotated_epoch() -> Result<()> {
 }
 
 #[tokio::test]
+async fn mcp_requires_matching_armed_pool_for_writes_only() -> Result<()> {
+    let db = TestDb::open()
+        .await?
+        .context("requires isolated test hub")?;
+    let case = http::Case::load("catalog_cron_mcp_toggle_job".to_owned())?;
+    case.seed(&db).await?;
+    let before = snapshot(&db).await?;
+    let other = Pool::build(
+        db.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-cron-foreign".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let args = &case.fixture["invocation"]["arguments"];
+    let caller = Caller::BreakGlass;
+    let read = mcp::call(
+        &other,
+        case.project,
+        &caller,
+        "list_cron_jobs",
+        &serde_json::json!({}),
+    )
+    .await?;
+    assert_eq!(read["success"], true);
+    assert!(unavailable(
+        &mcp::call(&other, case.project, &caller, "toggle_cron_job", args).await
+    ));
+    let other = other.with_fence(WriteFence::new("cron-job-fence", 1));
+    let capture = other.capture_fence();
+    let foreign = capture
+        .clone()
+        .scope(mcp::call(
+            &db.pool,
+            case.project,
+            &caller,
+            "toggle_cron_job",
+            args,
+        ))
+        .await;
+    assert!(unavailable(&foreign));
+    assert!(capture.refused());
+    assert_eq!(snapshot(&db).await?, before);
+    drop(other);
+    db.close().await
+}
+
+#[tokio::test]
 async fn admitted_http_write_keeps_its_epoch_across_rebind_and_revocation() -> Result<()> {
     let db = TestDb::open()
         .await?
         .context("requires isolated test hub")?;
     let case = http::Case::http("toggle_disable")?;
     case.seed(&db).await?;
-    let pool = armed_pool(&db).await?;
+    let pool = Arc::clone(&db.pool);
     let family = CronFamily::with_pool(pool.clone());
     let initial = snapshot(&db).await?;
     let old = pool.capture_fence();
@@ -205,18 +238,83 @@ async fn admitted_http_write_keeps_its_epoch_across_rebind_and_revocation() -> R
     let no_op = http::send(&family, invalid.request()?).await?;
     assert!(!no_op.status.is_success());
     assert_eq!(snapshot(&db).await?, after_current);
+    let before_revoke = pool.capture_fence();
     pool.revoke_fence();
     let revoked = http::send(&family, case.request()?).await?;
+    let revoked_admitted = before_revoke
+        .clone()
+        .scope(http::send(&family, case.request()?))
+        .await?;
     let after_revoked = snapshot(&db).await?;
     drop(family);
     drop(pool);
     db.close().await?;
-    assert_eq!(stale.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(stale.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(after_stale, initial);
     assert!(current.status.is_success());
     assert_ne!(after_current, after_stale);
-    assert_eq!(revoked.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(revoked.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        revoked_admitted.status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(before_revoke.refused());
     assert_eq!(after_revoked, after_current);
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_route_refuses_epoch_change_between_request_and_admission() -> Result<()> {
+    for rotate_epoch in [false, true] {
+        let db = TestDb::open()
+            .await?
+            .context("requires isolated test hub")?;
+        let case = http::Case::http("run_shell")?;
+        case.seed_identity(&db).await?;
+        let now = fixed_now();
+        let mut scheduler = Scheduler::new(http::MACHINE, Uuid::new_v4());
+        scheduler.reconcile(&db.pool, now).await?;
+        case.seed_rows(&db).await?;
+        let before = snapshot(&db).await?;
+        let writer = Arc::clone(&db.pool);
+        let scheduler = Arc::new(tokio::sync::Mutex::new(scheduler));
+        let family = CronFamily::with_pool(Arc::clone(&db.pool)).with_manual(Arc::new(
+            move |project, job| {
+                let writer = Arc::clone(&writer);
+                let scheduler = Arc::clone(&scheduler);
+                Box::pin(async move {
+                    if rotate_epoch {
+                        let db = writer.get().await.map_err(DomainError::internal)?;
+                        db.execute("UPDATE deployment_runtime SET fencing_epoch = 2", &[])
+                            .await
+                            .map_err(DomainError::internal)?;
+                        writer.rebind_fence(WriteFence::new("cron-job-fence", 2));
+                    }
+                    scheduler
+                        .lock()
+                        .await
+                        .manual(&writer, project, job, &SchedulerConfig::default(), now)
+                        .await
+                })
+            },
+        ));
+        let request = case.request()?;
+        let reply = http::send(&family, request).await?;
+        let after = snapshot(&db).await?;
+        drop(family);
+        db.close().await?;
+        if rotate_epoch {
+            assert_eq!(reply.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                reply.json()?["detail"]["code"],
+                "cron_scheduler_unavailable"
+            );
+            assert_eq!(after, before);
+        } else {
+            assert!(reply.status.is_success(), "{:?}", reply.json()?);
+            assert_ne!(after["runs"], before["runs"]);
+        }
+    }
     Ok(())
 }
 
@@ -225,8 +323,7 @@ async fn scheduler_writes_refuse_rotated_epoch() -> Result<()> {
     let db = TestDb::open()
         .await?
         .context("requires isolated test hub")?;
-    let pool = armed_pool(&db).await?;
-    let mut writer = pool.get().await?;
+    let pool = Arc::clone(&db.pool);
     let now = fixed_now();
     let config = SchedulerConfig::default();
     let machine = Uuid::new_v4();
@@ -255,7 +352,7 @@ async fn scheduler_writes_refuse_rotated_epoch() -> Result<()> {
         )
         .await?;
     let mut scheduler = Scheduler::new(machine, owner);
-    scheduler.reconcile(&mut writer, now).await?;
+    scheduler.reconcile(&pool, now).await?;
     for (id, name) in [
         (job, "pipeline"),
         (due, "due"),
@@ -309,11 +406,34 @@ async fn scheduler_writes_refuse_rotated_epoch() -> Result<()> {
     let claim = Runs::get(&db.client, db.project, dispatched)
         .await?
         .context("dispatched pipeline")?;
+    let before = snapshot(&db).await?;
+    let admitted = pool.capture_fence();
+    pool.revoke_fence();
+    assert!(refused(
+        &admitted
+            .clone()
+            .scope(scheduler.tick(&pool, &config, now))
+            .await
+    ));
+    assert!(admitted.refused());
+    let unarmed = Pool::build(
+        db.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-cron-unarmed".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let mut unarmed_scheduler = Scheduler::new(machine, Uuid::new_v4());
+    assert!(refused(&unarmed_scheduler.reconcile(&unarmed, now).await));
+    assert_eq!(snapshot(&db).await?, before);
+    drop(unarmed);
+    pool.rebind_fence(WriteFence::new("cron-job-fence", 1));
     rotate(&db).await?;
     let before = snapshot(&db).await?;
     let mut escaped = Vec::new();
     let finish = scheduler
-        .finish(&mut writer, pending, RunOutcome::Completed, now)
+        .finish(&pool, pending, RunOutcome::Completed, now)
         .await;
     let changed = snapshot(&db).await? != before;
     if !refused(&finish) || changed {
@@ -321,7 +441,7 @@ async fn scheduler_writes_refuse_rotated_epoch() -> Result<()> {
     }
     let before = snapshot(&db).await?;
     let failure = Runs::fail_dispatched_pipeline(
-        &writer,
+        &pool,
         db.project,
         dispatched,
         &claim,
@@ -335,33 +455,32 @@ async fn scheduler_writes_refuse_rotated_epoch() -> Result<()> {
         escaped.push(("fail_dispatched_pipeline", failure.is_ok(), changed));
     }
     let before = snapshot(&db).await?;
-    let result = scheduler.cleanup(&mut writer, &config, 30, now).await;
+    let result = scheduler.cleanup(&pool, &config, 30, now).await;
     let changed = snapshot(&db).await? != before;
     if !refused(&result) || changed {
         escaped.push(("cleanup", result.is_ok(), changed));
     }
     let before = snapshot(&db).await?;
     let result = scheduler
-        .manual(&mut writer, db.project, manual, &config, now)
+        .manual(&pool, db.project, manual, &config, now)
         .await;
     let changed = snapshot(&db).await? != before;
     if !refused(&result) || changed {
         escaped.push(("manual", result.is_ok(), changed));
     }
     let before = snapshot(&db).await?;
-    let result = scheduler.tick(&mut writer, &config, now).await;
+    let result = scheduler.tick(&pool, &config, now).await;
     let changed = snapshot(&db).await? != before;
     if !refused(&result) || changed {
         escaped.push(("tick", result.is_ok(), changed));
     }
     let before = snapshot(&db).await?;
     let mut successor = Scheduler::new(machine, Uuid::new_v4());
-    let result = successor.reconcile(&mut writer, now).await;
+    let result = successor.reconcile(&pool, now).await;
     let changed = snapshot(&db).await? != before;
     if !refused(&result) || changed {
         escaped.push(("recover", result.is_ok(), changed));
     }
-    drop(writer);
     drop(pool);
     db.close().await?;
     assert!(

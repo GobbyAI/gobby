@@ -1,15 +1,28 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
+use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
 pub struct TestDb {
     pub client: Client,
+    #[allow(
+        dead_code,
+        reason = "read-only test targets use the raw fixture client"
+    )]
+    pub pool: Arc<Pool>,
+    #[allow(
+        dead_code,
+        reason = "only explicit fixture teardown joins the client task"
+    )]
     io: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
     run: RunDatabase,
     pub project: Uuid,
@@ -53,8 +66,22 @@ impl TestDb {
                 &[&project, &other_project],
             )
             .await?;
+        client.batch_execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ('cron-job-fence', 1, 'fixture')",
+        ).await?;
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 4,
+                application_name: "gobby-gdaemon-cron-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?
+        .with_fence(WriteFence::new("cron-job-fence", 1));
         Ok(Some(Self {
             client,
+            pool: Arc::new(pool),
             io,
             run,
             project,
@@ -67,7 +94,9 @@ impl TestDb {
     }
 
     /// Finish the connection before the run database is dropped with FORCE.
+    #[allow(dead_code, reason = "some test targets let the run database drop")]
     pub async fn close(self) -> Result<()> {
+        drop(self.pool);
         drop(self.client);
         self.io.await??;
         self.run.teardown()?;
