@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::Pool;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -16,6 +17,10 @@ pub(crate) enum BroadcastProbe {
         kind: &'static str,
     },
     AwaitingHandoff(Uuid),
+    ContextReset {
+        session: Uuid,
+        previous: Option<DateTime<Utc>>,
+    },
     FaultHits,
 }
 
@@ -50,6 +55,27 @@ async fn awaiting_handoff(pool: &Pool, session: Uuid) -> anyhow::Result<i64> {
         .query_one(
             "SELECT count(*) FROM sessions WHERE id = $1 AND status = 'awaiting_handoff'",
             &[&session],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+async fn context_resets(
+    pool: &Pool,
+    session: Uuid,
+    previous: Option<DateTime<Utc>>,
+) -> anyhow::Result<i64> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM sessions
+             WHERE id = $1 AND context_usage_source = 'grok'
+               AND context_usage_confidence = 'unknown'
+               AND context_used_tokens IS NULL AND context_usage_ratio IS NULL
+               AND context_usage_updated_at IS NOT NULL
+               AND ($2::timestamptz IS NULL OR context_usage_updated_at > $2)",
+            &[&session, &previous],
         )
         .await?;
     Ok(row.try_get(0)?)
@@ -150,6 +176,9 @@ impl HookBroadcast for RecordingBroadcast {
                     } => tool_progress(&pending.pool, session, &tool, kind).await,
                     BroadcastProbe::AwaitingHandoff(session) => {
                         awaiting_handoff(&pending.pool, session).await
+                    }
+                    BroadcastProbe::ContextReset { session, previous } => {
+                        context_resets(&pending.pool, session, previous).await
                     }
                     BroadcastProbe::FaultHits => fault_hits(&pending.pool).await,
                 };

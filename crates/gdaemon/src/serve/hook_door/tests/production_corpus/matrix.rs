@@ -315,7 +315,7 @@ impl Fault {
                 Self::Unavailable("index notification has no observable failure at the tool lane")
             }
             ("attention_metadata_store", "set") => {
-                Self::Unavailable("recorded payload has no attention_metadata report")
+                Self::Unavailable("native compaction builds attention metadata from its binding")
             }
             ("terminal_runtime_registry", "(attribute read)") => {
                 Self::Unavailable("typed terminal repair has no fallible attribute read")
@@ -465,19 +465,23 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
         _ => None,
     };
     let compact = row["id"] == "failing-memory-manager";
-    let probe = if progress.is_some() || compact {
-        let external = row["payload"]["session_id"]
+    let context_reset = row["id"] == "failing-terminal-runtime-registry";
+    let probe = if progress.is_some() || compact || context_reset {
+        let payload = &row["payload"];
+        let external = payload["session_id"]
             .as_str()
+            .or_else(|| payload["sessionId"].as_str())
             .context("external session")?;
-        let session: Uuid = pool
+        let session_row = pool
             .get()
             .await?
             .query_one(
-                "SELECT id FROM sessions WHERE machine_id = $1 AND project_id = $2 AND external_id = $3",
+                "SELECT id, context_usage_updated_at FROM sessions
+                 WHERE machine_id = $1 AND project_id = $2 AND external_id = $3",
                 &[&machine, &PROJECT, &external],
             )
-            .await?
-            .try_get(0)?;
+            .await?;
+        let session = session_row.try_get(0)?;
         if let Some((kind, label)) = progress {
             let tool = row["payload"]["tool_name"]
                 .as_str()
@@ -491,12 +495,17 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
                 tool: tool.to_owned(),
                 kind,
             })
-        } else {
+        } else if compact {
             ensure!(
                 matches!(before.as_slice(), [(status, _)] if status == "active"),
                 "expected one active session before compaction"
             );
             Some(BroadcastProbe::AwaitingHandoff(session))
+        } else {
+            Some(BroadcastProbe::ContextReset {
+                session,
+                previous: session_row.try_get(1)?,
+            })
         }
     } else if fault == Fault::SessionTasks {
         ensure!(before.is_empty(), "setup materialized the prompt session");
@@ -525,7 +534,9 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
         let committed = progress
             .map(|(_, label)| label)
             .or(compact.then_some("awaiting_handoff"));
-        if let Some(label) = committed {
+        if context_reset {
+            format!(" | fresh context resets before broadcast: {count}")
+        } else if let Some(label) = committed {
             ensure!(
                 count == 1,
                 "expected one committed {label} before broadcast, got {count}"
@@ -925,7 +936,41 @@ fn production_hook_corpus_terminal_registry_effect_order() -> Result<()> {
         assert_eq!(setups, 2);
         assert!(verdict.starts_with("unmeasured | "), "{verdict}");
         assert!(
-            verdict.contains("committed context reset before broadcast"),
+            verdict.contains("fresh context resets before broadcast: 0"),
+            "{verdict}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn production_hook_corpus_broadcaster_effect_order() -> Result<()> {
+    let row = corpus()?
+        .into_iter()
+        .find(|row| row["id"] == "failing-broadcaster")
+        .context("recorded broadcaster failure")?;
+    let calls = row["expect"]["collaborator_calls"]
+        .as_array()
+        .context("ordered collaborator calls")?;
+    let order: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call["method"].as_str()? {
+            method @ ("record_tool_start" | "broadcast_event") => {
+                Some((method, call["outcome"].as_str()?))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [("record_tool_start", "ok"), ("broadcast_event", "failed")]
+    );
+    with_hook_database(async |pool| {
+        let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
+        assert_eq!(setups, 2);
+        assert!(verdict.starts_with("unmeasured | "), "{verdict}");
+        assert!(
+            verdict.contains("committed tool start before broadcast"),
             "{verdict}"
         );
         Ok(())
