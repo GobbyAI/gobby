@@ -325,7 +325,7 @@ async fn stop_confirmation_cleans_up_a_slow_cli_before_returning() -> anyhow::Re
         "postgresql://test@127.0.0.1:1/test",
         PoolSettings {
             max_size: 2,
-            application_name: "gobby-typed-stop-cli-test".into(),
+            application_name: "gobby-gdaemon-typed-stop-cli-test".into(),
             acquire_timeout: Duration::from_secs(1),
         },
     )?);
