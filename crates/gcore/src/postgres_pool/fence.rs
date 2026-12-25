@@ -88,10 +88,24 @@ impl FenceCapture {
             .flatten()
     }
 
+    /// Whether both captures carry the same armed lease on the same pool.
+    pub fn same_authority(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+            && matches!(
+                (&self.binding, &other.binding),
+                (Binding::Armed(left), Binding::Armed(right)) if left == right
+            )
+    }
+
     /// Whether a transaction bound by this capture, or by a clone of it, was refused because its
     /// authority was revoked or its epoch had risen.
     pub fn refused(&self) -> bool {
         self.refused.load(Ordering::Acquire)
+    }
+
+    /// Record a stale binding refused before entering a transaction.
+    pub fn note_refused(&self) {
+        self.refused.store(true, Ordering::Release);
     }
 
     /// The same capture with a flag of its own, for one unit of work inside a wider capture.

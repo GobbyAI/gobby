@@ -25,6 +25,7 @@ use crate::receipt_retirement::terminalize_for_envelope;
 const RESPONSE_CAPABILITY: &str = "hook-response.v1";
 const SESSION_HEADER: &str = "X-Gobby-Session-Id";
 const PROJECT_HEADER: &str = "X-Gobby-Project-Id";
+const RUN_HEADER: &str = "X-Gobby-Agent-Run-Id";
 /// The provider's own session keys in a hook body, in Python `PROVIDER_SESSION_KEYS` order.
 const PROVIDER_SESSION_KEYS: [&str; 4] = [
     "session_id",
@@ -249,6 +250,14 @@ async fn pending_session(
     Ok(session.filter(|session| session.machine_id == machine))
 }
 
+/// The session whose state decides whether a delayed envelope is still fresh.
+enum FencedSession {
+    Row(Box<SessionRow>),
+    /// The envelope is held to the child of a run that has ended.
+    RunEnded,
+    Unknown,
+}
+
 enum Fence {
     Admissible,
     Archived(&'static str),
@@ -265,14 +274,15 @@ async fn fence(
     envelope: &Map<String, Value>,
 ) -> Fence {
     let session = match fence_session(rows, machine, envelope).await {
-        Ok(session) => session,
+        Ok(FencedSession::Row(session)) if session.machine_id == machine => session,
+        Ok(FencedSession::RunEnded) => {
+            return Fence::Archived("the run of the delayed envelope has ended");
+        }
+        Ok(FencedSession::Row(_) | FencedSession::Unknown) => return Fence::Admissible,
         Err(_) => {
             tracing::warn!("cannot establish hook replay freshness");
             return Fence::Unproven;
         }
-    };
-    let Some(session) = session.filter(|session| session.machine_id == machine) else {
-        return Fence::Admissible;
     };
     // Python's malformed event time skips the turn read and leaves both times unknown.
     let (enqueued_at, malformed) = match envelope.get("enqueued_at") {
@@ -338,7 +348,7 @@ async fn fence_session(
     rows: &HookRows<'_>,
     machine: Uuid,
     envelope: &Map<String, Value>,
-) -> Result<Option<SessionRow>, DomainError> {
+) -> Result<FencedSession, DomainError> {
     let data = envelope.get("input_data");
     let header = envelope
         .get("headers")
@@ -359,9 +369,9 @@ async fn fence_session(
     if let Some(named) = named
         && let Some(session) = session_by_id(rows, named).await?
     {
-        return Ok(Some(session));
+        return Ok(FencedSession::Row(Box::new(session)));
     }
-    match (provider_session_id(data), text(envelope.get("source"))) {
+    let found = match (provider_session_id(data), text(envelope.get("source"))) {
         (Some(external_id), Some(source)) => {
             rows.find_by_external_id_any_project(
                 external_id,
@@ -369,10 +379,49 @@ async fn fence_session(
                 Some(TERMINAL_SESSION_TYPE),
                 machine,
             )
-            .await
+            .await?
         }
-        _ => Ok(None),
+        _ => None,
+    };
+    // A hook that names only its run is held to that run's child. While the child has another
+    // conversation the hook can only wait, so it goes once the run has ended.
+    if let Some(run) = named_run(envelope)
+        && let Some(run) = rows.recorded_run(run).await?
+        && found.as_ref().map(|row| row.id) != Some(run.child)
+    {
+        let child = rows.get(run.child).await?;
+        return Ok(match child {
+            Some(row) if !run.active && row.machine_id == machine => FencedSession::RunEnded,
+            Some(row) => FencedSession::Row(Box::new(row)),
+            None => FencedSession::Unknown,
+        });
     }
+    Ok(found.map_or(FencedSession::Unknown, |row| {
+        FencedSession::Row(Box::new(row))
+    }))
+}
+
+/// The run a queued hook names, in its header or its terminal context. Nothing proves it.
+pub fn named_run(envelope: &Map<String, Value>) -> Option<Uuid> {
+    let header = envelope
+        .get("headers")
+        .and_then(Value::as_object)
+        .and_then(|headers| {
+            headers.iter().find_map(|(key, value)| {
+                key.eq_ignore_ascii_case(RUN_HEADER)
+                    .then(|| nonempty(Some(value)))
+                    .flatten()
+            })
+        });
+    let named = header.or_else(|| {
+        nonempty(
+            envelope
+                .get("input_data")
+                .and_then(|data| data.get("terminal_context"))
+                .and_then(|context| context.get("gobby_agent_run_id")),
+        )
+    });
+    Uuid::try_parse(named?).ok()
 }
 
 /// A session named by a reference that is not a UUID is unknown, as in Python.

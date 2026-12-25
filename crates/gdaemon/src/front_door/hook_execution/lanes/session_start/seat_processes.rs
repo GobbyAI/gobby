@@ -11,7 +11,10 @@ use gobby_core::process_identity::table::{
     self, ProcessFacts, is_alive, process_facts, process_ids,
 };
 use gobby_core::process_identity::{ProcessBirthIdentity, process_birth_identity};
-use gobby_ingress::sessions::seat_search::SeatProcess;
+use gobby_ingress::sessions::seat_search::{Seat, SeatProcess};
+
+use crate::codex_thread_seat;
+use crate::front_door::peer_identity::{ProcessTable, SystemTable};
 
 const CODEX: &str = "codex";
 const APP_SERVER: &str = "app-server";
@@ -132,6 +135,85 @@ fn codex_processes(
         });
     }
     Ok(found)
+}
+
+/// Every live Codex process for a thread's seat, a shared host included. One that cannot be
+/// read is reported as such, never skipped. `None` when the table cannot be read whole.
+fn thread_processes(
+    pids: Vec<u32>,
+    birth: impl Fn(u32) -> Option<ProcessBirthIdentity>,
+    facts: impl Fn(u32) -> Option<ProcessFacts>,
+    alive: impl Fn(u32) -> bool,
+    directory: impl Fn(u32) -> Option<PathBuf>,
+    uid: impl Fn(u32) -> Option<u32>,
+    own_uid: u32,
+) -> Option<Vec<codex_thread_seat::CodexProcess>> {
+    let mut found = Vec::new();
+    for pid in pids {
+        let Some(first) = birth(pid).filter(|birth| birth.name == CODEX) else {
+            continue;
+        };
+        let facts = facts(pid);
+        let own_user = uid(pid).map(|uid| uid == own_uid);
+        if (facts.is_none() || own_user.is_none()) && !alive(pid) {
+            continue;
+        }
+        if facts.as_ref().is_some_and(|facts| facts.birth != first) {
+            return None;
+        }
+        let codex_parent = facts.as_ref().and_then(|facts| {
+            if facts.parent_pid <= INIT {
+                return Some(false);
+            }
+            // Born later than its child, it is a reuse of the parent's pid.
+            birth(facts.parent_pid)
+                .filter(|parent| parent.created_at <= first.created_at)
+                .map(|parent| parent.name == CODEX)
+        });
+        let seat = Seat {
+            pid,
+            create_time: first.created_at,
+        };
+        found.push(match (facts, codex_parent) {
+            (Some(facts), Some(codex_parent)) => codex_thread_seat::CodexProcess {
+                seat,
+                argv: Some(facts.argv),
+                cwd: facts.cwd,
+                codex_parent,
+                own_user,
+            },
+            // With no known parent it may be a TUI or a helper, so it counts as unread.
+            (facts, _) => codex_thread_seat::CodexProcess {
+                seat,
+                argv: None,
+                cwd: facts
+                    .map(|facts| facts.cwd)
+                    .or_else(|| directory(pid))
+                    .unwrap_or_default(),
+                codex_parent: false,
+                own_user,
+            },
+        });
+    }
+    Some(found)
+}
+
+/// [`thread_processes`] over the kernel's process table.
+pub(super) async fn live_thread_processes() -> Option<Vec<codex_thread_seat::CodexProcess>> {
+    tokio::task::spawn_blocking(|| {
+        thread_processes(
+            process_ids()?,
+            process_birth_identity,
+            process_facts,
+            is_alive,
+            table::cwd,
+            |pid| SystemTable.real_uid(pid),
+            SystemTable.own_uid(),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]

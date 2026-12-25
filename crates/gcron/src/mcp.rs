@@ -2,6 +2,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use gobby_core::admission::Caller;
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
+use gobby_core::postgres_pool::Pool;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
@@ -27,7 +28,7 @@ pub struct Runtime<'a> {
 
 /// Execute a Cron tool after admission by the MCP front door.
 pub async fn call(
-    db: &mut Client,
+    db: &Pool,
     project: Uuid,
     caller: &Caller,
     tool: &str,
@@ -38,7 +39,27 @@ pub async fn call(
 
 /// The MCP owner supplies the recovered scheduler and hub storage capabilities.
 pub async fn call_with_runtime(
-    db: &mut Client,
+    db: &Pool,
+    project: Uuid,
+    caller: &Caller,
+    tool: &str,
+    arguments: &Value,
+    runtime: Runtime<'_>,
+) -> Result<Value, DomainError> {
+    dispatch(db, project, caller, tool, arguments, runtime)
+        .await
+        .map_err(|error| {
+            if crate::write::is_stale(&error) {
+                DomainError::new(Class::Unavailable, error.message())
+                    .with_detail(json!({"code": crate::write::SCHEDULER_UNAVAILABLE}))
+            } else {
+                error
+            }
+        })
+}
+
+async fn dispatch(
+    db: &Pool,
     project: Uuid,
     caller: &Caller,
     tool: &str,
@@ -89,8 +110,9 @@ pub async fn call_with_runtime(
     match tool {
         "list_cron_jobs" => {
             let cursor = optional::<String>(args, "cursor")?;
+            let client = db.get().await.map_err(DomainError::internal)?;
             let page = Jobs::list(
-                db,
+                &client,
                 JobQuery {
                     project_id: Some(project),
                     enabled: optional(args, "enabled")?,
@@ -119,13 +141,20 @@ pub async fn call_with_runtime(
                 return Err(agent_forbidden());
             }
             let mut input = input.into_new(project)?;
-            resolve_pipeline_task(db, &mut input).await?;
-            let job = Jobs::create(db, input, Utc::now()).await?;
+            let job = crate::write::capture(db)?
+                .scope(async {
+                    let client = db.get().await.map_err(DomainError::internal)?;
+                    resolve_pipeline_task(&client, &mut input).await?;
+                    drop(client);
+                    Jobs::create(db, input, Utc::now()).await
+                })
+                .await?;
             Ok(json!({"success": true, "job": job}))
         }
         "get_cron_job" => {
             let id = job_id(args)?;
-            let job = resolve_job(db, project, &id.to_string())
+            let client = db.get().await.map_err(DomainError::internal)?;
+            let job = resolve_job(&client, project, &id.to_string())
                 .await?
                 .ok_or_else(job_missing)?;
             Ok(json!({"success": true, "job": job}))
@@ -177,7 +206,10 @@ pub async fn call_with_runtime(
             let manual = runtime.manual.ok_or_else(|| {
                 DomainError::new(Class::Unavailable, "Cron scheduler is not available")
             })?;
-            let run = match manual(project, id).await? {
+            let run = match crate::write::capture(db)?
+                .scope(manual(project, id))
+                .await?
+            {
                 ManualAdmission::Admitted(claim) => claim.run,
                 ManualAdmission::Missing => return Err(job_missing()),
                 ManualAdmission::Active => {
@@ -203,8 +235,9 @@ pub async fn call_with_runtime(
         }
         "list_cron_runs" => {
             let cursor = optional::<String>(args, "cursor")?;
+            let client = db.get().await.map_err(DomainError::internal)?;
             let page = Runs::list(
-                db,
+                &client,
                 project,
                 job_id(args)?,
                 optional(args, "limit")?,
@@ -220,7 +253,9 @@ pub async fn call_with_runtime(
             let run = optional::<Uuid>(args, "run_id")?
                 .ok_or_else(|| DomainError::new(Class::Validation, "Missing cron field run_id"))?;
             let spec = ReadSpec::window(optional(args, "offset")?, optional(args, "length")?)?;
-            let chunk = http_output::read_stored(db, project, run, runtime.files, spec).await?;
+            let client = db.get().await.map_err(DomainError::internal)?;
+            let chunk =
+                http_output::read_stored(&client, project, run, runtime.files, spec).await?;
             Ok(output_reply(run, chunk))
         }
         _ => Err(DomainError::new(Class::Missing, "Cron tool not found")),

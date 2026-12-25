@@ -1697,6 +1697,18 @@
       "definition": "text|text|YES||NEVER"
     },
     {
+      "name": "cron_runs.output_bytes_seen",
+      "definition": "bigint|int8|YES||NEVER"
+    },
+    {
+      "name": "cron_runs.output_raw_ref",
+      "definition": "text|text|YES||NEVER"
+    },
+    {
+      "name": "cron_runs.output_truncated",
+      "definition": "boolean|bool|YES||NEVER"
+    },
+    {
       "name": "cron_runs.pipeline_execution_id",
       "definition": "uuid|uuid|YES||NEVER"
     },

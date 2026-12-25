@@ -3,6 +3,7 @@
 use chrono::Utc;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::TransactionError;
+use gobby_core::session_variables::SessionVariableMutation;
 use uuid::Uuid;
 
 use super::{HookRows, Row, locked_row};
@@ -30,8 +31,10 @@ impl HookRows<'_> {
         activity: bool,
         project: Option<Uuid>,
     ) -> Row {
+        // The write can bring an ended session back, which takes this lock before the row.
+        let lock = SessionVariableMutation { session_id };
         self.pool
-            .transaction(None, async |tx| -> Result<_, TransactionError> {
+            .transaction(Some(&lock), async |tx| -> Result<_, TransactionError> {
                 let Some(current) = locked_row(tx, session_id).await? else {
                     return Ok(None);
                 };

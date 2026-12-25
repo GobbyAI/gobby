@@ -5,6 +5,7 @@ use axum::http::StatusCode as Status;
 use axum::http::request::Parts;
 use chrono::Utc;
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class, http};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
@@ -17,9 +18,7 @@ use crate::jobs::{FUTURE_SCHEDULE_REQUIRED, Jobs, storage_error};
 use crate::scheduler::RECONCILIATION_PENDING;
 use crate::service::{CreateJob, project_exists};
 
-use super::{
-    Rejection, Reply, coded, detail, domain, job_reply, legacy_bool_word, not_found, validation,
-};
+use super::{Rejection, Reply, coded, detail, domain, legacy_bool_word, not_found, validation};
 
 pub(super) async fn body_object(body: Body) -> Reply<Map<String, Value>> {
     let bytes = Bytes::from_request(Request::new(body), &())
@@ -83,7 +82,7 @@ fn legacy_enabled(value: &Value) -> Option<bool> {
 }
 
 pub(super) async fn create(
-    db: &mut Client,
+    pool: &Pool,
     scope: Option<Uuid>,
     body: &Map<String, Value>,
     parts: &Parts,
@@ -109,9 +108,13 @@ pub(super) async fn create(
             Some(json!({"error": {}})),
         ));
     }
+    let db = pool
+        .get()
+        .await
+        .map_err(|_| http::python::hub_unavailable())?;
     let project_ref = match body.get("project_id").and_then(Value::as_str) {
         Some(project) if !project.is_empty() => Cow::Borrowed(project),
-        _ => match session_header_project(&parts.headers, db)
+        _ => match session_header_project(&parts.headers, &db)
             .await
             .map_err(domain)?
         {
@@ -140,14 +143,15 @@ pub(super) async fn create(
     };
     let project = Uuid::parse_str(&project_ref).map_err(|_| missing())?;
     if scope.is_some_and(|scope| scope != project)
-        || !project_exists(db, project).await.map_err(domain)?
+        || !project_exists(&db, project).await.map_err(domain)?
     {
         return Err(missing());
     }
     let input: CreateJob = serde_json::from_value(json!(body))
         .map_err(|_| detail(Status::UNPROCESSABLE_ENTITY, "Invalid cron job definition"))?;
     let input = input.into_new(project).map_err(domain)?;
-    let job = Jobs::create(db, input, Utc::now())
+    drop(db);
+    let job = Jobs::create(pool, input, Utc::now())
         .await
         .map_err(|error| match error.class() {
             Class::Validation
@@ -161,7 +165,9 @@ pub(super) async fn create(
                     format!("Invalid cron expression: '{expr}'"),
                 )
             }
-            Class::Conflict => detail(Status::INTERNAL_SERVER_ERROR, "Internal server error"),
+            Class::Conflict if !crate::write::is_stale(&error) => {
+                detail(Status::INTERNAL_SERVER_ERROR, "Internal server error")
+            }
             Class::Missing => missing(),
             Class::Validation if error.message() == FUTURE_SCHEDULE_REQUIRED => detail(
                 Status::BAD_REQUEST,
@@ -169,7 +175,7 @@ pub(super) async fn create(
             ),
             _ => domain(error),
         })?;
-    job_reply(db, job).await
+    super::written_job_reply(pool, job).await
 }
 
 async fn session_header_project(
@@ -310,7 +316,7 @@ pub(super) async fn run_job(family: &CronFamily, selector: &str, id: Uuid, proje
                 "retryable": true
             }}))
         } else if error.class() == Class::Unavailable {
-            coded(Status::SERVICE_UNAVAILABLE, "cron_scheduler_unavailable", error.message())
+            super::scheduler_unavailable(&error)
         } else {
             domain(error)
         }
@@ -337,6 +343,9 @@ pub(super) async fn run_job(family: &CronFamily, selector: &str, id: Uuid, proje
 }
 
 pub(super) fn mutation_error(error: &DomainError, selector: &str, nulls: &[String]) -> Rejection {
+    if crate::write::is_stale(error) {
+        return super::scheduler_unavailable(error);
+    }
     match error.class() {
         Class::Missing => not_found("job", selector),
         Class::Forbidden => detail(Status::FORBIDDEN, "System cron job is protected"),

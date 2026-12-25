@@ -353,12 +353,19 @@ pub(super) async fn admit_session_start_verified(
                 if owns_row(&candidate, machine, event.source, Some(project))
                     && candidate.kind == StartRowKind::Terminal =>
             {
+                // Droid names the conversation it compacted; the row follows only from its own
+                // (_session_start/flow.py:315-318).
+                let rotated = event.source == SessionSource::Droid
+                    && external != candidate.external_id
+                    && event
+                        .data
+                        .get("previous_session_id")
+                        .and_then(Value::as_str)
+                        == Some(candidate.external_id.as_str());
                 compact = Some(super::materialize::CompactWitness {
                     session_id: candidate.id,
                     previous_external_id: candidate.external_id.clone(),
-                    rotated_external_id: (event.source == SessionSource::Droid
-                        && external != candidate.external_id)
-                        .then(|| external.clone()),
+                    rotated_external_id: rotated.then(|| external.clone()),
                 });
                 row = Some(candidate);
                 mode = StartMode::Compact;
