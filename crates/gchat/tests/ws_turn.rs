@@ -294,12 +294,14 @@ impl TurnHost for FakeHost {
                 sdk_session_id: sdk_session_id.into(),
                 tool_calls_count: 0,
                 usage: (provider == "claude" && !sdk_session_id.is_empty()).then_some(TurnUsage {
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    total_input_tokens: 0,
+                    cache_creation_input_tokens: Some(0),
+                    cache_read_input_tokens: Some(0),
+                    input_tokens: Some(0),
+                    output_tokens: Some(0),
+                    total_input_tokens: Some(0),
                 }),
+                context_window: None,
+                duration_ms: None,
             })
         })
     }

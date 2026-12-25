@@ -745,6 +745,8 @@ impl TurnHost for ChatProbe {
                 sdk_session_id: "fixture-chat-sdk".into(),
                 tool_calls_count: 0,
                 usage: None,
+                context_window: None,
+                duration_ms: None,
             })
         })
     }

@@ -69,17 +69,19 @@ pub struct TurnChunk {
 
 #[derive(Serialize)]
 pub struct TurnUsage {
-    pub cache_creation_input_tokens: u64,
-    pub cache_read_input_tokens: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub total_input_tokens: u64,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_input_tokens: Option<u64>,
 }
 
 pub struct TurnCompletion {
     pub sdk_session_id: String,
     pub tool_calls_count: u64,
     pub usage: Option<TurnUsage>,
+    pub context_window: Option<u64>,
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
