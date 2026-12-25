@@ -14,6 +14,35 @@ use super::{DreamRun, DreamStore, DreamStoreError, store::RUN_COLUMNS};
 
 pub(super) type ReportRoots = BTreeMap<Uuid, PathBuf>;
 
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::fence_tests::{Fixture, PROJECT};
+
+    #[tokio::test]
+    async fn publish_to_root() {
+        let fixture = Fixture::new().await;
+        let store = DreamStore::new(fixture.pool.clone());
+        let id = store
+            .start_child(Some(PROJECT), false, &json!({}))
+            .await
+            .unwrap();
+        store
+            .finish_run(id, super::super::RunEnding::Completed, &json!({}), None)
+            .await
+            .unwrap();
+        let root = std::env::temp_dir().join(id.to_string());
+        fs::create_dir(&root).unwrap();
+        fixture
+            .check("SELECT summary::text FROM memory_dream_runs", async || {
+                let mut run = store.get(id).await.unwrap().unwrap();
+                let _ = super::publish_to_root(&store, &mut run, &root).await;
+            })
+            .await;
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 pub(super) async fn publish(store: &DreamStore, run: &mut DreamRun, roots: &ReportRoots) {
     let Some(root) = run.project_id.and_then(|id| roots.get(&id)) else {
         return;

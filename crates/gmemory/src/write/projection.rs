@@ -31,6 +31,83 @@ use crate::{
 };
 
 const PRIMARY_COLLECTION: &str = "memories";
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::fence_tests::{Fixture, PROJECT, SOURCE, TARGET};
+
+    #[tokio::test]
+    async fn purge_deleted() {
+        let fixture = Fixture::new().await;
+        let scope = Scope {
+            project_id: PROJECT.to_string(),
+            is_global: false,
+        };
+        fixture
+            .check(
+                "SELECT vector_needs_reindex::text FROM memories WHERE content = 'Source'",
+                async || {
+                    super::purge_deleted(&fixture.store, SOURCE, &scope).await;
+                },
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn record_outcome() {
+        let fixture = Fixture::new().await;
+        let row = fixture
+            .store
+            .get(&SOURCE.to_string(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        fixture
+            .check(
+                "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
+                async || {
+                    let mut record = row.clone();
+                    reconcile(&fixture.store, &mut record, None, false).await;
+                },
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn replace() {
+        let fixture = Fixture::new().await;
+        let row = fixture
+            .store
+            .get(&SOURCE.to_string(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = Snapshot::of(&row).unwrap();
+        let mut projector = Projector::new(&fixture.store);
+        projector.crossref = Some(CrossrefSettings {
+            threshold: 0.3,
+            max_links: 5,
+        });
+        fixture
+            .check(
+                "SELECT similarity::text FROM memory_crossrefs",
+                async || {
+                    let session = projector.lock_memory(SOURCE, SQL_BUDGET).await.unwrap();
+                    begin(&session, SQL_BUDGET).await.unwrap();
+                    let links = Some(vec![(TARGET, 0.9)]);
+                    if projector
+                        .record_outcome(&session, &snapshot, false, true, links)
+                        .await
+                        .is_ok()
+                    {
+                        commit(&session).await.unwrap();
+                    }
+                },
+            )
+            .await;
+    }
+}
 /// Bounds each wait for the memory's lock and each SQL step.
 const SQL_BUDGET: Duration = Duration::from_secs(5);
 /// Bounds the embedding, vector and graph calls of one reconciliation.

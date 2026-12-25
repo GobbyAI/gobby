@@ -221,6 +221,20 @@ fn failure_line(id: Uuid, failure: &Failure) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn fence_mark() {
+        use crate::fence_tests::{Fixture, PROJECT, SOURCE};
+        let fixture = Fixture::new().await;
+        fixture
+            .check(
+                "SELECT dream_due_version::text FROM memories WHERE content = 'Source'",
+                async || {
+                    let _ = mark(&fixture.pool, &[SOURCE], Some(PROJECT)).await;
+                },
+            )
+            .await;
+    }
+
     const ID: &str = "3a4d0e00-0000-4000-8000-0000000000d1";
 
     #[test]

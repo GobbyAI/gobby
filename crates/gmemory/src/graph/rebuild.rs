@@ -7,6 +7,71 @@ use gobby_core::{
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::fence_tests::{Fixture, PROJECT};
+    use gobby_core::family::ConfigEpoch;
+
+    #[tokio::test]
+    async fn pending_rebuild() {
+        let fixture = Fixture::new().await;
+        let service = Maintenance::new(&fixture.context).unwrap();
+        fixture
+            .check(
+                "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
+                async || {
+                    let guard = Arc::new(Arc::clone(&service.graph_exclusion).lock_owned().await);
+                    let _ = service
+                        .pending_rebuild(Some(PROJECT), Selection::Capped, guard)
+                        .await;
+                },
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn process_memory() {
+        let fixture = Fixture::new().await;
+        fixture.execute("INSERT INTO prompts (id, name, content, variables, scope)
+            SELECT gen_random_uuid(), name, 'fixture', '{}', 'global'
+            FROM unnest(ARRAY['memory/extract_entities','memory/extract_relations','memory/delete_relations']) name;
+            UPDATE memories SET graph_status = 'pending', graph_processed = true").await;
+        let service = Maintenance::new(&fixture.context).unwrap();
+        let settings = json!({"databases.falkordb.host":"127.0.0.1",
+            "databases.falkordb.port": 1, "databases.falkordb.password":"fixture"});
+        let epoch = ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(settings.as_object().unwrap().clone()),
+        };
+        let run = GraphRun {
+            config: crate::config::SearchSettings::from_epoch(epoch.clone())
+                .graph_store()
+                .unwrap(),
+            generation: Extractor::new(
+                &fixture.store,
+                &epoch.active_values,
+                GraphPrompts::load(&fixture.store).await.unwrap(),
+            ),
+            values: epoch.active_values,
+            selection: Selection::Capped,
+        };
+        let row = fixture.pool.get().await.unwrap().query_one(
+            "SELECT id, project_id, is_global, content, updated_at::text FROM memories WHERE content = 'Source'", &[]
+        ).await.unwrap();
+        let memory = Memory::from_row(row).unwrap();
+        fixture
+            .check(
+                "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
+                async || {
+                    let guard = Arc::new(Arc::clone(&service.graph_exclusion).lock_owned().await);
+                    let _ = service.process_memory(&run, &memory, guard).await;
+                },
+            )
+            .await;
+    }
+}
 use uuid::Uuid;
 
 use super::{GraphClearMode, Maintenance, jobs::Reservation, orphans};

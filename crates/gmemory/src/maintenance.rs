@@ -36,6 +36,58 @@ use crate::{
 /// Points deleted under one confirmation. A lease lost after it costs at most this many.
 const DELETE_BATCH: usize = 500;
 
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::fence_tests::{Fixture, PROJECT, context};
+    use gobby_core::family::ConfigEpoch;
+
+    #[tokio::test]
+    async fn invalidate() {
+        let fixture = Fixture::new().await;
+        let service = Maintenance::new(&fixture.context).unwrap();
+        fixture
+            .check("SELECT count(*)::text FROM memory_crossrefs", async || {
+                let _ = service.invalidate(Some(PROJECT)).await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn clear_graph() {
+        let fixture = Fixture::new().await;
+        // Exercise the best-effort path against a private endpoint that closes every connection.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let settings = json!({
+            "databases.falkordb.host": "127.0.0.1",
+            "databases.falkordb.port": listener.local_addr().unwrap().port(),
+            "databases.falkordb.password": "fixture"
+        });
+        let server = tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let service = Maintenance::new(&context(
+            &fixture.pool,
+            ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(settings.as_object().unwrap().clone()),
+            },
+        ))
+        .unwrap();
+        fixture
+            .check(
+                "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
+                async || {
+                    let _ = service
+                        .clear_graph(Some(PROJECT), &mut json!({}), GraphClearMode::BestEffort)
+                        .await;
+                },
+            )
+            .await;
+        server.abort();
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 enum InvalidateError {
     #[error(transparent)]
