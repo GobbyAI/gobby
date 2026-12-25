@@ -498,7 +498,8 @@ async def test_delivered_operator_submit_confirms_paste_before_enter(
         )
         assert isinstance(result, Delivered)
         assert confirmed == [["paste"], ["paste", "key"]]
-        assert restart.ledger.read_for_delivery(terminal).state == "empty"
+        assert restart.ledger.unconsumed_submit_at(terminal) is not None
+        assert restart.ledger.read_for_delivery(terminal).state == "draft"
         restart.assert_unlocked()
 
 

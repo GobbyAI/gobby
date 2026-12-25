@@ -231,6 +231,15 @@ def decode_control_line(raw: bytes | str) -> dict[str, Any]:
     return decode_line(text)
 
 
+@dataclass
+class _Mutation:
+    deadline: asyncio.Timeout
+    delay_seconds: float
+    on_dispatch: Callable[[], None] | None
+    on_uncertain: Callable[[], None] | None
+    generation: int | None = None
+
+
 class HostClient:
     """Newline-delimited JSON control client with per-connection operation_seq."""
 
@@ -240,10 +249,12 @@ class HostClient:
         writer: ControlSocketWriter,
         *,
         pid_alive: Callable[[], bool] | None = None,
+        write_ack_timeout_seconds: float = 6.0,
     ) -> None:
         self._reader = reader
         self._writer = writer
         self._pid_alive = pid_alive
+        self.write_ack_timeout_seconds = write_ack_timeout_seconds
         self._write_lock = asyncio.Lock()
         self._lifecycle_lock = asyncio.Lock()
         self._pending: dict[str, tuple[int, asyncio.Future[dict[str, Any]]]] = {}
@@ -263,14 +274,16 @@ class HostClient:
         self._commit_write_states: dict[asyncio.Task[Any], bool] = {}
 
     @classmethod
-    async def connect(cls, socket_path: Path) -> HostClient:
+    async def connect(
+        cls, socket_path: Path, *, write_ack_timeout_seconds: float = 6.0
+    ) -> HostClient:
         try:
             reader, writer = await asyncio.open_unix_connection(
                 path=str(socket_path), limit=MAX_CONTROL_LINE + 1
             )
         except (OSError, ConnectionError) as exc:
             raise HostUnavailableError("gterm host unavailable") from exc
-        return cls(reader, writer)
+        return cls(reader, writer, write_ack_timeout_seconds=write_ack_timeout_seconds)
 
     @staticmethod
     def raise_for_payload(payload: dict[str, Any]) -> None:
@@ -373,7 +386,24 @@ class HostClient:
             raise item
         return item
 
-    async def _begin_request(self, request: dict[str, Any]) -> asyncio.Future[dict[str, Any]]:
+    def _abort_generation(self, generation: int) -> None:
+        """Fence before unlocking. A stalled transport cannot be awaited here."""
+        if generation != self._generation:
+            return
+        self._generation += 1
+        self.closed = True
+        self._fail_pending(generation, "control generation retired")
+        if self._reader_task is not None:
+            self._reader_task.cancel()
+        self._event_queue.put_nowait(HostConnectionLost("control generation retired"))
+        if isinstance(self._writer, asyncio.StreamWriter):
+            self._writer.transport.abort()
+        else:
+            self._writer.close()
+
+    async def _begin_request(
+        self, request: dict[str, Any], mutation: _Mutation | None = None
+    ) -> asyncio.Future[dict[str, Any]]:
         if self.closed:
             raise HostConnectionLost("control closed")
         request = dict(request)
@@ -398,23 +428,43 @@ class HostClient:
         future.add_done_callback(clear_cancelled)
         try:
             async with self._write_lock:
+                if self.closed or generation != self._generation:
+                    raise HostConnectionLost("control closed")
+                if mutation is not None and mutation.on_dispatch is not None:
+                    mutation.on_dispatch()
                 self._writer.write(encoded)
+                if mutation is not None:
+                    mutation.generation = generation
+                    mutation.deadline.reschedule(
+                        asyncio.get_running_loop().time()
+                        + self.write_ack_timeout_seconds
+                        + mutation.delay_seconds
+                    )
                 task = asyncio.current_task()
                 if task is not None and task in self._commit_write_states:
                     self._commit_write_states[task] = True
-                await self._writer.drain()
+                try:
+                    async with asyncio.timeout(self.write_ack_timeout_seconds):
+                        await self._writer.drain()
+                except (asyncio.CancelledError, OSError, TimeoutError):
+                    self._abort_generation(generation)
+                    raise
         except BaseException:
             current = self._pending.get(request_id)
             if current == (generation, future):
                 self._pending.pop(request_id, None)
+            if future.done() and not future.cancelled():
+                future.exception()
             raise
         return future
 
-    async def _roundtrip(self, request: dict[str, Any]) -> dict[str, Any]:
+    async def _roundtrip(
+        self, request: dict[str, Any], mutation: _Mutation | None = None
+    ) -> dict[str, Any]:
         is_commit = request.get("method") == "spawn_commit"
         try:
             async with self._lifecycle_lock:
-                future = await self._begin_request(request)
+                future = await self._begin_request(request, mutation)
             payload = await future
             self.raise_for_payload(payload)
             self._advance_operation_seq(request)
@@ -449,7 +499,13 @@ class HostClient:
             raise HostUnavailableError(str(exc) or "gterm host unavailable") from exc
 
     async def _mutating_roundtrip(
-        self, request: dict[str, Any], *, operation_seq: int | None = None
+        self,
+        request: dict[str, Any],
+        *,
+        operation_seq: int | None = None,
+        delay_seconds: float = 0.0,
+        on_dispatch: Callable[[], None] | None = None,
+        on_uncertain: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Serialize one state-changing request across this connection.
 
@@ -467,9 +523,28 @@ class HostClient:
         "State-changing requests are serialized per connection and the client
         issues at most one at a time."
         """
-        async with self._operation_lock:
-            request["operation_seq"] = self.next_seq if operation_seq is None else operation_seq
-            return await self._roundtrip(request)
+        deadline = asyncio.timeout(self.write_ack_timeout_seconds)
+        mutation = _Mutation(deadline, delay_seconds, on_dispatch, on_uncertain)
+        try:
+            async with deadline, self._operation_lock:
+                request["operation_seq"] = self.next_seq if operation_seq is None else operation_seq
+                try:
+                    return await self._roundtrip(request, mutation)
+                except (asyncio.CancelledError, HostUnavailableError) as exc:
+                    if mutation.generation is not None:
+                        self._abort_generation(mutation.generation)
+                        if mutation.on_uncertain is not None:
+                            mutation.on_uncertain()
+                        if isinstance(exc, HostUnavailableError) and request["method"] in {
+                            "write",
+                            "write_batch",
+                        }:
+                            raise ConnectionError("terminal write acknowledgement lost") from exc
+                    raise
+        except TimeoutError as exc:
+            if mutation.generation is not None and request["method"] in {"write", "write_batch"}:
+                raise ConnectionError("terminal write acknowledgement timed out") from exc
+            raise HostUnavailableError("control operation timed out") from exc
 
     def _bind_connection(self, hello: dict[str, Any]) -> None:
         connection = hello.get("connection_id")
@@ -578,6 +653,8 @@ class HostClient:
         data: bytes,
         submit: bool = False,
         operation_seq: int | None = None,
+        on_dispatch: Callable[[], None] | None = None,
+        on_uncertain: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "method": "write",
@@ -588,13 +665,25 @@ class HostClient:
         }
         if kind == "text":
             payload["submit"] = submit
-        return await self._mutating_roundtrip(payload, operation_seq=operation_seq)
+        return await self._mutating_roundtrip(
+            payload,
+            operation_seq=operation_seq,
+            on_dispatch=on_dispatch,
+            on_uncertain=on_uncertain,
+        )
 
-    async def write_batch(self, targets: Sequence[HostBatchTarget]) -> list[dict[str, Any]]:
+    async def write_batch(
+        self,
+        targets: Sequence[HostBatchTarget],
+        *,
+        on_dispatch: Callable[[], None] | None = None,
+        on_uncertain: Callable[[], None] | None = None,
+    ) -> list[dict[str, Any]]:
         """Write ordered operations to bounded native targets in one roundtrip."""
         if len(targets) > MAX_WRITE_BATCH_TARGETS:
             raise HostCommandError("too_many_targets")
         payload_bytes = 0
+        longest_delay_ms = 0
         recipient_ids: set[str] = set()
         terminal_ids: set[str] = set()
         encoded_targets: list[dict[str, Any]] = []
@@ -631,6 +720,7 @@ class HostClient:
                         "delay_ms": operation.delay_ms,
                     }
                 )
+            longest_delay_ms = max(longest_delay_ms, total_delay_ms)
             encoded_targets.append(
                 {
                     "recipient_id": target.recipient_id,
@@ -639,7 +729,10 @@ class HostClient:
                 }
             )
         result = await self._mutating_roundtrip(
-            {"method": "write_batch", "targets": encoded_targets}
+            {"method": "write_batch", "targets": encoded_targets},
+            delay_seconds=longest_delay_ms / 1000,
+            on_dispatch=on_dispatch,
+            on_uncertain=on_uncertain,
         )
         raw_results = result.get("results")
         if not isinstance(raw_results, list) or len(raw_results) != len(targets):
