@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    BREAK_GLASS_HEADER, Case, DEAD_BACKEND, Outcome, RunContext, assert_native, bearer, corpus,
-    door_state, exchange, header, in_fresh_run, replay_case, run_pool, unconfigured_context,
-    v3_manifest,
+    BREAK_GLASS_HEADER, Case, DEAD_BACKEND, E2E_PROJECT, MACHINE, Outcome, RunContext,
+    assert_native, bearer, corpus, door_state, exchange, header, in_fresh_run, replay_case,
+    run_pool, unconfigured_context, v3_manifest,
 };
 use crate::session_terminal_expiry::NoEffects;
 
@@ -124,8 +124,10 @@ impl Handles {
     }
 }
 
+/// The recorded cases. A roster read with an API key also expects the field only the native family
+/// sends (#26675), so the rest of the body is still compared.
 fn recorded() -> Vec<Case> {
-    let cases: Vec<Case> = corpus::load_manifest(&v3_manifest())
+    let mut cases: Vec<Case> = corpus::load_manifest(&v3_manifest())
         .expect("v3 manifest")
         .into_iter()
         .filter(|case| {
@@ -136,7 +138,48 @@ fn recorded() -> Vec<Case> {
         })
         .collect();
     assert_eq!(cases.len(), 52, "the recorded attention cases");
+    for (name, reasons) in [
+        (
+            "agents_http_attention_roster_listed",
+            json!({"9904b7fc-f906-55b3-8f3f-58465fd57f5a": ["synthetic_prompt"]}),
+        ),
+        (
+            "agents_http_admission_get_attention_roster_local_operator",
+            json!({}),
+        ),
+        (
+            "agents_http_admission_get_attention_roster_api_key",
+            json!({}),
+        ),
+    ] {
+        let case = cases.iter_mut().find(|case| case.name == name);
+        let response = case.and_then(|case| case.response.as_mut());
+        response.expect("a recorded answer")["body"]["blocked_reasons_by_session"] = reasons;
+    }
     cases
+}
+
+/// The session an entry names. Python answers for an entry without one, so the recorded seeds hold
+/// none; the native family refuses such an entry as not found (#26361).
+async fn seat(run: &RunContext<'_>, case: &Case) -> Result<(), String> {
+    let request = case.request.as_ref().expect("a request");
+    let path = request["path"].as_str().expect("a path");
+    let Some(id) = path
+        .split('/')
+        .nth(3)
+        .and_then(|entry| entry.strip_prefix("session:"))
+    else {
+        return Ok(());
+    };
+    run.db
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ($1::text::uuid, $1, $2::text::uuid, 'claude', $3::text::uuid, 'active')",
+            &[&id, &MACHINE, &E2E_PROJECT],
+        )
+        .await
+        .map(drop)
+        .map_err(|error| format!("{}: {error}", case.name))
 }
 
 fn replayed(cases: &[&Case]) -> Vec<(String, Outcome)> {
@@ -148,6 +191,7 @@ fn replayed(cases: &[&Case]) -> Vec<(String, Outcome)> {
         };
         let mut outcomes = Vec::new();
         for case in cases {
+            seat(&run, case).await?;
             outcomes.push((case.name.clone(), replay_case(case, &run).await));
         }
         Ok(outcomes)
@@ -204,12 +248,14 @@ fn only_an_operator_credential_reaches_the_attention_host() {
             let case = case(&format!(
                 "agents_http_admission_post_attention_entry_id_respond_{credential}"
             ));
+            seat(&run, &case).await?;
             let outcome = replay_case(&case, &run).await;
             assert_eq!(outcome, Outcome::Match, "{credential}");
             assert_eq!(host.take(), [], "{credential}");
         }
         // The replay seeds the prompt and answers it once with the operator's key.
         let case = case(OPERATOR_CASE);
+        seat(&run, &case).await?;
         let outcome = replay_case(&case, &run).await;
         assert!(matches!(outcome, Outcome::Diff(_)), "{outcome:?}");
         let request = case.request.as_ref().expect("a request");
@@ -259,7 +305,10 @@ fn each_route_needs_only_its_own_handles() {
     in_fresh_run(None, async |run| {
         run.db
             .batch_execute(&format!(
-                "INSERT INTO attention_states
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+                 VALUES (split_part('{ENTRY}', ':', 2)::uuid, 'attention-handles', '{MACHINE}',
+                         'claude', '{E2E_PROJECT}', 'active');
+                 INSERT INTO attention_states
                      (entry_id, attention_id, state, reason, kind, fingerprint, payload, since,
                       updated_at)
                  VALUES ('{ENTRY}', '{EPISODE}', 'blocked', 'synthetic_prompt', 'actionable',
