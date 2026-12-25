@@ -387,6 +387,11 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
         self.0.borrow().clone()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn wait_for_attachment(&self) -> Result<(), watch::error::RecvError> {
+        self.0.clone().wait_for(Option::is_some).await.map(|_| ())
+    }
+
     /// Invokes `op` on the attached generation; with none attached, answers
     /// [`OpError::NotServing`] without queueing anything.
     pub async fn invoke(
