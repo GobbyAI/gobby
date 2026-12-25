@@ -147,12 +147,14 @@ mod serial_db {
             .query_one("SELECT pg_backend_pid()", &[])
             .expect("holder pid")
             .get(0);
+        // A new content hash gets its own version row. The selector is updated
+        // in place, so this lock blocks the actual second file write.
         tx.query_one(
-            "SELECT id FROM code_indexed_files WHERE project_id::text = $1
+            "SELECT content_hash FROM code_indexed_file_states WHERE project_id::text = $1
              AND file_path = 'src/held.rs' FOR UPDATE",
             &[&project.project_id],
         )
-        .expect("lock the old file version");
+        .expect("lock the current file selector");
         for (file, name) in files.iter().zip(["fresh_free", "fresh_held"]) {
             std::fs::write(
                 project.root.path().join(file),

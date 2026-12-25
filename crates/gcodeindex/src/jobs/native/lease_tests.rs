@@ -143,7 +143,7 @@ fn exercise_stores(authority: Authority) {
             run.url(),
             PoolSettings {
                 max_size: 2,
-                application_name: "gobby-code-index-lease-test".into(),
+                application_name: "gobby-gdaemon-code-index-lease-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
         )
