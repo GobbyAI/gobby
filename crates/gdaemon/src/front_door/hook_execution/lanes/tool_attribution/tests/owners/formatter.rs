@@ -208,9 +208,42 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         .normalize(EpochScope::Local, &mut shell)
         .await
         .map_err(|_| anyhow::anyhow!("normalization failed for {case}"))?;
+    if case == "unbound" {
+        let mut state = fixture.variables(OWNER).await?;
+        state["task_tool_bindings"] = Value::Null;
+        fixture.seed(OWNER, &state).await?;
+    }
     receipts.begin(&shell, &OWNER).await?;
-    let begun = fixture.variables(OWNER).await?;
+    let mut begun = fixture.variables(OWNER).await?;
     let registered = begun["worktree_shell_calls"][CALL]["root"] == root;
+    let should_register = !matches!(case, "unbound" | "ambiguous");
+    if registered != should_register {
+        failures.push(format!("{case} formatter checkout registered={registered}"));
+    }
+    if should_register
+        && begun["worktree_shell_calls"][CALL]["formatter"]["owned"]
+            != json!({"owned.rs": blob("mod untouched;\nfn edited(  ){}\n")})
+    {
+        failures.push(format!("{case} did not capture just the owned preimage"));
+    }
+    match case {
+        "stale" => {
+            begun["task_tool_bindings"][format!("claude:{CALL}")]["checkout_tasks"][root] =
+                json!(OTHER_TASK);
+            fixture.seed(OWNER, &begun).await?;
+        }
+        "overlap" => {
+            let mut peer = fixture.variables(PEER).await?;
+            peer["worktree_shell_calls"]["peer-call"] = json!({
+                "root": root, "started_at": begun["worktree_shell_calls"][CALL]["started_at"]
+            });
+            fixture.seed(PEER, &peer).await?;
+        }
+        "failed" => {
+            shell.metadata.insert("is_failure".into(), json!(true));
+        }
+        _ => {}
+    }
     fixture.write("new.rs", "new during call")?;
     let status = Command::new("cargo")
         .current_dir(root)
@@ -238,14 +271,25 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
     }
     let claimed = fixture.claimed().await?;
     let expected = blob("mod untouched;\nfn edited() {}\n");
+    let keep = matches!(case, "formatter" | "cd" | "status" | "redirect" | "pipe");
     if claimed
         .get("owned.rs")
-        .is_none_or(|entry| entry.digest.as_ref() != Some(&expected))
+        .is_some_and(|entry| entry.digest.as_ref() == Some(&expected))
+        != keep
     {
-        failures.push(format!("{case} lost owned.rs (registered={registered})"));
+        failures.push(format!(
+            "{case} wrong ownership of owned.rs (registered={registered})"
+        ));
     }
     for (path, expected) in [
-        ("owned.rs", HookDecision::Allow),
+        (
+            "owned.rs",
+            if keep {
+                HookDecision::Allow
+            } else {
+                HookDecision::Block
+            },
+        ),
         ("untouched.rs", HookDecision::Block),
         ("new.rs", HookDecision::Block),
         ("peer.rs", HookDecision::Block),
@@ -278,6 +322,11 @@ async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> an
         ("formatter", ""),
         ("cd", ""),
         ("status", " && git status --short"),
+        ("unbound", ""),
+        ("ambiguous", " && cd /tmp"),
+        ("stale", ""),
+        ("overlap", ""),
+        ("failed", ""),
         (
             "redirect",
             " && git status --short && cargo clippy > check.log 2>&1",
