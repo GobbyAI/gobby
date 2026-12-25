@@ -112,6 +112,9 @@ mod native_repair;
 #[path = "hook_execution/proven_pane.rs"]
 mod proven_pane;
 
+#[path = "hook_execution/run_session_row.rs"]
+mod run_session_row;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {
