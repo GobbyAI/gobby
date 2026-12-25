@@ -462,7 +462,6 @@ async fn live_mode_sync_releases_a_blocked_plan_and_persists_normalized_variable
         host.clone(),
         LiveConfig {
             mode: ChatMode::Plan,
-            plan_waiting: true,
             ..LiveConfig::default()
         },
     );

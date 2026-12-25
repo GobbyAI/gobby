@@ -238,7 +238,9 @@ impl ChatRuntime {
         // and idle cleanup (session_lifecycle.py:134, :180, :241).
         self.interrupt(target).await;
         host.end(target, TurnEnd::Reset).await?;
-        self.state().conversations.remove(conversation_id);
+        let mut state = self.state();
+        state.conversations.remove(conversation_id);
+        state.tool_contexts.remove(conversation_id);
         Ok(())
     }
 }

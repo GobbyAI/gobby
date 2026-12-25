@@ -1,13 +1,24 @@
 //! Interaction requests scoped to the currently running turn.
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
+use gobby_core::admission::Caller;
+use gobby_core::route_family::BoxFut;
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
-use super::state::Callbacks;
+use super::ChatHosts;
+use super::state::{Callbacks, Session};
 use crate::turn_hooks::ToolRefusal;
 use crate::ws_config::ChatMode;
-use crate::ws_reconnect::ReconnectPlan;
+use crate::ws_decisions::{
+    ChatDecision, DecisionError, DecisionHost, DecisionOutcome, DecisionRequest, PlanDecision,
+    ToolDecision,
+};
+use crate::ws_heartbeat::caller_permits;
+use crate::ws_reconnect::{ReconnectHost, ReconnectPlan, ReconnectSnapshot};
+use crate::ws_turn::TurnIdentity;
 
 pub const APPROVAL_LIMIT: Duration = Duration::from_secs(300);
 pub const PLAN_LIMIT: Duration = Duration::from_secs(600);
@@ -31,62 +42,400 @@ impl fmt::Debug for PlanOutcome {
     }
 }
 
-pub fn extract_marked_plan(_text: &str) -> Option<&str> {
-    None
+pub fn extract_marked_plan(text: &str) -> Option<&str> {
+    const START: &str = "<proposed_plan>";
+    let lower = text.to_ascii_lowercase();
+    let start = lower.find(START)? + START.len();
+    let end = lower[start..]
+        .find("</proposed_plan>")
+        .map_or(text.len(), |n| start + n);
+    Some(text[start..end].trim())
 }
 
 pub fn should_supersede_pending_plan(
-    _current: Option<(&str, bool)>,
-    _text: &str,
-    _structured: bool,
+    current: Option<(&str, bool)>,
+    text: &str,
+    structured: bool,
 ) -> bool {
-    false
+    current.is_none_or(|(old, was_structured)| {
+        old != text
+            && (structured || (!was_structured && text.chars().count() >= old.chars().count()))
+    })
 }
 
 #[derive(Default)]
 pub struct PlanState {
     pending_mode: Option<ChatMode>,
+    approved: bool,
+    pub(super) feedback: Option<Arc<str>>,
 }
 
 impl PlanState {
-    pub fn set_mode(&mut self, _mode: ChatMode) {}
-
-    pub fn request_changes(&mut self, _feedback: Option<&str>) {}
-
-    pub fn clear_feedback(&mut self) {}
-
-    pub fn approve(&mut self, _mode: ChatMode) {}
-
-    pub fn context(&self, _mode: ChatMode) -> Option<String> {
-        None
+    pub fn set_mode(&mut self, mode: ChatMode) {
+        self.approved = false;
+        self.clear_feedback();
+        if mode == ChatMode::Plan {
+            self.pending_mode = None;
+        }
     }
 
-    pub fn take_approved_mode(&mut self, _mode: ChatMode) -> Option<ChatMode> {
+    pub fn request_changes(&mut self, feedback: Option<&str>) {
+        self.approved = false;
+        self.pending_mode = None;
+        self.feedback = feedback.map(Arc::from);
+    }
+
+    pub fn clear_feedback(&mut self) {
+        self.feedback = None;
+    }
+
+    pub fn approve(&mut self, mode: ChatMode) {
+        self.approved = true;
+        self.pending_mode = Some(mode);
+        self.clear_feedback();
+    }
+
+    pub fn context(&self, mode: ChatMode) -> Option<String> {
+        if mode != ChatMode::Plan {
+            return None;
+        }
+        if self.approved {
+            return Some(
+                concat!(
+                    "<plan-mode status=\"approved\">\n",
+                    "The user has approved your plan, but you are still in PLAN MODE.\n",
+                    "Do not execute changes until the session is explicitly switched to YOLO.\n",
+                    "</plan-mode>"
+                )
+                .into(),
+            );
+        }
+        let mut context = String::from(concat!(
+            "<plan-mode status=\"active\">\n",
+            "You are in PLAN MODE. Your role is to research and design, not execute.\n\n",
+            "ALLOWED: Read, Glob, Grep, gcode via Bash for code navigation (gcode outline/search/symbol), read-only Bash (ls, cat, grep, git status/log/diff, find)\n",
+            "BLOCKED: Edit, Write, NotebookEdit, write/destructive Bash/exec_command\n\n",
+            "Answer questions normally. Only produce a plan when the user asks you to plan, design, or build something.\n\n",
+            "When you do present a plan, structure it with:\n",
+            "1. Summary of changes needed\n",
+            "2. Files to modify and what changes to make\n",
+            "3. Implementation order\n",
+            "4. Verification steps\n\n",
+            "When you present a plan as message text, the message MUST use this exact format:\n",
+            "<proposed_plan>\n...the full plan...\n</proposed_plan>\n",
+            "Without the <proposed_plan> wrapper the plan cannot reach the user's approval UI and is lost. Never wrap answers or status text in these tags.\n",
+            "A plan delivered through a structured plan tool (ExitSpecMode, plan_update) is submitted as plain content — no tags.\n",
+            "The user will approve or request changes via the chat UI.\n\n"
+        ));
+        if let Some(feedback) = &self.feedback {
+            context.push_str("USER FEEDBACK on previous plan:\n");
+            context.push_str(feedback);
+            context.push_str("\nAddress the feedback and present the revised plan. Prose plans go wrapped in <proposed_plan> tags again; structured plan tools (ExitSpecMode, plan_update) submit plain content.\n");
+        }
+        context.push_str("</plan-mode>");
+        Some(context)
+    }
+
+    pub fn take_approved_mode(&mut self, mode: ChatMode) -> Option<ChatMode> {
+        if mode == ChatMode::Plan {
+            return None;
+        }
         self.pending_mode.take()
     }
 }
 
+enum Kind {
+    Tool(String),
+    Question(Value),
+    Plan(ReconnectPlan),
+}
+
+enum Reply {
+    Allowed,
+    Answer(Value),
+    Plan(PlanOutcome),
+}
+
+pub(super) struct Pending {
+    kind: Kind,
+    turn: String,
+    reply: oneshot::Sender<Reply>,
+    token: Arc<()>,
+}
+
+struct Registration<'a> {
+    session: &'a Session,
+    id: &'a str,
+    token: Arc<()>,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut state = self.session.state();
+        if state
+            .pending
+            .get(self.id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.token, &self.token))
+        {
+            state.pending.remove(self.id);
+        }
+    }
+}
+
+impl Session {
+    async fn wait(
+        &self,
+        turn: &str,
+        id: &str,
+        kind: Kind,
+        limit: Duration,
+    ) -> Result<Option<Reply>, ToolRefusal> {
+        let (reply, mut receiver) = oneshot::channel();
+        let token = Arc::new(());
+        {
+            let mut state = self.state();
+            let duplicate = state.pending.values().any(|entry| {
+                matches!(
+                    (&entry.kind, &kind),
+                    (Kind::Plan(_), Kind::Plan(_)) | (Kind::Question(_), Kind::Question(_))
+                )
+            });
+            if !state.is_live(turn) || id.is_empty() || state.pending.contains_key(id) || duplicate
+            {
+                return Err(ToolRefusal::Stopped);
+            }
+            state.pending.insert(
+                id.into(),
+                Pending {
+                    kind,
+                    turn: turn.into(),
+                    reply,
+                    token: token.clone(),
+                },
+            );
+        }
+        let registration = Registration {
+            session: self,
+            id,
+            token,
+        };
+        // Shutdown can close the channel after the timer's runtime has gone away.
+        tokio::select! {
+            biased;
+            result = &mut receiver => result.map(Some).map_err(|_| ToolRefusal::Stopped),
+            () = tokio::time::sleep(limit) => {
+                {
+                    let mut state = self.state();
+                    if !state.is_live(turn) {
+                        return Err(ToolRefusal::Stopped);
+                    }
+                    if state.pending.get(id).is_some_and(|entry| Arc::ptr_eq(&entry.token, &registration.token)) {
+                        state.pending.remove(id);
+                        return Ok(None);
+                    }
+                }
+                receiver.await.map(Some).map_err(|_| ToolRefusal::Stopped)
+            }
+        }
+    }
+}
+
 impl Callbacks {
-    pub async fn approval(&self, _turn: &str, _id: &str, _key: &str) -> Result<(), ToolRefusal> {
-        Err(ToolRefusal::Stopped)
+    pub async fn approval(&self, turn: &str, id: &str, key: &str) -> Result<(), ToolRefusal> {
+        let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
+        match session
+            .wait(turn, id, Kind::Tool(key.into()), APPROVAL_LIMIT)
+            .await?
+        {
+            Some(Reply::Allowed) => Ok(()),
+            _ => Err(ToolRefusal::Stopped),
+        }
     }
 
     pub async fn plan(
         &self,
-        _turn: &str,
-        _id: &str,
-        _plan: ReconnectPlan,
+        turn: &str,
+        id: &str,
+        plan: ReconnectPlan,
     ) -> Result<PlanOutcome, ToolRefusal> {
-        Err(ToolRefusal::Stopped)
+        let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
+        match session.wait(turn, id, Kind::Plan(plan), PLAN_LIMIT).await? {
+            Some(Reply::Plan(outcome)) => Ok(outcome),
+            None => {
+                let _ = session.ports.plan_timed_out(&session.target).await;
+                session.interrupt_turn(turn).await;
+                Ok(PlanOutcome::TimedOut)
+            }
+            _ => Err(ToolRefusal::Stopped),
+        }
     }
 
     pub async fn question(
         &self,
-        _turn: &str,
-        _id: &str,
-        _input: Value,
-        _can_replace: bool,
+        turn: &str,
+        id: &str,
+        input: Value,
+        can_replace: bool,
     ) -> Result<Value, ToolRefusal> {
-        Err(ToolRefusal::Stopped)
+        if !can_replace {
+            return Err(ToolRefusal::Item);
+        }
+        let questions = input
+            .get("questions")
+            .filter(|value| value.is_array())
+            .ok_or(ToolRefusal::Item)?;
+        let session = self.session.upgrade().ok_or(ToolRefusal::Stopped)?;
+        let answers = match session
+            .wait(turn, id, Kind::Question(questions.clone()), QUESTION_LIMIT)
+            .await?
+        {
+            Some(Reply::Answer(answers)) => answers,
+            None => json!({"error":"Timed out waiting for user response"}),
+            _ => return Err(ToolRefusal::Stopped),
+        };
+        Ok(json!({"questions":questions,"answers":answers}))
+    }
+}
+
+impl DecisionHost for ChatHosts {
+    fn resolve<'a>(
+        &'a self,
+        caller: &'a Caller,
+        request: DecisionRequest<'a>,
+    ) -> BoxFut<'a, Result<DecisionOutcome, DecisionError>> {
+        Box::pin(async move {
+            let Some(conversation) = request.conversation_id else {
+                return Ok(DecisionOutcome::NotPending);
+            };
+            let target = TurnIdentity {
+                conversation_id: conversation.into(),
+                project_id: request.project_id.into(),
+                session_id: request.session_id.into(),
+            };
+            if !caller_permits(caller, Some(request.project_id), Some(request.session_id)) {
+                return Ok(DecisionOutcome::NotPending);
+            }
+            let Some(session) = self.session(&target) else {
+                return Ok(DecisionOutcome::NotPending);
+            };
+            let persist = {
+                let mut state = session.state();
+                let id = match request.decision {
+                    ChatDecision::Tool { tool_call_id, .. }
+                    | ChatDecision::Answer { tool_call_id, .. } => tool_call_id,
+                    ChatDecision::Plan { tool_call_id, .. } => tool_call_id.unwrap_or("review"),
+                };
+                let Some(entry) = state.pending.get(id) else {
+                    return Ok(DecisionOutcome::NotPending);
+                };
+                if !matches!(
+                    (&entry.kind, request.decision),
+                    (Kind::Tool(_), ChatDecision::Tool { .. })
+                        | (Kind::Question(_), ChatDecision::Answer { .. })
+                        | (Kind::Plan(_), ChatDecision::Plan { .. })
+                ) {
+                    return Ok(DecisionOutcome::NotPending);
+                }
+                let Some(Pending {
+                    kind, turn, reply, ..
+                }) = state.pending.remove(id)
+                else {
+                    return Ok(DecisionOutcome::NotPending);
+                };
+                match request.decision {
+                    ChatDecision::Tool {
+                        decision: ToolDecision::ApproveAlways,
+                        ..
+                    } => {
+                        let Kind::Tool(key) = kind else {
+                            return Ok(DecisionOutcome::NotPending);
+                        };
+                        state.writes += 1;
+                        let session = session.clone();
+                        Some(tokio::spawn(async move {
+                            let stored = session
+                                .ports
+                                .persist_approval(&session.target, &key)
+                                .await
+                                .is_ok();
+                            if session.finish_write(&turn, &key, stored) {
+                                let _ = reply.send(Reply::Allowed);
+                            }
+                        }))
+                    }
+                    ChatDecision::Tool { decision, .. } => {
+                        if decision == ToolDecision::Approve {
+                            let _ = reply.send(Reply::Allowed);
+                        }
+                        None
+                    }
+                    ChatDecision::Answer { answers, .. } => {
+                        let _ = reply.send(Reply::Answer(Value::Object(answers.clone())));
+                        None
+                    }
+                    ChatDecision::Plan { decision, .. } => {
+                        let Some(started) = &state.started else {
+                            return Ok(DecisionOutcome::NotPending);
+                        };
+                        let mode = started.config.mode;
+                        let outcome = match decision {
+                            PlanDecision::RequestChanges { feedback } => {
+                                state.plan.request_changes(feedback);
+                                PlanOutcome::Changes(feedback.map(str::to_owned))
+                            }
+                            PlanDecision::Approve { .. } | PlanDecision::SelectOption { .. } => {
+                                state.plan.approve(mode);
+                                PlanOutcome::Approved
+                            }
+                        };
+                        let _ = reply.send(Reply::Plan(outcome));
+                        return Ok(DecisionOutcome::PlanResolved {
+                            mode,
+                            notify_client: true,
+                        });
+                    }
+                }
+            };
+            if let Some(task) = persist {
+                let _ = task.await;
+            }
+            Ok(DecisionOutcome::Quiet)
+        })
+    }
+}
+
+impl ReconnectHost for ChatHosts {
+    fn pending<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Option<ReconnectSnapshot>> {
+        Box::pin(async move {
+            let session = self.session(target)?;
+            let state = session.state();
+            if state.pending.is_empty() {
+                return None;
+            }
+            let mut snapshot = ReconnectSnapshot {
+                target: target.clone(),
+                plan: None,
+                interactions: Vec::new(),
+            };
+            for (id, entry) in &state.pending {
+                match &entry.kind {
+                    Kind::Tool(key) => snapshot
+                        .interactions
+                        .push(json!({"interaction_id":id,"kind":"tool","tool_name":key})),
+                    Kind::Question(questions) => snapshot
+                        .interactions
+                        .push(json!({"interaction_id":id,"kind":"question","questions":questions})),
+                    Kind::Plan(plan) => {
+                        snapshot.plan = Some(ReconnectPlan {
+                            content: plan.content.clone(),
+                            allowed_prompts: plan.allowed_prompts.clone(),
+                            source: plan.source.clone(),
+                            options: plan.options.clone(),
+                        })
+                    }
+                }
+            }
+            Some(snapshot)
+        })
     }
 }

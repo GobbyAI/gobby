@@ -629,7 +629,6 @@ fn decisions(provider: &str) -> Fixture {
         },
         LiveConfig {
             mode: ChatMode::Plan,
-            plan_waiting: true,
             provider: Some(provider.into()),
             ..LiveConfig::default()
         },

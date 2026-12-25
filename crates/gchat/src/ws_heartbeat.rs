@@ -92,6 +92,18 @@ impl ChatRuntime {
         Arc::clone(&self.state)
     }
 
+    /// The shared state and ports needed by owned cleanup. Observation, decision,
+    /// reconnect and turn hosts are absent. The caller passes any turn host separately.
+    pub(crate) fn teardown_handle(&self) -> Self {
+        Self {
+            state: self.shared_state(),
+            lifecycle: self.lifecycle.clone(),
+            config_host: self.config_host.clone(),
+            speech: self.speech.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Store a newly opened conversation without replacing an existing binding.
     pub fn register_conversation(&self, id: String, conversation: LiveConversation) {
         self.register_configured_conversation(id, conversation, LiveConfig::default());

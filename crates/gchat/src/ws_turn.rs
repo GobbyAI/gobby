@@ -36,6 +36,7 @@ pub struct TurnIdentity {
     pub session_id: String,
 }
 
+#[derive(Clone)]
 pub struct TurnRequest {
     pub target: TurnIdentity,
     pub request_id: String,
@@ -50,6 +51,7 @@ pub struct TurnRequest {
     pub injected_context: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct TurnSession {
     pub config: LiveConfig,
     pub message_id: String,
@@ -217,11 +219,11 @@ impl ChatRuntime {
             "chat_message" => self.start_turn(connection, host, frame).await,
             "stop_chat" => self.stop_turn(connection, host.as_ref(), frame).await,
             "clear_chat" => {
-                self.clean_turn(connection, host.as_ref(), frame, TurnEnd::Clear)
+                self.clean_turn(connection, host, frame, TurnEnd::Clear)
                     .await
             }
             _ => {
-                self.clean_turn(connection, host.as_ref(), frame, TurnEnd::Delete)
+                self.clean_turn(connection, host, frame, TurnEnd::Delete)
                     .await
             }
         };
@@ -523,7 +525,7 @@ impl ChatRuntime {
     async fn clean_turn(
         &self,
         connection: &WsConnection,
-        host: &dyn TurnHost,
+        host: &Arc<dyn TurnHost>,
         frame: &Value,
         reason: TurnEnd,
     ) -> Result<(), WsHandlerError> {
@@ -531,7 +533,7 @@ impl ChatRuntime {
             return Ok(());
         };
         let lock = self.configuration_lock(&ConfigTarget::Conversation(id.to_owned()));
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
         let session = field(frame, "session_id");
         let target = match self.live_target(id) {
             Some(target) => Some(target),
@@ -564,24 +566,38 @@ impl ChatRuntime {
         if !authorized {
             return error(sender, request_id, "Chat target is unavailable").await;
         }
-        if let Some(target) = target {
-            // SessionEnd runs before teardown (Python session_lifecycle.py:134, :180).
-            self.notify_lifecycle(&target, LifecycleEvent::SessionEnd, json!({}))
-                .await;
-            self.interrupt(&target).await;
-            if let Err(message) = host.end(&target, reason).await {
-                return error(sender, request_id, &message).await;
+        let runtime = self.teardown_handle();
+        let host = host.clone();
+        let conversation = id.to_owned();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            if let Some(target) = target {
+                // SessionEnd runs before teardown (Python session_lifecycle.py:134, :180).
+                runtime
+                    .notify_lifecycle(&target, LifecycleEvent::SessionEnd, json!({}))
+                    .await;
+                runtime.interrupt(&target).await;
+                host.end(&target, reason)
+                    .await
+                    .inspect_err(|_| eprintln!("Chat teardown failed"))?;
             }
-        }
-        {
-            let mut state = self.state();
+            let id = &conversation;
+            let mut state = runtime.state();
             state.conversations.remove(id);
+            state.tool_contexts.remove(id);
             state.pending_configuration.remove(id);
             state.continuation_sources.remove(id);
             state.unsettled_modes.remove(id);
             state
                 .connections
-                .retain(|_, binding| binding.conversation_id != id);
+                .retain(|_, binding| binding.conversation_id != *id);
+            Ok::<_, String>(())
+        });
+        if let Err(message) = task
+            .await
+            .unwrap_or_else(|_| Err("Chat target is unavailable".into()))
+        {
+            return error(sender, request_id, &message).await;
         }
         let kind = if reason == TurnEnd::Delete {
             "chat_deleted"

@@ -186,6 +186,9 @@ impl ChatRuntime {
                 },
             )
             .await?;
+        if outcome == DecisionOutcome::NotPending {
+            return Ok(None);
+        }
         let target = TurnIdentity {
             conversation_id: conversation_id.to_owned(),
             project_id: live.project_id.clone(),
@@ -216,7 +219,6 @@ impl ChatRuntime {
                 return Ok(None);
             }
             config.mode = mode;
-            config.plan_waiting = false;
         }
         // The plan wait resolves once the decision is accepted; AGY's native hook ingress owns
         // it (Python plan_approval.py:76-96).

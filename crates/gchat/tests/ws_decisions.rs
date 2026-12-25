@@ -289,7 +289,6 @@ fn live_runtime(host: Arc<Host>) -> ChatRuntime {
         },
         LiveConfig {
             mode: ChatMode::Plan,
-            plan_waiting: true,
             ..LiveConfig::default()
         },
     );
