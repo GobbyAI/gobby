@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::natives::NativeContext;
-use super::run_lease::{self, RunLease};
+use super::run_lease::RunLease;
 use super::unhealthy_agents::{SweepOwners, active_terminals, held_terminals, sweep_owners};
 use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop};
 use crate::lifecycle::worker_channel::WorkerLink;
