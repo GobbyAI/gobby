@@ -44,6 +44,7 @@ impl gobby_source::merge::MergeResolver for Model {
 struct AdmissionPolicy {
     pool: Arc<Pool>,
     next_owner: std::sync::Mutex<Option<Uuid>>,
+    next_epoch: std::sync::Mutex<Option<i64>>,
 }
 
 impl PreDispatch for AdmissionPolicy {
@@ -57,6 +58,7 @@ impl PreDispatch for AdmissionPolicy {
         _: &'a CanonicalCall,
     ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
         let next_owner = self.next_owner.lock().unwrap().take();
+        let next_epoch = self.next_epoch.lock().unwrap().take();
         Box::pin(async move {
             if let Some(owner) = next_owner {
                 self.pool
@@ -69,6 +71,14 @@ impl PreDispatch for AdmissionPolicy {
                     )
                     .await
                     .unwrap();
+            }
+            if let Some(epoch) = next_epoch {
+                self.pool.get().await.unwrap().execute(
+                    "UPDATE deployment_runtime SET fencing_epoch=$1 WHERE deployment_token='merge-fixture'",
+                    &[&epoch],
+                ).await.unwrap();
+                self.pool
+                    .rebind_fence(WriteFence::new("merge-fixture", epoch));
             }
             Ok(PolicyOutcome::Allow)
         })
@@ -161,6 +171,7 @@ impl Gateway {
         let policy = Arc::new(AdmissionPolicy {
             pool: Arc::clone(&pool),
             next_owner: Default::default(),
+            next_epoch: Default::default(),
         });
         let table = gobby_daemon::serve::backend_table(&registry, &keys, Some(policy.clone()))?;
         let tools = NativeTools::new(
@@ -824,5 +835,174 @@ fn protection_probe_leaves_bare_origin_and_checkout_unchanged() -> Result<()> {
     assert_eq!(git(&origin, &["for-each-ref"])?, before);
     assert_eq!(fs::read(root.join(".git/index"))?, index);
     assert!(git(root, &["status", "--porcelain"])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unassigned_and_foreign_worktrees_refuse_before_metadata_or_git() -> Result<()> {
+    let gateway = Gateway::open()?;
+    let root = &gateway.root;
+    incoming(&gateway, false)?;
+    let metadata = root.join(".gobby");
+    fs::create_dir(&metadata)?;
+    fs::write(
+        metadata.join("project.json"),
+        json!({"id": PROJECT}).to_string(),
+    )?;
+    git(root, &["config", "merge.synthetic.driver", "false"])?;
+    let lock = metadata.join(".project.json.lock");
+    let mut db = connect_readwrite_without_grant(gateway._database.url())?;
+    let other = Uuid::new_v4();
+    let machine = Uuid::parse_str(MACHINE)?;
+    let project = Uuid::parse_str(PROJECT)?;
+    db.execute(
+        "INSERT INTO sessions (id,external_id,machine_id,source,project_id,status)
+         VALUES ($1,'competing-session',$2,'test',$3,'active')",
+        &[&other, &machine, &project],
+    )?;
+    let original = git(root, &["rev-parse", "HEAD"])?;
+    let index = fs::read(root.join(".git/index"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let args = start_args();
+    for owner in [None, Some(other)] {
+        db.execute("UPDATE worktrees SET agent_session_id=$1", &[&owner])?;
+        let refused = runtime.block_on(gateway.call("merge_start", &args));
+        assert_eq!(refused["error_code"], "checkout_refused", "{refused}");
+        assert!(!lock.exists());
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?, original);
+        assert!(!root.join(".git/MERGE_HEAD").exists());
+    }
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM merge_resolutions", &[])?
+            .get::<_, i64>(0),
+        0
+    );
+    db.execute(
+        "UPDATE worktrees SET agent_session_id=$1",
+        &[&Uuid::parse_str(SESSION)?],
+    )?;
+    let refused = runtime.block_on(gateway.call("merge_start", &args));
+    assert_eq!(
+        refused["error_code"], "git_execution_unavailable",
+        "{refused}"
+    );
+    assert!(lock.is_file());
+    git(root, &["config", "--unset", "merge.synthetic.driver"])?;
+    let verified = runtime.block_on(gateway.call(
+        "verify_in_worktree",
+        &json!({"worktree_id":WORKTREE,"command":"git status --porcelain"}),
+    ));
+    assert!(verified["exit_code"] == 0, "{verified}");
+    Ok(())
+}
+
+#[test]
+fn rotated_lease_before_git_cannot_adopt_the_new_epoch() -> Result<()> {
+    let gateway = Gateway::open()?;
+    let root = &gateway.root;
+    incoming(&gateway, false)?;
+    git(root, &["config", "merge.synthetic.driver", "false"])?;
+    let original = git(root, &["rev-parse", "HEAD"])?;
+    let index = fs::read(root.join(".git/index"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    *gateway.policy.next_epoch.lock().unwrap() = Some(2);
+    let refused = runtime.block_on(gateway.call("merge_start", &start_args()));
+    assert_eq!(refused["error_code"], "checkout_refused", "{refused}");
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, original);
+    assert!(!root.join(".git/MERGE_HEAD").exists());
+    let mut db = connect_readwrite_without_grant(gateway._database.url())?;
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM merge_resolutions", &[])?
+            .get::<_, i64>(0),
+        0
+    );
+    git(root, &["config", "--unset", "merge.synthetic.driver"])?;
+    let started = runtime.block_on(gateway.call("merge_start", &start_args()));
+    assert_eq!(started["tier"], "git_auto", "{started}");
+    assert!(root.join(".git/MERGE_HEAD").is_file());
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, original);
+    Ok(())
+}
+
+#[test]
+fn legacy_status_refuses_resolution_moved_after_checkout_admission() -> Result<()> {
+    let gateway = Gateway::open()?;
+    let root = &gateway.root;
+    let metadata = root.join(".gobby");
+    fs::create_dir(&metadata)?;
+    fs::write(
+        metadata.join("project.json"),
+        json!({"id":PROJECT}).to_string(),
+    )?;
+    let sidecar = metadata.join(".project.json.lock");
+    let original = git(root, &["rev-parse", "HEAD"])?;
+    let index = fs::read(root.join(".git/index"))?;
+    let mut db = connect_readwrite_without_grant(gateway._database.url())?;
+    let worktree = Uuid::parse_str(WORKTREE)?;
+    let other = Uuid::new_v4();
+    let resolution = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO worktrees (id,project_id,machine_id,worktree_path,branch_name,status,agent_session_id)
+         SELECT $1,project_id,machine_id,worktree_path || '-other',branch_name,status,agent_session_id
+         FROM worktrees WHERE id=$2", &[&other,&worktree],
+    )?;
+    db.execute(
+        "INSERT INTO merge_resolutions (id,worktree_id,source_branch,target_branch,status)
+         VALUES ($1,$2,'trunk','synthetic-side','pending')",
+        &[&resolution, &worktree],
+    )?;
+    let mut tx = db.transaction()?;
+    tx.query_one(
+        "SELECT id FROM worktrees WHERE id=$1 FOR UPDATE",
+        &[&worktree],
+    )?;
+    let reply = std::thread::scope(|threads| -> Result<Value> {
+        let status = threads.spawn(|| -> Result<Value> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            Ok(runtime.block_on(gateway.call(
+                "merge_status",
+                &json!({"resolution_id":resolution.to_string()}),
+            )))
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !sidecar.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let opened = sidecar.is_file();
+        let moved = if opened {
+            tx.execute(
+                "UPDATE merge_resolutions SET worktree_id=$1 WHERE id=$2",
+                &[&other, &resolution],
+            )
+        } else {
+            Ok(0)
+        };
+        let committed = tx.commit();
+        let reply = status.join().expect("status caller")?;
+        moved?;
+        committed?;
+        anyhow::ensure!(
+            opened,
+            "status never admitted the original checkout: {reply}"
+        );
+        Ok(reply)
+    })?;
+    assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, original);
+    let row = db.query_one(
+        "SELECT worktree_id,git_operation FROM merge_resolutions WHERE id=$1",
+        &[&resolution],
+    )?;
+    assert_eq!(row.get::<_, Uuid>(0), other);
+    assert_eq!(row.get::<_, Option<Value>>(1), None);
     Ok(())
 }
