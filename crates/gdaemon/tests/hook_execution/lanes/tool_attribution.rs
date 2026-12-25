@@ -5,11 +5,12 @@
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -566,6 +567,7 @@ fn node_shell_call(hook: &str) -> Value {
 #[test]
 fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
+    let trigger = Arc::new(EditTrigger::new());
     hub.session(SESSION, EXTERNAL, NODE, "codex", NODE_PROJECT)?;
     connect_readwrite_without_grant(hub.database.url())?.execute(
         "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
@@ -586,6 +588,7 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
         &hub,
         Parts {
             codex: Some(codex_port(&built)),
+            edit_trigger: Some(Arc::clone(&trigger)),
             ..Parts::with(&Recorder::new(allow))
         },
     );
@@ -633,6 +636,7 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
             .try_get::<_, String>(0)?,
     )?;
     assert_eq!(variables["task_edited_files"][TASK], Value::Null);
+    assert!(!trigger.is_ready(Instant::now()));
     let lines = logs.lines();
     assert!(
         lines.iter().any(|line| line.contains("WARN")
