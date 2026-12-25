@@ -1920,6 +1920,7 @@ mod gate {
     use futures_util::future::BoxFuture;
     use gobby_core::deployment::terminal_fence_key;
     use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
     use gobby_core::write_fence::WriteFence;
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2248,6 +2249,23 @@ mod gate {
         .await
     }
 
+    fn with_prior_repair(supervisor: BackendSupervisor) -> (BackendSupervisor, RecoveryProgress) {
+        let progress = RecoveryProgress::new();
+        let driver = RecoveryDriver::new(
+            &[],
+            Vec::new(),
+            Vec::new(),
+            gobby_core::family::FamilyContext::unconfigured(),
+            progress.clone(),
+            gobby_core::bootstrap::RunMode::Standalone,
+            0,
+        );
+        progress.begin_attempt(1);
+        progress.succeed(1, RecoverySlot::MemoryProjectionRepair);
+        progress.succeed(1, RecoverySlot::MemoryDreamReconcile);
+        (supervisor.with_recovery(Arc::new(driver)), progress)
+    }
+
     #[tokio::test]
     async fn lease_lost_between_gate_commit_and_admit_returns_standby() -> anyhow::Result<()> {
         hub_case(async |hub| {
@@ -2258,6 +2276,7 @@ mod gate {
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
+            let (supervisor, progress) = with_prior_repair(supervisor);
             let (stop, stopped) = watch::channel(false);
             let mut supervisor = recording(supervisor, &log, Some(stop));
 
@@ -2272,6 +2291,10 @@ mod gate {
                 log.entries(),
                 entries(&["gate"]),
                 "nothing is admitted after the gate when the lease is lost"
+            );
+            assert!(
+                progress.current().succeeded.is_empty(),
+                "post-gate loss retired repair"
             );
             Ok(())
         })
@@ -2291,6 +2314,7 @@ mod gate {
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
+            let (supervisor, progress) = with_prior_repair(supervisor);
             let (stop, stopped) = watch::channel(false);
             let mut supervisor = recording(supervisor, &log, Some(stop));
 
@@ -2302,6 +2326,10 @@ mod gate {
                 "a lost lease is Standby, never exit 1"
             );
             assert_eq!(log.entries(), entries(&["gate"]), "nothing is admitted");
+            assert!(
+                progress.current().succeeded.is_empty(),
+                "gate loss retired repair"
+            );
             Ok(())
         })
         .await

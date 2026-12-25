@@ -13,15 +13,16 @@ use gobby_core::family::{
     LeaseState, PublishRefused, config_channel,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::recovery_step::{RecoveryProgress, RecoveryRegistry, RecoverySlot};
 use gobby_core::route_family::RouteFamily;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
 use gobby_memory::MemoryFamily;
+use gobby_memory::background::run_reconcile_fixture;
 use gobby_memory::dream::{
     Admission, DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig,
-    MemoryDreamService,
+    DreamServiceError, DreamStoreError, MemoryDreamService,
 };
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -31,6 +32,7 @@ use uuid::Uuid;
 
 use super::driver::RecoveryDriver;
 use super::{SlotOwner, SlotSpec};
+use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::WorkerSession;
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
@@ -91,7 +93,8 @@ struct Process {
     service: Arc<MemoryDreamService<Planner>>,
     pool: Arc<Pool>,
     row: StartupProgress,
-    _lease: watch::Sender<LeaseState>,
+    lease: watch::Sender<LeaseState>,
+    context: FamilyContext,
 }
 
 impl Process {
@@ -145,7 +148,7 @@ impl Process {
             ORDER,
             registry.freeze(),
             Vec::new(),
-            context,
+            context.clone(),
             progress,
             RunMode::Standalone,
             0,
@@ -156,7 +159,8 @@ impl Process {
             service,
             pool,
             row: StartupProgress::new(),
-            _lease: lease,
+            lease,
+            context,
         }
     }
 
@@ -195,13 +199,25 @@ impl Process {
     }
 
     fn claims_dreams(&self) -> bool {
-        let parts = Request::post("/memory/dream")
+        self.claims("/memory/dream")
+    }
+
+    fn claims(&self, path: &str) -> bool {
+        let parts = Request::post(path)
             .extension(HttpAdmission::Admitted(Caller::BreakGlass))
             .body(())
-            .expect("build a dream trigger")
+            .expect("build a memory request")
             .into_parts()
             .0;
         RouteFamily::<()>::claims(&self.family, &parts)
+    }
+
+    async fn admissions(&self) -> (bool, bool, bool) {
+        (
+            self.claims("/api/memories"),
+            self.claims_dreams(),
+            run_reconcile_fixture(&self.context, None).await.is_some(),
+        )
     }
 
     async fn admit(&self) -> Uuid {
@@ -269,6 +285,98 @@ async fn alter(db: &RunDatabase, sql: &'static str) {
     })
     .await
     .expect("join the table change");
+}
+
+async fn check_lease_exit(exit: SupervisorExit, state: LeaseState) {
+    let db = database().await;
+    let process = Process::start(&db).await;
+    process.spawn().await;
+    let open = (true, true, true);
+    let closed = (false, false, false);
+    assert_eq!(process.admissions().await, open, "initial repair");
+    let progress = process
+        .context
+        .extension::<RecoveryProgress>()
+        .expect("progress");
+    let retired = progress.current().spawn;
+    assert_ne!(retired, 0);
+    process.worker_exits();
+    process.lease.send_replace(state);
+    process.driver.after_lifetime(&Ok(exit), &process.row);
+    assert_eq!(process.admissions().await, closed, "at lease exit");
+
+    // A late completion from the old worker must not reopen either route.
+    progress.succeed(retired, RecoverySlot::MemoryProjectionRepair);
+    progress.succeed(retired, RecoverySlot::MemoryDreamReconcile);
+    process.lease.send_replace(LeaseState::Active);
+    let regained = process.admissions().await;
+    assert_eq!(process.status(ORPHAN).await, "interrupted");
+    assert_eq!(
+        regained, closed,
+        "record, dream and background before the new spawn"
+    );
+    assert_eq!(progress.current().spawn, 0);
+    process.spawn().await;
+    assert_eq!(process.admissions().await, open, "fresh repair");
+}
+
+#[tokio::test]
+async fn lease_loss_closes_memory_until_the_next_repair() {
+    check_lease_exit(SupervisorExit::LeaseLost, LeaseState::Lost).await;
+}
+
+#[tokio::test]
+async fn standby_closes_memory_until_the_next_repair() {
+    check_lease_exit(SupervisorExit::Standby, LeaseState::Standby).await;
+}
+
+#[tokio::test]
+async fn terminal_restart_keeps_memory_open_under_the_same_lease() {
+    let db = database().await;
+    let process = Process::start(&db).await;
+    process.spawn().await;
+    process.worker_exits();
+    process
+        .driver
+        .after_lifetime(&Ok(SupervisorExit::RestartTerminals), &process.row);
+    assert_eq!(process.admissions().await, (true, true, true));
+}
+
+#[tokio::test]
+async fn a_request_captured_before_loss_cannot_write_after_rebind() {
+    let db = database().await;
+    let process = Process::start(&db).await;
+    process.spawn().await;
+    let captured = process.pool.capture_fence();
+    assert!(process.claims_dreams());
+    process.worker_exits();
+    process.lease.send_replace(LeaseState::Lost);
+    process
+        .driver
+        .after_lifetime(&Ok(SupervisorExit::LeaseLost), &process.row);
+    process.pool.revoke_fence();
+    alter(
+        &db,
+        "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = 'dream-driver-fixture'",
+    )
+    .await;
+    process.lease.send_replace(LeaseState::Active);
+    process.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    process.spawn().await;
+    assert!(process.claims_dreams());
+    let request = DreamRunRequest {
+        project_id: Some(PROJECT),
+        ..DreamRunRequest::default()
+    };
+    let outcome = captured.scope(process.service.admit(&request)).await;
+    assert!(matches!(
+        outcome,
+        Err(DreamServiceError::Store(DreamStoreError::Transaction(
+            TransactionError::Stale(_)
+        )))
+    ));
+    let fresh = process.admit().await;
+    assert_eq!(process.status(fresh).await, "running");
 }
 
 /// Only a success is remembered for the process, so the next spawn retries a failed reconcile.
