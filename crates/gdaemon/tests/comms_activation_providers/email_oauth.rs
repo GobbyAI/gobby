@@ -4,6 +4,8 @@
 #[path = "../../../gcomms/src/email/test_smtp.rs"]
 mod test_smtp;
 
+mod recorded_sends;
+
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener};
