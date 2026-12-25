@@ -30,10 +30,10 @@ class _Writer:
         self.closed = False
 
     def write(self, data: bytes) -> object:
-        if self.write_error is not None:
-            raise self.write_error
         self.writes.append(data)
         self.write_queue.put_nowait(data)
+        if self.write_error is not None:
+            raise self.write_error
         return None
 
     async def drain(self) -> object:
@@ -636,13 +636,13 @@ async def test_reader_decodes_large_reply_and_fails_over_cap(
 
 @pytest.mark.asyncio
 async def test_commit_transport_error_reports_written_state() -> None:
-    write_client = HostClient(
-        asyncio.StreamReader(),
-        _Writer(write_error=BrokenPipeError("write failed")),
-    )
+    writer = _Writer()
+    write_client = HostClient(asyncio.StreamReader(), writer)
+    await write_client.close()
     with pytest.raises(CommitTransportError) as before_write:
         await write_client.spawn_commit("terminal-1", "spawn-1", 30_000)
     assert before_write.value.request_written is False
+    assert not writer.writes
 
     reader = asyncio.StreamReader()
     read_writer = _Writer()
@@ -660,6 +660,20 @@ async def test_commit_transport_error_reports_written_state() -> None:
     other_reader.feed_eof()
     with pytest.raises(HostUnavailableError):
         await HostClient(other_reader, _Writer()).ping()
+
+
+@pytest.mark.asyncio
+async def test_synchronous_commit_loss_is_marked_written() -> None:
+    writer = _Writer(write_error=BrokenPipeError("synthetic synchronous write failure"))
+    client = HostClient(asyncio.StreamReader(), writer)
+    try:
+        with pytest.raises(CommitTransportError) as error:
+            await client.spawn_commit("terminal-1", "spawn-1", 30_000)
+        assert (await writer.next_write())["method"] == "spawn_commit"
+        assert client.closed and not client._pending and not client._commit_write_states
+        assert error.value.request_written is True
+    finally:
+        await client.close()
 
 
 def test_raise_for_payload_preserves_structured_error() -> None:
