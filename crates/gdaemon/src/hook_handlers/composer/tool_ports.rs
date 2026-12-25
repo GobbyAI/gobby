@@ -625,7 +625,7 @@ fn error_class(error: &anyhow::Error) -> String {
                     TransactionError::Server(error) | TransactionError::IndeterminateCommit(error),
                 ) => Some(database_error_class(error)),
                 Some(TransactionError::DeadlinePassed) => Some("deadline passed".into()),
-                Some(_) => Some("transaction refused".into()),
+                Some(_) => Some("transaction error".into()),
                 None => cause
                     .downcast_ref::<PoolError>()
                     .map(|error| pool_error_class(error).into())

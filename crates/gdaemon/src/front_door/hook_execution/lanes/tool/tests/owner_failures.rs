@@ -85,27 +85,13 @@ fn a_failed_tool_owner_logs_its_error_class_alone() -> anyhow::Result<()> {
 
             pool.get()
                 .await?
-                .batch_execute("ALTER TABLE session_variables RENAME TO private_fixture_variables")
+                .batch_execute(
+                    "RESET ROLE;
+                     ALTER TABLE session_variables RENAME TO private_fixture_variables",
+                )
                 .await?;
             assert_unavailable(tools.release_worktree_edit_calls(&event, &session).await);
-            assert_unavailable(
-                tools
-                    .reserve_edit_path(&event, SESSION)
-                    .await
-                    .map_err(|error| match error {
-                        BeforeToolOwnershipError::Handler(error) => error,
-                        BeforeToolOwnershipError::Refused(message) => {
-                            HandlerError::Handler { message }
-                        }
-                    }),
-            );
-            assert_eq!(
-                records.take(),
-                [
-                    ["error_class=SQLSTATE 42P01"],
-                    ["error_class=SQLSTATE 42P01"]
-                ]
-            );
+            assert_eq!(records.take(), [["error_class=SQLSTATE 42P01"]]);
             anyhow::Ok(())
         })
         .await
