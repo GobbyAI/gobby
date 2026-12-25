@@ -158,6 +158,19 @@ fn a_provider_refuses_an_otherwise_allowed_request_on_metadata_refusal() {
     );
 }
 
+#[test]
+fn a_provider_refuses_an_unmatched_tool_on_metadata_refusal() {
+    let input = Map::new();
+    let tools = [ApprovalTool {
+        name: "Edit",
+        input: &input,
+    }];
+    assert_eq!(
+        provider_permission(&tools, &[], &[], Err(MetadataRefusal::Malformed)),
+        ProviderPermission::Refuse,
+    );
+}
+
 #[derive(Deserialize)]
 struct InputCapture {
     input_cases: InputCases,
