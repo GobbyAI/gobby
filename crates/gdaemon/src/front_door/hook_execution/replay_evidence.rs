@@ -17,6 +17,7 @@ use gobby_workflows::{
 use serde_json::json;
 use uuid::Uuid;
 
+use super::lanes::ClearScan;
 use super::session_claim::ProvenClaim;
 use super::steps::Translator;
 use crate::codex_thread_seat::ThreadSeat;
@@ -31,6 +32,8 @@ pub(in crate::front_door::hook_execution) struct DeliveryCaller {
     pub revived: bool,
     /// What the claim decided about the TUI of a thread on a shared Codex host.
     pub seat: Option<ThreadSeat>,
+    /// The process capture that decision may rest on.
+    pub scan: ClearScan,
 }
 
 impl DeliveryCaller {
@@ -38,12 +41,14 @@ impl DeliveryCaller {
         peer: Option<VerifiedSocketPeer>,
         proven: Option<&ProvenClaim>,
         seat: Option<ThreadSeat>,
+        scan: ClearScan,
     ) -> Self {
         Self {
             peer,
             claim: proven.and_then(ProvenClaim::owner),
             revived: proven.is_some_and(ProvenClaim::revived),
             seat,
+            scan,
         }
     }
 }
@@ -65,7 +70,7 @@ impl AdmittedHookDelivery {
             spool_key: None,
             detached_replay: false,
             replay: KeylessBeginReplay { enqueued_at: None },
-            caller: DeliveryCaller::new(None, None, None),
+            caller: DeliveryCaller::default(),
             receipt_id: None,
             mutation_scope: None,
         }

@@ -48,7 +48,7 @@ use crate::hook_startup_registration::HookStartupRegistration;
 mod seat_processes;
 mod thread_seat;
 
-pub use seat_processes::ClearRollout;
+pub use seat_processes::{ClearRollout, ClearScan};
 pub(in crate::front_door::hook_execution) use thread_seat::ThreadHook;
 
 /// The start lane's owned parts, built once from the shared handles.
@@ -78,6 +78,8 @@ pub struct StartDelivery<'a> {
     pub caller: Option<LocalStartCaller<'a>>,
     /// The hook's paths, for a Codex `/clear` alone; without them no predecessor is proved.
     pub clear: Option<ClearRollout<'a>>,
+    /// The process capture the claim may already have decided on.
+    pub scan: &'a ClearScan,
 }
 
 /// The owners one SessionStart borrows, kept for the whole dispatch.
@@ -145,10 +147,10 @@ impl StartLane {
             let marks = HookStartupRegistration::new(&self.pool, input.rows);
             if let Some(caller) = input.caller {
                 let seats = match &input.clear {
-                    Some(clear) => SeatCapture::take(clear.cwd).await,
+                    Some(clear) => input.scan.capture(clear.cwd).await,
                     None => None,
                 };
-                let processes = seats.as_ref().map(SeatCapture::processes);
+                let processes = seats.map(SeatCapture::processes);
                 let owner = HubClearSeat::new(&self.pool, self.hub, folders.roots().into());
                 let clear = match (&input.clear, &seats, &processes) {
                     (Some(clear), Some(seats), Some(processes)) => Some(ClearStartLookup {
@@ -161,6 +163,10 @@ impl StartLane {
                     _ => None,
                 };
                 authority = authority.prove_local_cli(&self.pool, caller, clear).await?;
+                // A void capture has already said so.
+                if seats.is_some() && authority.clear_pending() {
+                    tracing::warn!("A clear ends no session: no predecessor matches its window");
+                }
             }
             let store = self.terminal_store(input.status.clone(), input.turns);
             let terminal = TerminalOwner::new(store, authority.cli());

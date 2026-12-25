@@ -68,7 +68,7 @@ use answer::{LaneHold, broadcast};
 use binding_reads::{bound_session, proven_session};
 pub use failures::project_error;
 use failures::{failed, failed_pass, registration_error, unavailable};
-use lanes::{LaneHandles, Lanes, SweepMode};
+use lanes::{ClearScan, LaneHandles, Lanes, SweepMode};
 pub use ports::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsFactory, CodexObservationsPort,
     CwdMarkerCheckouts, DroidSessionsRoot, GrokSessionsRoot, ReceiptStore, RulePass,
@@ -241,6 +241,7 @@ impl HookExecution {
         // Python lets a replayed hook's rules call (recorded difference).
         let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
         let mut seat = None;
+        let scan = ClearScan::default();
         let Attribution {
             session: platform_session_id,
             proven: proven_session_id,
@@ -262,7 +263,7 @@ impl HookExecution {
                     .carry_compaction(&moved.from, &moved.to, moved.project);
             }
             let lane = self.door().map(|door| door.lanes.session_start());
-            (*proven, seat) = claim(&pool, &rows, lane, &caller, &mut envelope).await?;
+            (*proven, seat) = claim(&pool, &rows, lane, &caller, &scan, &mut envelope).await?;
             attributed_session(
                 &pool,
                 &rows,
@@ -371,7 +372,7 @@ impl HookExecution {
             codex,
             hub,
             row: codex_row,
-            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat),
+            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat, scan),
             telemetry: Telemetry::global(),
         });
         let empty = AdapterOutcome {

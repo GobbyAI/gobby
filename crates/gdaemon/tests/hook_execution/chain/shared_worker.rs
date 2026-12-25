@@ -24,8 +24,8 @@ use super::super::lanes::session_start::admission::{
 };
 use super::super::proven_pane::{Cli, Shell, live_pane};
 use super::super::{
-    Built, CodexObservationsPort, Delivery, EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder,
-    RuleDriver, SESSION, allow, binding, codex_port, node, run,
+    Built, CodexObservationsPort, Delivery, EXTERNAL, HUB, Hub, Logs, NODE, PROJECT, Parts,
+    Recorder, RuleDriver, SESSION, allow, binding, codex_port, node, run,
 };
 use super::{CLI_START, OTHER_PID, OWNER_PID, Owner, OwnerSeen};
 
@@ -447,22 +447,24 @@ fn from_host(hook_type: &'static str, input: Value, host: Cli) -> Delivery {
 /// Sends the start of a new thread that a `/clear` on the shared host made, and nothing after it.
 /// Returns the terminal context its row then stores.
 fn clear(hub: &Hub, host: Cli) -> Result<Value> {
-    clear_with(hub, host, cleared_thread(hub)?, codex_port(&Arc::default()))
+    let port = codex_port(&Arc::default());
+    clear_with(hub, host, cleared_thread(hub)?, &hub.project_dir, port)
 }
 
-/// [`clear`] to the thread `id`, through a door whose Codex observations come from `port`. The
-/// door asks for them after it has decided the thread's seat and before the start lane proves the
-/// predecessor.
+/// [`clear`] in `cwd` to the thread `id`, through a door whose Codex observations come from
+/// `port`. The door asks for them after it has decided the thread's seat and before the start lane
+/// proves the predecessor.
 fn clear_with(
     hub: &Hub,
     host: Cli,
     (id, rollout): (String, PathBuf),
+    cwd: &str,
     port: CodexObservationsPort,
 ) -> Result<Value> {
     let input = json!({
         "session_id": id,
         "transcript_path": rollout,
-        "cwd": hub.project_dir,
+        "cwd": cwd,
         "machine_id": HUB,
         "hook_event_name": "SessionStart",
         "source": "clear",
@@ -632,11 +634,60 @@ fn a_window_that_opens_during_a_clear_leaves_no_session_behind() -> Result<()> {
             build(scope, hub, row, limits)
         }))
     };
-    let recorded = clear_with(&hub, host.cli, (id, rollout), port)?;
+    let recorded = clear_with(&hub, host.cli, (id, rollout), &hub.project_dir, port)?;
 
     assert!(opened.lock().expect("the second window").is_some());
     assert_eq!(recorded["parent_pid"], json!(tui.cli.pid));
     assert_eq!(stored(&hub, &FIRST)?.0, "expired");
+    Ok(())
+}
+
+/// A clear that ends no session is answered all the same, leaves the old session as it was, and
+/// says why in one warning that names no path and no thread. A directory that is gone voids the
+/// process capture; a pid no TUI has leaves the capture without a predecessor.
+#[test]
+fn a_clear_that_ends_no_session_says_why_once() -> Result<()> {
+    for (void, why) in [
+        (true, "its process capture is void"),
+        (false, "no predecessor matches its window"),
+    ] {
+        let hub = start_hub()?;
+        ensure_capability_signing_key(&hub.home)?;
+        let codex = CodexDir::in_project(&hub)?;
+        let (host, tui) = (codex.host()?, codex.tui(&FIRST)?);
+        let pid = if void { tui.cli.pid } else { OTHER_PID };
+        let seat = json!({"parent_pid": pid, "parent_create_time": tui.cli.birth});
+        seed_thread(&hub, &FIRST, host.cli, &tui, &seat)?;
+        let before = stored(&hub, &FIRST)?;
+        let cwd = if void {
+            format!("{}/gone", hub.project_dir)
+        } else {
+            hub.project_dir.clone()
+        };
+        let (id, rollout) = cleared_thread(&hub)?;
+
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let port = codex_port(&Arc::default());
+        let recorded = tracing::subscriber::with_default(subscriber, || {
+            clear_with(&hub, host.cli, (id.clone(), rollout), &cwd, port)
+        })?;
+
+        assert_ne!(recorded["parent_pid"], json!(tui.cli.pid), "{why}");
+        assert_eq!(stored(&hub, &FIRST)?, before, "{why}");
+        let lines = logs.lines().into_iter();
+        let warned: Vec<_> = lines
+            .filter(|line| line.contains("A clear ends no session"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{why}: {warned:?}");
+        assert!(warned[0].contains(why), "{warned:?}");
+        assert!(!warned[0].contains(&hub.project_dir) && !warned[0].contains(&id));
+    }
     Ok(())
 }
 

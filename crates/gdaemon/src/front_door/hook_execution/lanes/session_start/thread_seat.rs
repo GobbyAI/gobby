@@ -7,10 +7,9 @@ use gobby_ingress::sessions::seat_search::{Seat, SeatOwner};
 use gobby_sessions::hook_rows::HookRows;
 use gobby_workflows::event::SessionSource;
 use serde_json::Value;
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use super::seat_processes::{ClearRollout, SeatCapture, live_thread_processes};
+use super::seat_processes::{ClearRollout, ClearScan, live_thread_processes};
 use super::{HubClearSeat, StartLane};
 use crate::codex_thread_seat::{
     CodexProcess, PaneBinding, SeatHook, ThreadSeat, ThreadSeatFacts, ThreadSeatRequest,
@@ -26,6 +25,7 @@ pub(in crate::front_door::hook_execution) struct ThreadHook<'a> {
     pub kind: SeatHook,
     pub host_pid: u32,
     pub clear: Option<ClearRollout<'a>>,
+    pub scan: &'a ClearScan,
 }
 
 struct LiveSeatFacts<'a> {
@@ -34,7 +34,7 @@ struct LiveSeatFacts<'a> {
     /// The thread's own row, or nil when it has none.
     own_row: Uuid,
     clear: Option<ClearRollout<'a>>,
-    capture: OnceCell<Option<SeatCapture>>,
+    scan: &'a ClearScan,
 }
 
 impl ThreadSeatFacts for LiveSeatFacts<'_> {
@@ -75,8 +75,7 @@ impl ThreadSeatFacts for LiveSeatFacts<'_> {
             let Some(clear) = &self.clear else {
                 return Ok(false);
             };
-            let capture = self.capture.get_or_init(|| SeatCapture::take(clear.cwd));
-            let Some(capture) = capture.await else {
+            let Some(capture) = self.scan.capture(clear.cwd).await else {
                 return Ok(false);
             };
             let folders = self.lane.folders();
@@ -136,7 +135,7 @@ impl StartLane {
             rows,
             own_row: own.map_or(Uuid::nil(), |row| row.id),
             clear: hook.clear,
-            capture: OnceCell::new(),
+            scan: hook.scan,
         };
         let request = ThreadSeatRequest {
             thread_id: hook.thread_id,
