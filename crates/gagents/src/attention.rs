@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::FramePublisher;
-use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
+use gobby_core::postgres_pool::{
+    FenceCapture, FromRow, Pool, RowError, Transaction, TransactionError,
+};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -18,7 +20,7 @@ mod roster;
 mod subject;
 
 pub use roster::{AttentionRoster, RosterEntry, RosterScope, RosterTask};
-pub(crate) use subject::AttentionSubject;
+pub use subject::AttentionSubject;
 
 /// Read the stored turn start for the exact session, including legacy UTC timestamps.
 pub async fn turn_started_at(
@@ -330,9 +332,11 @@ impl AttentionStore {
         let cursor = Arc::clone(&self.inner.cursor).lock_owned().await;
         let store = Arc::clone(&self.inner);
         let request = PendingTransition::from(request);
-        tokio::spawn(async move { store.apply(cursor, request, payload).await })
-            .await
-            .map_err(DomainError::internal)?
+        tokio::spawn(FenceCapture::carry(async move {
+            store.apply(cursor, request, payload).await
+        }))
+        .await
+        .map_err(DomainError::internal)?
     }
 
     /// Mark a matching blocked episode seen while preserving the locked row's facts.
@@ -377,11 +381,11 @@ impl AttentionStore {
         let entry_id = entry_id.to_owned();
         let attention_id = attention_id.to_owned();
         // The admitted task owns the cursor through commit and publication.
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             store
                 .apply_episode(cursor, &entry_id, &attention_id, action, subject)
                 .await
-        })
+        }))
         .await
         .map_err(DomainError::internal)?
     }
@@ -401,7 +405,8 @@ impl AttentionStore {
         let text = text.to_owned();
         // As with durable transitions, the accepted mutation retains the cursor
         // through publication if its caller stops waiting.
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
+            store.require_lease().await?;
             let (now, instant) = (store.clock)();
             let entry = MetadataEntry {
                 text,
@@ -412,10 +417,10 @@ impl AttentionStore {
             store
                 .publish_metadata(&mut cursor, &entry_id, Some(&metadata), now)
                 .await;
-            metadata
-        })
+            Ok(metadata)
+        }))
         .await
-        .map_err(DomainError::internal)
+        .map_err(DomainError::internal)?
     }
 
     pub async fn get_metadata(&self, entry_id: &str) -> Option<AttentionMetadata> {
@@ -429,18 +434,19 @@ impl AttentionStore {
         let mut cursor = Arc::clone(&self.inner.cursor).lock_owned().await;
         let store = Arc::clone(&self.inner);
         let entry_id = entry_id.to_owned();
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
+            store.require_lease().await?;
             if cursor.metadata.remove(&entry_id).is_none() {
-                return false;
+                return Ok(false);
             }
             let (now, _) = (store.clock)();
             store
                 .publish_metadata(&mut cursor, &entry_id, None, now)
                 .await;
-            true
-        })
+            Ok(true)
+        }))
         .await
-        .map_err(DomainError::internal)
+        .map_err(DomainError::internal)?
     }
 
     pub async fn snapshot(&self) -> Result<AttentionSnapshot, DomainError> {
@@ -504,6 +510,15 @@ async fn load_snapshot_states(
 }
 
 impl StoreInner {
+    /// Metadata is kept in memory, so an empty guarded transaction proves the daemon's lease
+    /// before any of it changes.
+    async fn require_lease(&self) -> Result<(), DomainError> {
+        self.pool
+            .transaction::<_, TransactionError, _>(None, async |_| Ok(()))
+            .await
+            .map_err(DomainError::internal)
+    }
+
     async fn apply_episode(
         &self,
         mut cursor: OwnedMutexGuard<Cursor>,

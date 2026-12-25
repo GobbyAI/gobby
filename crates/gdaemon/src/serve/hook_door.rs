@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gobby_agents::attention::AttentionStore;
+use gobby_agents::host::SharedAttentionHost;
 use gobby_agents::messaging::wake::LiveWakeDispatcher;
 use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
@@ -113,7 +114,8 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
         RouteBackend::Proxy
     };
     let door = hook_extensions_with_backend(inputs, &mut parts.extensions, backend).await;
-    parts.extensions.insert_shared(wake_host);
+    parts.extensions.insert_shared(Arc::clone(&wake_host));
+    parts.extensions.insert(SharedAttentionHost(wake_host));
     if let Some(feed) = composer_feed {
         parts.extensions.insert(feed);
     }
@@ -123,6 +125,9 @@ pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
     });
     let hold_open_interactions = interactions(ctx, parts).await;
     if let Some(handles) = handles {
+        parts
+            .extensions
+            .insert_shared(Arc::clone(&handles.attention));
         parts.extensions.insert(LaneHandles {
             drain: lane_drain,
             hold_open_interactions,

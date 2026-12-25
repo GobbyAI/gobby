@@ -142,7 +142,7 @@ pub(super) struct PaneIdentity {
 }
 
 impl PaneIdentity {
-    fn of(terminal: &Terminal) -> Self {
+    pub(super) fn of(terminal: &Terminal) -> Self {
         Self {
             id: terminal.id,
             machine_id: terminal.machine_id,
@@ -154,7 +154,7 @@ impl PaneIdentity {
     }
 
     /// `terminal` is this pane, live: no replacement attempt, process, host or locator.
-    fn is_live(&self, terminal: &Terminal) -> bool {
+    pub(super) fn is_live(&self, terminal: &Terminal) -> bool {
         terminal.state == State::Live
             && terminal.id == self.id
             && terminal.machine_id == self.machine_id

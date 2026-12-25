@@ -28,7 +28,7 @@ mod lifecycle;
 mod relay;
 mod sizing;
 
-pub(crate) use attach::require_machine_owned;
+pub use attach::require_machine_owned;
 pub use host::HostAttach;
 pub use lifecycle::TerminalWs;
 

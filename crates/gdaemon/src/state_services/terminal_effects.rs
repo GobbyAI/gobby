@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use gobby_terminals::repository::Terminal;
 use gobby_terminals::turn_observer::OperatorWriteOutcome;
-use gobby_terminals::write::{BoxFuture, Delivery, Kind, Runtime, Stage, Step, WriteFailure};
+use gobby_terminals::write::{
+    BoxFuture, Delivery, Kind, PromptIdentity, Runtime, Stage, Step, WriteFailure,
+};
 use gobby_terminals::ws::OperatorWrite;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -239,6 +241,27 @@ impl Runtime for NodeRuntime {
         terminal: &'a Terminal,
         step: &'a Step,
     ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        self.send(terminal, step, None)
+    }
+
+    /// The node compares the prompt with its pane under the run's turn, before it types.
+    fn write_answer<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        prompt: &'a PromptIdentity,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        self.send(terminal, step, Some(prompt))
+    }
+}
+
+impl NodeRuntime {
+    fn send<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        prompt: Option<&'a PromptIdentity>,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
         Box::pin(async move {
             let kind = match step.kind {
                 Kind::Text => WriteKind::Text,
@@ -257,9 +280,8 @@ impl Runtime for NodeRuntime {
                     kind,
                     data: step.payload.clone(),
                     submit: step.submit,
-                    // A tool write answers no attention prompt.
-                    attention_id: None,
-                    fingerprint: None,
+                    attention_id: prompt.map(|prompt| prompt.attention_id.clone()),
+                    fingerprint: prompt.map(|prompt| prompt.fingerprint.clone()),
                 },
             });
             let reply = internal_api::dispatch(
