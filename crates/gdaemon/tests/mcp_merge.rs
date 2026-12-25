@@ -3,11 +3,13 @@
 use super::*;
 use crate::ag4_checkouts_sync::git;
 use anyhow::Result;
-use gobby_core::admission::Caller;
-use gobby_core::mcp::LauncherScope;
+use axum::http::{HeaderMap, HeaderValue, Request};
+use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_daemon::mcp::authority::DaemonOwnedAuthority;
-use gobby_daemon::mcp::cancel::{CallEntry, InProcessCall, Registry, Upstream};
+use gobby_core::write_fence::WriteFence;
+use gobby_daemon::front_door::internal_call::VerifiedCredential;
+use gobby_daemon::mcp::caller_sessions::HubCallerSessions;
+use gobby_daemon::mcp::cancel::{CallEntry, EntryCall, Registry, Upstream};
 use std::fs;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -20,6 +22,40 @@ const PROJECT: &str = "a8138497-8b77-59fd-8b1a-bddf5933d222";
 const WORKTREE: &str = "d1000254-4000-4f00-8a01-000000000001";
 
 struct NativeOnly;
+
+struct AdmissionPolicy {
+    pool: Arc<Pool>,
+    next_owner: std::sync::Mutex<Option<Uuid>>,
+}
+
+impl PreDispatch for AdmissionPolicy {
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
+    fn before<'a>(
+        &'a self,
+        _: &'a CallContext,
+        _: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        let next_owner = self.next_owner.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(owner) = next_owner {
+                self.pool
+                    .get()
+                    .await
+                    .unwrap()
+                    .execute(
+                        "UPDATE machines SET owner_user_id=$1 WHERE id=$2",
+                        &[&owner, &Uuid::parse_str(MACHINE).unwrap()],
+                    )
+                    .await
+                    .unwrap();
+            }
+            Ok(PolicyOutcome::Allow)
+        })
+    }
+}
 
 impl Upstream for NativeOnly {
     fn send<'a>(
@@ -34,6 +70,8 @@ impl Upstream for NativeOnly {
 
 struct Gateway {
     entry: CallEntry,
+    policy: Arc<AdmissionPolicy>,
+    pool: Arc<Pool>,
     root: PathBuf,
     _home: TempDir,
     _database: gobby_test_support::database::RunDatabase,
@@ -59,7 +97,9 @@ impl Gateway {
         git(&root, &["commit", "-am", "trunk"])?;
         let mut db = connect_readwrite_without_grant(database.url())?;
         db.batch_execute(&format!(
-            "INSERT INTO users (id,email,name,password_hash) VALUES ('{USER}','merge@example.test','Fixture','fixture');
+            "INSERT INTO deployment_runtime (deployment_token,fencing_epoch,grant_signing_secret)
+               VALUES ('merge-fixture',1,'fixture-signing-placeholder');
+             INSERT INTO users (id,email,name,password_hash) VALUES ('{USER}','merge@example.test','Fixture','fixture');
              INSERT INTO machines (id,hostname,owner_user_id) VALUES ('{MACHINE}','merge-fixture','{USER}');
              INSERT INTO projects (id,name) VALUES ('{PROJECT}','merge-fixture');
              INSERT INTO sessions (id,external_id,machine_id,source,project_id,status)
@@ -71,27 +111,38 @@ impl Gateway {
             &[&Uuid::parse_str(WORKTREE)?, &Uuid::parse_str(PROJECT)?, &Uuid::parse_str(MACHINE)?, &root.to_str().expect("fixture path")],
         )?;
         drop(db);
-        let pool = Arc::new(Pool::build(
-            database.url(),
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-merge-gateway".into(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )?);
+        let pool = Arc::new(
+            Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-merge-gateway".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?
+            .with_fence(WriteFence::new("merge-fixture", 1)),
+        );
         let mut services = Extensions::new();
         services.insert(TemplatesHome(path));
         let registry = production_registry(&mut ServeDeps {
             composer_release: None,
-            pool,
+            pool: Arc::clone(&pool),
             services: &mut services,
             worker_ops: gobby_daemon::lifecycle::worker_ops::WorkerOps::new(
                 tokio::sync::watch::channel(None).1,
             ),
         })?;
         let keys = MERGE_TOOLS.map(|(tool, _)| ToolKey::new(SERVER, tool));
-        let table = gobby_daemon::serve::backend_table(&registry, &keys, Some(Arc::new(AllowAll)))?;
-        let tools = NativeTools::new(registry, table, Arc::new(NoSessions));
+        let policy = Arc::new(AdmissionPolicy {
+            pool: Arc::clone(&pool),
+            next_owner: Default::default(),
+        });
+        let table = gobby_daemon::serve::backend_table(&registry, &keys, Some(policy.clone()))?;
+        let tools = NativeTools::new(
+            registry,
+            table,
+            Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
+        );
         let entry = CallEntry::new(
             Arc::new(tools),
             Arc::new(Registry::new()),
@@ -99,6 +150,8 @@ impl Gateway {
         );
         Ok(Self {
             entry,
+            policy,
+            pool,
             root,
             _home: home,
             _database: database,
@@ -106,23 +159,55 @@ impl Gateway {
     }
 
     async fn call(&self, tool: &str, args: &Value) -> Value {
-        let authority = DaemonOwnedAuthority::from_caller(&Caller::DaemonOwned {
-            pipeline_execution_id: Some("merge-fixture".into()),
-            launcher: LauncherScope::bound(Some(USER.into())),
-        })
-        .expect("verified fixture launcher");
-        self.entry
-            .call_in_process(InProcessCall {
-                authority,
-                session_id: Some(SESSION),
-                project_id: Some(PROJECT),
+        self.call_as(tool, args, SESSION, SESSION, PROJECT, MACHINE, true)
+            .await
+    }
+
+    async fn call_as(
+        &self,
+        tool: &str,
+        args: &Value,
+        dispatch_session: &str,
+        session: &str,
+        project: &str,
+        machine: &str,
+        verified: bool,
+    ) -> Value {
+        let (mut inbound, ()) = Request::new(()).into_parts();
+        inbound
+            .extensions
+            .insert(Admission::Admitted(Caller::Agent(AgentClaims {
+                kind: "session".into(),
+                session_id: session.into(),
+                project_id: project.into(),
+                machine_id: machine.into(),
+                agent_run_id: None,
+                managed_execution_id: None,
+                iat: 0,
+                exp: i64::MAX,
+            })));
+        if verified {
+            inbound.extensions.insert(VerifiedCredential::Bearer {
+                authorization: HeaderValue::from_static("Bearer fixture-session-token"),
+                bound: HeaderMap::new(),
+            });
+        }
+        self.pool
+            .capture_fence()
+            .scope(self.entry.call(EntryCall {
+                inbound: &inbound,
+                scope: None,
+                call_id: None,
+                session_ref: dispatch_session,
+                project: Some(PROJECT),
                 call: CanonicalCall {
                     server: SERVER.into(),
                     tool: tool.into(),
                     arguments: args.as_object().expect("recorded arguments").clone(),
                 },
-            })
+            }))
             .await
+            .expect("registered dispatch session")
     }
 }
 
@@ -259,6 +344,98 @@ fn gateway_checks_the_registered_session_before_starting_a_merge() -> Result<()>
         "UPDATE worktrees SET agent_session_id=$1 WHERE id=$2",
         &[&Uuid::parse_str(SESSION)?, &Uuid::parse_str(WORKTREE)?],
     )?;
+    let other = other.to_string();
+    let foreign = Uuid::new_v4().to_string();
+    let foreign_machine = Uuid::parse_str(&foreign)?;
+    db.execute(
+        "INSERT INTO machines (id,hostname,owner_user_id) VALUES ($1,'foreign-machine',$2)",
+        &[&foreign_machine, &Uuid::parse_str(USER)?],
+    )?;
+    for (dispatch, session, project, machine, verified) in [
+        (other.as_str(), other.as_str(), PROJECT, MACHINE, true),
+        (SESSION, other.as_str(), PROJECT, MACHINE, true),
+        (SESSION, SESSION, foreign.as_str(), MACHINE, true),
+        (SESSION, SESSION, PROJECT, foreign.as_str(), true),
+        (SESSION, SESSION, PROJECT, MACHINE, false),
+    ] {
+        let refused = runtime.block_on(gateway.call_as(
+            "merge_start",
+            &args,
+            dispatch,
+            session,
+            project,
+            machine,
+            verified,
+        ));
+        assert_eq!(refused["success"], false, "{refused}");
+        assert!(refused["error_code"].is_string(), "{refused}");
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        assert_eq!(fs::read_to_string(root.join("README.md"))?, "trunk\n");
+        assert!(!root.join(".git/MERGE_HEAD").exists());
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM merge_resolutions", &[])?
+                .get::<_, i64>(0),
+            0
+        );
+    }
+    let session = Uuid::parse_str(SESSION)?;
+    let machine = Uuid::parse_str(MACHINE)?;
+    let user = Uuid::parse_str(USER)?;
+    let wrong_owner = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO users (id,email,name,password_hash) VALUES ($1,'other@example.test','Other','fixture')",
+        &[&wrong_owner],
+    )?;
+    for (status, owner) in [("expired", user), ("active", wrong_owner)] {
+        db.execute(
+            "UPDATE sessions SET status=$1 WHERE id=$2",
+            &[&status, &session],
+        )?;
+        *gateway.policy.next_owner.lock().unwrap() = Some(owner);
+        let refused = runtime.block_on(gateway.call("merge_start", &args));
+        assert_eq!(
+            db.query_one(
+                "SELECT owner_user_id FROM machines WHERE id=$1",
+                &[&machine]
+            )?
+            .get::<_, Uuid>(0),
+            owner
+        );
+        assert_eq!(refused["success"], false, "{refused}");
+        assert!(refused["error_code"].is_string(), "{refused}");
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        assert_eq!(fs::read_to_string(root.join("README.md"))?, "trunk\n");
+        assert!(!root.join(".git/MERGE_HEAD").exists());
+        assert_eq!(
+            db.query_one("SELECT count(*) FROM merge_resolutions", &[])?
+                .get::<_, i64>(0),
+            0
+        );
+    }
+    db.execute(
+        "UPDATE machines SET owner_user_id=$1 WHERE id=$2",
+        &[&user, &machine],
+    )?;
+    db.execute(
+        "UPDATE deployment_runtime SET fencing_epoch=2 WHERE deployment_token='merge-fixture'",
+        &[],
+    )?;
+    let stale = runtime.block_on(gateway.call("merge_start", &args));
+    assert_eq!(stale["success"], false, "{stale}");
+    assert!(stale["error_code"].is_string(), "{stale}");
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    assert_eq!(fs::read_to_string(root.join("README.md"))?, "trunk\n");
+    assert!(!root.join(".git/MERGE_HEAD").exists());
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM merge_resolutions", &[])?
+            .get::<_, i64>(0),
+        0
+    );
+    gateway
+        .pool
+        .rebind_fence(WriteFence::new("merge-fixture", 2));
     let started = runtime.block_on(gateway.call("merge_start", &args));
     let expected = &case["response"];
     assert_eq!(started["conflicts"], expected["conflicts"], "{started}");
