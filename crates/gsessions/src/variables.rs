@@ -49,13 +49,37 @@ const SKILL_LISTS: [&str; 3] = [
     "claimed_task_extra_skills",
     "additional_skills",
 ];
+/// The runtime's records of who edited what. Activating a definition neither writes nor
+/// withdraws them.
+pub const EDIT_LEDGERS: [&str; 12] = [
+    "session_dirty_file_checkouts",
+    "session_dirty_files",
+    "session_unclaimed_edits",
+    "task_edited_file_checkouts",
+    "task_edited_checkout_hashes",
+    "task_edited_checkout_times",
+    "task_live_edit_starts",
+    "task_edited_file_times",
+    "task_edited_file_checkouts_history",
+    "task_edited_file_checkouts_history_started_at",
+    "session_edited_files",
+    "task_edited_files",
+];
+/// The records of operator authority: approved dirty paths, held claims and the installed project
+/// policy. Activating a definition neither writes nor withdraws them.
+pub const OPERATOR_RECORDS: [&str; 3] = [
+    "operator_dirty_path_approvals",
+    "operator_claim_hold",
+    "project_policy",
+];
 /// Python's `RESERVED_WORKFLOW_VARIABLES`: only trusted runtime code writes these.
 ///
-/// Difference from Python: the last three names (the recorded turn prompt and the found-work
-/// state) are reserved here only. Every caller of this list refuses them, so a user's rule
-/// effect, step handler, inline success variable, definition or registry variable that sets one
-/// is refused where Python accepts it. The runtime's own writers write them directly.
-pub const RESERVED: [&str; 42] = [
+/// Difference from Python: the last eleven names (the recorded turn prompt, the found-work
+/// state and eight of the [`EDIT_LEDGERS`]) are reserved here only. Every caller of this list
+/// refuses them, so a user's rule effect, step handler, inline success variable or registry
+/// variable that sets one is refused where Python accepts it. The runtime's own writers write
+/// them directly.
+pub const RESERVED: [&str; 50] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
@@ -98,6 +122,14 @@ pub const RESERVED: [&str; 42] = [
     "_current_user_prompt",
     "_found_work_deferred_tasks",
     "_found_work_gate_armed_at",
+    "task_edited_checkout_hashes",
+    "task_edited_checkout_times",
+    "task_live_edit_starts",
+    "task_edited_file_times",
+    "task_edited_file_checkouts_history",
+    "task_edited_file_checkouts_history_started_at",
+    "session_edited_files",
+    "task_edited_files",
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLE_PREFIXES`.
 pub const RESERVED_PREFIXES: [&str; 4] = [

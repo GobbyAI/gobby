@@ -14,6 +14,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use gobby_agents::attention::AttentionStore;
 use gobby_core::admission::{AgentClaims, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions, FamilyContext,
@@ -34,6 +35,7 @@ use gobby_daemon::front_door::hook_execution::{
 };
 use gobby_daemon::front_door::hook_runtime::policy::{SessionActivation, UnboundActivation};
 use gobby_daemon::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -559,6 +561,10 @@ struct Parts<D = Recorder> {
     activation: bool,
     /// The workspace reader serve inserts, which pane label announcements publish through.
     workspaces: Option<WorkspaceRead>,
+    /// The stop control the lanes read; `None` keeps one with no stop reserved.
+    stop: Option<StopControl>,
+    /// The attention store the lanes write; `None` keeps one that publishes nowhere.
+    attention: Option<Arc<AttentionStore>>,
 }
 
 impl<D> Parts<D> {
@@ -582,6 +588,8 @@ impl<D> Parts<D> {
             status: None,
             activation: false,
             workspaces: None,
+            stop: None,
+            attention: None,
         }
     }
 }
@@ -664,9 +672,15 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
     }
     if let Some(handles) = handles {
         let status = parts.status.unwrap_or_else(|| Arc::clone(&handles.status));
+        let stop = parts.stop.unwrap_or_else(|| handles.stop.clone());
+        let attention = parts
+            .attention
+            .unwrap_or_else(|| Arc::clone(&handles.attention));
         let handles = LaneHandles {
             comms_mirror_read: None,
             status,
+            stop,
+            attention,
             config: config.clone(),
             publisher: Arc::new(BroadcastBrokerPublisher::new(parts.broker.clone())),
             broker: parts.broker,
@@ -2237,6 +2251,7 @@ fn an_unparseable_project_id_fails() -> Result<()> {
 enum Failing {
     Retries,
     Continues,
+    ContinuesWithStateLoadAudit,
     /// Blocks for this reason, with one audit row under this rule id and tool name.
     Blocks(&'static str, &'static str, &'static str),
 }
@@ -2256,10 +2271,8 @@ fn taken_audit_rows(hub: &Hub) -> Result<Vec<[Option<String>; 8]>> {
         .collect())
 }
 
-/// Python's answer to each rule pass failure (rule_evaluator.py:185-203, workflows/hooks.py:385-405):
-/// a timeout is retried except on Stop and StopFailure, any other failure blocks a tool
-/// decision, unread session variables block Stop, and every other hook continues. A block
-/// is audited under the bound session.
+/// Rule-pass failures follow Python's policy except that a Stop state-load failure continues
+/// with an allow audit row. Blocked decisions are audited under the bound session.
 #[test]
 fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
     const SAFETY: &str = "hook-before-tool-safety";
@@ -2351,11 +2364,7 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
             stop,
             stop_load,
             true,
-            Failing::Blocks(
-                "Could not load session state. Try again.",
-                "variable-load-failure",
-                "-",
-            ),
+            Failing::ContinuesWithStateLoadAudit,
         ),
         (
             "stop failure deadline",
@@ -2422,6 +2431,23 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
                 Vec::new(),
             ),
             Failing::Continues => (name, answered(HookResponse::default()), Vec::new()),
+            Failing::ContinuesWithStateLoadAudit => (
+                name,
+                answered(HookResponse::default()),
+                vec![
+                    [
+                        SESSION,
+                        "-",
+                        "rule_eval",
+                        "variable-load-failure",
+                        "allow",
+                        "-",
+                        "-",
+                        "Could not load session state. Continuing the turn end.",
+                    ]
+                    .map(|column| Some(column.to_owned())),
+                ],
+            ),
             Failing::Blocks(reason, rule, tool_name) => (
                 name,
                 answered(HookResponse {
@@ -4762,6 +4788,8 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         status: None,
         activation: false,
         workspaces: None,
+        stop: None,
+        attention: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",
