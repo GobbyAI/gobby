@@ -24,13 +24,13 @@ impl FramePublisher for RefusingPublisher {
 }
 
 #[tokio::test]
-async fn production_shell_uses_checkout_and_publishes_only_committed_output() -> Result<()> {
+async fn production_shell_preserves_cwd_and_publishes_only_committed_output() -> Result<()> {
     let fixture = TestDb::open().await?.context("isolated hub required")?;
     let home = tempfile::tempdir()?;
     std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700))?;
-    let checkout = home.path().join("checkout");
-    std::fs::create_dir(&checkout)?;
-    std::fs::write(checkout.join("probe"), "checkout-marker")?;
+    let subdir = home.path().join("subdir");
+    std::fs::create_dir(&subdir)?;
+    std::fs::write(subdir.join("probe"), "explicit-marker")?;
     let machine = Uuid::new_v4();
     let user = Uuid::new_v4();
     let project = fixture.project;
@@ -41,16 +41,11 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         &[&machine, &user],
     )
     .await?;
-    db.execute(
-        "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
-        &[&machine, &project, &checkout.to_str().context("checkout")?],
-    )
-    .await?;
     let job = Uuid::new_v4();
     crate::cron_runtime::test_support::seed_job(db, job, project, "shell-probe", false, Utc::now())
         .await?;
     let command = json!({"command": "/bin/sh", "args": ["-c",
-        "test -z \"${DATABASE_URL+x}${GOBBY_DAEMON_TOKEN+x}\" && cat probe"]});
+        "test -z \"${DATABASE_URL+x}${GOBBY_DAEMON_TOKEN+x}\" && /bin/pwd -P"]});
     db.execute(
         "UPDATE cron_jobs SET action_config = $2 WHERE id = $1",
         &[&job, &command],
@@ -170,7 +165,8 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
             &[&id],
         )
         .await?;
-    assert_eq!(receipt.get::<_, i64>(0), 15);
+    let expected = format!("{}\n", std::env::current_dir()?.canonicalize()?.display());
+    assert_eq!(receipt.get::<_, i64>(0), i64::try_from(expected.len())?);
     assert!(!receipt.get::<_, bool>(1));
     assert_eq!(receipt.get::<_, String>(2), format!("cron/{id}/output.raw"));
     assert_eq!(event["type"], "cron_event");
@@ -182,11 +178,8 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         .join("cron")
         .join(id.to_string())
         .join("output.raw");
-    assert_eq!(std::fs::read_to_string(&output)?, "checkout-marker");
+    assert_eq!(std::fs::read_to_string(&output)?, expected);
     assert_eq!(output.metadata()?.permissions().mode() & 0o077, 0);
-    let subdir = checkout.join("subdir");
-    std::fs::create_dir(&subdir)?;
-    std::fs::write(subdir.join("probe"), "explicit-marker")?;
     let explicit = Uuid::new_v4();
     crate::cron_runtime::test_support::seed_job(
         db,
@@ -203,11 +196,6 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         &[&explicit, &command],
     )
     .await?;
-    db.execute(
-        "DELETE FROM project_checkouts WHERE machine_id = $1 AND project_id = $2",
-        &[&machine, &project],
-    )
-    .await?;
     let ManualAdmission::Admitted(claim) = lease.manual(project, explicit).await? else {
         anyhow::bail!("expected explicit cwd claim");
     };
@@ -221,11 +209,6 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         .await?
         .context("explicit run")?;
     assert_eq!(explicit_run.output.as_deref(), Some("explicit-marker"));
-    db.execute(
-        "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
-        &[&machine, &project, &checkout.to_str().context("checkout")?],
-    )
-    .await?;
     let missing = Uuid::new_v4();
     crate::cron_runtime::test_support::seed_job(db, missing, project, "missing", false, Utc::now())
         .await?;
@@ -257,7 +240,7 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
     crate::cron_runtime::test_support::seed_job(db, timed, project, "timeout", false, Utc::now())
         .await?;
     let command = json!({"command": "/bin/sh", "args": ["-c",
-        "trap '' TERM; /bin/sleep 30 & printf '%s' \"$!\" > timed-child; wait"], "timeout_seconds": 1});
+        "trap '' TERM; /bin/sleep 30 & printf '%s' \"$!\" > timed-child; wait"], "cwd": subdir, "timeout_seconds": 1});
     db.execute(
         "UPDATE cron_jobs SET action_config = $2 WHERE id = $1",
         &[&timed, &command],
@@ -282,14 +265,14 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         failed.error.as_deref(),
         Some("Shell command timed out after 1s")
     );
-    let child = std::fs::read_to_string(checkout.join("timed-child"))?.parse::<u32>()?;
+    let child = std::fs::read_to_string(subdir.join("timed-child"))?.parse::<u32>()?;
     assert_exited(child).await?;
 
     let running = Uuid::new_v4();
     crate::cron_runtime::test_support::seed_job(db, running, project, "running", false, Utc::now())
         .await?;
     let command = json!({"command": "/bin/sh", "args": ["-c",
-        "trap '' TERM; /bin/sleep 30 & printf '%s' \"$!\" > live-child; printf '%s' \"$$\" > started; wait"]});
+        "trap '' TERM; /bin/sleep 30 & printf '%s' \"$!\" > live-child; printf '%s' \"$$\" > started; wait"], "cwd": subdir, "timeout_seconds": null});
     db.execute(
         "UPDATE cron_jobs SET action_config = $2 WHERE id = $1",
         &[&running, &command],
@@ -299,7 +282,7 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
         anyhow::bail!("expected live shell claim");
     };
     let running_id: Uuid = claim.run.id.parse()?;
-    let marker = checkout.join("started");
+    let marker = subdir.join("started");
     let pid = timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(text) = std::fs::read_to_string(&marker)
@@ -312,7 +295,7 @@ async fn production_shell_uses_checkout_and_publishes_only_committed_output() ->
     })
     .await
     .context("live shell marker")?;
-    let child = std::fs::read_to_string(checkout.join("live-child"))?.parse::<u32>()?;
+    let child = std::fs::read_to_string(subdir.join("live-child"))?.parse::<u32>()?;
     let stale = Uuid::new_v4();
     crate::cron_runtime::test_support::seed_job(db, stale, project, "stale", false, Utc::now())
         .await?;

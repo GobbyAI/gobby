@@ -215,11 +215,11 @@ fn compose(
     let binding = CronBinding::from_pool(
         CronPool::Serve(pool),
         move || capture(&config.config_epoch().active_values),
-        move |claim, settings, stop| {
+        move |claim, _, stop| {
             let pool = Arc::clone(&shell_pool);
             let files = Arc::clone(&shell_files);
             async move {
-                let result = shell(&pool, &files, claim, settings.running_timeout, stop).await;
+                let result = shell(&pool, &files, claim, stop).await;
                 Some(result.unwrap_or_else(|error| RunOutcome::Failed(error.to_string())))
             }
         },
@@ -287,7 +287,6 @@ async fn shell(
     pool: &Pool,
     files: &OutputFiles,
     claim: ClaimedRun,
-    running_timeout: Duration,
     stop: watch::Receiver<bool>,
 ) -> Result<RunOutcome> {
     ensure!(
@@ -304,35 +303,20 @@ async fn shell(
         .as_deref()
         .context("missing cron owner")?;
     let db = pool.get().await?;
-    let row = db
-        .query_opt(
-            "SELECT c.root_path FROM cron_runs r
+    db.query_opt(
+        "SELECT 1 FROM cron_runs r
              JOIN cron_jobs j ON j.id = r.cron_job_id
-             LEFT JOIN project_checkouts c ON c.machine_id = r.machine_id AND c.project_id = j.project_id
              WHERE r.id = $1 AND r.machine_id = $2 AND j.project_id = $3 AND j.id = $4
                AND r.scheduler_owner = $5 AND r.status IN ('pending', 'running')
                AND j.action_type = 'shell'",
-            &[&run, &machine, &project, &job, &owner],
-        )
-        .await?
-        .context("cron shell claim is no longer owned")?;
+        &[&run, &machine, &project, &job, &owner],
+    )
+    .await?
+    .context("cron shell claim is no longer owned")?;
     drop(db);
-    let mut config = claim.job.action_config;
-    if config.get("cwd").is_none_or(Value::is_null) {
-        let root = row
-            .try_get::<_, Option<String>>(0)?
-            .context("cron project checkout unavailable")?;
-        ensure!(
-            Path::new(&root).is_absolute(),
-            "cron project checkout is not absolute"
-        );
-        config.insert("cwd".into(), Value::String(root));
-    }
-    if config.get("timeout_seconds").is_some_and(Value::is_null) {
-        config.insert("timeout_seconds".into(), json!(running_timeout.as_secs()));
-    }
+    // Preserve the action's cwd and timeout, including explicit nulls.
     Ok(RunOutcome::Shell(
-        run_shell(&Value::Object(config), files, run, stop).await?,
+        run_shell(&Value::Object(claim.job.action_config), files, run, stop).await?,
     ))
 }
 
