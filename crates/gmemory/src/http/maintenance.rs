@@ -162,8 +162,8 @@ async fn status(
 fn failure(public: &str, error: StoreError) -> (StatusCode, Json<Value>) {
     let detail = match error {
         StoreError::Rejected(message) => message,
-        error => {
-            log::warn!("{public}: {error}");
+        _ => {
+            log::warn!("{public}");
             public.to_owned()
         }
     };
