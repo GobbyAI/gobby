@@ -22,7 +22,9 @@ use crate::{
             start_authority::NativeStartAuthority,
             stop_ports::{NativeStop, StopBinding, StopRuntime},
             tool_ports::NativeTools,
-            worker_compact::{CompactContinuation, PostCompactTerminal, StartRuntime},
+            worker_compact::{
+                CatalogModels, CompactContinuation, PostCompactTerminal, StartRuntime,
+            },
             worktree_ports::NativeWorktrees,
         },
         session_end::SessionEndBinding,
@@ -172,7 +174,7 @@ impl ReplayNative<'_> {
         };
         let runtime = StartRuntime {
             continuation: &continuation,
-            resolve_model: &|_, _| None,
+            models: CatalogModels(pool),
         };
         let folders = TranscriptFolders::new(self.checkout, None);
         let marks = HookStartupRegistration::new(pool, rows);
