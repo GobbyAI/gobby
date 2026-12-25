@@ -215,22 +215,6 @@ impl Fixture {
         receipts: Option<&ShellReceiptOwner<NoLedger>>,
     ) -> anyhow::Result<()> {
         let processor = self.lanes.processor().context("the end lane's processor")?;
-        self.drive(ended, receipts, processor, false).await
-    }
-
-    /// Ends the session as the child of the admitted run RUN, over `processor`: the lane's own
-    /// processor has no worker in tests, so no pass could read the transcript.
-    async fn end_admitted(&self, ended: Ended<'_>, processor: &Processor) -> anyhow::Result<()> {
-        self.drive(ended, None, processor, true).await
-    }
-
-    async fn drive(
-        &self,
-        ended: Ended<'_>,
-        receipts: Option<&ShellReceiptOwner<NoLedger>>,
-        processor: &Processor,
-        has_admitted_run: bool,
-    ) -> anyhow::Result<()> {
         let status: StatusSink = Arc::new(|_| {});
         let ports = NativeEnd {
             pool: &self.pool,
@@ -254,7 +238,7 @@ impl Fixture {
                     live_cli: false,
                     hub_local: true,
                     spawned: ended.spawned,
-                    has_admitted_run,
+                    has_admitted_run: false,
                 },
             )),
         };

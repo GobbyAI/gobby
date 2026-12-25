@@ -21,7 +21,7 @@ use gobby_workflows::engine::pass::Outcome;
 use uuid::Uuid;
 
 use super::*;
-use crate::front_door::hook_execution::lanes::complete_dead_run;
+use crate::front_door::hook_execution::lanes::{LaneHandles, LaneOverrides, complete_dead_run};
 use crate::front_door::hook_execution::{HookExecution, RulePass};
 use crate::front_door::hook_runtime::policy::UnboundActivation;
 use crate::hook_session_end::{RowEndedRun, SessionEndRelease, SessionEndReleases};
@@ -59,8 +59,14 @@ impl AdmissionRelease for NoAdmission {
     fn release(&mut self) {}
 }
 
-fn hook_delivery(fixture: &Fixture) -> anyhow::Result<(HookExecution, AdmittedDelivery)> {
-    let handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
+/// The door over `handles`, handing completions to `deliveries`, and the graceful end of the
+/// fixture's managed run. `processor` stands in for the lane's own, which has no worker here.
+pub(super) fn hook_delivery(
+    fixture: &Fixture,
+    handles: LaneHandles,
+    processor: Option<Arc<Processor>>,
+    deliveries: &Arc<Deliveries>,
+) -> anyhow::Result<(HookExecution, AdmittedDelivery)> {
     let project = fixture.homes.home.join("race-project");
     std::fs::create_dir_all(project.join(".gobby"))?;
     std::fs::write(
@@ -75,6 +81,11 @@ fn hook_delivery(fixture: &Fixture) -> anyhow::Result<(HookExecution, AdmittedDe
         tools: handles.tools.clone(),
         activation: Arc::new(UnboundActivation),
     });
+    extensions.insert::<Arc<dyn CompletionDelivery>>(deliveries.clone());
+    if let Some(processor) = processor {
+        let swap = Arc::new(ProcessorOverride(processor));
+        extensions.insert(Lanes::build(handles.clone(), Some(swap)));
+    }
     extensions.insert(handles);
     let door = HookExecution::new(FamilyContext::new(ContextParts {
         publisher,
@@ -122,8 +133,16 @@ fn hook_delivery(fixture: &Fixture) -> anyhow::Result<(HookExecution, AdmittedDe
     Ok((door, delivery))
 }
 
+struct ProcessorOverride(Arc<Processor>);
+
+impl LaneOverrides for ProcessorOverride {
+    fn processor(&self) -> Option<Arc<Processor>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
 #[derive(Default)]
-struct Deliveries(Mutex<Vec<CompletionHandoff>>);
+pub(super) struct Deliveries(Mutex<Vec<CompletionHandoff>>);
 
 impl CompletionDelivery for Deliveries {
     fn deliver_completion(
@@ -137,7 +156,7 @@ impl CompletionDelivery for Deliveries {
 
 impl Deliveries {
     /// The run of each hand-off, in order.
-    fn runs(&self) -> Vec<Uuid> {
+    pub(super) fn runs(&self) -> Vec<Uuid> {
         self.0
             .lock()
             .expect("deliveries")
@@ -281,7 +300,9 @@ fn native_session_end_racing_the_run_sweep_settles_once() -> anyhow::Result<()> 
                 "UPDATE agent_runs SET provider = 'claude' WHERE id = '{RUN}'"
             ))
             .await?;
-        let (door, delivery) = hook_delivery(&fixture)?;
+        let ended = Arc::new(Deliveries::default());
+        let handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
+        let (door, delivery) = hook_delivery(&fixture, handles, None, &ended)?;
         let attempt = read_run(&fixture).await?;
         let (deliveries, releases) = (Deliveries::default(), Releases::default());
         let (hook, sweep) = tokio::join!(
@@ -300,6 +321,11 @@ fn native_session_end_racing_the_run_sweep_settles_once() -> anyhow::Result<()> 
             }
             other => anyhow::bail!("racing sweep did not settle or observe the run: {other:?}"),
         }
+        assert_eq!(
+            ended.runs(),
+            [uuid(RUN)],
+            "an admitted end hands its run off once, whoever settled it"
+        );
         let settled = run_row(&fixture).await?;
         assert!(settled["completed_at"].is_string());
         let previously_delivered = deliveries.runs();
