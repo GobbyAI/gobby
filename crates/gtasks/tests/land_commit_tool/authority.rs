@@ -60,7 +60,11 @@ fn a_task_the_caller_cannot_reach_is_refused() -> Result<()> {
         let sha = world.candidate("lane", &[("docs/lane.md", "x\n")], &world.base)?;
         let task = world.task(&[&sha]).await?;
         for (caller, reference, error) in [
-            (LANDER, "#9999".to_owned(), "Task #9999 not found"),
+            (
+                LANDER,
+                "#9999".to_owned(),
+                "Task #9999 not found in project",
+            ),
             // Another project's session has no part in this task.
             (STRANGER, task.id.clone(), "task_not_found"),
         ] {

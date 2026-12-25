@@ -228,20 +228,28 @@ impl Shim {
             format!(
                 r#"#!/bin/sh
 q='{}'
-if [ "$1 $2" = 'merge --ff-only' ]; then
-  printf '%s\n' "$3" >>"$q/targets"
+# The runner names the directory first: git -C <dir> <subcommand> ...
+if [ "$1" = -C ]; then
+  command=$3 option=$4 target=$5
+else
+  command=$1 option=$2 target=$3
+fi
+if [ "$command $option" = 'merge --ff-only' ]; then
+  printf '%s\n' "$target" >>"$q/targets"
   printf '%s|%s|%s\n' "$GIT_REFLOG_ACTION" "$GOBBY_LAND_COMMIT" "$LC_ALL" >>"$q/environment"
 fi
 [ -d "$q/armed" ] || exec {GIT} "$@"
-echo >>"$q/armed/$1"
-n=$(($(wc -l <"$q/armed/$1")))
+echo >>"$q/armed/$command"
+n=$(($(wc -l <"$q/armed/$command")))
 run() {{
-  [ ! -f "$1" ] || (unset GIT_REFLOG_ACTION GOBBY_LAND_COMMIT; . "$1") >/dev/null 2>&1
+  [ -f "$1.script" ] || return 0
+  mv "$1.script" "$1.ran"
+  (unset GIT_REFLOG_ACTION GOBBY_LAND_COMMIT; . "$1.ran") >/dev/null 2>&1
 }}
-run "$q/armed/$1.before.$n"
+run "$q/armed/$command.before.$n"
 {GIT} "$@"
 code=$?
-run "$q/armed/$1.after.$n"
+run "$q/armed/$command.after.$n"
 exit $code
 "#,
                 state.display()
@@ -261,18 +269,34 @@ exit $code
                 When::After => "after",
             };
             fs::write(
-                self.0.join(format!("armed/{command}.{when}.{run}")),
+                self.0.join(format!("armed/{command}.{when}.{run}.script")),
                 format!("{script}\n"),
             )?;
         }
         Ok(())
     }
 
+    /// Drops the armed scripts. One that never ran means the row tested nothing, so it fails.
     fn disarm(&self) -> Result<()> {
         let armed = self.0.join("armed");
-        if armed.exists() {
-            fs::remove_dir_all(armed)?;
+        if !armed.exists() {
+            return Ok(());
         }
+        let mut unspent = Vec::new();
+        for entry in fs::read_dir(&armed)? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "script")
+            {
+                unspent.push(path.file_stem().context("a script name")?.to_owned());
+            }
+        }
+        fs::remove_dir_all(armed)?;
+        ensure!(
+            unspent.is_empty(),
+            "armed git scripts never ran: {unspent:?}"
+        );
         Ok(())
     }
 
@@ -318,12 +342,12 @@ struct World {
     repo: PathBuf,
     base: String,
     next: Cell<i32>,
-    temp: Temp,
+    temp: Arc<Temp>,
 }
 
 impl World {
     async fn new(client: Client, url: &str) -> Result<Self> {
-        let temp = Temp::new()?;
+        let temp = Arc::new(Temp::new()?);
         seed(&client).await?;
         let pool = Arc::new(pool(url)?.with_fence(WriteFence::new(LEASE, 1)));
         let policy = Arc::new(Policy {
@@ -377,6 +401,8 @@ impl World {
         self.git(&["config", "user.name", "Landing"])?;
         self.git(&["config", "user.email", "landing@example.invalid"])?;
         self.base = self.direct(&[("README.md", "base\n")])?;
+        // A project's machine holds each branch in one worktree row.
+        self.client.execute("DELETE FROM worktrees", &[]).await?;
         self.bind(&self.repo).await
     }
 
@@ -806,7 +832,13 @@ async fn call(registry: &ToolRegistry, context: ToolContext, args: Value) -> Res
 }
 
 fn with_world(test: impl AsyncFnOnce(World) -> Result<()>) -> Result<()> {
-    with_database_url(async |client, url| test(World::new(client, &url).await?).await)
+    with_database_url(async |client, url| {
+        let world = World::new(client, &url).await?;
+        // The row consumes its world; the directory stays for the last check of the shim.
+        let temp = Arc::clone(&world.temp);
+        test(world).await?;
+        Shim(temp.0.join("shim")).disarm()
+    })
 }
 
 /// The tool on a hub that cannot be reached.
