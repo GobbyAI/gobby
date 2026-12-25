@@ -1,17 +1,30 @@
 //! Dormant merge lifecycle and verification policy.
 
 use std::ffi::OsString;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Duration;
 
 use gobby_core::git_child::GitOutput;
 use gobby_core::postgres_pool::Pool;
-use gobby_core::project_metadata::{self, MetadataRefusal};
+use gobby_core::project_metadata::MetadataRefusal;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
 mod lifecycle;
+#[cfg(unix)]
 pub use lifecycle::merge_status;
+#[cfg(unix)]
+mod landscape;
+#[cfg(unix)]
+mod operation;
+#[cfg(unix)]
+mod repository;
+#[cfg(unix)]
+mod resolution;
+#[cfg(unix)]
+mod tools;
+#[cfg(unix)]
+pub use tools::{MergeFamily, MergeResolver};
 
 #[cfg(test)]
 mod tests;
@@ -37,7 +50,7 @@ pub async fn merge_start(
     };
     let result = client.query_opt(
         "WITH latest AS (\
-             SELECT r.id, r.status, r.tier_used FROM merge_resolutions r \
+             SELECT r.id, r.status, r.tier_used, r.git_operation FROM merge_resolutions r \
              JOIN worktrees w ON w.id = r.worktree_id \
              WHERE w.project_id = $1 AND w.id = $2 AND w.worktree_path = $3 \
                AND r.source_branch = $4 AND r.target_branch = $5 \
@@ -48,9 +61,10 @@ pub async fn merge_start(
          FROM latest r \
          JOIN LATERAL (SELECT id, file_path, status, created_at FROM merge_conflicts \
                         WHERE resolution_id = r.id ORDER BY created_at DESC, id LIMIT 100) c ON true \
-         WHERE r.status = 'pending' GROUP BY r.id, r.tier_used",
+         WHERE r.status = 'pending' AND r.git_operation IS NULL GROUP BY r.id, r.tier_used",
         &[&project_id, &worktree_id, &root, &source_branch, &target_branch],
     ).await;
+    drop(client);
     match result {
         Ok(Some(row)) => {
             let id: uuid::Uuid = row.get("id");
@@ -102,28 +116,26 @@ pub fn verify_git(
         [status, format] if status == "status" && format == "--porcelain" => {}
         _ => return Err(GitVerificationError::RefusedCommand),
     }
-    let started = Instant::now();
-    let root = checked_git_root(root).ok_or(GitVerificationError::RefusedCheckout)?;
-    let guard = match root.join(".gobby").symlink_metadata() {
-        Ok(_) => Some(
-            project_metadata::lock(&root, timeout.saturating_sub(started.elapsed()))
-                .map_err(GitVerificationError::Metadata)?,
-        ),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(GitVerificationError::Metadata(MetadataRefusal::Unreadable(
-                error.kind(),
-            )));
+    #[cfg(unix)]
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(GitVerificationError::ExecutionUnavailable);
         }
-    };
-    if let Some(guard) = &guard {
-        guard.read().map_err(GitVerificationError::Metadata)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| GitVerificationError::ExecutionUnavailable)?;
+        let argv: Vec<_> = args.iter().filter_map(|s| s.to_str()).collect();
+        return runtime.block_on(async {
+            let root = root
+                .canonicalize()
+                .map_err(|_| GitVerificationError::RefusedCheckout)?;
+            repository::Repository::open(&root, timeout)
+                .await?
+                .run(&argv)
+                .await
+        });
     }
+    #[cfg(not(unix))]
     Err(GitVerificationError::ExecutionUnavailable)
-}
-
-fn checked_git_root(root: &Path) -> Option<PathBuf> {
-    let root = root.canonicalize().ok()?;
-    let entry = root.join(".git").symlink_metadata().ok()?;
-    (entry.is_file() || entry.is_dir()).then_some(root)
 }

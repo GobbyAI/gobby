@@ -42,14 +42,19 @@ async fn fresh() -> Result<Fixture> {
 }
 
 async fn start_main(fixture: &Fixture) -> Value {
-    merge_start(
+    super::super::operation::start(
         &fixture.pool,
-        fixture.repo.path(),
+        &fixture
+            .repo
+            .path()
+            .canonicalize()
+            .expect("fixture checkout"),
         fixture.project,
         fixture.worktree,
         "main",
         "topic",
         "auto",
+        None,
     )
     .await
 }
@@ -112,7 +117,8 @@ async fn fresh_conflict_reuses_exact_operation_then_aborts_only_that_merge() -> 
 
     fs::write(&marker, fs::read(root.join(".git/refs/heads/main"))?)?;
     let foreign = fs::read(&marker)?;
-    let refused = merge_abort(&fixture.pool, root, id).await;
+    let refused =
+        super::super::operation::abort(&fixture.pool, &root.canonicalize()?, id, None).await;
     assert_eq!(refused["success"], false, "{refused}");
     assert!(refused["error_code"].is_string(), "{refused}");
     assert_eq!(fs::read(&marker)?, foreign);
@@ -125,7 +131,8 @@ async fn fresh_conflict_reuses_exact_operation_then_aborts_only_that_merge() -> 
     assert_eq!(fs::read(root.join(".git/index"))?, index);
 
     fs::write(&marker, merge_head)?;
-    let aborted = merge_abort(&fixture.pool, root, id).await;
+    let aborted =
+        super::super::operation::abort(&fixture.pool, &root.canonicalize()?, id, None).await;
     assert_eq!(aborted["success"], true, "{aborted}");
     assert_eq!(fs::read(&path)?, original);
     assert!(!marker.exists());
@@ -170,10 +177,18 @@ async fn fresh_clean_start_records_the_merged_target_and_reuses_it() -> Result<(
     git(root, &["add", "incoming.txt", "conflict.txt"], 0)?;
     git(root, &["commit", "-m", "clean target"], 0)?;
     git(root, &["switch", "main"], 0)?;
+    let original = oid(root, "HEAD")?;
     let started = start_main(&fixture).await;
     assert_eq!(started["success"], true, "{started}");
     assert_eq!(started["tier"], "git_auto");
-    git(root, &["merge-base", "--is-ancestor", "topic", "HEAD"], 0)?;
+    assert_eq!(oid(root, "HEAD")?, original);
+    assert_eq!(oid(root, "MERGE_HEAD")?, oid(root, "topic")?);
+    assert_eq!(oid(root, "ORIG_HEAD")?, original);
+    git(
+        root,
+        &["diff", "--cached", "--quiet", "--", "incoming.txt"],
+        1,
+    )?;
     assert_eq!(fs::read_to_string(root.join("incoming.txt"))?, "incoming\n");
     let reused = start_main(&fixture).await;
     assert_eq!(reused["success"], true, "{reused}");

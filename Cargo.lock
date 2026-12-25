@@ -3825,6 +3825,7 @@ dependencies = [
  "gobby-core",
  "gobby-test-support",
  "serde_json",
+ "shlex",
  "tempfile",
  "tokio",
  "tokio-postgres",

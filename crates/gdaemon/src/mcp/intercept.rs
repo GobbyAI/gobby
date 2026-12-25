@@ -439,6 +439,10 @@ impl Call<'_> {
                         project_id: pair.1.clone(),
                         principal: handler_principal(&context),
                         caller: handler_caller(&context),
+                        machine_id: context
+                            .effect_authority
+                            .as_ref()
+                            .and_then(EffectAuthority::verified_machine),
                         intent: read.intent.clone(),
                         dispatch_authority: bound.as_ref().map(|bound| bound.authority().clone()),
                         ..ToolContext::default()
