@@ -1,12 +1,13 @@
 //! RED 5135a: the hub agent host's attention self-report and boundary summary. The rows call
 //! `HubAgentHost` directly: the attention store keeps its metadata in memory only, so no door row
-//! can observe a stored report, and the pool never connects.
+//! can observe a stored report. Only the row that stores one connects its pool.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chrono::Utc;
 use gobby_agents::attention::AttentionStore;
+use gobby_core::postgres_pool::Pool;
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
@@ -14,6 +15,7 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::super::tests::database;
 use super::HubAgentHost;
 use crate::front_door::hook_execution::lanes::SummaryScheduler;
 use crate::front_door::hook_execution::lanes::preparation::tests::unconnected_pool;
@@ -52,9 +54,9 @@ impl SummaryScheduler for Refusing {
     }
 }
 
-fn store() -> Arc<AttentionStore> {
+fn store(pool: Arc<Pool>) -> Arc<AttentionStore> {
     Arc::new(AttentionStore::new(
-        unconnected_pool(),
+        pool,
         || (Utc::now(), Instant::now()),
         |_| Box::pin(async {}),
     ))
@@ -111,8 +113,9 @@ async fn report(host: &HubAgentHost, store: &AttentionStore, value: Value) -> (b
 /// ignored, and the hook still answers; the one well-formed report is stored for the reporting
 /// session only.
 #[tokio::test]
-async fn an_attention_self_report_needs_exactly_its_two_keys() {
-    let store = store();
+async fn an_attention_self_report_needs_exactly_its_two_keys() -> anyhow::Result<()> {
+    let (_database, pool) = database().await?;
+    let store = store(pool);
     let host = HubAgentHost::new(Arc::clone(&store), Arc::new(Scheduled::default()));
 
     let (answered, stored) = report(&host, &store, Value::Null).await;
@@ -159,13 +162,26 @@ async fn an_attention_self_report_needs_exactly_its_two_keys() {
             .is_none(),
         "another session's entry stays empty"
     );
+    Ok(())
+}
+
+/// A store that cannot prove its lease keeps no report, and the hook gets the store's error.
+#[tokio::test]
+async fn a_self_report_without_a_provable_lease_is_an_error() {
+    let store = store(unconnected_pool());
+    let host = HubAgentHost::new(Arc::clone(&store), Arc::new(Scheduled::default()));
+    let well_formed = json!({"text": "waiting", "ttl_ms": 60_000});
+    assert_eq!(report(&host, &store, well_formed).await, (false, false));
 }
 
 /// The handler dispatches once for /clear or /exit; the host hands the admitted session on.
 #[tokio::test]
 async fn a_summary_dispatch_schedules_the_admitted_session_once() {
     let scheduled = Arc::new(Scheduled::default());
-    let host = HubAgentHost::new(store(), Arc::clone(&scheduled) as Arc<dyn SummaryScheduler>);
+    let host = HubAgentHost::new(
+        store(unconnected_pool()),
+        Arc::clone(&scheduled) as Arc<dyn SummaryScheduler>,
+    );
 
     assert!(host.dispatch_summary(waiter()).await.is_ok());
 
@@ -178,7 +194,7 @@ async fn a_summary_dispatch_schedules_the_admitted_session_once() {
 /// The handler logs a summary that was not scheduled, so the host returns the refusal.
 #[tokio::test]
 async fn a_refused_summary_dispatch_is_an_error() {
-    let host = HubAgentHost::new(store(), Arc::new(Refusing));
+    let host = HubAgentHost::new(store(unconnected_pool()), Arc::new(Refusing));
 
     assert!(host.dispatch_summary(waiter()).await.is_err());
 }
