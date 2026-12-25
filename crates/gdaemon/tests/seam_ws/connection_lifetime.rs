@@ -628,17 +628,20 @@ async fn frames_behind_a_running_handler_are_dropped() {
 #[tokio::test]
 async fn queued_output_is_not_delivered_after_the_end() {
     const BATCHES: usize = 12;
+    const FRAMES: usize = 64;
     for mode in MODES {
         let mut fixture = Setup::new(mode, no_period()).start().await;
         let mut open = fixture.open(&bearer(1), false).await;
         let subscribe = json!({"type": "subscribe", "events": ["*"]});
         open.public.send(Message::text(subscribe.to_string())).await;
         open.public.text("subscribed").await;
-        // Far more than the socket buffers hold, so the last batches wait in the queue.
-        let filler = "x".repeat(4 * 1024 * 1024);
-        for batch in 0..BATCHES {
-            let message = json!({"type": "fixture_bulk", "batch": batch, "filler": filler});
-            fixture.bridge.publish(&message).await;
+        // Far more than the socket buffers hold, so the last batches wait in the queue. One
+        // frame stays below the bound message size.
+        let filter = json!({"type": "fixture_bulk"});
+        let frame = json!({"type": "fixture_bulk", "filler": "x".repeat(60 * 1024)});
+        let frames = vec![frame.to_string(); FRAMES];
+        for _ in 0..BATCHES {
+            fixture.bridge.publish_batch(&filter, &frames).await;
         }
         fixture.keys.forget(1);
         fixture.call(LOGOUT).await;
@@ -651,7 +654,10 @@ async fn queued_output_is_not_delivered_after_the_end() {
             }
         };
         assert_eq!(u16::from(close.code), 4401, "{mode:?}");
-        assert!(delivered < BATCHES, "{mode:?}: the whole queue went out");
+        assert!(
+            delivered < BATCHES * FRAMES,
+            "{mode:?}: the whole queue went out"
+        );
         fixture.settled(&mut open, "queued output").await;
     }
 }
@@ -818,7 +824,7 @@ async fn a_socket_without_an_agreed_caller_ends_with_its_key() {
 /// Rows in an isolated run database, changed behind the daemon's back.
 struct Rows {
     run: Option<gobby_test_support::database::RunDatabase>,
-    client: Arc<Mutex<postgres::Client>>,
+    client: Option<Arc<Mutex<postgres::Client>>>,
     pool: Arc<Pool>,
 }
 
@@ -838,13 +844,13 @@ impl Rows {
         .expect("isolated pool");
         Some(Self {
             run: Some(run),
-            client: Arc::new(Mutex::new(client)),
+            client: Some(Arc::new(Mutex::new(client))),
             pool: Arc::new(pool),
         })
     }
 
     async fn change(&self, change: impl FnOnce(&mut postgres::Client) + Send + 'static) {
-        let client = Arc::clone(&self.client);
+        let client = Arc::clone(self.client.as_ref().expect("the row client"));
         tokio::task::spawn_blocking(move || change(&mut client.lock().unwrap()))
             .await
             .expect("change the rows");
@@ -880,15 +886,14 @@ impl Rows {
         setup.resolver = Some(Arc::new(PostgresKeyResolver::new(Arc::clone(&self.pool))));
         setup
     }
+}
 
-    async fn finish(mut self) {
-        let run = self.run.take();
-        tokio::task::spawn_blocking(move || {
-            drop(self);
-            drop(run);
-        })
-        .await
-        .expect("remove the run database");
+/// The database clients block, so they may not be dropped on a runtime thread, which is where
+/// a failing test drops them.
+impl Drop for Rows {
+    fn drop(&mut self) {
+        let owned = (self.client.take(), self.run.take());
+        let _ = std::thread::spawn(move || drop(owned)).join();
     }
 }
 
@@ -919,7 +924,6 @@ async fn a_login_ends_its_socket_at_logout_and_when_its_row_goes() {
         fixture.ended(&mut open, 4401, "row gone").await;
         rows.run(forget_login("kept-login")).await;
     }
-    rows.finish().await;
 }
 
 #[tokio::test]
@@ -950,7 +954,6 @@ async fn a_login_ends_its_socket_at_expiry_with_or_without_the_database() {
             rows.run(forget_login("short-login")).await;
         }
     }
-    rows.finish().await;
 }
 
 #[tokio::test]
@@ -983,5 +986,4 @@ async fn a_revoked_key_row_and_a_deleted_user_end_their_sockets() {
     for (mut fixture, mut open, context) in opened {
         fixture.ended(&mut open, 4401, context).await;
     }
-    rows.finish().await;
 }

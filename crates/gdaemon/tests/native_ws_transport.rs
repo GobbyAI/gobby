@@ -2246,6 +2246,13 @@ impl SeamBridge {
         self.h.publish(json!([publish_op(filter)])).await;
     }
 
+    /// Publishes `frames` as one batch.
+    pub(super) async fn publish_batch(&self, filter: &Value, frames: &[String]) {
+        self.h
+            .publish(json!([{"op": "publish", "filter": filter, "frames": frames}]))
+            .await;
+    }
+
     pub(super) async fn shutdown(&self, connections: usize) {
         wait_connections(&self.h.broker, connections).await;
         within("WebSocket runtime stops", self.h.native.shutdown()).await;
