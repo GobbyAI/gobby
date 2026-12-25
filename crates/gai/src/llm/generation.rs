@@ -572,6 +572,7 @@ impl TextGenerationService {
             .map(|cutoff| limit.map_or(cutoff, |limit| limit.min(cutoff)))
             .or(limit);
         let window = cutoff
+            .and(limit)
             .filter(|_| !matches!(&adapter, Adapter::ChatEndpoint(_)))
             .map(cli_runner::LaunchWindow::new);
         let (cancel, candidate_signal) = watch::channel(false);
@@ -620,18 +621,18 @@ impl TextGenerationService {
         };
         tokio::select! {
             biased;
-            result = &mut call => {
-                let observed = Instant::now();
-                if cutoff.is_some_and(|cutoff| observed > cutoff
-                    || (observed == cutoff && result.is_err())) {
-                    return Err(timed_out());
-                }
-                result
-            }
             _ = cancellation_requested(signal) => {
                 cancel.send_replace(true);
                 let _ = call.await;
                 Err(cancellation_error().into())
+            }
+            result = &mut call => {
+                let observed = Instant::now();
+                if limit.is_some_and(|limit| observed > limit
+                    || (observed == limit && result.is_err())) {
+                    return Err(timed_out());
+                }
+                result
             }
             _ = sleep_until(limit) => {
                 cancel.send_replace(true);

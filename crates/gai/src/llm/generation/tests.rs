@@ -67,9 +67,7 @@ async fn cli_preparation_at_the_model_cutoff_cannot_launch() -> std::io::Result<
     .await;
 
     assert_eq!(tokio::time::Instant::now(), cutoff);
-    assert!(
-        matches!(result, Err(error) if error.to_string() == super::cancellation_error().to_string())
-    );
+    assert_eq!(result.err(), Some(super::cancellation_error()));
     assert!(!window.started());
     assert!(!dir.path().join("launched").exists());
     Ok(())
