@@ -12,12 +12,12 @@ use chrono::{DateTime, Utc};
 use gobby_core::periodic::{
     AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
 };
-use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
-use gobby_core::write_fence::{StaleAuthority, WriteFence};
 use gobby_ingress::maintenance::{
     HOOK_RECEIPT_PRUNE_MAX_ENTRIES, prune_hook_receipts, prune_startup_marks,
     retire_expired_session_hook_effects,
 };
+
+use crate::periodic::run_lease::RunLease;
 
 pub(super) const RECEIPT_RETENTION: &str = "hook-receipt-retention";
 pub(super) const RETIRE_HOOK_EFFECTS: &str = "retire-hook-effects";
@@ -57,23 +57,18 @@ fn build(context: &NativeContext<'_>, kind: Kind) -> io::Result<Arc<dyn NativeSt
         .family
         .and_then(|family| family.serve_pool())
         .ok_or_else(|| io::Error::other("Hook maintenance requires the shared serve pool"))?;
-    let capture = pool
-        .capture_fence_for(fence)
+    let lease = RunLease::new(pool, fence)
         .ok_or_else(|| io::Error::other("Hook maintenance pool does not match the lease fence"))?;
     Ok(Arc::new(HookMaintenance {
         kind,
-        pool,
-        fence: fence.clone(),
-        capture,
+        lease,
         clock: context.clock.unwrap_or(SystemTime::now),
     }))
 }
 
 struct HookMaintenance {
     kind: Kind,
-    pool: Arc<Pool>,
-    fence: WriteFence,
-    capture: FenceCapture,
+    lease: RunLease,
     clock: fn() -> SystemTime,
 }
 
@@ -87,40 +82,33 @@ impl NativeStep for HookMaintenance {
         let now =
             DateTime::<Utc>::from(context.map_or_else(self.clock, |context| context.utc_anchor));
         let kind = self.kind;
-        let pool = Arc::clone(&self.pool);
-        let fence = self.fence.clone();
-        let capture = self.capture.clone();
-        Box::pin(async move {
+        let lease = self.lease.clone();
+        Box::pin(self.lease.clone().run(async move {
+            let pool = lease.pool();
             let error = match kind {
                 // Python lets a prune failure reach the group (worker/periodic/messaging.py:167).
-                Kind::ReceiptRetention => match capture
-                    .scope(prune_hook_receipts(
-                        &pool,
-                        now,
-                        HOOK_RECEIPT_PRUNE_MAX_ENTRIES,
-                    ))
-                    .await
-                {
-                    Ok(result) => {
-                        if result.deleted > 0 {
-                            tracing::info!(
-                                deleted = result.deleted,
-                                backlog_remaining = result.truncated,
-                                "Pruned {} expired hook receipt(s)",
-                                result.deleted
-                            );
+                Kind::ReceiptRetention => {
+                    match prune_hook_receipts(pool, now, HOOK_RECEIPT_PRUNE_MAX_ENTRIES).await {
+                        Ok(result) => {
+                            if result.deleted > 0 {
+                                tracing::info!(
+                                    target: "gobby.daemon",
+                                    deleted = result.deleted,
+                                    backlog_remaining = result.truncated,
+                                    "Pruned {} expired hook receipt(s)",
+                                    result.deleted
+                                );
+                            }
+                            None
                         }
-                        None
+                        Err(error) => Some(format!("hook receipt prune failed: {error}")),
                     }
-                    Err(error) => Some(format!("hook receipt prune failed: {error}")),
-                },
+                }
                 // Python logs and swallows a retirement failure (worker/periodic/sessions.py:131).
                 Kind::RetireEffects => {
-                    if let Err(error) = capture
-                        .scope(retire_expired_session_hook_effects(&pool, now))
-                        .await
-                    {
+                    if let Err(error) = retire_expired_session_hook_effects(pool, now).await {
                         tracing::warn!(
+                            target: "gobby.daemon",
                             error = %error,
                             "Failed to retire hook effects for expired sessions"
                         );
@@ -128,23 +116,13 @@ impl NativeStep for HookMaintenance {
                     None
                 }
                 Kind::PruneStartupMarks => {
-                    // Local revocation can precede the hub epoch change. The live
-                    // check stops new attempts; the capture still fences the DELETE.
-                    let result = if pool.capture_fence_for(&fence).is_some() {
-                        capture.scope(prune_startup_marks(&pool, now)).await
-                    } else {
-                        Err(TransactionError::Stale(StaleAuthority::revoked()).into())
-                    };
-                    match result {
-                        Ok(_) => None,
-                        Err(error) => match error.downcast_ref::<TransactionError>() {
-                            Some(TransactionError::Stale(stale)) => Some(stale.to_string()),
-                            _ => {
-                                tracing::warn!("Failed to prune unconsumed session startup marks");
-                                None
-                            }
-                        },
+                    if prune_startup_marks(pool, now).await.is_err() {
+                        tracing::warn!(
+                            target: "gobby.daemon",
+                            "Failed to prune unconsumed session startup marks"
+                        );
                     }
+                    None
                 }
             };
             NativeOutcome {
@@ -153,6 +131,6 @@ impl NativeStep for HookMaintenance {
                 next_delay: None,
                 count: None,
             }
-        })
+        }))
     }
 }

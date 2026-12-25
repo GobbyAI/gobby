@@ -14,7 +14,8 @@ const PURGES: [(&str, &str); 4] = [
 const EXPIRED: &str = "deleted_at < NOW() - INTERVAL '30 days'";
 
 /// Purges one kind per transaction on the supplied lease-fenced pool. A failed
-/// kind is reported before attempting the next kind, as in the worker step.
+/// kind is reported before attempting the next kind, as in the worker step. After a
+/// lost lease no further kind is attempted.
 pub async fn purge_expired(pool: &Pool, mut on_error: impl FnMut(&'static str, TransactionError)) {
     for (domain, table) in PURGES {
         let result = pool
@@ -46,7 +47,11 @@ pub async fn purge_expired(pool: &Pool, mut on_error: impl FnMut(&'static str, T
             })
             .await;
         if let Err(error) = result {
+            let lost = matches!(error, TransactionError::Stale(_));
             on_error(domain, error);
+            if lost {
+                break;
+            }
         }
     }
 }

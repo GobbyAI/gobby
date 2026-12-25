@@ -90,6 +90,7 @@ impl NativeStep for Retention {
                 match result {
                     Ok(removed) if removed > 0 => {
                         tracing::info!(
+                            target: "gobby.workflows",
                             removed,
                             "Periodic workflow-audit cleanup removed old entries"
                         );
@@ -101,7 +102,10 @@ impl NativeStep for Retention {
                         {
                             error = Some(stale.to_string());
                         } else {
-                            tracing::warn!("Failed to clean up workflow audit entries");
+                            tracing::warn!(
+                                target: "gobby.workflows",
+                                "Failed to clean up workflow audit entries"
+                            );
                         }
                     }
                 }

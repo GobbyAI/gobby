@@ -36,8 +36,8 @@ const FIRST_LOCAL_PROJECT: &str = "\
 
 /// The checkouts the family reads: the hub pool, as the daemon on `machine_id`.
 pub(crate) struct Checkouts {
-    pool: Arc<Pool>,
-    machine_id: String,
+    pub(super) pool: Arc<Pool>,
+    pub(super) machine_id: String,
 }
 
 impl Checkouts {
@@ -47,7 +47,7 @@ impl Checkouts {
 
     /// The first checkout-owning project on this machine, `None` when no project owns one, or
     /// `Err` when the hub could not be read.
-    async fn first_local_project(&self) -> Result<Option<String>, ()> {
+    pub(super) async fn first_local_project(&self) -> Result<Option<String>, ()> {
         let client = self.pool.get().await.map_err(drop)?;
         let row = client
             .query_opt(FIRST_LOCAL_PROJECT, &[&self.machine_id])

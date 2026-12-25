@@ -25,8 +25,10 @@ use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::periodic::{
     AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
 };
-use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use uuid::Uuid;
+
+use crate::periodic::run_lease::RunLease;
 
 pub(super) const GROUP: &str = "comms-message-cleanup";
 pub(super) const MESSAGES: &str = "comms-messages";
@@ -56,12 +58,11 @@ pub(super) fn messages(context: &NativeContext<'_>) -> io::Result<Arc<dyn Native
     let pool = family.serve_pool().ok_or_else(|| {
         io::Error::other("Comms message retention requires the shared serve pool")
     })?;
-    let capture = pool.capture_fence_for(fence).ok_or_else(|| {
+    let lease = RunLease::new(pool, fence).ok_or_else(|| {
         io::Error::other("Comms message retention requires the matching serve pool fence")
     })?;
     Ok(Arc::new(Messages {
-        pool,
-        capture,
+        lease,
         home: context.home.to_owned(),
         clock: context.clock.unwrap_or(SystemTime::now),
     }))
@@ -72,8 +73,7 @@ pub(super) fn attachment_files(_context: &NativeContext<'_>) -> io::Result<Arc<d
 }
 
 struct Messages {
-    pool: Arc<Pool>,
-    capture: FenceCapture,
+    lease: RunLease,
     home: PathBuf,
     clock: fn() -> SystemTime,
 }
@@ -85,38 +85,29 @@ impl NativeStep for Messages {
 
     fn run_attempt(&self, stop: NativeStop, context: Option<&AttemptContext>) -> NativeFuture {
         let anchor = context.map_or_else(|| (self.clock)(), |context| context.utc_anchor);
-        let pool = Arc::clone(&self.pool);
-        let capture = self.capture.clone();
+        let lease = self.lease.clone();
         let home = self.home.clone();
-        Box::pin(async move {
+        Box::pin(self.lease.clone().run(async move {
             if *stop.0.borrow() {
                 return outcome(Ok(None));
             }
             // Python's `comms_messages` reports no count.
-            outcome(sweep(&pool, capture, home, anchor).await.map(|()| None))
-        })
+            outcome(sweep(lease.pool(), home, anchor).await.map(|()| None))
+        }))
     }
 }
 
-/// The worker's `comms_messages` then `comms_message_attachment_files`, under one cutoff.
-async fn sweep(
-    pool: &Pool,
-    capture: FenceCapture,
-    home: PathBuf,
-    anchor: SystemTime,
-) -> Result<(), String> {
+/// The worker's `comms_messages` then `comms_message_attachment_files`, under one cutoff. The
+/// files of a committed batch are unlinked even if the lease is lost after the commit: no row
+/// names them any more, so no later run would find them.
+async fn sweep(pool: &Pool, home: PathBuf, anchor: SystemTime) -> Result<(), String> {
     let machine_id = read_machine_id_from_home(&home).map_err(|error| error.to_string())?;
     let machine_id = Uuid::parse_str(&machine_id).map_err(|error| error.to_string())?;
     let cutoff = DateTime::<Utc>::from(anchor) - TimeDelta::days(RETENTION_DAYS);
-    let (messages, paths) = capture
-        .scope(retention::delete_messages_before(
-            pool,
-            cutoff,
-            BATCH_LIMIT,
-            machine_id,
-        ))
-        .await
-        .map_err(|error| store_error(&error))?;
+    let (messages, paths) =
+        retention::delete_messages_before(pool, cutoff, BATCH_LIMIT, machine_id)
+            .await
+            .map_err(|error| store_error(&error))?;
     if messages > 0 {
         tracing::info!(target: "gobby.communications", "Comms message cleanup: removed {messages} old messages");
     }
@@ -133,7 +124,7 @@ async fn sweep(
 /// A store failure as Python's `str(e)` reads the driver error: the server's message.
 fn store_error(error: &StoreError) -> String {
     match error {
-        StoreError::Read(error) => error
+        StoreError::Read(error) | StoreError::Transaction(TransactionError::Server(error)) => error
             .as_db_error()
             .map_or_else(|| error.to_string(), |db| db.message().to_owned()),
         other => other.to_string(),
