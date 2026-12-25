@@ -271,7 +271,7 @@ class ProjectWriteFence:
                             database.project_fence_session()
                         )
                         await _set_statement_timeout(connection, deadline - loop.time())
-                        await _acquire_exclusive(connection, database, key)
+                        await _acquire_exclusive(connection, database, key, deadline=deadline)
                 except (TimeoutError, PoolTimeout, QueryCanceled) as exc:
                     raise ProjectWriteDrainTimeout(
                         f"Timed out draining derived writers for project {project}"
@@ -329,29 +329,43 @@ async def _thread_result[T](operation: Callable[[], T]) -> tuple[T, asyncio.Canc
     return cast(T, result), cancellation
 
 
-async def _set_statement_timeout(connection: psycopg.Connection[Any], timeout: float) -> None:
+def _configure_statement_timeout(connection: psycopg.Connection[Any], timeout: float) -> None:
     # PostgreSQL's setting takes positive whole milliseconds within its signed int range.
     timeout_ms = str(max(1, math.ceil(min(timeout, (2**31 - 1) / 1000) * 1000)))
+    connection.execute("SELECT set_config('statement_timeout', %s, false)", (timeout_ms,))
+
+
+async def _set_statement_timeout(connection: psycopg.Connection[Any], timeout: float) -> None:
     _, cancellation = await _thread_result(
-        lambda: connection.execute(
-            "SELECT set_config('statement_timeout', %s, false)", (timeout_ms,)
-        )
+        partial(_configure_statement_timeout, connection, timeout)
     )
     if cancellation is not None:
         raise cancellation
 
 
 async def _acquire_exclusive(
-    connection: psycopg.Connection[Any], database: PostgresHubDatabase, key: str
+    connection: psycopg.Connection[Any],
+    database: PostgresHubDatabase,
+    key: str,
+    *,
+    deadline: float,
 ) -> None:
+    clock = asyncio.get_running_loop().time
+
     def acquire() -> None:
-        with runtime_fence.guarded(connection, database.write_fence):
-            connection.execute(
-                "WITH global_gate AS MATERIALIZED "
-                "(SELECT pg_advisory_lock(hashtextextended(%s, 0))) "
-                "SELECT pg_advisory_lock(hashtextextended(%s, 0)) FROM global_gate",
-                (_GLOBAL_KEY, key),
-            )
+        # Rotation must be able to proceed while the admitted writers drain.
+        connection.execute(
+            "WITH global_gate AS MATERIALIZED "
+            "(SELECT pg_advisory_lock(hashtextextended(%s, 0))) "
+            "SELECT pg_advisory_lock(hashtextextended(%s, 0)) FROM global_gate",
+            (_GLOBAL_KEY, key),
+        )
+        if database.write_fence is not None:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise TimeoutError("project purge deadline expired during drain")
+            _configure_statement_timeout(connection, remaining)
+            _check_epoch(connection, database)
 
     operation = asyncio.create_task(asyncio.to_thread(acquire))
     try:
@@ -367,7 +381,7 @@ async def _acquire_exclusive(
             await _await_task_completion(operation)
         except QueryCanceled:
             pass
-        except (psycopg.Error, runtime_fence.StaleDeploymentAuthority):
+        except (psycopg.Error, runtime_fence.StaleDeploymentAuthority, TimeoutError):
             logger.debug("Project purge lock query failed during cancellation", exc_info=True)
         raise
 
