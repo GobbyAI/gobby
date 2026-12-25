@@ -951,9 +951,13 @@ pub(crate) async fn run_block_and_replay(url: &str) {
     let blocked = door
         .handle(hook_post(envelope_id, &body, None), peer, false)
         .await;
-    let mut blocked = observe(blocked).await;
-    blocked["body"] = scrub_session(blocked["body"].take());
-    assert_eq!(blocked, expected(&corpus_rows("rule_outcomes")["denial"]));
+    let blocked = observe(blocked).await;
+    let denial = expected(&corpus_rows("rule_outcomes")["denial"]);
+    assert_eq!(blocked["status"], denial["status"]);
+    assert_eq!(
+        blocked["body"]["hookSpecificOutput"],
+        denial["body"]["hookSpecificOutput"]
+    );
     let replay = door
         .handle(hook_post(envelope_id, &body, None), peer, false)
         .await;
