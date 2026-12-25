@@ -28,6 +28,8 @@ mod clean_exit;
 mod intents;
 #[path = "unhealthy/no_terminal.rs"]
 mod no_terminal;
+#[path = "unhealthy/release.rs"]
+mod release;
 #[path = "unhealthy/terminals.rs"]
 mod terminals;
 
@@ -127,6 +129,7 @@ struct Pane {
     effects: Mutex<Vec<&'static str>>,
     /// A rival's write, made once while the first capture runs.
     meanwhile: Mutex<Option<String>>,
+    revoke_on_capture: bool,
 }
 
 impl Pane {
@@ -137,6 +140,7 @@ impl Pane {
             stop_refused: Mutex::new(false),
             effects: Mutex::default(),
             meanwhile: Mutex::default(),
+            revoke_on_capture: false,
         }
     }
 
@@ -218,6 +222,9 @@ impl RunTerminal for HeldPane<'_> {
             let rival = self.pane.meanwhile.lock().expect("rival write").take();
             if let Some(statement) = rival {
                 execute(self.pool, &statement).await;
+            }
+            if self.pane.revoke_on_capture {
+                self.pool.revoke_fence();
             }
             let text = self.pane.text.lock().expect("pane text").clone();
             let text = text.ok_or_else(host_failure)?;
