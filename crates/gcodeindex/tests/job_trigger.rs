@@ -396,7 +396,7 @@ fn losing_the_lease_at_a_file_lock_prevents_the_edit_write() {
     with_gobby_home(
         "losing_the_lease_at_a_file_lock_prevents_the_edit_write",
         |home| {
-            lose_lease_during_edit(home, false);
+            interrupt_edit(home, EditInterruption::Superseded);
         },
     );
 }
@@ -404,121 +404,218 @@ fn losing_the_lease_at_a_file_lock_prevents_the_edit_write() {
 #[cfg(unix)]
 #[test]
 fn successor_skips_sync_while_the_previous_pass_owns_the_slot() {
+    sync_with_active_child(
+        "successor_skips_sync_while_the_previous_pass_owns_the_slot",
+        SyncChange::Successor,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn superseding_a_sync_lease_ends_its_child_without_stop() {
+    sync_with_active_child(
+        "superseding_a_sync_lease_ends_its_child_without_stop",
+        SyncChange::Superseded,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn revoking_a_sync_lease_ends_its_child_without_stop() {
+    sync_with_active_child(
+        "revoking_a_sync_lease_ends_its_child_without_stop",
+        SyncChange::Revoked,
+    );
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq)]
+enum SyncChange {
+    Successor,
+    Superseded,
+    Revoked,
+}
+
+#[cfg(unix)]
+fn sync_with_active_child(test: &str, change: SyncChange) {
     use gobby_codeindex::jobs::native::sync_step;
     use std::os::unix::fs::PermissionsExt;
 
-    with_gobby_home(
-        "successor_skips_sync_while_the_previous_pass_owns_the_slot",
-        |home| {
-            let hub = Hub::new();
-            hub.publish(
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "");
+        }
+    }
+
+    with_gobby_home(test, |home| {
+        let hub = Hub::new();
+        hub.publish(
+            home,
+            &json!({
+                "code_index.enabled": true,
+                "code_index.graph_enabled": true,
+                "code_index.embedding_enabled": false,
+                "code_index.sync_worker_concurrency": 1,
+                "code_index.sync_worker_batch_size": 1
+            }),
+        );
+        let trigger = Arc::new(EditTrigger::new());
+        let (family, fence) = hub.lease(home, &trigger);
+        let build = |fence: &WriteFence| {
+            sync_step(&NativeContext {
+                database_url: hub.run.url(),
                 home,
-                &json!({
-                    "code_index.enabled": true,
-                    "code_index.graph_enabled": true,
-                    "code_index.embedding_enabled": false,
-                    "code_index.sync_worker_concurrency": 1,
-                    "code_index.sync_worker_batch_size": 1
-                }),
-            );
-            let trigger = Arc::new(EditTrigger::new());
-            let (family, fence) = hub.lease(home, &trigger);
-            let build = |fence: &WriteFence| {
-                sync_step(&NativeContext {
-                    database_url: hub.run.url(),
-                    home,
-                    fence: Some(fence),
-                    family: Some(&family),
-                    native_families: None,
-                    clock: None,
-                })
-                .expect("build the native sync step")
-            };
-            let bin = home.join("bin");
-            let binary = bin.join("gcode");
-            write(
-                &bin,
-                "gcode",
-                r#"#!/bin/sh
+                fence: Some(fence),
+                family: Some(&family),
+                native_families: None,
+                clock: None,
+            })
+            .expect("build the native sync step")
+        };
+        let bin = home.join("bin");
+        let binary = bin.join("gcode");
+        write(
+            &bin,
+            "gcode",
+            r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 if mkdir first 2>/dev/null; then
-    while [ ! -e release ]; do sleep 0.02; done
+    echo "$$" > pid.tmp
+    mv pid.tmp child_pid
+    while [ -d first ] && [ ! -e release ]; do sleep 0.02; done
+    echo 'Error: daemon effective config request failed: daemon could not be reached (connection refused)' >&2
+    exit 1
 else
     touch overlap
 fi
 echo '{}'
 "#,
+        );
+        std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755))
+            .expect("make the isolated child executable");
+        let old = build(&fence);
+        write(&hub.root, "src/one.rs", "pub fn one() {}\n");
+        write(&hub.root, "src/two.rs", "pub fn two() {}\n");
+        index_files(
+            hub.run.url(),
+            MACHINE,
+            &hub.root,
+            &[PathBuf::from("src/one.rs"), PathBuf::from("src/two.rs")],
+            &IndexingConfig::default(),
+            None,
+        )
+        .expect("seed two pending graph versions");
+        let rt = runtime();
+        let (_stopper, stop) = tokio::sync::watch::channel(false);
+        let mut run = old.run(NativeStop(stop));
+        let release = ReleaseOnDrop(bin.join("release"));
+        let until = Instant::now() + Duration::from_secs(10);
+        while !bin.join("child_pid").exists() {
+            assert!(
+                Instant::now() < until,
+                "the first pass never reached its child"
             );
-            std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755))
-                .expect("make the isolated child executable");
-            let old = build(&fence);
-            write(&hub.root, "src/one.rs", "pub fn one() {}\n");
-            write(&hub.root, "src/two.rs", "pub fn two() {}\n");
-            index_files(
-                hub.run.url(),
-                MACHINE,
-                &hub.root,
-                &[PathBuf::from("src/one.rs"), PathBuf::from("src/two.rs")],
-                &IndexingConfig::default(),
-                None,
-            )
-            .expect("seed two pending graph versions");
-            let rt = runtime();
-            let (_stopper, stop) = tokio::sync::watch::channel(false);
-            let mut run = old.run(NativeStop(stop));
-            let until = Instant::now() + Duration::from_secs(10);
-            while !bin.join("first").exists() {
-                assert!(
-                    Instant::now() < until,
-                    "the first pass never reached its child"
-                );
-                rt.block_on(async {
-                    tokio::select! {
-                        result = &mut run => panic!("early first pass result: {result:?}"),
-                        () = tokio::time::sleep(Duration::from_millis(5)) => {}
-                    }
-                });
-            }
-            let mut conn =
-                connect_readwrite_without_grant(hub.run.url()).expect("fixture database");
-            let mut lease = conn.transaction().expect("start successor transaction");
-            let free: bool = lease
-                .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&fence.key()])
-                .expect("check the fence while the child runs")
-                .get(0);
-            assert!(free, "old pass held the fence across an external call");
+            rt.block_on(async {
+                tokio::select! {
+                    result = &mut run => panic!("early first pass result: {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            });
+        }
+        let mut conn = connect_readwrite_without_grant(hub.run.url()).expect("fixture database");
+        let mut lease = conn.transaction().expect("start successor transaction");
+        let free: bool = lease
+            .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&fence.key()])
+            .expect("check the fence while the child runs")
+            .get(0);
+        assert!(free, "old pass held the fence across an external call");
+        if change == SyncChange::Revoked {
+            family.serve_pool().expect("fixture pool").revoke_fence();
+        } else {
             lease
                 .execute("UPDATE deployment_runtime SET fencing_epoch = 2", &[])
                 .expect("supersede the lease");
-            lease.commit().expect("commit successor lease");
-            let next = WriteFence::new(fence.token(), 2);
-            family
-                .serve_pool()
-                .expect("fixture pool")
-                .rebind_fence(next.clone());
-            let successor = build(&next);
-            let result = attempt(&rt, &successor);
-            let attempts: i64 = conn
-                .query_one(
-                    "SELECT count(*) FROM code_indexed_files
+        }
+        lease.commit().expect("commit successor lease");
+        if change != SyncChange::Successor {
+            let pid = std::fs::read_to_string(bin.join("child_pid"))
+                .expect("read child pid")
+                .trim()
+                .parse::<u32>()
+                .expect("child pid");
+            let result =
+                rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), run).await });
+            let alive = gobby_test_support::full_daemon::pid_alive(pid);
+            drop(release);
+            let result = result.expect("the old pass must end without a stop signal");
+            assert!(!alive, "the child survived the end of its lease");
+            assert!(
+                !result.ok && result.error.as_deref().is_some_and(|e| e.contains("lease")),
+                "expected lost lease, got {result:?}"
+            );
+            assert!(!bin.join("overlap").exists(), "a second child started");
+            return;
+        }
+        let next = WriteFence::new(fence.token(), 2);
+        family
+            .serve_pool()
+            .expect("fixture pool")
+            .rebind_fence(next.clone());
+        let successor = build(&next);
+        let bounded_attempt = || {
+            let (_stopper, stop) = tokio::sync::watch::channel(false);
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), successor.run(NativeStop(stop)))
+                    .await
+                    .expect("the successor must report promptly")
+            })
+        };
+        let result = bounded_attempt();
+        let attempts: i64 = conn
+            .query_one(
+                "SELECT count(*) FROM code_indexed_files
                      WHERE graph_sync_attempted_at IS NOT NULL",
-                    &[],
-                )
-                .expect("count attempted versions")
-                .get(0);
-            std::fs::write(bin.join("release"), "").expect("allow the old child to exit");
-            rt.block_on(run);
-            assert!(
-                !bin.join("overlap").exists(),
-                "a successor started another graph child"
-            );
-            assert_eq!(attempts, 1, "the successor made a second write");
-            assert!(
-                result.ok && result.count.is_none(),
-                "successor must report a skip"
-            );
-        },
-    );
+                &[],
+            )
+            .expect("count attempted versions")
+            .get(0);
+        drop(release);
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("the old pass must end after release")
+        });
+        let after_failure: i64 = conn
+            .query_one(
+                "SELECT count(*) FROM code_indexed_files WHERE graph_sync_attempted_at IS NOT NULL",
+                &[],
+            )
+            .expect("check the old attempt after the child failed")
+            .get(0);
+        assert!(
+            !bin.join("overlap").exists(),
+            "a successor started another graph child"
+        );
+        assert_eq!(attempts, 1, "the successor made a second write");
+        assert_eq!(
+            after_failure, 1,
+            "the old pass requeued under the successor's lease"
+        );
+        assert!(
+            result.ok && result.count.is_none(),
+            "successor must report a skip"
+        );
+        let resumed = bounded_attempt();
+        assert!(
+            resumed.ok && resumed.count.is_some(),
+            "the successor still skipped after cleanup"
+        );
+        assert!(
+            bin.join("overlap").exists(),
+            "the successor did not take the released slot"
+        );
+    });
 }
 
 #[test]
@@ -547,7 +644,7 @@ fn superseded_after_partition_cannot_commit_community_changes() {
                     "SELECT EXISTS (
                    SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON l.pid = a.pid
                    WHERE l.relation = 'code_communities'::regclass AND NOT l.granted
-                     AND l.mode = 'AccessShareLock' AND a.query LIKE '%FROM code_communities%')",
+                     AND l.mode = 'RowShareLock' AND a.query LIKE '%FROM code_communities%')",
                     &[],
                 )
                 .expect("observe the prior community read")
@@ -592,20 +689,166 @@ fn revoking_the_pool_at_a_file_lock_prevents_the_edit_write() {
     with_gobby_home(
         "revoking_the_pool_at_a_file_lock_prevents_the_edit_write",
         |home| {
-            lose_lease_during_edit(home, true);
+            interrupt_edit(home, EditInterruption::Revoked);
         },
     );
 }
 
-fn lose_lease_during_edit(home: &Path, revoked: bool) {
+#[test]
+fn stopping_a_live_lease_waits_for_the_locked_edit_batch() {
+    with_gobby_home(
+        "stopping_a_live_lease_waits_for_the_locked_edit_batch",
+        |home| {
+            interrupt_edit(home, EditInterruption::Stopped);
+        },
+    );
+}
+
+#[test]
+fn a_ready_root_starts_while_another_root_waits_for_a_file() {
+    with_gobby_home(
+        "a_ready_root_starts_while_another_root_waits_for_a_file",
+        |home| {
+            interrupt_edit(home, EditInterruption::IndependentRoot);
+        },
+    );
+}
+
+#[test]
+fn disabling_edits_during_a_batch_prevents_another_start() {
+    with_gobby_home(
+        "disabling_edits_during_a_batch_prevents_another_start",
+        |home| {
+            interrupt_edit(home, EditInterruption::Disabled);
+        },
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EditInterruption {
+    Superseded,
+    OverlaySuperseded,
+    OverlayRevoked,
+    Revoked,
+    Stopped,
+    IndependentRoot,
+    Disabled,
+}
+
+#[test]
+fn a_superseded_overlay_cannot_commit_a_tombstone() {
+    with_gobby_home("a_superseded_overlay_cannot_commit_a_tombstone", |home| {
+        interrupt_edit(home, EditInterruption::OverlaySuperseded);
+    });
+}
+
+#[test]
+fn a_revoked_overlay_cannot_commit_a_tombstone() {
+    with_gobby_home("a_revoked_overlay_cannot_commit_a_tombstone", |home| {
+        interrupt_edit(home, EditInterruption::OverlayRevoked);
+    });
+}
+
+fn overlay(hub: &Hub, root: &Path, file: &Path) -> String {
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(&hub.root)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run fixture git");
+        assert!(result.status.success(), "prepare overlay");
+        String::from_utf8(result.stdout)
+            .expect("git output")
+            .trim()
+            .to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-f", ".gobby/project.json", "src/edited.rs"]);
+    git(&["commit", "-qm", "parent"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "overlay",
+        root.to_str().expect("root"),
+    ]);
+    write(
+        root,
+        ".gobby/isolation.json",
+        &json!({
+            "parent_project_path": hub.root, "parent_project_id": PROJECT, "base_commit": base,
+            "ancestor_checkout_path": hub.root, "ancestor_checkout_identity": PROJECT
+        })
+        .to_string(),
+    );
+    write(root, "src/edited.rs", "pub fn changed() {}\n");
+    index_files(
+        hub.run.url(),
+        MACHINE,
+        root,
+        &[file.to_path_buf()],
+        &IndexingConfig::default(),
+        None,
+    )
+    .expect("seed live parent and overlay");
+    std::fs::remove_file(root.join(file)).expect("delete the overlay file");
+    gobby_code::node::hub::job_trigger::overlay_project_id(root).expect("overlay id")
+}
+
+fn interrupt_edit(home: &Path, interruption: EditInterruption) {
     let hub = Hub::new();
     hub.publish(home, &json!({}));
     let file = Path::new("src/edited.rs");
     write(&hub.root, "src/edited.rs", "pub fn edited() {}\n");
+    let temp = tempfile::tempdir().expect("overlay parent");
+    let worktree = temp
+        .path()
+        .canonicalize()
+        .expect("canonical root")
+        .join("overlay");
+    let (root, project) = if matches!(
+        interruption,
+        EditInterruption::OverlaySuperseded | EditInterruption::OverlayRevoked
+    ) {
+        (&worktree, overlay(&hub, &worktree, file))
+    } else {
+        (&hub.root, PROJECT.to_owned())
+    };
     let trigger = Arc::new(EditTrigger::new());
     let (step, pool) = hub.fenced_step(home, &trigger);
     let token = gobby_core::grant::deployment_token(home);
     let mut conn = connect_readwrite_without_grant(hub.run.url()).expect("fixture database");
+    let second = hub.root.join("other");
+    let other_project = "5c4b3a29-1807-4f6e-8d5c-4b3a29180719";
+    write(
+        &second,
+        ".gobby/project.json",
+        &format!("{{\"id\":\"{other_project}\"}}"),
+    );
+    write(&second, "src/other.rs", "pub fn other() {}\n");
+    conn.execute(
+        "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'other')",
+        &[&other_project],
+    )
+    .expect("register second project");
+    conn.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3)",
+        &[&MACHINE, &other_project, &second.to_str().unwrap()],
+    )
+    .expect("register second checkout");
     // Hold the same file key as the indexer, on a different connection.
     let mut lock_key = |name: &str| -> i64 {
         conn.query_one(
@@ -615,11 +858,28 @@ fn lose_lease_during_edit(home: &Path, revoked: bool) {
         .expect("derive the index lock key")
         .get(0)
     };
-    let key = lock_key(&format!("gcode:index-file:{PROJECT}:src/edited.rs"));
-    let project_key = lock_key(&format!("gcode:index:{PROJECT}"));
+    let key = lock_key(&format!("gcode:index-file:{project}:src/edited.rs"));
+    let project_key = lock_key(&format!("gcode:index:{project}"));
+    let snapshot = || -> String {
+        let mut conn = connect_readwrite_without_grant(hub.run.url()).expect("selector observer");
+        conn.query_one(
+            "SELECT coalesce(jsonb_agg(s ORDER BY project_id, file_path)::text, '[]')
+             FROM code_indexed_file_states s WHERE file_path = 'src/edited.rs'",
+            &[],
+        )
+        .expect("snapshot file selectors")
+        .get(0)
+    };
+    let before = snapshot();
+    if root == &worktree {
+        assert!(
+            before.contains(&project),
+            "fixture must have a live overlay selector"
+        );
+    }
     conn.query_one("SELECT pg_advisory_lock($1)", &[&key])
         .expect("hold the file");
-    trigger.notify_file_changed(&hub.root, file);
+    trigger.notify_file_changed(root, file);
     let rt = runtime();
     let (stopper, stop) = tokio::sync::watch::channel(false);
     let mut run = step.run(NativeStop(stop));
@@ -660,37 +920,108 @@ fn lose_lease_during_edit(home: &Path, revoked: bool) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    if revoked {
-        pool.revoke_fence();
-    } else {
-        lease
-            .execute("UPDATE deployment_runtime SET fencing_epoch = 2", &[])
-            .expect("rotate the lease");
+    match interruption {
+        EditInterruption::Revoked | EditInterruption::OverlayRevoked => pool.revoke_fence(),
+        EditInterruption::Superseded | EditInterruption::OverlaySuperseded => {
+            lease
+                .execute("UPDATE deployment_runtime SET fencing_epoch = 2", &[])
+                .expect("rotate the lease");
+        }
+        EditInterruption::Disabled => {
+            lease
+                .execute(
+                    "UPDATE config_active_state SET revision = revision + 1,
+                 state = jsonb_set(state, '{active_values,code_index.enabled}', 'false')",
+                    &[],
+                )
+                .expect("disable edits mid-batch");
+        }
+        EditInterruption::Stopped | EditInterruption::IndependentRoot => {}
     }
     lease.commit().expect("finish the transition");
-    let _ = stopper.send(true);
-    let stopped_early = returned
-        || rt.block_on(async {
-            tokio::select! {
-                biased;
-                _ = &mut run => true,
-                () = std::future::ready(()) => false,
-            }
-        });
+    if interruption == EditInterruption::Stopped {
+        let _ = stopper.send(true);
+    }
+    trigger.notify_file_changed(&second, Path::new("src/other.rs"));
+    let mut observer = connect_readwrite_without_grant(hub.run.url()).expect("observer");
+    let mut indexed_other = || -> bool {
+        observer
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM code_indexed_file_states
+              WHERE project_id::text = $1 AND file_path = 'src/other.rs')",
+                &[&other_project],
+            )
+            .expect("observe the second root")
+            .get(0)
+    };
+    let mut early = returned;
+    if !returned {
+        if interruption == EditInterruption::IndependentRoot {
+            early = wait_for_barrier(&rt, &mut run, Duration::from_secs(3), &mut indexed_other);
+        } else if interruption == EditInterruption::Disabled {
+            early = wait_for_barrier(&rt, &mut run, Duration::from_secs(3), || {
+                !trigger.is_ready(Instant::now())
+            });
+        } else {
+            early = rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = &mut run => true,
+                    () = std::future::ready(()) => false,
+                }
+            });
+        }
+    }
+    let started_while_locked = indexed_other();
     conn.query_one("SELECT pg_advisory_unlock($1)", &[&key])
         .expect("release the file");
-    if !stopped_early {
-        rt.block_on(run);
-    }
+    let outcome = (!early).then(|| {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("the edit run must finish after the file unlocks")
+        })
+    });
+    let finished: bool = conn
+        .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&project_key])
+        .expect("check that the worker released its project lock")
+        .get(0);
     wait_for_batch(&hub, &trigger);
     assert!(
-        hub.selected().is_empty(),
-        "stale edit committed, revoked={revoked}"
+        !early,
+        "the edit step returned with an active batch at {interruption:?}"
     );
     assert!(
-        !stopped_early,
-        "the edit step returned with an active batch at stop"
+        finished,
+        "a worker still held the project lock after {interruption:?}"
     );
+    let outcome = outcome.unwrap();
+    let permitted = interruption == EditInterruption::IndependentRoot;
+    assert_eq!(
+        started_while_locked, permitted,
+        "second start at {interruption:?}"
+    );
+    assert_eq!(
+        indexed_other(),
+        permitted,
+        "second root after {interruption:?}"
+    );
+    if permitted || interruption == EditInterruption::Disabled {
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(hub.selected(), ["src/edited.rs"]);
+    } else {
+        assert_eq!(snapshot(), before, "edit committed after {interruption:?}");
+        if interruption != EditInterruption::Stopped {
+            assert!(
+                !outcome.ok
+                    && outcome
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("lease")),
+                "expected a lost lease outcome, got {outcome:?}"
+            );
+        }
+    }
 }
 
 #[test]

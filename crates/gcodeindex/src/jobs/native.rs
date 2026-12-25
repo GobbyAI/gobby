@@ -788,6 +788,9 @@ async fn generate_batch<T: Send + 'static, F: Future<Output = Option<T>> + Send 
 }
 
 #[cfg(test)]
+mod lease_tests;
+
+#[cfg(test)]
 mod enrichment_tests {
     use super::*;
     use serde_json::json;

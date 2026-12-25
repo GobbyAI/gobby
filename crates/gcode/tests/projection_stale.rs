@@ -415,8 +415,9 @@ mod serial_db {
             }
         }
 
-        fn run(&self, args: &[&str]) -> std::process::Output {
-            Command::new(env!("CARGO_BIN_EXE_gcode"))
+        fn command(&self, args: &[&str]) -> Command {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_gcode"));
+            command
                 .current_dir(self.root.path())
                 .args(["--allow-stale", "--format", "json"])
                 .args(args)
@@ -427,10 +428,83 @@ mod serial_db {
                 .env_remove("GOBBY_PARENT_SESSION_ID")
                 .env_remove("GOBBY_AGENT_RUN_ID")
                 .env_remove("GOBBY_MANAGED_EXECUTION_ID")
-                .env_remove("GOBBY_AGENT_API_TOKEN")
-                .output()
-                .expect("run isolated gcode")
+                .env_remove("GOBBY_AGENT_API_TOKEN");
+            command
         }
+
+        fn run(&self, args: &[&str]) -> std::process::Output {
+            self.command(args).output().expect("run isolated gcode")
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(serial_db)]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires PostgreSQL test database URL"
+    )]
+    fn an_interrupted_vector_sync_is_repaired_by_the_next_pass() {
+        use std::process::Stdio;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let database_url = test_env::postgres_test_database_url("interrupted vector sync");
+        let mut conn = Client::connect(&database_url, NoTls).expect("test PostgreSQL");
+        let fixture = PinnedCli::new(&mut conn, &database_url);
+        let args = [
+            "vector",
+            "sync-file",
+            "--file",
+            FILE_PATH,
+            "--allow-missing-indexed-file",
+        ];
+        fixture.service.pause_put.store(true, Ordering::Release);
+        let mut child = fixture
+            .command(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start vector sync");
+        let until = Instant::now() + Duration::from_secs(10);
+        let interrupted = loop {
+            if fixture
+                .service
+                .requests
+                .lock()
+                .expect("requests")
+                .iter()
+                .any(|request| request.starts_with("PUT /collections/"))
+            {
+                break true;
+            }
+            if Instant::now() >= until || child.try_wait().expect("poll sync").is_some() {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let killed = child.kill();
+        child.wait().expect("reap sync");
+        fixture.service.pause_put.store(false, Ordering::Release);
+        assert!(
+            interrupted && killed.is_ok(),
+            "the child must die during a vector write"
+        );
+        let state = |conn: &mut Client| {
+            let row = conn
+                .query_one(
+                    "SELECT vector_attempted_at IS NOT NULL, vector_projected
+                 FROM code_overlay_pins WHERE overlay_project_id=$1",
+                    &[&uuid_param(&fixture.overlay)],
+                )
+                .expect("read projection state");
+            (row.get::<_, bool>(0), row.get::<_, bool>(1))
+        };
+        assert_eq!(state(&mut conn), (true, false));
+        assert!(fixture.run(&args).status.success(), "retry vector sync");
+        assert!(
+            state(&mut conn).1,
+            "the next pass completed the interrupted projection"
+        );
     }
 
     #[test]
