@@ -72,6 +72,8 @@ struct Pane {
     after_capture: StdMutex<Option<String>>,
     /// Holds the capture until `resume`.
     hold: AtomicBool,
+    /// Holds the machine owner lookup until `resume`.
+    hold_owner: AtomicBool,
     held: Notify,
     resume: Notify,
     /// Each step typed, with the terminal's unresolved writes at that moment.
@@ -88,6 +90,14 @@ impl Pane {
 
     fn captures(&self) -> usize {
         self.captures.lock().unwrap().len()
+    }
+
+    /// Waits for `resume` when `hold` was set, once.
+    async fn pause(&self, hold: &AtomicBool) {
+        if hold.swap(false, Ordering::SeqCst) {
+            self.held.notify_one();
+            self.resume.notified().await;
+        }
     }
 }
 
@@ -123,10 +133,7 @@ impl RunHostControl for Host {
                 max_bytes,
                 max_lines,
             ));
-            if pane.hold.swap(false, Ordering::SeqCst) {
-                pane.held.notify_one();
-                pane.resume.notified().await;
-            }
+            pane.pause(&pane.hold).await;
             if pane.capture_fails.load(Ordering::SeqCst) {
                 return Err(ControlError::Closed);
             }
@@ -201,6 +208,7 @@ impl TerminalEffects for Lookup {
 
     fn machine_owner(&self, machine: Uuid) -> BoxFut<'_, Result<Option<Uuid>, EffectUnavailable>> {
         Box::pin(async move {
+            self.0.pause(&self.0.hold_owner).await;
             let owners = *self.0.owners.lock().unwrap();
             match owners {
                 Owners::Failing => Err(EffectUnavailable),
@@ -302,6 +310,7 @@ impl Rig {
             capture_fails: AtomicBool::new(false),
             after_capture: StdMutex::default(),
             hold: AtomicBool::new(false),
+            hold_owner: AtomicBool::new(false),
             held: Notify::new(),
             resume: Notify::new(),
             typed: StdMutex::default(),
@@ -826,6 +835,18 @@ async fn a_target_that_changes_after_the_capture_takes_nothing() -> Result<()> {
             .await
             .context(change)?;
     }
+    let (_, elsewhere) = rig.run(0xa0, LOCAL, "codex").await?;
+    let elsewhere = elsewhere.entry_id.trim_start_matches("run:");
+    let changes = ["NULL".to_owned(), format!("'{elsewhere}'")];
+    for (n, run) in (0xb_u128..).zip(changes) {
+        let (terminal, episode) = rig.run(n * 0x10, LOCAL, "codex").await?;
+        *rig.pane.after_capture.lock().unwrap() = Some(format!(
+            "UPDATE terminals SET agent_run_id = {run} WHERE id = '{terminal}'"
+        ));
+        rig.refused(&episode, owner(), injection_failed(), true)
+            .await
+            .context(run)?;
+    }
     Ok(())
 }
 
@@ -947,9 +968,26 @@ async fn another_write_waits_until_the_answer_is_typed() -> Result<()> {
 enum Loss {
     Superseded,
     Revoked,
+    /// Superseded, then held again under the next epoch.
+    Regained,
 }
 
 impl Rig {
+    /// Loses the lease at the point the pane holds, while `answer` runs.
+    async fn lose_during<T>(&self, loss: Loss, answer: impl Future<Output = T>) -> Result<T> {
+        let lost = async {
+            tokio::time::timeout(LIMIT, self.pane.held.notified())
+                .await
+                .context("the answer never reached the held point")?;
+            self.lose(loss).await?;
+            self.pane.resume.notify_one();
+            anyhow::Ok(())
+        };
+        let (answer, lost) = tokio::join!(answer, lost);
+        lost?;
+        Ok(answer)
+    }
+
     async fn lose(&self, loss: Loss) -> Result<()> {
         match loss {
             Loss::Superseded => {
@@ -958,6 +996,13 @@ impl Rig {
             }
             Loss::Revoked => {
                 self.hub.pool.revoke_fence();
+                Ok(())
+            }
+            Loss::Regained => {
+                self.sql("UPDATE deployment_runtime SET fencing_epoch = 2")
+                    .await?;
+                let next = WriteFence::new(DEPLOYMENT, 2);
+                self.hub.pool.rebind_fence(next);
                 Ok(())
             }
         }
@@ -995,18 +1040,73 @@ async fn a_lease_lost_after_the_capture_types_no_answer() -> Result<()> {
         let rig = Rig::new().await?;
         let (_, episode) = rig.seat(0x10, LOCAL).await?;
         rig.pane.hold.store(true, Ordering::SeqCst);
-        let lost = async {
-            tokio::time::timeout(LIMIT, rig.pane.held.notified()).await?;
-            rig.lose(loss).await?;
-            rig.pane.resume.notify_one();
-            anyhow::Ok(())
-        };
         let answer = rig.refused(&episode, owner(), unavailable(), true);
-        let (answer, lost) = tokio::join!(answer, lost);
-        answer.context(format!("{loss:?}"))?;
-        lost?;
+        rig.lose_during(loss, answer).await??;
         assert_eq!(*rig.events.lock().unwrap(), Vec::<Value>::new());
     }
+    Ok(())
+}
+
+/// R11 for a remote answer, with the lease lost once its terminal is resolved.
+#[tokio::test]
+async fn a_lease_lost_at_the_owner_check_sends_no_node_command() -> Result<()> {
+    for loss in [Loss::Superseded, Loss::Revoked] {
+        let rig = Rig::new().await?;
+        let (_, episode) = rig.seat(0x10, NODE).await?;
+        rig.pane.hold_owner.store(true, Ordering::SeqCst);
+        let answer = rig.refused(&episode, owner(), unavailable(), false);
+        rig.lose_during(loss, answer).await??;
+        rig.node_is_quiet().await;
+        assert_eq!(*rig.events.lock().unwrap(), Vec::<Value>::new());
+    }
+    Ok(())
+}
+
+/// The front door runs a request inside its pool's fence capture. An answer admitted under one
+/// lease is refused once that lease is gone, even when the daemon holds the next one.
+#[tokio::test]
+async fn an_answer_is_never_typed_under_the_next_lease() -> Result<()> {
+    for machine in [LOCAL, NODE] {
+        let rig = Rig::new().await?;
+        let (_, episode) = rig.seat(0x10, machine).await?;
+        let local = machine == LOCAL;
+        let hold = if local {
+            &rig.pane.hold
+        } else {
+            &rig.pane.hold_owner
+        };
+        hold.store(true, Ordering::SeqCst);
+        let answer = rig.refused(&episode, owner(), unavailable(), local);
+        let answer = rig.hub.pool.capture_fence().scope(answer);
+        rig.lose_during(Loss::Regained, answer).await??;
+        rig.node_is_quiet().await;
+        assert_eq!(*rig.events.lock().unwrap(), Vec::<Value>::new());
+    }
+    Ok(())
+}
+
+/// The same for metadata and seen.
+#[tokio::test]
+async fn no_update_is_stored_under_the_next_lease() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (_, episode) = rig.seat(0x10, LOCAL).await?;
+    let admitted = rig.hub.pool.capture_fence();
+    rig.lose(Loss::Regained).await?;
+    let entry = &episode.entry_id;
+    let seen = json!({"attention_id": episode.attention_id});
+    let metadata = json!({"text": "working", "ttl_ms": 60_000});
+    let mut answers = Vec::new();
+    for (action, body) in [("seen", seen), ("metadata", metadata)] {
+        let update = rig.post(entry, action, owner(), &body);
+        answers.push((action, admitted.clone().scope(update).await?));
+    }
+    assert_eq!(
+        answers,
+        [("seen", unavailable()), ("metadata", unavailable())]
+    );
+    assert_eq!(rig.episode(entry).await?, episode);
+    assert!(rig.store.get_metadata(entry).await.is_none());
+    assert_eq!(*rig.events.lock().unwrap(), Vec::<Value>::new());
     Ok(())
 }
 
