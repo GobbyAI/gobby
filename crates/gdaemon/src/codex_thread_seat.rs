@@ -40,8 +40,8 @@ pub struct CodexProcess {
     pub argv: Option<Vec<String>>,
     pub cwd: PathBuf,
     pub codex_parent: bool,
-    /// It runs as the daemon's own user.
-    pub own_user: bool,
+    /// Whether it runs as the daemon's own user, or `None` when its user cannot be read.
+    pub own_user: Option<bool>,
 }
 
 /// One admitted hook of a thread on the shared host `host_pid`.

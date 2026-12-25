@@ -28,7 +28,7 @@ fn process(pid: u32, argv: &[&str]) -> CodexProcess {
         argv: Some(argv.iter().map(|&argument| argument.into()).collect()),
         cwd: "/fixture/seat".into(),
         codex_parent: false,
-        own_user: true,
+        own_user: Some(true),
     }
 }
 
@@ -175,7 +175,7 @@ async fn a_tui_that_fails_one_check_is_no_seat() {
         (
             "another user",
             CodexProcess {
-                own_user: false,
+                own_user: Some(false),
                 ..resumes(TUI)
             },
         ),
@@ -232,6 +232,36 @@ async fn an_unreadable_codex_process_refuses_in_any_directory() {
     assert_eq!(decide(&unread, SeatHook::Start, None).await, UNPROVEN);
 }
 
+/// K1 (PASS at RED, guard). A process whose user cannot be read could be this user's second TUI.
+#[tokio::test]
+async fn a_codex_process_of_an_unknown_user_refuses() {
+    let named_too = CodexProcess {
+        own_user: None,
+        ..resumes(SECOND)
+    };
+    let hidden = CodexProcess {
+        argv: None,
+        ..named_too.clone()
+    };
+    for second in [named_too, hidden] {
+        let facts = Facts::of([resumes(TUI), second.clone()]);
+        let decision = decide(&facts, SeatHook::Start, None).await;
+        assert_eq!(decision, UNPROVEN, "{second:?}");
+    }
+}
+
+/// K1 (FAIL at RED). Another user's process cannot block a seat by hiding its arguments.
+#[tokio::test]
+async fn another_users_unreadable_codex_process_blocks_no_seat() {
+    let foreign = CodexProcess {
+        argv: None,
+        own_user: Some(false),
+        ..process(SECOND, &[])
+    };
+    let facts = Facts::of([resumes(TUI), foreign]);
+    assert_eq!(decide(&facts, SeatHook::Start, None).await, proven(TUI));
+}
+
 /// Q5 (PASS at RED, guard). Two TUIs name the thread and its row records one of them. The
 /// refusal is final, so the recorded one is not used.
 #[tokio::test]
@@ -266,6 +296,25 @@ async fn a_live_recorded_tui_is_the_seat() {
     }
 }
 
+/// M1 (FAIL at RED). The owner check is only for a TUI the thread's row does not record yet. After
+/// a clear the old row still records the TUI, and that must not cost the thread its own seat.
+#[tokio::test]
+async fn another_owner_never_costs_a_thread_its_recorded_seat() {
+    let unnamed = || process(TUI, &["codex"]);
+    for owner in [SeatOwner::Recorded, SeatOwner::Possible] {
+        for (hook, tui) in [
+            (SeatHook::Other, unnamed()),
+            (SeatHook::Prompt, unnamed()),
+            (SeatHook::Prompt, resumes(TUI)),
+            (SeatHook::Start, resumes(TUI)),
+        ] {
+            let facts = Facts::of([tui]).owned(Some(owner));
+            let decision = decide(&facts, hook, Some(seat(TUI))).await;
+            assert_eq!(decision, proven(TUI), "{owner:?} {hook:?}");
+        }
+    }
+}
+
 /// Rule 1 against rule 2 (FAIL at RED on the moved seat). A start moves the seat to the TUI that
 /// names the thread; a prompt only reports that the two differ.
 #[tokio::test]
@@ -283,10 +332,13 @@ async fn a_start_moves_the_seat_and_a_prompt_reports_the_mismatch() {
 }
 
 /// Q3 (FAIL at RED on the cleared seat). The clear proof's TUI passes the same checks as a named
-/// one, so a TUI with its own app-server or on another host is refused.
+/// one, so a TUI with its own app-server or on another host is refused. The owner check is left to
+/// the proof (K2): the cleared thread's row still records the TUI.
 #[tokio::test]
 async fn a_clear_takes_only_a_tui_on_the_threads_host() {
-    let facts = Facts::of([process(TUI, &["codex"])]).cleared(seat(TUI));
+    let facts = Facts::of([process(TUI, &["codex"])])
+        .owned(Some(SeatOwner::Recorded))
+        .cleared(seat(TUI));
     assert_eq!(decide(&facts, SeatHook::Clear, None).await, proven(TUI));
     let started = decide(&facts, SeatHook::Start, None).await;
     assert_eq!(started, UNPROVEN, "only a clear uses the clear proof");

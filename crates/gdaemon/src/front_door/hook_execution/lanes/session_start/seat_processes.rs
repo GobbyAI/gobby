@@ -13,6 +13,8 @@ use gobby_core::process_identity::table::{
 use gobby_core::process_identity::{ProcessBirthIdentity, process_birth_identity};
 use gobby_ingress::sessions::seat_search::SeatProcess;
 
+use crate::codex_thread_seat;
+
 const CODEX: &str = "codex";
 const APP_SERVER: &str = "app-server";
 /// The first process: an orphan's parent, never a Codex one.
@@ -132,6 +134,21 @@ fn codex_processes(
         });
     }
     Ok(found)
+}
+
+/// Every live Codex process for a thread's seat, a shared host included. One that cannot be
+/// read is reported as such, never skipped. `None` when the table cannot be read whole.
+#[cfg_attr(not(test), expect(dead_code, reason = "the thread seat reads it next"))]
+fn thread_processes(
+    _pids: Vec<u32>,
+    _birth: impl Fn(u32) -> Option<ProcessBirthIdentity>,
+    _facts: impl Fn(u32) -> Option<ProcessFacts>,
+    _alive: impl Fn(u32) -> bool,
+    _directory: impl Fn(u32) -> Option<PathBuf>,
+    _uid: impl Fn(u32) -> Option<u32>,
+    _own_uid: u32,
+) -> Option<Vec<codex_thread_seat::CodexProcess>> {
+    None
 }
 
 #[cfg(test)]

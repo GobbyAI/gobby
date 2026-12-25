@@ -5,6 +5,7 @@
 //! The worker is the kernel-verified peer's parent, never anything the payload names.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -18,6 +19,9 @@ use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
 use gobby_test_support::signed_bash::{LaunchDir, launch_dir, link_signed_bash};
 use serde_json::{Value, json};
 
+use super::super::lanes::session_start::admission::{
+    cleared_thread, start_hub, thread as stored_thread,
+};
 use super::super::proven_pane::{Cli, Shell, live_pane};
 use super::super::{
     Built, Delivery, EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder, RuleDriver, SESSION,
@@ -327,21 +331,35 @@ const SECOND: Thread = Thread {
 
 /// A directory whose `codex` is bash, which runs the file its first argument names. The kernel
 /// then names each process `codex`, with a real Codex command line. No row starts Codex.
-struct CodexDir(LaunchDir);
+struct CodexDir {
+    dir: LaunchDir,
+    /// The directory every process here runs in.
+    cwd: PathBuf,
+}
 
 impl CodexDir {
     fn new() -> Result<Self> {
         let dir = launch_dir()?;
+        let cwd = dir.path().to_path_buf();
+        Self::running_in(dir, cwd)
+    }
+
+    /// Processes that run in the hub's project, the only directory a `/clear` there looks in.
+    fn in_project(hub: &Hub) -> Result<Self> {
+        Self::running_in(launch_dir()?, PathBuf::from(&hub.project_dir))
+    }
+
+    fn running_in(dir: LaunchDir, cwd: PathBuf) -> Result<Self> {
         link_signed_bash(&dir.path().join("codex"))?;
         for subcommand in ["app-server", "resume"] {
             let script = "echo $$\n/bin/sleep 120 &\necho $!\nwait\n";
-            std::fs::write(dir.path().join(subcommand), script)?;
+            std::fs::write(cwd.join(subcommand), script)?;
         }
-        Ok(Self(dir))
+        Ok(Self { dir, cwd })
     }
 
     fn socket(&self) -> String {
-        format!("unix://{}/host.sock", self.0.path().display())
+        format!("unix://{}/host.sock", self.dir.path().display())
     }
 
     /// `codex` with `arguments`, in `pane` on a terminal of its own when it has one.
@@ -349,9 +367,9 @@ impl CodexDir {
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", r#""$0" "$@" & wait"#])
-            .arg(self.0.path().join("codex"))
+            .arg(self.dir.path().join("codex"))
             .args(arguments)
-            .current_dir(self.0.path())
+            .current_dir(&self.cwd)
             .env_remove("GOBBY_TERMINAL_ID");
         if let Some(pane) = pane {
             command.env("GOBBY_TERMINAL_ID", pane);
@@ -407,6 +425,11 @@ fn thread_hook(
         "reason": "other",
         "terminal_context": context,
     });
+    from_host(hook_type, input, host).header(thread.session)
+}
+
+/// A hook whose process is a child of the shared host.
+fn from_host(hook_type: &'static str, input: Value, host: Cli) -> Delivery {
     let claimant = PeerClaimant::SharedHost {
         parent_pid: host.pid,
         start: host.start(),
@@ -414,9 +437,27 @@ fn thread_hook(
     let peer = VerifiedSocketPeer::new(super::HOOK_PID, host.start(), Some(claimant));
     Delivery::claude(hook_type, EpochScope::Local, input)
         .source("codex")
-        .header(thread.session)
         .hub_key()
         .peer(Some(peer))
+}
+
+/// Sends the start of a new thread that a `/clear` on the shared host made, and nothing after it.
+/// Returns the terminal context its row then stores.
+fn clear(hub: &Hub, host: Cli) -> Result<Value> {
+    let (id, rollout) = cleared_thread(hub)?;
+    let input = json!({
+        "session_id": id,
+        "transcript_path": rollout,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "SessionStart",
+        "source": "clear",
+        "terminal_context": {},
+    });
+    through_door(hub, &from_host("SessionStart", input, host))?
+        .map_err(|error| anyhow::anyhow!("the clear's start was refused: {error:?}"))?;
+    let row = stored_thread(hub, &id)?.context("the clear's start stores its row")?;
+    Ok(row["terminal_context"].clone())
 }
 
 /// Sends `thread`'s resume and then its first prompt, both of which the door admits.
@@ -435,6 +476,14 @@ fn stored(hub: &Hub, thread: &Thread) -> Result<(String, Value)> {
         &[&thread.session],
     )?;
     Ok((row.get(0), row.get(1)))
+}
+
+fn set_status(hub: &Hub, thread: &Thread, status: &str) -> Result<()> {
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "UPDATE sessions SET status = $1 WHERE id = $2::text::uuid",
+        &[&status, &thread.session],
+    )?;
+    Ok(())
 }
 
 /// The session `thread`'s pane is bound to.
@@ -507,6 +556,97 @@ fn a_proven_seat_replaces_the_workers_identity() -> Result<()> {
             assert_ne!(recorded.get(key), inherited.get(key), "{key}");
         }
     }
+    Ok(())
+}
+
+/// M2a and K2 of #27262 (FAIL at RED on the first clear). The start of a cleared thread alone
+/// records the TUI of the thread it replaced. So does the next clear in that TUI: the rows of
+/// threads that ended there still record it, and they are history.
+#[test]
+fn each_clear_in_one_tui_records_that_tui() -> Result<()> {
+    let hub = start_hub()?;
+    ensure_capability_signing_key(&hub.home)?;
+    let codex = CodexDir::in_project(&hub)?;
+    let (host, tui) = (codex.host()?, codex.tui(&FIRST)?);
+    let seat = json!({"parent_pid": tui.cli.pid, "parent_create_time": tui.cli.birth});
+    seed_thread(&hub, &SECOND, host.cli, &tui, &seat)?;
+    set_status(&hub, &SECOND, "deleted")?;
+    seed_thread(&hub, &FIRST, host.cli, &tui, &seat)?;
+
+    for number in ["first", "second"] {
+        let recorded = clear(&hub, host.cli)?;
+        assert_eq!(recorded["parent_pid"], json!(tui.cli.pid), "{number}");
+        let birth = &recorded["parent_create_time"];
+        assert_eq!(birth, &json!(tui.cli.birth), "{number}");
+        assert_eq!(stored(&hub, &FIRST)?.0, "expired", "{number}");
+    }
+    Ok(())
+}
+
+/// K2 of #27262 (PASS at RED, guard; `each_clear_in_one_tui_records_that_tui` is the control).
+/// A clear proves no seat when a second row may still hold the TUI: one that is live, one in a
+/// status the predecessor search skips, or an ended one whose recorded birth is missing.
+#[test]
+fn a_clear_never_takes_a_tui_a_second_row_may_hold() -> Result<()> {
+    for (first, second, birth_recorded) in [
+        ("active", "active", true),
+        ("expired", "interrupted", true),
+        ("active", "expired", false),
+    ] {
+        let case = format!("{first}, {second}, birth recorded: {birth_recorded}");
+        let hub = start_hub()?;
+        ensure_capability_signing_key(&hub.home)?;
+        let codex = CodexDir::in_project(&hub)?;
+        let (host, tui) = (codex.host()?, codex.tui(&FIRST)?);
+        let seat = json!({"parent_pid": tui.cli.pid, "parent_create_time": tui.cli.birth});
+        let other = if birth_recorded {
+            seat.clone()
+        } else {
+            json!({"parent_pid": tui.cli.pid})
+        };
+        seed_thread(&hub, &FIRST, host.cli, &tui, &seat)?;
+        set_status(&hub, &FIRST, first)?;
+        seed_thread(&hub, &SECOND, host.cli, &tui, &other)?;
+        set_status(&hub, &SECOND, second)?;
+        let before = (stored(&hub, &FIRST)?, stored(&hub, &SECOND)?);
+
+        let recorded = clear(&hub, host.cli)?;
+
+        assert_eq!(recorded.get("parent_pid"), None, "{case}");
+        let after = (stored(&hub, &FIRST)?, stored(&hub, &SECOND)?);
+        assert_eq!(after, before, "{case}");
+    }
+    Ok(())
+}
+
+/// M2b of #27262 (PASS at RED, guard). A prompt whose thread is named by a TUI other than the
+/// live one its row records moves nothing: the stored seat and both panes stay as they are.
+#[test]
+fn a_prompt_named_by_another_tui_moves_nothing() -> Result<()> {
+    let codex = CodexDir::new()?;
+    let host = codex.host()?;
+    let hub = Hub::new(Some(HUB))?;
+    ensure_capability_signing_key(&hub.home)?;
+    // The recorded TUI resumed another thread before it showed this one.
+    let (recorded, named) = (codex.tui(&SECOND)?, codex.tui(&FIRST)?);
+    let seat = json!({
+        "parent_pid": recorded.cli.pid,
+        "parent_create_time": recorded.cli.birth,
+        "gobby_terminal_id": SECOND.pane,
+    });
+    seed_thread(&hub, &FIRST, host.cli, &named, &seat)?;
+    live_pane(&hub, SECOND.pane, &recorded, Some(FIRST.session))?;
+
+    let prompt = thread_hook(&hub, &FIRST, "UserPromptSubmit", host.cli, &json!({}));
+    let outcome = through_door(&hub, &prompt)?;
+
+    assert!(outcome.is_ok(), "the prompt is answered: {outcome:?}");
+    let context = stored(&hub, &FIRST)?.1;
+    for key in ["parent_pid", "parent_create_time", "gobby_terminal_id"] {
+        assert_eq!(context[key], seat[key], "{key}");
+    }
+    assert_eq!(pane_holder(&hub, &FIRST)?, None);
+    assert_eq!(pane_holder(&hub, &SECOND)?.as_deref(), Some(FIRST.session));
     Ok(())
 }
 

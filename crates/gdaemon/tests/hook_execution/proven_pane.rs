@@ -396,7 +396,7 @@ fn bound_from(status: &str) -> Result<Option<String>> {
     Ok(pane(&hub)?.0)
 }
 
-/// L1(FAIL at RED: the pane keeps its session). A revived row releases a pane its CLI is proven
+/// L1 (FAIL at RED: the pane keeps its session). A revived row releases a pane its CLI is proven
 /// not to be in: both terminals are readable and differ.
 #[test]
 fn l1_a_revived_row_releases_a_pane_its_cli_is_not_in() -> Result<()> {
