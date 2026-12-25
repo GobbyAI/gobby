@@ -702,8 +702,8 @@ impl TurnHooks {
         let is_claude = self.turn.provider == "claude";
         // An unsettled or unknown mode gets the plan guards and the normal question.
         let settled = mode.and_then(|(mode, unsettled)| (!unsettled).then_some(mode));
-        let guards = PlanGuards::new(&self.turn.provider);
-        let scratch = guards.as_ref().map(PlanGuards::scratch);
+        let roots = ScratchRoots::new(&self.turn.provider);
+        let scratch = roots.as_ref().map(ScratchRoots::scratch);
         let root = policy.project_root.as_deref();
         match root {
             None if writes => return Err(ToolRefusal::OutsideProject),
@@ -854,13 +854,13 @@ async fn project_rules(root: Option<PathBuf>) -> Result<Vec<String>, MetadataRef
 }
 
 /// Where this machine lets the active provider keep scratch files in plan mode.
-struct PlanGuards<'a> {
+struct ScratchRoots<'a> {
     provider: &'a str,
     home: PathBuf,
     temp_roots: [PathBuf; 2],
 }
 
-impl<'a> PlanGuards<'a> {
+impl<'a> ScratchRoots<'a> {
     /// `None` without a home directory, which admits no plan-mode write.
     fn new(provider: &'a str) -> Option<Self> {
         Some(Self {
