@@ -3186,6 +3186,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
+ "shlex",
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",

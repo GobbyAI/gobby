@@ -76,12 +76,17 @@ fn display_pre_tool_arguments(data: &mut Map<String, Value>) -> Result<(), Infal
     if direct_exec {
         data.insert("tool_name".into(), "Bash".into());
     }
-    if data.contains_key("tool_input") {
-        return Ok(());
-    }
-    let Some(raw) = data.get("toolArgs") else {
+    let field = if data.contains_key("tool_input") {
+        "tool_input"
+    } else {
+        "toolArgs"
+    };
+    let Some(raw) = data.get(field) else {
         return Ok(());
     };
+    if field == "tool_input" && raw.is_object() {
+        return Ok(());
+    }
     let arguments = match raw {
         Value::Object(object) => Ok(object.clone()),
         Value::String(text) => match serde_json::from_str::<Value>(text) {
@@ -99,9 +104,10 @@ fn display_pre_tool_arguments(data: &mut Map<String, Value>) -> Result<(), Infal
             data.insert("tool_input".into(), Value::Object(object));
         }
         Err(code) => {
+            data.remove("tool_input");
             data.insert(
                 "tool_input_error".into(),
-                json!({"field": "toolArgs", "code": code}),
+                json!({"field": field, "code": code}),
             );
         }
     }

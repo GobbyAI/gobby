@@ -184,6 +184,19 @@
     ]
   },
   {
+    "name": "marked_raw_input_falls_back_to_item",
+    "input": {
+      "item": {
+        "name": "x",
+        "tool_input": "s"
+      }
+    },
+    "output": [
+      "x",
+      "s"
+    ]
+  },
+  {
     "name": "functions_exec_literal_workdir",
     "input": {
       "item": {
