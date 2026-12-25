@@ -144,7 +144,7 @@ async fn stop_and_supersede_join_the_guard_interrupt_before_a_successor() {
         });
         tokio::select! {
             () = &mut next => panic!("successor returned while interrupt was held"),
-            () = tokio::time::timeout(WAIT, rig.fake.interrupted.notified()).await.unwrap() => {}
+            result = tokio::time::timeout(WAIT, rig.fake.interrupted.notified()) => result.unwrap(),
         }
         assert!(callbacks.hooks(TURN).is_err());
         assert!(!rig.fake.calls().iter().any(|call| call == "stream second"));
@@ -219,7 +219,7 @@ async fn dropped_clear_or_delete_handler_leaves_owned_teardown_running() {
         let mut clear = Box::pin(rig.send(kind, TURN));
         tokio::select! {
             () = &mut clear => panic!("teardown returned before stop"),
-            () = tokio::time::timeout(WAIT, rig.fake.stopped.notified()).await.unwrap() => {}
+            result = tokio::time::timeout(WAIT, rig.fake.stopped.notified()) => result.unwrap(),
         }
         assert!(rig.frames().is_empty());
         drop(clear);
@@ -287,7 +287,7 @@ async fn successor_waits_for_a_dropped_caller_turn_to_finish_interrupting() {
     ));
     tokio::select! {
         _ = &mut first => panic!("caller returned before provider was ready"),
-        () = tokio::time::timeout(WAIT, rig.fake.started.notified()).await.unwrap() => {}
+        result = tokio::time::timeout(WAIT, rig.fake.started.notified()) => result.unwrap(),
     }
     rig.fake.hold_interrupt.store(true, Ordering::SeqCst);
     drop(first);
@@ -467,7 +467,7 @@ async fn dropped_switch_finishes_under_the_configuration_lock() {
         let mut change = Box::pin(switch(&rig, project));
         tokio::select! {
             () = &mut change => panic!("switch returned before stop"),
-            () = tokio::time::timeout(WAIT, rig.fake.stopped.notified()).await.unwrap() => {}
+            result = tokio::time::timeout(WAIT, rig.fake.stopped.notified()) => result.unwrap(),
         }
         drop(change);
         rig.fake.resume_stop.notify_one();
