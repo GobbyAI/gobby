@@ -21,6 +21,7 @@ use crate::ws_config::{ChatMode, LiveConfig};
 use crate::ws_decisions::{ChatDecision, PlanDecision, ToolDecision};
 use crate::ws_heartbeat::ChatRuntime;
 use crate::ws_reconnect::ReconnectPlan;
+use crate::ws_turn::TurnChunk;
 
 mod interactions;
 mod lifecycle;
@@ -31,6 +32,7 @@ const ID: &str = "shared";
 const TURN: &str = "first";
 const SECRET: &str = "private-fixture-text";
 const WAIT: Duration = Duration::from_secs(2);
+const APPROVAL_SPLIT: &str = "approval-split";
 
 fn target() -> TurnIdentity {
     TurnIdentity {
@@ -272,7 +274,7 @@ impl ProviderHost for Provider {
     fn stream<'a>(
         &'a self,
         request: &'a TurnRequest,
-        _: &'a mut TurnOutput<'_>,
+        output: &'a mut TurnOutput<'_>,
         callbacks: Callbacks,
     ) -> BoxFut<'a, Result<TurnCompletion, String>> {
         Box::pin(async move {
@@ -288,6 +290,26 @@ impl ProviderHost for Provider {
             }
             *self.1.stream_callbacks.lock().unwrap() = Some(callbacks.clone());
             self.1.started.notify_one();
+            if request.request_id == APPROVAL_SPLIT {
+                output
+                    .chunk(TurnChunk {
+                        content: "before decision".into(),
+                        content_blocks: Vec::new(),
+                    })
+                    .await
+                    .map_err(|_| "output closed".to_owned())?;
+                callbacks
+                    .plan(APPROVAL_SPLIT, "split-plan", interactions::plan())
+                    .await
+                    .map_err(|_| "plan did not resolve".to_owned())?;
+                output
+                    .chunk(TurnChunk {
+                        content: "after decision".into(),
+                        content_blocks: Vec::new(),
+                    })
+                    .await
+                    .map_err(|_| "output closed".to_owned())?;
+            }
             self.1.finish.notified().await;
             if self.1.stream_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());

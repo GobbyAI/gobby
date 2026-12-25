@@ -12,7 +12,7 @@ fn tool(id: &str, decision: ToolDecision) -> ChatDecision<'_> {
     }
 }
 
-fn plan() -> ReconnectPlan {
+pub(super) fn plan() -> ReconnectPlan {
     ReconnectPlan {
         content: SECRET.into(),
         allowed_prompts: json!([]),
@@ -155,6 +155,37 @@ async fn approval_times_out_and_a_late_decision_is_quiet() {
 }
 
 #[tokio::test]
+async fn live_bound_approval_reports_pending_id_before_decision() {
+    let rig = Rig::new();
+    let callbacks = rig.start().await;
+    let approval = callbacks.approval(TURN, "live-read", "Read");
+    let observe_and_resolve = async {
+        wait_for_prompt(&rig).await.unwrap();
+        let pending = rig.pending().await.unwrap();
+        assert_eq!(pending.target, target());
+        assert_eq!(pending.interactions.len(), 1);
+        let frames = rig.frames();
+        assert_eq!(
+            rig.decide(&target(), tool("live-read", ToolDecision::Approve))
+                .await,
+            DecisionOutcome::Quiet
+        );
+        frames
+    };
+    let (decision, frames) = tokio::join!(approval, observe_and_resolve);
+    assert!(decision.is_ok());
+    assert!(rig.pending().await.is_none());
+    let approvals: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "tool_status" && frame["status"] == "pending_approval")
+        .collect();
+    assert_eq!(approvals.len(), 1, "{frames:?}");
+    assert_eq!(approvals[0]["tool_call_id"], "live-read");
+    assert_eq!(approvals[0]["request_id"], TURN);
+    assert_eq!(approvals[0]["conversation_id"], ID);
+}
+
+#[tokio::test]
 async fn two_approvals_and_reconnect_are_exactly_scoped() {
     let rig = Rig::new();
     let callbacks = rig.start().await;
@@ -256,6 +287,61 @@ async fn unknown_wire_decision_declines_without_persisting() {
             .iter()
             .any(|call| call.starts_with("persist "))
     );
+}
+
+#[tokio::test]
+async fn approved_plan_splits_live_assistant_message_once() {
+    for decision in [
+        PlanDecision::RequestChanges {
+            feedback: Some(SECRET),
+        },
+        PlanDecision::Approve { option_id: None },
+    ] {
+        let approved = matches!(decision, PlanDecision::Approve { .. });
+        let rig = Rig::new();
+        rig.send("chat_message", APPROVAL_SPLIT).await;
+        wait_for_prompt(&rig).await.unwrap();
+        assert!(matches!(
+            rig.decide(
+                &target(),
+                ChatDecision::Plan {
+                    tool_call_id: Some("split-plan"),
+                    decision,
+                }
+            )
+            .await,
+            DecisionOutcome::PlanResolved { .. }
+        ));
+        rig.fake.finish.notify_one();
+        let frames = tokio::time::timeout(WAIT, async {
+            let mut frames = Vec::new();
+            loop {
+                frames.extend(rig.frames());
+                if frames.iter().any(|frame| frame["done"] == true) {
+                    break frames;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the approved or rejected prompt finishes");
+        let chunks: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["type"] == "chat_stream" && frame["done"] == false)
+            .collect();
+        assert_eq!(chunks.len(), 2, "{frames:?}");
+        assert_eq!(chunks[0]["content"], "before decision");
+        assert_eq!(chunks[1]["content"], "after decision");
+        let first = chunks[0]["message_id"]
+            .as_str()
+            .expect("initial assistant id");
+        let second = chunks[1]["message_id"]
+            .as_str()
+            .expect("final assistant id");
+        let done = frames.iter().find(|frame| frame["done"] == true).unwrap();
+        assert_eq!(done["message_id"], second);
+        assert_eq!(first != second, approved, "{frames:?}");
+    }
 }
 
 #[tokio::test]
