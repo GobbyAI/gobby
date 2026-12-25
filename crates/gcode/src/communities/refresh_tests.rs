@@ -25,6 +25,112 @@ mod sibling_read_tests;
 
 #[test]
 #[serial_test::serial(serial_db)]
+fn leased_refresh_preserves_a_newer_partition() {
+    let (mut conn, database_url, project_id, _cleanup) = seeded_project("leased-refresh-newer");
+    let root = Path::new("/tmp").join(&project_id);
+    seed_file(&mut conn, &project_id, &root, "pkg/a.py", &["pkg.b"]);
+    seed_file(&mut conn, &project_id, &root, "pkg/b.py", &["pkg.a"]);
+    let mut newer = db::connect_readwrite(&database_url).expect("newer writer");
+    let mut ctx = test_context(database_url, &project_id, ProjectIndexScope::Single);
+    let fence = community_test_fence(&mut conn);
+    ctx.index_lease = Some(db::IndexLease::new(fence, || true));
+    newer
+        .batch_execute("SET lock_timeout = '1s'")
+        .expect("bound the newer write");
+
+    let refresh = refresh_with_partition_builder(&mut conn, &ctx, |identity, rows| {
+        let mut replacement = db::begin_community_refresh(&mut newer, &ctx.machine_id, &project_id)
+            .expect("newer writer can lock the state while the old partition builds");
+        replacement
+            .load_prior()
+            .expect("load newer writer's prior rows");
+        replacement
+            .commit_with_input_digest(
+                vec![stored_row(
+                    &project_id,
+                    90,
+                    &["pkg/a.py", "pkg/b.py"],
+                    "newer-members",
+                )],
+                90,
+                "newer",
+                Some("newer-inputs"),
+            )
+            .expect("commit newer partition");
+        super::partition::build_partition(identity, rows)
+    });
+
+    assert!(refresh.is_err(), "an obsolete partition must be retried");
+    let state = db::begin_community_refresh(&mut conn, &ctx.machine_id, &project_id)
+        .expect("read the surviving partition");
+    assert_eq!(state.watermark(), 90);
+    assert_eq!(state.partition_signature(), Some("newer"));
+    assert_eq!(state.input_digest(), Some("newer-inputs"));
+    state.skip().expect("release observer state lock");
+    let rows = raw_rows(&mut conn, &project_id);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].community_id, 90);
+    assert_eq!(rows[0].member_signature, "newer-members");
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
+fn stopped_lease_during_partition_build_refuses_refresh() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (mut conn, database_url, project_id, _cleanup) = seeded_project("leased-refresh-stop");
+    let root = Path::new("/tmp").join(&project_id);
+    seed_file(&mut conn, &project_id, &root, "pkg/a.py", &["pkg.b"]);
+    seed_file(&mut conn, &project_id, &root, "pkg/b.py", &["pkg.a"]);
+    let mut observer = db::connect_readwrite(&database_url).expect("fence observer");
+    let mut ctx = test_context(database_url, &project_id, ProjectIndexScope::Single);
+    let active = Arc::new(AtomicBool::new(true));
+    let worker_active = Arc::clone(&active);
+    let fence = community_test_fence(&mut conn);
+    let key = fence.key();
+    ctx.index_lease = Some(db::IndexLease::new(fence, move || {
+        worker_active.load(Ordering::Acquire)
+    }));
+
+    let refresh = refresh_with_partition_builder(&mut conn, &ctx, |identity, rows| {
+        let free: bool = observer
+            .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&key])
+            .expect("check the successor fence")
+            .get(0);
+        assert!(free, "partition building must not hold the fence");
+        active.store(false, Ordering::Release);
+        super::partition::build_partition(identity, rows)
+    });
+
+    let error = refresh.expect_err("the stopped lease must refuse the partition commit");
+    assert!(error.to_string().contains("lost lease"), "{error:#}");
+    let state = db::begin_community_refresh(&mut conn, &ctx.machine_id, &project_id)
+        .expect("read the unchanged partition");
+    assert_eq!(state.partition_signature(), None);
+    assert_eq!(state.input_digest(), None);
+    state.skip().expect("release observer state lock");
+    assert!(raw_rows(&mut conn, &project_id).is_empty());
+}
+
+fn community_test_fence(conn: &mut postgres::Client) -> gobby_core::write_fence::WriteFence {
+    let identity = "c004488b859e493a";
+    conn.batch_execute(
+        "CREATE TEMP TABLE deployment_runtime (deployment_token text, fencing_epoch bigint)",
+    )
+    .expect("isolate deployment state");
+    conn.execute(
+        "INSERT INTO deployment_runtime VALUES ($1, 1)",
+        &[&identity],
+    )
+    .expect("arm the lease");
+    gobby_core::write_fence::WriteFence::new(identity, 1)
+}
+
+#[test]
+#[serial_test::serial(serial_db)]
 fn input_digest_skips_partition_build_and_rebuilds_changed_imports() {
     let (mut conn, database_url, project_id, _cleanup) = seeded_project("input-digest");
     let root = Path::new("/tmp").join(&project_id);
