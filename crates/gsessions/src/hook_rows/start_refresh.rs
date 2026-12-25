@@ -13,6 +13,7 @@ use super::{
     terminal_context,
 };
 use crate::{
+    compact_continuation::confirmed_compact_wait,
     handoff_state::{FOUND_WORK_GATE, found_work_gate_is_armed},
     model::isoformat,
     mutate::delete_row_in,
@@ -162,18 +163,25 @@ impl HookRows<'_> {
                     _ => return Ok(CompactRefresh::Unreconciled),
                 };
 
+                let settled_status = if compact && status == Some("awaiting_handoff")
+                    && confirmed_compact_wait(tx, row.id).await?.is_some()
+                {
+                    "awaiting_handoff"
+                } else {
+                    "active"
+                };
                 let now = Utc::now();
                 tx.execute(
-                    "UPDATE sessions SET status = 'active',
+                    "UPDATE sessions SET status = $6,
                         transcript_path = COALESCE($2, transcript_path),
                         terminal_context = CASE WHEN $3::jsonb IS NULL THEN terminal_context
                             ELSE COALESCE(terminal_context, '{}'::jsonb) || $3 END,
                         transcript_processed = CASE WHEN $4 THEN FALSE ELSE transcript_processed END,
                         last_activity = CASE WHEN $4 THEN $5 ELSE last_activity END,
                         updated_at = $5 WHERE id = $1",
-                    &[&row.id, &input.accepted_transcript_path, &patch, &compact, &now],
+                    &[&row.id, &input.accepted_transcript_path, &patch, &compact, &now, &settled_status],
                 ).await?;
-                let updated = self.updated_status_row(tx, &row, Some("active"), now).await?;
+                let updated = self.updated_status_row(tx, &row, Some(settled_status), now).await?;
                 // A row the update missed was deleted under the lock (session_activity.py:172-176).
                 let Some(updated) = updated else {
                     return Ok(CompactRefresh::Deleted);
