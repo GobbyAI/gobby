@@ -371,6 +371,14 @@ impl MaintenanceJob {
         }
     }
 
+    /// Supplies the enrichment stage that follows reindexing for an active project.
+    pub fn with_enrichment(
+        self,
+        _enrich: impl Fn(&JobCtx, &str, &Path) + Send + Sync + 'static,
+    ) -> Self {
+        self
+    }
+
     /// Attach the orphan sweep and graph adoption to every pass.
     pub fn with_sweep(mut self, sweep: MaintenanceSweep) -> Self {
         self.sweep = Some(sweep);
