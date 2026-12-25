@@ -22,6 +22,10 @@ use gobby_test_support::full_daemon::{
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
+use super::common::barrier_fault::{
+    FenceLatch, backend_ended, break_lookup, classification_failures, fenced, restore_lookup,
+    spoil_fence, spoiled_fence_failures,
+};
 use super::common::rust_serve;
 use super::full_daemon::python_seed;
 
@@ -45,6 +49,9 @@ const READY_LOG: &str = "recovery-ready.jsonl";
 const TRANSPORT: &str = "recovery-transport.jsonl";
 const ACKS: &str = "recovery-acks.jsonl";
 const CASE_FILE: &str = "recovery-case.json";
+/// Why the native classification failed when it could not read an unresolved run.
+const LOOKUP_INCOMPLETE: &str =
+    "the hook replay barrier is incomplete: an unresolved lookup failed";
 /// The harness's readiness ceiling. The park bootstrap marks readiness at process entry, so this
 /// covers the whole boot; a red case whose order never runs waits all of it.
 const RECOVERY_WAIT: Duration = Duration::from_secs(300);
@@ -318,6 +325,52 @@ struct Seeded {
     session_ids: Value,
     /// Each seeded agent run's id by its label.
     run_ids: Value,
+    /// The run whose row carries the native classification's fault.
+    fault_run: String,
+    /// Holds that run's row until the kill of a kill-before-classification case.
+    latch: Option<FenceLatch>,
+}
+
+/// Whether the case's point sits in gdaemon's own barrier classification, which no worker
+/// bootstrap can park or raise. Its faults are in the run database instead.
+fn native_classification(case: &Value, leg: Leg) -> bool {
+    leg == Leg::Rust && point_step(case) == BARRIER_SLOTS[1]
+}
+
+/// Arms the case's fault for the native classification, before the daemon starts.
+fn seed_native_fault(case: &Value, slot: &mut Seeded) -> Result<(), String> {
+    let label = case["point"]["run"]
+        .as_str()
+        .or_else(|| case["seed"]["envelopes"][0]["run"].as_str())
+        .ok_or("the classification case names no run")?;
+    let run = slot.run_ids[label]
+        .as_str()
+        .ok_or_else(|| format!("the seed returned no id for run {label}"))?
+        .to_owned();
+    match point_kind(case) {
+        "kill" => slot.latch = Some(FenceLatch::hold(&slot.database_url, &run)?),
+        "raise" => spoil_fence(&slot.database_url, &run)?,
+        "fail_run_lookup" => break_lookup(&slot.database_url, &run)?,
+        kind => return Err(format!("no native classification fault for {kind}")),
+    }
+    slot.fault_run = run;
+    Ok(())
+}
+
+/// Checks that the case's own fault failed the native classification, after an order ended.
+fn native_fault_failures(case: &Value, home: &Path, database_url: &str, run: &str) -> Vec<String> {
+    match point_kind(case) {
+        "raise" => {
+            let ended = json_lines(home, READY_LOG).len();
+            spoiled_fence_failures(home, database_url, run, ended, || boots(home))
+        }
+        "fail_run_lookup" if classification_failures(home, LOOKUP_INCOMPLETE) == 0 => {
+            vec![format!(
+                "the daemon log names no classification failure with {LOOKUP_INCOMPLETE:?}"
+            )]
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn seed_step(
@@ -351,6 +404,9 @@ fn seed_step(
         slot.snapshot = output["seeded"].clone();
         slot.session_ids = output["session_ids"].clone();
         slot.run_ids = output["run_ids"].clone();
+        if native_classification(&case, leg) {
+            seed_native_fault(&case, &mut slot)?;
+        }
         Ok(key)
     }
 }
@@ -549,7 +605,33 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     }
 
     // Step 2: the park, the raise or the lookup failure happened, unless the order ran past it.
+    // The worker signals none of them for the native classification: a kill waits for the held
+    // fence update, and a failure is read from the daemon log once the order ended.
+    let native = native_classification(case, leg);
+    let (fault_url, fault_run, mut latch) = {
+        let mut slot = seeded.lock().map_err(|_| "the seed slot is poisoned")?;
+        (
+            slot.database_url.clone(),
+            slot.fault_run.clone(),
+            slot.latch.take(),
+        )
+    };
+    let mut held_backend = None;
+    if let Some(latch) = latch.as_mut() {
+        let waited = wait_until(RECOVERY_WAIT, || {
+            held_backend = latch.waiting();
+            held_backend.is_some()
+        });
+        if !waited {
+            return Err(format!(
+                "the {kind} at {step} happened: no fence update waited on the held run within \
+                 {RECOVERY_WAIT:?}{}",
+                boots_note(&home, launches)
+            ));
+        }
+    }
     let signal = match kind {
+        _ if native => None,
         "kill" | "park" => Some(PARKED),
         "raise" => Some(RAISED),
         "fail_run_lookup" => Some(LOOKUP_FAILED),
@@ -581,6 +663,21 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         daemon
             .kill_hard()
             .map_err(|error| format!("kill_hard: {error}"))?;
+        // The killed daemon's backend may only notice once the row is free. Had it committed its
+        // fence, the kill would have come after the classification's effect.
+        if let (Some(latch), Some(backend)) = (latch.take(), held_backend) {
+            latch.release();
+            if !wait_until(RECOVERY_WAIT, || {
+                backend_ended(&fault_url, backend) == Ok(true)
+            }) {
+                return Err(format!(
+                    "the killed daemon's backend outlived the released row by {RECOVERY_WAIT:?}"
+                ));
+            }
+            if fenced(&fault_url, &fault_run)? {
+                return Err("the kill came before the run was fenced: it is fenced".to_owned());
+            }
+        }
         for file in [PARK, PARKED, RAISED, LOOKUP_FAILED, READY] {
             let _ = std::fs::remove_file(home.join(file));
         }
@@ -595,6 +692,33 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     // reaches readiness. Only the Rust leg's worker calls the wrapped readiness op; the full
     // runner sets its flag inline, so the Python leg writes no readiness file.
     let repeats = matches!(kind, "raise" | "fail_run_lookup") && !is_once(case);
+    let repaired = native && kind == "fail_run_lookup" && is_once(case);
+    if repaired {
+        // The fault stays in the row until it is taken out, after the first worker reported it.
+        if !wait_until(RECOVERY_WAIT, || !json_lines(&home, READY_LOG).is_empty()) {
+            return Err(format!(
+                "the first order ended after the {kind} at {step}: no {READY_LOG} within \
+                 {RECOVERY_WAIT:?}{}",
+                boots_note(&home, launches)
+            ));
+        }
+        restore_lookup(&fault_url, &fault_run)?;
+        // With no second worker yet, no second classification can have begun.
+        let booted = boots(&home);
+        if booted != launches {
+            return Err(format!(
+                "fixture: the run was restored before the replacement's classification began: \
+                 {BOOTS} already holds {booted} worker boot(s)"
+            ));
+        }
+        let first = &json_lines(&home, READY_LOG)[0]["failed_steps"];
+        if !first
+            .as_array()
+            .is_some_and(|failed| failed.contains(&json!(step)))
+        {
+            failures.push(format!("the first order names the failed {step}: {first}"));
+        }
+    }
     if repeats && (rust_only(case) || leg == Leg::Rust) {
         if !wait_until(RECOVERY_WAIT, || home.join(READY).exists()) {
             return Err(format!(
@@ -631,6 +755,20 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
              {RECOVERY_WAIT:?}{}",
             boots_note(&home, launches)
         ));
+    }
+    if native {
+        failures.extend(native_fault_failures(case, &home, &fault_url, &fault_run));
+    }
+    if repaired {
+        let second = json_lines(&home, READY_LOG)
+            .get(1)
+            .map_or(Value::Null, |line| line["failed_steps"].clone());
+        if second != json!([]) {
+            failures.push(format!(
+                "fixture: the replacement's order ran on the restored run and failed no slot: \
+                 {second}"
+            ));
+        }
     }
     // Step 5: settle.
     let settle = case["settle_seconds"].as_u64().unwrap_or(1);

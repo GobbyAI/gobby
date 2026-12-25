@@ -15,6 +15,7 @@ use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_s
 use gobby_test_support::http_sender::{agent, post_json};
 use serde_json::{Value, json};
 
+use super::common::barrier_fault::{FenceLatch, spoil_fence, spoiled_fence_failures};
 use super::common::rust_serve;
 use super::full_daemon::python_seed;
 
@@ -34,6 +35,10 @@ const CLI_SCRIPT: &str = "tests/e2e/service_lifecycle_cli.py";
 const WAKE_SEED: &str = "tests/e2e/service_wake_seed.py";
 /// The run database's URL, written into the home for the wake seed script.
 const DATABASE_URL_FILE: &str = "service-database-url";
+/// The ids of the run and the envelope that every barrier drain leaves unresolved.
+const UNRESOLVED: &str = "service-unresolved-run.json";
+/// The first recovery step a worker owns after the native classification, which seals admission.
+const SESSION_STEP: &str = "restart_session_reconciliation";
 /// The file the park bootstrap writes at each worker's process entry.
 const BOOTED: &str = "recovery-booted";
 /// One line per worker the supervisor spawned.
@@ -88,6 +93,9 @@ struct Case {
     seed_commands: Vec<Vec<&'static str>>,
     /// Omit the hooks override to exercise the daemon's default backend.
     hooks_backend: Option<RouteBackend>,
+    /// Seeds a run that every barrier drain leaves unresolved and whose fence cannot be recorded,
+    /// so the native classification fails until the run is restored.
+    spoil_fence: bool,
 }
 
 /// Runs `tests/e2e/service_wake_seed.py <command> <home> <args...>` and parses its JSON line.
@@ -119,6 +127,64 @@ fn run_wake_seed(python: &Path, home: &Path, command: &[&str]) -> Result<Value, 
     serde_json::from_slice(&output.stdout).map_err(|error| format!("the wake seed's line: {error}"))
 }
 
+/// Seeds a run that every barrier drain leaves unresolved, keeps the seed's answer in
+/// [`UNRESOLVED`] and returns the run's id.
+fn seed_unresolved_run(context: &SeedContext<'_>) -> Result<String, String> {
+    let seeded = run_wake_seed(context.python, context.home, &["unresolved-run"])?;
+    std::fs::write(context.home.join(UNRESOLVED), seeded.to_string())
+        .map_err(|error| format!("write {UNRESOLVED}: {error}"))?;
+    seeded["run_id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "the unresolved run has no id".to_owned())
+}
+
+/// Seeds an unresolved run and holds its row, so the first native classification waits in its
+/// fence update, with admission Pending, until the latch is released.
+fn hold_classification(context: &SeedContext<'_>) -> Result<FenceLatch, String> {
+    let run = seed_unresolved_run(context)?;
+    FenceLatch::hold(context.database_url, &run)
+}
+
+/// The id of the run [`seed_unresolved_run`] seeded.
+fn unresolved_run(home: &Path) -> String {
+    read_json(&home.join(UNRESOLVED))["run_id"]
+        .as_str()
+        .expect("the unresolved run's id")
+        .to_owned()
+}
+
+/// Waits until `ended` generations in a row ended incomplete and checks that the spoiled fence,
+/// and nothing else, failed each of them.
+fn assert_spoiled_generations(daemon: &FullDaemon, ended: usize) {
+    let home = home_of(daemon);
+    let mut incomplete = 0;
+    let reached = wait_until(WAIT, || {
+        let block = admission(daemon).unwrap_or(Value::Null);
+        incomplete = block["incomplete_generations"]
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0);
+        incomplete >= ended
+    });
+    assert!(
+        reached,
+        "{ended} generation(s) ended incomplete: {incomplete}; {BOOTS} holds {} boot(s)",
+        boots(&home)
+    );
+    let run = unresolved_run(&home);
+    let failures = spoiled_fence_failures(&home, &database_url(&home), &run, incomplete, || {
+        boots(&home)
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Whether the native classification waits on the latched run. The step reads and writes the
+/// database only for a drain that timed out, so a waiting fence update proves `timed_out: true`.
+fn classification_waits(latch: &mut FenceLatch) -> bool {
+    wait_until(WAIT, || latch.waiting().is_some())
+}
+
 /// The installed-user seed, the case's files, and the leg's startup-progress route.
 fn seed(case: Case) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
     move |context| {
@@ -135,6 +201,10 @@ fn seed(case: Case) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
         }
         for command in &case.seed_commands {
             run_wake_seed(context.python, context.home, command)?;
+        }
+        if case.spoil_fence {
+            let run = seed_unresolved_run(context)?;
+            spoil_fence(context.database_url, &run)?;
         }
         let hooks_backend = case.hooks_backend.map(|backend| match backend {
             RouteBackend::Proxy => "proxy",
@@ -177,6 +247,14 @@ fn start(case: Case) -> FullDaemon {
 /// The daemon's home: the harness root's `home` subdirectory.
 fn home_of(daemon: &FullDaemon) -> PathBuf {
     daemon.home().join("home")
+}
+
+/// The run database's URL, as the seed wrote it into the home.
+fn database_url(home: &Path) -> String {
+    std::fs::read_to_string(home.join(DATABASE_URL_FILE))
+        .expect("read the fixture's database URL")
+        .trim()
+        .to_owned()
 }
 
 fn json_lines(home: &Path, name: &str) -> Vec<Value> {
