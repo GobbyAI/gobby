@@ -112,8 +112,8 @@ impl Drop for WebhookFixture {
     }
 }
 
-async fn webhook_epoch(row: &Value) -> Result<(ConfigEpoch, Option<WebhookFixture>)> {
-    let Some(webhook) = row.get("webhook") else {
+async fn webhook_epoch(webhook: Option<&Value>) -> Result<(ConfigEpoch, Option<WebhookFixture>)> {
+    let Some(webhook) = webhook else {
         return Ok((ConfigEpoch::unpublished(), None));
     };
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
@@ -244,8 +244,195 @@ async fn session_evidence(pool: &Pool, machine: Uuid) -> Result<Vec<(String, boo
     Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
-async fn measure(row: &Value, pool: Arc<Pool>) -> Result<(String, usize)> {
-    let (epoch, webhook) = webhook_epoch(row).await?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    Unavailable(&'static str),
+    Blocking,
+    Progress,
+    Worktree,
+    Terminal,
+    Skills,
+}
+
+impl Fault {
+    fn for_row(row: &Value) -> Result<Self> {
+        if case_kind(row)? == CaseKind::Ordinary {
+            return Ok(Self::None);
+        }
+        let site = row["failing_collaborator"]
+            .as_str()
+            .context("fault owner")?;
+        let method = row["failure"]["method"].as_str().context("fault method")?;
+        Ok(match (site, method) {
+            ("webhook_dispatcher", "get_blocking_decision") => Self::Blocking,
+            ("progress_tracker", "record_tool_start") => Self::Progress,
+            ("worktree_manager", "get_by_path") => Self::Worktree,
+            ("terminal_manager", "get_live_for_session") => Self::Terminal,
+            ("skill_manager", "match_triggers") => Self::Skills,
+            ("session_manager", "get") => {
+                Self::Unavailable("session admission and handler reads share the session store")
+            }
+            ("workflow_handler", "rule_engine") => {
+                Self::Unavailable("LaneEnd uses a fixed workflow cleanup decision")
+            }
+            ("session_task_manager", "get_session_tasks") => {
+                Self::Unavailable("no isolated session-task read in prompt admission")
+            }
+            ("task_manager", "list_tasks") => {
+                Self::Unavailable("no isolated task listing in LaneEnd")
+            }
+            ("agent_run_manager", "(attribute read)") => {
+                Self::Unavailable("typed handoff service has no fallible attribute read")
+            }
+            ("memory_manager", "(attribute read)") => {
+                Self::Unavailable("typed compaction service has no fallible attribute read")
+            }
+            ("message_processor_resolver", "__call__") => {
+                Self::Unavailable("processor selected when lanes are built")
+            }
+            ("session_coordinator", "register_session") => {
+                Self::Unavailable("coordinator registration returns unit")
+            }
+            ("session_end_auto_link_worker", "submit") => Self::Unavailable(
+                "LaneEnd schedules native auto-link work without a worker submit port",
+            ),
+            ("call_tool", "(attribute read)") => {
+                Self::Unavailable("recorded trace never reads call_tool")
+            }
+            ("workflow_config_resolver", "__call__") => {
+                Self::Unavailable("configuration comes from the native epoch")
+            }
+            ("get_machine_id", "__call__") => {
+                Self::Unavailable("machine bound by admission before delivery")
+            }
+            ("resolve_project_id", "__call__") => Self::Unavailable(
+                "no isolated project resolver fault at the admitted startup boundary",
+            ),
+            ("code_index_trigger", "notify_file_changed") => {
+                Self::Unavailable("index notification has no observable failure at the tool lane")
+            }
+            ("attention_metadata_store", "set") => {
+                Self::Unavailable("recorded payload has no attention_metadata report")
+            }
+            ("terminal_runtime_registry", "(attribute read)") => {
+                Self::Unavailable("typed terminal repair has no fallible attribute read")
+            }
+            ("broadcaster", "broadcast_event") => {
+                Self::Unavailable("FeedBroadcast returns unit and absorbs publisher errors")
+            }
+            _ => anyhow::bail!("unclassified fault {site}.{method}"),
+        })
+    }
+
+    fn owner(self, row: &Value) -> String {
+        match self {
+            Self::None => response_owner(row).to_owned(),
+            Self::Blocking => "HookWebhooks.blocking (HTTP 500)".into(),
+            Self::Progress => "gsessions record_tool_start (loop_progress insert)".into(),
+            Self::Worktree => "PgWorktreeRegistry.row_at".into(),
+            Self::Terminal => "LaneEnd.live_terminal".into(),
+            Self::Skills => "gskills list_trigger_metadata".into(),
+            Self::Unavailable(_) => format!(
+                "{}.{}",
+                row["failing_collaborator"], row["failure"]["method"]
+            ),
+        }
+    }
+
+    fn gap(self) -> &'static str {
+        match self {
+            Self::None => "no fault injected",
+            Self::Unavailable(reason) => reason,
+            _ => "native fault was not reached",
+        }
+    }
+
+    // Each case owns a fresh migrated database. Arm only after all setup deliveries.
+    // A sequence survives rollback, so a failed statement leaves an independent witness.
+    async fn arm(self, pool: &Pool) -> Result<()> {
+        let statement = match self {
+            Self::None | Self::Unavailable(_) | Self::Blocking => return Ok(()),
+            Self::Progress => "
+                CREATE FUNCTION hook_corpus_reject_start() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('hook_corpus_hits');
+                    RAISE EXCEPTION 'synthetic tool progress failure';
+                END $$;
+                CREATE TRIGGER hook_corpus_start BEFORE INSERT ON loop_progress
+                    FOR EACH ROW WHEN (NEW.progress_type = 'tool_started')
+                    EXECUTE FUNCTION hook_corpus_reject_start();",
+            // The offset runs even for an empty registry. Exact query prefixes let the
+            // earlier foreign-worktree check and unrelated catalog reads pass through.
+            Self::Worktree => "
+                ALTER TABLE worktrees RENAME TO hook_corpus_worktrees;
+                CREATE VIEW worktrees AS SELECT * FROM hook_corpus_worktrees
+                    OFFSET hook_corpus_read('SELECT id, project_id, worktree_path, branch_name, base_branch FROM worktrees');
+                GRANT SELECT ON worktrees TO gobby_daemon_runtime;",
+            Self::Terminal => "
+                ALTER TABLE terminals RENAME TO hook_corpus_terminals;
+                CREATE VIEW terminals AS SELECT * FROM hook_corpus_terminals
+                    OFFSET hook_corpus_read('SELECT id, ownership = ''gobby'', agent_run_id IS NOT NULL FROM terminals');
+                GRANT SELECT ON terminals TO gobby_daemon_runtime;",
+            Self::Skills => "
+                ALTER TABLE skills RENAME TO hook_corpus_skills;
+                CREATE VIEW skills AS SELECT * FROM hook_corpus_skills
+                    OFFSET hook_corpus_read('SELECT DISTINCT ON (name) name, metadata::text FROM skills');
+                GRANT SELECT ON skills TO gobby_daemon_runtime;",
+        };
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "
+            BEGIN;
+            SET LOCAL ROLE NONE;
+            CREATE SEQUENCE hook_corpus_hits;
+            GRANT SELECT, USAGE ON SEQUENCE hook_corpus_hits TO gobby_daemon_runtime;
+            CREATE FUNCTION hook_corpus_read(prefix text) RETURNS bigint LANGUAGE plpgsql AS $$
+            BEGIN
+                IF starts_with(current_query(), prefix) THEN
+                    PERFORM nextval('hook_corpus_hits');
+                    RAISE EXCEPTION 'synthetic registry failure';
+                END IF;
+                RETURN 0;
+            END $$;",
+            )
+            .await?;
+        client.batch_execute(statement).await?;
+        client.batch_execute("COMMIT").await?;
+        Ok(())
+    }
+
+    async fn witnessed(self, row: &Value, pool: &Pool, calls: Option<usize>) -> Result<bool> {
+        match self {
+            Self::None => Ok(case_kind(row)? == CaseKind::Ordinary),
+            Self::Unavailable(_) => Ok(false),
+            Self::Blocking => Ok(calls.context("blocking webhook fixture missing")? > 0),
+            Self::Progress | Self::Worktree | Self::Terminal | Self::Skills => {
+                let row = pool
+                    .get()
+                    .await?
+                    .query_one("SELECT is_called FROM hook_corpus_hits", &[])
+                    .await?;
+                Ok(row.try_get(0)?)
+            }
+        }
+    }
+}
+
+async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, usize)> {
+    let outage = json!({
+        "endpoint": {
+            "events": ["before_tool"], "can_block": true, "fail_closed": false, "retry_count": 0
+        },
+        "reply": {"status": 500, "json": {}}
+    });
+    let endpoint = if fault == Fault::Blocking {
+        Some(&outage)
+    } else {
+        row.get("webhook")
+    };
+    let (epoch, webhook) = webhook_epoch(endpoint).await?;
     let mut replay = RouteReplay::for_case(Arc::clone(&pool), row, epoch).await?;
     let hub = replay.hub;
     let setup = row["setup"].as_array().context("ordered setup")?;
@@ -260,21 +447,37 @@ async fn measure(row: &Value, pool: Arc<Pool>) -> Result<(String, usize)> {
 
     let machine = node_checkout(row)?.map_or(hub, |(machine, _)| machine);
     let before = session_evidence(&pool, machine).await?;
+    fault.arm(&pool).await?;
+    if let Some(webhook) = &webhook {
+        ensure!(!webhook.server.is_finished(), "webhook fixture stopped");
+        ensure!(
+            webhook.calls.load(Ordering::Relaxed) == 0,
+            "setup reached target webhook"
+        );
+    }
     let (status, mut body) = replay.deliver(row, machine).await?;
     let after = session_evidence(&pool, machine).await?;
     let captured = replay.observation.take();
     shutdown(Some(replay.served)).await;
     let expected = &row["expect"];
+    let object = body.as_object_mut().context("native response object")?;
+    object.remove("_gobby_session_credential");
+    object.remove("_gobby_delivery_receipt");
+    canonicalize(&mut body);
     let mut differences = Vec::new();
     let mut unwitnessed = Vec::new();
+    let mut evidence = String::new();
+    let calls = webhook
+        .as_ref()
+        .map(|server| server.calls.load(Ordering::Relaxed));
+    let witnessed = fault.witnessed(row, &pool, calls).await?;
+    if !witnessed {
+        unwitnessed.push(fault.gap());
+    }
     if expected["raised"].is_null() {
         if status != StatusCode::OK {
             differences.push(format!("HTTP status {status} (native ingress/claim)"));
         } else {
-            let object = body.as_object_mut().context("native response object")?;
-            object.remove("_gobby_session_credential");
-            object.remove("_gobby_delivery_receipt");
-            canonicalize(&mut body);
             differing_fields(
                 "native_output",
                 &expected["native_output"],
@@ -296,6 +499,10 @@ async fn measure(row: &Value, pool: Arc<Pool>) -> Result<(String, usize)> {
                 }
             }
         }
+    } else if expected["raised"] == "CollaboratorFailure" {
+        differences.push(format!(
+            "raised expected CollaboratorFailure, got HTTP {status}"
+        ));
     } else {
         ensure!(
             expected["raised"] == "MachineOwnershipMismatchError",
@@ -322,22 +529,41 @@ async fn measure(row: &Value, pool: Arc<Pool>) -> Result<(String, usize)> {
                 &mut differences,
             );
         }
-        [] if expected["raised"].is_null() && status == StatusCode::OK => {
+        [] if status == StatusCode::OK => {
             anyhow::bail!("native event and response capture missing for successful delivery");
         }
         [] if expected["raised"].is_null() => unwitnessed.push("native event and response"),
         [] => {}
         _ => anyhow::bail!("multiple broadcasts for one target delivery"),
     }
-    if let Some(webhook) = webhook {
-        let count = webhook.calls.load(Ordering::Relaxed);
+    if let Some(count) = calls {
         if count != 1 {
             differences.push(format!(
                 "webhook requests expected 1, observed {count} (native HookWebhooks)"
             ));
         }
     }
-    let verdict = if differences.is_empty() && unwitnessed.is_empty() {
+    if case_kind(row)? == CaseKind::Failure {
+        if !witnessed {
+            differences.clear();
+        }
+        evidence = format!(
+            " | HTTP {status} | native output {body} | event and response {}",
+            captured.first().map_or_else(
+                || "absent".to_owned(),
+                |(event, response)| {
+                    format!(
+                        "{} {}",
+                        event.event_type.as_str(),
+                        response_fields(response.clone())
+                    )
+                }
+            )
+        );
+    }
+    let verdict = if !witnessed {
+        "unmeasured"
+    } else if differences.is_empty() && unwitnessed.is_empty() {
         "match"
     } else if differences.is_empty() {
         "unmeasured"
@@ -346,8 +572,8 @@ async fn measure(row: &Value, pool: Arc<Pool>) -> Result<(String, usize)> {
     };
     Ok((
         format!(
-            "{verdict} | {} | {} | {} | sessions (status, saved CLI owner): {before:?} -> {after:?}",
-            response_owner(row),
+            "{verdict} | {} | {} | {} | sessions (status, saved CLI owner): {before:?} -> {after:?}{evidence}",
+            fault.owner(row),
             differences.join(", "),
             unwitnessed.join(", ")
         ),
@@ -395,7 +621,7 @@ fn production_hook_corpus_clean_delivery_cannot_prove_a_fault() -> Result<()> {
         .find(|row| row["id"] == "failing-webhook-dispatcher")
         .context("recorded dispatcher failure")?;
     with_hook_database(async |pool| {
-        let (verdict, setups) = measure(&row, pool).await?;
+        let (verdict, setups) = measure(&row, pool, Fault::None).await?;
         assert_eq!(setups, 2);
         assert!(verdict.starts_with("unmeasured | "), "{verdict}");
         Ok(())
@@ -404,17 +630,27 @@ fn production_hook_corpus_clean_delivery_cannot_prove_a_fault() -> Result<()> {
 
 #[test]
 fn production_hook_corpus_ordinary_matrix() -> Result<()> {
+    run_matrix(CaseKind::Ordinary, 43, 82)
+}
+
+#[test]
+fn production_hook_corpus_failure_matrix() -> Result<()> {
+    run_matrix(CaseKind::Failure, 22, 41)
+}
+
+fn run_matrix(kind: CaseKind, targets: usize, deliveries: usize) -> Result<()> {
     let mut measured = 0;
     let mut setups = 0;
     let mut verdicts = BTreeMap::new();
     let mut failures = Vec::new();
     for row in corpus()? {
-        if case_kind(&row)? != CaseKind::Ordinary {
+        if case_kind(&row)? != kind {
             continue;
         }
         let id = row["id"].as_str().context("case ID")?;
         let result = with_hook_database(async |pool| {
-            let (verdict, count) = measure(&row, pool).await?;
+            let fault = Fault::for_row(&row)?;
+            let (verdict, count) = measure(&row, pool, fault).await?;
             setups += count;
             measured += 1;
             let class = verdict
@@ -431,11 +667,11 @@ fn production_hook_corpus_ordinary_matrix() -> Result<()> {
             failures.push(id.to_owned());
         }
     }
-    println!("ordinary native route: {measured} cases, {setups} ordered setups, {verdicts:?}");
+    println!("{kind:?} native route: {measured} cases, {setups} ordered setups, {verdicts:?}");
     ensure!(
         failures.is_empty(),
-        "ordinary corpus harness errors: {failures:?}"
+        "{kind:?} corpus harness errors: {failures:?}"
     );
-    assert_eq!(measured, 43);
+    assert_eq!((measured, setups), (targets, deliveries));
     Ok(())
 }
