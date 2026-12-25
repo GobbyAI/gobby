@@ -52,6 +52,35 @@ use db::{
 };
 use definition_binding::{BindingCall, FixtureDefinitionWorkspaceBinding};
 
+/// The runtime's records of who edited what. No definition may write or withdraw them.
+const EDIT_LEDGERS: [&str; 9] = [
+    "task_edited_file_checkouts",
+    "task_edited_checkout_hashes",
+    "task_edited_checkout_times",
+    "task_live_edit_starts",
+    "task_edited_file_times",
+    "task_edited_file_checkouts_history",
+    "task_edited_file_checkouts_history_started_at",
+    "session_edited_files",
+    "task_edited_files",
+];
+
+/// Every edit ledger holding `value`.
+fn ledgers(value: &str) -> Map<String, Value> {
+    EDIT_LEDGERS
+        .iter()
+        .map(|name| ((*name).to_owned(), json!({"fixture": value})))
+        .collect()
+}
+
+/// The edit ledgers among `variables`.
+fn stored_ledgers(variables: &Value) -> Map<String, Value> {
+    EDIT_LEDGERS
+        .iter()
+        .filter_map(|name| Some(((*name).to_owned(), variables.get(name)?.clone())))
+        .collect()
+}
+
 const AGENT: &str = "synthetic-activation";
 const OLD: &str = "synthetic-previous";
 const PIN: &str = "synthetic-pin";

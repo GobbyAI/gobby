@@ -8,7 +8,12 @@ use gobby_agents::workspaces::definition_binding::{WorkspaceRebind, WorkspaceUna
 use gobby_core::postgres_pool::Pool;
 use gobby_templates::{Definition, resolve_definition};
 use serde_json::{Value, json};
+use std::fmt::{Debug, Write as _};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
 use uuid::Uuid;
 
 use super::db::{
@@ -16,7 +21,7 @@ use super::db::{
     seed_panes, stored_variables, with_db,
 };
 use super::definition_binding::{BindingCall, FixtureDefinitionWorkspaceBinding};
-use super::object;
+use super::{EDIT_LEDGERS, ledgers, object, stored_ledgers};
 
 const AGENT: &str = "fixture-apply-agent";
 const FIRST_STEP: &str = "fixture-begin";
@@ -842,6 +847,135 @@ fn definition_refuses_the_edit_ledgers_as_caller_variables() -> Result<()> {
         );
         assert_eq!(rows_snapshot(&pool).await?, before);
         assert!(binding.take_calls().is_empty());
+        Ok(())
+    })
+}
+
+/// The text of every event this crate logs.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<String>>>);
+
+struct Line(String);
+
+impl Visit for Line {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        write!(self.0, "{field}={value:?} ").expect("write to a string");
+    }
+}
+
+impl Subscriber for Logged {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.target().starts_with("gobby_agents")
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        let mut line = Line(String::new());
+        event.record(&mut line);
+        self.0.lock().unwrap().push(line.0);
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+/// Applies a definition that declares every edit ledger to a session storing `before`. Returns
+/// the ledgers stored afterwards and what was logged.
+fn apply_ledger_declaring_definition(
+    before: &Value,
+) -> Result<(serde_json::Map<String, Value>, Vec<String>)> {
+    let logged = Logged::default();
+    let mut after = serde_json::Map::new();
+    tracing::subscriber::with_default(logged.clone(), || {
+        with_db(async |pool| {
+            let mut declared = ledgers("forged");
+            declared.insert("fixture_declared".into(), json!("written"));
+            let mut definition = body();
+            definition["workflows"]["variables"] = Value::Object(declared);
+            seed_definition(&pool, AGENT, true, &definition).await?;
+            put_variables(&pool, before).await?;
+            let binding = FixtureDefinitionWorkspaceBinding::new([Ok(workspace(FOLDER))]);
+
+            let result = apply(&pool, &binding, input(AGENT)).await?;
+
+            assert_eq!(result.answer["status"], "applied", "{}", result.answer);
+            let stored = stored_variables(&pool).await?;
+            assert_eq!(stored["_agent_type"], AGENT);
+            assert_eq!(stored["fixture_declared"], "written");
+            after = stored_ledgers(&stored);
+            Ok(())
+        })
+    })?;
+    let lines = logged.0.lock().unwrap().clone();
+    Ok((after, lines))
+}
+
+#[test]
+fn definition_that_declares_the_edit_ledgers_leaves_the_stored_ones() -> Result<()> {
+    let kept = ledgers("kept");
+    let (after, logged) = apply_ledger_declaring_definition(&Value::Object(kept.clone()))?;
+    assert_eq!(after, kept);
+
+    // One line names the definition and what it skipped, and holds no value.
+    let skipped: Vec<_> = logged
+        .iter()
+        .filter(|line| line.contains("session_edited_files"))
+        .collect();
+    let [line] = skipped[..] else {
+        bail!("expected one line for the skipped names, got {logged:?}");
+    };
+    assert!(line.contains(AGENT), "{line}");
+    for name in EDIT_LEDGERS {
+        assert!(line.contains(name), "{name}: {line}");
+    }
+    for line in &logged {
+        assert!(!line.contains("forged") && !line.contains("kept"), "{line}");
+    }
+    Ok(())
+}
+
+#[test]
+fn definition_that_declares_the_edit_ledgers_creates_none() -> Result<()> {
+    let (after, _) = apply_ledger_declaring_definition(&json!({}))?;
+    assert_eq!(after, serde_json::Map::new());
+    Ok(())
+}
+
+/// The old definition owned the ledgers, as it does through their bundled defaults, and the new
+/// one does not. An ordinary owned variable is still withdrawn.
+#[test]
+fn identity_change_keeps_the_edit_ledgers_the_old_definition_owned() -> Result<()> {
+    with_db(async |pool| {
+        seed_definition(&pool, AGENT, true, &body()).await?;
+        let kept = ledgers("kept");
+        let mut before = kept.clone();
+        let mut owned = EDIT_LEDGERS.to_vec();
+        owned.push("fixture_withdrawn");
+        before.insert("fixture_withdrawn".into(), json!("old"));
+        before.insert("_agent_type".into(), json!("fixture-previous-agent"));
+        before.insert("_agent_definition_keys".into(), json!(owned));
+        put_variables(&pool, &Value::Object(before)).await?;
+        let binding = FixtureDefinitionWorkspaceBinding::new([Ok(workspace(FOLDER))]);
+
+        let result = apply(
+            &pool,
+            &binding,
+            ApplyDefinitionInput {
+                relaunch: true,
+                ..input(AGENT)
+            },
+        )
+        .await?;
+
+        assert_eq!(result.answer["status"], "applied", "{}", result.answer);
+        let stored = stored_variables(&pool).await?;
+        assert_eq!(stored["_agent_type"], AGENT);
+        assert_eq!(stored.get("fixture_withdrawn"), Some(&Value::Null));
+        assert_eq!(stored_ledgers(&stored), kept);
         Ok(())
     })
 }
