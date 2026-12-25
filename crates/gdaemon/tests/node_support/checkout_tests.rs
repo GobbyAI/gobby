@@ -14,13 +14,43 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::prelude::*;
 
 const HOOK: &str = "/api/hooks/execute";
 const CHECKOUTS: &str = "/api/nodes/checkouts";
 const PROJECT: &str = "763c1ccf-67cf-4f40-a025-b9024accc14b";
 const OUTER_PROJECT: &str = "8020a3ca-cb22-47af-b3ee-bc28c5c74e43";
+
+#[derive(Clone, Default)]
+struct CheckoutReads(Arc<AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CheckoutReads {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "gobby.projects.checkout_read" {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn observed_read(
+    door: &FrontDoor,
+    request: Request<Body>,
+) -> Result<(axum::response::Response, usize)> {
+    let reads = CheckoutReads::default();
+    let subscriber = tracing_subscriber::registry().with(reads.clone());
+    let response = door
+        .handle(request, "127.0.0.1:12345".parse()?, false)
+        .with_subscriber(subscriber)
+        .await;
+    Ok((response, reads.0.load(Ordering::Relaxed)))
+}
 
 fn project_root(path: &Path, id: &str) -> Result<PathBuf> {
     fs::create_dir_all(path.join(".gobby"))?;
@@ -346,6 +376,235 @@ async fn authenticated_pass_through_hook_registers_checkout() -> Result<()> {
     let requests = wait_for_registrations(&hub, 1).await;
     assert_registration(&requests[0], &root, PROJECT);
     wait_until_registered(&node, &root).await;
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_node_checkout_serves_tree_text_and_image() -> Result<()> {
+    let hub = FakeHub::start().await?;
+    let machine = uuid::Uuid::new_v4();
+    let node = NodeHome::with_projects(&hub, machine)?;
+    let tree = tempfile::tempdir()?;
+    let root = project_root(&tree.path().join("checkout"), PROJECT)?;
+    fs::create_dir(root.join("docs"))?;
+    fs::write(root.join("docs/guide.txt"), "node checkout content")?;
+    let image = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+    fs::write(root.join("docs/diagram.svg"), image)?;
+
+    hub.script(
+        HOOK,
+        vec![(StatusCode::FORBIDDEN, json!({"detail":"fixture hook"}))],
+    );
+    hub.script(
+        CHECKOUTS,
+        vec![(StatusCode::CREATED, json!({"root_path":root}))],
+    );
+    assert_eq!(
+        hook(&node, &root, "checkout-files").await?.0,
+        StatusCode::FORBIDDEN
+    );
+    wait_until_registered(&node, &root).await;
+
+    let admission = gobby_core::admission::NODE_ADMISSION_PATH;
+    let allowed = json!({
+        "admitted": true, "class": "operator", "user_id": "fixture-operator",
+        "project_id": PROJECT, "session_id": null, "machine_id": machine,
+    });
+    hub.script(admission, vec![(StatusCode::OK, allowed); 3]);
+    let door = FrontDoor::node(node.node.clone(), false);
+    let mut wrong_statuses = Vec::new();
+
+    for (route, operation, path) in [
+        ("tree", "files.tree", "docs"),
+        ("read", "files.read", "docs/guide.txt"),
+        ("image", "files.image", "docs/diagram.svg"),
+    ] {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/api/files/{route}?project_id={PROJECT}&path={path}"
+            ))
+            .header("authorization", "Bearer gobby_fixture_checkout_reader")
+            .body(Body::empty())?;
+        let (response, reads) = observed_read(&door, request).await?;
+        if response.status() != StatusCode::OK {
+            wrong_statuses.push((operation, response.status()));
+            continue;
+        }
+        assert_eq!(reads, 1, "{operation} reaches the checkout content reader");
+        let content_type = response.headers()[axum::http::header::CONTENT_TYPE].clone();
+        let body = to_bytes(response.into_body(), 1024 * 1024).await?;
+        match route {
+            "tree" => {
+                let listing: Vec<Value> = serde_json::from_slice(&body)?;
+                let names: Vec<_> = listing.iter().map(|entry| entry["name"].as_str()).collect();
+                assert_eq!(names, [Some("diagram.svg"), Some("guide.txt")]);
+            }
+            "read" => {
+                let file: Value = serde_json::from_slice(&body)?;
+                assert_eq!(file["content"], "node checkout content");
+            }
+            "image" => {
+                assert_eq!(content_type, "image/svg+xml");
+                assert_eq!(body.as_ref(), image);
+            }
+            _ => unreachable!("fixture has three checkout read routes"),
+        }
+
+        let questions: Vec<_> = hub
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == admission)
+            .collect();
+        assert_eq!(
+            questions.last().expect("hub admission question").body["operation"],
+            operation
+        );
+        assert_eq!(
+            questions.last().expect("hub admission question").body["project_id"],
+            PROJECT
+        );
+    }
+    assert!(
+        wrong_statuses.is_empty(),
+        "expected 200: {wrong_statuses:?}"
+    );
+    let requests = hub.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == admission)
+            .count(),
+        3
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.path.starts_with("/api/files/"))
+    );
+    hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_checkout_reads_require_the_admitted_local_binding() -> Result<()> {
+    let hub = FakeHub::start().await?;
+    let machine = uuid::Uuid::new_v4();
+    let node = NodeHome::with_projects(&hub, machine)?;
+    let tree = tempfile::tempdir()?;
+    let root = project_root(&tree.path().join("checkout"), PROJECT)?;
+    let unregistered = project_root(&tree.path().join("unregistered"), OUTER_PROJECT)?;
+    for directory in [&root, &unregistered] {
+        fs::write(directory.join("protected.txt"), "private content")?;
+        fs::write(
+            directory.join("protected.svg"),
+            "<svg>private content</svg>",
+        )?;
+    }
+    std::os::unix::fs::symlink(&unregistered, root.join("escape"))?;
+    hub.script(
+        HOOK,
+        vec![(StatusCode::FORBIDDEN, json!({"detail":"fixture hook"}))],
+    );
+    hub.script(
+        CHECKOUTS,
+        vec![(StatusCode::CREATED, json!({"root_path":root}))],
+    );
+    assert_eq!(
+        hook(&node, &root, "checkout-file-binding").await?.0,
+        StatusCode::FORBIDDEN
+    );
+    wait_until_registered(&node, &root).await;
+
+    let admission = gobby_core::admission::NODE_ADMISSION_PATH;
+    let admitted = |project: &str, owner: uuid::Uuid| {
+        json!({
+            "admitted": true, "class": "operator", "user_id": "fixture-operator",
+            "project_id": project, "session_id": null, "machine_id": owner,
+        })
+    };
+    let door = FrontDoor::node(node.node.clone(), false);
+    let mut wrong_statuses = Vec::new();
+    let cases = [
+        (
+            "refused",
+            PROJECT,
+            json!({"admitted":false}),
+            false,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "different project",
+            PROJECT,
+            admitted(OUTER_PROJECT, machine),
+            false,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "different machine",
+            PROJECT,
+            admitted(PROJECT, uuid::Uuid::new_v4()),
+            false,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "unregistered project",
+            OUTER_PROJECT,
+            admitted(OUTER_PROJECT, machine),
+            false,
+            StatusCode::CONFLICT,
+        ),
+        (
+            "symlink escape",
+            PROJECT,
+            admitted(PROJECT, machine),
+            true,
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+    for (label, project, reply, escape, status) in cases {
+        hub.script(admission, vec![(StatusCode::OK, reply); 3]);
+        for (route, direct, linked) in [
+            ("tree", "", "escape"),
+            ("read", "protected.txt", "escape/protected.txt"),
+            ("image", "protected.svg", "escape/protected.svg"),
+        ] {
+            let path = if escape { linked } else { direct };
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/files/{route}?project_id={project}&path={path}"
+                ))
+                .header("authorization", "Bearer gobby_fixture_checkout_reader")
+                .body(Body::empty())?;
+            let (response, reads) = observed_read(&door, request).await?;
+            if response.status() != status {
+                wrong_statuses.push((route, label, status, response.status()));
+                continue;
+            }
+            if !escape {
+                assert_eq!(
+                    reads, 0,
+                    "{route}: {label} reached the checkout content reader"
+                );
+            }
+            let body = to_bytes(response.into_body(), 1024 * 1024).await?;
+            let body = std::str::from_utf8(&body)?;
+            assert!(!body.contains("private content"), "{route}: {label}");
+            assert!(
+                !body.contains(unregistered.to_str().expect("fixture path")),
+                "{route}: {label}"
+            );
+        }
+    }
+    assert!(
+        wrong_statuses.is_empty(),
+        "unexpected statuses: {wrong_statuses:?}"
+    );
+    let requests = hub.requests();
+    assert_eq!(requests.iter().filter(|r| r.path == admission).count(), 15);
+    assert!(requests.iter().all(|r| !r.path.starts_with("/api/files/")));
     hub.shutdown().await;
     Ok(())
 }
