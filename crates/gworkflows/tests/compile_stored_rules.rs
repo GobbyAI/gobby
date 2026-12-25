@@ -26,6 +26,13 @@ fn reports_each_enabled_row_and_returns_one_for_refusals() {
             &[&project],
         )
         .expect("seed project scope");
+    client
+        .execute(
+            "INSERT INTO definition_revisions (domain, revision) VALUES ('rules', 42)
+             ON CONFLICT (domain) DO UPDATE SET revision = EXCLUDED.revision",
+            &[],
+        )
+        .expect("seed the rules revision");
 
     let valid = json!({"event":"before_tool","effects":[{"type":"block","reason":PRIVATE_TEXT}]});
     let mut invalid_pattern = valid.clone();
@@ -68,12 +75,15 @@ fn reports_each_enabled_row_and_returns_one_for_refusals() {
     }
     drop(client);
 
-    fixture_runtime().block_on(async {
+    {
+        let runtime = fixture_runtime();
         let repo = RuleRepository::new(Arc::new(fixture_pool(db.url())));
-        let revision = repo.revision().await.expect("current rules revision");
+        let revision = runtime
+            .block_on(repo.revision())
+            .expect("current rules revision");
         let mut output = Vec::new();
         let mut errors = Vec::new();
-        let exit = census::run(Some(db.url()), &mut output, &mut errors).await;
+        let exit = census::run(Some(db.url()), &mut output, &mut errors);
         assert!(errors.is_empty());
         let output = String::from_utf8(output).expect("UTF-8 census output");
         assert!(!output.contains(PRIVATE_TEXT));
@@ -128,8 +138,8 @@ fn reports_each_enabled_row_and_returns_one_for_refusals() {
             failures.push(format!("expected exit 1 for refusals, got {exit:?}"));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
-        assert_eq!(repo.revision().await, Ok(revision));
-    });
+        assert_eq!(runtime.block_on(repo.revision()), Ok(revision));
+    }
 }
 
 #[test]
@@ -140,11 +150,11 @@ fn distinguishes_empty_hub_from_unreachable_hub() {
     drop(listener);
     let unreachable =
         format!("postgresql://fixture:{PRIVATE_TEXT}@127.0.0.1:{port}/fixture?connect_timeout=1");
-    fixture_runtime().block_on(async {
+    {
         let mut output = Vec::new();
         let mut errors = Vec::new();
         assert_eq!(
-            census::run(Some(db.url()), &mut output, &mut errors).await,
+            census::run(Some(db.url()), &mut output, &mut errors),
             ExitCode::SUCCESS
         );
         assert!(errors.is_empty());
@@ -153,12 +163,12 @@ fn distinguishes_empty_hub_from_unreachable_hub() {
 
         output.clear();
         assert_eq!(
-            census::run(Some(&unreachable), &mut output, &mut errors).await,
+            census::run(Some(&unreachable), &mut output, &mut errors),
             ExitCode::from(2)
         );
         assert!(output.is_empty());
         let errors = String::from_utf8(errors).expect("UTF-8 error output");
         assert!(!errors.is_empty());
         assert!(!errors.contains(PRIVATE_TEXT));
-    });
+    }
 }
