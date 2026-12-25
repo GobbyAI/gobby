@@ -21,11 +21,13 @@ use gobby_terminals::write::verified_submit::{
     VerifiedWrite, VerifiedWriteGuard,
 };
 use gobby_terminals::write::{Coordinator, Refusal, Stage};
+use gobby_terminals::ws::TerminalHandle;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::{NativeAttentionHost, TARGET};
+use crate::run_terminal::RunHost;
 
 #[cfg(test)]
 #[path = "terminal/tests.rs"]
@@ -73,6 +75,10 @@ pub struct TerminalHandles {
     pub turn: Arc<dyn TurnProbe>,
     pub foreground: Arc<dyn PaneForeground>,
     pub attention: Arc<AttentionStore>,
+    /// The terminal host an attention answer reads its prompt from.
+    pub screen: Arc<dyn RunHost>,
+    /// The bound terminal lease, whose effects name a machine's owner.
+    pub lease: Arc<TerminalHandle>,
 }
 
 impl TerminalHandles {

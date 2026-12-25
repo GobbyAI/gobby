@@ -18,6 +18,7 @@ use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::{StatusWorker, status_sink};
 use gobby_terminals::write_api::Route;
+use gobby_terminals::ws::TerminalHandle;
 use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
@@ -33,6 +34,7 @@ use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::native_seat_repair::SystemProbe;
+use crate::run_terminal::GtermRunHost;
 use crate::wake_host::{
     ComposerFeed, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
     TerminalHandles, TranscriptTurn, focus_observer,
@@ -314,6 +316,12 @@ fn terminal_handles(
             Arc::new(SystemProbe),
         )),
         attention: Arc::clone(&handles.attention),
+        screen: Arc::new(GtermRunHost::new(
+            Arc::clone(&handles.pool),
+            handles.home.clone(),
+            handles.hub,
+        )),
+        lease: ctx.extension::<TerminalHandle>().unwrap_or_default(),
     })
 }
 

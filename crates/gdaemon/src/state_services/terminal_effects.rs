@@ -231,7 +231,7 @@ pub(super) async fn operator<C: WorkerChannel + Send + 'static>(
 #[path = "terminal_effects/tests.rs"]
 mod tests;
 
-pub(super) struct NodeRuntime(pub Option<Arc<HubNodes>>);
+pub(crate) struct NodeRuntime(pub Option<Arc<HubNodes>>);
 
 impl Runtime for NodeRuntime {
     fn write<'a>(
