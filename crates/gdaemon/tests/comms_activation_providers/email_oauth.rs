@@ -255,7 +255,7 @@ async fn refused_token_exchange_activates_nothing_and_exposes_nothing() -> Resul
     assert_eq!(token.seen().len(), 1, "requests at the token server");
     assert_eq!(
         error.to_string(),
-        "platform call failed: email OAuth token exchange returned HTTP 400"
+        "platform call failed: email token exchange request failed with HTTP 400"
     );
     assert!(!rig.activation.runtime().is_active(CHANNEL));
     assert!(smtp.finish().is_empty(), "the SMTP peer was reached");
