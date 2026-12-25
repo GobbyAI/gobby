@@ -323,6 +323,38 @@ fn a_failed_local_edit_leaves_the_index_worker_queue_empty() -> Result<()> {
 }
 
 #[test]
+fn a_rolled_back_local_edit_leaves_the_index_worker_queue_empty() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let trigger = Arc::new(EditTrigger::new());
+    let input = edit(&claimed, "notes.rs");
+    let pre = claimed.claude("PreToolUse", "Edit", input.clone(), Some(CALL));
+    let post = claimed.claude("PostToolUse", "Edit", input, Some(CALL));
+    claimed.answer_with(allow, "pre-tool-use", pre)?;
+    claimed.write("notes.rs")?;
+    // Fail at commit, after the edit ledger has accepted the update.
+    connect_readwrite_without_grant(claimed.hub.database.url())?.batch_execute(
+        "CREATE FUNCTION refuse_edit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'fixture refused edit commit'; END $$;
+         CREATE CONSTRAINT TRIGGER refuse_edit AFTER UPDATE ON session_variables
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         WHEN (NEW.variables->'task_edited_files' IS NOT NULL)
+         EXECUTE FUNCTION refuse_edit();",
+    )?;
+    let door = binding(
+        &claimed.hub,
+        Parts {
+            edit_trigger: Some(Arc::clone(&trigger)),
+            ..Parts::with(&Recorder::new(allow))
+        },
+    );
+    let post = Delivery::claude("post-tool-use", EpochScope::Local, post).header(SESSION);
+    let _ = run(&door, &post)?;
+    assert_eq!(claimed.edited()?, Value::Null);
+    assert!(take_index_batches(&trigger).is_empty());
+    Ok(())
+}
+
+#[test]
 fn local_edit_response_does_not_wait_for_an_in_flight_index_batch() -> Result<()> {
     let mut absent = None;
     for busy in [false, true] {
@@ -345,6 +377,8 @@ fn local_edit_response_does_not_wait_for_an_in_flight_index_batch() -> Result<()
         let door = binding(
             &claimed.hub,
             Parts {
+                // Supplying an override makes the fixture hand the door prebuilt lanes.
+                lanes: Some(Arc::new(Blocking(no_webhook_answer))),
                 edit_trigger: busy.then(|| Arc::clone(&trigger)),
                 ..Parts::with(&Recorder::new(allow))
             },
