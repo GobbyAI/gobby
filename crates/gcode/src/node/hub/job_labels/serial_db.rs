@@ -363,3 +363,119 @@ fn attempt_batch_only_stamps_current_unlabeled_rows() -> anyhow::Result<()> {
     txn.rollback()?;
     Ok(())
 }
+
+#[test]
+fn label_runner_persists_both_sources_stamps_rejections_and_fences_membership() -> anyhow::Result<()>
+{
+    use crate::node::hub::job_sync::SyncHub;
+
+    let Fixture {
+        mut conn,
+        project,
+        _run,
+        ..
+    } = Fixture::new()?;
+    for id in 1..=5 {
+        seed_community(&mut conn, MACHINE, &project, id, 6 - id, None, None)?;
+    }
+    let hub = SyncHub::new(_run.url(), MACHINE);
+    let report = super::label_project(
+        &hub,
+        &project,
+        4,
+        "low",
+        || true,
+        |prompts| {
+            assert_eq!(prompts.len(), 4);
+            assert!(prompts[0].contains("member_count: 5"));
+            assert!(prompts[3].contains("member_count: 2"));
+            hub.with(|conn, _| {
+            conn.execute(
+                "UPDATE code_communities SET member_signature = $1
+                  WHERE machine_id = $2::text::uuid AND project_id = $3::text::uuid AND community_id = 4",
+                &[&STALE_SIGNATURE, &MACHINE, &project],
+            )?;
+            Ok(())
+        }).unwrap();
+            Some(
+                [
+                    "Candidate Label",
+                    "Fixture Data Layer",
+                    "src/member-1.rs",
+                    "Shared Purpose",
+                ]
+                .into_iter()
+                .map(|name| {
+                    let payload =
+                        serde_json::json!({"name": name, "rationale": "Fixture rationale"});
+                    Some(payload.as_object().unwrap().clone())
+                })
+                .collect(),
+            )
+        },
+    )
+    .expect("run community label batch");
+
+    assert_eq!(
+        (
+            report.deterministic,
+            report.model,
+            report.sanitation_rejected,
+            report.superseded
+        ),
+        (1, 1, 1, 1)
+    );
+    let deterministic = label_state(&mut conn, MACHINE, &project, 1)?;
+    assert_eq!(deterministic.label, "Candidate Label");
+    assert_eq!(deterministic.source, "deterministic");
+    let model = label_state(&mut conn, MACHINE, &project, 2)?;
+    assert_eq!(model.label, "Fixture Data Layer");
+    assert_eq!(model.source, "model");
+    assert_eq!(model.model.as_deref(), Some("low"));
+    assert!(
+        label_state(&mut conn, MACHINE, &project, 3)?
+            .attempted_at
+            .is_some()
+    );
+    assert!(
+        label_state(&mut conn, MACHINE, &project, 4)?
+            .attempted_at
+            .is_none()
+    );
+    let pending = super::get_unlabeled_communities(&mut conn, MACHINE, &project, 10, 300)?;
+    assert_eq!(
+        pending
+            .iter()
+            .map(|community| community.community_id)
+            .collect::<Vec<_>>(),
+        [4, 5]
+    );
+
+    let active = std::cell::Cell::new(true);
+    let stopped = super::label_project(
+        &hub,
+        &project,
+        4,
+        "low",
+        || active.get(),
+        |prompts| {
+            assert_eq!(prompts.len(), 2);
+            active.set(false);
+            let late =
+                serde_json::json!({"name": "Late Result", "rationale": "Outside the job window"});
+            Some(vec![Some(late.as_object().unwrap().clone()), None])
+        },
+    )
+    .expect("run interrupted community label batch");
+    assert_eq!(stopped.interrupted, 2);
+    assert_eq!(
+        label_state(&mut conn, MACHINE, &project, 4)?.label,
+        "Shared Purpose"
+    );
+    assert!(
+        label_state(&mut conn, MACHINE, &project, 5)?
+            .attempted_at
+            .is_none()
+    );
+    Ok(())
+}
