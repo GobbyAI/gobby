@@ -251,22 +251,29 @@ async fn gate_rows(pool: Arc<Pool>, machine: Uuid) -> Result<()> {
         !marker_dir.join("queued-started").exists(),
         "no waiting candidate process was started"
     );
-    second.generate_result(&cli_request("after-error")).await?;
+    assert_cli_success(&second, "after-error").await?;
 
     let mut timeout = cli_request("timeout");
     timeout.cli_candidate_timeout_seconds = Some(1.0);
     assert!(general.generate_result(&timeout).await.is_err());
     assert!(marker_dir.join("timeout-started").exists());
-    second
-        .generate_result(&cli_request("after-timeout"))
-        .await?;
+    assert_cli_success(&second, "after-timeout").await?;
 
     let drop_call =
         tokio::spawn(async move { general.generate_result(&cli_request("drop")).await });
     wait_for_start(&marker_dir.join("drop-started")).await?;
     drop_call.abort();
     assert!(drop_call.await.unwrap_err().is_cancelled());
-    second.generate_result(&cli_request("after-drop")).await?;
+    assert_cli_success(&second, "after-drop").await?;
+    Ok(())
+}
+
+async fn assert_cli_success(service: &TextGenerationService, fixture: &str) -> Result<()> {
+    let result = service
+        .generate_result(&cli_request(fixture))
+        .await
+        .map_err(|error| anyhow::anyhow!("generation {fixture} failed: {error:?}"))?;
+    assert_eq!(result.text.trim(), MARKDOWN.trim());
     Ok(())
 }
 

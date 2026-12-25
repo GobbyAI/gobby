@@ -53,7 +53,7 @@ fn served_summary_uses_an_isolated_codex_cli_after_refused_candidates() -> anyho
                     })
                     .await;
                 assert!(
-                    matches!(general, Err(GenerationError::Unavailable(_))),
+                    matches!(general, Err(GenerationError::Unavailable(details)) if details.message().contains("Codex CLI is not installed")),
                     "the general proxy service permits no CLI candidate"
                 );
                 let model = context
@@ -83,15 +83,16 @@ fn served_summary_uses_an_isolated_codex_cli_after_refused_candidates() -> anyho
                         feature: json!({"candidates": ["grok/fixture-model", "codex/fixture-model"]}),
                     })
                     .await;
-                let claude = model
-                    .0
-                    .generate(SummaryModelRequest {
+                let claude = timeout(
+                    Duration::from_secs(5),
+                    model.0.generate(SummaryModelRequest {
                         prompt: "synthetic summary input".into(),
                         system_prompt: "synthetic summary instructions".into(),
                         caller: "sessions.summary",
-                        feature: json!({"candidates": ["claude/haiku"], "total_timeout": 3}),
-                    })
-                    .await;
+                        feature: json!({"candidates": ["claude/haiku"]}),
+                    }),
+                )
+                .await?;
                 assert!(
                     matches!(&generated, Ok(text) if text == MODEL_OUTPUT),
                     "the installed summary model did not use the isolated Codex fixture: {generated:?}"
