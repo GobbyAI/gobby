@@ -1,0 +1,464 @@
+//! A native step that writes through the serve pool checks its lease at the start of every
+//! run, not only when it is built (#27285). A run that starts or ends without the lease
+//! deletes nothing more and reports the loss; the next run under a restored lease works.
+
+use super::*;
+use crate::periodic::registry::AttemptContext;
+use crate::periodic::unhealthy_agents::tests::sweep_host;
+use anyhow::{Context, Result, ensure};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
+use gobby_core::periodic::NativeFuture;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::Pool;
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::write_fence::WriteFence;
+use gobby_test_support::database::start_migrated_run_database;
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
+use postgres::fallible_iterator::FallibleIterator as _;
+use std::time::SystemTime;
+
+const TOKEN: &str = "run-lease-fixture";
+const MACHINE: &str = "27285000-0000-4000-8000-000000000002";
+const STORAGE: &str = "comms_attachments";
+const LOST: &str = "lost lease";
+
+const COMMS: &str = "comms-messages";
+const COMMS_FILES: &str = "comms-message-attachment-files";
+const DEFINITIONS: &str = "soft-deleted-definition-purge";
+
+/// Each step under test, the rows seeded for it, and the count of those it has yet to handle.
+/// Comms is last because its files are counted beside every step.
+const STEPS: [(&str, i64, &str); 7] = [
+    (
+        "skill-retention-purge",
+        1,
+        "SELECT count(*) FROM skills WHERE name = 'run-lease'",
+    ),
+    (
+        "compact-workflow-prune",
+        1,
+        "SELECT count(*) FROM agent_step_instances WHERE agent_name = 'run-lease'",
+    ),
+    (
+        DEFINITIONS,
+        2,
+        "SELECT (SELECT count(*) FROM rule_definitions WHERE name = 'run-lease')
+              + (SELECT count(*) FROM session_variable_defaults WHERE name = 'run-lease')",
+    ),
+    (
+        "hook-receipt-retention",
+        2,
+        "SELECT (SELECT count(*) FROM hook_receipt_effects
+                  WHERE session_id = '27285000-0000-4000-8000-000000000005')
+              + (SELECT count(*) FROM hook_force_continue_budgets
+                  WHERE session_id = '27285000-0000-4000-8000-000000000005')",
+    ),
+    (
+        "retire-hook-effects",
+        2,
+        "SELECT (SELECT count(*) FROM hook_receipt_effects
+                  WHERE session_id = '27285000-0000-4000-8000-000000000004'
+                    AND state = 'prepared')
+              + (SELECT count(*) FROM hook_force_continue_budgets
+                  WHERE session_id = '27285000-0000-4000-8000-000000000004')",
+    ),
+    (
+        "unhealthy-agents",
+        1,
+        "SELECT count(*) FROM agent_runs WHERE status = 'running'",
+    ),
+    (COMMS, 1, "SELECT count(*) FROM comms_messages"),
+];
+
+/// Session 04 is expired and 05 is active. Everything else is past its step's cutoff.
+const SEED: &str = "
+INSERT INTO users (id, email, name, password_hash) VALUES
+  ('27285000-0000-4000-8000-000000000001', 'run-lease@example.test', 'Synthetic', 'synthetic');
+INSERT INTO machines (id, hostname, owner_user_id) VALUES
+  ('27285000-0000-4000-8000-000000000002', 'run-lease', '27285000-0000-4000-8000-000000000001');
+INSERT INTO projects (id, name) VALUES
+  ('27285000-0000-4000-8000-000000000003', 'run-lease');
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, updated_at) VALUES
+  ('27285000-0000-4000-8000-000000000004', 'run-lease-expired',
+   '27285000-0000-4000-8000-000000000002', 'codex', '27285000-0000-4000-8000-000000000003',
+   'expired', now() - interval '2 days'),
+  ('27285000-0000-4000-8000-000000000005', 'run-lease-active',
+   '27285000-0000-4000-8000-000000000002', 'codex', '27285000-0000-4000-8000-000000000003',
+   'active', now());
+INSERT INTO skills (id, name, description, content, deleted_at) VALUES
+  (gen_random_uuid(), 'run-lease', 'synthetic', 'synthetic', now() - interval '40 days');
+INSERT INTO session_variables (session_id, variables) VALUES
+  ('27285000-0000-4000-8000-000000000004', '{\"handoff_source\": \"compact\"}');
+INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json) VALUES
+  (gen_random_uuid(), '27285000-0000-4000-8000-000000000004', 'run-lease', '{}');
+INSERT INTO rule_definitions (id, name, definition_json, deleted_at) VALUES
+  (gen_random_uuid(), 'run-lease', '{}', now() - interval '40 days');
+INSERT INTO session_variable_defaults (id, name, deleted_at) VALUES
+  (gen_random_uuid(), 'run-lease', now() - interval '40 days');
+INSERT INTO hook_receipt_effects
+  (receipt_id, original_envelope_id, current_envelope_id, session_id, state, transition_at) VALUES
+  (gen_random_uuid(), 'retire', 'retire', '27285000-0000-4000-8000-000000000004',
+   'prepared', now()),
+  (gen_random_uuid(), 'prune', 'prune', '27285000-0000-4000-8000-000000000005',
+   'acknowledged', now() - interval '2 days');
+INSERT INTO hook_force_continue_budgets (session_id, execution_num, updated_at) VALUES
+  ('27285000-0000-4000-8000-000000000004', 1, now()),
+  ('27285000-0000-4000-8000-000000000005', 1, now() - interval '2 days');
+INSERT INTO agent_runs
+  (id, machine_id, parent_session_id, provider, prompt, status, started_at, timeout_seconds) VALUES
+  (gen_random_uuid(), '27285000-0000-4000-8000-000000000002',
+   '27285000-0000-4000-8000-000000000005', 'fixture', '', 'running',
+   now() - interval '150 seconds', 30);
+INSERT INTO comms_channels (id, channel_type, name) VALUES
+  ('27285000-0000-4000-8000-000000000006', 'slack', 'run-lease');
+INSERT INTO comms_messages (id, channel_id, direction, content, created_at) VALUES
+  ('27285000-0000-4000-8000-000000000007', '27285000-0000-4000-8000-000000000006',
+   'inbound', 'synthetic', now() - interval '40 days');
+";
+
+/// What one run left behind and reported.
+#[derive(Debug, PartialEq)]
+struct Observed {
+    step: &'static str,
+    rows: i64,
+    files: usize,
+    ok: bool,
+    error: Option<String>,
+}
+
+struct Fixture<'a> {
+    admin: &'a mut postgres::Client,
+    runtime: &'a tokio::runtime::Runtime,
+    registry: Registry,
+    pool: Arc<Pool>,
+    storage: PathBuf,
+    stop: watch::Sender<bool>,
+}
+
+impl Fixture<'_> {
+    fn begin(&self, step: &str) -> Result<NativeFuture> {
+        let bound = self
+            .registry
+            .native(step)
+            .with_context(|| format!("{step} is bound"))?;
+        let attempt = AttemptContext {
+            epoch: ConfigEpoch::unpublished(),
+            utc_anchor: SystemTime::now(),
+        };
+        Ok(bound.run(NativeStop(self.stop.subscribe()), Some(&attempt), None))
+    }
+
+    fn run(&mut self, step: &'static str) -> Result<Observed> {
+        let run = self.begin(step)?;
+        let outcome = self.runtime.block_on(run);
+        self.observe(step, outcome)
+    }
+
+    fn observe(&mut self, step: &'static str, outcome: NativeOutcome) -> Result<Observed> {
+        Ok(Observed {
+            step,
+            rows: self.rows(step)?,
+            files: std::fs::read_dir(&self.storage)?.count(),
+            ok: outcome.ok,
+            error: outcome.error.map(|error| {
+                if error.contains("stale deployment authority") {
+                    LOST.to_owned()
+                } else {
+                    error
+                }
+            }),
+        })
+    }
+
+    fn rows(&mut self, step: &str) -> Result<i64> {
+        let (_, _, left) = STEPS
+            .iter()
+            .find(|(name, ..)| *name == step)
+            .with_context(|| format!("{step} is in the table"))?;
+        Ok(self.admin.query_one(*left, &[])?.get(0))
+    }
+
+    fn set_epoch(&mut self, epoch: i64) -> Result<()> {
+        self.admin.execute(
+            "UPDATE deployment_runtime SET fencing_epoch = $1 WHERE deployment_token = $2",
+            &[&epoch, &TOKEN],
+        )?;
+        Ok(())
+    }
+}
+
+/// Binds the steps over one armed serve pool on a migrated database with [`SEED`] planted.
+/// The runtime has a single blocking thread, so a test can hold back the comms unlink.
+fn with_bound_steps(test: impl FnOnce(&mut Fixture<'_>) -> Result<()>) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?;
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    ensure!(
+        guard.mode == GuardMode::TestHub,
+        "use the isolated test hub"
+    );
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let home = tempfile::tempdir()?;
+    let storage = home.path().join(STORAGE);
+    std::fs::create_dir(&storage)?;
+    std::fs::write(home.path().join("machine_id"), MACHINE)?;
+    let file = storage.join("old.txt");
+    std::fs::write(&file, "synthetic")?;
+
+    let mut admin = connect_readwrite_without_grant(database.url())?;
+    admin.batch_execute(SEED)?;
+    admin.execute(
+        "INSERT INTO comms_attachments (id, machine_id, message_id, filename, local_path)
+         VALUES (gen_random_uuid(), '27285000-0000-4000-8000-000000000002',
+                 '27285000-0000-4000-8000-000000000007', 'old.txt', $1)",
+        &[&file.to_str().context("a UTF-8 home")?],
+    )?;
+    admin.execute(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ($1, 1, 'synthetic')",
+        &[&TOKEN],
+    )?;
+
+    let entries: Vec<_> = NATIVE_STEPS
+        .iter()
+        .filter(|entry| {
+            entry.step == COMMS_FILES || STEPS.iter().any(|(step, ..)| *step == entry.step)
+        })
+        .copied()
+        .collect();
+    let families: BTreeSet<_> = entries.iter().filter_map(|entry| entry.family).collect();
+    let fence = WriteFence::new(TOKEN, 1);
+    let (registry, pool) = runtime.block_on(async {
+        let pool =
+            Arc::new(crate::native_pools::build_serve(database.url())?.with_fence(fence.clone()));
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let mut extensions = Extensions::new();
+        extensions.insert(sweep_host());
+        let family = FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(Arc::clone(&pool)),
+            config,
+            home: home.path().to_owned(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        });
+        let context = NativeContext {
+            database_url: database.url(),
+            home: home.path(),
+            fence: Some(&fence),
+            family: Some(&family),
+            native_families: Some(&families),
+            clock: None,
+        };
+        let registry = Registry::new(crate::periodic::steps::groups());
+        super::super::bind_natives(&registry, &entries, &context, &families, true);
+        anyhow::Ok((registry, pool))
+    })?;
+    let (stop, _) = watch::channel(false);
+    test(&mut Fixture {
+        admin: &mut admin,
+        runtime: &runtime,
+        registry,
+        pool,
+        storage,
+        stop,
+    })
+}
+
+/// Runs every step once without the lease and once with it back; what was observed, then what
+/// is expected.
+fn lose_then_restore(
+    lose: impl Fn(&mut Fixture<'_>) -> Result<()>,
+    restore: impl Fn(&mut Fixture<'_>) -> Result<()>,
+) -> Result<(Vec<Observed>, Vec<Observed>)> {
+    let (mut observed, mut expected) = (Vec::new(), Vec::new());
+    with_bound_steps(|fixture| {
+        for (step, seeded, _) in STEPS {
+            assert_eq!(fixture.rows(step)?, seeded, "{step}: its rows are seeded");
+            lose(fixture)?;
+            observed.push(fixture.run(step)?);
+            expected.push(Observed {
+                step,
+                rows: seeded,
+                files: 1,
+                ok: false,
+                error: Some(LOST.to_owned()),
+            });
+            restore(fixture)?;
+            observed.push(fixture.run(step)?);
+            expected.push(Observed {
+                step,
+                rows: 0,
+                files: usize::from(step != COMMS),
+                ok: true,
+                error: None,
+            });
+        }
+        Ok(())
+    })?;
+    Ok((observed, expected))
+}
+
+/// The pool is revoked before the hub's epoch moves, so only the check at run can refuse.
+#[test]
+fn a_revoked_pool_stops_every_step_until_it_is_rebound() -> Result<()> {
+    let (observed, expected) = lose_then_restore(
+        |fixture| {
+            fixture.pool.revoke_fence();
+            Ok(())
+        },
+        |fixture| {
+            fixture.pool.rebind_fence(WriteFence::new(TOKEN, 1));
+            Ok(())
+        },
+    )?;
+    assert_eq!(observed, expected, "without the lease, then with it back");
+    Ok(())
+}
+
+/// The pool still holds the old fence, so the check at run passes and the write is refused.
+#[test]
+fn a_raised_epoch_stops_every_step_until_it_is_restored() -> Result<()> {
+    let (observed, expected) = lose_then_restore(
+        |fixture| fixture.set_epoch(2),
+        |fixture| fixture.set_epoch(1),
+    )?;
+    assert_eq!(observed, expected, "without the lease, then with it back");
+    Ok(())
+}
+
+/// One kind's failure fails the run, and the other kinds are still purged.
+#[test]
+fn definition_purge_reports_an_ordinary_database_failure() -> Result<()> {
+    with_bound_steps(|fixture| {
+        fixture
+            .admin
+            .batch_execute("REVOKE DELETE ON rule_definitions FROM gobby_daemon_runtime")?;
+        let failed = fixture.run(DEFINITIONS)?;
+        fixture
+            .admin
+            .batch_execute("GRANT DELETE ON rule_definitions TO gobby_daemon_runtime")?;
+        let control = fixture.run(DEFINITIONS)?;
+
+        assert_eq!((failed.rows, failed.ok), (1, false), "{failed:?}");
+        let error = failed.error.context("the failure is reported")?;
+        assert_ne!(error, LOST, "the lease was live");
+        assert_eq!(
+            (control.rows, control.ok, control.error),
+            (0, true, None),
+            "the next run purges the kind that failed"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn comms_keeps_its_files_when_the_commit_fails() -> Result<()> {
+    with_bound_steps(|fixture| {
+        fixture.admin.batch_execute(
+            "CREATE FUNCTION public.refuse_commit() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN RAISE EXCEPTION 'synthetic commit refusal'; END $$;
+             CREATE CONSTRAINT TRIGGER refuse_commit AFTER DELETE ON comms_messages
+               DEFERRABLE INITIALLY DEFERRED
+               FOR EACH ROW EXECUTE FUNCTION public.refuse_commit();",
+        )?;
+        let failed = fixture.run(COMMS)?;
+        fixture
+            .admin
+            .batch_execute("DROP TRIGGER refuse_commit ON comms_messages")?;
+        let control = fixture.run(COMMS)?;
+
+        assert_eq!(
+            (failed.rows, failed.files, failed.ok),
+            (1, 1, false),
+            "{failed:?}"
+        );
+        let error = failed.error.context("the failure is reported")?;
+        assert_ne!(error, LOST, "the lease was live");
+        assert_eq!(
+            (control.rows, control.files, control.ok, control.error),
+            (0, 0, true, None),
+            "the next run removes the message and its file"
+        );
+        Ok(())
+    })
+}
+
+/// The runtime's one blocking thread is held, so the step waits between its commit and its
+/// unlink while the pool is revoked.
+#[test]
+fn comms_finishes_a_committed_batch_and_reports_a_lease_lost_after_it() -> Result<()> {
+    with_bound_steps(|fixture| {
+        // The oldest 500 are one batch: the seeded message, which has the file, and 499 of these.
+        fixture.admin.batch_execute(
+            "INSERT INTO comms_messages (id, channel_id, direction, content, created_at)
+             SELECT gen_random_uuid(), '27285000-0000-4000-8000-000000000006', 'inbound',
+                    'synthetic', now() - interval '35 days'
+               FROM generate_series(1, 500);
+             CREATE FUNCTION public.announce_batch() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN PERFORM pg_notify('batch_committed', ''); RETURN NULL; END $$;
+             CREATE TRIGGER announce_batch AFTER DELETE ON comms_messages
+               FOR EACH STATEMENT EXECUTE FUNCTION public.announce_batch();
+             LISTEN batch_committed;",
+        )?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = fixture.runtime.spawn_blocking(move || held.recv());
+        let run = fixture.runtime.spawn(fixture.begin(COMMS)?);
+        // PostgreSQL delivers the notification only once the DELETE has committed.
+        fixture
+            .admin
+            .notifications()
+            .timeout_iter(Duration::from_secs(60))
+            .next()?
+            .context("the first batch commits")?;
+        let files_at_loss = std::fs::read_dir(&fixture.storage)?.count();
+        fixture.pool.revoke_fence();
+        release.send(())?;
+        let outcome = fixture.runtime.block_on(run)?;
+        fixture.runtime.block_on(blocker)??;
+        let lost = fixture.observe(COMMS, outcome)?;
+        fixture.pool.rebind_fence(WriteFence::new(TOKEN, 1));
+        let control = fixture.run(COMMS)?;
+
+        assert_eq!(files_at_loss, 1, "the lease is lost before the unlink");
+        assert_eq!(
+            [lost, control],
+            [
+                Observed {
+                    step: COMMS,
+                    rows: 1,
+                    files: 0,
+                    ok: false,
+                    error: Some(LOST.to_owned()),
+                },
+                Observed {
+                    step: COMMS,
+                    rows: 0,
+                    files: 0,
+                    ok: true,
+                    error: None,
+                },
+            ]
+        );
+        Ok(())
+    })
+}
