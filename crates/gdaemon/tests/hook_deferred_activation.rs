@@ -1098,6 +1098,7 @@ fn a_native_grok_child_binding_for_another_project_does_not_activate_its_platfor
         event
             .metadata
             .insert("_native_subagent_binding".to_owned(), json!(true));
+        assert_ne!(event.project_id.as_deref(), Some(PROJECT));
         event
     })
 }
