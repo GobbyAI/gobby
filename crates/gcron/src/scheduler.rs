@@ -187,7 +187,9 @@ impl Scheduler {
             ))
             .await?;
         if let Some(files) = &self.output_files {
-            maintenance::retry_orphans(db, files, &mut self.orphan_scan).await?;
+            self.authority(db)?
+                .scope(maintenance::retry_orphans(db, files, &mut self.orphan_scan))
+                .await?;
         }
         self.recovered = Some(report.clone());
         Ok(report)
@@ -293,7 +295,9 @@ impl Scheduler {
                 ))
                 .await?;
             if let Some(files) = &self.output_files {
-                maintenance::retry_orphans(db, files, &mut self.orphan_scan).await?;
+                self.authority(db)?
+                    .scope(maintenance::retry_orphans(db, files, &mut self.orphan_scan))
+                    .await?;
             }
         }
         Ok(())
