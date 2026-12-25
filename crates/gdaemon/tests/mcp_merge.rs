@@ -1034,3 +1034,285 @@ fn legacy_status_refuses_resolution_moved_after_checkout_admission() -> Result<(
     assert_eq!(row.get::<_, Option<Value>>(1), None);
     Ok(())
 }
+
+/// One way an admitted caller loses the authority its merge runs under.
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    SessionEnd,
+    OwnerChange,
+    LocalRevoke,
+}
+
+impl Loss {
+    fn commit_in(self, gateway: &Gateway, mut tx: postgres::Transaction<'_>) -> Result<()> {
+        match self {
+            Self::SessionEnd => {
+                tx.execute(
+                    "UPDATE sessions SET status='expired' WHERE id=$1",
+                    &[&Uuid::parse_str(SESSION)?],
+                )?;
+            }
+            Self::OwnerChange => {
+                let other = Uuid::new_v4();
+                tx.execute(
+                    "INSERT INTO users (id,email,name,password_hash)
+                     VALUES ($1,'other@example.test','Other','fixture')",
+                    &[&other],
+                )?;
+                tx.execute(
+                    "UPDATE machines SET owner_user_id=$1 WHERE id=$2",
+                    &[&other, &Uuid::parse_str(MACHINE)?],
+                )?;
+            }
+            Self::LocalRevoke => gateway.pool.revoke_fence(),
+        }
+        Ok(tx.commit()?)
+    }
+}
+
+fn answer(gateway: &Gateway, tool: &str, args: &Value) -> Result<Value> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(runtime.block_on(gateway.call(tool, args)))
+}
+
+fn wait_for_blocked(db: &mut postgres::Client, table: &str, count: i64) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let blocked: i64 = db
+            .query_one(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation=$1::text::regclass
+                 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())",
+                &[&table],
+            )?
+            .get(0);
+        if blocked == count {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "{blocked} of {count} expected waiters on {table}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Calls `tool` and commits `loss` after the changing transaction has read the binding once and
+/// before it starts Git.
+///
+/// The SHARE lock stops the call at the write of its intent. The EXCLUSIVE lock queues behind it,
+/// so it is granted when the intent commits and stops the next transaction at the resolution row,
+/// which that transaction reads after the worktree row. An epoch rotation is no case here: it
+/// waits on the shared fence lock until that transaction ends.
+fn lose_before_git(gateway: &Gateway, loss: Loss, tool: &str, args: &Value) -> Result<Value> {
+    const TABLE: &str = "merge_resolutions";
+    let url = gateway._database.url();
+    let mut intent = connect_readwrite_without_grant(url)?;
+    let mut probe = connect_readwrite_without_grant(url)?;
+    std::thread::scope(|threads| {
+        // Locks taken in here end before the scope joins its threads, on an error too.
+        let mut before_intent = intent.transaction()?;
+        before_intent.batch_execute("LOCK TABLE merge_resolutions IN SHARE MODE")?;
+        let caller = threads.spawn(|| answer(gateway, tool, args));
+        wait_for_blocked(&mut probe, TABLE, 1)?;
+        let change = threads.spawn(|| -> Result<()> {
+            let mut after_intent = connect_readwrite_without_grant(url)?;
+            let mut probe = connect_readwrite_without_grant(url)?;
+            let mut tx = after_intent.transaction()?;
+            tx.batch_execute("LOCK TABLE merge_resolutions IN EXCLUSIVE MODE")?;
+            wait_for_blocked(&mut probe, TABLE, 1)?;
+            loss.commit_in(gateway, tx)
+        });
+        wait_for_blocked(&mut probe, TABLE, 2)?;
+        before_intent.commit()?;
+        let changed = change.join().expect("binding change");
+        let reply = caller.join().expect("merge caller")?;
+        changed?;
+        Ok(reply)
+    })
+}
+
+/// Starts a conflicting merge and runs `during` while Git has changed the checkout and the
+/// transaction still waits to store the conflict.
+fn start_with_git_effect(
+    gateway: &Gateway,
+    during: impl FnOnce(&mut postgres::Client) -> Result<()>,
+) -> Result<Value> {
+    let url = gateway._database.url();
+    let mut gate = connect_readwrite_without_grant(url)?;
+    let mut db = connect_readwrite_without_grant(url)?;
+    let args = start_args()?;
+    std::thread::scope(|threads| {
+        let mut settlement = gate.transaction()?;
+        settlement.batch_execute("LOCK TABLE merge_conflicts IN SHARE MODE")?;
+        let caller = threads.spawn(|| answer(gateway, "merge_start", &args));
+        wait_for_blocked(&mut db, "merge_conflicts", 1)?;
+        anyhow::ensure!(
+            gateway.root.join(".git/MERGE_HEAD").exists(),
+            "the caller waits before Git"
+        );
+        let done = during(&mut db);
+        settlement.commit()?;
+        let reply = caller.join().expect("merge caller")?;
+        done?;
+        Ok(reply)
+    })
+}
+
+fn intent(gateway: &Gateway) -> Result<Value> {
+    Ok(connect_readwrite_without_grant(gateway._database.url())?
+        .query_one(
+            "SELECT jsonb_build_object('status',r.status,'phase',r.git_operation->>'phase',
+                 'conflicts',(SELECT count(*) FROM merge_conflicts)) FROM merge_resolutions r",
+            &[],
+        )?
+        .get(0))
+}
+
+fn assert_start_refused_before_git(loss: Loss) -> Result<()> {
+    let gateway = Gateway::open()?;
+    let root = &gateway.root;
+    incoming(&gateway, true)?;
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    let index = fs::read(root.join(".git/index"))?;
+    let refused = lose_before_git(&gateway, loss, "merge_start", &start_args()?)?;
+    assert!(!root.join(".git/MERGE_HEAD").exists(), "{loss:?} {refused}");
+    assert_eq!(refused["error_code"], "checkout_refused", "{refused}");
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    assert_eq!(fs::read_to_string(root.join("README.md"))?, "trunk\n");
+    assert_eq!(
+        intent(&gateway)?,
+        json!({"status":"pending","phase":"starting","conflicts":0})
+    );
+    Ok(())
+}
+
+#[test]
+fn session_end_before_git_starts_no_merge() -> Result<()> {
+    assert_start_refused_before_git(Loss::SessionEnd)
+}
+
+#[test]
+fn owner_change_before_git_starts_no_merge() -> Result<()> {
+    assert_start_refused_before_git(Loss::OwnerChange)
+}
+
+#[test]
+fn local_revoke_before_git_starts_no_merge() -> Result<()> {
+    assert_start_refused_before_git(Loss::LocalRevoke)
+}
+
+fn assert_continuation_refused_before_git(tool: &str, phase: &str) -> Result<()> {
+    let gateway = Gateway::open()?;
+    let root = &gateway.root;
+    let target = incoming(&gateway, true)?;
+    let started = answer(&gateway, "merge_start", &start_args()?)?;
+    let id = json!({"resolution_id":started["resolution_id"]});
+    if tool == "merge_apply" {
+        let status = answer(&gateway, "merge_status", &id)?;
+        let resolved = answer(
+            &gateway,
+            "merge_resolve",
+            &json!({"conflict_id":status["conflicts"][0]["id"],"resolved_content":"both\n"}),
+        )?;
+        assert_eq!(resolved["success"], true, "{resolved}");
+    }
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    let index = fs::read(root.join(".git/index"))?;
+    let file = fs::read(root.join("README.md"))?;
+    let refused = lose_before_git(&gateway, Loss::SessionEnd, tool, &id)?;
+    assert_eq!(fs::read(root.join("README.md"))?, file, "{refused}");
+    assert_eq!(fs::read(root.join(".git/index"))?, index, "{refused}");
+    assert_eq!(refused["error_code"], "checkout_refused", "{refused}");
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(git(root, &["rev-parse", "MERGE_HEAD"])?, target);
+    assert_eq!(
+        intent(&gateway)?,
+        json!({"status":"pending","phase":phase,"conflicts":1})
+    );
+    Ok(())
+}
+
+#[test]
+fn session_end_before_apply_changes_no_file() -> Result<()> {
+    assert_continuation_refused_before_git("merge_apply", "applying")
+}
+
+#[test]
+fn session_end_before_abort_keeps_the_merge() -> Result<()> {
+    assert_continuation_refused_before_git("merge_abort", "aborting")
+}
+
+fn assert_merge_left_unsettled(loss: Loss) -> Result<()> {
+    let gateway = Gateway::open()?;
+    let root = &gateway.root;
+    let target = incoming(&gateway, true)?;
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    let reply = start_with_git_effect(&gateway, |db| {
+        let tx = db.transaction()?;
+        loss.commit_in(&gateway, tx)
+    })?;
+    assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(reply["error_code"], "merge_unsettled", "{loss:?} {reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("may hold an unfinished merge")),
+        "{reply}"
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(git(root, &["rev-parse", "MERGE_HEAD"])?, target);
+    assert_eq!(
+        intent(&gateway)?,
+        json!({"status":"pending","phase":"starting","conflicts":0})
+    );
+    Ok(())
+}
+
+#[test]
+fn session_end_during_git_leaves_the_merge_unsettled() -> Result<()> {
+    assert_merge_left_unsettled(Loss::SessionEnd)
+}
+
+#[test]
+fn owner_change_during_git_leaves_the_merge_unsettled() -> Result<()> {
+    assert_merge_left_unsettled(Loss::OwnerChange)
+}
+
+#[test]
+fn local_revoke_during_git_leaves_the_merge_unsettled() -> Result<()> {
+    assert_merge_left_unsettled(Loss::LocalRevoke)
+}
+
+#[test]
+fn only_a_worktree_release_waits_for_an_admitted_merge() -> Result<()> {
+    let gateway = Gateway::open()?;
+    incoming(&gateway, true)?;
+    let release = "UPDATE worktrees SET agent_session_id=NULL";
+    let started = start_with_git_effect(&gateway, |db| {
+        db.batch_execute("SET lock_timeout='500ms'")?;
+        let waited = db.execute(release, &[]);
+        assert_eq!(
+            waited.as_ref().err().and_then(postgres::Error::code),
+            Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+            "{waited:?}"
+        );
+        db.execute("UPDATE sessions SET updated_at=now()", &[])?;
+        db.execute(
+            "INSERT INTO sessions (id,external_id,machine_id,source,project_id,status)
+             VALUES (gen_random_uuid(),'unrelated-session',$1,'test',$2,'active')",
+            &[&Uuid::parse_str(MACHINE)?, &Uuid::parse_str(PROJECT)?],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(started["needs_human_review"], true, "{started}");
+    assert_eq!(
+        intent(&gateway)?,
+        json!({"status":"pending","phase":"active","conflicts":1})
+    );
+    let mut db = connect_readwrite_without_grant(gateway._database.url())?;
+    assert_eq!(db.execute(release, &[])?, 1);
+    Ok(())
+}
