@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -124,8 +124,9 @@ impl SessionCookieVerifier {
         if token.is_empty() {
             return session_invalid();
         }
-        match self.lookup(&token_hash(token)).await {
-            Ok(admission) => admission,
+        match self.user_for_hash(&token_hash(token)).await {
+            Ok(Some(user_id)) => Admission::Admitted(Caller::Browser { user_id }),
+            Ok(None) => session_invalid(),
             Err(error) => {
                 tracing::warn!(error = %error, "session cookie lookup failed");
                 lookup_unavailable()
@@ -136,13 +137,21 @@ impl SessionCookieVerifier {
     /// The user of the live class A session whose token hash is `hash`, or `None` when no
     /// live row has it. A lookup that cannot be made is an error, never a `None`.
     pub(crate) async fn user_for_hash(&self, hash: &str) -> anyhow::Result<Option<String>> {
-        Ok(match self.lookup(hash).await? {
-            Admission::Admitted(Caller::Browser { user_id }) => Some(user_id),
-            _ => None,
-        })
+        Ok(self.live(hash).await?.map(|(user_id, _)| user_id))
     }
 
-    async fn lookup(&self, hash: &str) -> anyhow::Result<Admission> {
+    /// [`SessionCookieVerifier::user_for_hash`] with the time the session has left.
+    pub(crate) async fn remaining_for_hash(
+        &self,
+        hash: &str,
+    ) -> anyhow::Result<Option<(String, Duration)>> {
+        Ok(self.live(hash).await?.map(|(user_id, expires_at)| {
+            let left = expires_at.duration_since((self.clock)());
+            (user_id, left.unwrap_or_default())
+        }))
+    }
+
+    async fn live(&self, hash: &str) -> anyhow::Result<Option<(String, SystemTime)>> {
         let client = self.pool.get().await?;
         let row = client
             .query_opt(
@@ -153,7 +162,7 @@ impl SessionCookieVerifier {
         // The read's checkout goes back before the delete takes its own.
         drop(client);
         let Some(row) = row else {
-            return Ok(session_invalid());
+            return Ok(None);
         };
         // Python's `utc_now() > expires_at`: strictly past expiry on the daemon host's clock,
         // whatever the hub's clock reads.
@@ -174,11 +183,9 @@ impl SessionCookieVerifier {
                 Ok(()) | Err(TransactionError::Stale(_)) => {}
                 Err(error) => return Err(error.into()),
             }
-            return Ok(session_invalid());
+            return Ok(None);
         }
-        Ok(Admission::Admitted(Caller::Browser {
-            user_id: row.try_get(0)?,
-        }))
+        Ok(Some((row.try_get(0)?, expires_at)))
     }
 }
 

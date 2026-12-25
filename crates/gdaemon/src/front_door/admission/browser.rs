@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
@@ -186,6 +186,13 @@ impl BrowserTestingRegistry {
         token
     }
 
+    /// [`BrowserTestingRegistry::get_by_hash`] with the time the session has left.
+    pub(crate) fn remaining_for_hash(&self, hash: &str) -> Option<(BrowserSession, Duration)> {
+        let session = self.get_by_hash(hash)?;
+        let left = Duration::try_from_secs_f64(session.expires_at - (self.clock)());
+        Some((session, left.unwrap_or_default()))
+    }
+
     /// The live session whose token has SHA-256 `hash`, if it has not expired. The digest
     /// names only a token this registry minted, so no signature is read. An expired entry
     /// is dropped on read, as `get` drops it.
@@ -306,16 +313,17 @@ pub fn upgrade_allowed(path: &str) -> bool {
 
 /// Whether the capability behind a class B session is still live, read on every request.
 pub trait CapabilityLiveness: Send + Sync {
-    /// True while the session, agent run or managed execution `claims` names is live.
-    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool>;
-
-    /// [`CapabilityLiveness::is_live`] with a read that failed kept apart from a capability
-    /// that ended. The default reads `is_live`, whose failed read is already `false`.
+    /// Whether the session, agent run or managed execution `claims` names is live. A read
+    /// that failed is an error, never an answer about the capability.
     fn try_is_live<'a>(
         &'a self,
         claims: &'a AgentClaims,
-    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
-        Box::pin(async move { Ok(self.is_live(claims).await) })
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>>;
+
+    /// [`CapabilityLiveness::try_is_live`] with a failed read taken as not live, so a request
+    /// is refused and never admitted on one.
+    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async move { self.try_is_live(claims).await.unwrap_or(false) })
     }
 }
 

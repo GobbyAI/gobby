@@ -12,7 +12,7 @@ mod admission;
 pub mod broker;
 mod connection;
 mod dispatch;
-mod lifetime;
+pub(crate) mod lifetime;
 pub mod publish;
 pub mod registry;
 mod scheduler;

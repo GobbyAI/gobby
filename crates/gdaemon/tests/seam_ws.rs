@@ -17,6 +17,7 @@ use gobby_core::family::websocket::{
     WsSendRefused, WsSender,
 };
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -518,8 +519,11 @@ impl KeyResolver for FixtureKeys {
 struct LiveFixture;
 
 impl CapabilityLiveness for LiveFixture {
-    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { claims.session_id == FIXTURE_SESSION })
+    fn try_is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(claims.session_id == FIXTURE_SESSION) })
     }
 }
 

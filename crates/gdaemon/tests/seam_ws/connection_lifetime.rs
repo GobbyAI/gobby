@@ -154,10 +154,6 @@ impl Runs {
 
 /// As the hub's own check: a failed read is `false` for a request, and an error here.
 impl CapabilityLiveness for Runs {
-    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async move { !self.unreadable.load(Ordering::SeqCst) && self.live(claims) })
-    }
-
     fn try_is_live<'a>(
         &'a self,
         claims: &'a AgentClaims,
@@ -241,7 +237,7 @@ struct Setup {
     timing: ChannelTiming,
     direct: bool,
     native_routes: bool,
-    /// How far the confined logins' clock runs behind the system clock.
+    /// How long ago the first confined login was made.
     behind: Duration,
     cookies: Option<Arc<SessionCookieVerifier>>,
     resolver: Option<Arc<dyn KeyResolver>>,
@@ -281,8 +277,11 @@ impl Setup {
         )))));
         let keys = Arc::new(Keys::new());
         let runs = Arc::new(Runs::default());
+        let behind = Arc::new(Mutex::new(behind));
+        let lag = Arc::clone(&behind);
         let browsers = Arc::new(BrowserTestingRegistry::with_clock(Arc::new(move || {
-            (SystemTime::now().duration_since(UNIX_EPOCH).unwrap() - behind).as_secs_f64()
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            (now - *lag.lock().unwrap()).as_secs_f64()
         })));
         let home = tempfile::tempdir().expect("a temporary fixture home");
         #[cfg(unix)]
@@ -329,6 +328,7 @@ impl Setup {
             keys,
             runs,
             browsers,
+            behind,
             _home: home,
         }
     }
@@ -373,6 +373,8 @@ struct Fixture {
     keys: Arc<Keys>,
     runs: Arc<Runs>,
     browsers: Arc<BrowserTestingRegistry>,
+    /// How far the registry's clock runs behind the system clock.
+    behind: Arc<Mutex<Duration>>,
     _home: tempfile::TempDir,
 }
 
@@ -422,7 +424,7 @@ impl Fixture {
     }
 
     fn confined_login(&self, session: &str) -> String {
-        self.browsers.mint(
+        let token = self.browsers.mint(
             FIXTURE_USER,
             &AgentClaims {
                 kind: "session".into(),
@@ -434,7 +436,10 @@ impl Fixture {
                 iat: 0,
                 exp: 0,
             },
-        )
+        );
+        // Made in the past, read at the present time.
+        *self.behind.lock().unwrap() = Duration::ZERO;
+        token
     }
 
     async fn event(&mut self, context: &str) -> BridgeEvent {

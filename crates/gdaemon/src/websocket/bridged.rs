@@ -53,8 +53,14 @@ impl NativeWs {
                         self.pump(relay, claims, early_frames).await;
                     })
                 },
-                |relay| {
+                |relay, end| {
                     Box::pin(async move {
+                        if let Some(end) = end {
+                            // The registration is retired already, so nothing waits here for
+                            // the client to read its close.
+                            close_leg(&mut relay.leg_tx, end.frame()).await;
+                            return;
+                        }
                         let frame = relay
                             .stop
                             .try_recv()
