@@ -11,17 +11,24 @@ HOOK_TRANSPORT_WINDOW_SECONDS = 30.0
 
 
 class CodexHookObservationConfig(BaseModel):
-    """Byte budgets for reading an admitted local Codex rollout."""
+    """Read budgets for an admitted local Codex rollout."""
 
     pending_bytes: int = Field(
         default=16 * 1024 * 1024,
         gt=0,
-        description="Maximum complete rollout size for pending shell workdir evidence",
+        description=(
+            "Retired from use by #27188; kept until the Python config model retires. Bounds nothing"
+        ),
     )
     tail_bytes: int = Field(
         default=1024 * 1024,
         gt=0,
         description="Maximum rollout tail size for completed commands and reasoning effort",
+    )
+    rollout_reader_max_entries: int = Field(
+        default=64,
+        gt=0,
+        description="Rollouts whose verified prefix stays cached for pending shell workdir proof",
     )
     pending_record_retries: int = Field(
         default=2,

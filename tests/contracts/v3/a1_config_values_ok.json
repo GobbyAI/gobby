@@ -292,6 +292,7 @@
           "pending_bytes": 16777216,
           "pending_record_retries": 2,
           "pending_record_retry_interval_ms": 200,
+          "rollout_reader_max_entries": 64,
           "tail_bytes": 1048576
         },
         "communications": {
@@ -1475,6 +1476,7 @@
           "pending_bytes": 16777216,
           "pending_record_retries": 2,
           "pending_record_retry_interval_ms": 200,
+          "rollout_reader_max_entries": 64,
           "tail_bytes": 1048576
         },
         "communications": {

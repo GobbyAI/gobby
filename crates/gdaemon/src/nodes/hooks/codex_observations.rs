@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_core::admission::py_strip;
@@ -10,24 +11,21 @@ use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::adapters::codex::{CodexObservations, CommandExecutionResult, PendingShell};
 use gobby_sessions::execution_chain::{
-    DIRECT_EXEC_NAMES, FUNCTIONS_EXEC_NAMES, functions_exec_shell_input,
-    literal_shell_calls::{literal_exec_calls, literal_shell_calls},
-    native_exec_failures::is_simple_native_exec_cell,
-    pending_execution::PendingExecution,
+    pending_execution::PendingExecution, rollout_prefix::ROLLOUT_READER_MAX_ENTRIES,
 };
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::transcripts::{
-    codex_items::normalize_command_execution,
-    parser::{CliFormat, TranscriptParser, observed_reasoning_effort},
-    protocol::TranscriptRecord,
-    raw_read::{TranscriptRoots, read_transcript},
+    codex_items::normalize_command_execution, parser::observed_reasoning_effort,
+    raw_read::TranscriptRoots,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 pub(crate) mod held_read;
-use held_read::{HeldRead, ReadWindow, read_snapshot};
+use held_read::{HeldRead, ReadWindow, read_appended, read_snapshot};
+pub mod shell_proof;
+pub use shell_proof::ShellProofCache;
 
 /// Names why a cell blocks the proof without echoing its command text (Python
 /// `hooks_adapter._UNREADABLE_CELL`).
@@ -38,8 +36,9 @@ const UNREADABLE_CELL: &str = "unattributed pending call blocks every proof: a p
 /// Read budgets from the active Gobby configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CodexObservationLimits {
-    pending_bytes: u64,
     tail_bytes: u64,
+    /// Rollouts whose verified prefix stays cached (Python `ROLLOUT_READER_MAX_ENTRIES`).
+    rollout_reader_max_entries: u64,
     /// Re-reads of a rollout whose pending record may still be mid-write (hooks_adapter.py:79-80).
     pending_record_retries: u64,
     pending_record_retry_interval_ms: u64,
@@ -48,8 +47,8 @@ pub struct CodexObservationLimits {
 impl Default for CodexObservationLimits {
     fn default() -> Self {
         Self {
-            pending_bytes: 16 * 1024 * 1024,
             tail_bytes: 1024 * 1024,
+            rollout_reader_max_entries: ROLLOUT_READER_MAX_ENTRIES as u64,
             pending_record_retries: 2,
             pending_record_retry_interval_ms: 200,
         }
@@ -72,10 +71,12 @@ impl CodexObservationLimits {
                 .filter(|value| *value <= cap)
         };
         Self {
-            pending_bytes: positive("codex_hook_observations.pending_bytes")
-                .unwrap_or(defaults.pending_bytes),
             tail_bytes: positive("codex_hook_observations.tail_bytes")
                 .unwrap_or(defaults.tail_bytes),
+            rollout_reader_max_entries: positive(
+                "codex_hook_observations.rollout_reader_max_entries",
+            )
+            .unwrap_or(defaults.rollout_reader_max_entries),
             pending_record_retries: capped("codex_hook_observations.pending_record_retries", 5)
                 .unwrap_or(defaults.pending_record_retries),
             pending_record_retry_interval_ms: capped(
@@ -91,6 +92,7 @@ impl CodexObservationLimits {
 pub struct SessionCodexObservations {
     session: Option<LocalSession>,
     limits: CodexObservationLimits,
+    proofs: Arc<ShellProofCache>,
 }
 
 struct LocalSession {
@@ -123,6 +125,7 @@ impl SessionCodexObservations {
                     transcript_roots: roots.transcript_roots.to_vec(),
                 }),
             limits: CodexObservationLimits::default(),
+            proofs: Arc::default(),
         }
     }
 
@@ -131,19 +134,10 @@ impl SessionCodexObservations {
         self
     }
 
-    fn complete_records(&self) -> Snapshot {
-        let Some(session) = &self.session else {
-            return Snapshot::Refused;
-        };
-        match session.read_rollout(ReadWindow::Complete(self.limits.pending_bytes)) {
-            Ok((bytes, _)) => match read_transcript(bytes.as_slice()) {
-                Ok(transcript) if transcript.has_partial_tail => Snapshot::Changing,
-                Ok(transcript) => Snapshot::Records(transcript.lines),
-                Err(_) => Snapshot::Refused,
-            },
-            Err(HeldRead::Changing) => Snapshot::Changing,
-            Err(HeldRead::Refused) => Snapshot::Refused,
-        }
+    /// Share `proofs`, the process's verified rollout prefixes, with this delivery.
+    pub fn with_shell_proofs(mut self, proofs: Arc<ShellProofCache>) -> Self {
+        self.proofs = proofs;
+        self
     }
 
     fn tail(&self) -> Option<Vec<u8>> {
@@ -162,17 +156,14 @@ impl SessionCodexObservations {
     }
 }
 
-/// One complete read of the rollout: its records, a snapshot still being written (it changed
-/// during the read, or its last record is incomplete), or a refusal that a re-read cannot
-/// change (hooks_adapter.py:187, :191).
-enum Snapshot {
-    Records(Vec<String>),
-    Changing,
-    Refused,
-}
-
 impl LocalSession {
     fn read_rollout(&self, window: ReadWindow) -> Result<(Vec<u8>, u64), HeldRead> {
+        let (root, relative) = self.held()?;
+        read_snapshot(root, relative, window, false)
+    }
+
+    /// The trusted root that holds the rollout, and the rollout's path below it.
+    fn held(&self) -> Result<(&Path, RelPath), HeldRead> {
         let held = self.transcript_roots.iter().find_map(|root| {
             if !root.is_absolute() {
                 return None;
@@ -186,10 +177,9 @@ impl LocalSession {
                 })
                 .collect::<Option<_>>()?;
             let relative = RelPath::new(&parts.join("/")).ok()?;
-            Some((root, relative))
+            Some((root.as_path(), relative))
         });
-        let (root, relative) = held.ok_or(HeldRead::Refused)?;
-        read_snapshot(root, relative, window, false)
+        held.ok_or(HeldRead::Refused)
     }
 }
 
@@ -206,26 +196,27 @@ impl CodexObservations for SessionCodexObservations {
         _data: &Map<String, Value>,
         command: &str,
     ) -> Option<PendingShell> {
-        self.session.as_ref()?;
-        let refused = || PendingShell::Refused {
-            reason: "rollout has no unique, proven pending workdir".into(),
+        let session = self.session.as_ref()?;
+        let bound = usize::try_from(self.limits.rollout_reader_max_entries).unwrap_or(usize::MAX);
+        let lookup = || {
+            self.proofs.lookup(
+                bound,
+                &session.transcript_path,
+                |prefix| {
+                    let (root, relative) = session.held()?;
+                    read_appended(root, relative, prefix)
+                },
+                command,
+            )
         };
         // Python re-reads only a rollout that changed during the lookup, an incomplete record
         // and no matching pending call (hooks_adapter.py:187, :191, :268; loop :322-327). Every
         // other refusal answers at once; once the budget is spent the last answer stands.
         let mut retries = self.limits.pending_record_retries;
         loop {
-            let unproven = match self.complete_records() {
-                Snapshot::Records(lines) => match pending_shell(&lines, command) {
-                    Some(Lookup::Settled(shell)) => return Some(shell),
-                    None => return Some(refused()),
-                    Some(Lookup::Unmatched) => Some(refused()),
-                },
-                Snapshot::Changing => None,
-                Snapshot::Refused => return None,
-            };
-            if retries == 0 {
-                return unproven;
+            let answer = lookup();
+            if !answer.retryable || retries == 0 {
+                return Some(answer.shell);
             }
             retries -= 1;
             std::thread::sleep(Duration::from_millis(
@@ -282,165 +273,6 @@ struct CallInput {
     cwd: Option<String>,
 }
 
-/// One complete snapshot's answer. `None` from `pending_shell` refuses without a retry.
-enum Lookup {
-    Settled(PendingShell),
-    /// No pending call runs the command yet; its record may still be unflushed.
-    Unmatched,
-}
-
-fn pending_shell(lines: &[String], command: &str) -> Option<Lookup> {
-    let mut parser = TranscriptParser::new(CliFormat::Codex, None, None, || {
-        chrono::DateTime::UNIX_EPOCH
-    });
-    let mut inputs = HashMap::new();
-    for (index, line) in lines.iter().enumerate() {
-        let record: Map<String, Value> = serde_json::from_str(line).ok()?;
-        let events = parser.parse_events(line, index);
-        if record.get("type").and_then(Value::as_str) == Some("response_item")
-            && let Some(payload) = record.get("payload").and_then(Value::as_object)
-            && matches!(
-                payload.get("type").and_then(Value::as_str),
-                Some("function_call" | "custom_tool_call")
-            )
-            && let Some(id) = payload.get("call_id").and_then(Value::as_str)
-            && let Some(name) = payload.get("name").and_then(Value::as_str)
-            && (DIRECT_EXEC_NAMES.contains(&name) || FUNCTIONS_EXEC_NAMES.contains(&name))
-        {
-            let cwd = events
-                .into_iter()
-                .flat_map(|event| event.records)
-                .find_map(|record| {
-                    let TranscriptRecord::Message(mut message) = record else {
-                        return None;
-                    };
-                    (message.tool_use_id.as_deref() == Some(id)).then_some(())?;
-                    message
-                        .tool_input
-                        .as_mut()?
-                        .remove("cwd")?
-                        .as_str()
-                        .map(str::to_owned)
-                });
-            let arguments = payload
-                .get("input")
-                .filter(|value| !value.is_null())
-                .or_else(|| payload.get("arguments"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            inputs.insert(
-                id.to_owned(),
-                CallInput {
-                    name: name.to_owned(),
-                    arguments,
-                    cwd,
-                },
-            );
-        }
-    }
-    let chain: PendingSnapshot =
-        serde_json::from_value(parser.snapshot_state()["execution_chain"].clone()).ok()?;
-    if !chain.pending_complete || !chain.ambiguous_cells.is_empty() {
-        return None;
-    }
-
-    let mut pending = HashMap::new();
-    for entry in chain.calls.values().chain(chain.cells.values()) {
-        if chain.sticky_unattributed.contains(&entry.outer_call_id) {
-            return None;
-        }
-        if entry.session_id.is_none() {
-            pending.insert(entry.outer_call_id.as_str(), entry);
-        }
-    }
-    // An open session whose launch command is unreadable can still take typed input and run
-    // it, so it blocks every proof as a pending call does. One a cell launched names the cell.
-    let unreadable_sessions: Vec<_> = chain
-        .sessions
-        .values()
-        .filter(|entry| entry.literal_command.is_none())
-        .collect();
-    let unreadable_cell = pending
-        .values()
-        .chain(&unreadable_sessions)
-        .filter(|entry| entry.literal_command.is_none())
-        .any(|entry| {
-            inputs.get(&entry.outer_call_id).is_some_and(|input| {
-                FUNCTIONS_EXEC_NAMES.contains(&input.name.as_str())
-                    && !input
-                        .arguments
-                        .as_str()
-                        .and_then(literal_exec_calls)
-                        .is_some_and(|calls| calls.len() > 1)
-            })
-        });
-    if unreadable_cell {
-        return Some(Lookup::Settled(PendingShell::Refused {
-            reason: UNREADABLE_CELL.into(),
-        }));
-    }
-    if !unreadable_sessions.is_empty() {
-        return None;
-    }
-    let mut matching = None;
-    for (id, entry) in pending {
-        let input = inputs.get(id)?;
-        for (candidate, workdir) in pending_invocations(entry, input)? {
-            if candidate != command {
-                continue;
-            }
-            if matching.is_some() {
-                return None;
-            }
-            let workdir = resolve_workdir(input.cwd.as_deref(), workdir.as_deref())?;
-            let outer_call_id = (chain.calls.contains_key(id)
-                && FUNCTIONS_EXEC_NAMES.contains(&input.name.as_str())
-                && is_simple_native_exec_cell(&input.arguments))
-            .then(|| id.to_owned());
-            matching = Some(PendingShell::Proven {
-                workdir,
-                outer_call_id,
-            });
-        }
-    }
-    Some(matching.map_or(Lookup::Unmatched, Lookup::Settled))
-}
-
-fn pending_invocations(
-    entry: &PendingExecution,
-    input: &CallInput,
-) -> Option<Vec<(String, Option<String>)>> {
-    if DIRECT_EXEC_NAMES.contains(&input.name.as_str()) {
-        return Some(vec![(
-            entry.literal_command.clone()?,
-            entry.workdir.clone(),
-        )]);
-    }
-    let raw = &input.arguments;
-    if raw
-        .as_str()
-        .and_then(literal_exec_calls)
-        .is_some_and(|calls| calls.len() > 1)
-    {
-        return literal_shell_calls(raw)?
-            .iter()
-            .map(|call| {
-                Some((
-                    call.get("cmd")?.as_str()?.to_owned(),
-                    call.get("workdir")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                ))
-            })
-            .collect();
-    }
-    functions_exec_shell_input(raw)?;
-    Some(vec![(
-        entry.literal_command.clone()?,
-        entry.workdir.clone(),
-    )])
-}
-
 fn resolve_workdir(cwd: Option<&str>, workdir: Option<&str>) -> Option<String> {
     let base = cwd.filter(|cwd| !py_strip(cwd).is_empty()).map(Path::new);
     let base = match base.filter(|path| path.is_absolute()) {
@@ -459,469 +291,5 @@ fn resolve_workdir(cwd: Option<&str>, workdir: Option<&str>) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::DateTime;
-    use std::io::Write;
-    use std::path::Path;
-
-    const MACHINE: Uuid = Uuid::from_u128(1);
-
-    #[path = "retry_tests.rs"]
-    mod retry_tests;
-
-    fn private_directory() -> std::io::Result<tempfile::TempDir> {
-        let directory = tempfile::tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(directory)
-    }
-
-    fn session(transcript_path: &Path) -> SessionRow {
-        SessionRow {
-            id: Uuid::from_u128(2),
-            external_id: "fixture-session".into(),
-            machine_id: MACHINE,
-            source: "codex".into(),
-            project_id: Uuid::from_u128(3),
-            status: None,
-            transcript_path: Some(transcript_path.to_string_lossy().into_owned()),
-            summary_path: None,
-            summary_markdown: None,
-            handoff_markdown: None,
-            summary_source_context_hash: None,
-            summary_generation_mode: None,
-            summary_generated_at: None,
-            git_branch: None,
-            parent_session_id: None,
-            transcript_processed: None,
-            transcript_processing_failure_count: 0,
-            transcript_processing_last_error_code: None,
-            transcript_processing_last_error: None,
-            transcript_processing_last_failed_at: None,
-            reasoning_effort: None,
-            agent_depth: None,
-            spawned_by_agent_id: None,
-            workflow_name: None,
-            agent_run_id: None,
-            context_injected: None,
-            original_prompt: None,
-            usage_input_tokens: None,
-            usage_output_tokens: None,
-            usage_cache_creation_tokens: None,
-            usage_cache_read_tokens: None,
-            context_window: None,
-            context_used_tokens: None,
-            context_usage_ratio: None,
-            context_usage_source: None,
-            context_usage_confidence: None,
-            context_usage_updated_at: None,
-            last_prompt_input_tokens: None,
-            last_prompt_uncached_input_tokens: None,
-            last_prompt_cache_read_tokens: None,
-            last_prompt_cache_creation_tokens: None,
-            last_completion_output_tokens: None,
-            terminal_context: None,
-            seq_num: None,
-            model: None,
-            is_local: true,
-            had_edits: None,
-            chat_mode: None,
-            message_count: None,
-            turn_count: None,
-            tool_call_count: None,
-            last_assistant_content: None,
-            approved_tools_json: None,
-            session_type: "terminal".into(),
-            sandbox_enabled: None,
-            sandbox_policy_hash: None,
-            created_at: DateTime::UNIX_EPOCH,
-            updated_at: DateTime::UNIX_EPOCH,
-            last_activity: DateTime::UNIX_EPOCH,
-            workspace_path: None,
-            workspace_generation: 0,
-            startup_claim_generation: 0,
-            startup_claim_owner: None,
-            startup_claim_state: String::new(),
-            status_line: None,
-            project_name: None,
-        }
-    }
-
-    #[test]
-    fn reads_reasoning_effort_from_admitted_rollout() -> std::io::Result<()> {
-        let directory = private_directory()?;
-        let path = directory.path().join("session.jsonl");
-        std::fs::write(
-            &path,
-            "{\"type\":\"turn_context\",\"payload\":{\"effort\":\"high\"}}\n",
-        )?;
-        let roots = TranscriptRoots {
-            transcript_roots: &[directory.path().to_path_buf()],
-            archive_dir: directory.path(),
-        };
-        let row = session(&path);
-        let observations =
-            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
-        assert_eq!(
-            observations
-                .observed_reasoning_effort(&Map::new())
-                .as_deref(),
-            Some("high")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn reads_matching_completed_command_from_admitted_rollout() -> std::io::Result<()> {
-        let directory = private_directory()?;
-        let path = directory.path().join("session.jsonl");
-        let completed = serde_json::json!({
-            "type": "event_msg",
-            "payload": {
-                "type": "item_completed",
-                "item": {
-                    "id": "command-1",
-                    "type": "CommandExecution",
-                    "command": ["printf", "hello"],
-                    "cwd": "file:///tmp/fixture",
-                    "exit_code": 0,
-                    "aggregated_output": "hello"
-                }
-            }
-        });
-        std::fs::write(&path, format!("{completed}\n"))?;
-        let roots = TranscriptRoots {
-            transcript_roots: &[directory.path().to_path_buf()],
-            archive_dir: directory.path(),
-        };
-        let row = session(&path);
-        let observations =
-            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
-        let data = Map::from_iter([("tool_use_id".into(), Value::from("command-1"))]);
-        assert_eq!(
-            observations.command_execution_result(&data),
-            Some(CommandExecutionResult {
-                command: "printf hello".into(),
-                cwd: Some("/tmp/fixture".into()),
-                exit_code: 0,
-                success: true,
-                output: "hello".into(),
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn reads_workdir_for_matching_pending_call() -> std::io::Result<()> {
-        let directory = private_directory()?;
-        let path = directory.path().join("session.jsonl");
-        let workdir = directory.path().canonicalize()?;
-        let call = serde_json::json!({
-            "type": "response_item",
-            "payload": {
-                "type": "function_call",
-                "name": "exec_command",
-                "call_id": "pending-1",
-                "arguments": serde_json::json!({"cmd": "printf hello", "workdir": workdir}).to_string()
-            }
-        });
-        std::fs::write(&path, format!("{call}\n"))?;
-        let roots = TranscriptRoots {
-            transcript_roots: &[directory.path().to_path_buf()],
-            archive_dir: directory.path(),
-        };
-        let row = session(&path);
-        let observations =
-            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
-        assert_eq!(
-            observations.pending_shell_call(&Map::new(), "printf hello"),
-            Some(PendingShell::Proven {
-                workdir: workdir.to_string_lossy().into_owned(),
-                outer_call_id: None,
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn unreadable_pending_cell_names_why_it_blocks_the_proof() -> std::io::Result<()> {
-        let directory = private_directory()?;
-        let path = directory.path().join("session.jsonl");
-        let call = serde_json::json!({
-            "type": "response_item",
-            "payload": {
-                "type": "custom_tool_call",
-                "name": "exec",
-                "call_id": "computed-1",
-                "input": "const c = \"pwd\"; text(await tools.exec_command({cmd:c,workdir:\"/repo\"}));"
-            }
-        });
-        std::fs::write(&path, format!("{call}\n"))?;
-        let roots = TranscriptRoots {
-            transcript_roots: &[directory.path().to_path_buf()],
-            archive_dir: directory.path(),
-        };
-        let row = session(&path);
-        let observations =
-            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
-        assert_eq!(
-            observations.pending_shell_call(&Map::new(), "printf hello"),
-            Some(PendingShell::Refused {
-                reason: "unattributed pending call blocks every proof: a pending functions.exec \
-                         cell's exec_command is not statically readable (computed, repeated in a \
-                         loop or callback, or built by a template substitution)"
-                    .into(),
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn running_session_from_unreadable_cell_names_why_it_blocks_the_proof() -> std::io::Result<()> {
-        let directory = private_directory()?;
-        let path = directory.path().join("session.jsonl");
-        let records = [
-            serde_json::json!({"type": "response_item", "payload": {
-                "type": "custom_tool_call", "name": "exec", "call_id": "launch",
-                "input": "const run = tools[\"exec_\" + \"command\"]; const r = await run({cmd:\"pytest\",workdir:\"/repo\",tty:true,yield_time_ms:1000}); text(r);"
-            }}),
-            serde_json::json!({"type": "response_item", "payload": {
-                "type": "custom_tool_call_output", "call_id": "launch",
-                "output": "Script running with cell ID cell-0\nWall time 31.2 seconds\nOutput:\n"
-            }}),
-            serde_json::json!({"type": "response_item", "payload": {
-                "type": "function_call", "name": "wait", "call_id": "wait-0",
-                "arguments": "{\"cell_id\": \"cell-0\", \"yield_time_ms\": 30000}"
-            }}),
-            serde_json::json!({"type": "response_item", "payload": {
-                "type": "function_call_output", "call_id": "wait-0",
-                "output": [{"type": "input_text", "text": "{\"session_id\": 801, \"output\": \"still running\"}"}]
-            }}),
-        ];
-        let text: String = records.iter().map(|record| format!("{record}\n")).collect();
-        std::fs::write(&path, text)?;
-        let roots = TranscriptRoots {
-            transcript_roots: &[directory.path().to_path_buf()],
-            archive_dir: directory.path(),
-        };
-        let row = session(&path);
-        let observations =
-            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
-        assert_eq!(
-            observations.pending_shell_call(&Map::new(), "printf hello"),
-            Some(PendingShell::Refused {
-                reason: UNREADABLE_CELL.into(),
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn missing_session_or_rollout_declines_observations() -> std::io::Result<()> {
-        let directory = private_directory()?;
-        let row = session(&directory.path().join("unavailable.jsonl"));
-        let roots = TranscriptRoots {
-            transcript_roots: &[directory.path().to_path_buf()],
-            archive_dir: directory.path(),
-        };
-        for row in [None, Some(&row)] {
-            let observations =
-                SessionCodexObservations::from_session(EpochScope::Local, MACHINE, row, &roots);
-            let data = Map::from_iter([("tool_use_id".into(), Value::from("command-1"))]);
-            assert_eq!(observations.observed_reasoning_effort(&data), None);
-            assert_eq!(observations.command_execution_result(&data), None);
-            assert_eq!(observations.pending_shell_call(&data, "printf hello"), None);
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unreadable_checkout_path_refuses_pending_workdir() -> std::io::Result<()> {
-        let directory = private_directory()?;
-        let path = directory.path().join("session.jsonl");
-        let workdir = directory.path().join("checkout");
-        std::os::unix::fs::symlink("checkout", &workdir)?;
-        let call = serde_json::json!({
-            "type": "response_item",
-            "payload": {
-                "type": "function_call",
-                "name": "exec_command",
-                "call_id": "pending-1",
-                "arguments": serde_json::json!({"cmd": "printf hello", "workdir": workdir}).to_string()
-            }
-        });
-        std::fs::write(&path, format!("{call}\n"))?;
-        let roots = TranscriptRoots {
-            transcript_roots: &[directory.path().to_path_buf()],
-            archive_dir: directory.path(),
-        };
-        let row = session(&path);
-        let observations =
-            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
-        assert!(matches!(
-            observations.pending_shell_call(&Map::new(), "printf hello"),
-            Some(PendingShell::Refused { .. })
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn node_delivery_has_no_local_observations() -> std::io::Result<()> {
-        let directory = private_directory()?;
-        let path = directory.path().join("session.jsonl");
-        std::fs::write(
-            &path,
-            "{\"type\":\"turn_context\",\"payload\":{\"effort\":\"high\"}}\n",
-        )?;
-        let roots = TranscriptRoots {
-            transcript_roots: &[directory.path().to_path_buf()],
-            archive_dir: directory.path(),
-        };
-        let node = Uuid::from_u128(4);
-        let mut row = session(&path);
-        row.machine_id = node;
-        let observations = SessionCodexObservations::from_session(
-            EpochScope::Remote(node),
-            MACHINE,
-            Some(&row),
-            &roots,
-        );
-        let data = Map::from_iter([("tool_use_id".into(), Value::from("command-1"))]);
-        assert_eq!(observations.observed_reasoning_effort(&data), None);
-        assert_eq!(observations.command_execution_result(&data), None);
-        assert_eq!(observations.pending_shell_call(&data, "printf hello"), None);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn directory_link_declines_rollout_before_parsing() -> std::io::Result<()> {
-        let trusted = private_directory()?;
-        let outside = private_directory()?;
-        let rollout = "{\"type\":\"turn_context\",\"payload\":{\"effort\":\"high\"}}\n";
-        std::fs::write(trusted.path().join("control.jsonl"), rollout)?;
-        std::fs::write(outside.path().join("session.jsonl"), rollout)?;
-        let linked = trusted.path().join("linked");
-        std::os::unix::fs::symlink(outside.path(), &linked)?;
-        let roots = TranscriptRoots {
-            transcript_roots: &[trusted.path().to_path_buf()],
-            archive_dir: trusted.path(),
-        };
-        let control = session(&trusted.path().join("control.jsonl"));
-        let linked = session(&linked.join("session.jsonl"));
-        let observations = |row| {
-            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(row), &roots)
-        };
-        assert!(observations(&control).tail().is_some());
-        assert!(observations(&linked).tail().is_none());
-        assert!(matches!(
-            observations(&linked).complete_records(),
-            Snapshot::Refused
-        ));
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reads_provider_sessions_directory_inside_private_home() -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let home = private_directory()?;
-        let root = home.path().join("sessions");
-        std::fs::create_dir(&root)?;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))?;
-        let path = root.join("session.jsonl");
-        std::fs::write(
-            &path,
-            "{\"type\":\"turn_context\",\"payload\":{\"effort\":\"high\"}}\n",
-        )?;
-        let roots = TranscriptRoots {
-            transcript_roots: &[root],
-            archive_dir: home.path(),
-        };
-        let row = session(&path);
-        let observations =
-            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots);
-        assert_eq!(
-            observations.observed_reasoning_effort(&Map::new()),
-            Some("high".into())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn large_rollout_keeps_completed_and_reasoning_tail_observations() -> std::io::Result<()> {
-        let directory = private_directory()?;
-        let path = directory.path().join("session.jsonl");
-        let mut rollout = std::io::BufWriter::new(std::fs::File::create(&path)?);
-        let padding = serde_json::json!({"type": "fixture_padding", "payload": "a".repeat(16_384)});
-        let padding = format!("{padding}\n");
-        for _ in 0..1024 {
-            rollout.write_all(padding.as_bytes())?;
-        }
-        writeln!(
-            rollout,
-            "{}",
-            serde_json::json!({"type": "turn_context", "payload": {"effort": "medium"}})
-        )?;
-        writeln!(
-            rollout,
-            "{}",
-            serde_json::json!({
-                "type": "event_msg",
-                "payload": {"type": "item_completed", "item": {
-                    "id": "tail-command",
-                    "type": "CommandExecution",
-                    "command": ["printf", "tail"],
-                    "exit_code": 0,
-                    "aggregated_output": "tail"
-                }}
-            })
-        )?;
-        rollout.write_all(b"{")?;
-        rollout.flush()?;
-        assert!(rollout.get_ref().metadata()?.len() > 16 * 1024 * 1024);
-
-        let roots = TranscriptRoots {
-            transcript_roots: &[directory.path().to_path_buf()],
-            archive_dir: directory.path(),
-        };
-        let row = session(&path);
-        let values = Map::from_iter([
-            (
-                "codex_hook_observations.pending_bytes".into(),
-                Value::from(4096),
-            ),
-            (
-                "codex_hook_observations.tail_bytes".into(),
-                Value::from(4096),
-            ),
-        ]);
-        let observations =
-            SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(&row), &roots)
-                .with_limits(CodexObservationLimits::from_values(&values));
-        assert!(matches!(observations.complete_records(), Snapshot::Refused));
-        let data = Map::from_iter([("tool_use_id".into(), Value::from("tail-command"))]);
-        let result = observations.command_execution_result(&data);
-        let effort = observations.observed_reasoning_effort(&Map::new());
-        assert_eq!(
-            (result, effort),
-            (
-                Some(CommandExecutionResult {
-                    command: "printf tail".into(),
-                    cwd: None,
-                    exit_code: 0,
-                    success: true,
-                    output: "tail".into(),
-                }),
-                Some("medium".into()),
-            )
-        );
-        Ok(())
-    }
-}
+#[path = "codex_observations/tests.rs"]
+mod tests;
