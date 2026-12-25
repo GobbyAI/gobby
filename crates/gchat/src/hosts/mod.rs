@@ -32,6 +32,8 @@ pub enum StopOutcome {
 }
 
 pub trait ProviderHost: Send + Sync {
+    /// A failed start must leave no provider process behind. A cancelled start
+    /// may be partial, so the router calls stop on the provider it selected.
     fn start<'a>(&'a self, _request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async { Err(UNAVAILABLE.into()) })
     }
@@ -94,7 +96,7 @@ impl Registry {
     }
 
     async fn stop(&self, session: &Session) -> Result<(), String> {
-        session.revoke(true);
+        session.revoke(true, None);
         session.state().must_stop = true;
         session.join_interrupt().await;
         session.wait_for_writes().await?;
@@ -106,14 +108,21 @@ impl Registry {
         Ok(())
     }
 
-    async fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String> {
+    async fn end(
+        &self,
+        target: &TurnIdentity,
+        reason: TurnEnd,
+        request: Option<Arc<str>>,
+    ) -> Result<(), String> {
         let _gate = self.lock(target).await;
         let session = self.sessions().get(target).cloned();
         let Some(session) = session else {
             return Ok(());
         };
         let ending = !matches!(reason, TurnEnd::Stop | TurnEnd::Superseded);
-        session.revoke(ending);
+        if !session.revoke(ending, request.as_ref()) {
+            return Ok(());
+        }
         session.join_interrupt().await;
         if ending || session.state().must_stop {
             self.stop(&session).await?;
@@ -382,9 +391,13 @@ impl TurnHost for ChatHosts {
         reason: TurnEnd,
     ) -> BoxFut<'a, Result<(), String>> {
         let registry = self.registry.clone();
+        // Capture the turn before the caller can drop this future or start another.
+        let request = self
+            .session(target)
+            .and_then(|session| session.state().active_request());
         let target = target.clone();
         Box::pin(async move {
-            tokio::spawn(async move { registry.end(&target, reason).await })
+            tokio::spawn(async move { registry.end(&target, reason, request).await })
                 .await
                 .map_err(|_| UNAVAILABLE.to_owned())?
         })

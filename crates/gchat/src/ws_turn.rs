@@ -579,7 +579,7 @@ impl ChatRuntime {
                 runtime.interrupt(&target).await;
                 host.end(&target, reason)
                     .await
-                    .inspect_err(|_| eprintln!("Chat teardown failed"))?;
+                    .inspect_err(|_| tracing::warn!("Chat teardown failed"))?;
             }
             let id = &conversation;
             let mut state = runtime.state();

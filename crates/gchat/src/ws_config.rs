@@ -451,7 +451,7 @@ impl ChatRuntime {
                         .pending_configuration
                         .insert(id.into(), pending);
                 }
-                self.bind_configuration(connection.id, id);
+                self.bind_configuration(connection, id);
                 return Ok(None);
             }
             Request::Switch(change) => change,
@@ -484,7 +484,7 @@ impl ChatRuntime {
                     return Err(ConfigError::denied());
                 }
                 if old_project == Some(next) {
-                    self.bind_configuration(connection.id, id);
+                    self.bind_configuration(connection, id);
                     return Ok(None);
                 }
                 pending.worktree_path = None;
@@ -529,12 +529,12 @@ impl ChatRuntime {
             Switch::Project(next) => Some(next.into()),
             _ => project.map(str::to_owned),
         };
+        let rebind = matches!(update, IdleChange::Project(_));
         let runtime = self.teardown_handle();
         let caller = caller.clone();
-        let id = id.to_owned();
-        let connection_id = connection.id;
+        let conversation = id.to_owned();
         let task = tokio::spawn(async move {
-            let _guard = guard;
+            let id = conversation;
             let result = async {
                 if let Some((live, _)) = &live {
                     let host = runtime.config_host()?;
@@ -578,7 +578,7 @@ impl ChatRuntime {
             }
             .await;
             if result.is_err() {
-                eprintln!("Chat configuration switch failed");
+                tracing::warn!("Chat configuration switch failed");
             }
             result?;
             {
@@ -595,21 +595,18 @@ impl ChatRuntime {
                 }
                 state.pending_configuration.insert(id.clone(), pending);
             }
-            if matches!(update, IdleChange::Project(_)) {
-                runtime.bind_configuration(connection_id, &id);
-            }
-            Ok::<_, ConfigError>(())
+            Ok::<_, ConfigError>(guard)
         });
-        task.await
+        let _guard = task
+            .await
             .map_err(|_| ConfigError::invalid("Chat configuration switch failed"))??;
+        if rebind {
+            self.bind_configuration(connection, id);
+        }
         Ok(Some(reply))
     }
 
-    fn bind_configuration(
-        &self,
-        connection_id: gobby_core::family::websocket::WsConnectionId,
-        id: &str,
-    ) {
+    fn bind_configuration(&self, connection: &WsConnection, id: &str) {
         let mut state = self.state();
         let project_id = state
             .conversations
@@ -622,7 +619,7 @@ impl ChatRuntime {
                     .and_then(|pending| pending.project_id.clone())
             });
         state.connections.insert(
-            connection_id,
+            connection.id,
             ChatBinding {
                 conversation_id: id.into(),
                 project_id,

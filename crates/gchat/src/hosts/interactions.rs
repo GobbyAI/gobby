@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::ChatHosts;
-use super::state::{Callbacks, Session};
+use super::state::{ApprovalWrite, Callbacks, Session};
 use crate::turn_hooks::ToolRefusal;
 use crate::ws_config::ChatMode;
 use crate::ws_decisions::{
@@ -158,7 +158,7 @@ enum Reply {
 
 pub(super) struct Pending {
     kind: Kind,
-    turn: String,
+    turn: Arc<str>,
     reply: oneshot::Sender<Reply>,
     token: Arc<()>,
 }
@@ -204,11 +204,12 @@ impl Session {
             {
                 return Err(ToolRefusal::Stopped);
             }
+            let request = state.active_request().ok_or(ToolRefusal::Stopped)?;
             state.pending.insert(
                 id.into(),
                 Pending {
                     kind,
-                    turn: turn.into(),
+                    turn: request,
                     reply,
                     token: token.clone(),
                 },
@@ -351,16 +352,18 @@ impl DecisionHost for ChatHosts {
                             return Ok(DecisionOutcome::NotPending);
                         };
                         state.writes += 1;
-                        let session = session.clone();
+                        let write = ApprovalWrite(session.clone());
                         Some(tokio::spawn(async move {
-                            let stored = session
+                            let stored = write
+                                .0
                                 .ports
-                                .persist_approval(&session.target, &key)
+                                .persist_approval(&write.0.target, &key)
                                 .await
                                 .is_ok();
-                            if session.finish_write(&turn, &key, stored) {
+                            if stored && write.0.record_approval(&turn, &key) {
                                 let _ = reply.send(Reply::Allowed);
                             }
+                            drop(write);
                         }))
                     }
                     ChatDecision::Tool { decision, .. } => {

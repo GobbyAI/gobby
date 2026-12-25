@@ -41,7 +41,7 @@ pub(super) struct State {
 }
 
 struct ActiveTurn {
-    request_id: String,
+    request_id: Arc<str>,
     hooks: TurnHooks,
     feedback: Option<Arc<str>>,
 }
@@ -53,7 +53,11 @@ impl State {
             && self
                 .active
                 .as_ref()
-                .is_some_and(|turn| turn.request_id == request_id)
+                .is_some_and(|turn| turn.request_id.as_ref() == request_id)
+    }
+
+    pub fn active_request(&self) -> Option<Arc<str>> {
+        self.active.as_ref().map(|turn| turn.request_id.clone())
     }
 }
 
@@ -99,7 +103,7 @@ impl Session {
 
     pub fn install<'a>(
         &'a self,
-        request_id: &'a str,
+        request_id: &str,
         hooks: TurnHooks,
     ) -> Result<(TurnGuard<'a>, Option<String>), ToolRefusal> {
         let mut state = self.state();
@@ -114,8 +118,10 @@ impl Session {
             .mode;
         let context = state.plan.context(mode);
         let feedback = context.as_ref().and_then(|_| state.plan.feedback.clone());
+        // Each installation gets a distinct token, even for a reused client request id.
+        let request_id = Arc::<str>::from(request_id);
         state.active = Some(ActiveTurn {
-            request_id: request_id.into(),
+            request_id: request_id.clone(),
             hooks,
             feedback,
         });
@@ -129,15 +135,14 @@ impl Session {
         ))
     }
 
-    pub fn finish_write(&self, turn: &str, key: &str, persisted: bool) -> bool {
+    pub fn record_approval(&self, turn: &Arc<str>, key: &str) -> bool {
         let mut state = self.state();
-        let allowed = persisted && state.is_live(turn);
+        let allowed = state
+            .active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(&active.request_id, turn));
         if allowed && !state.approved.iter().any(|tool| tool == key) {
             state.approved.push(key.into());
-        }
-        state.writes -= 1;
-        if state.writes == 0 {
-            self.writes_finished.notify_one();
         }
         allowed
     }
@@ -188,13 +193,21 @@ impl Session {
         });
     }
 
-    pub fn revoke(&self, ending: bool) {
+    pub fn revoke(&self, ending: bool, request: Option<&Arc<str>>) -> bool {
         let mut state = self.state();
+        if !ending
+            && state.active.as_ref().is_some_and(|turn| {
+                request.is_none_or(|token| !Arc::ptr_eq(&turn.request_id, token))
+            })
+        {
+            return false;
+        }
         state.ending = ending;
         state.pending.clear();
         if state.active.take().is_some() {
             self.interrupt(&mut state);
         }
+        true
     }
 
     pub async fn interrupt_turn(&self, turn: &str) {
@@ -230,9 +243,22 @@ impl Session {
     }
 }
 
+/// Count an owned write until it returns, unwinds or is cancelled.
+pub(super) struct ApprovalWrite(pub Arc<Session>);
+
+impl Drop for ApprovalWrite {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.writes -= 1;
+        if state.writes == 0 {
+            self.0.writes_finished.notify_one();
+        }
+    }
+}
+
 pub(super) struct TurnGuard<'a> {
     session: &'a Session,
-    request_id: &'a str,
+    request_id: Arc<str>,
     pub finished: bool,
 }
 
@@ -242,7 +268,7 @@ impl Drop for TurnGuard<'_> {
         if state
             .active
             .as_ref()
-            .is_some_and(|turn| turn.request_id == self.request_id)
+            .is_some_and(|turn| Arc::ptr_eq(&turn.request_id, &self.request_id))
         {
             state.active = None;
             state.pending.clear();
@@ -261,15 +287,21 @@ pub struct Callbacks {
 impl Callbacks {
     pub async fn prompt_delivered(&self, request_id: &str) -> Result<(), LifecycleError> {
         let session = self.session.upgrade().ok_or(LifecycleError::Unavailable)?;
-        let hooks = self
-            .hooks(request_id)
-            .map_err(|_| LifecycleError::Unavailable)?;
+        let (request, hooks) = {
+            let state = session.state();
+            let active = state
+                .active
+                .as_ref()
+                .filter(|turn| turn.request_id.as_ref() == request_id)
+                .ok_or(LifecycleError::Unavailable)?;
+            (active.request_id.clone(), active.hooks.clone())
+        };
         hooks.prompt_delivered().await?;
         let mut state = session.state();
         let active = state
             .active
             .as_mut()
-            .filter(|turn| turn.request_id == request_id)
+            .filter(|turn| Arc::ptr_eq(&turn.request_id, &request))
             .ok_or(LifecycleError::Unavailable)?;
         if let Some(token) = active.feedback.take()
             && state
@@ -289,7 +321,7 @@ impl Callbacks {
         state
             .active
             .as_ref()
-            .filter(|turn| turn.request_id == request_id)
+            .filter(|turn| turn.request_id.as_ref() == request_id)
             .map(|turn| turn.hooks.clone())
             .ok_or(ToolRefusal::Stopped)
     }
