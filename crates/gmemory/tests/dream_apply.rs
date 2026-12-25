@@ -1013,6 +1013,99 @@ async fn revert_matches_python() {
     );
 }
 
+/// Leaves every action memory as a finished projection pass does.
+const PROJECTED: &str = r#"UPDATE memories SET graph_processed = TRUE, graph_attempts = 2,
+           graph_status = 'completed', vector_needs_reindex = FALSE
+     WHERE id::text LIKE '79a27cc0-c08e-4bb0-b928-eb843426440%'"#;
+
+fn graph_queue(memory: &Value) -> Value {
+    json!([
+        memory["graph_processed"],
+        memory["graph_attempts"],
+        memory["graph_status"],
+    ])
+}
+
+#[tokio::test]
+async fn revert_queues_the_graph_for_memories_a_reconcile_dropped() {
+    let (db, store) = action_database().await;
+    let actions = [
+        planned(1, DreamAction::Keep),
+        planned(2, DreamAction::Review),
+        planned(3, DreamAction::Delete),
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "new dream content".into(),
+                tags: None,
+            },
+        ),
+        planned(5, DreamAction::Promote),
+    ];
+    store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+    let db = change_fixture(db, PROJECTED).await;
+    let db = change_fixture(
+        db,
+        "UPDATE memory_dream_runs SET status = 'completed'
+          WHERE id = 'e0eb34c7-f8f6-48b0-99c4-2d6c67326404'",
+    )
+    .await;
+
+    let result = store.revert_run(PORTED_RUN, applied_at()).await.unwrap();
+
+    assert_eq!(result["restored"], 5, "every action is reverted");
+    let evidence = action_evidence(db).await;
+    let pending = json!([false, 0, "pending"]);
+    let completed = json!([true, 2, "completed"]);
+    for (index, name, expected) in [
+        (0, "keep", &completed),
+        (1, "review", &pending),
+        (2, "delete", &pending),
+        (3, "refresh", &pending),
+        (4, "promote", &completed),
+    ] {
+        let memory = &evidence["memory"][index];
+        assert_eq!(&graph_queue(memory), expected, "graph after {name}");
+        assert_eq!(memory["vector_needs_reindex"], true, "vector after {name}");
+        assert!(memory["deleted_at"].is_null(), "{name} is visible again");
+    }
+}
+
+#[tokio::test]
+async fn refresh_queues_the_graph_for_the_new_content() {
+    let (db, store) = action_database().await;
+    let db = change_fixture(db, PROJECTED).await;
+    let actions = [
+        planned(
+            4,
+            DreamAction::Refresh {
+                content: "new dream content".into(),
+                tags: None,
+            },
+        ),
+        planned(5, DreamAction::Promote),
+    ];
+
+    store
+        .apply_plan(PORTED_RUN, &actions, applied_at())
+        .await
+        .unwrap();
+
+    let evidence = action_evidence(db).await;
+    let refreshed = &evidence["memory"][3];
+    assert_eq!(refreshed["content"], "new dream content");
+    assert_eq!(refreshed["vector_needs_reindex"], true);
+    assert_eq!(graph_queue(refreshed), json!([false, 0, "pending"]));
+    assert_eq!(
+        graph_queue(&evidence["memory"][4]),
+        json!([true, 2, "completed"]),
+        "a promotion changes no content"
+    );
+}
+
 #[tokio::test]
 async fn stale_plan_and_revert_fences() {
     let (db, store) = action_database().await;
