@@ -3,6 +3,12 @@
 
 include!("cli_adapters/support.rs");
 
+fn assert_prompt_not_in_environment(record: &Record) {
+    assert!(record.env.iter().all(|(key, value)| {
+        !key.to_string_lossy().contains(PROMPT) && !value.to_string_lossy().contains(PROMPT)
+    }));
+}
+
 #[tokio::test]
 async fn codex_adapter_matches_python() {
     let model = "gpt-5";
@@ -110,24 +116,24 @@ async fn codex_responses_endpoint_matches_python() {
 }
 
 #[tokio::test]
-async fn droid_adapter_matches_python() {
+async fn droid_adapter_passes_prompt_through_stdin() {
     let model = "claude-sonnet-4-6";
     let fixture = Fixture::new(
         "droid",
-        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+        "launch *\nread-stdin\nstdout The synthetic fixture is ready.\nexit 0\n",
     );
     fixture.generate("droid", model, None).await;
     let record = fixture.record();
-    // Python: src/gobby/ai/_text_generation_adapters.py:657-702.
     assert_ordinary_args(
         &record,
-        &["exec", "--output-format", "text", "--model", model, PROMPT],
+        &["exec", "--output-format", "text", "--model", model],
     );
-    assert!(record.stdin.is_none());
+    assert!(record.stdin.as_deref() == Some(PROMPT.as_bytes()));
+    assert_prompt_not_in_environment(&record);
 }
 
 #[tokio::test]
-async fn grok_adapter_matches_python() {
+async fn grok_adapter_passes_prompt_file_path() {
     let model = "grok-4";
     let fixture = Fixture::new(
         "grok",
@@ -135,7 +141,6 @@ async fn grok_adapter_matches_python() {
     );
     fixture.generate("grok", model, None).await;
     let record = fixture.record();
-    // Python: src/gobby/ai/_text_generation_adapters.py:317-356.
     assert_ordinary_args(
         &record,
         &[
@@ -143,22 +148,45 @@ async fn grok_adapter_matches_python() {
             "plain",
             "--model",
             model,
-            "--single",
-            &composed_prompt(),
+            "--prompt-file",
+            "prompt.txt",
         ],
     );
     assert!(record.stdin.is_none());
+    assert_prompt_not_in_environment(&record);
+    let path = record.argv.last().expect("prompt file argument");
+    assert!(!std::path::Path::new(path).exists());
 }
 
 #[tokio::test]
-async fn agy_adapter_passes_model_through() {
+async fn agy_adapter_passes_prompt_through_ndjson_stdin() {
     let model = "gemini-3.7-flash";
     let fixture = Fixture::new(
         "agy",
-        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+        concat!(
+            "launch *\nread-stdin\n",
+            "stdout {\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"The synthetic fixture is ready.\"}}\n",
+            "exit 0\n",
+        ),
     );
     fixture.generate("agy", model, None).await;
     let record = fixture.record();
-    assert_ordinary_args(&record, &["--model", model, "--print", &composed_prompt()]);
-    assert!(record.stdin.is_none());
+    assert_ordinary_args(
+        &record,
+        &[
+            "--model",
+            model,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ],
+    );
+    let stdin = record.stdin.as_deref().expect("piped NDJSON prompt");
+    assert!(stdin.ends_with(b"\n"));
+    let message: serde_json::Value = serde_json::from_slice(stdin).expect("one JSON message");
+    assert!(
+        message == serde_json::json!({"event": "user", "message": {"content": composed_prompt()}})
+    );
+    assert_prompt_not_in_environment(&record);
 }
