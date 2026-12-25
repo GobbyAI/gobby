@@ -9,10 +9,14 @@ use super::{
     LaneOverrides, Lanes, SessionRow, WebhookPorts, webhooks,
 };
 
-struct ToolStartProbe {
+pub(crate) enum BroadcastProbe {
+    ToolStart { session: Uuid, tool: String },
+    FaultHits,
+}
+
+struct PendingProbe {
     pool: Arc<Pool>,
-    session: Uuid,
-    tool: String,
+    probe: BroadcastProbe,
     result: oneshot::Sender<anyhow::Result<i64>>,
 }
 
@@ -29,10 +33,22 @@ pub(crate) async fn tool_starts(pool: &Pool, session: Uuid, tool: &str) -> anyho
     Ok(row.try_get(0)?)
 }
 
+pub(crate) async fn fault_hits(pool: &Pool) -> anyhow::Result<i64> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM hook_corpus_hits",
+            &[],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ReplayObservation {
     events: Arc<Mutex<Vec<(HookEvent, HookResponse)>>>,
-    tool_start: Arc<Mutex<Option<ToolStartProbe>>>,
+    pending: Arc<Mutex<Option<PendingProbe>>>,
 }
 
 impl ReplayObservation {
@@ -55,19 +71,17 @@ impl ReplayObservation {
         std::mem::take(&mut *self.events.lock().expect("hook replay observation lock"))
     }
 
-    pub(crate) fn observe_tool_start(
+    pub(crate) fn observe_before_broadcast(
         &self,
         pool: Arc<Pool>,
-        session: Uuid,
-        tool: String,
+        probe: BroadcastProbe,
     ) -> oneshot::Receiver<anyhow::Result<i64>> {
         let (result, receiver) = oneshot::channel();
-        let mut pending = self.tool_start.lock().expect("tool start probe lock");
-        assert!(pending.is_none(), "duplicate tool start probe");
-        *pending = Some(ToolStartProbe {
+        let mut pending = self.pending.lock().expect("broadcast probe lock");
+        assert!(pending.is_none(), "duplicate broadcast probe");
+        *pending = Some(PendingProbe {
             pool,
-            session,
-            tool,
+            probe,
             result,
         });
         receiver
@@ -101,13 +115,18 @@ impl HookBroadcast for RecordingBroadcast {
         Box::pin(async move {
             let probe = self
                 .capture
-                .tool_start
+                .pending
                 .lock()
-                .expect("tool start probe lock")
+                .expect("broadcast probe lock")
                 .take();
-            if let Some(probe) = probe {
-                let count = tool_starts(&probe.pool, probe.session, &probe.tool).await;
-                let _ = probe.result.send(count);
+            if let Some(pending) = probe {
+                let count = match pending.probe {
+                    BroadcastProbe::ToolStart { session, tool } => {
+                        tool_starts(&pending.pool, session, &tool).await
+                    }
+                    BroadcastProbe::FaultHits => fault_hits(&pending.pool).await,
+                };
+                let _ = pending.result.send(count);
             }
             self.native
                 .broadcast(scope, admission, event, exported)

@@ -8,7 +8,9 @@ use regex::Regex;
 use serde_json::Map;
 
 use super::*;
-use crate::front_door::hook_execution::lanes::replay_observation::tool_starts;
+use crate::front_door::hook_execution::lanes::replay_observation::{
+    BroadcastProbe, fault_hits, tool_starts,
+};
 
 pub(super) fn node_checkout(row: &Value) -> Result<Option<(Uuid, &str)>> {
     let Some(node) = row.get("node_checkout") else {
@@ -254,6 +256,7 @@ enum Fault {
     Worktree,
     Terminal,
     Skills,
+    SessionTasks,
 }
 
 impl Fault {
@@ -277,9 +280,7 @@ impl Fault {
             ("workflow_handler", "rule_engine") => {
                 Self::Unavailable("LaneEnd uses a fixed workflow cleanup decision")
             }
-            ("session_task_manager", "get_session_tasks") => {
-                Self::Unavailable("no isolated session-task read in prompt admission")
-            }
+            ("session_task_manager", "get_session_tasks") => Self::SessionTasks,
             ("task_manager", "list_tasks") => {
                 Self::Unavailable("no isolated task listing in LaneEnd")
             }
@@ -334,6 +335,7 @@ impl Fault {
             Self::Worktree => "PgWorktreeRegistry.row_at".into(),
             Self::Terminal => "LaneEnd.live_terminal".into(),
             Self::Skills => "gskills list_trigger_metadata".into(),
+            Self::SessionTasks => "gsessions StartFact::RestoreFoundWork".into(),
             Self::Unavailable(_) => format!(
                 "{}.{}",
                 row["failing_collaborator"], row["failure"]["method"]
@@ -345,6 +347,7 @@ impl Fault {
         match self {
             Self::None => "no fault injected",
             Self::Unavailable(reason) => reason,
+            Self::SessionTasks => "deferred prompt did not reach the session task read",
             _ => "native fault was not reached",
         }
     }
@@ -375,6 +378,11 @@ impl Fault {
                 CREATE VIEW terminals AS SELECT * FROM hook_corpus_terminals
                     OFFSET hook_corpus_read('SELECT id, ownership = ''gobby'', agent_run_id IS NOT NULL FROM terminals');
                 GRANT SELECT ON terminals TO gobby_daemon_runtime;",
+            Self::SessionTasks => "
+                ALTER TABLE session_tasks RENAME TO hook_corpus_session_tasks;
+                CREATE VIEW session_tasks AS SELECT * FROM hook_corpus_session_tasks
+                    OFFSET hook_corpus_read('SELECT MIN(created_at) FROM session_tasks');
+                GRANT SELECT ON session_tasks TO gobby_daemon_runtime;",
             Self::Skills => "
                 ALTER TABLE skills RENAME TO hook_corpus_skills;
                 CREATE VIEW skills AS SELECT * FROM hook_corpus_skills
@@ -409,14 +417,11 @@ impl Fault {
             Self::None => Ok(case_kind(row)? == CaseKind::Ordinary),
             Self::Unavailable(_) => Ok(false),
             Self::Blocking => Ok(calls.context("blocking webhook fixture missing")? > 0),
-            Self::Progress | Self::Worktree | Self::Terminal | Self::Skills => {
-                let row = pool
-                    .get()
-                    .await?
-                    .query_one("SELECT is_called FROM hook_corpus_hits", &[])
-                    .await?;
-                Ok(row.try_get(0)?)
-            }
+            Self::Progress
+            | Self::Worktree
+            | Self::Terminal
+            | Self::Skills
+            | Self::SessionTasks => Ok(fault_hits(pool).await? > 0),
         }
     }
 }
@@ -453,7 +458,7 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
 
     let machine = node_checkout(row)?.map_or(hub, |(machine, _)| machine);
     let before = session_evidence(&pool, machine).await?;
-    let progress = if row["id"] == "failing-session-manager" {
+    let probe = if row["id"] == "failing-session-manager" {
         let external = row["payload"]["session_id"]
             .as_str()
             .context("external session")?;
@@ -473,15 +478,22 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
             tool_starts(&pool, session, tool).await? == 0,
             "setup already recorded a tool start"
         );
-        Some(
-            replay
-                .observation
-                .observe_tool_start(Arc::clone(&pool), session, tool.to_owned()),
-        )
+        Some(BroadcastProbe::ToolStart {
+            session,
+            tool: tool.to_owned(),
+        })
+    } else if fault == Fault::SessionTasks {
+        ensure!(before.is_empty(), "setup materialized the prompt session");
+        Some(BroadcastProbe::FaultHits)
     } else {
         None
     };
     fault.arm(&pool).await?;
+    let observation = probe.map(|probe| {
+        replay
+            .observation
+            .observe_before_broadcast(Arc::clone(&pool), probe)
+    });
     if let Some(webhook) = &webhook {
         ensure!(!webhook.server.is_finished(), "webhook fixture stopped");
         ensure!(
@@ -490,17 +502,25 @@ async fn measure(row: &Value, pool: Arc<Pool>, fault: Fault) -> Result<(String, 
         );
     }
     let (status, mut body) = replay.deliver(row, machine).await?;
-    let effect = if let Some(mut progress) = progress {
-        let count = progress
+    let effect = if let Some(mut observation) = observation {
+        let count = observation
             .try_recv()
             .context("missing pre-broadcast capture")??;
-        ensure!(
-            count == 1,
-            "expected one committed tool start before broadcast, got {count}"
-        );
-        " | committed tool start before broadcast"
+        if fault == Fault::SessionTasks {
+            ensure!(
+                count == fault_hits(&pool).await?,
+                "session task read after broadcast"
+            );
+            format!(" | session task read failures before broadcast: {count}")
+        } else {
+            ensure!(
+                count == 1,
+                "expected one committed tool start before broadcast, got {count}"
+            );
+            " | committed tool start before broadcast".to_owned()
+        }
     } else {
-        ""
+        String::new()
     };
     let after = session_evidence(&pool, machine).await?;
     let captured = replay.observation.take();
@@ -740,9 +760,9 @@ fn production_hook_corpus_session_task_failure() -> Result<()> {
         let (verdict, setups) = measure(&row, pool, Fault::for_row(&row)?).await?;
         assert_eq!(setups, 1);
         assert!(verdict.contains("[] -> [(\"active\", true)]"), "{verdict}");
-        assert!(verdict.starts_with("match | "), "{verdict}");
+        assert!(verdict.starts_with("unmeasured | "), "{verdict}");
         assert!(
-            verdict.contains("session task read failed before broadcast"),
+            verdict.contains("session task read failures before broadcast: 0"),
             "{verdict}"
         );
         Ok(())
