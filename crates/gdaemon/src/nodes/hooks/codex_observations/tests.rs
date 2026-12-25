@@ -283,7 +283,10 @@ fn missing_session_or_rollout_declines_observations() -> std::io::Result<()> {
         } else {
             None
         };
-        assert_eq!(observations.pending_shell_call(&data, "printf hello"), pending);
+        assert_eq!(
+            observations.pending_shell_call(&data, "printf hello"),
+            pending
+        );
     }
     Ok(())
 }
@@ -363,15 +366,16 @@ fn directory_link_declines_rollout_before_parsing() -> std::io::Result<()> {
     };
     let control = session(&trusted.path().join("control.jsonl"));
     let linked = session(&linked.join("session.jsonl"));
-    let observations = |row| {
-        SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(row), &roots)
-    };
+    let observations =
+        |row| SessionCodexObservations::from_session(EpochScope::Local, MACHINE, Some(row), &roots);
     assert!(observations(&control).tail().is_some());
     assert!(observations(&linked).tail().is_none());
-    assert!(matches!(
-        observations(&linked).complete_records(),
-        Snapshot::Refused
-    ));
+    assert_eq!(
+        observations(&linked).pending_shell_call(&Map::new(), "printf hello"),
+        Some(PendingShell::Refused {
+            reason: "rollout unreadable or malformed".into()
+        })
+    );
     Ok(())
 }
 

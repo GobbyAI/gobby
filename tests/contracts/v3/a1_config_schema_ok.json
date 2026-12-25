@@ -1933,7 +1933,7 @@
           "activation": "live",
           "machineExport": false,
           "default": 16777216,
-          "description": "Maximum complete rollout size for pending shell workdir evidence"
+          "description": "Retired from use by #27188; kept until the Python config model retires. Bounds nothing"
         },
         "codex_hook_observations.pending_record_retries": {
           "type": "integer",
@@ -1954,6 +1954,16 @@
           "machineExport": false,
           "default": 200,
           "description": "Milliseconds between pending shell record re-reads"
+        },
+        "codex_hook_observations.rollout_reader_max_entries": {
+          "type": "integer",
+          "namespace": "codex_hook_observations",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 64,
+          "description": "Rollouts whose verified prefix stays cached for pending shell workdir proof"
         },
         "codex_hook_observations.tail_bytes": {
           "type": "integer",

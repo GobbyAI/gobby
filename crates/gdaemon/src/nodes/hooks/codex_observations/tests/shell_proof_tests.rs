@@ -370,7 +370,8 @@ fn the_match_count_is_named_and_only_zero_is_retryable() -> std::io::Result<()> 
         ("outer-1".to_owned(), direct_call("exec_command", None)),
         ("outer-2".to_owned(), direct_call("exec_command", None)),
     ]);
-    let twice = snapshot(json!({"calls": {"outer-1": entry("outer-1"), "outer-2": entry("outer-2")}}));
+    let twice =
+        snapshot(json!({"calls": {"outer-1": entry("outer-1"), "outer-2": entry("outer-2")}}));
     assert_eq!(
         shell_proof::match_pending(&twice, &calls, "printf one"),
         refused("2 pending calls match the command", false)
