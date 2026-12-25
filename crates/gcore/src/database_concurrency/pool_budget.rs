@@ -1,15 +1,20 @@
-//! The native pool budget: the three stored `database_concurrency` keys, resolved against
-//! the hub's capacity, and the fixed share each native pool takes of it.
+//! The native pool budget and share, resolved from stored `database_concurrency` keys
+//! and the hub's capacity.
 
 use serde_json::Value;
+
+use crate::postgres_pool::MINIMUM_SHARE;
 
 use super::{
     ConcurrencyValue, DatabaseConcurrencyConfig, DatabaseConcurrencyError,
     DatabaseConcurrencyResolution, PostgresCapacity, resolve_database_concurrency,
 };
 
-/// The connections each native pool takes: the smallest share the pool accepts.
-pub const POOL_SHARE: u32 = 2;
+/// The stored key for the connection share of each native pool.
+pub const NATIVE_POOL_SHARE_KEY: &str = "database_concurrency.native_pool_share";
+
+/// The connection share each native pool takes when no override is stored.
+pub const DEFAULT_POOL_SHARE: u32 = 2;
 
 /// The native pools that share the budget: serve, active, terminal writes and terminal
 /// authority.
@@ -21,6 +26,7 @@ pub struct StoredKeys {
     pub pool_max_size: Option<String>,
     pub executor_max_workers: Option<String>,
     pub coverage_max_concurrency: Option<String>,
+    pub native_pool_share: Option<String>,
 }
 
 /// The resolved budget and the share each native pool takes of it.
@@ -30,7 +36,7 @@ pub struct PoolBudget {
     pub resolution: DatabaseConcurrencyResolution,
     /// The connections left for the native pools.
     pub native_budget: u32,
-    /// The share each native pool takes, [`POOL_SHARE`].
+    /// The configured connection share each native pool takes.
     pub share: u32,
     /// `Some("database_pool")` when the native budget cannot give every native pool its
     /// share.
@@ -62,7 +68,7 @@ pub fn parse_stored(
     }
 }
 
-/// The resolver's input from the three stored keys.
+/// The shared resolver's input from the three common stored keys.
 pub fn to_config(
     stored: &StoredKeys,
 ) -> Result<DatabaseConcurrencyConfig, DatabaseConcurrencyError> {
@@ -82,19 +88,50 @@ pub fn to_config(
     })
 }
 
+fn parse_native_pool_share(raw: Option<&str>) -> Result<u32, DatabaseConcurrencyError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_POOL_SHARE);
+    };
+    let invalid = || DatabaseConcurrencyError::InvalidStoredValue {
+        field: NATIVE_POOL_SHARE_KEY,
+    };
+    let Value::Number(_) = serde_json::from_str(raw).map_err(|_| invalid())? else {
+        return Err(invalid());
+    };
+    let raw = raw.trim_ascii();
+    // Check the integer spelling so negative values larger than i64 still hit the floor.
+    if raw
+        .strip_prefix('-')
+        .is_some_and(|digits| digits.bytes().all(|digit| digit.is_ascii_digit()))
+    {
+        return Err(DatabaseConcurrencyError::NativePoolShareBelowMinimum);
+    }
+    let share = raw.parse::<u32>().map_err(|_| invalid())?;
+    if share < MINIMUM_SHARE {
+        return Err(DatabaseConcurrencyError::NativePoolShareBelowMinimum);
+    }
+    Ok(share)
+}
+
 /// Resolves the stored keys against the hub's capacity and splits the native budget.
 pub fn resolve_pool_budget(
     stored: &StoredKeys,
     capacity: &PostgresCapacity,
     cpu_count: u32,
 ) -> Result<PoolBudget, DatabaseConcurrencyError> {
+    let share = parse_native_pool_share(stored.native_pool_share.as_deref())?;
     let resolution = resolve_database_concurrency(&to_config(stored)?, capacity, cpu_count)?;
-    let native_budget = resolution.native_pool_max_size;
+    let ceiling = NATIVE_POOL_COUNT.saturating_mul(share);
+    let native_budget = ceiling.min(
+        resolution
+            .pool_budget
+            .saturating_sub(resolution.pool_max_size),
+    );
     Ok(PoolBudget {
         resolution,
         native_budget,
-        share: POOL_SHARE,
-        degraded: (native_budget < NATIVE_POOL_COUNT * POOL_SHARE).then_some("database_pool"),
+        share,
+        degraded: (share > native_budget / NATIVE_POOL_COUNT).then_some("database_pool"),
     })
 }
 

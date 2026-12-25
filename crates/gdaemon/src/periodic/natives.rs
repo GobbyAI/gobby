@@ -302,7 +302,8 @@ fn chat_attachment_sweep(context: &NativeContext<'_>) -> io::Result<Arc<dyn Nati
     let family = context
         .family
         .ok_or_else(|| io::Error::other("the family context is unavailable"))?;
-    let pool = crate::native_pools::build_set(context.database_url, false, context.fence)
+    let share = crate::native_pools::lease_pool_share(family.budget());
+    let pool = crate::native_pools::build_set(context.database_url, false, context.fence, share)
         .map_err(io::Error::other)?
         .active;
     if context.fence.is_none() {

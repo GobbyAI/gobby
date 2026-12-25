@@ -103,6 +103,8 @@ pub enum DatabaseConcurrencyError {
     InvalidAutomaticValue { field: &'static str, value: String },
     #[error("{field} must be a positive integer")]
     NonPositiveValue { field: &'static str },
+    #[error("Input should be greater than or equal to 2")]
+    NativePoolShareBelowMinimum,
     #[error("{field} stored value must be the JSON string \"auto\" or a JSON integer")]
     InvalidStoredValue { field: &'static str },
 }

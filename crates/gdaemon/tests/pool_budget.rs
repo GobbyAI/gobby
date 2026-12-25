@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::database_concurrency::PostgresCapacity;
-use gobby_core::database_concurrency::pool_budget::StoredKeys;
+use gobby_core::database_concurrency::pool_budget::{DEFAULT_POOL_SHARE, StoredKeys};
 use gobby_core::postgres_pool::{Pool, PoolSettings, RECYCLE_TIMEOUT_KEY, default_recycle_timeout};
 use gobby_daemon::native_pools::{
     PoolOutcome, apply_recycle_timeout, build_serve, build_set, outcome_for, read_budget_inputs,
@@ -86,6 +86,7 @@ async fn reads_capacity_and_keys_from_the_hub() -> Result<()> {
                 pool_max_size: Some("72".into()),
                 executor_max_workers: Some("16".into()),
                 coverage_max_concurrency: Some("\"auto\"".into()),
+                native_pool_share: None,
             }
         );
 
@@ -131,8 +132,11 @@ async fn reads_capacity_and_keys_from_the_hub() -> Result<()> {
             .await?;
         let startup = resolve_outcome(&pool, 8).await;
         let serve_size = pool.status().max_size;
-        let owner = build_set(&pool_url, true, None)?;
-        let follower = build_set(&pool_url, false, None)?;
+        let PoolOutcome::Ready(budget) = &startup else {
+            anyhow::bail!("the raised share must resolve: {startup:?}");
+        };
+        let owner = build_set(&pool_url, true, None, budget.share)?;
+        let follower = build_set(&pool_url, false, None, budget.share)?;
         let lease_sizes = (
             owner.active.status().max_size,
             owner
@@ -227,7 +231,7 @@ async fn concurrent_checkouts_fit_the_share() -> Result<()> {
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "the pool share test requires the protected isolated test hub"
     );
-    let set = build_set(&url, true, None)?;
+    let set = build_set(&url, true, None, DEFAULT_POOL_SHARE)?;
     let writes = set
         .terminal_writes
         .context("an owner builds the terminal writes pool")?;
