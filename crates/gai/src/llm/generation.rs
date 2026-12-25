@@ -31,6 +31,8 @@ const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 const BREAKER_MAX_KEYS: usize = 256;
 /// `_PROMPT_ECHO_PREFIX_MIN_CHARS` (_text_generation_helpers.py:19).
 const PROMPT_ECHO_PREFIX_MIN_CHARS: usize = 200;
+/// `_OUTPUT_VALIDATION_ERROR_MAX_CHARS` (_text_generation_helpers.py:20).
+const OUTPUT_VALIDATION_ERROR_MAX_CHARS: usize = 500;
 /// The `spawn_cold_max_concurrency` default when no configuration is published yet.
 const DEFAULT_SPAWN_COLD_CONCURRENCY: u64 = 3;
 
@@ -316,8 +318,13 @@ impl TextGenerationService {
         request: TextGenerationRequest,
         check: impl Fn(&Map<String, Value>) -> Result<(), String>,
     ) -> Result<Map<String, Value>, GenerationError> {
-        let _ = check;
-        self.generate_json(request).await
+        self.generate_with(&request, GenerationFormat::Json, |result| {
+            let object = parse_json_object(&result.text)?;
+            check(&object).map_err(|reason| schema_refusal(&reason))?;
+            Ok(object)
+        })
+        .await
+        .map_err(|failure| failure.error)
     }
 
     /// Return the first valid JSON outcome or a body-free exhaustion classification.
@@ -767,6 +774,21 @@ fn validate_output(request: &TextGenerationRequest, text: &str) -> Result<(), Ge
         }
     }
     Ok(())
+}
+
+/// `_validate_json_generation_output`'s failure, with the reason bounded as Python bounds it.
+fn schema_refusal(reason: &str) -> GenerationError {
+    let mut reason = normalize_text(reason);
+    if reason.is_empty() {
+        reason = "output rejected by validator".into();
+    }
+    let reason: String = reason
+        .chars()
+        .take(OUTPUT_VALIDATION_ERROR_MAX_CHARS)
+        .collect();
+    GenerationError::Failed(format!(
+        "JSON generation output failed schema validation: {reason}"
+    ))
 }
 
 /// `" ".join(text.strip().split())`.

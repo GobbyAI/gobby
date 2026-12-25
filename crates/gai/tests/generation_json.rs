@@ -380,16 +380,27 @@ async fn checked_json_fails_when_every_object_is_refused() {
         .generate_json_checked(fallback_request(), needs_actions)
         .await
         .expect_err("no candidate passes the check");
-    let GenerationError::Failed(message) = error else {
-        panic!("a refused object is a failure, got {error:?}");
-    };
-    assert!(
-        message.contains(
-            "JSON generation output failed schema validation: 'actions' is a required property"
-        ),
-        "{message}"
+    assert_eq!(
+        error,
+        GenerationError::Failed("No text generation candidate succeeded".into())
     );
     assert_eq!(host.requests.lock().expect("requests").len(), 2);
+}
+
+#[tokio::test]
+async fn checked_json_names_the_reason_when_the_only_candidate_is_refused() {
+    let (service, _) = fixture(Reply::Content("{}"));
+    let error = service
+        .generate_json_checked(request(), needs_actions)
+        .await
+        .expect_err("the object is refused");
+    assert_eq!(
+        error,
+        GenerationError::Failed(
+            "JSON generation output failed schema validation: 'actions' is a required property"
+                .into()
+        )
+    );
 }
 
 #[tokio::test]
