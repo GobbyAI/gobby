@@ -4,10 +4,12 @@ use std::future::Future;
 use std::io;
 use std::sync::Arc;
 
+use gobby_ai::host::{HostRequest, HostResponse, TransportError};
 use gobby_ai::providers::capabilities::coverage::CoverageAudit;
 use gobby_ai::providers::model_metadata::{REGISTRY_URL, refresh_model_metadata_with};
 use gobby_core::periodic::{NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop};
 use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::write_fence::WriteFence;
 use hyper_rustls::ConfigBuilderExt;
 use tokio_rustls::rustls::{ClientConfig, crypto::ring};
 
@@ -32,12 +34,20 @@ pub(super) fn refresh(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeS
     let pool = family
         .serve_pool()
         .ok_or_else(|| unavailable("serve pool"))?;
-    let capture = pool
-        .capture_fence_for(fence)
-        .ok_or_else(|| unavailable("serve pool fence"))?;
     let auditor = family
         .extension::<Arc<dyn CoverageAudit>>()
         .ok_or_else(|| unavailable("coverage auditor"))?;
+    Ok(Arc::new(bind(pool, fence, Arc::clone(auditor.as_ref()))?))
+}
+
+fn bind(
+    pool: Arc<Pool>,
+    fence: &WriteFence,
+    auditor: Arc<dyn CoverageAudit>,
+) -> io::Result<Refresh> {
+    let capture = pool
+        .capture_fence_for(fence)
+        .ok_or_else(|| unavailable("serve pool fence"))?;
     let destination = Destination::new(REGISTRY_URL, PeerScope::Public)
         .ok_or_else(|| unavailable("public registry destination"))?;
     let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -51,18 +61,19 @@ pub(super) fn refresh(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeS
         tls,
         MAX_RESPONSE_BYTES,
     );
-    Ok(Arc::new(Refresh {
+    Ok(Refresh {
         pool,
         capture,
-        auditor: Arc::clone(auditor.as_ref()),
+        auditor,
         transport: Arc::new(transport),
-    }))
+    })
 }
 
 fn unavailable(component: &str) -> io::Error {
     io::Error::other(format!("model metadata refresh requires {component}"))
 }
 
+#[derive(Clone)]
 struct Refresh {
     pool: Arc<Pool>,
     capture: FenceCapture,
@@ -70,23 +81,31 @@ struct Refresh {
     transport: Arc<AiHttpTransport>,
 }
 
+impl Refresh {
+    async fn attempt(
+        self,
+        stop: NativeStop,
+        send: impl AsyncFnOnce(HostRequest) -> Result<HostResponse, TransportError>,
+    ) -> NativeOutcome {
+        run_refresh(
+            stop,
+            self.capture.scope(refresh_model_metadata_with(
+                &self.pool,
+                send,
+                Some(self.auditor.as_ref()),
+            )),
+        )
+        .await
+    }
+}
+
 impl NativeStep for Refresh {
     fn run(&self, stop: NativeStop) -> NativeFuture {
-        let pool = Arc::clone(&self.pool);
-        let capture = self.capture.clone();
-        let auditor = Arc::clone(&self.auditor);
         let transport = Arc::clone(&self.transport);
-        Box::pin(async move {
-            run_refresh(
-                stop,
-                capture.scope(refresh_model_metadata_with(
-                    &pool,
-                    async |request| transport.send(request).await,
-                    Some(auditor.as_ref()),
-                )),
-            )
-            .await
-        })
+        Box::pin(
+            self.clone()
+                .attempt(stop, async move |request| transport.send(request).await),
+        )
     }
 }
 
@@ -124,26 +143,4 @@ fn outcome(error: Option<&str>) -> NativeOutcome {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::future::pending;
-
-    use tokio::sync::watch;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn stopping_a_refresh_does_not_report_completion() {
-        let (stop, receiver) = watch::channel(false);
-        let result = run_refresh(NativeStop(receiver.clone()), async {
-            stop.send(true).unwrap();
-            pending().await
-        })
-        .await;
-        assert!(!result.ok);
-        assert_eq!(result.count, None);
-
-        let completion = Completion.run(NativeStop(receiver)).await;
-        assert!(!completion.ok);
-        assert_eq!(completion.count, None);
-    }
-}
+mod tests;
