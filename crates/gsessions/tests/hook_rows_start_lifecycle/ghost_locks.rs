@@ -617,6 +617,32 @@ fn a_ghost_in_use_past_the_wait_bound_is_a_conflict_that_changes_nothing() -> Re
 }
 
 #[test]
+fn a_configured_wait_replaces_the_default() -> Result<()> {
+    with_fixture("active", async |pool, url| {
+        let others = others(url)?;
+        let mut holder = others.get().await?;
+        let observer = others.get().await?;
+        seed(&pool, &observer, OWN, OTHER).await?;
+        let held = holder.transaction().await?;
+        held.batch_execute(&message_to_ghost()).await?;
+        let status: StatusSink = Arc::new(|_| {});
+        let configured = json!({"hooks.compact_ghost_wait_seconds": 0.2});
+        let rows = HookRows::new(&pool, &status, None, MACHINE)
+            .with_ghost_wait(configured.as_object().context("a JSON object")?);
+        // Below the default of five seconds.
+        let answer = tokio::time::timeout(
+            Duration::from_secs(3),
+            rows.refresh_compact_start(start_target(TARGET), None),
+        )
+        .await
+        .context("the compact start waited past its configured bound")?;
+        assert!(matches!(answer, Ok(CompactRefresh::Conflict)), "{answer:?}");
+        held.rollback().await?;
+        Ok(())
+    })
+}
+
+#[test]
 fn a_lost_lease_changes_nothing() -> Result<()> {
     with_fixture("active", async |pool, url| {
         let others = others(url)?;

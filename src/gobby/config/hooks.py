@@ -93,6 +93,16 @@ class HookTimeoutConfig(BaseModel):
         le=60,
         description="Lifetime in seconds of a per-call credential for inline MCP compatibility.",
     )
+    compact_ghost_wait_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        le=10,
+        description=(
+            "Seconds a native compact start or recovery waits for an empty leftover session "
+            "that another writer is using, before it keeps that session. One hook can wait "
+            "twice. Python's own dispatcher does not read it."
+        ),
+    )
     additional_context_limit: int = Field(
         default=9_950,
         description=(

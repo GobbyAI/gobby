@@ -11,6 +11,7 @@ use std::time::Duration;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::session_variables::SessionVariableError;
+use serde_json::{Map, Value};
 use tokio::time::Instant;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
@@ -23,6 +24,9 @@ use crate::store::{RowLock, SessionSelector, session_rows};
 
 /// How long a compact start or recovery waits for a ghost in use, unless configured.
 pub(super) const DEFAULT_WAIT: Duration = Duration::from_secs(5);
+/// One hook can run both, and must answer within its client's 30 seconds.
+const LONGEST_WAIT: f64 = 10.0;
+const WAIT_KEY: &str = "hooks.compact_ghost_wait_seconds";
 
 /// The first attempt gives up on a ghost in use, to wait for it. The last one keeps it.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -87,7 +91,22 @@ impl InUse {
     }
 }
 
+/// The configured wait. A value that the configuration would refuse keeps the default.
+fn configured_wait(values: &Map<String, Value>) -> Duration {
+    values
+        .get(WAIT_KEY)
+        .and_then(Value::as_f64)
+        .filter(|seconds| *seconds > 0.0 && *seconds <= LONGEST_WAIT)
+        .map_or(DEFAULT_WAIT, Duration::from_secs_f64)
+}
+
 impl HookRows<'_> {
+    /// Takes the wait for a ghost in use from the active configuration `values`.
+    pub fn with_ghost_wait(mut self, values: &Map<String, Value>) -> Self {
+        self.ghost_wait = configured_wait(values);
+        self
+    }
+
     /// Deletes each ghost that still has no reference and forgets its cached mappings. A
     /// mapping forgotten for a write that rolls back costs one cache miss. Call it after every
     /// other write of `tx`.
@@ -167,4 +186,22 @@ pub(super) async fn rows_held(
         RowLock::ForNoKeyUpdate,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_a_wait_within_its_bounds_replaces_the_default() {
+        let wait = |value| configured_wait(&Map::from_iter([(WAIT_KEY.to_owned(), value)]));
+        assert_eq!(configured_wait(&Map::new()), DEFAULT_WAIT);
+        assert_eq!(wait(json!(0.5)), Duration::from_millis(500));
+        assert_eq!(wait(json!(10)), Duration::from_secs(10));
+        for refused in [json!(0), json!(-1), json!(10.1), json!("3"), json!(null)] {
+            assert_eq!(wait(refused.clone()), DEFAULT_WAIT, "{refused}");
+        }
+    }
 }

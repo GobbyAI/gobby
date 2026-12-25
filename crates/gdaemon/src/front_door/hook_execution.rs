@@ -194,7 +194,8 @@ impl HookExecution {
         // The session family's own sink; it exists exactly when the pool does.
         let sink = status_sink(&self.context)
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
-        let rows = HookRows::new(&pool, &sink, None, hub);
+        let rows = HookRows::new(&pool, &sink, None, hub)
+            .with_ghost_wait(&self.context.config_epoch().active_values);
         let caller = HookCaller {
             scope,
             key_machine: key_machine.as_deref(),
