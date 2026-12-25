@@ -347,7 +347,7 @@ mod tests {
     )]
     #[serial_test::serial(serial_db)]
     fn scoped_ai_config_falls_back_without_a_refused_read() {
-        use gobby_core::ai_context::PostgresAiConfigSource;
+        use gobby_core::ai_context::{AiContext, PostgresAiConfigSource};
         use gobby_core::config::{ConfigSource, DaemonOrPrimary};
 
         let mut conn = scoped_connection("scoped AI configuration");
@@ -367,6 +367,12 @@ mod tests {
             source.config_value("ai.embeddings.model").as_deref(),
             Some("served-model")
         );
+        let context = AiContext::resolve(None, &mut source);
+        assert_eq!(
+            context.bindings.embed.model.as_deref(),
+            Some("served-model")
+        );
+        assert!(context.bindings.embed.api_key.is_none());
         // A swallowed permission error still aborts the transaction.
         assert!(
             conn.simple_query("SELECT 1").is_ok(),
@@ -390,17 +396,35 @@ mod tests {
         conn.batch_execute(
             r#"BEGIN;
              CREATE TEMP TABLE config_store (key text PRIMARY KEY, value text);
-             INSERT INTO config_store VALUES ('ai.embeddings.model', '"stored-model"')"#,
+             INSERT INTO config_store VALUES ('ai.embeddings.model', '"stored-model"');
+             GRANT SELECT (key, value) ON config_store TO gobby_gcode_capability"#,
         )
         .unwrap();
-        let mut source =
-            PostgresAiConfigSource::new(&mut conn, |value: &str, _: &mut postgres::Client| {
-                Ok(value.to_owned())
-            });
-        assert_eq!(
-            source.config_value("ai.embeddings.model").as_deref(),
-            Some("stored-model")
-        );
+        for (role, expected) in [
+            ("RESET ROLE", Some("stored-model")),
+            (
+                "SET LOCAL ROLE gobby_gcode_capability",
+                Some("stored-model"),
+            ),
+            (
+                "RESET ROLE; REVOKE SELECT (key) ON config_store FROM gobby_gcode_capability;
+                 SET LOCAL ROLE gobby_gcode_capability",
+                None,
+            ),
+            ("RESET ROLE", Some("stored-model")),
+        ] {
+            conn.batch_execute(role).unwrap();
+            let mut source =
+                PostgresAiConfigSource::new(&mut conn, |value: &str, _: &mut postgres::Client| {
+                    Ok(value.to_owned())
+                });
+            assert_eq!(
+                source.config_value("ai.embeddings.model").as_deref(),
+                expected
+            );
+            assert_eq!(source.config_store_available(), expected.is_some());
+            conn.simple_query("SELECT 1").unwrap();
+        }
         conn.batch_execute("ROLLBACK").unwrap();
     }
 
