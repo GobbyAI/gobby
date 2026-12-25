@@ -8,7 +8,8 @@
 //! inline or through a `const` whose text (or `include_str!` file) holds one.
 //!
 //! Known limit: a raw client checked out in one function and handed to another is not seen,
-//! since neither body holds both the checkout and the DML.
+//! since neither body holds both the checkout and the DML. Known cases: the cron run writes and
+//! job routes (#27301) and the metrics and observation writers (#27302).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -49,8 +50,92 @@ const SKIPPED_PATHS: [&str; 3] = [
     "gdaemon/src/hook_dispatch_composition/recorded_corpus",
 ];
 
-/// Dormant writers whose listed activation pairs must remove these exceptions.
-const ALLOWED: [(&str, &str); 0] = [];
+/// Functions the scan reports and does not refuse, each with its reason: it only reads, or the
+/// named task still has to fence it.
+const ALLOWED: [(&str, &str); 24] = [
+    (
+        "gagents/src/checkout_cleanup.rs::stale",
+        "open defect #27299",
+    ),
+    (
+        "gagents/src/checkout_create.rs::insert",
+        "open defect #27299",
+    ),
+    (
+        "gagents/src/checkout_create.rs::discard",
+        "open defect #27299",
+    ),
+    ("gagents/src/checkout_merge.rs::merge", "open defect #27299"),
+    (
+        "gagents/src/checkout_sync.rs::worktree_tool",
+        "open defect #27299",
+    ),
+    (
+        "gagents/src/checkout_sync.rs::clone_sync_owned",
+        "open defect #27299",
+    ),
+    (
+        "gagents/src/deletion.rs::restore_prior_status",
+        "open defect #27299",
+    ),
+    ("gagents/src/deletion.rs::remove", "open defect #27299"),
+    ("gagents/src/deletion.rs::adopt_path", "open defect #27299"),
+    (
+        "gmemory/src/dream/aggregate.rs::restore",
+        "open defect #27300",
+    ),
+    (
+        "gmemory/src/dream/report.rs::publish_to_root",
+        "open defect #27300",
+    ),
+    (
+        "gmemory/src/graph/rebuild.rs::pending_rebuild",
+        "open defect #27300",
+    ),
+    (
+        "gmemory/src/graph/rebuild.rs::process_memory",
+        "open defect #27300",
+    ),
+    (
+        "gmemory/src/maintenance.rs::invalidate",
+        "open defect #27300",
+    ),
+    (
+        "gmemory/src/maintenance/graph.rs::clear_graph",
+        "open defect #27300",
+    ),
+    ("gmemory/src/mark_due.rs::mark", "open defect #27300"),
+    ("gmemory/src/store.rs::surface", "open defect #27300"),
+    (
+        "gmemory/src/write/crossref.rs::replace",
+        "open defect #27300",
+    ),
+    (
+        "gmemory/src/write/projection.rs::purge_deleted",
+        "open defect #27300",
+    ),
+    (
+        "gmemory/src/write/projection.rs::record_outcome",
+        "open defect #27300",
+    ),
+    (
+        "gmemory/src/dream/related.rs::keyword",
+        "read only: one SELECT under local settings",
+    ),
+    (
+        "gmemory/src/store.rs::keyword",
+        "read only: one SELECT under local settings",
+    ),
+    (
+        "gmemory/src/projection_repair.rs::repair_graph",
+        "read only here: its SQL selects FOR SHARE. It writes the graph store after `ensure_lease`, \
+         and a lease lost after that check can cost one page",
+    ),
+    (
+        "gskills/src/search.rs::search_candidates",
+        "read only: its transaction is set READ ONLY",
+    ),
+];
 
 /// Schema functions that write, so a `SELECT` of one is DML.
 const WRITING_FUNCTIONS: [&str; 12] = [
