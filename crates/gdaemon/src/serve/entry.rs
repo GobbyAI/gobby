@@ -114,7 +114,7 @@ where
 }
 
 #[doc(hidden)]
-#[cfg(unix)]
+#[cfg(all(unix, feature = "memory-recovery-fixture"))]
 pub fn run_memory_recovery_fixture<P, F>(probes: F) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,

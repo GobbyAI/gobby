@@ -8,13 +8,17 @@ fn main() -> anyhow::Result<()> {
     logging::capture_local_offset();
     // A fixture never re-executes.
     let probes = |_pool| probes::FixtureProbes;
-    match std::env::args().nth(1).as_deref() {
+    let arg = std::env::args_os().nth(1);
+    match arg.as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("--publish-embedded-templates") => serve::run_template_fixture(probes, || {
             std::fs::write("embedded-publication-complete", [])?;
             Ok(())
         })
         .map(|_| ()),
+        #[cfg(feature = "memory-recovery-fixture")]
         Some("--memory-recovery") => serve::run_memory_recovery_fixture(probes).map(|_| ()),
+        #[cfg(not(feature = "memory-recovery-fixture"))]
+        Some("--memory-recovery") => anyhow::bail!("build with --features memory-recovery-fixture"),
         _ => serve::run_form(StartForm::NoWorker, probes).map(|_| ()),
     }
 }

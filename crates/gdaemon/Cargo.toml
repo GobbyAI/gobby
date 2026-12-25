@@ -28,6 +28,7 @@ required-features = ["mcp-fixture"]
 
 [features]
 mcp-fixture = ["rmcp/server", "rmcp/transport-io"]
+memory-recovery-fixture = []
 
 [dependencies]
 anyhow = "1"

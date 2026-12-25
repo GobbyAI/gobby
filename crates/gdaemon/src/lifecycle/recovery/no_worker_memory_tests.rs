@@ -264,113 +264,127 @@ impl NativeRecoveryStep for OrderProbe {
 }
 
 #[tokio::test]
-async fn no_worker_visits_applicable_registrations_and_omits_worker_steps() {
+async fn no_worker_standalone_visits_only_applicable_native_steps() {
+    check_no_worker_order(RunMode::Standalone).await;
+}
+
+#[tokio::test]
+async fn no_worker_node_visits_only_applicable_native_steps() {
+    check_no_worker_order(RunMode::Node).await;
+}
+
+async fn check_no_worker_order(mode: RunMode) {
     use RecoverySlot::*;
 
     let db = database().await;
-    for mode in [RunMode::Standalone, RunMode::Node] {
-        let process = Process::start(&db).await;
-        let progress = process
-            .context
-            .extension::<RecoveryProgress>()
-            .expect("progress");
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let callback = Box::leak(Box::new(CompletionProbe(AtomicUsize::new(0))));
-        let entries = vec![ActivationEntry {
-            family: callback,
-            backend: RouteBackend::Native,
-        }];
-        let native = [
-            PendingInteractionExpire,
-            MemoryDreamReconcile,
+    let process = Process::start(&db).await;
+    let progress = process
+        .context
+        .extension::<RecoveryProgress>()
+        .expect("progress");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let callback = Box::leak(Box::new(CompletionProbe(AtomicUsize::new(0))));
+    let entries = vec![ActivationEntry {
+        family: callback,
+        backend: RouteBackend::Native,
+    }];
+    let native = [
+        PendingInteractionExpire,
+        MemoryDreamReconcile,
+        CommunicationsStart,
+        HookInboxDrain,
+        HookBarrierClassification,
+        WakeReplayOpen,
+        NodeMachineLocalLifecycle,
+        CronScheduler,
+        MemoryProjectionRepair,
+    ]
+    .into_iter()
+    .map(|slot| probe_registration(callback.name(), slot, &calls))
+    .collect();
+    let selected = [OwnerRow {
+        keys: CRON_OWNER_KEYS,
+        family: callback.name(),
+        cut: |_| true,
+    }];
+    let owners = OwnerSnapshot::resolve(&selected, &entries, &process.context)
+        .expect("choose the native cron owner");
+    let driver = RecoveryDriver::new(
+        RECOVERY_ORDER,
+        native,
+        entries,
+        process.context.clone(),
+        (*progress).clone(),
+        mode,
+        0,
+    );
+    driver.install_owners(Arc::new(owners));
+    let result = driver.run_without_worker(&process.row).await;
+    let expected = [
+        (PendingInteractionExpire, true, "registered pre-spawn step"),
+        (FeedbackOrphanMark, false, "worker RPC"),
+        (MemoryDreamReconcile, true, "registered memory step"),
+        (WorktreeDeleteRecovery, false, "worker RPC"),
+        (
             CommunicationsStart,
-            HookInboxDrain,
+            mode != RunMode::Node,
+            "registered hub step",
+        ),
+        (HookInboxDrain, true, "registered drain"),
+        (
             HookBarrierClassification,
+            true,
+            "registered classification with the drain",
+        ),
+        (RestartSessionReconciliation, false, "worker RPC"),
+        (DeadHandoffResume, false, "worker RPC"),
+        (
             WakeReplayOpen,
+            true,
+            "registered wake step with completed hook barrier",
+        ),
+        (AgentRunReconciliation, false, "worker RPC"),
+        (SandboxReaping, false, "worker RPC"),
+        (CompletionSubscriberRecovery, false, "worker RPC"),
+        (CoreServices, false, "no native recovery work"),
+        (
             NodeMachineLocalLifecycle,
+            mode == RunMode::Node,
+            "registered node step",
+        ),
+        (AgentLifecycleMonitor, false, "worker RPC"),
+        (
             CronScheduler,
-            MemoryProjectionRepair,
-        ]
-        .into_iter()
-        .map(|slot| probe_registration(callback.name(), slot, &calls))
-        .collect();
-        let selected = [OwnerRow {
-            keys: CRON_OWNER_KEYS,
-            family: callback.name(),
-            cut: |_| true,
-        }];
-        let owners = OwnerSnapshot::resolve(&selected, &entries, &process.context)
-            .expect("choose the native cron owner");
-        let driver = RecoveryDriver::new(
-            RECOVERY_ORDER,
-            native,
-            entries,
-            process.context.clone(),
-            (*progress).clone(),
-            mode,
-            0,
-        );
-        driver.install_owners(Arc::new(owners));
-        let result = driver.run_without_worker(&process.row).await;
-        let expected = [
-            (PendingInteractionExpire, true, "registered pre-spawn step"),
-            (FeedbackOrphanMark, false, "worker RPC"),
-            (MemoryDreamReconcile, true, "registered memory step"),
-            (WorktreeDeleteRecovery, false, "worker RPC"),
-            (
-                CommunicationsStart,
-                mode != RunMode::Node,
-                "registered hub step",
-            ),
-            (HookInboxDrain, true, "registered drain"),
-            (
-                HookBarrierClassification,
-                true,
-                "registered classification with the drain",
-            ),
-            (RestartSessionReconciliation, false, "worker RPC"),
-            (DeadHandoffResume, false, "worker RPC"),
-            (
-                WakeReplayOpen,
-                true,
-                "registered wake step with completed hook barrier",
-            ),
-            (AgentRunReconciliation, false, "worker RPC"),
-            (SandboxReaping, false, "worker RPC"),
-            (CompletionSubscriberRecovery, false, "worker RPC"),
-            (CoreServices, false, "no native recovery work"),
-            (
-                NodeMachineLocalLifecycle,
-                mode == RunMode::Node,
-                "registered node step",
-            ),
-            (AgentLifecycleMonitor, false, "worker RPC"),
-            (
-                CronScheduler,
-                false,
-                "requires successful agent reconciliation",
-            ),
-            (PipelineRecovery, false, "worker RPC"),
-            (SystemAutomationStart, false, "no native recovery work"),
-            (MemoryProjectionRepair, true, "registered memory step"),
-            (RecoveryReady, false, "worker readiness RPC"),
-        ];
-        assert_eq!(RECOVERY_ORDER.len(), expected.len());
-        let reached = progress.current();
-        for (spec, (slot, ran, reason)) in RECOVERY_ORDER.iter().zip(expected) {
-            assert_eq!(spec.slot, slot);
-            assert_eq!(reached.succeeded.contains(&slot), ran, "{slot:?}: {reason}");
+            false,
+            "requires successful agent reconciliation",
+        ),
+        (PipelineRecovery, false, "worker RPC"),
+        (SystemAutomationStart, false, "no native recovery work"),
+        (MemoryProjectionRepair, true, "registered memory step"),
+        (RecoveryReady, false, "worker readiness RPC"),
+    ];
+    assert_eq!(RECOVERY_ORDER.len(), expected.len());
+    let reached = progress.current();
+    let mut mismatches = Vec::new();
+    for (spec, (slot, ran, reason)) in RECOVERY_ORDER.iter().zip(expected) {
+        assert_eq!(spec.slot, slot);
+        if reached.succeeded.contains(&slot) != ran {
+            mismatches.push((slot, ran, reason));
         }
-        let ran: Vec<_> = expected
-            .into_iter()
-            .filter_map(|(slot, ran, _)| ran.then_some(slot))
-            .collect();
-        assert_eq!(*calls.lock().expect("step calls"), ran);
-        assert!(result.failed.is_empty(), "{result:?}");
-        assert!(reached.complete);
-        assert!(!recovery_pending(&process.row));
-        assert_eq!(callback.0.load(Ordering::SeqCst), 1);
     }
+    assert!(
+        mismatches.is_empty(),
+        "{mode:?} dispositions: {mismatches:?}"
+    );
+    let ran: Vec<_> = expected
+        .into_iter()
+        .filter_map(|(slot, ran, _)| ran.then_some(slot))
+        .collect();
+    assert_eq!(*calls.lock().expect("step calls"), ran);
+    assert!(result.failed.is_empty(), "{result:?}");
+    assert!(reached.complete);
+    assert!(!recovery_pending(&process.row));
+    assert_eq!(callback.0.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -426,9 +440,21 @@ async fn no_worker_missing_selected_drain_withholds_barrier_dependents() {
     driver.install_owners(Arc::new(owners));
     let result = driver.run_without_worker(&process.row).await;
 
-    assert_eq!(result.failed, [HookInboxDrain]);
-    assert_eq!(progress.current().succeeded, [AgentRunReconciliation]);
-    assert_eq!(*calls.lock().expect("step calls"), [AgentRunReconciliation]);
-    assert!(recovery_pending(&process.row));
-    assert_eq!(callback.0.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        (
+            result.failed,
+            progress.current().succeeded,
+            calls.lock().expect("step calls").clone(),
+            recovery_pending(&process.row),
+            callback.0.load(Ordering::SeqCst),
+        ),
+        (
+            vec![HookInboxDrain],
+            vec![AgentRunReconciliation],
+            vec![AgentRunReconciliation],
+            true,
+            0,
+        ),
+        "a missing drain fails, leaves readiness pending and withholds callbacks and dependents",
+    );
 }

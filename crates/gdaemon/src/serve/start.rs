@@ -88,7 +88,9 @@ pub(super) fn raise_nofile_limit(
 }
 
 pub(super) enum ServeFixture {
+    #[cfg(unix)]
     PublishTemplates(fn() -> Result<()>),
+    #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
 }
 
@@ -425,6 +427,7 @@ where
         );
         supervisor = wired;
         let template_fixture = match fixture {
+            #[cfg(unix)]
             Some(ServeFixture::PublishTemplates(published)) => Some(published),
             _ => None,
         };
@@ -487,6 +490,7 @@ where
             &bootstrap,
             mount,
         )?;
+        #[cfg(all(unix, feature = "memory-recovery-fixture"))]
         let families = if matches!(fixture, Some(ServeFixture::MemoryRecords)) {
             let mut families = families.to_vec();
             let memory = families
