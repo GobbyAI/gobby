@@ -133,7 +133,8 @@ async fn native_hook_door_uses_the_configured_live_ack_wait_budget() -> Result<(
                 barrier_complete: None,
             },
         )
-        .await?;
+        .await
+        .map_err(|error| anyhow::anyhow!("inbox recovery failed: {error:?}"))?;
 
     let lock =
         crate::hook_spool::prepare_drain(&inbox)?.context("acquire the fixture drain lock")?;
@@ -147,7 +148,9 @@ async fn native_hook_door_uses_the_configured_live_ack_wait_budget() -> Result<(
     drop(lock);
     shutdown(Some(served)).await;
     assert_eq!(
-        result.context("the configured 50ms budget expires before the 2s guard")??,
+        result
+            .context("the configured 50ms budget expires before the 2s guard")?
+            .map_err(|error| anyhow::anyhow!("inbox acknowledgement failed: {error:?}"))?,
         0
     );
     Ok(())
