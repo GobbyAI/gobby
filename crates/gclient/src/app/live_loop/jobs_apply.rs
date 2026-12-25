@@ -186,9 +186,7 @@ pub(super) fn apply_job_outcome(
         JobResult::OrphansDestroyed { summary } => {
             apply_orphans_destroyed(workspace, chrome, &summary);
         }
-        JobResult::Responded { pending, result } => {
-            apply_response(workspace, chrome, pending, result);
-        }
+        JobResult::Responded(answered) => apply_response(workspace, chrome, answered),
         JobResult::Ops { unplaced, result } => apply_ops(workspace, chrome, unplaced, result),
         JobResult::Arranged { focus, result } => {
             apply_ops(workspace, chrome, None, result);

@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::daemon::{Answer, Daemon, DaemonError, LiveDaemon, RosterEntry};
+use crate::daemon::{Answer, AnswerRefusal, Daemon, DaemonError, LiveDaemon, RosterEntry};
 use crate::frame_source::FrameError;
 use crate::ui::dialogs::Dialog;
 use crate::ui::status::Toast;
@@ -54,6 +54,17 @@ pub(super) struct ResponseSubmission {
     answer: Answer,
 }
 
+/// What the outcome of a sent answer needs to land.
+#[derive(Debug)]
+pub struct Answered {
+    /// The prompt that was answered.
+    pending: PendingAttention,
+    result: Result<(), DaemonError>,
+    /// After a changed prompt, the entry's new one, when the roster has it.
+    current: Option<Prompt>,
+}
+
+#[derive(Debug)]
 struct Prompt {
     pending: PendingAttention,
     prompt: String,
@@ -94,7 +105,14 @@ fn present_attention(
         chrome.notify(toast);
         return;
     };
+    present_prompt(chrome, pending_attention, prompt);
+}
 
+fn present_prompt(
+    chrome: &mut Chrome,
+    pending_attention: &mut Option<PendingAttention>,
+    prompt: Prompt,
+) {
     chrome.dialog = Some(Dialog::Respond {
         entry_id: prompt.pending.entry_id.clone(),
         prompt: prompt.prompt,
@@ -226,30 +244,52 @@ fn submit_response(
 }
 
 impl ResponseSubmission {
-    /// Send the answer; the prompt comes back with the outcome.
-    pub(super) async fn send(
-        self,
-        daemon: LiveDaemon,
-    ) -> (PendingAttention, Result<(), DaemonError>) {
+    /// Send the answer once; the prompt comes back with the outcome. When the
+    /// prompt changed, read the roster for the one the entry shows now.
+    pub(super) async fn send(self, daemon: LiveDaemon) -> Answered {
+        let pending = self.pending;
         let result = daemon
-            .respond(
-                &self.pending.entry_id,
-                &self.pending.attention_id,
-                &self.answer,
-            )
+            .respond(&pending.entry_id, &pending.attention_id, &self.answer)
             .await;
-        (self.pending, result)
+        let mut current = None;
+        if matches!(result, Err(PROMPT_CHANGED)) {
+            let roster = daemon.roster().await.unwrap_or_default();
+            current = roster
+                .into_iter()
+                .find(|entry| entry.entry_id == pending.entry_id)
+                .and_then(parse_prompt)
+                .filter(|prompt| !prompt.pending.asks_the_same(&pending));
+        }
+        Answered {
+            pending,
+            result,
+            current,
+        }
     }
 }
 
-/// Land a sent answer. Success closes the dialog it came from; a refusal
-/// leaves that dialog open with its prompt answerable again, and says why.
+const PROMPT_CHANGED: DaemonError = DaemonError::AnswerRefused(AnswerRefusal::PromptChanged);
+
+impl PendingAttention {
+    fn asks_the_same(&self, other: &Self) -> bool {
+        self.attention_id == other.attention_id && self.fingerprint == other.fingerprint
+    }
+}
+
+/// Land a sent answer. Success closes the dialog it came from. A changed
+/// prompt replaces that dialog with the new prompt, or closes it when none is
+/// known. Any other refusal leaves the dialog open with its prompt answerable
+/// again. A refusal says why.
 pub(super) fn apply_response(
     workspace: &mut Workspace<LiveDaemon>,
     chrome: &mut Chrome,
-    pending: PendingAttention,
-    result: Result<(), DaemonError>,
+    answered: Answered,
 ) {
+    let Answered {
+        pending,
+        result,
+        current,
+    } = answered;
     let dialog_open = matches!(chrome.dialog, Some(Dialog::Respond { .. }))
         && workspace.pending_attention.is_none();
     match result {
@@ -261,7 +301,13 @@ pub(super) fn apply_response(
             chrome.notify(Toast::success("Response sent."));
         }
         Err(error) => {
-            if dialog_open {
+            if dialog_open && error == PROMPT_CHANGED {
+                chrome.dialog = None;
+                chrome.mode = Mode::Terminal;
+                if let Some(prompt) = current {
+                    present_prompt(chrome, &mut workspace.pending_attention, prompt);
+                }
+            } else if dialog_open {
                 workspace.pending_attention = Some(pending);
             }
             chrome.notify(Toast::error(FrameError::from(error).to_string()));
