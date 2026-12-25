@@ -545,8 +545,9 @@ impl Workspace {
 
 /// Path, outside the repository, outside it in plan mode, allowed in plan mode. Captured from
 /// Python, except the paths native cannot resolve, which it refuses in every mode. Python reads
-/// `loop-a/new.rs` and `~` paths as inside, and `~/.claude/plans/new.md` as a scratch file.
-const WRITE_GUARDS: [(&str, bool, bool, bool); 21] = [
+/// `loop-a/new.rs` and `~` paths as inside, and `~/.claude/plans/new.md` as a scratch file. A
+/// tool may trim its path, so native also refuses text that a trim would change.
+const WRITE_GUARDS: [(&str, bool, bool, bool); 27] = [
     ("src/new.rs", false, false, false),
     ("{base}/root/src/new.rs", false, false, false),
     ("{base}/outside/new.rs", true, true, false),
@@ -559,6 +560,12 @@ const WRITE_GUARDS: [(&str, bool, bool, bool); 21] = [
     ("~/new.rs", true, true, false),
     ("~other/new.rs", true, true, false),
     ("~/.claude/plans/new.md", true, true, false),
+    (" {base}/outside/new.rs", true, true, false),
+    ("src/new.rs ", true, true, false),
+    (" src/new.rs", true, true, false),
+    ("\u{feff}{base}/outside/new.rs", true, true, false),
+    ("\u{1c}{base}/outside/new.rs", true, true, false),
+    ("{base}/temp/scratch.md ", true, true, false),
     (".gobby/plans/new.md", false, false, true),
     (".gobby/plans/new.txt", false, false, false),
     (".gobby/plans/coverage/x/y.json", false, false, false),

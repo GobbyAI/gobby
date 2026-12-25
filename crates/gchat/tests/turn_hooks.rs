@@ -929,10 +929,13 @@ async fn the_new_place_of_a_moved_file_is_judged() {
             ChatMode::Plan => "src/a.md".into(),
             _ => chat.project.outside("new.rs"),
         };
+        // A tool may trim the new name, so the guard cannot tell where this one lands.
+        let spaced = format!(" {}", chat.project.outside("new.rs"));
         for (to, expected) in [
             (json!(inside), "allow"),
             (Value::Null, "allow"),
             (json!(elsewhere), refused),
+            (json!(spaced), "refuse OutsideProject"),
         ] {
             for call in moves(from, to) {
                 let label = format!("{mode:?} {}", call.input);
