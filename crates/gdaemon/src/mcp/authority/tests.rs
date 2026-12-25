@@ -416,6 +416,63 @@ mod run_successor {
         Ok(())
     }
 
+    /// #27171 U2. The claim checks refuse before any read: with every pool connection held, a
+    /// read would wait out the acquire timeout, yet every refused claim answers at once.
+    #[tokio::test]
+    async fn refused_claims_answer_before_any_read() -> anyhow::Result<()> {
+        let (run_database, _) = database().await?;
+        let held = Pool::build(
+            run_database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-run-successor-held".into(),
+                acquire_timeout: Duration::from_secs(30),
+            },
+        )?;
+        let _first = held.get().await?;
+        let _second = held.get().await?;
+        let own = (OWN_PROJECT, MACHINE, OWN_PROJECT);
+        for (case, authority, stored) in [
+            ("a token with no run", agent(None, false), own),
+            (
+                "a session token naming the run",
+                agent(Some(&LIVE.0.to_string()), true),
+                own,
+            ),
+            (
+                "a daemon-owned authority",
+                EffectAuthority::daemon_owned(DaemonOwnedAuthority {
+                    pipeline_execution_id: None,
+                    launcher: LauncherScope::unbound(),
+                }),
+                own,
+            ),
+            (
+                "a stored row in another project",
+                run_token(LIVE),
+                (FOREIGN_PROJECT, MACHINE, FOREIGN_PROJECT),
+            ),
+            (
+                "a dispatch project other than the token's",
+                run_token(LIVE),
+                (OWN_PROJECT, MACHINE, FOREIGN_PROJECT),
+            ),
+            (
+                "a stored row on another machine",
+                run_token(LIVE),
+                (OWN_PROJECT, OTHER_MACHINE, OWN_PROJECT),
+            ),
+        ] {
+            let answered = tokio::time::timeout(
+                Duration::from_secs(2),
+                speaks(&held, &authority, LIVE.1, stored),
+            )
+            .await;
+            assert_eq!(answered, Ok(false), "{case} answers false with no read");
+        }
+        Ok(())
+    }
+
     /// A read that fails refuses.
     #[tokio::test]
     async fn a_failed_read_refuses() {
