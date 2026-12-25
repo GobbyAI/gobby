@@ -31,6 +31,8 @@ use crate::front_door::registry::surfaces;
 use crate::front_door::sessions::summary_model::summary_model_port;
 use gobby_core::route_family::RouteFamily;
 
+mod capabilities;
+mod endpoint_health;
 mod generation_host;
 mod native_host;
 mod providers;
@@ -88,6 +90,7 @@ pub(super) fn bind_routes(
             .iter_mut()
             .find(|family| family.name() == "ai")
             .ok_or_else(|| anyhow::anyhow!("AI route installation requires the AI family slot"))?;
+        endpoint_health::install(extensions, ai.endpoint_rows());
         *ai_slot = Box::leak(Box::new(ai));
     }
     providers::select(&mut families, extensions, &config.routes);
@@ -218,7 +221,14 @@ pub(super) fn install_native(
         pool: Arc::clone(pool),
         machine_id: id.to_owned(),
     });
-    let state = AiState::with_native_services(config, secrets, host.clone(), local_store, host);
+    let state = AiState::with_native_services(
+        config.clone(),
+        secrets.clone(),
+        host.clone(),
+        local_store,
+        host.clone(),
+    );
+    capabilities::install(extensions, &state, config, secrets, host, home)?;
     extensions.insert_shared(Arc::new(TextGenerationService::new(Arc::clone(&state))));
     extensions.insert(state);
     Ok(Arc::new(ServeConfigSource {

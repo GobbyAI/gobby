@@ -127,7 +127,18 @@ impl MemoryFamily {
         context: &ToolContext,
         arguments: Value,
     ) -> Result<Value, ToolError> {
-        mcp::dream_tools::dispatch(self.dream_binding(), tool, context, arguments).await
+        let closed = dream::service::DreamBinding::default();
+        let binding = if self.admits_dreams() {
+            self.dream_binding()
+        } else {
+            &closed
+        };
+        mcp::dream_tools::dispatch(binding, tool, context, arguments).await
+    }
+
+    /// The one gate for dream routes and tools: a bound service and this spawn's recovery.
+    fn admits_dreams(&self) -> bool {
+        self.dream_binding().get().is_some() && self.gate.get().is_some_and(Gate::admits_dreams)
     }
 
     #[doc(hidden)]
@@ -400,7 +411,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
     fn claims(&self, parts: &Parts) -> bool {
         if dream_http::claims(&parts.method, parts.uri.path()) {
-            return true;
+            return self.admits_dreams();
         }
         self.records_bound
             && self.state().get().is_some()

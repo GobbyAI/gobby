@@ -257,8 +257,12 @@ async fn record_claims_cover_the_11_rows() {
             "{method} {path} stays with Python"
         );
     }
-    // The dream routes keep their own claim through the full family.
-    assert!(family.claims(&request(&Method::POST, "/memory/dream", None)));
+    // Without a bound dream service the dream routes stay with Python.
+    assert!(!family.claims(&request(
+        &Method::POST,
+        "/memory/dream",
+        Some(Admission::Admitted(Caller::BreakGlass))
+    )));
 }
 
 /// The reply without the counters an admitted search bumps after answering, so two admitted
