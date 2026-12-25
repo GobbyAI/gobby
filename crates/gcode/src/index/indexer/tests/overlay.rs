@@ -189,6 +189,45 @@ fn project_read_defers_large_cold_overlay_with_warning() {
                 .is_empty()
         );
         assert_eq!(overlay_read_watermark(conn, ctx), watermark);
+        assert!(run_ordinary_overlay_index(conn, ctx));
+    });
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn project_read_defers_scan_only_repair_in_large_warm_overlay() {
+    use crate::freshness::{
+        FOREGROUND_STALE_BUDGET, FreshnessScope, FreshnessStatus, ensure_fresh, stale_served_paths,
+    };
+
+    with_incomplete_pin_inventory(true, |conn, ctx| {
+        let mut request = incremental_request(&ctx.project_root);
+        for file in 0..FOREGROUND_STALE_BUDGET {
+            let path = format!("src/provider_{file}.rs");
+            write_file(&ctx.project_root, &path, b"pub fn provider() {}\n");
+            request.explicit_files.push(ctx.project_root.join(path));
+        }
+        let seeded = index_files(request, ctx, IndexOptions::default()).expect("index providers");
+        assert_eq!(seeded.indexed_files, FOREGROUND_STALE_BUDGET);
+        assert_eq!(
+            stale_served_paths(conn, ctx, None).expect("scan warm overlay"),
+            vec![UNPINNED_FILE.to_string()],
+            "the retired pin is the only stale path"
+        );
+        let watermark = overlay_read_watermark(conn, ctx);
+        let status = ensure_fresh(ctx, FreshnessScope::ProjectRead).expect("check warm overlay");
+        assert_eq!(status, FreshnessStatus::Deferred(1));
+        assert!(status.deferred_warning().is_some());
+        assert_eq!(overlay_read_watermark(conn, ctx), watermark);
+        assert_eq!(
+            stale_served_paths(conn, ctx, None).expect("rescan deferred overlay"),
+            vec![UNPINNED_FILE.to_string()],
+        );
+        assert!(run_ordinary_overlay_index(conn, ctx));
     });
 }
 
@@ -212,30 +251,31 @@ fn overlay_read_watermark(conn: &mut postgres::Client, ctx: &Context) -> Option<
 )]
 #[serial_test::serial(serial_db)]
 fn ordinary_overlay_index_recovers_missing_pins() {
+    let marker_only = with_incomplete_pin_inventory(false, run_ordinary_overlay_index);
+    let retired_pin = with_incomplete_pin_inventory(true, run_ordinary_overlay_index);
+    assert_eq!((marker_only, retired_pin), (true, true));
+}
+
+fn run_ordinary_overlay_index(conn: &mut postgres::Client, ctx: &Context) -> bool {
     use crate::search::fts::search_symbols_exact_first_visible;
 
-    let recovered = |conn: &mut postgres::Client, ctx: &Context| {
-        crate::commands::index::run(
-            ctx,
-            &ctx.project_root,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            None,
-            crate::output::Format::Json,
-        )
-        .expect("run ordinary whole-overlay index recovery");
-        search_symbols_exact_first_visible(conn, UNPINNED_SYMBOL, ctx, None, None, &[], 10)
-            .expect("search after ordinary index")
-            .iter()
-            .any(|hit| hit.file_path == UNPINNED_FILE && hit.name == UNPINNED_SYMBOL)
-    };
-    let marker_only = with_incomplete_pin_inventory(false, recovered);
-    let retired_pin = with_incomplete_pin_inventory(true, recovered);
-    assert_eq!((marker_only, retired_pin), (true, true));
+    crate::commands::index::run(
+        ctx,
+        &ctx.project_root,
+        None,
+        None,
+        false,
+        false,
+        false,
+        false,
+        None,
+        crate::output::Format::Json,
+    )
+    .expect("run ordinary whole-overlay index recovery");
+    search_symbols_exact_first_visible(conn, UNPINNED_SYMBOL, ctx, None, None, &[], 10)
+        .expect("search after ordinary index")
+        .iter()
+        .any(|hit| hit.file_path == UNPINNED_FILE && hit.name == UNPINNED_SYMBOL)
 }
 
 fn with_incomplete_pin_inventory<T>(
