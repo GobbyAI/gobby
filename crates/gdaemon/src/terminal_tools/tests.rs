@@ -32,6 +32,9 @@ mod bound_pane;
 #[path = "capture_scope.rs"]
 mod capture_scope;
 #[cfg(unix)]
+#[path = "target_gate/tests.rs"]
+mod gate_tests;
+#[cfg(unix)]
 #[path = "replay.rs"]
 mod replay;
 
