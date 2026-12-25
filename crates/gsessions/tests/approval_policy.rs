@@ -6,13 +6,17 @@
 //! Native is stricter than Python in one ruled way: `STRICTER_THAN_PYTHON`.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
 
+use gobby_core::project_metadata::{self, MetadataRefusal};
 use gobby_sessions::approval_policy::{
     DEFAULT_GLOBAL_APPROVAL_RULES, GOBBY_EXEMPT_SERVERS, SAFE_MCP_PROXY_TOOLS,
     approval_key_for_tool, global_approval_rules, is_auto_exempt_shell_command,
-    is_builtin_auto_exempt, is_gcode_shell_command, is_tool_auto_allowed, matches_allowlist,
-    matches_bash_write_pattern, normalize_approved_tool_keys, normalize_stored_approval_key,
-    sanitize_approval_rules,
+    is_builtin_auto_exempt, is_gcode_shell_command, is_tool_auto_allowed,
+    load_project_approval_rules, matches_allowlist, matches_bash_write_pattern,
+    normalize_approved_tool_keys, normalize_stored_approval_key, sanitize_approval_rules,
 };
 use serde_json::{Map, Value, json};
 
@@ -350,5 +354,125 @@ fn is_tool_auto_allowed_resolves_builtin_session_project_then_global() {
             &strings(&kwargs["global_rules"]),
         );
         assert_eq!(allowed, case["out"] == json!(true), "{case}");
+    }
+}
+
+fn project_marker(contents: &str) -> (tempfile::TempDir, PathBuf) {
+    let project = tempfile::tempdir().expect("temporary project");
+    let directory = project.path().join(".gobby");
+    fs::create_dir(&directory).expect("create metadata directory");
+    let marker = directory.join("project.json");
+    fs::write(&marker, contents).expect("write project metadata");
+    (project, marker)
+}
+
+#[test]
+fn project_approvals_refuse_malformed_metadata() {
+    let (project, _) = project_marker("{");
+    assert_eq!(
+        load_project_approval_rules(project.path(), Duration::ZERO),
+        Err(MetadataRefusal::Malformed)
+    );
+}
+
+#[test]
+fn project_approvals_refuse_non_object_metadata() {
+    let (project, _) = project_marker("[]");
+    assert_eq!(
+        load_project_approval_rules(project.path(), Duration::ZERO),
+        Err(MetadataRefusal::NotObject)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_approvals_refuse_unreadable_metadata() {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(fs::File, fs::Permissions);
+
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = self.0.set_permissions(self.1.clone());
+        }
+    }
+
+    let (project, marker) = project_marker("{}");
+    let file = fs::File::open(marker).expect("open project metadata");
+    let permissions = file.metadata().expect("metadata permissions").permissions();
+    let restore = RestorePermissions(file, permissions);
+    restore
+        .0
+        .set_permissions(fs::Permissions::from_mode(0o000))
+        .expect("make metadata unreadable");
+    assert_eq!(
+        load_project_approval_rules(project.path(), Duration::ZERO),
+        Err(MetadataRefusal::Unreadable(ErrorKind::PermissionDenied))
+    );
+}
+
+#[test]
+fn project_approvals_refuse_after_the_lock_budget() {
+    let (project, _) = project_marker("{}");
+    let _guard =
+        project_metadata::lock(project.path(), Duration::ZERO).expect("hold metadata lock");
+    assert_eq!(
+        load_project_approval_rules(project.path(), Duration::from_millis(20)),
+        Err(MetadataRefusal::LockDeadline)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_approvals_refuse_pending_recovery() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let (project, _) = project_marker("{}");
+    let recovery = project.path().join(".gobby/.project-update-recovery");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&recovery)
+        .expect("create recovery directory");
+    fs::write(recovery.join("pending.json"), "{}").expect("seed pending recovery");
+    assert_eq!(
+        load_project_approval_rules(project.path(), Duration::ZERO),
+        Err(MetadataRefusal::PendingRecovery)
+    );
+}
+
+#[test]
+fn absent_project_metadata_has_no_approval_rules() {
+    let project = tempfile::tempdir().expect("temporary project");
+    assert_eq!(
+        load_project_approval_rules(project.path(), Duration::ZERO),
+        Ok(Vec::new())
+    );
+    fs::create_dir(project.path().join(".gobby")).expect("create metadata directory");
+    assert_eq!(
+        load_project_approval_rules(project.path(), Duration::ZERO),
+        Ok(Vec::new())
+    );
+}
+
+#[test]
+fn project_approvals_keep_valid_rules_and_ignore_misshapen_rules() {
+    let (project, marker) =
+        project_marker(r#"{"tool_approvals":{"allow":[" tool:Edit ","tool:Edit",2]}}"#);
+    assert_eq!(
+        load_project_approval_rules(project.path(), Duration::ZERO),
+        Ok(vec!["tool:Edit".to_owned(), "2".to_owned()])
+    );
+    for metadata in [
+        "{}",
+        r#"{"tool_approvals":[]}"#,
+        r#"{"tool_approvals":{"allow":true}}"#,
+    ] {
+        fs::write(&marker, metadata).expect("write metadata");
+        assert_eq!(
+            load_project_approval_rules(project.path(), Duration::ZERO),
+            Ok(Vec::new()),
+            "{metadata}"
+        );
     }
 }

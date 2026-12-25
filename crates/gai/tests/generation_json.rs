@@ -404,6 +404,20 @@ async fn checked_json_names_the_reason_when_the_only_candidate_is_refused() {
 }
 
 #[tokio::test]
+async fn checked_json_cuts_a_long_refusal_reason_at_500_characters() {
+    let (service, _) = fixture(Reply::Content("{}"));
+    let error = service
+        .generate_json_checked(request(), |_| Err("é".repeat(501)))
+        .await
+        .expect_err("the object is refused");
+    let expected = format!(
+        "JSON generation output failed schema validation: {}",
+        "é".repeat(500)
+    );
+    assert_eq!(error, GenerationError::Failed(expected));
+}
+
+#[tokio::test]
 async fn checked_json_accepts_the_first_passing_object() {
     let (service, host) = fixture_with_replies(vec![Reply::Content(r#"{"actions":[]}"#)]);
     let result = service

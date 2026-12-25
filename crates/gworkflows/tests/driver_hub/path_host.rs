@@ -323,6 +323,50 @@ async fn block_only_replay_reads_the_rewritten_input_through_the_lent_host() {
     );
 }
 
+#[test]
+fn a_block_only_rewrite_recheck_counts_as_lookahead() {
+    let Some(db) = super::migrated_database() else {
+        return;
+    };
+    super::seed_step_fixture(db.url(), SESSION);
+    let pool = super::fixture_pool(db.url());
+    let driver = subject_with_store(
+        vec![scratch_gate(), rewrite("/fixture/elsewhere/note.md")],
+        Arc::new(Probe::default()),
+        Arc::new(lifecycle(Seams::default())),
+        super::HubDriverStore::new(&pool),
+    );
+    let host = scratch_host();
+    let mut hook = event(SessionSource::Claude);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data = Map::from_iter([
+        ("tool_name".into(), json!("Write")),
+        (
+            "tool_input".into(),
+            json!({"file_path": format!("{SCRATCH}/note.md"), "content": "fixture"}),
+        ),
+    ]);
+    let classes = ToolClassPolicy::default();
+    let mut admission = Admission::default();
+    super::fixture_runtime().block_on(async {
+        let outcome = driver
+            .evaluate_with_path_host(
+                input(&mut hook, Some(SESSION), &classes, &mut admission),
+                &host,
+                None,
+            )
+            .await
+            .expect("complete the rewrite and recheck");
+        assert!(blocked_by(&outcome, SCRATCH_REASON));
+        super::block_metrics::assert_metrics(
+            &pool,
+            Some(SESSION),
+            &[("fixture-scratch-gate", true)],
+        )
+        .await;
+    });
+}
+
 #[tokio::test]
 async fn plan_project_is_the_admitted_checkout_never_the_callers() {
     // The caller's host and metadata both name another checkout.

@@ -31,6 +31,8 @@ mod foreign_lineage;
 mod foreign_uuids;
 #[path = "mcp/labels.rs"]
 mod labels;
+#[path = "mcp/link_locks.rs"]
+mod link_locks;
 #[path = "mcp/named_session.rs"]
 mod named_session;
 #[path = "support/recorded_delta.rs"]
