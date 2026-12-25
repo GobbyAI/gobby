@@ -588,10 +588,10 @@ impl RunTerminalPort {
         }
     }
 
-    /// Logs a failure by run id and code alone.
+    /// Logs a failure by run id and delivery stage.
     fn logged<T>(&self, result: Result<T, EffectFailure>) -> Result<T, EffectFailure> {
         if let Err(failed) = &result {
-            tracing::warn!(run_id = %self.run_id, code = %failed.code, "run terminal effect not proven");
+            tracing::warn!(run_id = %self.run_id, stage = ?failed.stage, "run terminal effect not proven");
         }
         result
     }

@@ -160,8 +160,8 @@ pub fn status_worker(current: watch::Receiver<Option<ExchangeClient>>) -> Status
                     }
                     Err(error) => Err(error),
                 };
-                if let Err(error) = outcome {
-                    tracing::warn!(op, ?error, "a session transition was not delivered");
+                if outcome.is_err() {
+                    tracing::warn!(op, "a session transition was not delivered");
                 }
                 return;
             }

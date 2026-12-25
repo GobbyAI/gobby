@@ -172,10 +172,7 @@ impl StopPorts for NativeStop {
                     Ok(outcome) if outcome.error.as_deref() == Some("processor is stopped") => {
                         tracing::debug!(%session, "Turn transcript flush skipped: processor is stopped");
                     }
-                    Ok(outcome) => {
-                        tracing::warn!(%session, reason = outcome.error.as_deref().unwrap_or("unknown"), "Turn transcript flush failed");
-                    }
-                    Err(_) => tracing::warn!(%session, "Turn transcript flush failed"),
+                    _ => tracing::warn!(%session, "Turn transcript flush failed"),
                 }
             })
         })

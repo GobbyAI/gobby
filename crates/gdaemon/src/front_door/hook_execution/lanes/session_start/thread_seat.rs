@@ -102,8 +102,8 @@ impl StartLane {
     ) -> ThreadSeat {
         self.decide_thread_seat(rows, hook)
             .await
-            .unwrap_or_else(|reason| {
-                tracing::warn!(%reason, "The seat of a shared Codex host's thread cannot be read");
+            .unwrap_or_else(|_| {
+                tracing::warn!("The seat of a shared Codex host's thread cannot be read");
                 ThreadSeat::Unproven
             })
     }
