@@ -476,10 +476,13 @@ pub fn has_readable_write_targets(input: &Map<String, Value>) -> bool {
             || items(input, "changes").next().is_some())
 }
 
-/// Where a write lands, with links followed. None when that is unknown, which includes a path
-/// that starts with `~`: whether it is expanded depends on the tool.
+/// Where a write lands, with links followed. None when that is unknown, because it depends on the
+/// tool: whether it expands a leading `~`, and whether it trims its path. Every character that
+/// some language's trim removes counts, U+FEFF for JavaScript and U+001C for Python among them.
+/// Python judges such a path as written.
 fn resolve_target(path: &str, root: &Path) -> Option<PathBuf> {
-    if path.trim_start().starts_with('~') {
+    let trimmed = |c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}';
+    if path.starts_with('~') || path.starts_with(trimmed) || path.ends_with(trimmed) {
         return None;
     }
     resolve_path(&root.join(path))
