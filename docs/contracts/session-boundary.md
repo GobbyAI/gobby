@@ -270,7 +270,10 @@ session. A newer session row in the process supersedes an older expired marker.
 The bound row keeps its provider id when the successor reports a different one, except
 when the successor's SessionStart names that id as `previous_session_id`: Droid
 `/compress` continues in a new provider session, so the row moves to the new id and its
-transcript.
+transcript. The row of an agent run moves to the reported id for every CLI, without
+`previous_session_id`: the start must carry that run's token, and the row must be the
+run's recorded child and the one its proven process matches. The word `compact` alone
+moves no row, and an id that another session has is refused.
 
 Manual or automatic provider compaction without `set_handoff` has no pending marker, so
 `get_handoff()` returns an empty result.

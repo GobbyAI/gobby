@@ -11,7 +11,7 @@ use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::write_fence::WriteFence;
-use gobby_ingress::adapter_execution::AdapterExecutionError;
+use gobby_ingress::adapter_execution::{AdapterExecution as _, AdapterExecutionError};
 use serde_json::{Value, json};
 
 use super::lanes::session_start::admission::{Cli, Seat, cleared_thread};
@@ -305,6 +305,18 @@ fn an_unverified_runs_hook_changes_no_existing_row() -> Result<()> {
     let changed = changed(PROJECT, |hub, named| {
         let input = hook(hub, named, SEAT_CONVERSATION);
         sent(named, input).hub_key().agent_run()
+    })?;
+    assert_eq!(changed, Vec::<String>::new());
+    Ok(())
+}
+
+/// The unverified hook names the run's session in its header and another session's conversation in
+/// its body. The other session does not change.
+#[test]
+fn an_unverified_runs_hook_changes_no_row_beside_its_header() -> Result<()> {
+    let changed = changed(PROJECT, |hub, named| {
+        let input = hook(hub, named, SEAT_CONVERSATION);
+        sent(named, input).header(OWN).hub_key().agent_run()
     })?;
     assert_eq!(changed, Vec::<String>::new());
     Ok(())
@@ -678,13 +690,7 @@ fn compacted(source: &str, previous: Option<&str>) -> Result<[After; 2]> {
     let door = door(&hub);
     let started = (through(&door, &compact)?, own(&hub)?.0, stored(&hub, NEW)?);
     if let Some(transcript) = &transcript {
-        let boundary = json!({
-            "type": "system",
-            "subtype": "compact_boundary",
-            "uuid": "b1",
-            "timestamp": Utc::now().to_rfc3339(),
-        });
-        std::fs::write(transcript, format!("{{}}\n{boundary}\n"))?;
+        std::fs::write(transcript, format!("{{}}\n{}", boundary("b1")))?;
     }
     let next = (through(&door, &next)?, own(&hub)?.0, stored(&hub, NEW)?);
     Ok([started, next])
@@ -718,6 +724,142 @@ fn a_compact_moves_the_runs_row_without_a_previous_conversation() -> Result<()> 
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+    Ok(())
+}
+
+/// The line Claude writes to its transcript once a compact is done.
+fn boundary(id: &str) -> String {
+    let boundary = json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": id,
+        "timestamp": Utc::now().to_rfc3339(),
+    });
+    format!("{boundary}\n")
+}
+
+/// Claude's compact start under a new conversation is held, and replayed once when the transcript
+/// shows the boundary, whether that was written before the start or after it. Only the start
+/// takes the compact mark off the row (gsessions hook_rows/start_refresh.rs `COMPACT_MARKER`), so
+/// the mark shows the replay.
+#[test]
+fn a_moved_claude_compact_start_is_replayed_once() -> Result<()> {
+    let cli = Cli::own()?;
+    let mark = json!({"handoff_source": "compact"});
+    let marked = |hub: &Hub| -> Result<bool> {
+        let (_, variables) = row(hub, OWN)?.context("the run's row")?;
+        let variables: Value = serde_json::from_str(&variables.context("its variables")?)?;
+        Ok(variables.get("handoff_source").is_some())
+    };
+    for before in [true, false] {
+        let mut hub = hub("claude")?;
+        hub.home = hub.home.canonicalize()?;
+        seat(&hub, cli, "awaiting_handoff")?;
+        hub.variables(OWN, &mark)?;
+        let transcript = new_transcript(&hub)?;
+        let written = format!("{{}}\n{}", boundary("b1"));
+        if before {
+            std::fs::write(&transcript, &written)?;
+        }
+        let door = door(&hub);
+        let mut compact = start(&hub, "claude", cli, "compact", NEW)?;
+        compact.input["transcript_path"] = json!(transcript);
+        assert_eq!(through(&door, &compact)?, Ok(()));
+        assert!(marked(&hub)?, "the start is held, before: {before}");
+        std::fs::write(&transcript, &written)?;
+        let tool = named("claude", "PreToolUse")?;
+        let mut next = from_process(tool, hook(&hub, tool, NEW), cli);
+        next.input["transcript_path"] = json!(transcript);
+        // The first hook stores the new transcript, which the second one finds.
+        for _ in 0..2 {
+            assert_eq!(through(&door, &next)?, Ok(()));
+        }
+        assert!(!marked(&hub)?, "the start is replayed, before: {before}");
+        assert_eq!(own(&hub)?, (NEW.to_owned(), "active".to_owned()));
+        hub.variables(OWN, &mark)?;
+        assert_eq!(through(&door, &next)?, Ok(()));
+        assert!(marked(&hub)?, "it is not replayed again, before: {before}");
+        assert_eq!(stored(&hub, NEW)?, 1);
+    }
+    Ok(())
+}
+
+/// A Claude subagent has the seat's process and token, and is not the seat. Its compact start
+/// moves nothing, and its clear start cancels nothing.
+#[test]
+fn a_claude_subagents_start_changes_nothing() -> Result<()> {
+    let cli = Cli::own()?;
+    let named = named("claude", "SessionStart")?;
+    let mut wrong = Vec::new();
+    for (mode, status) in [("compact", "awaiting_handoff"), ("clear", "active")] {
+        for (field, value) in [
+            ("agent_id", "subagent-1"),
+            ("transcript_path", "/synthetic/subagents/one.jsonl"),
+        ] {
+            let hub = hub("claude")?;
+            fence(&hub)?;
+            seat(&hub, cli, status)?;
+            let mut start = start(&hub, "claude", cli, mode, NEW)?;
+            start.input[field] = json!(value);
+            wrong.extend(unrefused(&hub, named, field, &start)?);
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    Ok(())
+}
+
+/// A daemon that lost its lease moves no row for a proven compact and records no cancel for a
+/// proven clear, whether another daemon superseded it or its own fence was revoked.
+#[test]
+fn a_proven_start_after_a_lost_lease_writes_nothing() -> Result<()> {
+    let cli = Cli::own()?;
+    for source in CLIS {
+        for (mode, status) in [("compact", "awaiting_handoff"), ("clear", "active")] {
+            for revoked in [false, true] {
+                let hub = hub(source)?;
+                fence(&hub)?;
+                seat(&hub, cli, status)?;
+                if revoked {
+                    hub.pool.revoke_fence();
+                } else {
+                    sql(&hub, "UPDATE deployment_runtime SET fencing_epoch = 2")?;
+                }
+                let before = everything(&hub)?;
+                let answer = deliver(&hub, &start(&hub, source, cli, mode, NEW)?)?;
+                assert!(
+                    answer.is_err() && everything(&hub)? == before,
+                    "{source} {mode}, revoked: {revoked}: {answer:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two first hooks of one run at the same time. With one conversation both are accepted; with two
+/// the first to bind wins and the other is refused. There is one row either way.
+#[test]
+fn two_first_hooks_at_once_bind_one_conversation() -> Result<()> {
+    for named in choosers().filter(|named| named.1 == "PreToolUse") {
+        for (conversations, accepted) in [([NEW, NEW], 2), ([NEW, SECOND], 1)] {
+            let hub = spawned(named.2)?;
+            let door = door(&hub);
+            let [one, two] =
+                conversations.map(|conversation| from_run(named, hook(&hub, named, conversation)));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let (one, two) = runtime.block_on(async {
+                tokio::join!(door.execute(one.admitted()), door.execute(two.admitted()))
+            });
+            let won = [one.is_ok(), two.is_ok()];
+            let case = format!("{} {conversations:?}: {won:?}", named.2);
+            assert_eq!(won.iter().filter(|won| **won).count(), accepted, "{case}");
+            let bound = conversations[usize::from(!won[0])];
+            assert_eq!(own(&hub)?.0, bound, "{case}");
+            assert_eq!(stored(&hub, NEW)? + stored(&hub, SECOND)?, 1, "{case}");
+        }
+    }
     Ok(())
 }
 

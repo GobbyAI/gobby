@@ -16,7 +16,7 @@ use gobby_workflows::event::SessionSource;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::session_claim::{HookCaller, forbidden};
+use super::session_claim::{HookCaller, forbidden, shared_worker};
 use super::unavailable;
 use crate::hook_handlers::session_start::terminal_owner::LocalCliProof;
 use crate::hook_inbox_drain::PROVIDER_SESSION_KEYS;
@@ -43,7 +43,9 @@ fn refuse_session() -> AdapterExecutionError {
 fn chooses_conversation(source: &str) -> bool {
     matches!(
         SessionSource::from_wire(source),
-        Some(SessionSource::Codex | SessionSource::Grok | SessionSource::Droid | SessionSource::Agy)
+        Some(
+            SessionSource::Codex | SessionSource::Grok | SessionSource::Droid | SessionSource::Agy
+        )
     )
 }
 
@@ -64,6 +66,7 @@ pub(super) async fn admit(
     rows: &HookRows<'_>,
     caller: &HookCaller<'_>,
     agent: Option<&AgentClaims>,
+    header: Option<&str>,
     envelope: &Envelope,
 ) -> Result<Option<Moved>, AdapterExecutionError> {
     let input = &envelope.input_data;
@@ -73,14 +76,16 @@ pub(super) async fn admit(
         .filter(|id| !id.is_empty());
     let conversation = named.next();
     let unread = || unavailable("the run's session could not be read");
-    let Some((agent, run)) =
-        agent.and_then(|agent| Some((agent, agent.agent_run_id.as_deref()?)))
+    let Some((agent, run)) = agent.and_then(|agent| Some((agent, agent.agent_run_id.as_deref()?)))
     else {
-        // Nobody verified the run this hook claims, so it may use no session that exists.
+        // Nobody verified the run this hook claims, so it may use no session that exists but the
+        // one its header names. The claim refuses a shared worker's with its own code.
+        let header = header.and_then(|id| Uuid::parse_str(id).ok());
         if caller.agent_run
+            && shared_worker(caller, false).is_none()
             && let Some(conversation) = conversation
             && rows
-                .holds_conversation(&envelope.source, conversation)
+                .another_holds(&envelope.source, conversation, header)
                 .await
                 .map_err(|_| unread())?
         {

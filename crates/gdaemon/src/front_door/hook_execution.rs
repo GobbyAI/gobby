@@ -218,7 +218,9 @@ impl HookExecution {
             }
         } else {
             let agent = verified_agent.as_ref();
-            let moved = run_session::admit(&pool, &rows, &caller, agent, &envelope).await?;
+            let header = platform_session_id.as_deref();
+            let moved =
+                run_session::admit(&pool, &rows, &caller, agent, header, &envelope).await?;
             // Only Claude's compact start is held, under its conversation.
             if let Some(moved) = moved
                 && kind == AdapterKind::ClaudeCode

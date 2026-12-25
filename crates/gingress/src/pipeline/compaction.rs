@@ -101,7 +101,10 @@ fn main_claude(event: &HookEvent) -> bool {
 
 pub(super) fn claude_subagent(event: &HookEvent) -> bool {
     event.source == SessionSource::Claude
-        && names_subagent(event.data.get("agent_id"), event.data.get("transcript_path"))
+        && names_subagent(
+            event.data.get("agent_id"),
+            event.data.get("transcript_path"),
+        )
 }
 
 /// Whether the hook body `input` of the CLI `source` comes from a Claude subagent.
@@ -144,12 +147,10 @@ impl CompactionOwnership {
                 project,
                 session: session.to_owned(),
             };
-            let state = sessions
-                .remove(&key(from))
-                .unwrap_or_else(|| SessionState {
-                    baseline_at: Some(received_at),
-                    ..Default::default()
-                });
+            let state = sessions.remove(&key(from)).unwrap_or_else(|| SessionState {
+                baseline_at: Some(received_at),
+                ..Default::default()
+            });
             sessions.entry(key(to)).or_insert(state);
         }
     }

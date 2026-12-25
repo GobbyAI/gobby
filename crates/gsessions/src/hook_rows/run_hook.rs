@@ -55,6 +55,12 @@ pub enum RunRow {
     Refused,
 }
 
+/// The child recorded for a run, and whether the run is still going.
+pub struct RecordedRun {
+    pub child: Uuid,
+    pub active: bool,
+}
+
 impl HookRows<'_> {
     /// Decides which row the hook may use. The checks and the write share this one transaction,
     /// which an armed pool runs under its write fence.
@@ -65,18 +71,44 @@ impl HookRows<'_> {
             .map_err(DomainError::internal)
     }
 
-    /// Whether any session of `source` holds `conversation`.
-    pub async fn holds_conversation(
+    /// The child recorded for the run a queued hook names, unproven: it may only hold the hook to
+    /// that child. `None` for an unknown run and for one with no child yet.
+    pub async fn recorded_run(&self, run: Uuid) -> Result<Option<RecordedRun>, DomainError> {
+        self.pool
+            .read_snapshot(async |tx| -> Result<_, TransactionError> {
+                let row = tx
+                    .query_opt(
+                        "SELECT child_session_id, status IN ('queued', 'pending', 'running')
+                           FROM agent_runs WHERE id = $1 AND child_session_id IS NOT NULL",
+                        &[&run],
+                    )
+                    .await?;
+                Ok(match row {
+                    Some(row) => Some(RecordedRun {
+                        child: row.try_get(0)?,
+                        active: row.try_get(1)?,
+                    }),
+                    None => None,
+                })
+            })
+            .await
+            .map_err(DomainError::internal)
+    }
+
+    /// Whether a session of `source` other than `named` holds `conversation`.
+    pub async fn another_holds(
         &self,
         source: &str,
         conversation: &str,
+        named: Option<Uuid>,
     ) -> Result<bool, DomainError> {
         self.pool
             .read_snapshot(async |tx| -> Result<_, TransactionError> {
                 Ok(tx
                     .query_opt(
-                        "SELECT 1 FROM sessions WHERE source = $1 AND external_id = $2 LIMIT 1",
-                        &[&source, &conversation],
+                        "SELECT 1 FROM sessions WHERE source = $1 AND external_id = $2
+                            AND id IS DISTINCT FROM $3 LIMIT 1",
+                        &[&source, &conversation, &named],
                     )
                     .await?
                     .is_some())

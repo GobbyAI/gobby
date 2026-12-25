@@ -82,6 +82,25 @@ fn a_replayed_first_hook_that_names_only_its_run_creates_no_row() -> Result<()> 
     })
 }
 
+/// A queued hook held to a run waits only while it can still run: it stays while the run and its
+/// child go on, and is archived once either has ended. It changes no session.
+#[test]
+fn a_replay_held_to_a_run_is_archived_once_the_run_or_its_child_ends() -> Result<()> {
+    let kept = replayed(("codex", "PreCompact", "PreCompact"), OWN, false)?;
+    assert!(kept.queued, "the run goes on");
+    let ends = [
+        format!("UPDATE agent_runs SET status = 'success' WHERE id = '{RUN}'"),
+        format!("UPDATE sessions SET status = 'expired' WHERE id = '{OWN}'"),
+    ];
+    for end in &ends {
+        each_hook(|named| {
+            let after = replayed_after(named, OWN, false, end)?;
+            Ok(!after.queued && !after.ran && after.sessions == [(OWN.to_owned(), OWN.to_owned())])
+        })?;
+    }
+    Ok(())
+}
+
 /// Fails with every hook for which `holds` is false.
 fn each_hook(holds: impl Fn((&str, &str, &str)) -> Result<bool>) -> Result<()> {
     let mut wrong = Vec::new();
@@ -100,6 +119,8 @@ fn each_hook(holds: impl Fn((&str, &str, &str)) -> Result<bool>) -> Result<()> {
 struct After {
     /// The replay ran the hook and settled it.
     ran: bool,
+    /// The hook is still in the inbox.
+    queued: bool,
     /// Every stored session with its conversation.
     sessions: Vec<(String, String)>,
 }
@@ -107,6 +128,16 @@ struct After {
 /// Queues the hook `named` of [`CONVERSATION`] and runs the recovery drain, with `stored` as the
 /// conversation of the run's row.
 fn replayed(named: (&str, &str, &str), stored: &str, launch_id: bool) -> Result<After> {
+    replayed_after(named, stored, launch_id, "")
+}
+
+/// [`replayed`], once `change` has been made to the stored rows.
+fn replayed_after(
+    named: (&str, &str, &str),
+    stored: &str,
+    launch_id: bool,
+    change: &str,
+) -> Result<After> {
     const ENVELOPE: &str = "n-1799999999999-run-first-hook";
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     with_hook_database_on(&mut runtime, async |pool| {
@@ -118,6 +149,7 @@ fn replayed(named: (&str, &str, &str), stored: &str, launch_id: bool) -> Result<
             json!({"id": PROJECT, "name": "run-first-hook"}).to_string(),
         )?;
         seed(&pool, named.0, stored).await?;
+        pool.get().await?.batch_execute(change).await?;
         let fixture = PeriodicInboxFixture::new(home.path(), Arc::clone(&pool)).await?;
         let envelope = envelope(fixture.hub, &checkout, named, CONVERSATION, launch_id);
         fs::write(
@@ -144,6 +176,7 @@ fn replayed(named: (&str, &str, &str), stored: &str, launch_id: bool) -> Result<
             ran: Ledger::new(fixture.inbox.clone())
                 .is_processed(ENVELOPE)
                 .await?,
+            queued: fixture.inbox.join(format!("{ENVELOPE}.json")).exists(),
             sessions: sessions(&pool).await?,
         };
         fixture.shutdown().await;
