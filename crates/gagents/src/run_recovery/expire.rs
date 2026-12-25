@@ -2,7 +2,7 @@
 //! as Python's step does. Each session has its own transaction, so one that cannot expire holds
 //! back no other and a pass that is cut off keeps what it did.
 
-use gobby_sessions::mutate::expire_run_session_in;
+use gobby_sessions::mutate::{RunSessionSnapshot, expire_run_session_in};
 use gobby_tasks::write::WriteError;
 use gobby_tasks::write::sweep::LIVE_STATUSES;
 use uuid::Uuid;
@@ -10,7 +10,8 @@ use uuid::Uuid;
 use super::{ENDED, Pass, PassOutcome, col, settled_row};
 
 /// The live sessions of ended runs.
-const SESSIONS: &str = "SELECT r.id, r.status, r.terminal_reason, r.resume_metadata_json, s.id
+const SESSIONS: &str = "SELECT r.id, r.status, r.terminal_reason, r.resume_metadata_json,
+            s.id, s.status, s.updated_at
      FROM agent_runs r JOIN sessions s ON s.agent_run_id = r.id
      WHERE r.status = ANY($1) AND s.status = ANY($2)
      ORDER BY r.id, s.id";
@@ -28,7 +29,7 @@ pub(super) async fn expire(pass: &Pass<'_>, outcome: &mut PassOutcome) {
         }
     };
     for (run, session) in sessions {
-        match expire_one(pass, run, session).await {
+        match expire_one(pass, run, &session).await {
             Ok(expired) => outcome.expired += expired,
             Err(error) => {
                 let refusal = match &error {
@@ -39,13 +40,17 @@ pub(super) async fn expire(pass: &Pass<'_>, outcome: &mut PassOutcome) {
                     outcome.fail(error);
                     return;
                 };
-                tracing::warn!(session_id = %session, sqlstate, "a session could not be expired");
+                tracing::warn!(session_id = %session.id, sqlstate, "a session could not be expired");
             }
         }
     }
 }
 
-async fn expire_one(pass: &Pass<'_>, run: Uuid, session: Uuid) -> Result<u64, WriteError> {
+async fn expire_one(
+    pass: &Pass<'_>,
+    run: Uuid,
+    session: &RunSessionSnapshot,
+) -> Result<u64, WriteError> {
     pass.pool
         .fenced_transaction(None, async |tx| match tx.query_opt(RUN, &[&run]).await? {
             Some(row) if settled_row(&row, 0)? => {
@@ -56,13 +61,20 @@ async fn expire_one(pass: &Pass<'_>, run: Uuid, session: Uuid) -> Result<u64, Wr
         .await
 }
 
-async fn read(pass: &Pass<'_>) -> Result<Vec<(Uuid, Uuid)>, WriteError> {
+async fn read(pass: &Pass<'_>) -> Result<Vec<(Uuid, RunSessionSnapshot)>, WriteError> {
     pass.pool
         .transaction(None, async |tx| {
             let mut sessions = Vec::new();
             for row in tx.query(SESSIONS, &[&ENDED, &LIVE_STATUSES]).await? {
                 if settled_row(&row, 1)? {
-                    sessions.push((col(&row, 0)?, col(&row, 4)?));
+                    sessions.push((
+                        col(&row, 0)?,
+                        RunSessionSnapshot {
+                            id: col(&row, 4)?,
+                            status: col(&row, 5)?,
+                            updated_at: col(&row, 6)?,
+                        },
+                    ));
                 }
             }
             Ok(sessions)

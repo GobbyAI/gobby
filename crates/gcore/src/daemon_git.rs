@@ -168,6 +168,17 @@ impl DaemonGit {
         git
     }
 
+    /// Derive a runner that sets the named `vars` on top of this one's environment.
+    /// A request with an explicit environment still uses that environment.
+    pub fn with_variables<const N: usize>(&self, vars: [(&str, &str); N]) -> Self {
+        let mut git = self.clone();
+        for (name, value) in vars {
+            git.base_env.retain(|(known, _)| known != name);
+            git.base_env.push((name.into(), value.into()));
+        }
+        git
+    }
+
     /// Run one command to completion and return its full stdout and stderr.
     pub async fn run(&self, request: GitRequest) -> GitOutcome {
         let GitRequest {

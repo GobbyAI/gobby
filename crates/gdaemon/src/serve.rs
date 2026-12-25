@@ -328,6 +328,8 @@ fn door_state(
 mod admin_ports;
 #[cfg(any(unix, windows))]
 mod ai;
+#[cfg(any(unix, windows))]
+mod code_index_edit;
 mod doors;
 pub(crate) mod drain;
 #[cfg(any(unix, windows))]

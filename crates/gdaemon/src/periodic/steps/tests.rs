@@ -1,8 +1,10 @@
 //! The static table against the loop list it is written from.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
 use serde_json::Value;
 
 use super::{groups, python_rule};
@@ -150,15 +152,37 @@ fn table_equals_the_loop_list() {
     }
 }
 
+/// A family context over a serve pool that never connects: some cuts are active only with one.
+fn family_with_serve_pool() -> FamilyContext {
+    let pool = crate::native_pools::build_serve("postgresql://127.0.0.1:1/loop_list_fixture")
+        .expect("build a lazy serve pool");
+    let unconfigured = FamilyContext::unconfigured();
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    FamilyContext::new(ContextParts {
+        publisher: unconfigured.publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::new(pool)),
+        config,
+        home: "/unused".into(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Default::default(),
+    })
+}
+
 #[test]
 fn native_cuts_match_the_loop_list() {
     let list: Value = serde_json::from_str(LOOP_LIST).expect("the loop list parses");
     let groups = list["groups"].as_array().expect("the loop list has groups");
+    let family = family_with_serve_pool();
     let context = NativeContext {
         database_url: "",
         home: Path::new("/unused"),
         fence: None,
-        family: None,
+        family: Some(&family),
         native_families: None,
         clock: None,
     };
