@@ -432,6 +432,72 @@ async fn smtp_tls_policy() {
 }
 
 #[tokio::test]
+async fn smtp_refused_starttls_sends_no_auth_and_does_not_reconnect() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        stream
+            .get_mut()
+            .write_all(b"220 fixture ESMTP\r\n")
+            .await
+            .unwrap();
+        let mut command = String::new();
+        stream.read_line(&mut command).await.unwrap();
+        assert!(command.starts_with("EHLO "));
+        stream
+            .get_mut()
+            .write_all(b"250-fixture\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n")
+            .await
+            .unwrap();
+        command.clear();
+        stream.read_line(&mut command).await.unwrap();
+        assert_eq!(command, "STARTTLS\r\n");
+        stream
+            .get_mut()
+            .write_all(b"454 TLS unavailable\r\n")
+            .await
+            .unwrap();
+        command.clear();
+        if stream.read_line(&mut command).await.unwrap() != 0 {
+            assert!(
+                command == "QUIT\r\n",
+                "only QUIT is allowed after a refused upgrade"
+            );
+            stream.get_mut().write_all(b"221 bye\r\n").await.unwrap();
+        }
+        let mut after_refusal = Vec::new();
+        stream.read_to_end(&mut after_refusal).await.unwrap();
+        assert!(
+            after_refusal.is_empty(),
+            "client must close before sending credentials"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let unused_smtp = FakeSmtp::serve([]);
+    let mut config = channel(&unused_smtp);
+    config.config_json.insert("smtp_port".into(), json!(587));
+    let error = adapter(64)
+        .probe_on_test_port(&config, &Secrets::default(), port)
+        .await
+        .expect_err("a refused upgrade cannot fall back to plaintext");
+    tokio::time::timeout(Duration::from_secs(5), peer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_redacted(&error);
+    assert!(unused_smtp.finish().is_empty());
+}
+
+#[tokio::test]
 async fn plain_envelope_and_destination_precedence() {
     let smtp = FakeSmtp::serve([]);
     let http = FakeHttp::serve(vec![
