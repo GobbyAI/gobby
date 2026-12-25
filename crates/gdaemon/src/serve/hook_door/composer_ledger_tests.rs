@@ -366,6 +366,26 @@ mod native_release {
     }
 
     #[test]
+    fn verified_release_accepts_a_bound_target_in_another_project() -> Result<()> {
+        with_bound_terminal(|pool, caller| async move {
+            let fixture = NativeFixture::new(pool, caller)?;
+            fixture
+                .change(&format!(
+                    "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Other');
+                 UPDATE sessions SET project_id = '{OTHER_PROJECT}' WHERE id = '{TARGET}';
+                 UPDATE terminals SET project_id = '{OTHER_PROJECT}' WHERE id = '{TERMINAL}'"
+                ))
+                .await?;
+            let response = fixture.release(fixture.caller.clone(), TARGET).await?;
+            assert_eq!(response["terminal_id"], TERMINAL);
+            let ledger = fixture.ledger.lock().await;
+            assert_eq!(ledger.read(TERMINAL), ComposerRead::Empty);
+            assert!(matches!(ledger.read(OTHER_PANE), ComposerRead::Held { .. }));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn verified_agent_can_release_a_target_by_alias() -> Result<()> {
         with_bound_terminal(|pool, caller| async move {
             let fixture = NativeFixture::new(pool, caller)?;
@@ -439,6 +459,14 @@ mod native_release {
             (
                 "stale target",
                 format!("UPDATE sessions SET status = 'expired' WHERE id = '{TARGET}'"),
+            ),
+            (
+                "inactive caller",
+                format!("UPDATE sessions SET status = 'stopped' WHERE id = '{CALLER}'"),
+            ),
+            (
+                "inactive target",
+                format!("UPDATE sessions SET status = 'stopped' WHERE id = '{TARGET}'"),
             ),
             (
                 "foreign caller",

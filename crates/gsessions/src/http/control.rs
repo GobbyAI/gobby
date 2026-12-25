@@ -218,21 +218,22 @@ mod composer_release_tests {
     impl ComposerRelease for Owner {
         fn release<'a>(
             &'a self,
-            _session_id: &'a str,
-            _caller_session_id: Option<&'a str>,
+            session_id: &'a str,
+            caller_session_id: Option<&'a str>,
         ) -> BoxFut<'a, Result<String, DomainError>> {
-            Box::pin(async { Err(DomainError::new(DomainErrorClass::Forbidden, "unverified")) })
+            assert_eq!(session_id, TARGET);
+            assert_ne!(caller_session_id, Some(TARGET));
+            Box::pin(async { Ok("fixture-terminal".into()) })
         }
 
         fn release_verified<'a>(
             &'a self,
-            session_id: &'a str,
-            caller_session_id: Option<&'a str>,
+            _session_id: &'a str,
+            _caller_session_id: Option<&'a str>,
             verified: Option<VerifiedComposerCaller>,
         ) -> BoxFut<'a, Result<String, DomainError>> {
             assert!(verified.is_none(), "HTTP header cannot supply a principal");
-            assert_eq!(caller_session_id, Some(CALLER));
-            self.release(session_id, caller_session_id)
+            Box::pin(async { Err(DomainError::new(DomainErrorClass::Forbidden, "unverified")) })
         }
     }
 
@@ -247,8 +248,8 @@ mod composer_release_tests {
     }
 
     #[tokio::test]
-    async fn a_session_header_does_not_authorize_native_release() {
-        let parts = request(Caller::ApiKey {
+    async fn operator_release_uses_http_admission_and_the_header_only_vetoes_self_release() {
+        let mut parts = request(Caller::ApiKey {
             user_id: "fixture".into(),
             machine_id: "fixture".into(),
             key_id: "fixture".into(),
@@ -256,13 +257,13 @@ mod composer_release_tests {
         assert!(refused(&parts).is_none());
         let owner = ComposerReleasePort(Arc::new(Owner));
         assert_eq!(
-            release_from_http(&parts, TARGET, &owner).await.status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
             release_from_http(&parts, CALLER, &owner).await.status(),
             StatusCode::FORBIDDEN
         );
+        let with_header = release_from_http(&parts, TARGET, &owner).await.status();
+        parts.headers.remove("x-gobby-session-id");
+        let sessionless = release_from_http(&parts, TARGET, &owner).await.status();
+        assert_eq!((with_header, sessionless), (StatusCode::OK, StatusCode::OK));
     }
 
     #[test]
