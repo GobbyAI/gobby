@@ -153,6 +153,8 @@ impl GatewayPolicy {
             HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(row.project_id)),
             hook_definition_reads(Arc::clone(&self.pool))(),
         );
+        let mut tasks =
+            HookRuleTaskQueries::new(&self.pool, ProjectScope::Confined(row.project_id));
         let outcome = self
             .driver
             .evaluate(DriverInput {
@@ -167,6 +169,7 @@ impl GatewayPolicy {
                 admission: &mut NoAdmission,
                 ownership: None,
                 session_queries: Some(&mut helpers),
+                task_queries: Some(&mut tasks),
             })
             .await
             .map_err(|error| match error {

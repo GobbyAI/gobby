@@ -265,7 +265,9 @@ async fn the_monolith_helper_reads_the_resolved_project_path() {
     );
     assert_eq!(
         outcome.response.reason.as_deref(),
-        Some("Over the ceiling: src/fixture_big.py"),
+        Some(
+            "Rule enforced by Gobby: [fixture-monolith-gate]\nOver the ceiling: src/fixture_big.py"
+        ),
     );
 }
 
@@ -344,10 +346,11 @@ impl TaskQueries for FixtureTasks {
 /// durable waits.
 async fn deliver_turn_end(rule: StoredRule, waits: WaitFixture) -> DriverOutcome {
     let probe = Arc::new(Probe::default());
-    probe.persisted.lock().expect("fixture variables").extend([(
-        "fixture_refs".to_owned(),
-        json!(["#1", "#2", "#3"]),
-    )]);
+    probe
+        .persisted
+        .lock()
+        .expect("fixture variables")
+        .extend([("fixture_refs".to_owned(), json!(["#1", "#2", "#3"]))]);
     let driver = subject(vec![rule], probe, Arc::new(lifecycle(Seams::default())));
     let mut hook = event(SessionSource::Claude);
     hook.event_type = HookEventType::Stop;

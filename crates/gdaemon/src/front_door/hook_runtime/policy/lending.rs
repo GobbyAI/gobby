@@ -231,6 +231,10 @@ impl RuleDriver for LendingDriver {
                                      + Send
                              )
                 }),
+                task_queries: input.task_queries.as_deref_mut().map(|queries| {
+                    queries
+                        as &mut (dyn gobby_workflows::condition::rule_queries::TaskQueries + Send)
+                }),
                 ownership: if event_kind == HookEventType::BeforeTool {
                     input.ownership.take().or_else(|| {
                         checkout.as_ref().map(|path| DeliveryOwnership {
