@@ -195,14 +195,21 @@ fn scoped_env(overlay: &ProviderEnvironment) -> EnvPolicy<'static> {
             .copied()
             .chain([
                 "TMPDIR",
+                "TMP",
+                "TEMP",
                 "LANG",
                 "LC_ALL",
+                "LC_CTYPE",
+                "LC_MESSAGES",
                 "TZ",
                 "SSL_CERT_FILE",
                 "SSL_CERT_DIR",
                 "REQUESTS_CA_BUNDLE",
                 "CURL_CA_BUNDLE",
+                "XDG_CACHE_HOME",
                 "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_RUNTIME_DIR",
                 "XDG_STATE_HOME",
             ])
             .collect()
