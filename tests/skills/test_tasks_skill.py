@@ -179,18 +179,13 @@ def test_handoff_guidance_preserves_friction_without_historical_overflow(
     assert "optional Markdown progress log" not in content
 
 
-def test_handoff_feedback_precedes_handoff_without_duplicate_epoch_submission() -> None:
+def test_handoff_guidance_keeps_feedback_voluntary() -> None:
     content = HANDOFFS_PATH.read_text()
     prompt = HANDOFF_PROMPT_PATH.read_text()
-    assert "submit the epoch's feedback first" in content
-    assert "`feedback(observations=[])`" in content
-    assert "duplicate acknowledgment for the same epoch" in content
-    assert "human-reviewed" in content
-    assert content.index("`feedback(observations=[])`") < content.index(
-        "Interactive sessions call `set_handoff` last."
-    )
-    assert "gobby-sessions:feedback first" in prompt
-    assert prompt.index("gobby-sessions:feedback first") < prompt.index("set_handoff last")
+    assert "Use `gobby-sessions:feedback` for voluntary feedback" in content
+    assert "Interactive sessions call `set_handoff` last." in content
+    assert "Call set_handoff last." in prompt
+    assert "feedback" not in prompt
 
 
 def test_brevity_uses_normal_prose_for_structured_handoffs() -> None:

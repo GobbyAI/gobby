@@ -766,7 +766,6 @@ fn reserved_variable_write_is_refused() {
         "grok_pending_delivery",
         "grok_pending_turn_context",
         "listed_servers",
-        "max_consecutive_blocked_tool_attempts",
         "open_tool_errors",
         "servers_listed",
         "step_workflow_complete",

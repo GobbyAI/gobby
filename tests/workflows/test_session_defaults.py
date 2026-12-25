@@ -209,7 +209,6 @@ variables:
             "mode_level",
             "stop_attempts",
             "max_stop_attempts",
-            "max_consecutive_blocked_tool_attempts",
             "task_claimed",
             "active_task_id",
             "task_edited_files",

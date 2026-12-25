@@ -2,9 +2,7 @@
 description: Guidance for authoring a bounded current-epoch continuation handoff
 ---
 Persist a structured handoff, then compact the current session in place.
-Submit any required survey separately through
-gobby-sessions:feedback first, then call set_handoff last.
-Feedback is checked before content limits. set_handoff accepts no clear_session selector.
+Call set_handoff last. It accepts no clear_session selector.
 
 All sections share a hard limit of 10,000 JSON-escaped characters, measured as
 len(json.dumps(rendered_markdown)), including headings, list formatting, escaping,
@@ -23,9 +21,8 @@ lesson is required. notes holds other necessary live context; references locates
 found_work lists findings placed on the found-work ladder as {finding, disposition, ref}:
 fixed with the #N task this session or a spawned descendant claimed or closed,
 escalated with the active owner session ref after send_message, or filed-task with
-the rung-3 #N task this session created. An entry not marked fixed re-arms the
-continuing session's found-work gate; a finding with no disposition belongs in the
-ladder, not the handoff.
+the rung-3 #N task this session created. Give each finding a disposition through
+the found-work ladder before adding it to the handoff.
 
 Never copy earlier reflections into a new handoff; copied observations inflate
 apparent recurrence in future daily synthesis. Record another occurrence only when
