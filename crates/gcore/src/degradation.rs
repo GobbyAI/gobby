@@ -105,11 +105,20 @@ pub fn redact_database_url(database_url: &str) -> String {
     printable_postgres_uri(database_url.trim()).unwrap_or_else(|| REDACTED_DATABASE_URL.into())
 }
 
-/// Secret patterns of `src/gobby/utils/terminal_output.py`, in Python's order: specific
-/// secrets first, then generic key/value assignments. The home rewrite runs after them.
+/// Two token forms that only this side redacts, then the secret patterns of
+/// `src/gobby/utils/terminal_output.py` in Python's order: specific secrets first, then
+/// generic key/value assignments. The home rewrite runs after them.
 static TERMINAL_SECRET_PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
     std::sync::LazyLock::new(|| {
         [
+            // JWTs and Google OAuth access tokens. First, because a later pattern can match
+            // inside one and break it up, which would leave the rest readable. The shortest
+            // JWT header, `{"alg":"none"}`, has 16 characters after `eyJ`.
+            (
+                r"\beyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+                "eyJ<redacted>",
+            ),
+            (r"\bya29\.[A-Za-z0-9._-]{16,}", "ya29.<redacted>"),
             // OpenAI / Anthropic style keys: sk-..., sk-proj-..., sk-ant-...
             (r"sk-[A-Za-z0-9][A-Za-z0-9_-]{15,}", "sk-<redacted>"),
             // GitHub tokens: ghp_, gho_, ghu_, ghs_, ghr_, github_pat_
