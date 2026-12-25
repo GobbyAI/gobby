@@ -747,6 +747,74 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
 }
 
 #[test]
+fn no_worker_start_keeps_the_landed_import_off_by_default() -> Result<()> {
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    seed(&mut client(run.url())?, true)?;
+    let root = FixtureRoot::new(run.url());
+    write_startup_pipeline(&root)?;
+    let _boot = boot(&root, "landed-default-off");
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
+    assert_eq!(
+        count(
+            &run,
+            "SELECT count(*) FROM pipeline_definitions WHERE name = 'startup-fixture'"
+        )?,
+        0
+    );
+    Ok(())
+}
+
+fn write_startup_pipeline(root: &FixtureRoot) -> Result<()> {
+    let pipelines = root.path().join("workflows/pipelines");
+    std::fs::create_dir_all(&pipelines)?;
+    std::fs::write(
+        pipelines.join("startup-fixture.yaml"),
+        "name: startup-fixture\ntype: pipeline\nsteps:\n  - id: sample\n    exec: echo sample\n",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn no_worker_start_imports_landed_definitions_after_template_publication() -> Result<()> {
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let root = FixtureRoot::new(run.url());
+    write_startup_pipeline(&root)?;
+    database.batch_execute(
+        "CREATE TABLE fixture_import_audit (after_templates bool NOT NULL);
+         CREATE FUNCTION fixture_count_import() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO fixture_import_audit
+           SELECT EXISTS (SELECT 1 FROM pipeline_definitions WHERE name <> NEW.name);
+           RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER fixture_count_import
+           AFTER INSERT OR UPDATE ON pipeline_definitions
+           FOR EACH ROW WHEN (NEW.name = 'startup-fixture')
+           EXECUTE FUNCTION fixture_count_import();",
+    )?;
+    let mut boot = boot_with(&root, "landed-start", &fixture_path(), |command| {
+        command.arg("--publish-embedded-templates");
+    });
+    assert_admitted_without_a_worker(&root, root.ports.http, &run)?;
+    wait_for_embedded_publication(&mut boot, &root, "landed-start")?;
+    let rows = database.query("SELECT after_templates FROM fixture_import_audit", &[])?;
+    assert_eq!(rows.len(), 1, "the native importer writes once");
+    assert!(
+        rows[0].get::<_, bool>(0),
+        "templates publish before the landed import"
+    );
+    assert!(!root.path().join("backend-started").exists());
+    Ok(())
+}
+
+#[test]
 fn native_startup_passes_agent_and_rule_literals_to_the_combined_extractor() -> Result<()> {
     static SAW: AtomicU8 = AtomicU8::new(0);
     const AGENT: u8 = 1;
