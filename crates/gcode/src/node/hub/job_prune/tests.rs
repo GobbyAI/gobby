@@ -330,6 +330,90 @@ fn scheduled_prune_rechecks_lease_before_its_next_effect() {
 }
 
 #[test]
+fn scheduled_prune_preserves_selectors_and_cleanup_ledger_on_stale_lease() {
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    let registered = seed_checkout(&mut conn, root.path());
+    let unregistered = Uuid::new_v4();
+    let machine = db::id_param(MACHINE).expect("hub machine");
+    let missing = root.path().join("missing");
+    let path = missing.to_str().expect("fixture root");
+    conn.execute(
+        "INSERT INTO code_indexed_projects (id) VALUES ($1)",
+        &[&unregistered],
+    )
+    .expect("unregistered index");
+    conn.execute(
+        "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+         VALUES ($1, $2, $3)",
+        &[&machine, &unregistered, &path],
+    )
+    .expect("unregistered selector");
+    conn.execute(
+        "UPDATE code_indexed_project_states SET root_path = $1 WHERE project_id = $2::text::uuid",
+        &[&path, &registered],
+    )
+    .expect("missing registered root");
+    seed_lease(&mut conn);
+
+    let result = prune_scheduled(
+        run.url(),
+        &hub(),
+        2,
+        &WriteFence::new(DEPLOYMENT, 1),
+        || false,
+    );
+    let counts = conn
+        .query_one(
+            "SELECT (SELECT count(*) FROM code_indexed_project_states),
+                    (SELECT count(*) FROM code_indexed_projects),
+                    (SELECT count(*) FROM code_index_projection_cleanup_pending),
+                    (SELECT count(*) FROM code_index_prune_dirty_projects)",
+            &[],
+        )
+        .expect("read selector and retry state");
+    assert_eq!(
+        (
+            counts.get::<_, i64>(0),
+            counts.get::<_, i64>(1),
+            counts.get::<_, i64>(2),
+            counts.get::<_, i64>(3)
+        ),
+        (2, 2, 0, 0)
+    );
+    assert!(result.is_err(), "stale reconciliation must fail closed");
+}
+
+#[test]
+fn scheduled_prune_checks_authority_before_clearing_dirty_state() {
+    let run = run_database();
+    let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+    let root = tempfile::tempdir().expect("fixture checkout");
+    let project = seed_checkout(&mut conn, root.path());
+    seed_lease(&mut conn);
+    conn.execute(
+        "INSERT INTO code_index_prune_dirty_projects (machine_id, project_id, root_path, reason)
+         VALUES ($1::text::uuid, $2::text::uuid, $3, 'operator_prune_failed')",
+        &[&MACHINE, &project, &root.path().to_str().expect("fixture path")],
+    )
+    .expect("seed dirty row");
+    let result = prune_scheduled(
+        run.url(),
+        &hub(),
+        2,
+        &WriteFence::new(DEPLOYMENT, 1),
+        || false,
+    );
+    let dirty = conn
+        .query_one("SELECT count(*) FROM code_index_prune_dirty_projects", &[])
+        .expect("remaining dirty state")
+        .get::<_, i64>(0);
+    assert_eq!(dirty, 1);
+    assert!(result.is_err(), "stale cleanup must fail closed");
+}
+
+#[test]
 fn prune_all_defers_skips_and_ignores_foreign_rows() {
     let run = run_database();
     let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
