@@ -3,20 +3,30 @@
 
 use super::*;
 
+fn worktree_of(run: Uuid) -> Uuid {
+    Uuid::from_u128(run.as_u128() + 30_000)
+}
+
+fn clone_of(run: Uuid) -> Uuid {
+    Uuid::from_u128(run.as_u128() + 40_000)
+}
+
 async fn bind(world: &World<'_>, run: Uuid) {
     let child = child_of(run);
+    let tree = worktree_of(run);
+    let clone = clone_of(run);
     execute(
         world.pool,
         &format!(
             "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path,
                                     agent_session_id, status)
-             VALUES ('{run}', '{PROJECT}', '{MACHINE}', 'fixture-{run}', '/tree/{run}',
+             VALUES ('{tree}', '{PROJECT}', '{MACHINE}', 'fixture-{run}', '/tree/{run}',
                      '{child}', 'active');
              INSERT INTO clones (id, project_id, machine_id, branch_name, clone_path,
                                  agent_session_id, status)
-             VALUES ('{run}', '{PROJECT}', '{MACHINE}', 'fixture-{run}', '/clone/{run}',
+             VALUES ('{clone}', '{PROJECT}', '{MACHINE}', 'fixture-{run}', '/clone/{run}',
                      '{child}', 'active');
-             UPDATE agent_runs SET worktree_id = '{run}', clone_id = '{run}' WHERE id = '{run}'"
+             UPDATE agent_runs SET worktree_id = '{tree}', clone_id = '{clone}' WHERE id = '{run}'"
         ),
     )
     .await;
@@ -28,7 +38,7 @@ async fn claimable_rows(world: &World<'_>, run: Uuid) -> (u64, u64) {
         .execute(
             "UPDATE worktrees SET agent_session_id = $2
              WHERE id = $1 AND agent_session_id IS NULL",
-            &[&run, &PARENT],
+            &[&worktree_of(run), &PARENT],
         )
         .await
         .expect("claim worktree");
@@ -36,7 +46,7 @@ async fn claimable_rows(world: &World<'_>, run: Uuid) -> (u64, u64) {
         .execute(
             "UPDATE clones SET agent_session_id = $2
              WHERE id = $1 AND agent_session_id IS NULL",
-            &[&run, &PARENT],
+            &[&clone_of(run), &PARENT],
         )
         .await
         .expect("claim clone");
@@ -44,6 +54,10 @@ async fn claimable_rows(world: &World<'_>, run: Uuid) -> (u64, u64) {
 }
 
 async fn assert_still_bound(world: &World<'_>, run: Uuid) {
+    assert_owner(world, run, child_of(run)).await;
+}
+
+async fn assert_owner(world: &World<'_>, run: Uuid, owner: Uuid) {
     let row = world
         .pool
         .get()
@@ -51,13 +65,13 @@ async fn assert_still_bound(world: &World<'_>, run: Uuid) {
         .expect("read connection")
         .query_one(
             "SELECT w.agent_session_id, c.agent_session_id
-             FROM worktrees w JOIN clones c ON c.id = w.id WHERE w.id = $1",
-            &[&run],
+             FROM worktrees w CROSS JOIN clones c WHERE w.id = $1 AND c.id = $2",
+            &[&worktree_of(run), &clone_of(run)],
         )
         .await
         .expect("bindings");
-    assert_eq!(row.get::<_, Uuid>(0), child_of(run));
-    assert_eq!(row.get::<_, Uuid>(1), child_of(run));
+    assert_eq!(row.get::<_, Uuid>(0), owner);
+    assert_eq!(row.get::<_, Uuid>(1), owner);
 }
 
 #[test]
@@ -74,6 +88,26 @@ fn the_sweep_releases_only_the_ended_runs_bindings() {
         assert_eq!(pass.ended, [ended]);
         assert_still_bound(world, live).await;
         assert_eq!(claimable_rows(world, ended).await, (1, 1));
+    });
+}
+
+#[test]
+fn the_sweep_preserves_bindings_reassigned_during_capture() {
+    fixture(async |world| {
+        let run = world.run(1, healthy()).await;
+        let tree = worktree_of(run);
+        let clone = clone_of(run);
+        let pane = Pane::new(Presence::Gone).meanwhile(format!(
+            "UPDATE worktrees SET agent_session_id = '{PARENT}' WHERE id = '{tree}';
+             UPDATE clones SET agent_session_id = '{PARENT}' WHERE id = '{clone}'"
+        ));
+        world.terminal(run, pane).await;
+        bind(world, run).await;
+
+        let pass = world.pass(&mut UnhealthySweep::default()).await;
+
+        assert_eq!(pass.ended, [run]);
+        assert_owner(world, run, PARENT).await;
     });
 }
 
