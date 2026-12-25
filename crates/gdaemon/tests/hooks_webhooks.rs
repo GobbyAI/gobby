@@ -240,14 +240,17 @@ impl Rows {
                 .push(format!("{name}: expected {want} observed {got}"));
         }
     }
+}
 
-    fn finish(self) {
+macro_rules! assert_webhook_rows {
+    ($rows:expr) => {{
+        let mismatches = $rows.mismatches;
         assert!(
-            self.mismatches.is_empty(),
+            mismatches.is_empty(),
             "webhook rows differ:\n{}",
-            self.mismatches.join("\n")
+            mismatches.join("\n")
         );
-    }
+    }};
 }
 
 /// One HTTP request a loopback listener read.
@@ -448,7 +451,7 @@ async fn global_list_shows_only_url_scheme_host_and_port() {
             .await;
         rows.check(caller, listed.clone(), observe(response).await);
     }
-    rows.finish();
+    assert_webhook_rows!(rows);
 }
 
 const REDIRECT_NAME: &str = "synthetic-webhook-redirect";
@@ -572,7 +575,7 @@ fn test_route_uses_delivery_transport_single_attempt_and_no_redirect() {
                 json!(first.header("x-synthetic-webhook")),
             );
         }
-        rows.finish();
+        assert_webhook_rows!(rows);
     });
 }
 
@@ -618,7 +621,7 @@ async fn confined_webhook_test_door_refuses_before_effects() {
         json!(0),
         json!(target.connections()),
     );
-    rows.finish();
+    assert_webhook_rows!(rows);
 }
 
 /// Every log line the process writes at DEBUG or above.
@@ -678,7 +681,7 @@ fn sentinel_case(
     endpoint: impl FnOnce(SocketAddr) -> Value,
     sentinel: &str,
     public_error: &str,
-) {
+) -> Rows {
     let logs = Captured::default();
     let writer = logs.clone();
     tracing_subscriber::fmt()
@@ -730,8 +733,8 @@ fn sentinel_case(
             json!([]),
             json!(files_containing(home.path(), sentinel)),
         );
-        rows.finish();
-    });
+        rows
+    })
 }
 
 /// A `RequestError` (webhooks.py:153-160). The header value breaks HTTP framing, so httpx
@@ -740,7 +743,7 @@ fn sentinel_case(
 #[test]
 fn test_route_diagnostics_omit_request_exception_sentinel() {
     let sentinel = "webhook-request-sentinel-4b1d";
-    sentinel_case(
+    let rows = sentinel_case(
         "synthetic-webhook-request-error",
         |addr| {
             json!({
@@ -752,6 +755,7 @@ fn test_route_diagnostics_omit_request_exception_sentinel() {
         sentinel,
         "Request failed",
     );
+    assert_webhook_rows!(rows);
 }
 
 /// An unexpected exception (webhooks.py:163-165). The host is shaped like an IPv4 address
@@ -764,7 +768,7 @@ fn test_route_diagnostics_omit_request_exception_sentinel() {
 #[test]
 fn test_route_diagnostics_omit_unexpected_exception_sentinel() {
     let sentinel = "999.431.867.255";
-    sentinel_case(
+    let rows = sentinel_case(
         "synthetic-webhook-unexpected-error",
         |_| {
             json!({
@@ -775,6 +779,7 @@ fn test_route_diagnostics_omit_unexpected_exception_sentinel() {
         sentinel,
         "Webhook test failed",
     );
+    assert_webhook_rows!(rows);
 }
 
 /// httpx verifies the endpoint's certificate by default. A loopback endpoint presenting a
@@ -847,7 +852,7 @@ async fn test_route_rejects_untrusted_loopback_certificate() {
         json!(0),
         json!(requests.load(Ordering::SeqCst)),
     );
-    rows.finish();
+    assert_webhook_rows!(rows);
 }
 
 /// A loopback listener that accepts and reads but never answers, holding every connection.
@@ -964,5 +969,5 @@ async fn test_route_fixed_failure_bodies_match_python() {
         json!(1),
         json!(silent_connections.load(Ordering::SeqCst)),
     );
-    rows.finish();
+    assert_webhook_rows!(rows);
 }
