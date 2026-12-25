@@ -150,7 +150,8 @@ fn membership(pid: u32) -> io::Result<Option<(u32, u32)>> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn membership_id(value: libc::pid_t) -> io::Result<Option<u32>> {
-    if value > 0 {
+    // Linux kernel threads can have membership ID zero. Only a negative result sets errno.
+    if value >= 0 {
         return Ok(Some(value as u32));
     }
     let error = io::Error::last_os_error();
