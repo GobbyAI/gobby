@@ -2,13 +2,13 @@
 //! loop, `/api/admin/status` serves the native cache, a configuration change refreshes it, and
 //! an orderly stop ends the owner with a probe in flight.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use gobby_test_support::full_daemon::{FullDaemon, SeedContext};
@@ -65,30 +65,62 @@ struct Endpoint {
     hold: Arc<AtomicBool>,
     /// Held reads whose client has gone.
     dropped: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    listener: Option<JoinHandle<()>>,
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(listener) = self.listener.take() {
+            listener.thread().unpark();
+            listener.join().expect("join the synthetic endpoint");
+        }
+    }
 }
 
 impl Endpoint {
     fn serve() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the synthetic endpoint");
+        listener
+            .set_nonblocking(true)
+            .expect("bound listener shutdown");
         let address = listener.local_addr().expect("the endpoint address");
-        let endpoint = Self {
+        let mut endpoint = Self {
             base: format!("http://{address}/v1"),
             reads: Arc::default(),
             hold: Arc::default(),
             dropped: Arc::default(),
+            stop: Arc::default(),
+            listener: None,
         };
         let (reads, hold, dropped) = (
             Arc::clone(&endpoint.reads),
             Arc::clone(&endpoint.hold),
             Arc::clone(&endpoint.dropped),
         );
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+        let stop = Arc::clone(&endpoint.stop);
+        endpoint.listener = Some(thread::spawn(move || {
+            let mut replies = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::park_timeout(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => panic!("accept a synthetic probe: {error}"),
+                };
                 let (reads, hold, dropped) =
                     (Arc::clone(&reads), Arc::clone(&hold), Arc::clone(&dropped));
-                thread::spawn(move || answer(stream, &reads, &hold, &dropped));
+                replies.push(thread::spawn(move || {
+                    answer(stream, &reads, &hold, &dropped)
+                }));
             }
-        });
+            for reply in replies {
+                reply.join().expect("join the synthetic probe reply");
+            }
+        }));
         endpoint
     }
 
@@ -98,6 +130,12 @@ impl Endpoint {
 }
 
 fn answer(mut stream: TcpStream, reads: &AtomicUsize, hold: &AtomicBool, dropped: &AtomicUsize) {
+    stream
+        .set_read_timeout(Some(STOP))
+        .expect("bound probe reads");
+    stream
+        .set_write_timeout(Some(STOP))
+        .expect("bound probe replies");
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -112,9 +150,14 @@ fn answer(mut stream: TcpStream, reads: &AtomicUsize, hold: &AtomicBool, dropped
     let held = hold.load(Ordering::SeqCst);
     reads.fetch_add(1, Ordering::SeqCst);
     if held {
-        // The client sends nothing more, so this read returns only once it has gone.
-        let _ = stream.read(&mut byte);
-        dropped.fetch_add(1, Ordering::SeqCst);
+        // Only a disconnect proves the probe ended. A timeout is not a disconnect.
+        let disconnected = match stream.read(&mut byte) {
+            Ok(n) => n == 0,
+            Err(error) => error.kind() == ErrorKind::ConnectionReset,
+        };
+        if disconnected {
+            dropped.fetch_add(1, Ordering::SeqCst);
+        }
         return;
     }
     let body = json!({"data": [{"id": MODEL}, {"id": REBOUND}]}).to_string();
