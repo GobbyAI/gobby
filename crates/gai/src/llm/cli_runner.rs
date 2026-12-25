@@ -22,6 +22,40 @@ use crate::AiState;
 const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const REAP_GRACE: Duration = Duration::from_secs(2);
 pub(super) const CLEANUP_BUDGET: Duration = TERMINATION_GRACE.saturating_add(REAP_GRACE);
+const JSON_INSTRUCTION: &str = "Respond with a single valid JSON object. Do not include markdown.";
+
+pub(super) fn json_request(request: &TextGenerationRequest) -> TextGenerationRequest {
+    let system_prompt = match request.system_prompt.as_deref() {
+        Some(system) if !system.is_empty() => format!("{system}\n\n{JSON_INSTRUCTION}"),
+        _ => JSON_INSTRUCTION.to_owned(),
+    };
+    TextGenerationRequest {
+        system_prompt: Some(system_prompt),
+        ..request.clone()
+    }
+}
+
+pub(super) fn json_text(text: String) -> String {
+    let trimmed = text.trim();
+    if trimmed.starts_with("```")
+        && let Some((_, rest)) = trimmed.split_once('\n')
+    {
+        let body = match rest.rsplit_once('\n') {
+            Some((body, closing)) if closing.trim() == "```" => body,
+            _ => rest,
+        }
+        .trim();
+        // Only objects may use a fence. Bare non-objects keep their typed outcome.
+        if body.starts_with('{') {
+            return body.to_owned();
+        }
+    }
+    if trimmed.len() == text.len() {
+        text
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 pub(super) async fn generate(
     state: &AiState,

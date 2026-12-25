@@ -33,8 +33,6 @@ const BREAKER_MAX_KEYS: usize = 256;
 const PROMPT_ECHO_PREFIX_MIN_CHARS: usize = 200;
 /// `_OUTPUT_VALIDATION_ERROR_MAX_CHARS` (_text_generation_helpers.py:20).
 const OUTPUT_VALIDATION_ERROR_MAX_CHARS: usize = 500;
-const CLI_JSON_INSTRUCTION: &str =
-    "Respond with a single valid JSON object. Do not include markdown.";
 /// The `spawn_cold_max_concurrency` default when no configuration is published yet.
 const DEFAULT_SPAWN_COLD_CONCURRENCY: u64 = 3;
 
@@ -150,13 +148,14 @@ pub enum JsonExhaustionKind {
 pub(super) struct GenerationFailure {
     error: GenerationError,
     exhaustion: Option<JsonExhaustionKind>,
+    admission_skipped: bool,
 }
 
 impl GenerationFailure {
     pub(super) fn classified(error: GenerationError, kind: JsonExhaustionKind) -> Self {
         Self {
-            error,
             exhaustion: Some(kind),
+            ..Self::from(error)
         }
     }
 }
@@ -166,6 +165,7 @@ impl From<GenerationError> for GenerationFailure {
         Self {
             error,
             exhaustion: None,
+            admission_skipped: false,
         }
     }
 }
@@ -185,7 +185,26 @@ pub(super) enum GenerationFormat {
 struct GenerationInput<'a> {
     request: &'a TextGenerationRequest,
     format: GenerationFormat,
-    deadline: Option<Instant>,
+    deadlines: Option<GenerationDeadlines>,
+}
+
+#[derive(Clone, Copy)]
+struct GenerationDeadlines {
+    cli_work: Instant,
+    http_work: Instant,
+    finish: Instant,
+}
+
+impl GenerationDeadlines {
+    fn new(now: Instant, hook: Instant, work_limit: Duration) -> Self {
+        let work = now.checked_add(work_limit).unwrap_or(hook).min(hook);
+        let cleanup = cli_runner::CLEANUP_BUDGET;
+        Self {
+            cli_work: work.min(hook.checked_sub(cleanup).unwrap_or(now)),
+            http_work: work,
+            finish: work.checked_add(cleanup).unwrap_or(hook).min(hook),
+        }
+    }
 }
 
 pub struct TextGenerationService {
@@ -270,7 +289,7 @@ impl TextGenerationService {
         &self,
         request: &TextGenerationRequest,
         format: GenerationFormat,
-        deadline: Option<Instant>,
+        deadlines: Option<GenerationDeadlines>,
         finish: impl Fn(TextGenerationResult) -> Result<T, GenerationFailure>,
     ) -> Result<T, GenerationFailure> {
         let Some(config) = self.state.config() else {
@@ -285,7 +304,7 @@ impl TextGenerationService {
         let input = GenerationInput {
             request,
             format,
-            deadline,
+            deadlines,
         };
         let call = self.run(input, &config, signal, finish);
         let Some((total, limit)) = request
@@ -315,15 +334,17 @@ impl TextGenerationService {
         self.generate_json_with_deadline(request, None).await
     }
 
-    /// Run under a caller deadline, reserving the CLI stop ladder before it expires.
+    /// Limit model work separately from CLI cleanup, within the caller's hard deadline.
     pub async fn generate_json_before(
         &self,
         request: TextGenerationRequest,
         deadline: Instant,
+        work_limit: Duration,
     ) -> Result<Map<String, Value>, GenerationError> {
+        let deadlines = GenerationDeadlines::new(Instant::now(), deadline, work_limit);
         tokio::time::timeout_at(
-            deadline,
-            self.generate_json_with_deadline(request, Some(deadline)),
+            deadlines.finish,
+            self.generate_json_with_deadline(request, Some(deadlines)),
         )
         .await
         .map_err(|_| GenerationError::Failed("JSON generation exceeded its deadline".into()))?
@@ -332,9 +353,9 @@ impl TextGenerationService {
     async fn generate_json_with_deadline(
         &self,
         request: TextGenerationRequest,
-        deadline: Option<Instant>,
+        deadlines: Option<GenerationDeadlines>,
     ) -> Result<Map<String, Value>, GenerationError> {
-        self.generate_with(&request, GenerationFormat::Json, deadline, |result| {
+        self.generate_with(&request, GenerationFormat::Json, deadlines, |result| {
             parse_json_object(&result.text).map_err(Into::into)
         })
         .await
@@ -472,7 +493,7 @@ impl TextGenerationService {
             adapter = native_adapter(&self.state, config, binding) => adapter?,
             _ = cancellation_requested(signal.clone()) => return Err(cancellation_error().into()),
         };
-        let cli_request = cli_json.then(|| cli_json_request(input.request));
+        let cli_request = cli_json.then(|| cli_runner::json_request(input.request));
         let input = GenerationInput {
             request: cli_request.as_ref().unwrap_or(input.request),
             ..input
@@ -485,7 +506,9 @@ impl TextGenerationService {
             Err(error) => {
                 // Python reads `exc.retry_after` (_text_generation_service.py:112-122). The
                 // endpoint transports raise OpenAI-SDK and httpx errors, which carry none.
-                if !chat_endpoint || !matches!(error.error, GenerationError::Unavailable(_)) {
+                if !error.admission_skipped
+                    && (!chat_endpoint || !matches!(error.error, GenerationError::Unavailable(_)))
+                {
                     self.breaker().record_failure(&key, None, Instant::now());
                 }
                 return Err(error);
@@ -494,7 +517,7 @@ impl TextGenerationService {
         self.breaker().record_success(&key, Instant::now());
         validate_output(input.request, &result.text)?;
         let text = if cli_json {
-            cli_json_text(result.text)
+            cli_runner::json_text(result.text)
         } else {
             result.text
         };
@@ -520,6 +543,10 @@ impl TextGenerationService {
     ) -> Result<TextResult, GenerationFailure> {
         let request = input.request;
         let cold = spawn_cold(binding);
+        let cutoff = input.deadlines.map(|deadlines| match &adapter {
+            Adapter::ChatEndpoint(_) => deadlines.http_work,
+            Adapter::Cli | Adapter::CodexEndpoint(_) => deadlines.cli_work,
+        });
         let mut seconds = if cold {
             request
                 .cli_candidate_timeout_seconds
@@ -533,17 +560,15 @@ impl TextGenerationService {
             Some(tokio::select! {
                 permit = self.acquire_spawn_cold() => permit,
                 _ = cancellation_requested(signal.clone()) => return Err(cancellation_error().into()),
+                _ = sleep_until(cutoff) => return Err(admission_timeout()),
             })
         } else {
             None
         };
-        if let Some(deadline) = input.deadline
-            && !matches!(&adapter, Adapter::ChatEndpoint(_))
-        {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let work = remaining.saturating_sub(cli_runner::CLEANUP_BUDGET);
+        if let Some(cutoff) = cutoff {
+            let work = cutoff.saturating_duration_since(Instant::now());
             if work.is_zero() {
-                return Err(candidate_timeout(0.0));
+                return Err(admission_timeout());
             }
             if budget(seconds).is_none_or(|limit| work < limit) {
                 seconds = work.as_secs_f64();
@@ -715,45 +740,26 @@ fn aggregate_failure(errors: Vec<(String, GenerationFailure)>) -> GenerationFail
     error.into()
 }
 
-fn cli_json_request(request: &TextGenerationRequest) -> TextGenerationRequest {
-    let system_prompt = match request.system_prompt.as_deref() {
-        Some(system) if !system.is_empty() => format!("{system}\n\n{CLI_JSON_INSTRUCTION}"),
-        _ => CLI_JSON_INSTRUCTION.to_owned(),
-    };
-    TextGenerationRequest {
-        system_prompt: Some(system_prompt),
-        ..request.clone()
-    }
-}
-
-fn cli_json_text(text: String) -> String {
-    let trimmed = text.trim();
-    if trimmed.starts_with("```")
-        && let Some((_, rest)) = trimmed.split_once('\n')
-    {
-        let body = match rest.rsplit_once('\n') {
-            Some((body, closing)) if closing.trim() == "```" => body,
-            _ => rest,
-        }
-        .trim();
-        // Only objects may use a fence. Bare non-objects keep their typed outcome.
-        if body.starts_with('{') {
-            return body.to_owned();
-        }
-    }
-    if trimmed.len() == text.len() {
-        text
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 fn invalid_json_object() -> GenerationError {
     GenerationError::Failed("structured generation returned an invalid JSON object".into())
 }
 
 fn candidate_timeout(seconds: f64) -> GenerationFailure {
     GenerationError::Failed(format!("candidate timed out after {}s", format_g(seconds))).into()
+}
+
+fn admission_timeout() -> GenerationFailure {
+    GenerationFailure {
+        admission_skipped: true,
+        ..candidate_timeout(0.0)
+    }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 fn parse_json_object(text: &str) -> Result<Map<String, Value>, GenerationError> {

@@ -307,6 +307,37 @@ async fn cli_json_checked_advances_after_a_refused_object() {
     assert_eq!(object.get("block"), Some(&Value::Bool(true)));
 }
 
+#[tokio::test]
+async fn cli_json_deadline_skips_do_not_open_the_provider_breaker() {
+    let fixture = Fixture::new("agy", "launch *\nstdout {\"block\":true}\nexit 0\n");
+    let now = tokio::time::Instant::now();
+    for _ in 0..12 {
+        let error = fixture
+            .service
+            .generate_json_before(
+                agy_json_request(),
+                now + Duration::from_secs(2),
+                Duration::from_secs(8),
+            )
+            .await
+            .expect_err("the hard deadline cannot accommodate CLI cleanup");
+        assert!(
+            matches!(error, gobby_ai::llm::GenerationError::Failed(message) if message.contains("timed out"))
+        );
+    }
+    assert!(
+        Record::read(fixture.dir.path(), 1).is_none(),
+        "short calls did not launch"
+    );
+    let object = fixture
+        .service
+        .generate_json(agy_json_request())
+        .await
+        .expect("the breaker is still closed");
+    assert_eq!(object.get("block"), Some(&Value::Bool(true)));
+    fixture.record();
+}
+
 fn agy_json_request() -> TextGenerationRequest {
     TextGenerationRequest {
         provider: Some("agy".into()),

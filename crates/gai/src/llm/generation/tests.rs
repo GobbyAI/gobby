@@ -12,12 +12,29 @@ use gobby_runtime::secrets::SecretError;
 use serde_json::json;
 use tokio::sync::watch;
 
-use super::TextGenerationService;
+use super::{GenerationDeadlines, TextGenerationService};
 use crate::AiState;
 use crate::config::{AiConfigSnapshot, SecretSource};
 use crate::host::{AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError};
 
 struct UnusedIo;
+
+#[tokio::test(start_paused = true)]
+async fn hard_deadline_reserves_cleanup_after_the_model_budget_when_time_allows() {
+    let now = tokio::time::Instant::now();
+    let work_limit = Duration::from_secs(8);
+    let far = GenerationDeadlines::new(now, now + Duration::from_secs(26), work_limit);
+    let near = GenerationDeadlines::new(now, now + Duration::from_secs(5), work_limit);
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(tokio::time::Instant::now() < far.cli_work);
+    assert_eq!(far.cli_work - now, Duration::from_secs(8));
+    assert_eq!(far.http_work - now, Duration::from_secs(8));
+    assert_eq!(far.finish - now, Duration::from_secs(12));
+    assert_eq!(near.cli_work - now, Duration::from_secs(1));
+    assert_eq!(near.http_work - now, Duration::from_secs(5));
+    assert_eq!(near.finish - now, Duration::from_secs(5));
+}
 
 impl AiHost for UnusedIo {
     fn send(&self, _: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {

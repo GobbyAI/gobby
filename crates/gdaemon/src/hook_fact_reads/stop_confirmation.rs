@@ -50,7 +50,7 @@ impl<B> HookFactReads<B> {
         user_prompt: &str,
     ) -> Read<bool> {
         let now = Instant::now();
-        let deadline = Instant::from_std(self.deadline).min(now + MAX_CONFIRMATION_TIME);
+        let deadline = Instant::from_std(self.deadline);
         if deadline <= now {
             return Read::Unavailable;
         }
@@ -74,11 +74,14 @@ impl<B> HookFactReads<B> {
     ) -> Option<BoxFut<'a, ConfirmationOutput>> {
         #[cfg(test)]
         if let Some(confirm) = &self.stop_confirmation {
-            return Some(confirm(
-                message,
-                user_prompt,
-                deadline.saturating_duration_since(Instant::now()),
-            ));
+            let now = Instant::now();
+            let limit = deadline.min(now + MAX_CONFIRMATION_TIME);
+            return Some(Box::pin(async move {
+                let remaining = limit.saturating_duration_since(now);
+                timeout_at(limit, confirm(message, user_prompt, remaining))
+                    .await
+                    .map_err(|_| GenerationError::Failed("Stop confirmation timed out".into()))?
+            }));
         }
         let configured = self.configured_stop_confirmation.as_ref()?;
         Some(Box::pin(async move {
@@ -101,6 +104,7 @@ impl<B> HookFactReads<B> {
                         ..TextGenerationRequest::default()
                     },
                     deadline,
+                    MAX_CONFIRMATION_TIME,
                 )
                 .await
         }))

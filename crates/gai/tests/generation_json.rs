@@ -355,7 +355,11 @@ async fn configured_json_generation_obeys_total_deadline() {
 async fn http_json_can_answer_with_less_than_a_cli_cleanup_budget_remaining() {
     let (service, host) = fixture(Reply::Content(r#"{"block":true}"#));
     let result = service
-        .generate_json_before(request(), Instant::now() + Duration::from_secs(1))
+        .generate_json_before(
+            request(),
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(8),
+        )
         .await
         .expect("HTTP generation can use the remaining deadline");
     assert_eq!(result.get("block"), Some(&Value::Bool(true)));
