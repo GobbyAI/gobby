@@ -146,8 +146,10 @@ fn cancel_at_write_fence(
     let fence = WriteFence::new(DEPLOYMENT, 1);
     let mut transaction = client.transaction()?;
     transaction.execute("SELECT pg_advisory_xact_lock($1)", &[&fence.key()])?;
-    let pending = runtime
-        .block_on(async { start(context, Some(url), Some(&fence)).expect("native hub repair") });
+    let pending = {
+        let _guard = runtime.enter();
+        start(context, Some(url), Some(&fence)).expect("native hub repair")
+    };
     wait_for_repair(runtime, || {
         // The transaction holds the fence across polls. Refresh its activity snapshot.
         transaction.execute("SELECT pg_stat_clear_snapshot()", &[])?;
@@ -286,7 +288,8 @@ fn hub_repair_uses_admitted_fence_identity_and_timeout() -> anyhow::Result<()> {
         "SELECT pg_advisory_lock(hashtextextended('gobby:code-index-bm25-repair', 0))",
         &[],
     )?;
-    let pending = runtime.block_on(async {
+    let pending = {
+        let _guard = runtime.enter();
         context
             .extension::<StartupRepair>()
             .expect("bound repair")
@@ -296,7 +299,7 @@ fn hub_repair_uses_admitted_fence_identity_and_timeout() -> anyhow::Result<()> {
                 Duration::from_secs(30),
                 WriteFence::new(DEPLOYMENT, 1),
             )
-    });
+    };
     wait_for_repair(&runtime, || connected(&mut client))?;
     pending.abort();
     assert!(
