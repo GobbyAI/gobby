@@ -1,17 +1,21 @@
 use std::collections::BTreeSet;
+use std::process::{Child, Command};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use gobby_core::admission::{
-    Admission, Caller, PeerClaimant, PendingSocketPeer, ProcessStart, SocketPeerProbe,
-    VerifiedSocketPeer,
+    Admission, Caller, PeerClaimant, PendingSocketPeer, SocketPeerProbe, VerifiedSocketPeer,
 };
 use gobby_core::route_family::RouteFamily;
 use gobby_ingress::family::HooksFamily;
 use tower_service::Service;
 
 use super::*;
+use crate::front_door::hook_execution::lanes::replay_observation::ReplayObservation;
+use crate::front_door::peer_identity::{ProcessTable, SystemTable};
+
+mod matrix;
 
 const OWNER: Uuid = Uuid::from_u128(300);
 const PROJECT: Uuid = Uuid::from_u128(301);
@@ -19,20 +23,43 @@ const NODE: Uuid = Uuid::from_u128(302);
 const DEPLOYMENT: &str = "synthetic-hook-corpus";
 const RETIRED: [&str; 2] = ["codex-pre-model-request", "codex-post-model-request"];
 
-struct LocalCliPeer;
+struct LocalCli(Child);
+
+impl LocalCli {
+    fn start() -> Result<(Self, PendingSocketPeer)> {
+        let process = Self(Command::new("sleep").arg("300").spawn()?);
+        let pid = process.0.id();
+        let start = SystemTable
+            .start(pid)
+            .context("fixture CLI process birth")?;
+        let peer = VerifiedSocketPeer::new(
+            pid,
+            start,
+            Some(PeerClaimant::Cli {
+                parent_pid: pid,
+                cli_pid: pid,
+                start,
+            }),
+        );
+        Ok((
+            process,
+            PendingSocketPeer::new(Arc::new(LocalCliPeer(peer))),
+        ))
+    }
+}
+
+impl Drop for LocalCli {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct LocalCliPeer(VerifiedSocketPeer);
 
 impl SocketPeerProbe for LocalCliPeer {
     fn probe(&self) -> Option<VerifiedSocketPeer> {
-        let start = ProcessStart::from_unix_micros(1_700_000_000_000_000);
-        Some(VerifiedSocketPeer::new(
-            42001,
-            start,
-            Some(PeerClaimant::Cli {
-                parent_pid: 42000,
-                cli_pid: 42000,
-                start,
-            }),
-        ))
+        Some(self.0.clone())
     }
 }
 
@@ -122,11 +149,19 @@ struct RouteReplay {
     router: Router,
     hub: Uuid,
     checkout: PathBuf,
+    observation: ReplayObservation,
+    peer: PendingSocketPeer,
+    _cli: LocalCli,
     _root: tempfile::TempDir,
 }
 
 impl RouteReplay {
     async fn new(pool: Arc<Pool>) -> Result<Self> {
+        Self::for_case(pool, &Value::Null, ConfigEpoch::unpublished()).await
+    }
+
+    async fn for_case(pool: Arc<Pool>, row: &Value, epoch: ConfigEpoch) -> Result<Self> {
+        let (cli, peer) = LocalCli::start()?;
         let root = tempfile::tempdir()?;
         let home = root.path().join("gobby-home");
         let checkout = root.path().join("user-home/project");
@@ -147,9 +182,12 @@ impl RouteReplay {
         fs::write(home.join("machine_id"), hub.to_string())?;
         let coordinator = Arc::clone(&inputs.coordinator);
         let tools = Arc::new(inputs.tools.clone());
-        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let (config_publisher, config) = config_channel(epoch);
         inputs.observer.config = config.clone();
-        seed(&pool, hub, &checkout).await?;
+        let node = matrix::node_checkout(row)?;
+        seed(&pool, hub, &checkout, node).await?;
+        matrix::install_rules(&pool, row).await?;
+        matrix::prepare_checkout(&checkout, row)?;
         let (served, _, drain, mut parts) =
             inbox_registration_fixture(inputs, RouteBackend::Native).await;
         let transcripts = Arc::new(TranscriptHost::new(Arc::clone(&pool), home.clone()));
@@ -157,7 +195,7 @@ impl RouteReplay {
         parts.config = config.clone();
         parts.config_publisher = config_publisher;
         use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
-        parts.extensions.insert(LaneHandles {
+        let handles = LaneHandles {
             transcripts,
             home,
             user_home,
@@ -167,7 +205,13 @@ impl RouteReplay {
             coordinator,
             tools,
             ..fixture_handles(pool, Arc::clone(&parts.publisher))
-        });
+        };
+        let observation = ReplayObservation::default();
+        let lanes = observation
+            .bind(handles.clone())
+            .announcing_labels(parts.extensions.get());
+        parts.extensions.insert(handles);
+        parts.extensions.insert(lanes);
         let family = FamilyContext::new(parts);
         served
             .door
@@ -183,6 +227,9 @@ impl RouteReplay {
             served,
             hub,
             checkout,
+            observation,
+            peer,
+            _cli: cli,
             _root: root,
             router: hooks.router().with_state(family),
         })
@@ -216,9 +263,7 @@ impl RouteReplay {
                 key_id: "synthetic-key".into(),
             }));
         if machine == self.hub {
-            request
-                .extensions_mut()
-                .insert(PendingSocketPeer::new(Arc::new(LocalCliPeer)));
+            request.extensions_mut().insert(self.peer.clone());
         }
         let response = self.router.call(request).await?;
         let (parts, body) = response.into_parts();
@@ -252,13 +297,14 @@ fn expand_payload(value: &Value, checkout: &str, machine: &str) -> Value {
     }
 }
 
-async fn seed(pool: &Pool, hub: Uuid, checkout: &Path) -> Result<()> {
+async fn seed(pool: &Pool, hub: Uuid, checkout: &Path, node: Option<(Uuid, &str)>) -> Result<()> {
     let root = checkout.to_str().context("checkout path")?;
+    let (node, node_root) = node.unwrap_or((NODE, root));
     pool.transaction::<_, TransactionError, _>(None, async |tx| {
         tx.execute("INSERT INTO users (id, email, name, password_hash) VALUES ($1, 'replay@example.invalid', 'Replay', 'unused')", &[&OWNER]).await?;
-        tx.execute("INSERT INTO machines (id, owner_user_id) VALUES ($1, $3), ($2, $3)", &[&hub, &NODE, &OWNER]).await?;
+        tx.execute("INSERT INTO machines (id, owner_user_id) VALUES ($1, $3), ($2, $3)", &[&hub, &node, &OWNER]).await?;
         tx.execute("INSERT INTO projects (id, name) VALUES ($1, 'synthetic-app')", &[&PROJECT]).await?;
-        tx.execute("INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $3, $4), ($2, $3, $4)", &[&hub, &NODE, &PROJECT, &root]).await?;
+        tx.execute("INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $3, $4), ($2, $3, $5)", &[&hub, &node, &PROJECT, &root, &node_root]).await?;
         tx.execute("INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'synthetic')", &[&DEPLOYMENT]).await?;
         Ok(())
     }).await?;
