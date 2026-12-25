@@ -163,3 +163,6 @@ impl NoticePort for MailboxNotices {
         Box::pin(self.send_notice(notice, deadline, None))
     }
 }
+
+#[cfg(test)]
+mod notice_outcome_tests;
