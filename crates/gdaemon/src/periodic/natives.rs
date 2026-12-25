@@ -3,6 +3,7 @@
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
+mod model_metadata;
 mod provider_capabilities;
 mod skills_retention;
 mod workflow_audit_retention;
@@ -616,6 +617,33 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cohort(comms_retention::COHORT)
     .cut(comms_retention::CUT, comms_retention::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::FETCH,
+        Some("ai"),
+        true,
+        model_metadata::refresh,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::REPLACE,
+        Some("ai"),
+        true,
+        model_metadata::completion,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
+    NativeEntry::existing(
+        model_metadata::GROUP,
+        model_metadata::AUDIT,
+        Some("ai"),
+        true,
+        model_metadata::completion,
+    )
+    .atomic_row()
+    .cut(model_metadata::CUT, model_metadata::cut_active),
     NativeEntry::existing(
         provider_capabilities::STEP,
         provider_capabilities::STEP,

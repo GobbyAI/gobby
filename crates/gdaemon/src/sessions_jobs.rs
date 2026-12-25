@@ -13,7 +13,7 @@ use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::expiry::{HandoffCandidate, ReleasedTerminals};
-use gobby_sessions::jobs::{ExpirySettings, ExpiryStep, run_expiry_step};
+use gobby_sessions::jobs::{DueSession, ExpirySettings, ExpiryStep, due_sessions, run_expiry_step};
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::processing::{PageCursor, run_processing_cycle};
 use gobby_sessions::processing_host::{ProcessingParts, ProcessingServices};
@@ -190,22 +190,63 @@ impl Pass {
     }
 }
 
+impl Pass {
+    async fn run(&self, step: ExpiryStep, stop: &NativeStop) -> Result<(), TransactionError> {
+        let settings = self.settings();
+        if !step.expires_sessions() {
+            return self.commit(step, None, &settings).await;
+        }
+        let selected = self
+            .pool
+            .transaction(None, async |tx| due_sessions(tx, step, &settings).await)
+            .await?;
+        for &id in &selected {
+            if *stop.0.borrow() {
+                break;
+            }
+            let due = DueSession {
+                id,
+                selected: &selected,
+            };
+            if let Err(error) = self.commit(step, Some(due), &settings).await {
+                let Some(sqlstate) = error.refusal() else {
+                    return Err(error);
+                };
+                // The step stays ok: a failed one would skip the later steps' sessions.
+                tracing::warn!(
+                    step = step.name(), session_id = %id, sqlstate,
+                    "a session could not be expired"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn commit(
+        &self,
+        step: ExpiryStep,
+        due: Option<DueSession<'_>>,
+        settings: &ExpirySettings,
+    ) -> Result<(), TransactionError> {
+        self.pool
+            .transaction(None, async |tx| {
+                run_expiry_step(tx, step, due, settings, &TerminalsTable, &self.sink).await
+            })
+            .await
+            .map(|_| ())
+    }
+}
+
 struct Expiry {
     pass: Arc<Pass>,
     step: ExpiryStep,
 }
 
 impl NativeStep for Expiry {
-    fn run(&self, _stop: NativeStop) -> NativeFuture {
+    fn run(&self, stop: NativeStop) -> NativeFuture {
         let (pass, step) = (Arc::clone(&self.pass), self.step);
         Box::pin(async move {
-            let settings = pass.settings();
-            let outcome = pass
-                .pool
-                .transaction(None, async |tx| -> Result<u64, TransactionError> {
-                    run_expiry_step(tx, step, &settings, &TerminalsTable, &pass.sink).await
-                })
-                .await;
+            let outcome = pass.run(step, &stop).await;
             NativeOutcome {
                 ok: outcome.is_ok(),
                 error: outcome.err().map(|error| error.to_string()),
