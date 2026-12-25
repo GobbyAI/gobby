@@ -157,3 +157,93 @@ fn a_provider_refuses_an_otherwise_allowed_request_on_metadata_refusal() {
         ProviderPermission::Refuse,
     );
 }
+
+#[derive(Deserialize)]
+struct InputCapture {
+    input_cases: InputCases,
+}
+
+#[derive(Deserialize)]
+struct InputCases {
+    normal_shell: ChatInputDecision,
+    normal_mcp: ChatInputDecision,
+    provider_mcp: ProviderInputDecision,
+}
+
+#[derive(Deserialize)]
+struct InputRequest {
+    tool: String,
+    input: Map<String, Value>,
+    project: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ChatInputDecision {
+    #[serde(flatten)]
+    request: InputRequest,
+    needed: bool,
+    read_count: usize,
+}
+
+#[derive(Deserialize)]
+struct ProviderInputDecision {
+    #[serde(flatten)]
+    request: InputRequest,
+    allowed: bool,
+}
+
+fn input_cases() -> InputCases {
+    let capture: InputCapture = serde_json::from_str(include_str!("tool_approval.json")).unwrap();
+    capture.input_cases
+}
+
+fn assert_chat_input_decision(case: ChatInputDecision) {
+    let mut reads = 0;
+    let needed = needs_tool_approval(
+        ChatMode::Normal,
+        ApprovalTool {
+            name: &case.request.tool,
+            input: &case.request.input,
+        },
+        &[],
+        &[],
+        || {
+            reads += 1;
+            Ok(case.request.project)
+        },
+    );
+    assert_eq!(needed, case.needed, "{}", case.request.tool);
+    assert_eq!(reads, case.read_count, "{}", case.request.tool);
+}
+
+#[test]
+fn normal_chat_uses_the_shell_command_for_approval() {
+    assert_chat_input_decision(input_cases().normal_shell);
+}
+
+#[test]
+fn normal_chat_uses_the_mcp_target_for_approval() {
+    assert_chat_input_decision(input_cases().normal_mcp);
+}
+
+#[test]
+fn provider_permission_uses_the_mcp_target_for_approval() {
+    let case = input_cases().provider_mcp;
+    let expected = if case.allowed {
+        ProviderPermission::Allow
+    } else {
+        ProviderPermission::Ask
+    };
+    assert_eq!(
+        provider_permission(
+            &[ApprovalTool {
+                name: &case.request.tool,
+                input: &case.request.input,
+            }],
+            &[],
+            &[],
+            Ok(case.request.project),
+        ),
+        expected,
+    );
+}

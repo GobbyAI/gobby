@@ -9,5 +9,10 @@
     {"mode":"normal","tool":"Edit","session":[],"project":["tool:Ed*"],"global_rules":[],"needed":false,"read_count":1},
     {"mode":"accept_edits","tool":"Edit","session":[],"project":[],"global_rules":["tool:Edit"],"needed":false,"read_count":1},
     {"mode":"normal","tool":"mcp__gobby__list_tools","session":[],"project":[],"global_rules":[],"needed":false,"read_count":1}
-  ]
+  ],
+  "input_cases": {
+    "normal_shell": {"tool":"Bash","input":{"command":"gcode search x"},"project":[],"needed":false,"read_count":1},
+    "normal_mcp": {"tool":"mcp__gobby__call_tool","input":{"server_name":"acme","tool_name":"create_issue"},"project":["mcp:acme:create_issue"],"needed":false,"read_count":1},
+    "provider_mcp": {"tool":"mcp__gobby__call_tool","input":{"server_name":"acme","tool_name":"create_issue"},"project":["mcp:acme:create_issue"],"allowed":true}
+  }
 }
