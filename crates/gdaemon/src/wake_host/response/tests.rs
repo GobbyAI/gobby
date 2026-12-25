@@ -575,7 +575,7 @@ async fn an_answer_is_typed_once_in_its_own_form() -> Result<()> {
         assert_eq!(unresolved[&key]["origin"], "attention");
         assert_eq!(
             rig.pane.captures.lock().unwrap().pop(),
-            Some((terminal.to_string(), "text".into(), 262_144, 15)),
+            Some((format!("wake-{terminal}"), "text".into(), 262_144, 15)),
         );
         let row = rig.hub.pool.get().await?;
         let left: Value = row
