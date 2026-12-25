@@ -23,7 +23,10 @@ fn changed_roster(attention_id: &str, fingerprint: &str) -> Value {
                 "fingerprint": fingerprint,
                 "payload": {
                     "prompt": "Delete the branch?",
-                    "options": [{"option": 7, "label": "Keep it"}]
+                    "options": [
+                        {"option": 7, "label": "Keep it"},
+                        {"option": 8, "label": "Delete it"}
+                    ]
                 }
             }
         }]
@@ -48,9 +51,19 @@ fn changed_refusals() -> [(u16, Value); 3] {
     ]
 }
 
+enum Step {
+    Press(KeyCode),
+    /// Wait until the screen shows this text.
+    Shows(&'static str),
+    /// Give an answer nobody asked for the time to reach the mock.
+    Settle,
+}
+use Step::{Press, Settle, Shows};
+
 /// The state after the loop ended.
 struct Ended {
     chrome: Chrome,
+    screen: String,
     answers: Vec<Value>,
     roster_reads: usize,
 }
@@ -66,13 +79,13 @@ impl Ended {
 }
 
 /// Answer "Ship this change?" once and have the daemon refuse it with
-/// `refusal`. A roster read after that gets `after`. Once the screen shows
-/// `expect`, and with `answer_next`, answer the prompt that is open by then.
+/// `refusal`. A roster read after that gets `after`. The steps in `sending`
+/// run while the answer is on its way, those in `refused` after the refusal.
 async fn refuse(
     refusal: (u16, Value),
     after: (u16, Value),
-    expect: &[&str],
-    answer_next: bool,
+    sending: &[Step],
+    refused: &[Step],
 ) -> Ended {
     let mock = MockDaemon::start("local-token").await;
     // One read when the loop starts, one when the dialog opens.
@@ -80,10 +93,11 @@ async fn refuse(
         mock.enqueue("GET", ROSTER, 200, attention_roster());
     }
     mock.enqueue("GET", ROSTER, after.0, after.1);
-    mock.enqueue("POST", RESPOND, refusal.0, refusal.1);
+    let refusal_held = mock.enqueue_held("POST", RESPOND, refusal.0, refusal.1);
     mock.enqueue("POST", RESPOND, 200, json!({"ok": true}));
     let (mut workspace, home) = two_pane_workspace(&mock, None).await;
     let (backend, draws, frames) = DrawRecorder::new(96, 30);
+    let screens = frames.clone();
     let mut terminal = Terminal::new(backend).expect("test terminal");
     let mut chrome = Chrome::dark();
     let (input_tx, input_rx) = mpsc::channel(1);
@@ -95,15 +109,18 @@ async fn refuse(
         probe.key(KeyCode::Char('a'), KeyModifiers::NONE).await;
         probe.shows("Ship this change?").await;
         probe.key(KeyCode::Enter, KeyModifiers::NONE).await;
-        for text in expect {
-            probe.shows(text).await;
+        for (steps, last) in [(sending, false), (refused, true)] {
+            for step in steps.iter().chain([&Settle]) {
+                match step {
+                    Press(code) => probe.key(*code, KeyModifiers::NONE).await,
+                    Shows(text) => probe.shows(text).await,
+                    Settle => probe.draws_continue().await,
+                }
+            }
+            if !last {
+                refusal_held.notify_one();
+            }
         }
-        if answer_next {
-            probe.key(KeyCode::Enter, KeyModifiers::NONE).await;
-            probe.shows("Response sent.").await;
-        }
-        // Time for an answer nobody asked for to reach the mock.
-        probe.draws_continue().await;
         drop(input_tx);
     };
 
@@ -120,8 +137,10 @@ async fn refuse(
     );
     result.expect("live loop exits cleanly");
     let requests = mock.requests();
+    let screen = screens.lock().expect("recorded frames").last().cloned();
     let ended = Ended {
         chrome,
+        screen: screen.expect("the loop drew a frame"),
         answers: requests
             .iter()
             .filter(|request| request.method == "POST" && request.target == RESPOND)
@@ -148,8 +167,15 @@ async fn a_changed_prompt_replaces_the_refused_one_and_takes_only_a_new_answer()
             let ended = refuse(
                 refusal.clone(),
                 (200, changed_roster(attention_id, fingerprint)),
-                &["Delete the branch?", "Keep it", "Prompt changed."],
-                true,
+                &[],
+                &[
+                    Shows("Delete the branch?"),
+                    Shows("Prompt changed."),
+                    Press(KeyCode::Down),
+                    Shows(" ▸ Keep it"),
+                    Press(KeyCode::Enter),
+                    Shows("Response sent."),
+                ],
             )
             .await;
             assert_eq!(
@@ -170,6 +196,110 @@ async fn a_changed_prompt_replaces_the_refused_one_and_takes_only_a_new_answer()
     }
 }
 
+/// Whoever presses Enter twice has not read the prompt that came in between.
+#[tokio::test]
+async fn enter_does_not_answer_a_replaced_prompt_before_a_selection() {
+    let sending: [(&str, &[Step]); 3] = [
+        ("nothing pressed", &[]),
+        // The selection of the old prompt is not one of the new prompt.
+        ("Down before the swap", &[Press(KeyCode::Down)]),
+        ("Up before the swap", &[Press(KeyCode::Up)]),
+    ];
+    for refusal in changed_refusals() {
+        for (case, sending) in &sending {
+            let ended = refuse(
+                refusal.clone(),
+                (200, changed_roster("att-2", "fp-2")),
+                sending,
+                &[
+                    Shows("Delete the branch?"),
+                    Shows("Prompt changed."),
+                    Press(KeyCode::Enter),
+                    Settle,
+                    Press(KeyCode::Enter),
+                ],
+            )
+            .await;
+            assert_eq!(ended.answers, [first_answer()], "{refusal:?}, {case}");
+            assert!(ended.chrome.dialog.is_some(), "{refusal:?}, {case}: open");
+            assert_eq!(ended.titles(), [CHANGED], "{refusal:?}, {case}");
+            for label in ["Keep it", "Delete it"] {
+                assert!(
+                    ended.screen.contains(&format!("   {label}"))
+                        && !ended.screen.contains(&format!("▸ {label}")),
+                    "{refusal:?}, {case}: {label:?} is drawn and not marked"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_prompt_takes_the_option_that_the_screen_marks() {
+    let rows: [(&[KeyCode], &'static str, u64); 4] = [
+        (&[KeyCode::Down], " ▸ Keep it", 7),
+        (&[KeyCode::Down, KeyCode::Down], " ▸ Delete it", 8),
+        (&[KeyCode::Up], " ▸ Delete it", 8),
+        (&[KeyCode::Up, KeyCode::Up], " ▸ Keep it", 7),
+    ];
+    for (keys, marked, option) in rows {
+        let mut steps = vec![Shows("Delete the branch?"), Shows("Prompt changed.")];
+        steps.extend(keys.iter().map(|code| Press(*code)));
+        steps.extend([
+            Shows(marked),
+            Press(KeyCode::Enter),
+            Shows("Response sent."),
+        ]);
+        let [refusal, ..] = changed_refusals();
+        let after = (200, changed_roster("att-2", "fp-2"));
+        let ended = refuse(refusal, after, &[], &steps).await;
+        assert_eq!(
+            ended.answers,
+            [
+                first_answer(),
+                json!({
+                    "attention_id": "att-2",
+                    "fingerprint": "fp-2",
+                    "answer": {"option": option},
+                }),
+            ],
+            "{keys:?}"
+        );
+        assert!(ended.chrome.dialog.is_none(), "{keys:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_prompt_without_options_waits_for_text() {
+    let mut roster = changed_roster("att-2", "fp-2");
+    roster["entries"][0]["attention"]["payload"]["options"] = json!([]);
+    let [refusal, ..] = changed_refusals();
+    let ended = refuse(
+        refusal,
+        (200, roster),
+        &[],
+        &[
+            Shows("Delete the branch?"),
+            Shows("Prompt changed."),
+            Press(KeyCode::Enter),
+            Settle,
+            Press(KeyCode::Char('n')),
+            Press(KeyCode::Char('o')),
+            Shows(" > no"),
+            Press(KeyCode::Enter),
+            Shows("Response sent."),
+        ],
+    )
+    .await;
+    assert_eq!(
+        ended.answers,
+        [
+            first_answer(),
+            json!({"attention_id": "att-2", "fingerprint": "fp-2", "answer": {"text": "no"}}),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_changed_prompt_closes_the_dialog_when_no_new_prompt_is_known() {
     let gone = json!({"epoch": "attention-1", "seq": 2, "entries": []});
@@ -186,7 +316,8 @@ async fn a_changed_prompt_closes_the_dialog_when_no_new_prompt_is_known() {
     ];
     for refusal in changed_refusals() {
         for (case, after) in &rosters {
-            let ended = refuse(refusal.clone(), after.clone(), &["Prompt changed."], false).await;
+            let refused = [Shows("Prompt changed.")];
+            let ended = refuse(refusal.clone(), after.clone(), &[], &refused).await;
             assert!(
                 ended.chrome.dialog.is_none(),
                 "{refusal:?}, {case}: the refused prompt is no longer open"
@@ -216,9 +347,9 @@ async fn any_other_refusal_names_its_cause_and_keeps_the_dialog() {
         let ended = refuse(
             (status, body.clone()),
             (200, changed_roster("att-2", "fp-2")),
+            &[],
             // The first words, short enough to stay on one row of the toast.
-            &[&title[..18]],
-            false,
+            &[Shows(&title[..18])],
         )
         .await;
         assert_eq!(ended.titles(), [title], "{status} {body}");
