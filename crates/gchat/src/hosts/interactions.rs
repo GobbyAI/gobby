@@ -353,6 +353,8 @@ impl DecisionHost for ChatHosts {
                         };
                         state.writes += 1;
                         let write = ApprovalWrite(session.clone());
+                        // A shutting-down runtime may drop the write task inside spawn.
+                        drop(state);
                         Some(tokio::spawn(async move {
                             let stored = write
                                 .0
