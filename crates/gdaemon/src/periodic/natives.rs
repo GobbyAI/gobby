@@ -21,6 +21,8 @@ use gobby_core::postgres_pool::Pool;
 
 #[cfg(not(windows))]
 use crate::hook_inbox_drain::periodic as hook_inbox;
+#[cfg(unix)]
+use crate::periodic::acknowledged_stale_sweep;
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
 use crate::periodic::run_lease::RunLease;
@@ -449,6 +451,15 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         run_recovery::step,
     )
     .cut(claim_sweep::RUN_RECOVERY_CUT, run_recovery::cut_active),
+    #[cfg(unix)]
+    NativeEntry::existing(
+        agent_monitor::GROUP,
+        acknowledged_stale_sweep::STEP,
+        Some(claim_sweep::RUN_RECOVERY_FAMILY),
+        false,
+        acknowledged_stale_sweep::step,
+    )
+    .cut(unhealthy_agents::CUT, acknowledged_stale_sweep::cut_active),
     NativeEntry::existing(
         agent_monitor::GROUP,
         ROTATION_STEP,

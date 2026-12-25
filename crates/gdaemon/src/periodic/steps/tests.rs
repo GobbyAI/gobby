@@ -17,6 +17,7 @@ const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/lo
 /// own cut. Whoever activates one removes it.
 const HELD_BACK: &[(&str, &str)] = &[
     ("agent-monitor", "terminal-run-sessions"),
+    #[cfg(unix)]
     ("agent-monitor", "acknowledged-stale-sweep"),
 ];
 
@@ -237,6 +238,7 @@ fn native_cuts_match_the_loop_list() {
 }
 
 #[test]
+#[cfg(unix)]
 fn acknowledged_stale_sweep_has_one_dormant_fenced_constructor() {
     let entries: Vec<_> = NATIVE_STEPS
         .iter()

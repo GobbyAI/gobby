@@ -264,8 +264,31 @@ impl SandboxReaper {
     }
 }
 
-/// `reap_terminal_sandbox_run` followed by the count `record_sandbox_retention` stores:
-/// the runner tree first, then the roots, off the async runtime.
+impl SandboxReaper {
+    /// Reap the terminal run's runner tree and roots. Call from a blocking thread.
+    pub(crate) fn reap_terminal_run(
+        &self,
+        run_id: uuid::Uuid,
+    ) -> io::Result<ReapedSessionEndSandbox> {
+        let run_id = run_id.to_string();
+        reap_runner_tree(&self.gobby_home, &run_id, RunnerWaits::default());
+        let reap = self.reap_roots(&run_id)?;
+        let text = |path: Option<PathBuf>| path.map(|path| path.to_string_lossy().into_owned());
+        let retained = SandboxRetention {
+            violation_path: text(reap.retained_violation_log),
+            settings_path: text(reap.retained_settings),
+        };
+        let violations = retained
+            .violation_path
+            .as_deref()
+            .map(|path| retained_violation_count(&self.gobby_home, path));
+        Ok(ReapedSessionEndSandbox {
+            retained,
+            violations,
+        })
+    }
+}
+
 impl SessionEndSandboxReaping for SandboxReaper {
     fn reap(
         &self,
@@ -273,26 +296,10 @@ impl SessionEndSandboxReaping for SandboxReaper {
     ) -> BoxFut<'_, anyhow::Result<ReapedSessionEndSandbox>> {
         let reaper = self.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let run_id = request.run_id.to_string();
-                reap_runner_tree(&reaper.gobby_home, &run_id, RunnerWaits::default());
-                let reap = reaper.reap_roots(&run_id)?;
-                let text =
-                    |path: Option<PathBuf>| path.map(|path| path.to_string_lossy().into_owned());
-                let retained = SandboxRetention {
-                    violation_path: text(reap.retained_violation_log),
-                    settings_path: text(reap.retained_settings),
-                };
-                let violations = retained
-                    .violation_path
-                    .as_deref()
-                    .map(|path| retained_violation_count(&reaper.gobby_home, path));
-                Ok::<_, anyhow::Error>(ReapedSessionEndSandbox {
-                    retained,
-                    violations,
-                })
-            })
-            .await?
+            Ok(
+                tokio::task::spawn_blocking(move || reaper.reap_terminal_run(request.run_id))
+                    .await??,
+            )
         })
     }
 }
