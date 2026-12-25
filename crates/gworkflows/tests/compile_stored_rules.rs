@@ -118,7 +118,8 @@ fn reports_each_enabled_row_and_returns_one_for_refusals() {
                 "compiled"
             };
             let want = json!({
-                "id": id, "name": name, "scope": scope, "revision": revision,
+                "id": id, "name": name, "scope": scope, "event": "before_tool",
+                "revision": revision,
                 "status": status, "refusal_class": refusal, "still_blocks": still_blocks,
             });
             let found: Vec<_> = lines.iter().filter(|row| row["id"] == id).collect();
