@@ -530,11 +530,11 @@ fn incoming(gateway: &Gateway, conflict: bool) -> Result<String> {
     Ok(oid)
 }
 
-fn start_args() -> Value {
+fn start_args() -> Result<Value> {
     let mut args =
         recorded!("merge_start_conflicting_resolution")["invocation"]["arguments"].clone();
     args["worktree_id"] = json!(WORKTREE);
-    args
+    Ok(args)
 }
 
 #[test]
@@ -546,7 +546,7 @@ fn clean_start_apply_and_ancestor_reuse_preserve_exact_parents() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let args = start_args();
+    let args = start_args()?;
     let started = runtime.block_on(gateway.call("merge_start", &args));
     assert_eq!(
         started["tier"],
@@ -586,7 +586,7 @@ fn conflict_continuations_recheck_authority_and_abort_restores_checkout() -> Res
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let args = start_args();
+    let args = start_args()?;
     let started = runtime.block_on(gateway.call("merge_start", &args));
     let id = json!({"resolution_id":started["resolution_id"]});
     let status = runtime.block_on(gateway.call("merge_status", &id));
@@ -666,7 +666,7 @@ fn model_replies_are_checked_against_live_hunks_before_storage() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let started = runtime.block_on(gateway.call("merge_start", &start_args()));
+    let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
     let id = json!({"resolution_id":started["resolution_id"]});
     let status = runtime.block_on(gateway.call("merge_status", &id));
     let mut args =
@@ -878,7 +878,7 @@ fn assert_owner_refusal_before_git(competing: bool) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let refused = runtime.block_on(gateway.call("merge_start", &start_args()));
+    let refused = runtime.block_on(gateway.call("merge_start", &start_args()?));
     assert_eq!(
         (refused["error_code"].as_str(), lock.exists()),
         (Some("checkout_refused"), false),
@@ -912,7 +912,7 @@ fn assigned_caller_reaches_guarded_git_configuration() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let refused = runtime.block_on(gateway.call("merge_start", &start_args()));
+    let refused = runtime.block_on(gateway.call("merge_start", &start_args()?));
     assert_eq!(
         refused["error_code"], "git_execution_unavailable",
         "{refused}"
@@ -939,7 +939,7 @@ fn rotated_lease_before_git_cannot_adopt_the_new_epoch() -> Result<()> {
         .enable_all()
         .build()?;
     *gateway.policy.next_epoch.lock().unwrap() = Some(2);
-    let refused = runtime.block_on(gateway.call("merge_start", &start_args()));
+    let refused = runtime.block_on(gateway.call("merge_start", &start_args()?));
     assert_eq!(refused["error_code"], "checkout_refused", "{refused}");
     assert_eq!(fs::read(root.join(".git/index"))?, index);
     assert_eq!(git(root, &["rev-parse", "HEAD"])?, original);
@@ -951,7 +951,7 @@ fn rotated_lease_before_git_cannot_adopt_the_new_epoch() -> Result<()> {
         0
     );
     git(root, &["config", "--unset", "merge.synthetic.driver"])?;
-    let started = runtime.block_on(gateway.call("merge_start", &start_args()));
+    let started = runtime.block_on(gateway.call("merge_start", &start_args()?));
     assert_eq!(started["tier"], "git_auto", "{started}");
     assert!(root.join(".git/MERGE_HEAD").is_file());
     assert_eq!(git(root, &["rev-parse", "HEAD"])?, original);
