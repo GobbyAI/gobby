@@ -387,6 +387,44 @@ impl std::io::Write for LogOutput {
     }
 }
 
+#[tokio::test]
+async fn an_inline_failure_logs_its_variant_and_safe_reason() {
+    let output = LogOutput::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer({
+            let output = output.clone();
+            move || output.clone()
+        })
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let port = unread_port(&delivery());
+    let call = InlineMcpCall {
+        rule_id: Uuid::from_u128(0xc1),
+        rule_name: "synthetic-rule".to_owned(),
+        server: "synthetic-server".to_owned(),
+        tool: "synthetic-tool".to_owned(),
+        arguments: Map::from_iter([("secret".to_owned(), json!(PAYLOAD))]),
+        background: false,
+        block_on_failure: true,
+        block_on_success: false,
+        timeout_seconds: None,
+        success_variable: None,
+        delivery: Delivery::Eager,
+    };
+    let reason = "the tool is not available to this hook";
+    assert_eq!(
+        port.dispatch(&call).await,
+        InlineMcpOutcome::Failed(reason.into())
+    );
+    let logged = String::from_utf8(output.0.lock().expect("log").clone()).expect("utf-8");
+    assert!(logged.contains("inline tool call failed"), "{logged}");
+    assert!(logged.contains("NoResult"), "{logged}");
+    assert!(logged.contains(reason), "{logged}");
+    assert!(!logged.contains(PAYLOAD), "{logged}");
+}
+
 /// RED 5160 row 2 at the port (FAIL at RED: no error). A malformed result is an error that names
 /// the tool, and neither the error nor the log quotes the payload.
 #[tokio::test]

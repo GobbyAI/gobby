@@ -216,7 +216,7 @@ async fn a_row_that_moved_or_cannot_be_read_makes_no_call() {
 }
 
 #[tokio::test]
-async fn a_hook_sends_no_call_to_the_python_backend() {
+async fn a_bound_hook_calls_the_python_backend_as_its_session() {
     let Some(hub) = Hub::open().await else {
         return;
     };
@@ -233,8 +233,20 @@ async fn a_hook_sends_no_call_to_the_python_backend() {
         by_deadline(&unasked(hub.url())),
     )
     .await;
-    assert_eq!(answer, Err(InProcessDispatchError::SeamUnavailable));
-    assert!(received(&fixture.inbox).is_empty(), "no request was sent");
+    assert_eq!(answer, Ok(remote_result()));
+    let requests = received(&fixture.inbox);
+    let [request] = requests.as_slice() else {
+        panic!("expected one request to the Python backend");
+    };
+    assert_eq!(
+        request.body["session_id"],
+        rows.plain.session_id.to_string()
+    );
+    assert_eq!(
+        request.body["project_id"],
+        rows.plain.project_id.to_string()
+    );
+    fixture.assert_bypassed("a hook's proxy call");
 }
 
 #[tokio::test]

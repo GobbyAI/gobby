@@ -1,7 +1,7 @@
 //! A rule's inline tool call runs in-process as the session the hook is bound to, below the
 //! gateway's own policy (`_build_inline_mcp_dispatcher`, src/gobby/hooks/factory.py:391-523).
 //! The caller comes from the stored session row, never from a rule's argument. A hook that gives
-//! no such caller, or a tool Python still serves, fails the call, and the rule sees the failure.
+//! no such caller fails the call, and the rule sees the failure.
 //!
 //! The door cannot reach three of the refusals, so their unit rows come with the dispatcher: a
 //! node hook that names a conversation is answered 403 before any rule runs, and a session row
@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+use axum::{Json, Router, routing::post};
 use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::mcp::{
@@ -18,15 +19,22 @@ use gobby_core::mcp::{
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::hook_runtime::policy::{
     PolicySeams, RulePasses, adapter_execution, rule_pass,
 };
+use gobby_daemon::front_door::internal_call::InternalCaller;
+use gobby_daemon::front_door::{FrontDoorState, auth::AuthState};
+use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CompatClient};
 use gobby_daemon::mcp::dispatch::{
     CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
 };
 use gobby_daemon::mcp::intercept::NativeTools;
+use gobby_daemon::mcp::preflight::WorkerHandle;
+use gobby_daemon::mcp::proxy_backend::ProxyBackend;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::serve_proxy;
 use serde_json::{Map, Value, json};
 
 use super::tool_classes::NoCallers;
@@ -181,6 +189,14 @@ struct Answer {
 /// The production rule passes over the tools recorded in `log`. The slot holds the tools weakly,
 /// so the caller keeps them until its call is answered.
 fn recorded_passes(hub: &Hub, log: &SeenLog) -> Result<(RulePasses, Arc<NativeTools>)> {
+    passes_with_proxy(hub, log, None)
+}
+
+fn passes_with_proxy(
+    hub: &Hub,
+    log: &SeenLog,
+    proxy: Option<Arc<ProxyBackend>>,
+) -> Result<(RulePasses, Arc<NativeTools>)> {
     let registry = ToolRegistry::new(vec![Box::new(RecordedTools(Arc::clone(log)))])?;
     let table = BackendTable::new(
         [
@@ -189,7 +205,11 @@ fn recorded_passes(hub: &Hub, log: &SeenLog) -> Result<(RulePasses, Arc<NativeTo
         ],
         Some(Arc::new(ClosedGateway)),
     )?;
-    let tools = Arc::new(NativeTools::new(registry, table, Arc::new(NoCallers)));
+    let tools = NativeTools::new(registry, table, Arc::new(NoCallers));
+    let tools = Arc::new(match proxy {
+        Some(proxy) => tools.with_proxy(proxy),
+        None => tools,
+    });
     let inline_tools = NativeToolsSlot::default();
     inline_tools.fill(&tools);
     let passes = rule_pass(
@@ -387,30 +407,92 @@ fn i1_a_hook_with_no_session_makes_no_inline_call() -> Result<()> {
     Ok(())
 }
 
-/// I1 f (PASS at RED, as I1 d: a guard for GREEN). A tool Python still serves fails the
-/// call: it blocks when the rule asks for that, and never counts as a success.
 #[test]
-fn i1_a_tool_python_still_serves_fails_the_inline_call() -> Result<()> {
-    for block_on_failure in [true, false] {
-        let hub = claude_hub()?;
-        calling_rule(&hub, PYTHON_TOOL, json!({}), block_on_failure)?;
+fn a_turn_start_inline_call_injects_a_proxied_tool_result() -> Result<()> {
+    const INJECTED: &str = "synthetic worker answer";
+    let hub = claude_hub()?;
+    seed_rule(
+        &hub,
+        "fixture-inline-turn-start",
+        10,
+        json!({"event": "turn_start", "effects": [{
+            "type": "mcp_call",
+            "server": MCP_SERVER,
+            "tool": PYTHON_TOOL,
+            "arguments": {"note": "kept", "session_id": OTHER, "undeclared": "dropped"},
+            "inject_result": true,
+        }]}),
+    )?;
+    let delivery = Delivery::claude(
+        "user-prompt-submit",
+        EpochScope::Local,
+        json!({"session_id": EXTERNAL, "cwd": hub.project_dir,
+               "hook_event_name": "UserPromptSubmit", "prompt": "fixture prompt"}),
+    )
+    .header(SESSION);
 
-        let answer = deliver(&hub, &before_tool(&hub))?;
-
-        if block_on_failure {
-            assert_failed(&answer, PYTHON_TOOL, "blocking");
-        } else {
-            assert_eq!(answer.decision, "allow", "{}", answer.reason);
-            assert!(answer.calls.is_empty(), "{:?}", answer.calls);
-        }
-        let variables = session_variables(&hub)?;
-        assert_eq!(variables.get(RAN), Some(&json!(true)), "the rule ran");
-        assert_eq!(
-            variables.get(SUCCEEDED),
-            None,
-            "block_on_failure {block_on_failure}"
-        );
-    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let (calls, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().route(
+        COMPAT_CALL_PATH,
+        post(move |Json(call): Json<Value>| {
+            let calls = calls.clone();
+            async move {
+                let arguments = call["arguments"].clone();
+                let _ = calls.send(call);
+                Json(
+                    json!({"compat": 1, "dispatched": true, "outcome_class": "executed",
+                    "server_name": MCP_SERVER, "tool_name": PYTHON_TOOL, "arguments": arguments,
+                    "effective_session_id": SESSION, "project_id": PROJECT,
+                    "result_type": "dict", "result": {"message": INJECTED}}),
+                )
+            }
+        }),
+    );
+    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let address = listener.local_addr()?;
+    runtime.spawn(async move { axum::serve(listener, router).await });
+    let auth = AuthState::new(uuid::Uuid::new_v4().to_string(), None, Default::default())?;
+    let client = CompatClient::new(
+        InternalCaller::new(FrontDoorState::new(
+            address,
+            BackendState::Down,
+            Arc::new(auth),
+        )),
+        1024 * 1024,
+        2,
+    );
+    let (_generation, watch) = tokio::sync::watch::channel(None);
+    let worker: WorkerHandle = WorkerHandle::new(watch);
+    let native_calls = SeenLog::default();
+    let (passes, _tools) =
+        passes_with_proxy(&hub, &native_calls, Some(serve_proxy(worker, client)))?;
+    let port = adapter_execution(context(
+        &hub,
+        &Arc::default(),
+        &Arc::default(),
+        passes.hook,
+    )?);
+    let outcome = run(&port, &delivery)?.map_err(|error| anyhow!("door refused: {error:?}"))?;
+    let injected = outcome.response["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        injected.contains(INJECTED),
+        "inline tool result did not reach the hook response"
+    );
+    let call = received.try_recv()?;
+    assert_eq!(call["session_id"], SESSION);
+    assert_eq!(call["project_id"], PROJECT);
+    assert_eq!(
+        call["arguments"],
+        json!({"note": "kept", "session_id": OTHER})
+    );
+    assert!(received.try_recv().is_err(), "one proxied call");
+    assert!(native_calls.lock().expect("call log").is_empty());
     Ok(())
 }
 
