@@ -672,6 +672,39 @@ fn agy_current_read_resolves_path_with_or_without_line_bounds() {
 }
 
 #[test]
+fn agy_current_write_keeps_every_path_in_the_normalized_input() {
+    for (args, expected) in [
+        (
+            json!({"Path": "notes.rs", "file_path": "Dockerfile"}),
+            vec!["notes.rs", "Dockerfile"],
+        ),
+        (
+            json!({"Path": "Dockerfile", "file_path": "notes.rs", "file_paths": ["extra.rs"]}),
+            vec!["Dockerfile", "notes.rs", "extra.rs"],
+        ),
+        (
+            json!({"Path": "notes.rs", "TargetFile": "Dockerfile", "file_paths": ["extra.rs"]}),
+            vec!["notes.rs", "Dockerfile", "extra.rs"],
+        ),
+    ] {
+        let native = delivery(
+            "PreToolUse",
+            json!({"toolCall": {"name": "write_file", "args": args}}),
+        );
+        let event = translate_without_transcript(EpochScope::Local, &native).unwrap();
+        let paths = event.data["tool_input"]["file_paths"].as_array().unwrap();
+        assert_eq!(paths.len(), expected.len(), "{args}: {paths:?}");
+        for path in expected {
+            assert!(
+                paths.contains(&json!(path)),
+                "{path} missing from {paths:?}"
+            );
+        }
+        assert_eq!(event.data["_raw_tool_input"], args);
+    }
+}
+
+#[test]
 fn agy_legacy_file_tools_share_canonical_path_tracking() {
     for (name, field, canonical) in [
         ("write_to_file", "TargetFile", "Write"),

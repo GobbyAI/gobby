@@ -1212,15 +1212,15 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
             &json!({"claimed_tasks": {task: "#1"}}).to_string(),
         ],
     )?;
-    let reason = "fixture write has a protected or unresolved target";
+    let guard = "fixture-write-policy";
     seed_rule(
         &hub,
-        "fixture-write-policy",
+        guard,
         15,
         json!({
             "event": "before_tool",
             "when": "event.data.get('canonical_tool_kind') == 'write' and (not event.data.get('canonical_file_paths') or touches_docker_policy_path(event.data, tool_input))",
-            "effects": [{"type": "block", "reason": format!("{reason}: {{{{ event.data.get('canonical_file_paths') }}}}")}],
+            "effects": [{"type": "block", "reason": "fixture write has a protected or unresolved target"}],
         }),
     )?;
     let frames = Arc::new(Frames::default());
@@ -1278,6 +1278,12 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
             true,
         ),
         (
+            "canonical-reverse-conflict",
+            "write_file",
+            json!({"Path": "notes.rs", "file_path": "Dockerfile"}),
+            true,
+        ),
+        (
             "multi",
             "write_file",
             json!({"Path": "notes.rs", "file_paths": ["Dockerfile", "other.rs"]}),
@@ -1315,7 +1321,7 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
                 .response
                 .get("reason")
                 .and_then(Value::as_str)
-                .is_some_and(|text| text.contains(reason)),
+                .is_some_and(|text| text.contains(guard)),
             refused,
             "{label}: {:?}",
             outcome.response,
