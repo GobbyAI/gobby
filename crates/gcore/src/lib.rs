@@ -64,6 +64,7 @@ pub mod mcp_canonical;
 pub mod mermaid;
 #[cfg(all(test, unix))]
 pub(crate) mod mid_spawn;
+pub mod posix_glob;
 pub mod presence;
 pub mod progress;
 pub mod project_metadata;

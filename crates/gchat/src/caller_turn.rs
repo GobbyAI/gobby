@@ -84,6 +84,7 @@ impl ChatRuntime {
             content_blocks: Vec::new(),
             pending: self.pending_configuration(&id),
             live_config: self.live_configuration(&id),
+            injected_context: None,
         };
         let launched = self
             .launch_turn(&host, id, request, Arc::clone(&sink), TurnOwner::Caller)

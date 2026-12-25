@@ -38,6 +38,8 @@ pub(super) struct Capture<'a> {
     /// Hold an assigned-only close scope's assignment until the close commits: the final
     /// replay of an explicit close only.
     pub fence: bool,
+    /// Capture for `task_land`, whose caller was already admitted to a task of another project.
+    pub landing: bool,
 }
 
 impl<'a> Capture<'a> {
@@ -51,6 +53,7 @@ impl<'a> Capture<'a> {
             check_protections: evidence.is_some(),
             evidence,
             fence: false,
+            landing: false,
         }
     }
 }
@@ -115,7 +118,8 @@ pub(super) async fn capture(
         None => None,
     };
     let task_project_text = task_project.to_string();
-    if let Some(session) = &session
+    if !capture.landing
+        && let Some(session) = &session
         && session.project_id.as_deref() != Some(task_project_text.as_str())
     {
         return Err(CloseRefusal::CrossProject);
@@ -179,7 +183,12 @@ pub(super) async fn capture(
         "machine_id": session.as_ref().and_then(|session| session.machine_id.clone()),
     });
     let snapshot = ClosureSnapshot {
-        event: "task_close".to_owned(),
+        event: if capture.landing {
+            "task_land"
+        } else {
+            "task_close"
+        }
+        .to_owned(),
         task: object(task),
         caller: object(caller),
         reason: request.reason.clone(),

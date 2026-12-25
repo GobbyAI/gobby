@@ -697,3 +697,59 @@ fn start_web_chat_runtime_stays_worker_owned() {
     .expect("the production table validates");
     assert!(!owners.native_owns(OwnerKey::Start(StartEntry::WebChatRuntime)));
 }
+
+// #26007 P3: the memory family's dormant claim on the interrupted dream run reconcile.
+
+const DREAM_RECONCILE: OwnerKey = OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile);
+
+fn memory_activation(backend: RouteBackend) -> [ActivationEntry<()>; 1] {
+    [ActivationEntry {
+        family: &gobby_memory::MEMORY,
+        backend,
+    }]
+}
+
+#[test]
+fn owner_table_claims_the_dream_reconcile_for_memory() {
+    let row = OWNER_TABLE
+        .iter()
+        .find(|row| row.keys.contains(&DREAM_RECONCILE))
+        .expect("the owner table claims the dream reconcile");
+    assert_eq!(row.keys, [DREAM_RECONCILE]);
+    assert_eq!(row.family, "memory");
+}
+
+/// The production cut is inactive, so even a Native selection leaves the worker's op in place.
+#[test]
+fn the_dream_reconcile_cut_is_inactive_for_every_backend() {
+    for backend in [
+        RouteBackend::Proxy,
+        RouteBackend::Compare,
+        RouteBackend::Native,
+    ] {
+        let owners = OwnerSnapshot::resolve(
+            OWNER_TABLE,
+            &memory_activation(backend),
+            &FamilyContext::unconfigured(),
+        )
+        .expect("the production table validates");
+        assert!(!owners.native_owns(DREAM_RECONCILE), "{backend:?}");
+    }
+}
+
+#[test]
+fn an_active_dream_reconcile_cut_moves_only_a_native_selection() {
+    for (backend, native) in [
+        (RouteBackend::Proxy, false),
+        (RouteBackend::Compare, false),
+        (RouteBackend::Native, true),
+    ] {
+        let owners = OwnerSnapshot::resolve(
+            &forced_active(),
+            &memory_activation(backend),
+            &FamilyContext::unconfigured(),
+        )
+        .expect("the production table validates");
+        assert_eq!(owners.native_owns(DREAM_RECONCILE), native, "{backend:?}");
+    }
+}
