@@ -306,12 +306,31 @@ fn a_shared_hosts_response_credential_is_not_kept() {
 
 #[test]
 fn an_unreadable_codex_parent_keeps_no_credential() {
+    assert_parent_keeps_no_credential(unreadable_codex_parent);
+}
+
+#[test]
+fn an_unreadable_parent_process_keeps_no_credential() {
+    assert_parent_keeps_no_credential(|| None);
+}
+
+#[test]
+fn a_codex_parent_with_empty_arguments_keeps_no_credential() {
+    assert_parent_keeps_no_credential(|| {
+        Some(ProcessInfo {
+            parent: None,
+            name: "codex".into(),
+            argv: Some(Vec::new()),
+        })
+    });
+}
+
+fn assert_parent_keeps_no_credential(parent: impl Fn() -> Option<ProcessInfo>) {
     let home = machine_key_home();
     isolated(home.path(), || {
         let request = envelope("sid-1", &[]);
         let body = credential_response();
-        let stripped =
-            remember_response_credential_with_parent(&request, &body, unreadable_codex_parent);
+        let stripped = remember_response_credential_with_parent(&request, &body, &parent);
         assert!(
             serde_json::from_str::<Value>(&stripped)
                 .is_ok_and(|rest| rest == json!({"continue": true})),
@@ -320,13 +339,39 @@ fn an_unreadable_codex_parent_keeps_no_credential() {
         assert_eq!(
             record_count(home.path()),
             0,
-            "an unreadable parent must leave no record"
+            "an unproven parent must leave no record"
         );
 
         store_for_this_cli(home.path(), &credential("sid-1"));
         assert!(matches!(
-            caller_for_with_parent(&request, unreadable_codex_parent),
+            caller_for_with_parent(&request, parent),
             Caller::Unbound
+        ));
+    });
+}
+
+#[test]
+fn an_ordinary_codex_parent_stores_and_presents_its_credential() {
+    let home = machine_key_home();
+    isolated(home.path(), || {
+        let parent = || {
+            Some(ProcessInfo {
+                parent: None,
+                name: "codex".into(),
+                argv: Some(vec!["codex".into(), "--no-daemon".into()]),
+            })
+        };
+        let request = envelope("sid-1", &[]);
+        let body = credential_response();
+        let stripped = remember_response_credential_with_parent(&request, &body, parent);
+        assert!(
+            serde_json::from_str::<Value>(&stripped)
+                .is_ok_and(|rest| rest == json!({"continue": true}))
+        );
+        assert_eq!(record_count(home.path()), 1);
+        assert!(matches!(
+            caller_for_with_parent(&request, parent),
+            Caller::Bound(record) if record.token == TOKEN && record.provider_session_id == "sid-1"
         ));
     });
 }
@@ -338,8 +383,17 @@ fn a_managed_run_under_a_shared_host_is_unchanged() {
         home.path(),
         &[("GOBBY_AGENT_RUN_ID", Some("run-1"))],
         || {
-            let caller = caller_for_with_parent(&envelope("sid-1", &[]), shared_host);
+            let request = envelope("sid-1", &[]);
+            let caller = caller_for_with_parent(&request, shared_host);
             assert!(matches!(caller, Caller::Managed));
+
+            let body = credential_response();
+            let stripped = remember_response_credential_with_parent(&request, &body, shared_host);
+            assert!(
+                serde_json::from_str::<Value>(&stripped)
+                    .is_ok_and(|rest| rest == json!({"continue": true}))
+            );
+            assert_eq!(record_count(home.path()), 1);
         },
     );
 }
