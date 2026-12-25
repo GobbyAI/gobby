@@ -113,6 +113,17 @@ mod unix {
     }
 
     #[tokio::test]
+    async fn shell_does_not_inherit_daemon_credentials() -> Result<()> {
+        let (_root, files) = output_root()?;
+        let (_stop, go) = watch::channel(false);
+        let config = json!({"command": "/bin/sh", "args": ["-c",
+            "test -z \"${DATABASE_URL+x}${GOBBY_API_KEY+x}${GOBBY_DAEMON_TOKEN+x}\""]});
+        let result = run_shell(&config, &files, Uuid::new_v4(), go).await?;
+        assert_eq!(result.action.status, RunStatus::Completed);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn shell_cancellation_reaps_owned_process() -> Result<()> {
         let (root, files) = output_root()?;
         let (stop, go) = watch::channel(false);

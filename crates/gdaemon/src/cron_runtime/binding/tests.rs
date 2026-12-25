@@ -158,6 +158,99 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn stopped_owner_refuses_due_and_manual_after_takeover() -> Result<()> {
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated hub required")?;
+    let machine = machine(&fixture).await?;
+    let job = Uuid::new_v4();
+    cron_fixture::seed_job(
+        &fixture.client,
+        job,
+        fixture.project,
+        "stopped",
+        false,
+        Utc::now(),
+    )
+    .await?;
+    let (old, settings) = native_lease(&fixture, machine, watch::channel(None).1).await?;
+    old.stop(LEASE_LOSS_BOUND).await;
+    let (successor, _) = native_lease(&fixture, machine, watch::channel(None).1).await?;
+    assert!(old.tick(settings).await.is_err());
+    assert!(old.manual(fixture.project, job).await.is_err());
+    let count: i64 = fixture
+        .client
+        .query_one(
+            "SELECT count(*) FROM cron_runs WHERE cron_job_id = $1",
+            &[&job],
+        )
+        .await?
+        .get(0);
+    assert_eq!(count, 0);
+    successor.stop(LEASE_LOSS_BOUND).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrecognized_handlers_cannot_reach_either_executor() -> Result<()> {
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated hub required")?;
+    let machine = machine(&fixture).await?;
+    let (retire, _retiring) = mpsc::unbounded_channel();
+    let (driver, exchange, peer) = worker_link(1, retire)?;
+    let (_publish, worker) = watch::channel(Some(exchange));
+    let (lease, _) = native_lease(&fixture, machine, worker).await?;
+    for handler in ["", "unknown-probe"] {
+        let job = Uuid::new_v4();
+        cron_fixture::seed_job(
+            &fixture.client,
+            job,
+            fixture.project,
+            &job.to_string(),
+            false,
+            Utc::now(),
+        )
+        .await?;
+        fixture
+            .client
+            .execute(
+                "UPDATE cron_jobs SET action_type = 'handler', action_config = $2 WHERE id = $1",
+                &[&job, &json!({"handler": handler})],
+            )
+            .await?;
+        let ManualAdmission::Admitted(claim) = lease.manual(fixture.project, job).await? else {
+            anyhow::bail!("expected an admitted run");
+        };
+        let id = claim.run.id.parse()?;
+        let run = timeout(Duration::from_secs(5), async {
+            loop {
+                let run = Runs::get(&fixture.client, fixture.project, id)
+                    .await?
+                    .context("run")?;
+                if run.status != RunStatus::Running {
+                    return Ok::<_, anyhow::Error>(run);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(
+            run.error
+                .as_deref()
+                .is_some_and(|error| error.contains("handler"))
+        );
+    }
+    assert!(
+        matches!(peer.try_read(&mut [0; 1]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    lease.stop(LEASE_LOSS_BOUND).await;
+    driver.lease_lost().await;
+    Ok(())
+}
+
 async fn machine(fixture: &cron_fixture::TestDb) -> Result<Uuid> {
     let db = &fixture.client;
     let machine = Uuid::new_v4();

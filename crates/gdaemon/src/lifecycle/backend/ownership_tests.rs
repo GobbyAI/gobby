@@ -614,7 +614,10 @@ fn production_cron_selects_the_whole_scheduler_cohort_only_on_native() -> anyhow
     ] {
         let owners = OwnerSnapshot::resolve(
             &table,
-            &[ActivationEntry { family: cron, backend }],
+            &[ActivationEntry {
+                family: cron,
+                backend,
+            }],
             &context,
         )?;
         for key in keys {
@@ -630,7 +633,10 @@ fn production_cron_selects_the_whole_scheduler_cohort_only_on_native() -> anyhow
         &context,
     )?;
     for key in keys {
-        assert!(!owners.native_owns(key), "unconfigured context: {key:?}");
+        assert!(
+            owners.native_owns(key),
+            "Native must reserve {key:?} even when unbound"
+        );
     }
     Ok(())
 }
