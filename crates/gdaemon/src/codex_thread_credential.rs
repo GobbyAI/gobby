@@ -15,7 +15,7 @@ use gobby_core::{
         verified_credential_issuer, verified_socket_peer,
     },
     capability_signing_key::{CapabilitySigningKey, read_capability_signing_key},
-    capability_token::{AGENT_TOKEN_VERSION, SESSION_TOKEN_KIND},
+    capability_token::SESSION_TOKEN_KIND,
     postgres_pool::Pool,
     process_identity::recorded_process_is_alive,
     route_family::BoxFut,
@@ -33,10 +33,8 @@ use gobby_ingress::{
     thread_credential::THREAD_CREDENTIAL_PATH as CODEX_THREAD_CREDENTIAL_PATH,
 };
 use gobby_workflows::event::SessionSource;
-use hmac::{Hmac, Mac as _};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::{
@@ -356,10 +354,19 @@ fn row_has_cli_owner(context: &Value, pin: StartupPin) -> bool {
 struct SessionClaims<'a> {
     exp: i64,
     iat: i64,
-    kind: &'static str,
+    #[serde(flatten)]
+    subject: SessionTokenSubject<'a>,
     machine_id: &'a str,
     project_id: &'a str,
     session_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum SessionTokenSubject<'a> {
+    Session { kind: &'static str },
+    Run { agent_run_id: &'a str },
+    Managed { managed_execution_id: &'a str },
 }
 
 fn issue_session_token(
@@ -368,21 +375,34 @@ fn issue_session_token(
     session_id: &str,
     project_id: &str,
 ) -> anyhow::Result<String> {
+    issue_bound_session_token(
+        key,
+        (machine_id, session_id, project_id),
+        SessionTokenSubject::Session {
+            kind: SESSION_TOKEN_KIND,
+        },
+        TOKEN_LIFETIME_SECONDS,
+    )
+}
+
+pub(crate) fn issue_bound_session_token(
+    key: &CapabilitySigningKey,
+    (machine_id, session_id, project_id): (&str, &str, &str),
+    subject: SessionTokenSubject<'_>,
+    lifetime: i64,
+) -> anyhow::Result<String> {
     let iat = chrono::Utc::now().timestamp();
     let claims = SessionClaims {
-        exp: iat + TOKEN_LIFETIME_SECONDS,
+        exp: iat + lifetime,
         iat,
-        kind: SESSION_TOKEN_KIND,
+        subject,
         machine_id,
         project_id,
         session_id,
     };
     let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
-    let signed = format!("{AGENT_TOKEN_VERSION}.{encoded}");
-    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())?;
-    mac.update(signed.as_bytes());
-    let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    Ok(format!("{signed}.{signature}"))
+    let (token, _) = gobby_runtime::signed::signed_bearer(key, &encoded)?;
+    Ok(token)
 }
 
 #[cfg(test)]

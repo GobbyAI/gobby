@@ -2172,6 +2172,30 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.inline_mcp_credential_ttl_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.inline_mcp_shared_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.inline_mcp_wait_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.pending_message_context_budget",
       "public": "plain",
       "removed": false

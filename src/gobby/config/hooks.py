@@ -75,6 +75,24 @@ class HookTimeoutConfig(BaseModel):
         gt=0,
         description="Provider hook timeout in seconds emitted by supported installers.",
     )
+    inline_mcp_wait_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=30,
+        description="Maximum hook wait for an inline MCP call, capped by the effect's limit.",
+    )
+    inline_mcp_shared_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=120,
+        description="Timeout in seconds for a shared inline MCP execution.",
+    )
+    inline_mcp_credential_ttl_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=60,
+        description="Lifetime in seconds of a per-call credential for inline MCP compatibility.",
+    )
     additional_context_limit: int = Field(
         default=9_950,
         description=(

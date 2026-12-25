@@ -3543,6 +3543,42 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 30,
+      "description": "Lifetime in seconds of a per-call credential for inline MCP compatibility.",
+      "key": "hooks.inline_mcp_credential_ttl_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 30.0,
+      "description": "Timeout in seconds for a shared inline MCP execution.",
+      "key": "hooks.inline_mcp_shared_timeout_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 10.0,
+      "description": "Maximum hook wait for an inline MCP call, capped by the effect's limit.",
+      "key": "hooks.inline_mcp_wait_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 6500,
       "description": "Maximum characters of pending inter-session messages in a Native hook answer.",
       "key": "hooks.pending_message_context_budget",

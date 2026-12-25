@@ -3163,6 +3163,36 @@
           "default": 16,
           "description": "Maximum pending inter-session messages considered for one Native Grok briefing."
         },
+        "hooks.inline_mcp_credential_ttl_seconds": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Lifetime in seconds of a per-call credential for inline MCP compatibility."
+        },
+        "hooks.inline_mcp_shared_timeout_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30.0,
+          "description": "Timeout in seconds for a shared inline MCP execution."
+        },
+        "hooks.inline_mcp_wait_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 10.0,
+          "description": "Maximum hook wait for an inline MCP call, capped by the effect's limit."
+        },
         "hooks.pending_message_context_budget": {
           "type": "integer",
           "namespace": "hooks",
