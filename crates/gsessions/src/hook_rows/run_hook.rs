@@ -119,8 +119,13 @@ impl HookRows<'_> {
 }
 
 async fn run_row_in(tx: &Transaction<'_>, hook: &RunHook<'_>) -> Result<RunRow, TransactionError> {
-    let Some(child) = recorded_child(tx, hook.run).await? else {
-        return Ok(RunRow::Allowed);
+    let Some(child) = child_of(tx, hook).await? else {
+        // The run has no session yet: it may create one, and use no other session's.
+        return Ok(if taken(tx, hook, hook.token_session).await? {
+            RunRow::Refused
+        } else {
+            RunRow::Allowed
+        });
     };
     if owns(tx, hook, child).await? {
         return Ok(RunRow::Allowed);
@@ -183,11 +188,18 @@ async fn run_row_in(tx: &Transaction<'_>, hook: &RunHook<'_>) -> Result<RunRow, 
     })
 }
 
-async fn recorded_child(tx: &Transaction<'_>, run: Uuid) -> Result<Option<Uuid>, TransactionError> {
+/// The run's recorded child. A spawn may record it only after the CLI has started; until then it
+/// is the session of the run's token, if that session names the run.
+async fn child_of(
+    tx: &Transaction<'_>,
+    hook: &RunHook<'_>,
+) -> Result<Option<Uuid>, TransactionError> {
     let row = tx
         .query_opt(
-            "SELECT child_session_id FROM agent_runs WHERE id = $1",
-            &[&run],
+            "SELECT COALESCE(r.child_session_id, s.id)
+               FROM agent_runs r LEFT JOIN sessions s ON s.id = $2 AND s.agent_run_id = r.id
+              WHERE r.id = $1",
+            &[&hook.run, &hook.token_session],
         )
         .await?;
     Ok(match row {
@@ -238,7 +250,7 @@ async fn is_live_child(
     Ok(tx
         .query_opt(
             "SELECT 1 FROM agent_runs
-              WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
+              WHERE id = $1 AND COALESCE(child_session_id, $2) = $2 AND machine_id = $3
                 AND status IN ('pending', 'running')",
             &[&hook.run, &row.id, &hook.machine],
         )
