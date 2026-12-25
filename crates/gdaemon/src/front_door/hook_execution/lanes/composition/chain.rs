@@ -663,6 +663,7 @@ impl Lanes {
             transcript_folders: &folders,
             automatic_terminal_repair: Some(self.terminal_repair.get()),
             proven_pane: Some(&pane),
+            thread_seat: delivery.caller().seat,
         };
         let mut carried = StagedEffects::default();
         let response = composition

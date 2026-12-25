@@ -34,6 +34,7 @@ use super::super::tool_attribution::ToolDelivery;
 use super::super::{Lanes, effects};
 use super::chain::{PinnedProject, UnboundHandlers};
 use super::refusal::refusal;
+use crate::codex_thread_seat::ThreadSeat;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_dispatch_composition::registered_checkout;
 use crate::hook_handlers::agent::{self, AgentPorts};
@@ -304,6 +305,7 @@ impl DoorHandlers<'_> {
             (true, Some(peer)) => Some(LocalStartCaller {
                 peer,
                 claim: caller.claim,
+                seat: caller.seat.and_then(ThreadSeat::proven),
                 source,
                 external_id: &external_id,
                 resume: mode == "resume",

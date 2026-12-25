@@ -74,6 +74,107 @@ fn database() -> anyhow::Result<RunDatabase> {
     Ok(database)
 }
 
+fn pool(database: &RunDatabase) -> anyhow::Result<Pool> {
+    Ok(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-hook-seat-owners-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?)
+}
+
+/// Q1 of plan 27203 (FAIL at RED on the live row). Any other Codex row of this machine that
+/// records the TUI owns it, whatever its status, and one that may record it is a possible owner.
+/// Only the thread's own row is left out. A failed read is an error, never "no owner".
+#[test]
+fn another_codex_row_of_any_status_owns_the_tui() -> anyhow::Result<()> {
+    let database = database()?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    client.batch_execute(
+        "INSERT INTO sessions
+            (id, external_id, machine_id, source, project_id, status, session_type,
+             created_at, terminal_context)
+         SELECT ('81f60000-0000-4000-8000-0000000000' || suffix)::uuid, 'thread-' || suffix,
+                ('81f60000-0000-4000-8000-00000000000' || machine)::uuid, 'codex',
+                '81f60000-0000-4000-8000-000000000004'::uuid, status, 'terminal',
+                to_timestamp(created_at), context::jsonb
+         FROM (VALUES
+           ('20', '1', 'active', 3001, '{\"parent_pid\":90,\"parent_create_time\":5000}'),
+           ('21', '1', 'active', 3001, '{\"parent_pid\":91,\"parent_create_time\":5000}'),
+           ('22', '1', 'expired', 3001, '{\"parent_pid\":92,\"parent_create_time\":5000}'),
+           ('23', '1', 'expired', 3001, '{\"parent_pid\":93}'),
+           ('24', '1', 'expired', 3001, '{\"parent_pid\":94,\"parent_create_time\":\"unknown\"}'),
+           ('25', '1', 'expired', 4001, '{}'),
+           ('26', '2', 'active', 5001, '{\"parent_pid\":96,\"parent_create_time\":5000}')
+         ) AS fixture(suffix, machine, status, created_at, context);",
+    )?;
+    let row = |suffix: u32| format!("81f60000-0000-4000-8000-0000000000{suffix}").parse::<Uuid>();
+    let (own, live, unseated) = (row(20)?, row(21)?, row(25)?);
+    let cases = [
+        ("a live row", own, 91, 5000.5, SeatOwner::Recorded),
+        ("an ended row", own, 92, 5000.0, SeatOwner::Recorded),
+        ("the pid reused", own, 91, 5002.0, SeatOwner::None),
+        ("no recorded birth", own, 93, 5000.0, SeatOwner::Possible),
+        ("an unreadable birth", own, 94, 5000.0, SeatOwner::Possible),
+        (
+            "a later row without a TUI",
+            own,
+            95,
+            4000.0,
+            SeatOwner::Possible,
+        ),
+        (
+            "an earlier row without a TUI",
+            own,
+            95,
+            4002.0,
+            SeatOwner::None,
+        ),
+        (
+            "the thread's own later row",
+            unseated,
+            95,
+            4000.0,
+            SeatOwner::None,
+        ),
+        ("the thread's own TUI", own, 90, 5000.0, SeatOwner::None),
+        (
+            "the same TUI, for another thread",
+            live,
+            90,
+            5000.0,
+            SeatOwner::Recorded,
+        ),
+        ("a row of another machine", own, 96, 5000.0, SeatOwner::None),
+    ];
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = pool(&database)?;
+            let owners = HubSeatOwners::new(&pool, Uuid::parse_str(HUB)?);
+            for (case, thread, pid, birth, expected) in cases {
+                let owner = owners.other_owner(thread, pid, birth).await?;
+                assert_eq!(owner, expected, "{case}");
+            }
+            Ok::<(), anyhow::Error>(())
+        })?;
+
+    client.batch_execute("ALTER TABLE sessions RENAME TO sessions_unreadable")?;
+    let unread = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = pool(&database)?;
+            let owners = HubSeatOwners::new(&pool, Uuid::parse_str(HUB)?);
+            Ok::<_, anyhow::Error>(owners.other_owner(own, 95, 5000.0).await)
+        })?;
+    assert_eq!(unread, Err(DispatchError::SeamUnavailable));
+    Ok(())
+}
+
 #[test]
 fn seat_search_database_classifies_only_local_codex_terminal_owners() -> anyhow::Result<()> {
     let database = database()?;
@@ -81,14 +182,7 @@ fn seat_search_database_classifies_only_local_codex_terminal_owners() -> anyhow:
         .enable_all()
         .build()?
         .block_on(async {
-            let pool = Pool::build(
-                database.url(),
-                PoolSettings {
-                    max_size: 2,
-                    application_name: "gobby-gdaemon-hook-seat-owners-test".into(),
-                    acquire_timeout: Duration::from_secs(5),
-                },
-            )?;
+            let pool = pool(&database)?;
             let owner = HubSeatOwners::new(&pool, Uuid::parse_str(HUB)?);
             assert_eq!(
                 owner.seat_owner(HUB, 81, 1000.5).await?,
