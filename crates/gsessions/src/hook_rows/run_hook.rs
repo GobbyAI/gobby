@@ -1,5 +1,11 @@
 //! Which session row a hook of an agent run may use, and the two changes of conversation it may
 //! make: a spawned seat's first hook binds its stored row, and a proven compact moves it.
+//!
+//! The run's row can move after its hook is admitted, so the hook's later lookups and its
+//! registration are held to the same rule.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 use gobby_core::domain_error::DomainError;
@@ -23,16 +29,28 @@ pub enum RunStart {
     Other,
 }
 
-/// A hook of a verified run that names a conversation.
+/// A verified run.
 #[derive(Clone, Copy)]
-pub struct RunHook<'a> {
+pub struct VerifiedRun {
     pub run: Uuid,
     /// The session the run's token names.
     pub token_session: Uuid,
-    pub project: Uuid,
-    pub machine: Uuid,
+}
+
+/// A conversation that a verified run reports.
+#[derive(Clone, Copy)]
+pub struct RunConversation<'a> {
+    pub by: VerifiedRun,
     pub source: &'a str,
     pub conversation: &'a str,
+}
+
+/// A hook of a verified run that names a conversation.
+#[derive(Clone, Copy)]
+pub struct RunHook<'a> {
+    pub reported: RunConversation<'a>,
+    pub project: Uuid,
+    pub machine: Uuid,
     /// The CLI chooses its own conversation, so its stored row waits for the first hook.
     pub chooses: bool,
     /// Set for a `SessionStart`.
@@ -61,14 +79,66 @@ pub struct RecordedRun {
     pub active: bool,
 }
 
+/// Holds one delivery's rows to the verified run whose hook it carries.
+#[derive(Default)]
+pub(super) struct RunGuard {
+    admitted: OnceLock<Admitted>,
+    refused: AtomicBool,
+}
+
+struct Admitted {
+    by: VerifiedRun,
+    conversation: String,
+    child: Option<Uuid>,
+}
+
+impl RunGuard {
+    pub(super) fn run(&self) -> Option<VerifiedRun> {
+        self.admitted.get().map(|admitted| admitted.by)
+    }
+
+    pub(super) fn refuse(&self) {
+        self.refused.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the delivery may find `row`. The conversation of a run with a child finds only the
+    /// rows the run may use.
+    pub(super) fn shows(&self, row: &SessionRow) -> bool {
+        let Some(Admitted {
+            by,
+            conversation,
+            child: Some(child),
+        }) = self.admitted.get()
+        else {
+            return true;
+        };
+        row.external_id != *conversation || row.id == *child || row.id == by.token_session
+    }
+}
+
 impl HookRows<'_> {
     /// Decides which row the hook may use. The checks and the write share this one transaction,
     /// which an armed pool runs under its write fence.
     pub async fn run_row(&self, hook: RunHook<'_>) -> Result<RunRow, DomainError> {
-        self.pool
-            .transaction(None, async |tx| run_row_in(tx, &hook).await)
+        let (child, decided) = self
+            .pool
+            .transaction(None, async |tx| -> Result<_, TransactionError> {
+                let child = child_of(tx, hook.reported.by).await?;
+                Ok((child, run_row_in(tx, &hook, child).await?))
+            })
             .await
-            .map_err(DomainError::internal)
+            .map_err(DomainError::internal)?;
+        self.run.admitted.get_or_init(|| Admitted {
+            by: hook.reported.by,
+            conversation: hook.reported.conversation.to_owned(),
+            child,
+        });
+        Ok(decided)
+    }
+
+    /// Whether the run's hook tried to register a conversation that is not its run's.
+    pub fn run_refused(&self) -> bool {
+        self.run.refused.load(Ordering::Relaxed)
     }
 
     /// The child recorded for the run a queued hook names, unproven: it may only hold the hook to
@@ -118,22 +188,48 @@ impl HookRows<'_> {
     }
 }
 
-async fn run_row_in(tx: &Transaction<'_>, hook: &RunHook<'_>) -> Result<RunRow, TransactionError> {
-    let Some(child) = child_of(tx, hook).await? else {
-        // The run has no session yet: it may create one, and use no other session's.
-        return Ok(if taken(tx, hook, hook.token_session).await? {
-            RunRow::Refused
-        } else {
-            RunRow::Allowed
-        });
-    };
-    if owns(tx, hook, child).await? {
+/// Whether a run's hook may register the conversation it reports. It locks the run's child, so
+/// it comes after every advisory lock of the registration.
+pub(crate) async fn may_register(
+    tx: &Transaction<'_>,
+    reported: &RunConversation<'_>,
+) -> Result<bool, TransactionError> {
+    let child = child_of(tx, reported.by).await?;
+    if let Some(child) = child {
+        locked_row(tx, child).await?;
+    }
+    may_use(tx, reported, child).await
+}
+
+/// Whether the reported conversation is the run's own. A run with no session yet may create one,
+/// and use no other session's.
+async fn may_use(
+    tx: &Transaction<'_>,
+    reported: &RunConversation<'_>,
+    child: Option<Uuid>,
+) -> Result<bool, TransactionError> {
+    match child {
+        Some(child) => owns(tx, reported, child).await,
+        None => Ok(!taken(tx, reported, reported.by.token_session).await?),
+    }
+}
+
+async fn run_row_in(
+    tx: &Transaction<'_>,
+    hook: &RunHook<'_>,
+    child: Option<Uuid>,
+) -> Result<RunRow, TransactionError> {
+    let reported = &hook.reported;
+    if may_use(tx, reported, child).await? {
         return Ok(RunRow::Allowed);
     }
+    let Some(child) = child else {
+        return Ok(RunRow::Refused);
+    };
     // Every change of a conversation takes the registration lock first and the row lock second.
     tx.acquire_lock(&SessionLock::Registration {
-        external_id: hook.conversation,
-        source: hook.source,
+        external_id: reported.conversation,
+        source: reported.source,
         session_type: TERMINAL,
     })
     .await?;
@@ -141,7 +237,7 @@ async fn run_row_in(tx: &Transaction<'_>, hook: &RunHook<'_>) -> Result<RunRow, 
         return Ok(RunRow::Refused);
     };
     // Another hook of the run may have made the change while this one waited.
-    if owns(tx, hook, child).await? {
+    if owns(tx, reported, child).await? {
         return Ok(RunRow::Allowed);
     }
     if !is_live_child(tx, hook, &row).await? {
@@ -156,27 +252,29 @@ async fn run_row_in(tx: &Transaction<'_>, hook: &RunHook<'_>) -> Result<RunRow, 
     let unbound = hook.chooses && row.external_id == row.id.to_string();
     if unbound && !cacheable(&row) {
         // The start path answers a start over an ended row, and stores nothing for it.
-        return Ok(if hook.start.is_some() && !taken(tx, hook, child).await? {
-            RunRow::Allowed
-        } else {
-            RunRow::Refused
-        });
+        return Ok(
+            if hook.start.is_some() && !taken(tx, reported, child).await? {
+                RunRow::Allowed
+            } else {
+                RunRow::Refused
+            },
+        );
     }
     let compacted = match seat {
         Some(process) if hook.start == Some(RunStart::Compact) => matches!(
-            compact_selection_in(tx, hook.machine, hook.project, hook.source, process).await?,
+            compact_selection_in(tx, hook.machine, hook.project, reported.source, process).await?,
             CompactSelection::Candidate(candidate) if candidate.id == child
         ),
         _ => false,
     };
-    if !(unbound || compacted) || taken(tx, hook, child).await? {
+    if !(unbound || compacted) || taken(tx, reported, child).await? {
         return Ok(RunRow::Refused);
     }
     // The stored transcript is the old conversation's, so it goes with it.
     tx.execute(
         "UPDATE sessions SET external_id = $2, transcript_path = NULL, updated_at = $3
           WHERE id = $1",
-        &[&child, &hook.conversation, &Utc::now()],
+        &[&child, &reported.conversation, &Utc::now()],
     )
     .await?;
     Ok(if unbound {
@@ -190,16 +288,13 @@ async fn run_row_in(tx: &Transaction<'_>, hook: &RunHook<'_>) -> Result<RunRow, 
 
 /// The run's recorded child. A spawn may record it only after the CLI has started; until then it
 /// is the session of the run's token, if that session names the run.
-async fn child_of(
-    tx: &Transaction<'_>,
-    hook: &RunHook<'_>,
-) -> Result<Option<Uuid>, TransactionError> {
+async fn child_of(tx: &Transaction<'_>, by: VerifiedRun) -> Result<Option<Uuid>, TransactionError> {
     let row = tx
         .query_opt(
             "SELECT COALESCE(r.child_session_id, s.id)
                FROM agent_runs r LEFT JOIN sessions s ON s.id = $2 AND s.agent_run_id = r.id
               WHERE r.id = $1",
-            &[&hook.run, &hook.token_session],
+            &[&by.run, &by.token_session],
         )
         .await?;
     Ok(match row {
@@ -212,7 +307,7 @@ async fn child_of(
 /// back, or that of the session its token names, for a late hook from before a clear.
 async fn owns(
     tx: &Transaction<'_>,
-    hook: &RunHook<'_>,
+    reported: &RunConversation<'_>,
     child: Uuid,
 ) -> Result<bool, TransactionError> {
     Ok(tx
@@ -221,11 +316,11 @@ async fn owns(
               WHERE source = $1 AND external_id = $2
                 AND ((id = $3 AND agent_run_id = $4) OR id = $5)",
             &[
-                &hook.source,
-                &hook.conversation,
+                &reported.source,
+                &reported.conversation,
                 &child,
-                &hook.run,
-                &hook.token_session,
+                &reported.by.run,
+                &reported.by.token_session,
             ],
         )
         .await?
@@ -239,10 +334,11 @@ async fn is_live_child(
     hook: &RunHook<'_>,
     row: &SessionRow,
 ) -> Result<bool, TransactionError> {
-    if row.agent_run_id != Some(hook.run)
+    let RunConversation { by, source, .. } = hook.reported;
+    if row.agent_run_id != Some(by.run)
         || row.machine_id != hook.machine
         || row.project_id != hook.project
-        || row.source != hook.source
+        || row.source != source
         || row.session_type != TERMINAL
     {
         return Ok(false);
@@ -252,7 +348,7 @@ async fn is_live_child(
             "SELECT 1 FROM agent_runs
               WHERE id = $1 AND COALESCE(child_session_id, $2) = $2 AND machine_id = $3
                 AND status IN ('pending', 'running')",
-            &[&hook.run, &row.id, &hook.machine],
+            &[&by.run, &row.id, &hook.machine],
         )
         .await?
         .is_some())
@@ -262,18 +358,18 @@ async fn is_live_child(
 /// project and any status, or it is another session's id.
 async fn taken(
     tx: &Transaction<'_>,
-    hook: &RunHook<'_>,
+    reported: &RunConversation<'_>,
     child: Uuid,
 ) -> Result<bool, TransactionError> {
     let held = tx
         .query_opt(
             "SELECT 1 FROM sessions WHERE source = $1 AND external_id = $2 AND id <> $3 LIMIT 1",
-            &[&hook.source, &hook.conversation, &child],
+            &[&reported.source, &reported.conversation, &child],
         )
         .await?
         .is_some();
     Ok(held
-        || match Uuid::parse_str(hook.conversation) {
+        || match Uuid::parse_str(reported.conversation) {
             Ok(id) if id != child => session_row(tx, id).await?.is_some(),
             _ => false,
         })

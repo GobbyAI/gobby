@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::events::StatusEffects;
 use crate::hook_rows::HookMutationScope;
+use crate::hook_rows::run_hook::{RunConversation, VerifiedRun, may_register};
 use crate::http::truthy;
 use crate::model::{SessionRow, terminal_context};
 use crate::mutate::{
@@ -119,6 +120,8 @@ pub(crate) struct RegistrationDetails<'a> {
     pub terminal_context: Option<&'a Map<String, Value>>,
     pub workflow_name: Option<&'a str>,
     pub workspace_path: Option<&'a str>,
+    /// The verified run whose hook registers, which may register only its own conversation.
+    pub run: Option<VerifiedRun>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +138,8 @@ pub(crate) enum RegisterError {
     Disappeared,
     #[error("the bound hook session changed before registration")]
     BindingChanged,
+    #[error("the run may not register that conversation")]
+    RunRefused,
     #[error(transparent)]
     Storage(#[from] TransactionError),
 }
@@ -318,14 +323,16 @@ pub(crate) async fn register_with_details(
         }
     }
     if let Some(existing) = existing {
+        refuse_foreign_run(tx, registration, details.run).await?;
         return reuse(tx, registration, existing, missing_transcript, details, now).await;
     }
 
     let id = Uuid::new_v4();
     let parent = sanitized_parent(tx, id, registration.parent_session_id).await?;
     let sequence = allocate_sequence(tx, registration.project_id).await?;
+    refuse_foreign_run(tx, registration, details.run).await?;
     // A writer outside the registration lock can take the identity first. The insert then
-    // writes nothing and the winning row is reused.
+    // writes nothing and the winning row is reused, but never by a run's hook.
     let inserted = tx
         .execute(
             "INSERT INTO sessions (id, external_id, machine_id, source, project_id,
@@ -359,6 +366,9 @@ pub(crate) async fn register_with_details(
         )
         .await?;
     if inserted == 0 {
+        if details.run.is_some() {
+            return Err(RegisterError::RunRefused);
+        }
         let winner = find(tx, registration, Some(registration.project_id))
             .await?
             .ok_or(RegisterError::Disappeared)?;
@@ -428,6 +438,28 @@ async fn refuse_foreign_owner(
             current: registration.machine_id,
         }),
         None => Ok(()),
+    }
+}
+
+/// Refuse a verified run's hook a conversation that is not its run's. Its row can have moved
+/// since the hook was admitted.
+async fn refuse_foreign_run(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+    run: Option<VerifiedRun>,
+) -> Result<(), RegisterError> {
+    let Some(by) = run else {
+        return Ok(());
+    };
+    let reported = RunConversation {
+        by,
+        source: registration.source,
+        conversation: registration.external_id,
+    };
+    if may_register(tx, &reported).await? {
+        Ok(())
+    } else {
+        Err(RegisterError::RunRefused)
     }
 }
 

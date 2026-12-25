@@ -10,7 +10,9 @@ use gobby_ingress::pipeline::compaction::subagent_hook;
 use gobby_ingress::sessions::cli_claim::ClaimRefusal;
 use gobby_ingress::sessions::credential_settlement::is_session_start_hook;
 use gobby_sessions::hook_rows::HookRows;
-use gobby_sessions::hook_rows::run_hook::{RunHook, RunRow, RunStart};
+use gobby_sessions::hook_rows::run_hook::{
+    RunConversation, RunHook, RunRow, RunStart, VerifiedRun,
+};
 use gobby_sessions::model::SessionRow;
 use gobby_workflows::event::SessionSource;
 use serde_json::{Map, Value, json};
@@ -33,7 +35,7 @@ fn refuse(reason: &'static str) -> AdapterExecutionError {
     forbidden(ClaimRefusal::ClaimantMismatch)
 }
 
-fn refuse_session() -> AdapterExecutionError {
+pub(super) fn refuse_session() -> AdapterExecutionError {
     refuse("the run may not use that session")
 }
 
@@ -122,12 +124,16 @@ pub(super) async fn admit(
     };
     let decided = rows
         .run_row(RunHook {
-            run: id(run)?,
-            token_session: id(&agent.session_id)?,
+            reported: RunConversation {
+                by: VerifiedRun {
+                    run: id(run)?,
+                    token_session: id(&agent.session_id)?,
+                },
+                source: &envelope.source,
+                conversation,
+            },
             project,
             machine: id(&agent.machine_id)?,
-            source: &envelope.source,
-            conversation,
             chooses: chooses_conversation(&envelope.source),
             start,
             process: process.as_ref(),
