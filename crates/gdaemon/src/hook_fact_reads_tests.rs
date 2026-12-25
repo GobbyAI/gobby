@@ -1572,6 +1572,56 @@ mod ownership {
     }
 
     #[tokio::test]
+    async fn ownership_projections_share_one_delivery_snapshot() -> Result<()> {
+        let (_database, pool) = checkout_database().await?;
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let root = temp.path().canonicalize()?;
+        ownership_checkout(&root)?;
+        let root = root.to_str().expect("UTF-8 fixture checkout");
+        seed_ownership_ledger(&pool, root).await?;
+        let reads = host(
+            Arc::clone(&pool),
+            EpochScope::Local,
+            Instant::now() + BUDGET,
+        );
+        let session = SESSION.to_string();
+        let first_paths = BTreeSet::from(["fixture.txt".into()]);
+        let second_paths = BTreeSet::from(["unselected.txt".into()]);
+        let first = reads
+            .live_path_owners(root, &session, Some(&first_paths))
+            .await?;
+        assert_eq!(
+            first["fixture.txt"][0].owner_session_id,
+            LEDGER_OWNER.to_string()
+        );
+
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE sessions SET status = 'completed' WHERE id = $1",
+                &[&LEDGER_OWNER],
+            )
+            .await?;
+
+        let second = reads
+            .live_path_owners(root, &session, Some(&second_paths))
+            .await?;
+        assert_eq!(second.keys().collect::<Vec<_>>(), vec!["unselected.txt"]);
+        assert_eq!(
+            second["unselected.txt"][0].owner_session_id,
+            LEDGER_OWNER.to_string()
+        );
+
+        let next = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+        assert!(
+            next.live_path_owners(root, &session, Some(&second_paths))
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ownership_claimed_carriers_require_current_content_and_newest_owner() -> Result<()> {
         use gobby_workflows::engine::ClaimedTaskCarriers;
 
