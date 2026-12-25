@@ -15,23 +15,14 @@ pub use gobby_core::periodic::{
 };
 
 /// Native steps that, once bound, carry their own error rule instead of the Python step's:
-/// `(group, step, skip_rest_on_error, error_scope)`. For registered owners, use the key constants
-/// from [`super::natives::NATIVE_STEPS`] so a rename fails to compile.
-pub(crate) const OWN_SCOPES: &[(&str, &str, bool, &str)] = &[
-    (
-        super::agent_monitor::GROUP,
-        super::run_recovery::RUN_RECOVERY_STEP,
-        false,
-        super::run_recovery::RUN_RECOVERY_SCOPE,
-    ),
-    // The bound sweep still runs after a failed monitor step or a worker short-circuit.
-    (
-        super::agent_monitor::GROUP,
-        "acknowledged-stale-sweep",
-        false,
-        "acknowledged-stale-sweep",
-    ),
-];
+/// `(group, step, skip_rest_on_error, error_scope)`. Keys use the same constants that
+/// [`super::natives::NATIVE_STEPS`] registers, so a rename fails to compile.
+pub(crate) const OWN_SCOPES: &[(&str, &str, bool, &str)] = &[(
+    super::agent_monitor::GROUP,
+    super::run_recovery::RUN_RECOVERY_STEP,
+    false,
+    super::run_recovery::RUN_RECOVERY_SCOPE,
+)];
 
 /// A group's cadence when the driver times it itself: a native-only group, or the fallback
 /// for an op group whose iteration ended with no Python result.

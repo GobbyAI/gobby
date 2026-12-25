@@ -8,18 +8,17 @@ use gobby_core::periodic::{NativeFuture, NativeOutcome, NativeStep};
 use super::*;
 use crate::periodic::registry::{Cadence, GroupOrigin, SegmentSpec};
 
-/// A native step that counts its runs and returns a fixture outcome.
-struct CountingNative(Arc<AtomicUsize>, Option<&'static str>);
+/// A native step that counts its runs and succeeds at once.
+struct CountingNative(Arc<AtomicUsize>);
 
 impl NativeStep for CountingNative {
     fn run(&self, _stop: NativeStop) -> NativeFuture {
         let runs = Arc::clone(&self.0);
-        let error = self.1.map(str::to_owned);
         Box::pin(async move {
             runs.fetch_add(1, Ordering::SeqCst);
             NativeOutcome {
-                ok: error.is_none(),
-                error,
+                ok: true,
+                error: None,
                 next_delay: None,
                 count: None,
             }
@@ -64,10 +63,7 @@ async fn r44d_no_worker_python_segment_still_runs_a_later_own_scope_native() {
         },
     };
     let registry = Arc::new(Registry::new(vec![spec.clone()]));
-    let bound = registry.bind_native(
-        "own-step",
-        Arc::new(CountingNative(Arc::clone(&runs), None)),
-    );
+    let bound = registry.bind_native("own-step", Arc::new(CountingNative(Arc::clone(&runs))));
     assert_eq!(bound, Ok(()), "binding before start is accepted");
     let (_mode, mode) = watch::channel(Mode::Run);
     let (_native_stop, native_stop) = watch::channel(false);
@@ -104,62 +100,5 @@ async fn r44d_no_worker_python_segment_still_runs_a_later_own_scope_native() {
             Some("no worker for a Python segment".to_owned())
         ),
         "the iteration failed with the no-worker error and skipped the closing Python segment"
-    );
-}
-
-#[tokio::test]
-async fn agent_monitor_workerless_round_runs_tail_once_after_native_failure() {
-    const FAILING: &str = "idle-agents";
-    const SKIPPED: &str = "provider-stalls";
-    const TAIL: &str = "acknowledged-stale-sweep";
-    let failing = Arc::new(AtomicUsize::new(0));
-    let skipped = Arc::new(AtomicUsize::new(0));
-    let tail = Arc::new(AtomicUsize::new(0));
-    let spec = steps::groups()
-        .into_iter()
-        .find(|spec| spec.group == "agent-monitor")
-        .expect("the agent monitor is scheduled");
-    let registry = Arc::new(Registry::new(vec![spec]));
-    for (step, runs, error) in [
-        (FAILING, &failing, Some("monitor fixture failed")),
-        (SKIPPED, &skipped, None),
-        (TAIL, &tail, None),
-    ] {
-        registry
-            .bind_native(step, Arc::new(CountingNative(Arc::clone(runs), error)))
-            .unwrap();
-    }
-    let spec = registry.groups().remove(0);
-    let plan = [FAILING, SKIPPED, TAIL].map(|step| {
-        let (skip_rest_on_error, error_scope) = spec.native_error_rule(step).unwrap();
-        PlanSegment::Native {
-            step: step.to_owned(),
-            skip_rest_on_error,
-            error_scope: error_scope.to_owned(),
-        }
-    });
-    let (_mode, mode) = watch::channel(Mode::Run);
-    let (_native_stop, native_stop) = watch::channel(false);
-    let mut task = GroupTask {
-        registry,
-        index: 0,
-        spec,
-        mode,
-        native_stop,
-        generation: None,
-        due: None,
-    };
-
-    let Ok(iteration) = task.iteration(None, &plan, None, None).await else {
-        panic!("the workerless round halted");
-    };
-
-    assert_eq!(failing.load(Ordering::SeqCst), 1);
-    assert_eq!(skipped.load(Ordering::SeqCst), 0);
-    assert_eq!(tail.load(Ordering::SeqCst), 1);
-    assert!(!iteration.result.ok);
-    assert_eq!(
-        iteration.result.error.as_deref(),
-        Some("monitor fixture failed")
     );
 }
