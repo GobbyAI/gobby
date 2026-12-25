@@ -2,6 +2,7 @@
 
 mod activity;
 mod compact_recovery;
+mod ghost_locks;
 mod launch_binding;
 mod preparation_reads;
 mod registration;
@@ -168,6 +169,7 @@ pub struct HookRows<'a> {
     status: &'a StatusSink,
     terminal: Option<&'a dyn TerminalBinding>,
     local_machine: Uuid,
+    ghost_wait: Duration,
     mappings: Mutex<HashMap<MappingKey, (Uuid, Instant)>>,
 }
 
@@ -192,6 +194,7 @@ impl<'a> HookRows<'a> {
             status,
             terminal,
             local_machine,
+            ghost_wait: ghost_locks::DEFAULT_WAIT,
             mappings: Mutex::default(),
         }
     }

@@ -115,6 +115,9 @@ pub enum SessionSelector<'a> {
 pub enum RowLock {
     None,
     ForUpdate,
+    /// Holds the rows like `ForUpdate`, but admits the foreign key check of an insert that
+    /// refers to them. For rows that are not deleted.
+    ForNoKeyUpdate,
 }
 
 /// Read rows selected by ID or agent run ID in the caller's transaction. A
@@ -131,6 +134,7 @@ pub async fn session_rows(
     let lock = match lock {
         RowLock::None => "",
         RowLock::ForUpdate => " FOR UPDATE OF s",
+        RowLock::ForNoKeyUpdate => " FOR NO KEY UPDATE OF s",
     };
     let statement =
         format!("{SELECT_SESSIONS} WHERE {column} = ANY($1) ORDER BY s.created_at, s.id{lock}");
