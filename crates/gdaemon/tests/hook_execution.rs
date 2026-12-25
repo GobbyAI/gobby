@@ -34,6 +34,7 @@ use gobby_daemon::front_door::hook_execution::{
 };
 use gobby_daemon::front_door::hook_runtime::policy::{SessionActivation, UnboundActivation};
 use gobby_daemon::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
+use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 use gobby_ingress::adapter_execution::{
@@ -559,6 +560,8 @@ struct Parts<D = Recorder> {
     activation: bool,
     /// The workspace reader serve inserts, which pane label announcements publish through.
     workspaces: Option<WorkspaceRead>,
+    /// The stop control the lanes read; `None` keeps one with no stop reserved.
+    stop: Option<StopControl>,
 }
 
 impl<D> Parts<D> {
@@ -582,6 +585,7 @@ impl<D> Parts<D> {
             status: None,
             activation: false,
             workspaces: None,
+            stop: None,
         }
     }
 }
@@ -653,9 +657,11 @@ fn binding<D: RuleDriver + 'static>(hub: &Hub, parts: Parts<D>) -> HookExecution
     }
     if let Some(handles) = handles {
         let status = parts.status.unwrap_or_else(|| Arc::clone(&handles.status));
+        let stop = parts.stop.unwrap_or_else(|| handles.stop.clone());
         let handles = LaneHandles {
             comms_mirror_read: None,
             status,
+            stop,
             config: config.clone(),
             publisher: Arc::new(BroadcastBrokerPublisher::new(parts.broker.clone())),
             broker: parts.broker,
@@ -4751,6 +4757,7 @@ fn a_missing_rule_pass_is_unavailable() -> Result<()> {
         status: None,
         activation: false,
         workspaces: None,
+        stop: None,
     };
     let delivery = Delivery::claude(
         "pre-tool-use",

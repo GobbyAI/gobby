@@ -1,0 +1,468 @@
+//! PreCompact and PostCompact through the composed native door (#27259).
+//!
+//! The rows of `compaction_ports` call the handler bodies. These deliver the hook itself, so
+//! they fail while the door answers both events as unbound. AGY sends neither hook, and Droid
+//! sends no PostCompact (gingress adapters/capabilities.rs).
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use anyhow::anyhow;
+use chrono::DateTime;
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_daemon::front_door::hook_execution::HookExecution;
+use gobby_daemon::front_door::hook_execution::lanes::{CompactionDelivery, CompactionPart};
+use gobby_daemon::hook_handlers::compaction::{
+    CompactionAttention, CompactionEffect, CompactionPorts, CompactionSummaries, CompactionTarget,
+};
+use gobby_ingress::pipeline::compaction::{CompactionReader, UnboundCompactionReader};
+use gobby_ingress::seams::HandlerError;
+use gobby_ingress::sessions::lookup::BoundSession;
+use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_workflows::event::HookEvent;
+
+use super::compaction_ports::{Calls, Doubles};
+use super::*;
+use crate::hook_execution::{
+    Built, Delivery, EXTERNAL, Logs, NODE, PROJECT, Parts, Recorder, Reply, SESSION, allow,
+    binding, codex_port, deny, hub_tool_call, run as run_door,
+};
+
+/// Each CLI that sends a PreCompact, its hook name, and the trigger its own manual compact
+/// reports: Droid's reads `auto` (gingress adapters/droid.rs).
+const PRE: [(&str, &str, &str); 4] = [
+    ("claude", "pre-compact", "manual"),
+    ("codex", "PreCompact", "manual"),
+    ("droid", "PreCompact", "auto"),
+    ("grok", "pre_compact", "manual"),
+];
+/// Each CLI whose PostCompact runs at once. Claude's waits for its transcript boundary.
+const POST: [(&str, &str); 2] = [("codex", "PostCompact"), ("grok", "post_compact")];
+const STAMP: &str = "compact_notification_started_at";
+const MODEL: &str = "synthetic-model";
+const WINDOW: i32 = 200_000;
+const USED: i32 = 190_000;
+
+/// The production lanes behind the door, with only the turn composer and the worker handoff
+/// replaced, over one session of `source`.
+struct Door {
+    hub: Hub,
+    door: HookExecution,
+    calls: Arc<Calls>,
+}
+
+impl Door {
+    fn new(source: &str) -> Result<Self> {
+        Self::replying(source, allow, None)
+    }
+
+    fn replying(source: &str, reply: Reply, stop: Option<StopControl>) -> Result<Self> {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, source, PROJECT)?;
+        connect_readwrite_without_grant(hub.database.url())?.execute(
+            "UPDATE sessions SET status = 'interrupted', model = $2, context_window = $3,
+                    context_used_tokens = $4, context_usage_confidence = 'reported'
+              WHERE id = $1::text::uuid",
+            &[&SESSION, &MODEL, &WINDOW, &USED],
+        )?;
+        let calls = Arc::new(Calls::default());
+        let built: Built = Arc::default();
+        let door = binding(
+            &hub,
+            Parts {
+                codex: Some(codex_port(&built)),
+                lanes: Some(Arc::new(Doubles(Arc::clone(&calls)))),
+                stop,
+                ..Parts::with(&Recorder::new(reply))
+            },
+        );
+        Ok(Self { hub, door, calls })
+    }
+
+    /// Delivers one hook from the hub and requires the door to answer it.
+    fn deliver(&self, source: &'static str, hook: &'static str, input: Value) -> Result<()> {
+        let delivery = Delivery::claude(hook, EpochScope::Local, input)
+            .source(source)
+            .header(SESSION);
+        run_door(&self.door, &delivery)?
+            .map(drop)
+            .map_err(|error| anyhow!("{source} {hook} refused: {error:?}"))
+    }
+
+    fn compact(&self, source: &'static str, hook: &'static str, trigger: &str) -> Result<()> {
+        self.deliver(source, hook, compact_input(&self.hub, hook, trigger))
+    }
+
+    /// The seat's status, composer submits and Codex compact watches.
+    fn seat(&self) -> Result<(String, usize, usize)> {
+        let status = connect_readwrite_without_grant(self.hub.database.url())?
+            .query_one(
+                "SELECT status FROM sessions WHERE id = $1::text::uuid",
+                &[&SESSION],
+            )?
+            .get(0);
+        Ok((
+            status,
+            self.calls.submits.load(Ordering::Relaxed),
+            self.calls.watches.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// The stored usage's confidence, tokens, window and model.
+    fn usage(&self) -> Result<(String, Option<i32>, Option<i32>, Option<String>)> {
+        let row = connect_readwrite_without_grant(self.hub.database.url())?.query_one(
+            "SELECT context_usage_confidence, context_used_tokens, context_window, model
+               FROM sessions WHERE id = $1::text::uuid",
+            &[&SESSION],
+        )?;
+        Ok((row.get(0), row.get(1), row.get(2), row.get(3)))
+    }
+
+    fn variables(&self) -> Result<Value> {
+        let row = connect_readwrite_without_grant(self.hub.database.url())?.query_opt(
+            "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&SESSION],
+        )?;
+        Ok(match row {
+            Some(row) => serde_json::from_str(&row.get::<_, String>(0))?,
+            None => json!({}),
+        })
+    }
+
+    fn boundaries(&self) -> usize {
+        self.calls.boundaries.load(Ordering::Relaxed)
+    }
+}
+
+fn compact_input(hub: &Hub, hook: &str, trigger: &str) -> Value {
+    json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": hook,
+        "trigger": trigger,
+    })
+}
+
+/// The usage a compaction leaves: no figure, with the window and model kept.
+fn cleared() -> (String, Option<i32>, Option<i32>, Option<String>) {
+    (
+        "unknown".to_owned(),
+        None,
+        Some(WINDOW),
+        Some(MODEL.to_owned()),
+    )
+}
+
+/// The usage every row starts with.
+fn reported() -> (String, Option<i32>, Option<i32>, Option<String>) {
+    (
+        "reported".to_owned(),
+        Some(USED),
+        Some(WINDOW),
+        Some(MODEL.to_owned()),
+    )
+}
+
+/// set_handoff's delivery interrupts the turn, and the continuation prompt is refused for an
+/// `interrupted` seat. `awaiting_handoff` is the one protected status it may type into
+/// (continuation_retry.py:96), so each manual compact must reach it. RED: every seat stays
+/// `interrupted`, with no submit and no watch.
+#[test]
+fn a_manual_compact_moves_an_interrupted_seat_to_awaiting_handoff() -> Result<()> {
+    let mut seats = Vec::new();
+    let mut expected = Vec::new();
+    for (source, hook, trigger) in PRE {
+        let door = Door::new(source)?;
+        door.compact(source, hook, trigger)?;
+        seats.push((source, door.seat()?));
+        let watches = usize::from(source == "codex");
+        expected.push((source, ("awaiting_handoff".to_owned(), 1, watches)));
+    }
+    assert_eq!(seats, expected);
+    Ok(())
+}
+
+/// Control, passes on RED: an automatic compact typed nothing and hands nothing off. Claude's is
+/// held for its boundary, and Droid reports none.
+#[test]
+fn an_automatic_compact_leaves_the_seat_as_it_was() -> Result<()> {
+    for (source, hook) in [("codex", "PreCompact"), ("grok", "pre_compact")] {
+        let door = Door::new(source)?;
+        door.compact(source, hook, "auto")?;
+        assert_eq!(door.seat()?, ("interrupted".to_owned(), 0, 0), "{source}");
+    }
+    Ok(())
+}
+
+/// Python writes no session status while the daemon stops. RED: the submit is not recorded.
+#[test]
+fn a_manual_compact_during_a_stop_records_its_submit_and_no_status() -> Result<()> {
+    let (stop, _requests) = StopControl::new();
+    let reservation = stop.begin(tokio::time::Instant::now());
+    assert!(reservation.is_ok(), "the stop is reserved");
+    assert!(stop.in_progress());
+    let door = Door::replying("claude", allow, Some(stop))?;
+    door.compact("claude", "pre-compact", "manual")?;
+    assert_eq!(door.seat()?, ("interrupted".to_owned(), 1, 0));
+    Ok(())
+}
+
+/// The stored figure feeds the context-pressure rules, so it must go with the context it
+/// measured. RED: the old figure stays, with no boundary notice and no notification time.
+#[test]
+fn a_post_compact_clears_the_usage_and_reports_one_boundary() -> Result<()> {
+    let mut seen = Vec::new();
+    for (source, hook) in POST {
+        let door = Door::new(source)?;
+        door.compact(source, hook, "manual")?;
+        let stamped = door.variables()?.get(STAMP).is_some();
+        seen.push((source, door.usage()?, door.boundaries(), stamped));
+    }
+    assert_eq!(
+        seen,
+        POST.map(|(source, _)| (source, cleared(), 1, true))
+            .to_vec()
+    );
+    Ok(())
+}
+
+/// Claude's PostCompact waits for the parent transcript's boundary and runs with the session's
+/// next hook. RED: that hook leaves the old figure.
+#[test]
+fn a_claude_post_compact_clears_the_usage_once_its_boundary_is_written() -> Result<()> {
+    let door = Door::new("claude")?;
+    let folder = door.hub.home.join(".claude/projects/synthetic-project");
+    std::fs::create_dir_all(&folder)?;
+    let transcript = folder.join(format!("{EXTERNAL}.jsonl"));
+    std::fs::write(&transcript, "")?;
+    door.hub.transcript(SESSION, &transcript)?;
+
+    let mut post = compact_input(&door.hub, "PostCompact", "manual");
+    post["transcript_path"] = json!(transcript);
+    door.deliver("claude", "post-compact", post)?;
+    assert_eq!(
+        (door.usage()?, door.boundaries()),
+        (reported(), 0),
+        "the PostCompact waits for its boundary"
+    );
+
+    std::fs::write(
+        &transcript,
+        "{\"subtype\":\"compact_boundary\",\"uuid\":\"synthetic-boundary\",\"timestamp\":\"2026-12-25T00:00:00Z\"}\n",
+    )?;
+    let mut call = hub_tool_call(&door.hub.project_dir);
+    call["transcript_path"] = json!(transcript);
+    door.deliver("claude", "pre-tool-use", call)?;
+    assert_eq!((door.usage()?, door.boundaries()), (cleared(), 1));
+    Ok(())
+}
+
+/// Only Grok compacts in place with no SessionStart after it, so only its PostCompact closes out
+/// the old context and continues the handoff. The fixture attaches no worker, so each
+/// continuation asked for logs one fixed warning. RED: Grok keeps its marker and asks for none.
+#[test]
+fn only_a_grok_post_compact_closes_out_its_context_and_continues() -> Result<()> {
+    const CONTINUE_FAILED: &str = "PostCompact could not continue the handoff";
+    let mut seen = Vec::new();
+    for (source, hook) in POST {
+        let door = Door::new(source)?;
+        door.hub
+            .variables(SESSION, &json!({"handoff_source": "compact"}))?;
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || door.compact(source, hook, "manual"))?;
+        let variables = door.variables()?;
+        let asked = logs
+            .lines()
+            .iter()
+            .filter(|line| line.contains(CONTINUE_FAILED))
+            .count();
+        seen.push((
+            source,
+            variables.get("handoff_source").is_some(),
+            variables.get("_agent_context_rehydrate_pending") == Some(&json!(true)),
+            asked,
+        ));
+    }
+    assert_eq!(seen, [("codex", true, false, 0), ("grok", false, true, 1)]);
+    Ok(())
+}
+
+/// Control, passes on RED: a rule that denies the compact stops its handler.
+#[test]
+fn a_denied_compact_writes_nothing() -> Result<()> {
+    for (source, hook, trigger) in PRE {
+        let door = Door::replying(source, deny, None)?;
+        door.compact(source, hook, trigger)?;
+        assert_eq!(door.seat()?, ("interrupted".to_owned(), 0, 0), "{source}");
+    }
+    Ok(())
+}
+
+/// Security control, passes on RED: a node's hook that names a hub session writes nothing to it,
+/// whether the door refuses the delivery or answers it.
+#[test]
+fn a_nodes_compact_writes_nothing_to_a_hub_session() -> Result<()> {
+    let door = Door::new("codex")?;
+    for hook in ["PreCompact", "PostCompact"] {
+        let mut input = compact_input(&door.hub, hook, "manual");
+        input["machine_id"] = json!(NODE);
+        let mut delivery = Delivery::claude(hook, EpochScope::Local, input)
+            .source("codex")
+            .header(SESSION);
+        delivery.rescope(EpochScope::Remote(uuid(NODE)?));
+        let _ = run_door(&door.door, &delivery)?;
+        assert_eq!(door.seat()?, ("interrupted".to_owned(), 0, 0), "{hook}");
+        assert_eq!((door.usage()?, door.boundaries()), (reported(), 0));
+        assert_eq!(door.variables()?.get(STAMP), None);
+    }
+    Ok(())
+}
+
+/// What the door hands the compaction lane for one hook.
+#[derive(Default)]
+struct Asked {
+    attention: AtomicUsize,
+    summaries: AtomicUsize,
+    foreign: AtomicBool,
+}
+
+/// A compaction lane whose attention owner counts and whose summary owner counts and fails.
+#[derive(Clone, Default)]
+struct Counting(Arc<Asked>);
+
+impl LaneOverrides for Counting {
+    fn compaction(&self) -> Option<Arc<dyn CompactionPart>> {
+        Some(Arc::new(self.clone()))
+    }
+}
+
+impl CompactionPart for Counting {
+    fn delivery<'a>(
+        &'a self,
+        bound: Option<&'a BoundSession>,
+        scope: HookMutationScope,
+        shutting_down: bool,
+        now: DateTime<Utc>,
+    ) -> Box<dyn CompactionDelivery + 'a> {
+        Box::new(CountingDelivery {
+            asked: &self.0,
+            bound,
+            scope,
+            shutting_down,
+            now,
+        })
+    }
+
+    fn transcript(&self) -> Arc<dyn CompactionReader> {
+        Arc::new(UnboundCompactionReader)
+    }
+}
+
+struct CountingDelivery<'a> {
+    asked: &'a Asked,
+    bound: Option<&'a BoundSession>,
+    scope: HookMutationScope,
+    shutting_down: bool,
+    now: DateTime<Utc>,
+}
+
+impl CompactionDelivery for CountingDelivery<'_> {
+    fn ports(&self) -> CompactionPorts<'_> {
+        CompactionPorts {
+            bound: self.bound,
+            scope: self.scope,
+            shutting_down: self.shutting_down,
+            now: self.now,
+            attention: Some(self.asked),
+            sessions: None,
+            terminal: None,
+            summaries: Some(self.asked),
+        }
+    }
+}
+
+impl Asked {
+    fn check(&self, target: CompactionTarget) {
+        let own = Some(target.id) == uuid(SESSION).ok()
+            && Some(target.scope.machine_id) == uuid(HUB).ok()
+            && Some(target.scope.project_id) == uuid(PROJECT).ok();
+        self.foreign.fetch_or(!own, Ordering::Relaxed);
+    }
+}
+
+impl CompactionAttention for Asked {
+    fn publish<'a>(
+        &'a self,
+        target: CompactionTarget,
+        _: &'a BoundSession,
+    ) -> CompactionEffect<'a> {
+        self.check(target);
+        self.attention.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl CompactionSummaries for Asked {
+    fn schedule<'a>(&'a self, target: CompactionTarget, _: &'a HookEvent) -> CompactionEffect<'a> {
+        self.check(target);
+        self.summaries.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {
+            Err(HandlerError::SeamUnavailable {
+                message: "the synthetic summary owner is down".to_owned(),
+            })
+        })
+    }
+}
+
+/// Every PreCompact shows the seat compacting and asks for one summary, whatever its trigger,
+/// and a summary that cannot start does not fail the hook. RED: neither owner is asked.
+#[test]
+fn every_pre_compact_reports_attention_and_asks_for_one_summary() -> Result<()> {
+    let mut seen = Vec::new();
+    let automatic = [
+        ("codex", "PreCompact", "auto"),
+        ("grok", "pre_compact", "auto"),
+    ];
+    for (source, hook, trigger) in PRE.into_iter().chain(automatic) {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, source, PROJECT)?;
+        let counting = Counting::default();
+        let built: Built = Arc::default();
+        let door = binding(
+            &hub,
+            Parts {
+                codex: Some(codex_port(&built)),
+                lanes: Some(Arc::new(counting.clone())),
+                ..Parts::with(&Recorder::new(allow))
+            },
+        );
+        let delivery =
+            Delivery::claude(hook, EpochScope::Local, compact_input(&hub, hook, trigger))
+                .source(source)
+                .header(SESSION);
+        run_door(&door, &delivery)?
+            .map_err(|error| anyhow!("{source} {trigger} refused: {error:?}"))?;
+        let asked = &counting.0;
+        seen.push((
+            source,
+            trigger,
+            asked.attention.load(Ordering::Relaxed),
+            asked.summaries.load(Ordering::Relaxed),
+            asked.foreign.load(Ordering::Relaxed),
+        ));
+    }
+    let expected: Vec<_> = PRE
+        .into_iter()
+        .chain(automatic)
+        .map(|(source, _, trigger)| (source, trigger, 1, 1, false))
+        .collect();
+    assert_eq!(seen, expected);
+    Ok(())
+}
