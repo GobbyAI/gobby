@@ -22,25 +22,23 @@ fn emit_exit(action: HookAction) -> ExitCode {
     emit_action(action).exit_code
 }
 
-/// Fixed on purpose: the answer to a timed-out Stop carries nothing from the request or reply.
-const STOP_TIMEOUT_BODY: &str = r#"{"continue":true,"decision":"block","reason":"Gobby timed out checking the stop gates. Stopping is blocked to fail safe; finish any open work, then stop again."}"#;
-
-/// The block for a Stop the daemon answered with `adapter_timeout`. The door treats Stop as
-/// fail-safe, so a timeout blocks like a failure, unless the daemon is going down. AGY has no
-/// Stop block without a daemon-confirmed budget, so it keeps continuing.
-fn stop_timeout_block(
+fn continue_turn_end_on_stall(
     cfg: &CliConfig,
     hook_type: &str,
     report: &transport::DeliveryReport,
 ) -> Option<HookAction> {
-    if !report.is_adapter_timeout()
-        || !planned_shutdown::is_stop_hook(hook_type)
-        || cfg.source == "agy"
-        || planned_shutdown::fail_open_after_enqueue_failure(hook_type)
-    {
-        return None;
-    }
-    action_from_success_response(cfg.source, hook_type, STOP_TIMEOUT_BODY).ok()
+    let turn_end = planned_shutdown::is_stop_hook(hook_type)
+        || matches!(
+            hook_type,
+            "SubagentStop"
+                | "subagent-stop"
+                | "subagent_stop"
+                | "StopFailure"
+                | "stop-failure"
+                | "stop_failure"
+        )
+        || (cfg.source == "agy" && hook_type.eq_ignore_ascii_case("PostInvocation"));
+    (turn_end && report.is_stall()).then(|| continue_action(cfg.source, hook_type))
 }
 
 pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
@@ -53,7 +51,12 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
         emit_empty_json();
         return ExitCode::from(2);
     };
-    let cfg = cfg.with_spawned_agent(std::env::var("GOBBY_IS_SPAWNED_AGENT").as_deref() == Ok("1"));
+    let spawn_marker = std::env::var("GOBBY_IS_SPAWNED_AGENT");
+    let cfg = cfg.with_spawned_agent(spawn_marker.as_deref() == Ok("1"));
+    let tool_fails_closed = !matches!(
+        spawn_marker.as_deref(),
+        Ok("0") | Err(std::env::VarError::NotPresent)
+    );
 
     // Daemon-spawned ACP subprocesses (for example grok --acp) set
     // GOBBY_HOOKS_DISABLED=1 to stop their inherited SessionStart hook from
@@ -217,7 +220,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
                         diagnostics::FailureKind::DirectPostAfterEnqueueFailure,
                         Some(&diagnostic_error),
                     );
-                    if let Some(action) = stop_timeout_block(&cfg, hook_type, &report) {
+                    if let Some(action) = continue_turn_end_on_stall(&cfg, hook_type, &report) {
                         return Ok(action);
                     }
                     if let Some(action) = crate::daemon_down::action_for(
@@ -302,12 +305,13 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
             }
         }
         transport::DeliveryOutcome::Enqueued => {
+            let kind = report
+                .failure_kind
+                .unwrap_or(transport::DeliveryFailureKind::Other);
             if let Some(hook) = decision
-                && report.failure_kind != Some(transport::DeliveryFailureKind::Connect)
+                && (kind != transport::DeliveryFailureKind::Connect
+                    || matches!(hook, DecisionHook::Tool))
             {
-                let kind = report
-                    .failure_kind
-                    .unwrap_or(transport::DeliveryFailureKind::Other);
                 record_delivery_failure(
                     &env,
                     &report,
@@ -316,8 +320,20 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
                     kind.into(),
                     report.transport_error.as_deref(),
                 );
+                if kind == transport::DeliveryFailureKind::Connect {
+                    if cfg.spawned_agent
+                        && crate::daemon_down::admitted_during_outage(hook_type, &env.input_data)
+                    {
+                        return emit_exit(continue_action(cfg.source, hook_type));
+                    }
+                    return emit_exit(hook.on_connect_failure(cfg.source, tool_fails_closed));
+                }
                 if report.is_adapter_timeout() || kind == transport::DeliveryFailureKind::Timeout {
-                    return emit_exit(hook.on_timeout(cfg.source, cfg.spawned_agent));
+                    let fail_closed = match hook {
+                        DecisionHook::Tool => tool_fails_closed,
+                        DecisionHook::Permission => cfg.spawned_agent,
+                    };
+                    return emit_exit(hook.on_timeout(cfg.source, fail_closed));
                 }
                 let reason = if report.is_retry_backpressure() {
                     "daemon requested a retry"
@@ -347,7 +363,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
                 report.transport_error.as_deref(),
             );
 
-            if let Some(action) = stop_timeout_block(&cfg, hook_type, &report) {
+            if let Some(action) = continue_turn_end_on_stall(&cfg, hook_type, &report) {
                 return emit_exit(action);
             }
             // Keep the inbox file durable and log the failed POST before
