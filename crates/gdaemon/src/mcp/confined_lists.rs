@@ -211,8 +211,11 @@ async fn answer(
         let Admission::Admitted(Caller::BrowserConfined(scope)) = admission::of(parts) else {
             return Refusal::not_found().into_response();
         };
-        if let Err(error) = enrich_metrics(state, &scope.project_id, &mut listed).await {
-            tracing::warn!(%error, "Could not load confined MCP list metrics");
+        if enrich_metrics(state, &scope.project_id, &mut listed)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Could not load confined MCP list metrics");
             return rest_shapes::internal_error();
         }
     }

@@ -432,7 +432,7 @@ fn context_map(stored: &Value) -> Option<Map<String, Value>> {
 }
 
 fn internal(error: RepositoryError) -> DomainError {
-    tracing::error!(%error, "native seat repair failed");
+    tracing::error!("native seat repair failed");
     DomainError::internal(error)
 }
 

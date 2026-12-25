@@ -278,8 +278,8 @@ async fn diff_base(workspace: &Workspace) -> Result<String, String> {
 /// The workspace's changes from its base: new files, edits, then deletions, each
 /// ordered by path. A Git failure is the route's 500.
 pub async fn changed_files(workspace: &Workspace) -> Result<Vec<ChangedFile>, DomainError> {
-    let failed = |error: String| {
-        tracing::warn!(%error, "session changes read failed");
+    let failed = |_: String| {
+        tracing::warn!("session changes read failed");
         DomainError::new(
             DomainErrorClass::Internal,
             "Failed to compute session changes",
@@ -335,7 +335,7 @@ pub async fn file_diff(workspace: &Workspace, path: &str) -> Result<String, Doma
         .flatten()
         .ok_or_else(|| DomainError::new(DomainErrorClass::Validation, "Invalid path"))?;
     let failed = |error: String| {
-        tracing::warn!(%error, "session file diff failed");
+        tracing::warn!("session file diff failed");
         DomainError::new(DomainErrorClass::Unavailable, error)
     };
     let base = diff_base(workspace).await.map_err(failed)?;

@@ -675,7 +675,12 @@ pub(super) async fn detached<T: Send + 'static>(
 
 /// The failure of a call whose task ended without a result.
 fn no_result(server: &str, tool: &str, error: &tokio::task::JoinError) -> Value {
-    tracing::warn!("call to {server}:{tool} ended without a result: {error}");
+    let error_class = if error.is_panic() {
+        "panic"
+    } else {
+        "cancelled"
+    };
+    tracing::warn!(server, tool, error_class, "call ended without a result");
     failed(
         server,
         tool,

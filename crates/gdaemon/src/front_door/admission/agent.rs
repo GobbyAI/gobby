@@ -322,8 +322,8 @@ impl HubAgentAuthority {
 
     /// A pooled connection, or `AuthorityUnavailable` when none can be had.
     async fn client(&self) -> Result<deadpool_postgres::Client, AuthorityUnavailable> {
-        self.pool.get().await.map_err(|error| {
-            tracing::warn!(error = %error, "agent authority pool unavailable");
+        self.pool.get().await.map_err(|_| {
+            tracing::warn!("agent authority pool unavailable");
             AuthorityUnavailable
         })
     }
@@ -351,8 +351,8 @@ impl HubAgentAuthority {
         } else {
             read.await
         };
-        live.map_err(|error| {
-            tracing::warn!(error = %error, "agent liveness query failed");
+        live.map_err(|_| {
+            tracing::warn!("agent liveness query failed");
             LookupError::Query
         })
     }
@@ -419,8 +419,8 @@ impl AgentAuthority for HubAgentAuthority {
                     .map_err(anyhow::Error::from)
             })
             .await
-            .map_err(|error| {
-                tracing::warn!(error = %error, "session reference lookup failed");
+            .map_err(|_| {
+                tracing::warn!("session reference lookup failed");
                 LookupError::Query
             })
         })
@@ -434,8 +434,8 @@ impl AgentAuthority for HubAgentAuthority {
         Box::pin(async move {
             let client = self.client().await?;
             let resolved = session_ref::resolve(&client, reference, Some(project_id)).await;
-            Ok(resolved.unwrap_or_else(|error| {
-                tracing::warn!(error = %error, "session reference lookup failed; unresolved");
+            Ok(resolved.unwrap_or_else(|_| {
+                tracing::warn!("session reference lookup failed; unresolved");
                 None
             }))
         })

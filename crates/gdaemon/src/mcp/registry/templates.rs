@@ -41,8 +41,8 @@ pub async fn expand_instance(
 /// Reconcile installed template instances after startup template publication.
 pub async fn reconcile_startup(pool: &Pool, secrets: &SecretStore) -> McpTemplateRefreshReport {
     let report = refresh_native_registry_instances(pool, secrets).await;
-    if let Some(error) = &report.scan_error {
-        tracing::warn!(error, "could not scan MCP template instances at startup");
+    if report.scan_error.is_some() {
+        tracing::warn!("could not scan MCP template instances at startup");
     }
     for id in report.errors.keys() {
         tracing::warn!(server_id = %id, "could not refresh MCP template instance at startup");

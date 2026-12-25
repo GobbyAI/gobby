@@ -439,6 +439,7 @@ fn process_routes_native_warnings_and_preserves_exclusions() {
             "native fixture escapes fields"
         );
         tracing::info!("native fixture info");
+        tracing::warn!(target: "gobby_ingress_extra::fixture", "near-prefix fixture warning");
         tracing::warn!(target: "gobby_foreign::library", "foreign fixture warning");
         tracing::warn!(target: "async_imap::client", "direct IMAP fixture warning");
         tracing::warn!(target: "tungstenite::protocol", "direct WebSocket fixture warning");
@@ -500,6 +501,7 @@ fn process_routes_native_warnings_and_preserves_exclusions() {
     for excluded in [
         "native warning before activation",
         "native fixture info",
+        "near-prefix fixture warning",
         "foreign fixture warning",
         "stop_ui_server called during test - skipping",
         "IMAP fixture warning",

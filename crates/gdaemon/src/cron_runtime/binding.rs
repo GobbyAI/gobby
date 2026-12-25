@@ -300,11 +300,12 @@ impl CronLease {
         } else if let Some(actions) = &self.binding.domain_actions
             && claim.job.action_type != ActionType::Shell
         {
-            if let Err(error) = self
+            if self
                 .dispatch_domain(actions, run_id, &claim, &settings, stop)
                 .await
+                .is_err()
             {
-                tracing::warn!(%run_id, %error, "cron domain dispatch failed");
+                tracing::warn!(%run_id, "cron domain dispatch failed");
             }
             return;
         } else {
@@ -316,8 +317,8 @@ impl CronLease {
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopping| *stopping) => {},
-            result = self.complete(run_id, outcome) => if let Err(error) = result {
-                tracing::warn!(%run_id, %error, "cron completion failed");
+            result = self.complete(run_id, outcome) => if result.is_err() {
+                tracing::warn!(%run_id, "cron completion failed");
             },
         }
     }

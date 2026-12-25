@@ -48,10 +48,9 @@ pub struct DetailOwners<'a> {
     pub overrides: &'a dyn ContextOverridesRead,
 }
 
-/// The shared internal failure, with Python's 500 detail as its message. The cause is
-/// logged here and never answered.
-pub(crate) fn internal(action: &'static str, error: impl Display) -> DomainError {
-    tracing::error!(%error, "{action} failed");
+/// The shared internal failure, with Python's 500 detail as its message.
+pub(crate) fn internal(action: &'static str, _error: impl Display) -> DomainError {
+    tracing::error!("{action} failed");
     DomainError::new(DomainErrorClass::Internal, "Internal server error")
 }
 

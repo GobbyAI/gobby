@@ -69,8 +69,8 @@ impl HubCapabilityLiveness {
 impl CapabilityLiveness for HubCapabilityLiveness {
     fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
         Box::pin(async move {
-            self.read(claims).await.unwrap_or_else(|error| {
-                tracing::warn!(error = %error, "capability liveness read failed; read as not live");
+            self.read(claims).await.unwrap_or_else(|_| {
+                tracing::warn!("capability liveness read failed; read as not live");
                 false
             })
         })
@@ -100,8 +100,8 @@ impl AgentAuthority for HubCapabilityLiveness {
                 Ok(session_ref::resolve(&client, reference, Some(project_id)).await?)
             }
             .await;
-            Ok(resolved.unwrap_or_else(|error| {
-                tracing::warn!(error = %error, "session reference lookup failed; unresolved");
+            Ok(resolved.unwrap_or_else(|_| {
+                tracing::warn!("session reference lookup failed; unresolved");
                 None
             }))
         })
